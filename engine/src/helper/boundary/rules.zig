@@ -588,7 +588,7 @@ pub fn decide(mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: [
 pub const Tool = struct {
     /// The provider's word for its kind; empty when it could not be read.
     kind: []const u8,
-    /// Its kind is empty, could not be read, or is one Ravine does not know: an allow never
+    /// Its kind is empty, could not be read, or is one Ravine does not know: only a deny
     /// matches it.
     unclear: bool,
 };
@@ -607,8 +607,8 @@ pub const ToolVerdict = struct {
 
 /// How tool rule `r` matches tool `t` on `host`. A tool whose kind could not be read may be any
 /// kind: a rule that names one may match it. A tool whose kind Ravine does not know is matched
-/// by its kind, but no more surely than one that could not be read: either way an allow does not
-/// count it (`countsTool`), and a hold or a deny does.
+/// by its kind, but no more surely than one that could not be read: either way only a deny
+/// counts it (`countsTool`).
 fn toolMatchOf(r: *const Rule, host: []const u8, t: Tool) Match {
     if (!std.ascii.eqlIgnoreCase(r.host, host)) return .no;
     const named: Match = switch (r.tool) {
@@ -625,12 +625,17 @@ fn toolMatchOf(r: *const Rule, host: []const u8, t: Tool) Match {
 }
 
 /// Whether tool rule `r` takes part in the verdict on tool `t`: one that surely matches, and one
-/// that may, when it holds or denies rather than allows.
+/// that may, when it denies. A tool that is not denied by a rule is denied by none, so a hold
+/// that may match would loosen its verdict: its ask would name a kind the provider may not read,
+/// and a yes would forward another tool (`slot-unclear-fails-closed`).
 fn countsTool(r: *const Rule, host: []const u8, t: Tool) bool {
     return switch (toolMatchOf(r, host, t)) {
         .no => false,
         .yes => true,
-        .maybe => !r.action.allows(),
+        .maybe => switch (r.action) {
+            .deny => true,
+            .allow, .hold => false,
+        },
     };
 }
 
@@ -898,13 +903,18 @@ test "a model call's tools: each by the strictest tool rule that matches it, den
     // A deny by a rule is named over a deny by none.
     const v4 = decideTools(&rules, host, &.{ code, .{ .kind = "mcp_servers", .unclear = false } }, false);
     try testing.expectEqualStrings("deny-mcp", rules[v4.rule.?].id);
-    // A tool whose kind could not be read: no allow matches it, a hold or a deny that may does.
+    // A tool whose kind could not be read: a deny that may match it does, and no allow or hold:
+    // with no deny, it is denied by no rule, never held.
     const unread: Tool = .{ .kind = "", .unclear = true };
     const v5 = decideTools(&rules, host, &.{unread}, false);
     try testing.expectEqual(Action.deny, v5.action);
     try testing.expectEqualStrings("deny-mcp", rules[v5.rule.?].id);
-    try testing.expectEqual(Action.hold, decideTools(rules[0..3], host, &.{unread}, false).action);
+    const held_kind = decideTools(rules[0..3], host, &.{unread}, false);
+    try testing.expectEqual(Action.deny, held_kind.action);
+    try testing.expect(held_kind.rule == null);
     try testing.expect(decideTools(rules[0..1], host, &.{unread}, false).rule == null);
+    // Nor a kind read two ways, kept as the one a hold names.
+    try testing.expectEqual(Action.deny, decideTools(rules[0..3], host, &.{.{ .kind = "web_fetch_20250910", .unclear = true }}, false).action);
     // A kind Ravine does not know is never allowed, not even by a rule that allows every tool.
     const unknown: Tool = .{ .kind = "web_search_2099", .unclear = true };
     try testing.expectEqual(Action.deny, decideTools(rules[0..1], host, &.{unknown}, false).action);
@@ -919,7 +929,7 @@ test "a model call's tools: each by the strictest tool rule that matches it, den
 }
 
 /// The specification of `decideTools`, stated tool by tool: a rule counts for a tool when it
-/// surely matches it, or may and holds or denies; a tool's verdict is the strictest that counts,
+/// surely matches it, or may and denies; a tool's verdict is the strictest that counts,
 /// or a deny; the call's the strictest of its tools'; the rule named, the smallest id of the
 /// rules of that action that count for a tool of that verdict.
 fn strictestTools(rules: []const Rule, host: []const u8, tools: []const Tool, overflow: bool) struct { action: Action, rule: ?[]const u8 } {
@@ -961,7 +971,11 @@ fn specCounts(r: *const Rule, host: []const u8, t: Tool) bool {
     };
     const may = names or !kind_read;
     const sure = names and !t.unclear;
-    return sure or (may and !r.action.allows());
+    const denies = switch (r.action) {
+        .deny => true,
+        .allow, .hold => false,
+    };
+    return sure or (may and denies);
 }
 
 test "StrictestWinsOrderFree: every set of tool rules, in every order, gives each call the strictest verdict and names the same rule" {

@@ -1026,7 +1026,7 @@ test "a request keeps each tool past the boundary for the tool rules: its kind, 
     try testing.expect(big.toolsOverflow());
 }
 
-test "the shipped tool rules: Anthropic's web search goes on, its web fetch is held, and a tool written so two readers differ never meets an allow" {
+test "the shipped tool rules: Anthropic's web search goes on, its web fetch is held, and a tool written so two readers differ is denied, never held" {
     var adapter = Adapter.init(testing.allocator);
     const d = adapter.decoders();
     var m: extensions.manifest.Manifest = undefined;
@@ -1052,8 +1052,14 @@ test "the shipped tool rules: Anthropic's web search goes on, its web fetch is h
     try testing.expectEqual(boundary.rules.Action.deny, code.v.action);
     try testing.expect(code.v.rule == null);
     // A `type` written twice, once with its name escaped, or as no string: the kind cannot be
-    // read, and only the rule that holds may count; with the allow alone, it is denied.
+    // read, so it may be any tool, and neither an allow nor a hold counts for it: it is denied
+    // by no rule, as a tool no rule names is. A hold would ask about the kind it names and
+    // forward whatever the provider reads instead.
     for ([_][]const u8{
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_fetch_20250910","type":"code_execution_20250825","name":"c"}],"messages":[]}
+        ,
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_fetch_20250910","\u0074ype":"code_execution_20250825","name":"c"}],"messages":[]}
+        ,
         \\{"model":"m","max_tokens":5,"tools":[{"type":"web_search_20250305","type":"web_fetch_20250910","name":"w"}],"messages":[]}
         ,
         \\{"model":"m","max_tokens":5,"tools":[{"type":"web_search_20250305","\u0074ype":"web_fetch_20250910","name":"w"}],"messages":[]}
@@ -1065,7 +1071,8 @@ test "the shipped tool rules: Anthropic's web search goes on, its web fetch is h
     }) |body| {
         errdefer std.debug.print("body: {s}\n", .{body});
         const got = try toolVerdictOf(d, rules, host, "/v1/messages", body);
-        try testing.expect(got.v.action != .allow);
+        try testing.expectEqual(boundary.rules.Action.deny, got.v.action);
+        try testing.expect(got.v.rule == null);
         try testing.expect(got.read.tools()[0].unclear);
         const allow_only = try toolVerdictOf(d, rules[0..1], host, "/v1/messages", body);
         try testing.expectEqual(boundary.rules.Action.deny, allow_only.v.action);
