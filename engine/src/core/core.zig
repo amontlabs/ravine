@@ -1436,12 +1436,12 @@ fn ruleReason(comptime text: []const u8) api.RuleReason {
 /// (`AnswerVersionFence`).
 /// The rule an answer to `line` adds: `ask-<line>`, of `action`, on its host. A line a tool
 /// rule holds names the tool: Always deny denies that tool on the host, and the host's other
-/// calls go on. A kind no rule can name (`input.validToolKind`) is denied as any tool of the
-/// host.
+/// calls go on. A kind no rule can name (`input.validToolKind`), or one whose bytes were replaced
+/// (`?`) or masked of a secret (`*`), is denied as any tool of the host so the deny never misses.
 fn askRule(line: *const api.AskLineRow, action: api.RuleAction) api.Rule {
     const tool: api.ToolMatch = if (line.tool.len == 0)
         .none
-    else if (input.validToolKind(line.tool.slice()))
+    else if (input.validToolKind(line.tool.slice()) and std.mem.indexOfAny(u8, line.tool.slice(), "?*") == null)
         .{ .equals = line.tool }
     else
         .any;

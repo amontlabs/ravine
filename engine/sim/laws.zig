@@ -2935,8 +2935,8 @@ fn answerRule(before: *const Before, a: *const api.AskAnswer, line: *const api.A
                 .hold, .deny => askReason("always denied from an ask"),
             },
             // A line a tool rule holds: the rule names its tool, or any tool of the host when no
-            // rule can name its kind.
-            .tool = if (line.tool.len == 0) .none else if (input.validToolKind(line.tool.slice())) .{ .equals = line.tool } else .any,
+            // rule can name its kind or its shown bytes were replaced (`?`) or masked (`*`).
+            .tool = if (line.tool.len == 0) .none else if (input.validToolKind(line.tool.slice()) and std.mem.indexOfAny(u8, line.tool.slice(), "?*") == null) .{ .equals = line.tool } else .any,
         },
     };
 }

@@ -3158,6 +3158,31 @@ test "an Always deny on a line a tool rule holds denies that tool on its host, a
         try testing.expect(rule.method.len == 0 and rule.path.len == 0);
         try h.follow();
     }
+    // When the shown tool kind had bytes replaced (`?`) or a secret masked (`*`), an exact
+    // `equals` rule would miss the real tool; Always deny denies any tool on that host instead.
+    for ([_][]const u8{ "web_fetch_??", "web_fetch_****" }) |masked| {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        var raw = try heldOf(m.base, genOf(&h, m.base), 1, "api.anthropic.com", 0, 1);
+        raw.observation.held.rule = try api.RuleId.init("hold-anthropic-web-fetch");
+        raw.observation.held.tool = try api.ToolKind.init(masked);
+        try h.run(raw);
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .always_deny));
+        var found: ?api.Rule = null;
+        for (h.state.rules.constSlice()) |*r| {
+            if (r.computer == m.base and std.mem.startsWith(u8, r.rule.id.slice(), "ask-")) found = r.rule;
+        }
+        const rule = found orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(api.RuleAction.deny, rule.action);
+        try testing.expect(rule.host.eql(&host));
+        switch (rule.tool) {
+            .any => {},
+            .none, .equals, .versioned_prefix => return error.TestUnexpectedResult,
+        }
+        try h.follow();
+    }
     // Allow & add: an allow never wins over the hold that holds the line, so it adds nothing
     // and is refused; on a line held as its host is not listed, it adds the host.
     for ([_]struct { rule: []const u8, tool: []const u8 }{
