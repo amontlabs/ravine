@@ -1285,15 +1285,23 @@ fn importAndWait(s: *Session, comptime action: Action, c: *const api.MutationCal
     const f = try Follower.open(world.gpa, s.data, world.client);
     defer f.close();
     const reply = try cl.call(c);
+    // An import is waited for by its operation: a line of another import of the same computer,
+    // asked by another client before this one, is not this copy's end. A copy-in's line comes
+    // from its setup, its start or its import, each its own operation, so it is waited for by
+    // the computer its setup made, which no other copy holds meanwhile.
+    var op: ?api.OperationId = null;
     const computer: api.ComputerId = switch (reply) {
         .refused => |code| return .{ .refused = code },
         .accepted => |*a| blk: {
             if (s.json) try jsonl.line(world.out, api.Accepted, a) else try text.writeAccepted(world.out, a);
             break :blk switch (a.*) {
                 .computer => |x| x.computer,
-                .op => switch (c.*) {
+                .op => |id| switch (c.*) {
                     .computers => |*cc| switch (cc.*) {
-                        .import => |*i| i.computer,
+                        .import => |*i| inner: {
+                            op = id;
+                            break :inner i.computer;
+                        },
                         .setup, .start, .stop, .pause, .@"resume", .drop => return error.ProtocolViolation,
                     },
                     .network, .secrets, .checkpoints, .links, .ports, .extensions => return error.ProtocolViolation,
@@ -1328,7 +1336,7 @@ fn importAndWait(s: *Session, comptime action: Action, c: *const api.MutationCal
             .none => {},
             .events => for (f.applied.items) |*record| {
                 const line = importLineOf(&record.event) orelse continue;
-                if (line.computer != computer) continue;
+                if (!endsThisCopy(line, computer, op)) continue;
                 if (s.json) try jsonl.line(world.out, api.FilesImported, line);
                 switch (line.outcome) {
                     .done => {
@@ -1341,10 +1349,19 @@ fn importAndWait(s: *Session, comptime action: Action, c: *const api.MutationCal
             // What happened meanwhile was not told: a copy no longer under way ended unseen.
             .resynced => {
                 const row = computerRow(f.view(), computer) orelse return .outcome_unknown;
-                if (row.op == null) return .outcome_unknown;
+                const under_way = row.op orelse return .outcome_unknown;
+                if (op) |id| if (under_way != id) return .outcome_unknown;
             },
         }
     }
+}
+
+/// Whether `line` tells the end of the copy waited for: of `computer`, and of operation `op`
+/// when the copy is an import (a copy-in's line may come from any of its steps).
+fn endsThisCopy(line: *const api.FilesImported, computer: api.ComputerId, op: ?api.OperationId) bool {
+    if (line.computer != computer) return false;
+    const id = op orelse return true;
+    return line.op == id;
 }
 
 /// The line of an import `event` tells, when it tells one.
@@ -1636,6 +1653,23 @@ fn showState(s: *Session, view: *const Projection, when: enum { start, resync })
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "an import is waited for by its operation: another import's line of the same computer is not its end" {
+    const spec: api.ImportSpec = .{ .source = try api.Path.init("/Users/me/app"), .dest = try api.GuestPath.init("app"), .include_ignored = false, .include_env = false, .https_remotes = false };
+    const mine: api.OperationId = @fromBackingInt(7);
+    const box: api.ComputerId = @fromBackingInt(1);
+    const line = struct {
+        fn of(computer: api.ComputerId, op: api.OperationId, s: api.ImportSpec) api.FilesImported {
+            return .{ .computer = computer, .op = op, .spec = s, .outcome = .done, .summary = null };
+        }
+    };
+    try testing.expect(endsThisCopy(&line.of(box, mine, spec), box, mine));
+    // An import asked before this one, by another client, that ended after this one was asked.
+    try testing.expect(!endsThisCopy(&line.of(box, @as(api.OperationId, @fromBackingInt(6)), spec), box, mine));
+    try testing.expect(!endsThisCopy(&line.of(@as(api.ComputerId, @fromBackingInt(2)), mine, spec), box, mine));
+    // A copy-in's line may be its setup's, its start's or its import's: any of the computer's.
+    try testing.expect(endsThisCopy(&line.of(box, @as(api.OperationId, @fromBackingInt(9)), spec), box, null));
+}
 
 test "a destination is made absolute from the current directory, through links, with ./ ../ and /" {
     var buf: sys.PathBuf = undefined;
