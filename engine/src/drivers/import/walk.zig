@@ -1493,6 +1493,12 @@ test "Git-ignored entries are left behind unless asked for, by the patterns abov
     // A file of patterns that cannot be read whole fails the walk, never goes on without it.
     _ = try tmp.writeFile("repo/app/.gitignore", fixture.rep("x", 2048));
     try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home, .limits = .{ .ignore_file = 1024 } }));
+    // And so does one the walk may not read: the owner may read a file of mode 0 only as root.
+    _ = c.chmod((try tmp.path("repo/app/.gitignore")).ptr, 0);
+    if (c.geteuid() != 0) try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home }));
+    _ = c.chmod((try tmp.path("home/my-ignore")).ptr, 0);
+    _ = c.chmod((try tmp.path("repo/app/.gitignore")).ptr, 0o644);
+    if (c.geteuid() != 0) try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home }));
 }
 
 test "a Git config inside .git is sent without its credentials, and with HTTPS remotes when asked" {
