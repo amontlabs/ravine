@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 1 ]]; then
-  echo "usage: $0 CONFIG" >&2
+# Checks that CONFIG, a resolved kernel configuration, sets every symbol the way FRAGMENT does.
+# FRAGMENT is ravine-arm64.config unless given.
+if [[ $# != 1 && $# != 2 ]]; then
+  echo "usage: $0 CONFIG [FRAGMENT]" >&2
   exit 64
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
+fragment="${2:-$here/ravine-arm64.config}"
 # Kconfig keeps the last line that sets a symbol, so each symbol is judged by
 # its last assignment in CONFIG. A checked symbol set twice to different values
 # fails as well: such a file says two things and should not be trusted.
@@ -60,4 +63,4 @@ awk '
     }
     exit failed
   }
-' "$here/ravine-arm64.config" "$1"
+' "$fragment" "$1"

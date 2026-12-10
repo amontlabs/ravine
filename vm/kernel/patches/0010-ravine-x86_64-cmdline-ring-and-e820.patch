@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ravine <ravine@localhost>
+Date: Fri, 11 Dec 2026 00:01:10 +0100
+Subject: [PATCH] ravine: take the ring of an x86-64 guest from its command
+ line
+
+The ring's region was found only as a "ravine,ring" device tree node, so
+SECURITY_RAVINE depended on OF_ADDRESS and an x86-64 guest, which has no
+device tree, could not be built with it.
+
+SECURITY_RAVINE now also builds on X86_64. There the host gives the
+region as ravine.ring=0x<address>,0x<bytes> on the kernel command line:
+two hexadecimal numbers of at most sixteen digits, and nothing else. The
+range must be whole pages that do not wrap, and the memory map must
+reserve all of it (e820__mapped_all, E820_TYPE_RESERVED): the kernel
+never takes RAM it uses, nor a range the map does not list, for the
+ring. A parameter that is malformed, given twice or refused leaves the
+kernel without a ring, with an error in its log. The region is then
+mapped and laid out as on arm64, where nothing changes: a device tree
+node, where the kernel has device trees, is looked for first.
+---
+ security/ravine/Kconfig  |   6 +-
+ security/ravine/ravine.c | 129 ++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 118 insertions(+), 17 deletions(-)
+
+diff --git a/security/ravine/Kconfig b/security/ravine/Kconfig
+index c086692..5732390 100644
+--- a/security/ravine/Kconfig
++++ b/security/ravine/Kconfig
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ config SECURITY_RAVINE
+ 	bool "Ravine reports into rings the host reads"
+-	depends on SECURITY && OF_ADDRESS && CGROUPS
++	depends on SECURITY && CGROUPS && (OF_ADDRESS || X86_64)
+ 	help
+ 	  Writes fixed-size reports of what processes do into two rings that
+ 	  the host gives as a "ravine,ring" device tree node outside guest RAM
+@@ -20,6 +20,10 @@ config SECURITY_RAVINE
+ 	  many were dropped just before it. There is no switch to turn it off
+ 	  once the kernel has booted.
+ 
++	  An x86-64 guest has no device tree: its host gives the rings as
++	  ravine.ring=0x<address>,0x<bytes> on the kernel command line, a
++	  range that the memory map reserves.
++
+ 	  If unsure, say N.
+ 
+ config SECURITY_RAVINE_KUNIT_TEST
+diff --git a/security/ravine/ravine.c b/security/ravine/ravine.c
+index bfd9e09..e44958e 100644
+--- a/security/ravine/ravine.c
++++ b/security/ravine/ravine.c
+@@ -4,7 +4,9 @@
+  * in place, with no exit to the host per report and nothing in user space to stop.
+  *
+  * The host gives one region as a "ravine,ring" device tree node whose memory lies outside guest
+- * RAM. Its layout, which the host reads (all little endian):
++ * RAM. An x86-64 guest has no device tree: its host gives the region as
++ * "ravine.ring=0x<address>,0x<bytes>" on the command line, and reserves it in the memory map.
++ * Its layout, which the host reads (all little endian):
+  *
+  *   0       control (struct ravine_ctl): magic "RAVNRNG3", version, record size, ring count, the
+  *           counter blocks' count and size, the coalescing mode, the boot's epoch and the
+@@ -142,6 +144,9 @@
+ #include <net/netfilter/nf_conntrack.h>
+ #endif
+ #include <uapi/linux/lsm.h>
++#ifdef CONFIG_X86_64
++#include <asm/e820/api.h>
++#endif
+ 
+ #define RAVINE_MAGIC	0x33474e524e564152ULL	/* "RAVNRNG3" */
+ #define RAVINE_VERSION	3
+@@ -319,6 +324,49 @@ static int __init ravine_rate_setup(char *str)
+ }
+ __setup("ravine_rate=", ravine_rate_setup);
+ 
++#ifdef CONFIG_X86_64
++/* What the command line said of the ring: nothing, one range, or something else. */
++static enum { RAVINE_ARG_NONE, RAVINE_ARG_RANGE, RAVINE_ARG_BAD } ravine_ring_arg __initdata;
++static u64 ravine_ring_arg_phys __initdata;
++static u64 ravine_ring_arg_size __initdata;
++
++/* "0x", one to sixteen hexadecimal digits, then @end: where @end is, or NULL. */
++static const char *__init ravine_hex(const char *s, char end, u64 *out)
++{
++	u64 v = 0;
++	int digits = 0, d;
++
++	if (s[0] != '0' || s[1] != 'x')
++		return NULL;
++	for (s += 2; (d = hex_to_bin(*s)) >= 0; s++) {
++		if (++digits > 16)
++			return NULL;
++		v = v << 4 | d;
++	}
++	if (!digits || *s != end)
++		return NULL;
++	*out = v;
++	return s;
++}
++
++/* ravine.ring=0x<address>,0x<bytes>, once. Given twice, no range is the ring. */
++static int __init ravine_ring_setup(char *str)
++{
++	const char *comma;
++
++	if (ravine_ring_arg != RAVINE_ARG_NONE) {
++		ravine_ring_arg = RAVINE_ARG_BAD;
++		return 1;
++	}
++	ravine_ring_arg = RAVINE_ARG_BAD;
++	comma = ravine_hex(str, ',', &ravine_ring_arg_phys);
++	if (comma && ravine_hex(comma + 1, '\0', &ravine_ring_arg_size))
++		ravine_ring_arg = RAVINE_ARG_RANGE;
++	return 1;
++}
++__setup("ravine.ring=", ravine_ring_setup);
++#endif
++
+ static __always_inline struct ravine_task *ravine_task(const struct task_struct *t)
+ {
+ 	return t->security ? t->security + ravine_blob_sizes.lbs_task : NULL;
+@@ -1070,35 +1118,84 @@ DEFINE_LSM(ravine) = {
+ };
+ 
+ /* Maps the host's region, resets it for this boot, and starts reporting. */
+-static int __init ravine_ring_init(void)
++/*
++ * The region the host gave: 1 with its address and size, 0 when the host gave none, or an error.
++ */
++static int __init ravine_ring_region(phys_addr_t *phys, u64 *size)
+ {
+-	const u64 rec = sizeof(struct ravine_rec);
++#ifdef CONFIG_OF_ADDRESS
+ 	struct device_node *np;
+ 	struct resource res;
++	int err;
++
++	np = of_find_compatible_node(NULL, NULL, "ravine,ring");
++	if (np) {
++		/* No platform device for it: nothing that root could bind a driver to and map. */
++		of_node_set_flag(np, OF_POPULATED);
++		err = of_address_to_resource(np, 0, &res);
++		of_node_put(np);
++		if (err)
++			return err;
++		*phys = res.start;
++		*size = resource_size(&res);
++		return 1;
++	}
++#endif
++#ifdef CONFIG_X86_64
++	if (ravine_ring_arg != RAVINE_ARG_NONE) {
++		u64 start = ravine_ring_arg_phys, len = ravine_ring_arg_size, end;
++
++		if (ravine_ring_arg != RAVINE_ARG_RANGE) {
++			pr_err("ravine: ravine.ring= is not 0x<address>,0x<bytes>, given once\n");
++			return -EINVAL;
++		}
++		if (!len || !PAGE_ALIGNED(start) || !PAGE_ALIGNED(len) ||
++		    check_add_overflow(start, len, &end)) {
++			pr_err("ravine: ravine.ring=%#llx,%#llx is not a range of whole pages\n",
++			       start, len);
++			return -EINVAL;
++		}
++		/*
++		 * Only a range the memory map reserves whole is the ring: never RAM, which
++		 * this kernel would go on using under the reports, and nothing the map does
++		 * not list.
++		 */
++		if (!e820__mapped_all(start, end, E820_TYPE_RESERVED)) {
++			pr_err("ravine: the memory map does not reserve ravine.ring=%#llx,%#llx\n",
++			       start, len);
++			return -EINVAL;
++		}
++		*phys = start;
++		*size = len;
++		return 1;
++	}
++#endif
++	return 0;
++}
++
++static int __init ravine_ring_init(void)
++{
++	const u64 rec = sizeof(struct ravine_rec);
+ 	struct ravine_ctl *ctl;
++	phys_addr_t phys;
+ 	u64 size, data, n0, n1;
+ 	void *base;
+-	int err;
++	int found;
+ 
+-	np = of_find_compatible_node(NULL, NULL, "ravine,ring");
+-	if (!np) {
++	found = ravine_ring_region(&phys, &size);
++	if (found < 0)
++		return found;
++	if (!found) {
+ 		pr_info("ravine: the host gave no ring; no reports\n");
+ 		return 0;
+ 	}
+-	/* No platform device for it: nothing that root could bind a driver to and map. */
+-	of_node_set_flag(np, OF_POPULATED);
+-	err = of_address_to_resource(np, 0, &res);
+-	of_node_put(np);
+-	if (err)
+-		return err;
+-	size = resource_size(&res);
+ 	if (size < RAVINE_DATA_OFF + 8192 * rec) {
+ 		pr_err("ravine: a region of %llu bytes is too small\n", size);
+ 		return -EINVAL;
+ 	}
+-	base = memremap(res.start, size, MEMREMAP_WB);
++	base = memremap(phys, size, MEMREMAP_WB);
+ 	if (!base) {
+-		pr_err("ravine: cannot map the region at %pa\n", &res.start);
++		pr_err("ravine: cannot map the region at %pa\n", &phys);
+ 		return -ENOMEM;
+ 	}
+ 	data = size - RAVINE_DATA_OFF;
+@@ -1136,7 +1233,7 @@ static int __init ravine_ring_init(void)
+ 	smp_store_release(&ctl->magic, RAVINE_MAGIC);
+ 	static_branch_enable(&ravine_ring_on);
+ 	pr_info("ravine: reporting into rings of %llu and %llu records at %pa, coalescing %u, arguments %u bytes, %u records a ring a window%s%s\n",
+-		n0, n1, &res.start, ravine_coalesce, ravine_argv_max, ravine_rate,
++		n0, n1, &phys, ravine_coalesce, ravine_argv_max, ravine_rate,
+ 		ravine_names ? ", names" : "", ravine_rawblk ? ", raw block writes" : "");
+ 	return 0;
+ }

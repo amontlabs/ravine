@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ravine <ravine@localhost>
+Date: Fri, 11 Dec 2026 00:14:13 +0100
+Subject: [PATCH] ACPICA: load the tables of a kernel built without PCI
+
+acpi_ev_install_region_handlers() installs a default handler for each
+default address space, the PCI config space among them. Since ACPICA
+compiles its PCI handlers only with CONFIG_PCI (ACPI_PCI_CONFIGURED),
+acpi_ev_install_space_handler() answers AE_BAD_PARAMETER for that space
+in a kernel without PCI, and acpi_load_tables() fails:
+
+  ACPI Error: AE_BAD_PARAMETER, During Region initialization
+  ACPI: Unable to load the System Description Tables
+
+No device of the DSDT is then found. Ravine's x86-64 guest has ACPI,
+which describes its virtio-mmio devices and its power button, and no
+PCI. The PCI config space is now skipped there: nothing can handle it,
+and with no PCI root bus nothing needs it.
+---
+ drivers/acpi/acpica/evhandler.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/acpi/acpica/evhandler.c b/drivers/acpi/acpica/evhandler.c
+index 902ac64..ca4a0fb 100644
+--- a/drivers/acpi/acpica/evhandler.c
++++ b/drivers/acpi/acpica/evhandler.c
+@@ -74,6 +74,16 @@ acpi_status acpi_ev_install_region_handlers(void)
+ 	 * Similar for AE_SAME_HANDLER.
+ 	 */
+ 	for (i = 0; i < ACPI_NUM_DEFAULT_SPACES; i++) {
++#ifndef ACPI_PCI_CONFIGURED
++		/*
++		 * A kernel built without PCI has no default handler for the PCI
++		 * config space, and no PCI root bus that could need one.
++		 */
++		if (acpi_gbl_default_address_spaces[i] ==
++		    ACPI_ADR_SPACE_PCI_CONFIG) {
++			continue;
++		}
++#endif
+ 		status = acpi_ev_install_space_handler(acpi_gbl_root_node,
+ 						       acpi_gbl_default_address_spaces
+ 						       [i],
