@@ -1,26 +1,40 @@
 //! How the helper starts gvproxy (`computers-linux-main-on-a-mac`, "The network stack", rule 13):
 //!
-//! - `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`: the child gets only the descriptors the
-//!   spec names, each at the number it names, and none of the others the helper has open (its
-//!   lock, its lease, the engine's socket, a secret's file);
+//! - the child gets only the descriptors the spec names, each at the number it names, and none of
+//!   the others the helper has open (its lock, its lease, the engine's socket, a secret's file);
 //! - its own environment, the few variables the spec lists, never the helper's;
 //! - signals back to their defaults and none blocked, so the child starts as a program expects;
-//! - no `POSIX_SPAWN_SETSID` and no `POSIX_SPAWN_SETPGROUP`: the child stays in the helper's
-//!   process group, and launchd, which keeps `AbandonProcessGroup` false, ends it with the helper.
+//! - the child stays in the helper's process group, in no session of its own, and ends with the
+//!   helper.
+//!
+//! On macOS it is `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`, and no `POSIX_SPAWN_SETSID`
+//! and no `POSIX_SPAWN_SETPGROUP`: launchd, which keeps `AbandonProcessGroup` false, ends the
+//! group with the helper.
+//!
+//! On Linux `posix_spawn` can ask for neither, so it is `fork` and `execve`, with only system
+//! calls between the two (`childLinux`): `close_range` marks every descriptor from 3 up
+//! close-on-exec before the kept ones are copied into place, and `PR_SET_PDEATHSIG` has the
+//! kernel send the child SIGTERM when its parent ends. The kernel counts the thread that forked
+//! as the parent: a child is started by a thread that lives as long as the child is wanted. A
+//! kernel without `close_range` and its `CLOSE_RANGE_CLOEXEC` (before Linux 5.11) starts nothing.
 //!
 //! The helper itself ignores SIGPIPE: a write to a peer that went away fails, it does not end the
 //! helper.
 //!
-//! Only macOS runs a helper; elsewhere `spawn` fails with `Unsupported`.
+//! Elsewhere `spawn` fails with `Unsupported`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 
 const is_darwin = builtin.os.tag.isDarwin();
+const is_linux = switch (builtin.os.tag) {
+    .linux => true,
+    else => false,
+};
 
-/// What a spawn asks of `posix_spawn`, apart from its descriptors: what the tests hold the
-/// helper to.
+/// What a spawn asks of `posix_spawn` on macOS, apart from its descriptors: what the tests hold
+/// the helper to.
 pub const Flags = struct {
     cloexec_default: bool,
     setsid: bool,
@@ -91,12 +105,18 @@ pub fn spawn(spec: Spec) SpawnError!c.pid_t {
             if (later.to == k.to) return error.BadSpec;
         }
     }
-    if (!is_darwin) return error.Unsupported;
-    return spawnDarwin(spec);
+    if (is_darwin) return spawnDarwin(spec);
+    if (is_linux) return spawnLinux(spec);
+    return error.Unsupported;
 }
+
+/// Every signal the helper changed, which goes back to its default in the child: SIGPIPE above
+/// all, which the helper ignores and an `execve` would hand on ignored.
+const reset_signals = [_]std.posix.SIG{ .PIPE, .TERM, .INT, .HUP, .CHLD };
 
 extern "c" fn getpgrp() c.pid_t;
 extern "c" fn getpgid(pid: c.pid_t) c.pid_t;
+extern "c" fn pause() c_int;
 extern "c" fn posix_spawnattr_setsigdefault(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
 extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
 
@@ -116,9 +136,8 @@ fn spawnDarwin(spec: Spec) SpawnError!c.pid_t {
         .SETSIGMASK = flags.sigmask,
     };
     if (c.posix_spawnattr_setflags(&attr, f) != 0) return error.SpawnFailed;
-    // Every signal the helper changed goes back to its default in the child: SIGPIPE above all.
     var defaults = std.posix.sigemptyset();
-    for ([_]std.posix.SIG{ .PIPE, .TERM, .INT, .HUP, .CHLD }) |s| std.posix.sigaddset(&defaults, s);
+    for (reset_signals) |s| std.posix.sigaddset(&defaults, s);
     if (posix_spawnattr_setsigdefault(&attr, &defaults) != 0) return error.SpawnFailed;
     const none = std.posix.sigemptyset();
     if (posix_spawnattr_setsigmask(&attr, &none) != 0) return error.SpawnFailed;
@@ -152,6 +171,151 @@ fn spawnDarwin(spec: Spec) SpawnError!c.pid_t {
         @backingInt(c.E.NOENT) => error.NotFound,
         else => error.SpawnFailed,
     };
+}
+
+/// The exit code of a child that could not start its program.
+const child_failed_code = 127;
+
+fn spawnLinux(spec: Spec) SpawnError!c.pid_t {
+    const linux = std.os.linux;
+    var top: c.fd_t = 2;
+    for (spec.keep) |k| top = @max(top, @max(k.from, k.to));
+
+    // The child says what stopped it through a pipe that closes when its program starts: an end
+    // of the pipe with nothing written is a program that runs. Its writing end sits above every
+    // number the child copies a descriptor to.
+    var pipe: [2]c.fd_t = undefined;
+    if (c.pipe2(&pipe, .{ .CLOEXEC = true }) != 0) return error.SpawnFailed;
+    defer _ = c.close(pipe[0]);
+    const report = c.fcntl(pipe[1], c.F.DUPFD_CLOEXEC, top + 1 + @as(c.fd_t, @intCast(spec.keep.len)));
+    _ = c.close(pipe[1]);
+    if (report < 0) return error.SpawnFailed;
+
+    // No signal reaches the child while it still holds the helper's handlers, which write to
+    // the helper's own pipe: every one is held from before the fork until the child has put the
+    // defaults back.
+    const all = std.posix.sigfillset();
+    var before: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.SETMASK, &all, &before);
+    const parent = linux.getpid();
+    const pid = c.fork();
+    if (pid == 0) childLinux(spec, top, report, parent);
+    std.posix.sigprocmask(std.posix.SIG.SETMASK, &before, null);
+    _ = c.close(report);
+    if (pid < 0) return error.SpawnFailed;
+
+    var code: u32 = 0;
+    const said = readWhole(pipe[0], std.mem.asBytes(&code)) catch |err| switch (err) {
+        error.ReadFailed => {
+            // Whether the program runs is not known: it is ended rather than left running
+            // under a pid no caller holds.
+            _ = c.kill(pid, .KILL);
+            reapFailed(pid);
+            return error.SpawnFailed;
+        },
+    };
+    if (said == 0) return pid;
+    // The child ended without its program: it is reaped here, so no caller is handed its pid.
+    reapFailed(pid);
+    if (said != @sizeOf(u32)) return error.SpawnFailed;
+    return switch (@as(linux.E, @fromBackingInt(@intCast(code)))) {
+        .NOENT => error.NotFound,
+        else => error.SpawnFailed,
+    };
+}
+
+/// Reaps a child that never ran its program. A wait that fails leaves nothing more to do: the
+/// spawn already failed and says so.
+fn reapFailed(pid: c.pid_t) void {
+    _ = wait(pid) catch |err| switch (err) {
+        error.WaitFailed => {},
+    };
+}
+
+/// Reads until `buf` is full or the other end closed: the bytes read.
+fn readWhole(fd: c.fd_t, buf: []u8) error{ReadFailed}!usize {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const n = c.read(fd, buf[done..].ptr, buf.len - done);
+        if (n < 0) switch (c.errno(n)) {
+            .INTR => continue,
+            else => return error.ReadFailed,
+        };
+        if (n == 0) break;
+        done += @intCast(n);
+    }
+    return done;
+}
+
+/// Whether a raw system call of Linux succeeded.
+fn sysOk(rc: usize) bool {
+    return switch (std.os.linux.errno(rc)) {
+        .SUCCESS => true,
+        else => false,
+    };
+}
+
+/// The child's side of `spawnLinux`, from the fork to the program. It makes system calls and
+/// nothing else, no libc and no allocation: another thread of the helper may have held any lock
+/// when it forked. What fails is written to `report` as the system's error, and the child exits.
+fn childLinux(spec: Spec, top: c.fd_t, report: c.fd_t, parent: c.pid_t) noreturn {
+    const linux = std.os.linux;
+    // SIGTERM once the helper ends. A helper that ended before this call sends nothing: the
+    // child looks for it once, and ends itself.
+    const death = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.TERM), 0, 0, 0);
+    if (!sysOk(death)) childFailed(report, death);
+    if (linux.getppid() != parent) linux.exit_group(child_failed_code);
+
+    const default: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    for (reset_signals) |s| {
+        const rc = linux.sigaction(s, &default, null);
+        if (!sysOk(rc)) childFailed(report, rc);
+    }
+
+    // Every descriptor from 3 up closes when the program starts, `report` among them. A kept
+    // one is then copied to a temporary above every number in play, and from there to its
+    // target: a target that is another's source is never written before it is copied, and a
+    // copy `dup2` made stays open in the program.
+    const marked = linux.close_range(3, std.math.maxInt(c.fd_t), .{ .UNSHARE = false, .CLOEXEC = true });
+    if (!sysOk(marked)) childFailed(report, marked);
+    for (spec.keep, 0..) |k, i| {
+        const rc = linux.dup2(k.from, top + 1 + @as(c.fd_t, @intCast(i)));
+        if (!sysOk(rc)) childFailed(report, rc);
+    }
+    var std_kept = [3]bool{ false, false, false };
+    for (spec.keep, 0..) |k, i| {
+        const temp = top + 1 + @as(c.fd_t, @intCast(i));
+        if (k.to < 3) std_kept[@intCast(k.to)] = true;
+        const rc = linux.dup2(temp, k.to);
+        if (!sysOk(rc)) childFailed(report, rc);
+        _ = linux.close(temp);
+    }
+    for (std_kept, 0..) |kept, n| {
+        if (kept) continue;
+        const fd: c.fd_t = @intCast(n);
+        const opened = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = if (n == 0) .RDONLY else .WRONLY }, 0);
+        if (!sysOk(opened)) childFailed(report, opened);
+        const got: c.fd_t = @intCast(opened);
+        // A standard descriptor the helper had closed is the number the open took.
+        if (got == fd) continue;
+        const rc = linux.dup2(got, fd);
+        if (!sysOk(rc)) childFailed(report, rc);
+        _ = linux.close(got);
+    }
+
+    // The defaults are back: a signal held since the fork now does what the program expects.
+    const none = linux.sigemptyset();
+    const unblocked = linux.sigprocmask(linux.SIG.SETMASK, &none, null);
+    if (!sysOk(unblocked)) childFailed(report, unblocked);
+    childFailed(report, linux.execve(spec.path, spec.argv, spec.env));
+}
+
+/// Tells the parent which error of the system stopped the child, and ends the child.
+fn childFailed(report: c.fd_t, rc: usize) noreturn {
+    const linux = std.os.linux;
+    const code: u32 = @backingInt(linux.errno(rc));
+    _ = linux.write(report, std.mem.asBytes(&code), @sizeOf(u32));
+    linux.exit_group(child_failed_code);
 }
 
 /// Makes a write to a peer that went away fail rather than end the helper.
@@ -237,13 +401,7 @@ test "a child keeps no descriptor of the helper, gets a clean environment and st
     var gate: [2]c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), c.pipe(&gate));
     defer _ = c.close(gate[1]);
-    const pid = spawn(.{ .path = "/bin/sh", .argv = &argv, .env = &clean_env, .keep = &.{.{ .from = gate[0], .to = 0 }} }) catch |err| switch (err) {
-        error.Unsupported => {
-            try testing.expect(!is_darwin);
-            return;
-        },
-        error.SpawnFailed, error.NotFound, error.BadSpec => return err,
-    };
+    const pid = try spawn(.{ .path = "/bin/sh", .argv = &argv, .env = &clean_env, .keep = &.{.{ .from = gate[0], .to = 0 }} });
     _ = c.close(gate[0]);
     // The child is in the helper's process group: no `setsid`, no `setpgroup`.
     try testing.expectEqual(getpgrp(), getpgid(pid));
@@ -253,10 +411,6 @@ test "a child keeps no descriptor of the helper, gets a clean environment and st
 }
 
 test "a child that runs is not reaped, and one killed is reaped once" {
-    if (!is_darwin) {
-        try testing.expectError(error.Unsupported, spawn(.{ .path = "/bin/sleep", .argv = &[_:null]?[*:0]const u8{ "sleep", "30" }, .env = &clean_env }));
-        return;
-    }
     ignoreSigpipe();
     const pid = try spawn(.{ .path = "/bin/sleep", .argv = &[_:null]?[*:0]const u8{ "sleep", "30" }, .env = &clean_env });
     try testing.expectEqual(@as(?Exit, null), try reap(pid));
@@ -270,7 +424,6 @@ test "two descriptors onto one target are refused" {
 }
 
 test "descriptors kept at each other's numbers reach the child swapped, not clobbered" {
-    if (!is_darwin) return;
     var a: [2]c.fd_t = undefined;
     var b: [2]c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), c.pipe(&a));
@@ -294,4 +447,49 @@ test "a descriptor number too large for a temporary is refused, not overflowed" 
     const argv = [_:null]?[*:0]const u8{"true"};
     try testing.expectError(error.BadSpec, spawn(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env, .keep = &.{.{ .from = 0, .to = std.math.maxInt(c.fd_t) }} }));
     try testing.expectError(error.BadSpec, spawn(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env, .keep = &.{.{ .from = std.math.maxInt(c.fd_t) - 1, .to = 3 }} }));
+}
+
+test "a program that is not there is said not found" {
+    const argv = [_:null]?[*:0]const u8{"nothing"};
+    try testing.expectError(error.NotFound, spawn(.{ .path = "/nowhere-at-all/nothing", .argv = &argv, .env = &clean_env }));
+}
+
+test "a child ignores no signal the helper ignores, and holds none blocked" {
+    ignoreSigpipe();
+    // The shell sends itself SIGPIPE, which the helper ignores: it ends by it only when the
+    // signal has its default again and is not blocked.
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", "kill -PIPE $$" };
+    const pid = try spawn(.{ .path = "/bin/sh", .argv = &argv, .env = &clean_env });
+    try testing.expectEqual(Exit{ .signal = @backingInt(std.posix.SIG.PIPE) }, try wait(pid));
+}
+
+test "on Linux a child gets SIGTERM when the process that started it ends" {
+    if (!is_linux) return;
+    // A process in the middle starts `sleep` and is killed. The sleep holds the writing end of
+    // `alive`: its reading end closes only once the sleep itself has ended.
+    var alive: [2]c.fd_t = undefined;
+    var started: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&alive));
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&started));
+    defer _ = c.close(alive[0]);
+    defer _ = c.close(started[0]);
+    const middle = c.fork();
+    try testing.expect(middle >= 0);
+    if (middle == 0) {
+        const argv = [_:null]?[*:0]const u8{ "sleep", "30" };
+        _ = spawn(.{ .path = "/bin/sleep", .argv = &argv, .env = &clean_env, .keep = &.{.{ .from = alive[1], .to = 3 }} }) catch c._exit(1);
+        _ = c.close(alive[1]);
+        _ = c.write(started[1], "s", 1);
+        while (true) _ = pause();
+    }
+    _ = c.close(alive[1]);
+    _ = c.close(started[1]);
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), c.read(started[0], &b, 1));
+    try testing.expectEqual(@as(c_int, 0), c.kill(middle, .KILL));
+    try testing.expectEqual(Exit{ .signal = 9 }, try wait(middle));
+    // Well before its 30 seconds: the kernel ended the sleep with its parent.
+    var fds = [1]c.pollfd{.{ .fd = alive[0], .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), c.poll(&fds, 1, 5000));
+    try testing.expectEqual(@as(isize, 0), c.read(alive[0], &b, 1));
 }

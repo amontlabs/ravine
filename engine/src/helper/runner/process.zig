@@ -1,6 +1,6 @@
 //! What `ravine-helper` needs of its own process, whichever way it runs: where its program is, which
-//! libkrun it opens, a pipe that SIGTERM and SIGINT write to, and a pseudo-terminal for the
-//! guest's console.
+//! libkrun it opens (`libkrun.dylib` on a Mac, `libkrun.so` on Linux), a pipe that SIGTERM and
+//! SIGINT write to, and a pseudo-terminal for the guest's console.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -49,25 +49,69 @@ pub fn dirOf(path: []const u8) []const u8 {
     return path[0..slash];
 }
 
+/// The names libkrun's library has beside the program: on Linux the name a build links against,
+/// then the name the loader asks for.
+const libkrun_names: []const []const u8 = if (is_darwin) &.{"libkrun.dylib"} else &.{ "libkrun.so", "libkrun.so.1" };
+
+/// Where an install puts libkrun relative to the program's folder, after the folder itself:
+/// on Linux, the `lib` beside a `bin`. On a Mac the app bundle's `Frameworks` is `dlopen`'s to
+/// find (`libkrun_last`).
+const libkrun_beside: []const []const u8 = if (is_darwin) &.{"."} else &.{ ".", "../lib" };
+
+/// Where a Linux system keeps a library installed for every program: what `make install` and
+/// the distributions' packages use. A Mac has none: its libkrun is in the app.
+const libkrun_system: []const []const u8 = if (is_darwin) &.{} else &.{
+    "/usr/local/lib",
+    "/usr/local/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu",
+};
+
+/// What `dlopen` is given when no file was found: on a Mac the app bundle's layout, which it
+/// reads itself, and on Linux the library's name alone, which the loader looks for where the
+/// system is set up to keep libraries.
+const libkrun_last = if (is_darwin) "@executable_path/../Frameworks/libkrun.dylib" else "libkrun.so.1";
+
+/// Whether a library is at `path`: a file, or a link to one.
+fn libraryAt(path: [:0]const u8) bool {
+    const info = sys.stat(path) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
+    };
+    return switch (info.kind) {
+        .file, .symlink => true,
+        .directory, .socket, .other => false,
+    };
+}
+
 /// Where libkrun is, in the order the helper looks: the path given with `--libkrun`, else
-/// `$RAVINE_LIBKRUN` when set and not empty, else `libkrun.dylib` beside the program when there is
-/// one, else `@executable_path/../Frameworks/libkrun.dylib`, which `dlopen` reads from the app
-/// bundle's layout.
+/// `$RAVINE_LIBKRUN` when set and not empty, else the library beside the program when there is
+/// one (on Linux also in the `lib` beside the program's `bin`), else on Linux the one installed
+/// for the whole system, else what `dlopen` finds by itself (`libkrun_last`).
 pub fn libkrunPath(buf: *sys.PathBuf, given: ?[]const u8, env: ?[]const u8, exe: ?[]const u8) error{NameTooLong}![:0]const u8 {
+    return libkrunPathWith(buf, given, env, exe, libraryAt);
+}
+
+/// `libkrunPath`, asking `there` whether a library is at a path.
+fn libkrunPathWith(buf: *sys.PathBuf, given: ?[]const u8, env: ?[]const u8, exe: ?[]const u8, there: *const fn ([:0]const u8) bool) error{NameTooLong}![:0]const u8 {
     if (given) |g| return sys.pathZ(buf, "{s}", .{g});
     if (env) |e| {
         if (e.len > 0) return sys.pathZ(buf, "{s}", .{e});
     }
     if (exe) |p| {
-        const sibling = try sys.pathZ(buf, "{s}/libkrun.dylib", .{dirOf(p)});
-        if (sys.stat(sibling)) |info| switch (info.kind) {
-            .file, .symlink => return sibling,
-            .directory, .socket, .other => {},
-        } else |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
-        }
+        for (libkrun_beside) |folder| for (libkrun_names) |name| {
+            const candidate = if (std.mem.eql(u8, folder, "."))
+                try sys.pathZ(buf, "{s}/{s}", .{ dirOf(p), name })
+            else
+                try sys.pathZ(buf, "{s}/{s}/{s}", .{ dirOf(p), folder, name });
+            if (there(candidate)) return candidate;
+        };
     }
-    return sys.pathZ(buf, "@executable_path/../Frameworks/libkrun.dylib", .{});
+    for (libkrun_system) |folder| for (libkrun_names) |name| {
+        const candidate = try sys.pathZ(buf, "{s}/{s}", .{ folder, name });
+        if (there(candidate)) return candidate;
+    };
+    return sys.pathZ(buf, "{s}", .{libkrun_last});
 }
 
 /// A file the helper needs, found the way `libkrunPath` finds libkrun: given, else from the
@@ -135,26 +179,73 @@ pub const Pty = struct {
 
 const testing = std.testing;
 
-test "libkrun is the path given, else the environment's, else beside the program, else in the bundle" {
+fn noLibrary(_: [:0]const u8) bool {
+    return false;
+}
+
+test "libkrun is the path given, else the environment's, else beside the program, else what dlopen finds" {
     var buf: sys.PathBuf = undefined;
     try testing.expectEqualStrings("/a/libkrun.dylib", try libkrunPath(&buf, "/a/libkrun.dylib", "/e/k.dylib", "/x/ravine-helper"));
     try testing.expectEqualStrings("/e/k.dylib", try libkrunPath(&buf, null, "/e/k.dylib", "/x/ravine-helper"));
-    // A variable set to nothing counts as not set.
-    try testing.expectEqualStrings("@executable_path/../Frameworks/libkrun.dylib", try libkrunPath(&buf, null, "", "/nowhere-at-all/ravine-helper"));
-    try testing.expectEqualStrings("@executable_path/../Frameworks/libkrun.dylib", try libkrunPath(&buf, null, null, null));
-    // A real file beside the program is taken.
+    // A variable set to nothing counts as not set. With no library anywhere, `dlopen` is left
+    // to find it: in the app bundle on a Mac, by its name on Linux.
+    const last = if (is_darwin) "@executable_path/../Frameworks/libkrun.dylib" else "libkrun.so.1";
+    try testing.expectEqualStrings(last, try libkrunPathWith(&buf, null, "", "/nowhere-at-all/ravine-helper", noLibrary));
+    try testing.expectEqualStrings(last, try libkrunPathWith(&buf, null, null, null, noLibrary));
+    // A real file beside the program is taken, under each name the library has there.
     const dir = try @import("helper_daemon").lock.TestDir.make();
     defer dir.remove();
-    var lib_buf: sys.PathBuf = undefined;
-    const lib = try sys.pathZ(&lib_buf, "{s}/libkrun.dylib", .{dir.path()});
-    const fd = try sys.open(lib, .write_create);
-    sys.close(fd);
-    defer sys.unlink(lib) catch |err| switch (err) {
-        error.WriteFailed => {},
-    };
     var exe_buf: sys.PathBuf = undefined;
     const exe = try sys.pathZ(&exe_buf, "{s}/ravine-helper", .{dir.path()});
-    try testing.expectEqualStrings(lib, try libkrunPath(&buf, null, null, exe));
+    for (libkrun_names) |name| {
+        var lib_buf: sys.PathBuf = undefined;
+        const lib = try sys.pathZ(&lib_buf, "{s}/{s}", .{ dir.path(), name });
+        const fd = try sys.open(lib, .write_create);
+        sys.close(fd);
+        defer sys.unlink(lib) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        try testing.expectEqualStrings(lib, try libkrunPath(&buf, null, null, exe));
+    }
+}
+
+/// A system whose only libkrun is the one the test names.
+const OneLibrary = struct {
+    var at: []const u8 = "";
+
+    fn there(path: [:0]const u8) bool {
+        return std.mem.eql(u8, path, at);
+    }
+};
+
+test "on Linux libkrun is looked for in the lib beside the program's bin, then where the system keeps libraries" {
+    if (is_darwin) return;
+    var buf: sys.PathBuf = undefined;
+    const exe = "/opt/ravine/bin/ravine-helper";
+    for ([_][]const u8{
+        "/opt/ravine/bin/libkrun.so",
+        "/opt/ravine/bin/libkrun.so.1",
+        "/opt/ravine/bin/../lib/libkrun.so",
+        "/opt/ravine/bin/../lib/libkrun.so.1",
+        "/usr/local/lib/libkrun.so",
+        "/usr/local/lib64/libkrun.so.1",
+        "/usr/lib/libkrun.so",
+        "/usr/lib64/libkrun.so.1",
+        "/usr/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu/libkrun.so.1",
+    }) |path| {
+        OneLibrary.at = path;
+        try testing.expectEqualStrings(path, try libkrunPathWith(&buf, null, null, exe, OneLibrary.there));
+    }
+    // The one beside the program comes before the system's, and the name a build links against
+    // before the loader's.
+    try testing.expectEqualStrings("/opt/ravine/bin/libkrun.so", try libkrunPathWith(&buf, null, null, exe, struct {
+        fn all(_: [:0]const u8) bool {
+            return true;
+        }
+    }.all));
+    // A program whose path is not known still finds the system's.
+    OneLibrary.at = "/usr/lib/libkrun.so.1";
+    try testing.expectEqualStrings("/usr/lib/libkrun.so.1", try libkrunPathWith(&buf, null, null, null, OneLibrary.there));
 }
 
 test "an asset is given, else from the environment, else beside the program" {

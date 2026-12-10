@@ -16,7 +16,9 @@
 //! - `run` (`helper_runner.managed`): a computer's helper as the engine starts it.
 //!
 //! libkrun is `--libkrun`, else `$RAVINE_LIBKRUN`, else `libkrun.dylib` beside the program, else
-//! `@executable_path/../Frameworks/libkrun.dylib`. For `run`, the kernel is `--kernel`, else
+//! `@executable_path/../Frameworks/libkrun.dylib`; on Linux it is `libkrun.so` beside the
+//! program, in the `lib` beside its `bin`, or where the system keeps libraries
+//! (`helper_runner.process.libkrunPath`). For `run`, the kernel is `--kernel`, else
 //! `$RAVINE_KERNEL`, else `../Resources/Image` from the program's directory, and gvproxy is
 //! `--gvproxy`, else `$RAVINE_GVPROXY`, else `gvproxy` beside the program.
 //!
