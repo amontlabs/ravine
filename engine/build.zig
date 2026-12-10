@@ -41,6 +41,11 @@ const modules = [_]Mod{
     .{ .name = "helper_daemon", .root = "src/helper/daemon/daemon.zig", .imports = &.{"io"}, .tiny = false, .step = "test-helper-daemon", .about = "The helper: lease, lock, launchd job, gvproxy, report rings, console, sign-in ports and secrets" },
     .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-matcher", .about = "The report-to-fact matcher: the audit's synthetic runs and the trial MatcherRing's cases" },
     .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .tiny = false, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
+    // Recipes (`made-from-a-recipe`): a recipe's TOML read strictly, its preflight plan, the flake,
+    // lock and build script Nix builds it from, the registry of recipes, and the disk kept for
+    // each: built once in a computer of its own, checked as ext4 with the storage's reader, and
+    // copied for every computer made from it. It never touches the core's limits.
+    .{ .name = "recipes", .root = "src/recipes/recipes.zig", .imports = &.{ "io", "helper_daemon", "storage" }, .tiny = false, .step = "test-recipes", .about = "Recipes: the TOML a recipe is written in and its fuzz target, the preflight plan and its refusals, the Nix flake, lock and build script, the registry on a simulated machine stopped at every call, and a disk built in a stand-in computer, checked, kept and copied for two computers" },
     // The drivers: the local one, the mock of the tests, and the helper driver, which carries
     // effects out with the helpers, their storage, the SSH entries and the sign-in's opener.
     .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
