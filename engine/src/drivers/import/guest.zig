@@ -651,8 +651,14 @@ pub const SshGuest = struct {
     fn start(g: *const SshGuest, gpa: std.mem.Allocator, step: Step, args: []const []const u8) StartError!Process {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
+        return g.run(gpa, try commandLine(arena_state.allocator(), scriptOf(step), args));
+    }
+
+    /// Starts ssh running `command` in the computer, in the session `argv` describes.
+    pub fn run(g: *const SshGuest, gpa: std.mem.Allocator, command: []const u8) StartError!Process {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const command = try commandLine(arena, scriptOf(step), args);
         const list = g.argv(arena, command) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadArgument => return error.BadArgument,

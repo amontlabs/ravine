@@ -127,6 +127,9 @@ pub const Config = struct {
     import_guest: ?import.Guest = null,
     /// Whose global Git excludes an import's walk reads: the user's own in the engine.
     import_excludes_home: import.ExcludesHome = .process,
+    /// How long an import waits for its computer to answer on SSH before it sends anything: a
+    /// start is done once the helper booted, and sshd inside comes up seconds later.
+    import_ssh_wait_ms: u32 = 120_000,
 };
 
 pub const workers_max = 8;
@@ -925,6 +928,42 @@ pub const HelperDriver = struct {
         };
     }
 
+    /// Waits until the computer answers on SSH, at most `import_ssh_wait_ms`: a copy-in follows
+    /// its computer's start, which is done once the helper booted, before sshd inside listens.
+    /// Each try is one session that runs nothing; one that fails is tried again a second later.
+    /// Past the bound the import goes on, and its stage says what came of it.
+    fn waitSsh(self: *HelperDriver, g: *const import.SshGuest) Stopping!void {
+        const started = sys.tryAwakeNs() catch return;
+        const bound = @as(u64, self.config.import_ssh_wait_ms) * std.time.ns_per_ms;
+        while (true) {
+            if (try self.sshAnswers(g)) return;
+            const now = sys.tryAwakeNs() catch return;
+            if (now -| started > bound) return;
+            var waited: u32 = 0;
+            while (waited < 1_000) : (waited += self.config.poll_ms) {
+                if (self.stopped()) return error.Stopping;
+                sys.sleepMs(self.config.poll_ms);
+            }
+        }
+    }
+
+    /// Whether one session into the computer ends well. One that cannot be started answers yes:
+    /// the import's own session meets the same cause and reports it.
+    fn sshAnswers(self: *HelperDriver, g: *const import.SshGuest) Stopping!bool {
+        const proc = g.run(self.gpa, "exit 0") catch |err| switch (err) {
+            error.SpawnFailed, error.OutOfMemory, error.BadArgument => return true,
+        };
+        var session = import.guest.Session.begin(proc, &self.stopping, .{ .first_ms = 20_000, .total_ms = 30_000 });
+        const ended = session.finish() catch |err| switch (err) {
+            error.Stopping => return error.Stopping,
+            error.TimedOut, error.WaitFailed => return false,
+        };
+        return switch (ended.exit) {
+            .code => |code| code == 0,
+            .signal => false,
+        };
+    }
+
     /// Copies the file or folder `e` names from the Mac into its computer (`import.run`), over
     /// the computer's SSH, and keeps what was sent in `job.summary`. The journal is the
     /// computer's `imports/` folder; the key is the effect, its operation and the engine's
@@ -946,6 +985,10 @@ pub const HelperDriver = struct {
             .user = self.config.ssh_user,
             .home = sys.getenv("HOME"),
         } };
+        switch (guest) {
+            .ssh => |*g| try self.waitSsh(g),
+            .local, .remote => {},
+        }
         const ctx: import.Context = .{
             .spec = .{
                 .source = e.spec.source.slice(),
