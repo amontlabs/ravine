@@ -1,0 +1,322 @@
+//! What the import's tests share: a temporary directory of their own, and programs of the system
+//! (tar, git, sh) run with their output read.
+
+const std = @import("std");
+const io = @import("io");
+const guest = @import("guest.zig");
+
+const c = std.c;
+const sys = io.sys;
+const testing = std.testing;
+
+/// A directory a test makes and removes, with every path it hands out kept until then.
+pub const Tmp = struct {
+    arena: std.heap.ArenaAllocator,
+    root: []const u8,
+
+    pub fn make() !Tmp {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        errdefer arena.deinit();
+        var rnd: [8]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        const base = sys.getenv("ATELIER_TMP") orelse sys.getenv("TMPDIR") orelse "/tmp";
+        const root = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/imp-{x}", .{ std.mem.trimEnd(u8, base, "/"), std.mem.readInt(u64, &rnd, .little) }, 0);
+        try sys.mkdirExclusive(root);
+        return .{ .arena = arena, .root = root };
+    }
+
+    pub fn remove(t: *Tmp) void {
+        // Folders a test made unreadable are opened again first, so that all of it goes.
+        if (run(testing.allocator, &.{ "/bin/chmod", "-R", "u+rwx", t.root }, "", null)) |r| testing.allocator.free(r.out) else |_| {}
+        if (run(testing.allocator, &.{ "/bin/rm", "-rf", t.root }, "", null)) |r| testing.allocator.free(r.out) else |_| {}
+        t.arena.deinit();
+    }
+
+    /// The path of `rel` under the directory, ended by a zero byte.
+    pub fn path(t: *Tmp, rel: []const u8) ![:0]const u8 {
+        if (rel.len == 0) return try t.arena.allocator().dupeSentinel(u8, t.root, 0);
+        return std.fmt.allocPrintSentinel(t.arena.allocator(), "{s}/{s}", .{ t.root, rel }, 0);
+    }
+
+    pub fn join(t: *Tmp, a: []const u8, b: []const u8) ![:0]const u8 {
+        return std.fmt.allocPrintSentinel(t.arena.allocator(), "{s}/{s}/{s}", .{ t.root, a, b }, 0);
+    }
+
+    pub fn mkdir(t: *Tmp, rel: []const u8) ![:0]const u8 {
+        const p = try t.path(rel);
+        if (c.mkdir(p.ptr, 0o755) != 0) return error.MkdirFailed;
+        return p;
+    }
+
+    pub fn writeFile(t: *Tmp, rel: []const u8, bytes: []const u8) ![:0]const u8 {
+        const p = try t.path(rel);
+        const fd = c.open(p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c.mode_t, 0o644));
+        if (fd < 0) return error.OpenFailed;
+        defer sys.close(fd);
+        try sys.writeAll(fd, bytes);
+        return p;
+    }
+
+    pub fn readFile(t: *Tmp, gpa: std.mem.Allocator, dir: []const u8, rel: []const u8) ![]u8 {
+        const p = try t.join(dir, rel);
+        return sys.readFileAlloc(gpa, p, 1 << 30);
+    }
+
+    pub fn readLink(t: *Tmp, buf: []u8, dir: []const u8, rel: []const u8) ![]const u8 {
+        const p = try t.join(dir, rel);
+        const n = c.readlink(p.ptr, buf.ptr, buf.len);
+        if (n < 0) return error.NotALink;
+        return buf[0..@intCast(n)];
+    }
+
+    pub fn lstat(t: *Tmp, dir: []const u8, rel: []const u8) !sys.Info {
+        return sys.stat(try t.join(dir, rel));
+    }
+};
+
+pub fn lexists(p: []const u8) bool {
+    var buf: sys.PathBuf = undefined;
+    const z = sys.pathZ(&buf, "{s}", .{p}) catch return false;
+    _ = sys.stat(z) catch return false;
+    return true;
+}
+
+pub fn symlink(text: []const u8, at: []const u8) !void {
+    var tb: sys.PathBuf = undefined;
+    var ab: sys.PathBuf = undefined;
+    if (c.symlink((try sys.pathZ(&tb, "{s}", .{text})).ptr, (try sys.pathZ(&ab, "{s}", .{at})).ptr) != 0) return error.SymlinkFailed;
+}
+
+pub fn rename(from: []const u8, to: []const u8) !void {
+    var fb: sys.PathBuf = undefined;
+    var tb: sys.PathBuf = undefined;
+    try sys.rename(try sys.pathZ(&fb, "{s}", .{from}), try sys.pathZ(&tb, "{s}", .{to}));
+}
+
+pub const Ran = struct { code: u8, out: []u8 };
+
+/// Runs `argv` (a full path first, or a name found in `/usr/bin` or `/bin`) with `input` on its
+/// standard input; its exit code and all it printed. `home` is its `HOME`.
+pub fn run(gpa: std.mem.Allocator, argv: []const []const u8, input: []const u8, home: ?[]const u8) !Ran {
+    var path_buf: sys.PathBuf = undefined;
+    const exe: [:0]const u8 = if (argv[0][0] == '/') try sys.pathZ(&path_buf, "{s}", .{argv[0]}) else blk: {
+        for ([_][]const u8{ "/usr/bin", "/bin" }) |dir| {
+            const p = try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, argv[0] });
+            if (lexists(p)) break :blk p;
+        }
+        return error.NotFound;
+    };
+    var home_buf: [1100]u8 = undefined;
+    const home_env = try std.fmt.bufPrint(&home_buf, "HOME={s}", .{home orelse "/nonexistent"});
+    const env = [_][]const u8{ "PATH=/usr/bin:/bin", "LANG=C", home_env };
+    return runEnv(gpa, exe, argv, input, &env);
+}
+
+/// `run`, `exe` given whole, with the environment `env`.
+pub fn runEnv(gpa: std.mem.Allocator, exe: [:0]const u8, argv: []const []const u8, input: []const u8, env: []const []const u8) !Ran {
+    var proc = try guest.Process.start(gpa, exe, argv, env);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    // The input written and all of the output read, together, so neither side waits on the other.
+    var done: usize = 0;
+    if (input.len == 0) proc.closeInput();
+    var buf: [65536]u8 = undefined;
+    while (proc.output) |fd| {
+        var fds = [2]io.socket.PollFd{
+            .{ .fd = fd, .events = io.socket.poll_in, .revents = 0 },
+            .{ .fd = proc.input orelse -1, .events = io.socket.poll_out, .revents = 0 },
+        };
+        _ = try io.socket.pollMany(fds[0..if (proc.input == null) 1 else 2], 1000);
+        if (proc.input) |in_fd| if (fds[1].revents != 0) {
+            const flags: u32 = if (@import("builtin").os.tag == .linux) std.os.linux.MSG.NOSIGNAL else 0;
+            const n = c.send(in_fd, input[done..].ptr, input.len - done, flags);
+            if (n > 0) done += @intCast(n);
+            if (n < 0 and c.errno(n) != .AGAIN) done = input.len;
+            if (done == input.len) proc.closeInput();
+        };
+        if (fds[0].revents == 0) continue;
+        const n = c.read(fd, &buf, buf.len);
+        if (n < 0) switch (c.errno(n)) {
+            .AGAIN, .INTR => continue,
+            else => return error.ReadFailed,
+        };
+        if (n == 0) break;
+        try out.appendSlice(gpa, buf[0..@intCast(n)]);
+    }
+    const exit = try proc.wait();
+    return .{ .code = switch (exit) {
+        .code => |code| code,
+        .signal => 128,
+    }, .out = try out.toOwnedSlice(gpa) };
+}
+
+/// Runs `argv` and fails unless it exits 0.
+pub fn expectRun(argv: []const []const u8) !void {
+    const r = try run(testing.allocator, argv, "", null);
+    defer testing.allocator.free(r.out);
+    if (r.code != 0) {
+        std.debug.print("{s} exited {d}: {s}\n", .{ argv[0], r.code, r.out });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// `s` written `n` times, known at compile time.
+pub fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    const out = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var o: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(o[i * s.len ..][0..s.len], s);
+        break :blk o;
+    };
+    return &out;
+}
+
+/// Whether the volume of `p` tells names apart only by case.
+pub fn caseInsensitive(p: []const u8) !bool {
+    var buf: sys.PathBuf = undefined;
+    const fd = try sys.openDir(try sys.pathZ(&buf, "{s}", .{p}));
+    defer sys.close(fd);
+    return @import("walk.zig").caseInsensitive(fd);
+}
+
+/// The Linux machine the guest tests also run against, when `RAVINE_IMPORT_LINUX_HOST` names one.
+pub fn linuxHost() ?[]const u8 {
+    const h = sys.getenv("RAVINE_IMPORT_LINUX_HOST") orelse return null;
+    return if (h.len == 0) null else h;
+}
+
+/// A guest home the scripts run in: on this machine, or on the Linux machine.
+pub const GuestBox = struct {
+    arena: std.heap.ArenaAllocator,
+    tmp: ?Tmp,
+    home: []const u8,
+    guest: guest.Guest,
+
+    pub const LocalOptions = struct { portable: bool = sys.is_darwin };
+
+    pub fn local(opts: LocalOptions) !GuestBox {
+        var tmp = try Tmp.make();
+        errdefer tmp.remove();
+        const home = try tmp.mkdir("home");
+        return .{ .arena = .init(testing.allocator), .tmp = tmp, .home = home, .guest = .{ .local = .{ .home = home, .portable = opts.portable } } };
+    }
+
+    pub fn remote(host: []const u8) !GuestBox {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var g: guest.RemoteGuest = .{ .host = try a.dupe(u8, host), .home = "", .local_home = sys.getenv("HOME"), .auth_sock = sys.getenv("SSH_AUTH_SOCK") };
+        const made = try runEnv(testing.allocator, "/usr/bin/ssh", try g.argv(a, "mktemp -d /tmp/ravine-import-XXXXXX"), "", try g.env(a));
+        defer testing.allocator.free(made.out);
+        if (made.code != 0) {
+            std.debug.print("mktemp on {s} exited {d}: {s}\n", .{ host, made.code, made.out });
+            return error.NoLinuxHost;
+        }
+        g.home = try a.dupe(u8, std.mem.trimEnd(u8, made.out, "\n"));
+        return .{ .arena = arena, .tmp = null, .home = g.home, .guest = .{ .remote = g } };
+    }
+
+    pub fn deinit(b: *GuestBox) void {
+        if (b.tmp) |*t| t.remove() else {
+            if (b.sh("cd / && rm -rf \"$HOME\"")) |r| testing.allocator.free(r.out) else |_| {}
+        }
+        b.arena.deinit();
+    }
+
+    pub const Answer = struct {
+        code: u8,
+        buf: [guest.answer_max]u8 = undefined,
+        len: usize = 0,
+
+        pub fn answer(a: *const Answer) []const u8 {
+            return a.buf[0..a.len];
+        }
+    };
+
+    /// Runs the script of `which` with `args`, `archive` on its input.
+    pub fn step(b: *GuestBox, which: guest.Step, args: []const []const u8, archive: []const u8) !Answer {
+        var stop: std.atomic.Value(bool) = .init(false);
+        var s = guest.Session.begin(try b.guest.start(testing.allocator, which, args), &stop, .{});
+        s.writeAll(archive) catch |err| switch (err) {
+            // A script that ended before it read its input.
+            error.WriteFailed => try testing.expectEqual(guest.Session.Failure.closed, s.failure.?),
+        };
+        const ended = try s.finish();
+        var out: Answer = .{ .code = switch (ended.exit) {
+            .code => |code| code,
+            .signal => 128,
+        } };
+        @memcpy(out.buf[0..ended.answer.len], ended.answer);
+        out.len = ended.answer.len;
+        return out;
+    }
+
+    /// Runs `cmd` in the guest's shell, in its home.
+    pub fn sh(b: *GuestBox, cmd: []const u8) !Ran {
+        const a = b.arena.allocator();
+        const line = try std.fmt.allocPrint(a, "cd \"$HOME\" && {s}", .{cmd});
+        switch (b.guest) {
+            .local => return run(testing.allocator, &.{ "/bin/sh", "-c", line }, "", b.home),
+            .remote => |*g| {
+                var full: std.Io.Writer.Allocating = .init(a);
+                try full.writer.writeAll("HOME=");
+                try guest.quote(&full.writer, b.home);
+                try full.writer.writeAll(" sh -c ");
+                try guest.quote(&full.writer, line);
+                return runEnv(testing.allocator, "/usr/bin/ssh", try g.argv(a, full.written()), "", try g.env(a));
+            },
+            .ssh => return error.TestUnexpectedResult,
+        }
+    }
+
+    pub fn shOk(b: *GuestBox, cmd: []const u8) !void {
+        const r = try b.sh(cmd);
+        defer testing.allocator.free(r.out);
+        if (r.code != 0) {
+            std.debug.print("{s} exited {d}: {s}\n", .{ cmd, r.code, r.out });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    /// Whether `rel`, under the guest's home, is there, of any kind.
+    pub fn exists(b: *GuestBox, rel: []const u8) !bool {
+        var w: std.Io.Writer.Allocating = .init(b.arena.allocator());
+        try w.writer.writeAll("[ -e ");
+        try guest.quote(&w.writer, rel);
+        try w.writer.writeAll(" ] || [ -L ");
+        try guest.quote(&w.writer, rel);
+        try w.writer.writeAll(" ]");
+        const r = try b.sh(w.written());
+        defer testing.allocator.free(r.out);
+        return r.code == 0;
+    }
+
+    /// What the file `rel` under the guest's home holds.
+    pub fn read(b: *GuestBox, gpa: std.mem.Allocator, rel: []const u8) ![]u8 {
+        var w: std.Io.Writer.Allocating = .init(b.arena.allocator());
+        try w.writer.writeAll("cat ");
+        try guest.quote(&w.writer, rel);
+        const r = try b.sh(w.written());
+        if (r.code != 0) {
+            gpa.free(r.out);
+            return error.TestUnexpectedResult;
+        }
+        return r.out;
+    }
+};
+
+/// Runs `f` against a guest on this machine, then against the Linux machine when there is one.
+pub fn eachGuest(f: *const fn (*GuestBox) anyerror!void) !void {
+    {
+        var b = try GuestBox.local(.{});
+        defer b.deinit();
+        try f(&b);
+    }
+    const host = linuxHost() orelse {
+        std.debug.print("skipped: no Linux host\n", .{});
+        return;
+    };
+    var b = try GuestBox.remote(host);
+    defer b.deinit();
+    try f(&b);
+}
