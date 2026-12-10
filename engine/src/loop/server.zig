@@ -59,11 +59,12 @@ pub const PeerAuth = struct {
         return socket.peerIs(fd, self.expected_uid orelse ops.geteuid());
     }
 
-    /// The audit token of the peer of `fd`, read now from the kernel. Off a Mac the kernel gives
-    /// none: every peer has the same empty token there, and the nonce alone binds a message to
-    /// the connection that was welcomed. On a Mac, a token the kernel does not give is none.
+    /// The token of the peer of `fd`, read now from the kernel: a Mac's audit token, or what
+    /// Linux says of the peer's process (`io.peer_auth`). A token the kernel does not give is
+    /// none. On a system whose kernel has none to give, every peer has the same empty token,
+    /// and the nonce alone binds a message to the connection that was welcomed.
     pub fn token(self: PeerAuth, fd: sys.Fd) ?io.peer_auth.AuditToken {
-        var t: io.peer_auth.AuditToken = if (comptime sys.is_darwin)
+        var t: io.peer_auth.AuditToken = if (comptime io.peer_auth.kernel_gives_tokens)
             io.peer_auth.peerToken(fd) orelse return null
         else
             @splat(0);

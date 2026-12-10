@@ -302,7 +302,8 @@ fn registerAsChild(probe: []const u8, path: []const u8, buf: *socket.FrameBuf, i
 }
 
 test "on a Mac, a nonce the engine welcomed another real process with is refused, and taken from that process" {
-    if (!sys.is_darwin) return error.SkipZigTest;
+    // On Linux too, whose kernel names each peer's process.
+    if (!io.peer_auth.kernel_gives_tokens) return error.SkipZigTest;
     var tmp = try support.TmpDir.make("auth-real-peer");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};

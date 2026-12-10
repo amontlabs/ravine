@@ -2453,8 +2453,8 @@ fn rulesWithoutPlant(report: *const Report) usize {
 const skips_on_purpose = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "test/record_version_test.zig", .reason = "writes the fixture of an old record only when RAVINE_WRITE_RECORD_FIXTURE names where" },
     .{ .path = "src/io/macos.zig", .reason = "opens Security and CoreFoundation, which only a Mac has" },
-    .{ .path = "test/auth_hostile.zig", .reason = "starts a second real process whose audit token only a Mac's kernel gives: skipped off a Mac only" },
-    .{ .path = "src/io/peer_auth.zig", .reason = "reads a peer's audit token and code signature, which only a Mac gives: skipped off a Mac only, and a failure on one" },
+    .{ .path = "test/auth_hostile.zig", .reason = "starts a second real process whose token only a Mac's kernel and Linux's give: skipped on any other system only" },
+    .{ .path = "src/io/peer_auth.zig", .reason = "reads a peer's audit token and code signature, which only a Mac gives, and a peer's process from /proc, which only Linux has: each skipped off its own system only, and a failure on it" },
     .{ .path = "src/drivers/helper_test.zig", .reason = "launches a helper and launchctl with posix_spawn, which the helper runs only on a Mac: skipped off a Mac only" },
 };
 
