@@ -66,3 +66,11 @@ right, in 0.06 ms per request at the median.
     opaque SQL-executing functions (`query_to_xml*`, `ts_stat`, `ts_rewrite`, `tablefunc`, `dblink*`,
     `pg_background_*`, `pg_cron`), and recursively classify SQL-standard `BEGIN ATOMIC` routine
     bodies (which `iron-proxy` `v0.62.0` missed).
+
+## All-calls rule and unlinking from control-plane TLS (10 December 2026)
+
+An agent's part, 10 December 2026 (from polarzero's review and design check).
+
+- Replaced the old dependency on `control-plane-hosts-read` (and transitively `registry-traffic-read`) with the settled ground decisions `ending-the-encrypted-connection-v3`, `grammars-in-core-vocabularies-in-extensions`, and `which-rule-wins`. `destructive-calls-held` still depends on `control-plane-hosts-read` directly, and `minimum-package-age` still depends on `registry-traffic-read` directly.
+- Modeled "All calls" on a host or Mac service as one allow rule naming only the host — mirroring open vs limited one level down with no new mode. Under an allowlist preset (such as Local Model), unlisted or unreadable operations are denied by default; under a guard rule set (such as destructive calls held), the set carries an explicit rule holding any request outside its listed operations. Dropped the duplicate `secret-limits` sentence (already covered by `secret-limits`).
+- polarzero confirmed taking `operation-of-a-request` with this revised text on 10 December 2026.

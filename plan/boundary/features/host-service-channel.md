@@ -31,3 +31,11 @@ The options:
 
 Recommended: build the generic host-service channel and keep all vendor routes, allowlists and
 reading maps in declarative presets and extensions.
+
+## Design notes before build (10 December 2026)
+
+An agent's part, 10 December 2026.
+
+- **All-calls option:** Allowing every call on a granted host-service channel is one allow rule naming only that channel/host (`operation-of-a-request`), with a clear worst-case warning that the computer can ask the local service to do anything it supports (including forwarding data on, e.g. `*-cloud` models). All structural channel protections remain mandatory regardless of rules: explicit per-computer/per-port grant, off by default, never inherited by forks, boundary-fixed loopback destination, pinned `Host`, stripped `Origin`, refusal of `CONNECT`/absolute-form targets/ambiguous length framing, and outside fact recording.
+- **Why `Origin` is stripped:** Stated at its true size: a header written inside the computer is a claim, so it never acts as an identity on your Mac. Both `Host` pinning and `Origin` stripping are recorded (`no-silent-change-to-traffic`).
+- **Build-time decisions to settle before/during implementation:** whether WebSocket upgrades are permitted on a host-service channel under an All-calls rule, and whether a "yes" to a held unlisted call can be saved as lasting.

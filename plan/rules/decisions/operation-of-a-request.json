@@ -1,8 +1,10 @@
 {
   "asks": "How does a rule tell what a request to an API does?",
-  "answer": "By the operation, not by the method. A set of rules for a host lists the operations of its API, and the boundary reads which one a request runs: the method and path of a REST call, each root field of the GraphQL operation that runs, the AWS action from its header, form body or path, the tool and arguments of an MCP call, the ref updates of a Git push, and the statements of SQL sent inside a request. A request to such a host whose operation the boundary cannot read is held: a body it cannot parse, a GraphQL query sent only as a hash, or an operation the set does not list. On these hosts, a secret limited to reading (`secret-limits`) goes out only with the operations the set lists as reads.",
+  "answer": "By the operation, not by the method. For each kind of API it knows, the boundary reads which operation a request runs: the method and path of a REST call, each root field of the GraphQL operation that runs, the AWS action from its header, form body or path, the tool and arguments of an MCP call, the ref updates of a Git push, and the statements of SQL sent inside a request. A rule names a host alone, or a host and operations on it. A rule that names only the host covers every request to it, so allowing every call to a host is one rule. What the boundary could not read of a request is not known, and what is not known never lets more through: a rule that allows by operation matches only what was read, and a rule that holds or denies by operation matches unless what was read rules it out. So a request no rule allows is denied, as everywhere (`deny-beats-hold-beats-allow`). A set of rules that must not let an unknown call pass carries one rule with its own list: hold every request to the host that is none of the operations it lists. That holds a body the boundary cannot parse, a GraphQL query sent only as a hash, and an operation not on the list.",
   "needs": [
-    "control-plane-hosts-read",
+    "ending-the-encrypted-connection-v3",
+    "grammars-in-core-vocabularies-in-extensions",
+    "which-rule-wins",
     "rule-carries-its-data",
     "rules-are-data"
   ]
