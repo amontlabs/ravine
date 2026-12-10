@@ -4,6 +4,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defaultFilmsDir, FilmError, filmFileFor, filmFiles, filmIds, readFilm, writeFilms } from './films.mjs';
+import { JSDOM } from 'jsdom';
 import { made, VENDOR } from './films-test-support.mjs';
 
 const files = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name).slice(dir.length + 1)).sort();
@@ -22,6 +23,19 @@ test('writes each film\'s page, its explainer and the clips its voice names, and
     ].sort());
     const page = readFileSync(join(out, 'films', 'tiny', 'index.html'), 'utf8');
     assert.match(page, /<title>A &lt;tiny&gt; film<\/title>/);
+    // The head every page of the site has: description from the film's line, canonical address, share tags, icons.
+    const head = new JSDOM(page).window.document.head;
+    const meta = (selector) => head.querySelector(selector)?.getAttribute('content');
+    assert.equal(meta('meta[name="description"]'), 'Line.');
+    assert.equal(meta('meta[property="og:description"]'), 'Line.');
+    assert.equal(meta('meta[property="og:title"]'), 'A <tiny> film');
+    assert.equal(meta('meta[property="og:url"]'), 'https://ravine.sh/films/tiny/');
+    assert.equal(head.querySelector('link[rel="canonical"]').getAttribute('href'), 'https://ravine.sh/films/tiny/');
+    assert.equal(meta('meta[property="og:site_name"]'), 'Ravine');
+    assert.deepEqual(['og:image', 'og:image:width', 'og:image:height', 'og:image:alt'].map((name) => meta(`meta[property="${name}"]`)), ['https://ravine.sh/og.png', '1200', '630', 'Ravine: Computers for agents, built on deterministic primitives.']);
+    assert.equal(meta('meta[name="twitter:card"]'), 'summary_large_image');
+    assert.equal(meta('meta[name="theme-color"]'), '#f5f5f3');
+    assert.deepEqual([...head.querySelectorAll('link[rel~="icon"], link[rel="apple-touch-icon"]')].map((link) => link.getAttribute('href')), ['/favicon.ico', '/favicon.svg', '/apple-touch-icon.png']);
     // The film alone: no title or line above it, no parts, no answers, no page.js.
     for (const gone of ['class="head"', 'class="parts"', 'class="send"', 'Copy my answers', 'window.FILM =', 'page.js', '<!--TITLE', '<!--LINE']) assert.ok(!page.includes(gone), gone);
     for (const kept of ['id="stage"', 'class="bigplay"', 'class="subtitle"', '<nav>', 'id="errors"']) assert.ok(page.includes(kept), kept);
@@ -288,6 +302,26 @@ test('the fixed list of shared files is what a film\'s page and the player\'s st
     const css = readFileSync(join(defaultFilmsDir(), 'kit', 'kit', 'player.css'), 'utf8');
     for (const m of css.matchAll(/url\("([^"]+)"\)/g)) asked.add(new URL(m[1], 'http://site/films/player/player.css').pathname);
     assert.deepEqual([...asked].sort(), shared);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a title and line with quotes and markup stay inside the attributes of the film page\'s head', () => {
+  const { root, films, put } = made();
+  try {
+    const nasty = '"><script>alert(1)</script> & \'x\'';
+    put('tiny/film.json', JSON.stringify({ id: 'tiny', kind: 'teaches', title: nasty, line: nasty, shows: ['core'] }));
+    const page = filmFiles(films).files.get('tiny/index.html').text;
+    const head = new JSDOM(page).window.document.head;
+    assert.equal(head.querySelectorAll('script:not([src])').length, 0, 'nothing broke out of an attribute');
+    for (const selector of ['meta[name="description"]', 'meta[property="og:description"]', 'meta[property="og:title"]', 'meta[property="og:image:alt"]']) assert.ok(head.querySelector(selector), selector);
+    assert.equal(head.querySelector('meta[name="description"]').getAttribute('content'), nasty);
+    assert.equal(head.querySelector('meta[property="og:title"]').getAttribute('content'), nasty);
+    // A film.json with no line describes the page by its title.
+    put('tiny/film.json', JSON.stringify({ id: 'tiny', kind: 'teaches', title: 'Only a title', shows: ['core'] }));
+    const bare = new JSDOM(filmFiles(films).files.get('tiny/index.html').text).window.document.head;
+    assert.equal(bare.querySelector('meta[name="description"]').getAttribute('content'), 'Only a title');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -154,6 +154,8 @@ export function readFilm(filmsDir, id) {
   if (film.value?.id !== id) throw problem(`${shown}/film.json`, 'id', `is ${JSON.stringify(film.value?.id)}, not the folder's name`, `set "id": "${id}"`);
   const title = film.value.title;
   if (typeof title !== 'string' || !title.trim()) throw problem(`${shown}/film.json`, 'title', 'is missing', "give the film's title, the script's title");
+  // The script's answer line, which the review page shows under the title: the description of the film's page.
+  const line = typeof film.value.line === 'string' ? film.value.line.replace(/\s+/g, ' ').trim() : '';
   const explainer = requiredFile(filmsDir, `${id}/explainer.js`, 'write the film as films/README.md says');
 
   const voice = readJson(filmsDir, `${id}/voice.json`);
@@ -197,7 +199,7 @@ export function readFilm(filmsDir, id) {
     return { ...v, scenes };
   });
   if (!voices.some((v) => v.scenes.some((scene) => scene.sentences.length))) throw problem(`${shown}/voice.json`, 'voices', 'holds no sentence', `run tools/voice.py ${id} from films/`);
-  return { id, title, explainer, voice: { ...data, voices }, clips: new Map([...clips].sort(([a], [b]) => (a < b ? -1 : 1))) };
+  return { id, title, line, explainer, voice: { ...data, voices }, clips: new Map([...clips].sort(([a], [b]) => (a < b ? -1 : 1))) };
 }
 
 // Safe inside <script>…</script>, as tools/build.py makes it.
@@ -208,6 +210,35 @@ const escapeHtml = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').r
 function swap(page, from, to) {
   if (!page.includes(from)) throw new FilmError(`films/player/page.html: (file): no longer holds ${JSON.stringify(from)}. Fix: make website/scripts/films.mjs read the page as it is now`);
   return page.replace(from, () => to);
+}
+
+// The site's share picture and its alt text, as on the home page.
+const SHARE_IMAGE = 'https://ravine.sh/og.png';
+const SHARE_ALT = 'Ravine: Computers for agents, built on deterministic primitives.';
+
+/** The head lines every page of the site has, for a film's page: description, canonical address, share tags, theme colour and icons. */
+function filmHead(film) {
+  const url = `https://ravine.sh${FILMS_URL}${film.id}/`;
+  const description = escapeHtml(film.line || film.title);
+  const meta = (attribute, name, content) => `<meta ${attribute}="${name}" content="${content}">`;
+  return [
+    meta('name', 'theme-color', '#f5f5f3'),
+    meta('name', 'description', description),
+    meta('property', 'og:title', escapeHtml(film.title)),
+    meta('property', 'og:description', description),
+    meta('property', 'og:type', 'website'),
+    meta('property', 'og:url', url),
+    meta('property', 'og:site_name', 'Ravine'),
+    meta('property', 'og:image', SHARE_IMAGE),
+    meta('property', 'og:image:width', '1200'),
+    meta('property', 'og:image:height', '630'),
+    meta('property', 'og:image:alt', escapeHtml(SHARE_ALT)),
+    meta('name', 'twitter:card', 'summary_large_image'),
+    `<link rel="canonical" href="${url}">`,
+    '<link rel="icon" href="/favicon.ico" sizes="32x32">',
+    '<link rel="icon" type="image/svg+xml" href="/favicon.svg">',
+    '<link rel="apple-touch-icon" href="/apple-touch-icon.png">',
+  ].join('\n');
 }
 
 /**
@@ -292,7 +323,7 @@ export function filmPage(filmsDir, film) {
   const at = (path) => `${FILMS_URL}${path}`;
   const script = (path) => `<script src="${at(path)}"></script>`;
   let page = readFileSync(requiredFile(filmsDir, TEMPLATE, 'restore it from git'), 'utf8');
-  page = swap(page, '<title><!--TITLE--></title>', `<title>${escapeHtml(film.title)}</title>`);
+  page = swap(page, '<title><!--TITLE--></title>', `<title>${escapeHtml(film.title)}</title>\n${filmHead(film)}`);
   // The site's theme (light, dark or the system's), kept by the home page and the Workshop, as on every page.
   page = swap(page, '<style><!--STYLE--></style>', [
     '<script src="/theme.js"></script>',
