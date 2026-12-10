@@ -228,5 +228,9 @@
   {
     "word": "secret",
     "means": "A value a computer can use and cannot read."
+  },
+  {
+    "word": "piece",
+    "means": "A text that adds one thing to a computer, such as an agent program or a tool. A recipe includes pieces, and a piece makes no computer by itself."
   }
 ]
