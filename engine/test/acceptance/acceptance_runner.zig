@@ -594,7 +594,7 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
     defer after.deinit(gpa);
     const kept = again.code != 0 and
         (std.mem.indexOf(u8, again.stdout, "destination_exists") != null or std.mem.indexOf(u8, again.stderr, "destination_exists") != null or
-        std.mem.indexOf(u8, again.stderr, "already exists") != null or std.mem.indexOf(u8, again.stdout, "already exists") != null) and
+            std.mem.indexOf(u8, again.stderr, "already exists") != null or std.mem.indexOf(u8, again.stdout, "already exists") != null) and
         std.mem.indexOf(u8, after.stdout, "agent-work") != null;
     try run4.recordClause("existing-destination-kept", kept);
 
