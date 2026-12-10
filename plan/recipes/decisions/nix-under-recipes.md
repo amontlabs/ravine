@@ -81,3 +81,21 @@ should not sit on top of Docker's closed `sbx` runtime. Before building the reci
 post-MVP, weigh whether Linux computers should support unpacking an OCI Sandbox Kit workload layer
 alongside Nix-built recipes (with a post-MVP `kit-tck runtime` adapter), so Ravine can run published
 agent Kits directly on its open engine while keeping Nix for Ravine-native recipes.
+
+## Cold-build measurement (10 December 2026)
+
+An agent's part, 10 December 2026. Measured in disposable Ubuntu 24.04.5 LTS containers using
+single-user Nix 2.31.3, pure flake evaluation against pinned nixpkgs commit
+`b6018f87da91d19d0ab4cf979885689b469cdd41`, and `cache.nixos.org` for a six-package dev recipe
+(`nodejs_22`, `python313`, `git`, `ripgrep`, `jq`, `postgresql_17`):
+
+| Target | Nix install | `/nix` after install | Cold build | Final `/nix` | Recipe closure |
+|---|---:|---:|---:|---:|---:|
+| Linux arm64 (native) | 1.8 s | 126 MiB | 19.5 s | 1.2 GiB | 555.9 MiB |
+| Linux x86_64 (emulated) | 6.5 s | 113 MiB | 19.0 s | 1.1 GiB | 527.3 MiB |
+
+Both architectures passed polarzero's tripwire (< 6 GiB shared `/nix`, < 5 min cold build) by an
+order of magnitude. Vendor binary URLs and SHA-256 digests were also verified (HTTP 200) for Claude
+Code (`downloads.claude.ai/claude-code-releases/<ver>/linux-{x64,arm64}/claude`) and Codex
+(`github.com/openai/codex/releases/download/rust-v<ver>/codex-{x86_64,aarch64}-unknown-linux-musl.tar.gz`)
+for fixed-output fetches without `allowUnfree` or npm install scripts.
