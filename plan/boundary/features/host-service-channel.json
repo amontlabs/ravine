@@ -83,5 +83,6 @@
   "suggest": {
     "verdict": "take",
     "why": "One narrow opt-in channel lets computers and classifier extensions reach a Mac local model server or host MCP server safely under fail-closed rules, without duplicating GPU weights per VM or putting vendor route lists in core."
-  }
+  },
+  "verdict": "take"
 }
