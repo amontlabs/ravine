@@ -10,6 +10,9 @@
       "engine/src/helper/daemon/krun.zig::a machine with every device builds, runs until its event loop fails, and frees all it made",
       "engine/src/ssh/guard.zig::live: the agent, X11, remote forwards, tunnels and shared connections are refused",
       "engine/src/ssh/guard.zig::live: variables of the Mac sent to the computer are refused and the pattern is named",
+      "engine/src/drivers/import/walk.zig::files imported: a link to a file outside the folder is left behind, and the file's bytes never sent",
+      "engine/src/helper/boundary/service.zig::a port the preamble names that has no grant is refused and recorded, and nothing connects to it",
+      "engine/src/helper/runner/managed_ports.zig::forward guard: loopback names, and every name but the forward's own, are answered 421",
       "vm/kernel/check-config.sh"
     ]
   },
@@ -27,6 +30,10 @@
     "kind": "safety",
     "check": [
       "hostile test"
+    ],
+    "at": [
+      "engine/src/drivers/import/walk.zig::files imported: the walk sends exactly what a reference filter keeps, over random trees",
+      "engine/src/drivers/import/walk.zig::files imported: a link to a file outside the folder is left behind, and the file's bytes never sent"
     ]
   }
 ]

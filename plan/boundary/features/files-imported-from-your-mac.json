@@ -74,5 +74,6 @@
     "verdict": "take",
     "why": "With nothing shared from your Mac, a one-time copy-in at creation or on demand is the safe onboarding path for local repositories and files without mounting host folders."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-10"
 }

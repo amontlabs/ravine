@@ -53,6 +53,8 @@
     "at": [
       "engine/src/core_test.zig::a call from inside a computer never reads or uses a session of your Mac",
       "engine/test/auth_hostile.zig::a frame that claims another origin is refused, and a socket of computers refuses every call",
+      "engine/src/helper/boundary/service.zig::a port the preamble names that has no grant is refused and recorded, and nothing connects to it",
+      "engine/src/helper/runner/managed_ports.zig::the agent's listing reads, and one out of order, short or below 1024 is refused",
       "engine/sim/sim.zig::fixed seeds: every law holds, and every bucket the gate tracks is met"
     ]
   },
