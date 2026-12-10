@@ -948,11 +948,22 @@ const Place = struct {
     /// At or below a Git directory (`isGitDir`, or a `.git` folder): its `config` and
     /// `config.worktree` files are Git configs, sent without their credentials.
     gitdir: bool = false,
+    /// A folder named `git`, as `$XDG_CONFIG_HOME/git`: its `config` is the user's Git config.
+    git_named: bool = false,
 
     /// The place of the folder `name` below this one, open on `fd`.
     fn child(p: Place, name: []const u8, fold: bool, fd: Fd) Place {
         const is_dot_git = sameName(name, ".git", fold);
-        return .{ .dot_git = p.dot_git or is_dot_git, .gitdir = p.gitdir or is_dot_git or isGitDir(fd) };
+        return .{ .dot_git = p.dot_git or is_dot_git, .gitdir = p.gitdir or is_dot_git or isGitDir(fd), .git_named = sameName(name, "git", fold) };
+    }
+
+    /// Whether the file `name` here is a Git config, sent without its credentials: a Git
+    /// directory's `config` or `config.worktree`, a `.gitconfig` (a home or a folder of dotfiles
+    /// copied), or the `config` of a folder `git`.
+    fn gitConfig(p: Place, name: []const u8, fold: bool) bool {
+        if (p.gitdir and isConfigName(name, fold)) return true;
+        if (sameName(name, ".gitconfig", fold)) return true;
+        return p.git_named and sameName(name, "config", fold);
     }
 };
 
@@ -1321,7 +1332,7 @@ const Walker = struct {
                 return;
             }
         }
-        const git_config = if (z == null) w.root.git_config else place.gitdir and isConfigName(name, w.root.fold);
+        const git_config = if (z == null) w.root.git_config else place.gitConfig(name, w.root.fold);
         if (git_config) {
             const bytes = readWhole(w.gpa, fd, before, w.opts.limits.ignore_file) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

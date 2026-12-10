@@ -170,6 +170,15 @@ test "Git configs go without credentials wherever Git keeps them, and as a root 
         try testing.expect(!walked.holds("XDG-HEADER"));
         try testing.expectEqual(@as(u16, 1), walked.summary.credentials_removed);
     }
+    // A home, or a folder of dotfiles, copied whole: its Git configs go without credentials.
+    {
+        var walked = try walkTo(try tmp.path("home"), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("HOME-HELPER"));
+        try testing.expect(!walked.holds("XDG-HEADER"));
+        try testing.expect(walked.holds("name = me"));
+        try testing.expectEqual(@as(u16, 2), walked.summary.credentials_removed);
+    }
     // The same file under another name is the user's own, sent as it is.
     {
         var walked = try walkTo(try tmp.path("repo/notes/config"), &.{});
