@@ -170,7 +170,7 @@ fn narrowingOf(effect: *const core.Effect) ?Narrowing {
         .detach_secret => |e| .{ .computer = @backingInt(e.change.computer), .secret = @backingInt(e.change.secret) },
         .allow_host, .read_host, .attach_secret, .delete_secret, .answer_ask => null,
         .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => null,
-        .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => null,
+        .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .import_files => null,
     };
 }
 
@@ -691,14 +691,14 @@ pub const HelperDriver = struct {
         job.* = .{ .row = row.* };
         errdefer job.deinit(self.gpa);
         switch (row.effect) {
-            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
+            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask, .import_files => return job,
             .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
             .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port, .apply_extension => {},
         }
         const v = self.view orelse return error.NoView;
         const st = v.state();
         switch (row.effect) {
-            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => {},
+            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask, .import_files => {},
             .setup_computer => try self.snapNames(job, st, null),
             .drop_computer => |e| try self.snapNames(job, st, e.computer),
             .start_computer => |e| {
@@ -861,6 +861,8 @@ pub const HelperDriver = struct {
             .open_link => |*e| self.openLink(e),
             .open_port => |*e| self.openPort(client, job, e),
             .close_port => |e| self.closePort(client, job, @backingInt(e.port)),
+            // This driver does not run the copy yet: every import fails, and nothing is placed.
+            .import_files => .{ .failed = .failed },
         };
     }
 
@@ -2472,7 +2474,7 @@ fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, sec
     for (st.attachments.constSlice()) |*a| if (a.computer == computer and a.secret == secret) return true;
     for (st.operations.constSlice()) |*op| switch (op.work) {
         .attach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
-        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret, .apply_extension => {},
     };
     return false;
@@ -2630,7 +2632,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
             .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => .none,
         },
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => .none,
-        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension => .none,
+        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => .none,
     };
     return .none;
 }
@@ -2640,7 +2642,7 @@ fn linkOf(st: *const core.State, op: core.ids.OperationId) ?api.Url {
     for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
         .bind_callback => |*b| b.link.url,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-        .create_checkpoint, .open_link, .open_port, .close_port, .apply_extension => null,
+        .create_checkpoint, .open_link, .open_port, .close_port, .apply_extension, .import_files => null,
     };
     return null;
 }
@@ -2651,7 +2653,7 @@ fn portComputer(st: *const core.State, op: core.ids.OperationId, port: core.ids.
         switch (o.work) {
             .close_port => |w| return @backingInt(w.computer),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
-            .create_checkpoint, .open_link, .bind_callback, .open_port, .apply_extension => {},
+            .create_checkpoint, .open_link, .bind_callback, .open_port, .apply_extension, .import_files => {},
         }
     }
     for (st.ports.constSlice()) |*p| if (p.id == port) return @backingInt(p.computer);
@@ -2855,6 +2857,7 @@ const Argv = struct {
 
 test {
     _ = @import("helper_test.zig");
+    _ = @import("import/import.zig");
 }
 
 test "a stop asked of a stale computer's helper starts again when another helper is watched" {
