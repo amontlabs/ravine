@@ -40,22 +40,53 @@ public enum HostID: Hashable, Sendable, Comparable {
     }
 }
 
-/// One remote host as `{data}/hosts.json` holds it, shared with `ravine`.
+/// One remote host as `{data}/hosts.json` holds it, shared with `ravine` (`engine/src/io/hosts.zig`).
 public struct HostEntry: Hashable, Sendable, Codable {
     public var name: String
     public var sshTarget: String
     public var remoteDataDir: String?
     public var addedAtNs: Int64?
     public var lastSeenNs: Int64?
+    public var arch: String?
+    public var os: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case sshTarget = "ssh_target"
+        case remoteDataDir = "remote_data_dir"
+        case addedAtNs = "added_at_ns"
+        case lastSeenNs = "last_seen_ns"
+        case arch
+        case os
+    }
 
     public init(
-        name: String, sshTarget: String, remoteDataDir: String? = nil, addedAtNs: Int64? = nil, lastSeenNs: Int64? = nil
+        name: String,
+        sshTarget: String,
+        remoteDataDir: String? = nil,
+        addedAtNs: Int64? = nil,
+        lastSeenNs: Int64? = nil,
+        arch: String? = nil,
+        os: String? = nil
     ) {
         self.name = name
         self.sshTarget = sshTarget
         self.remoteDataDir = remoteDataDir
         self.addedAtNs = addedAtNs
         self.lastSeenNs = lastSeenNs
+        self.arch = arch
+        self.os = os
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        try container.encode(sshTarget, forKey: .sshTarget)
+        try container.encode(remoteDataDir, forKey: .remoteDataDir)
+        try container.encode(addedAtNs ?? 0, forKey: .addedAtNs)
+        try container.encode(lastSeenNs, forKey: .lastSeenNs)
+        try container.encode(arch, forKey: .arch)
+        try container.encode(os, forKey: .os)
     }
 
     public var id: HostID { .remote(name) }
@@ -88,7 +119,7 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
 }
 
 /// The remote hosts the app and `ravine` share, in `{data}/hosts.json`:
-/// `{"version":1,"hosts":[{"name":…,"sshTarget":…,"remoteDataDir":…,"addedAtNs":…,"lastSeenNs":…}]}`.
+/// `{"v":1,"hosts":[{"name":…,"ssh_target":…,"remote_data_dir":…,"added_at_ns":…,"last_seen_ns":…}]}`.
 /// Every write replaces the file whole (`rename`), mode 0600, so a reader never sees half of it.
 public struct HostRegistry: Sendable {
     public let fileURL: URL
@@ -124,7 +155,7 @@ public struct HostRegistry: Sendable {
     }
 
     private struct File: Codable {
-        var version: Int
+        var v: Int
         var hosts: [HostEntry]
     }
 
@@ -144,7 +175,7 @@ public struct HostRegistry: Sendable {
         } catch {
             throw .unreadable("not hosts.json")
         }
-        guard file.version == 1 else { throw .unreadable("version \(file.version)") }
+        guard file.v == 1 else { throw .unreadable("version \(file.v)") }
         var seen = Set<String>()
         return file.hosts
             .filter { (try? Self.validate($0)) != nil && seen.insert($0.name).inserted }
@@ -156,7 +187,7 @@ public struct HostRegistry: Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data: Data
         do {
-            data = try encoder.encode(File(version: 1, hosts: hosts.sorted { $0.name < $1.name }))
+            data = try encoder.encode(File(v: 1, hosts: hosts.sorted { $0.name < $1.name }))
         } catch {
             throw .writeFailed("encode")
         }

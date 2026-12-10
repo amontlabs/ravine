@@ -57,19 +57,13 @@ public protocol RemoteHostTransport: AnyObject, Sendable {
     func shutDown()
 }
 
-/// Opens a client over an SSH stdio relay inside the engine's client library. The library has no
-/// such call in this build: `RavineSSHNative.open` is nil and `SSHRelayTransport` relays the
-/// engine's Unix socket through `ssh` itself.
-///
-/// Once `libravine_client` exports
-/// `RavineStatus ravine_client_open_ssh(RavineStr ssh_target, RavineStr remote_data_dir, RavineClient *out)`,
-/// this becomes a `RavineClientHandle.openSSH(target:remoteDataDir:)` beside
-/// `RavineClientHandle.open(dataDirectory:)` (the same `withActiveCall` / `register` steps with
-/// `ravine_client_open_ssh` in place of `ravine_client_open`, an empty `RavineStr` for a nil
-/// directory), and `open` returns `LiveRavineClient(handle: try .openSSH(...))`.
+/// Opens a client over the native Zig SSH stdio relay (`ravine_client_open_ssh`), using no
+/// forwarded socket file or open port (`reaching-a-host`).
 public enum RavineSSHNative {
     public typealias Open = @Sendable (SSHEndpoint) throws(RavineError) -> any RavineClientProtocol
-    public static let open: Open? = nil
+    public static let open: Open? = { endpoint in
+        LiveRavineClient(handle: try RavineClientHandle.openSSH(sshTarget: endpoint.sshTarget, remoteDataDir: endpoint.remoteDataDir))
+    }
 }
 
 /// The `ssh` invocations a relay makes, built apart from running them so they can be checked.

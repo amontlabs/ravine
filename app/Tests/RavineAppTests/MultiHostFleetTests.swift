@@ -148,7 +148,7 @@ final class FleetHarness {
         ])
         // The keys `ravine` reads, and nothing left of a write.
         let text = try String(contentsOf: registry.fileURL, encoding: .utf8)
-        for key in ["\"version\"", "\"hosts\"", "\"name\"", "\"sshTarget\"", "\"remoteDataDir\"", "\"addedAtNs\"", "\"lastSeenNs\""] {
+        for key in ["\"v\"", "\"hosts\"", "\"name\"", "\"ssh_target\"", "\"remote_data_dir\"", "\"added_at_ns\"", "\"last_seen_ns\""] {
             #expect(text.contains(key), "\(key)")
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["hosts.json"])
