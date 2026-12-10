@@ -27,8 +27,8 @@ pub const Tmp = struct {
 
     pub fn remove(t: *Tmp) void {
         // Folders a test made unreadable are opened again first, so that all of it goes.
-        if (run(testing.allocator, &.{ "/bin/chmod", "-R", "u+rwx", t.root }, "", null)) |r| testing.allocator.free(r.out) else |_| {}
-        if (run(testing.allocator, &.{ "/bin/rm", "-rf", t.root }, "", null)) |r| testing.allocator.free(r.out) else |_| {}
+        if (run(testing.allocator, &.{ "/bin/chmod", "-R", "u+rwx", t.root }, "", null)) |r| testing.allocator.free(r.out) else |err| leftBehind(t.root, err);
+        if (run(testing.allocator, &.{ "/bin/rm", "-rf", t.root }, "", null)) |r| testing.allocator.free(r.out) else |err| leftBehind(t.root, err);
         t.arena.deinit();
     }
 
@@ -73,6 +73,11 @@ pub const Tmp = struct {
         return sys.stat(try t.join(dir, rel));
     }
 };
+
+/// Says that a test's folder could not be removed: it is left behind, and the test goes on.
+fn leftBehind(path: []const u8, err: anyerror) void {
+    std.debug.print("{s} was not removed: {s}\n", .{ path, @errorName(err) });
+}
 
 pub fn lexists(p: []const u8) bool {
     var buf: sys.PathBuf = undefined;
@@ -128,10 +133,13 @@ pub fn runEnv(gpa: std.mem.Allocator, exe: [:0]const u8, argv: []const []const u
         };
         _ = try io.socket.pollMany(fds[0..if (proc.input == null) 1 else 2], 1000);
         if (proc.input) |in_fd| if (fds[1].revents != 0) {
-            const flags: u32 = if (@import("builtin").os.tag == .linux) std.os.linux.MSG.NOSIGNAL else 0;
-            const n = c.send(in_fd, input[done..].ptr, input.len - done, flags);
+            const n = c.send(in_fd, input[done..].ptr, input.len - done, guest.send_flags);
             if (n > 0) done += @intCast(n);
-            if (n < 0 and c.errno(n) != .AGAIN) done = input.len;
+            if (n < 0) switch (c.errno(n)) {
+                .AGAIN => {},
+                // The reader is gone: nothing more of the input is taken.
+                else => done = input.len,
+            };
             if (done == input.len) proc.closeInput();
         };
         if (fds[0].revents == 0) continue;
@@ -218,7 +226,7 @@ pub const GuestBox = struct {
 
     pub fn deinit(b: *GuestBox) void {
         if (b.tmp) |*t| t.remove() else {
-            if (b.sh("cd / && rm -rf \"$HOME\"")) |r| testing.allocator.free(r.out) else |_| {}
+            if (b.sh("cd / && rm -rf \"$HOME\"")) |r| testing.allocator.free(r.out) else |err| leftBehind(b.home, err);
         }
         b.arena.deinit();
     }

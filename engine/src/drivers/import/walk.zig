@@ -37,7 +37,10 @@ const sys = io.sys;
 const Writer = std.Io.Writer;
 const Fd = sys.Fd;
 const is_darwin = sys.is_darwin;
-const is_linux = builtin.os.tag == .linux;
+const is_linux = switch (builtin.os.tag) {
+    .linux => true,
+    else => false,
+};
 
 pub const Limits = struct {
     /// Files, folders and links sent, and names in one folder.
@@ -122,13 +125,29 @@ const Meta = struct {
     dataless: bool,
 
     fn sameFile(a: Meta, b: Meta) bool {
-        return a.dev == b.dev and a.ino == b.ino and @intFromEnum(a.kind) == @intFromEnum(b.kind);
+        return a.dev == b.dev and a.ino == b.ino and kindIndex(a.kind) == kindIndex(b.kind);
     }
 
     fn sameContent(a: Meta, b: Meta) bool {
         return a.sameFile(b) and a.size == b.size and a.mtime_ns == b.mtime_ns and a.ctime_ns == b.ctime_ns;
     }
 };
+
+fn kindIndex(k: Kind) u8 {
+    return switch (k) {
+        .file => 0,
+        .directory => 1,
+        .symlink => 2,
+        .other => 3,
+    };
+}
+
+fn isDirectory(k: Kind) bool {
+    return switch (k) {
+        .directory => true,
+        .file, .symlink, .other => false,
+    };
+}
 
 const sf_dataless: u32 = 0x40000000;
 
@@ -196,7 +215,10 @@ const Opening = enum { directory, file };
 /// Opens `name` under `dir`, never following a link, never waiting on a FIFO.
 fn openAt(dir: Fd, name: [*:0]const u8, what: Opening) OpenError!Fd {
     var flags: c.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true };
-    if (what == .directory) flags.DIRECTORY = true;
+    flags.DIRECTORY = switch (what) {
+        .directory => true,
+        .file => false,
+    };
     while (true) {
         const fd = c.openat(dir, name, flags);
         if (fd >= 0) return fd;
@@ -239,7 +261,10 @@ const Statfs = extern struct {
     reserved: [7]u32,
 };
 const mnt_local: u32 = 0x00001000;
-const fstatfs_name = if (builtin.cpu.arch == .x86_64) "fstatfs$INODE64" else "fstatfs";
+const fstatfs_name = switch (builtin.cpu.arch) {
+    .x86_64 => "fstatfs$INODE64",
+    else => "fstatfs",
+};
 
 /// Whether `fd` is on a volume of this Mac: not a network share.
 fn onLocalVolume(fd: Fd) bool {
@@ -347,7 +372,7 @@ pub const Root = struct {
             .global_bytes = null,
         };
         errdefer root.freeContext();
-        if (meta.kind == .directory) {
+        if (isDirectory(meta.kind)) {
             root.global_bytes = try readGlobalExcludes(gpa, opts);
             if (root.global_bytes) |g| ignore.parse(gpa, &root.global, "", g) catch |err| switch (err) {
                 error.TooComplex => return error.SourceUnreadable,
@@ -644,7 +669,7 @@ fn listNames(gpa: std.mem.Allocator, fd: Fd, max: u32) Error![][]u8 {
     }
     std.mem.sort([]u8, names.items, {}, struct {
         fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
+            return std.mem.lessThan(u8, a, b);
         }
     }.lt);
     return names.toOwnedSlice(gpa);
@@ -688,6 +713,13 @@ const Git = enum {
             .top => if (sameName(name, "modules", fold)) .modules else .inner,
             .modules => .modules,
             .inner => .inner,
+        };
+    }
+
+    fn outside(g: Git) bool {
+        return switch (g) {
+            .none => true,
+            .top, .modules, .inner => false,
         };
     }
 
@@ -803,7 +835,7 @@ const Walker = struct {
             w.scope_offset = saved_offset;
             w.scope_first = saved_first;
         }
-        if (git == .none) {
+        if (git.outside()) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
             if (hasEntry(fd, ".git")) {
                 w.scope_offset = if (w.full.items.len == 0) 0 else w.full.items.len + 1;
@@ -833,7 +865,10 @@ const Walker = struct {
 
     fn entry(w: *Walker, dir: Fd, name: []const u8, depth: u32, git: Git) Error!void {
         try w.checkStop();
-        if (w.mode == .stream) if (w.opts.hooks.between) |h| h(w.opts.hooks.ctx);
+        switch (w.mode) {
+            .stream => if (w.opts.hooks.between) |h| h(w.opts.hooks.ctx),
+            .plan => {},
+        }
         const fold = w.root.fold;
         if (!w.opts.include_env and isEnvName(name, fold)) {
             w.summary.skipped_env += 1;
@@ -860,8 +895,8 @@ const Walker = struct {
         try w.path.appendSlice(w.gpa, name);
         if (w.full.items.len > 0) try w.full.append(w.gpa, '/');
         try w.full.appendSlice(w.gpa, name);
-        if (git == .none and !sameName(name, ".git", fold) and !w.opts.include_ignored) {
-            if (w.ignored(w.full.items[w.scope_offset..], meta.kind == .directory)) {
+        if (git.outside() and !sameName(name, ".git", fold) and !w.opts.include_ignored) {
+            if (w.ignored(w.full.items[w.scope_offset..], isDirectory(meta.kind))) {
                 w.summary.skipped_ignored += 1;
                 return;
             }
@@ -920,10 +955,13 @@ const Walker = struct {
 
     /// Sends a regular file: `z` named under `dir`, or `dir` itself, open, when `z` is null.
     fn sendFile(w: *Walker, dir: Fd, meta: Meta, z: ?[:0]const u8, name: []const u8, git: Git) Error!void {
-        if (w.mode == .plan) {
-            try w.count(meta.size);
-            w.summary.files += 1;
-            return;
+        switch (w.mode) {
+            .plan => {
+                try w.count(meta.size);
+                w.summary.files += 1;
+                return;
+            },
+            .stream => {},
         }
         var opened: ?Fd = null;
         defer if (opened) |fd| sys.close(fd);
@@ -1182,7 +1220,6 @@ fn makeSocket(at: [:0]const u8) !void {
 
 test "files imported: the walk sends exactly what a reference filter keeps, over random trees" {
     const gpa = testing.allocator;
-    if (!fixture.lexists("/usr/bin/git")) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0x00C0_FFEE_2026);
     const r = prng.random();
     const names = [_][]const u8{ "a", "b", "c.txt", "d.log", ".env", ".env.local", ".envrc", ".Env.prod", "sub", "x" };

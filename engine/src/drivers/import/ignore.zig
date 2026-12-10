@@ -229,7 +229,7 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                     while (byteAt(p_all, p) == '*') p += 1;
                     const next = byteAt(p_all, p);
                     if (prev_ok and (p >= p_all.len or next == '/' or (next == '\\' and byteAt(p_all, p + 1) == '/'))) {
-                        if (next == '/' and dowild(p_all, p + 1, t_all, t, pathname, fold) == .match) return .match;
+                        if (next == '/' and isMatch(dowild(p_all, p + 1, t_all, t, pathname, fold))) return .match;
                         match_slash = true;
                     } else {
                         match_slash = false;
@@ -263,10 +263,10 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                         if (t >= t_all.len or tc != pc) return .no_match;
                     }
                     const matched = dowild(p_all, p, t_all, t, pathname, fold);
-                    if (matched != .no_match) {
-                        if (!match_slash or matched != .abort_to_starstar) return matched;
-                    } else if (!match_slash and tc == '/') {
-                        return .abort_to_starstar;
+                    switch (matched) {
+                        .match, .abort_all => return matched,
+                        .abort_to_starstar => if (!match_slash) return matched,
+                        .no_match => if (!match_slash and tc == '/') return .abort_to_starstar,
                     }
                     t += 1;
                 }
@@ -349,6 +349,13 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
         }
     }
     return if (t < t_all.len) .no_match else .match;
+}
+
+fn isMatch(w: Wild) bool {
+    return switch (w) {
+        .match => true,
+        .no_match, .abort_all, .abort_to_starstar => false,
+    };
 }
 
 fn isGlobSpecial(ch: u8) bool {
@@ -458,7 +465,6 @@ fn randomPattern(r: std.Random, buf: []u8) []const u8 {
 
 test "the matcher agrees with git check-ignore on random patterns and paths" {
     const gpa = testing.allocator;
-    if (!fixture.lexists("/usr/bin/git")) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0x1A0E_2026);
     const r = prng.random();
     const names = [_][]const u8{ "a", "b", "ab", "x.txt", "y.log", "d" };
@@ -560,7 +566,10 @@ fn modelDecide(gpa: std.mem.Allocator, files: anytype, exclude: []const Pattern,
         const upto = next orelse path.len;
         const rel = path[0..upto];
         const info = try t.lstat("repo", rel);
-        const is_dir = info.kind == .directory;
+        const is_dir = switch (info.kind) {
+            .directory => true,
+            .file, .socket, .symlink, .other => false,
+        };
         const verdict = set.decide(0, rel, is_dir, fold) orelse decideIn(exclude, rel, is_dir, fold) orelse false;
         if (next == null) return verdict;
         if (verdict) return true;

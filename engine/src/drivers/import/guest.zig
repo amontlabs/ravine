@@ -176,6 +176,13 @@ pub const Exit = union(enum) {
 
 pub const StartError = error{ SpawnFailed, OutOfMemory, BadArgument };
 
+/// A send to a peer that left is an error, never SIGPIPE: on Linux by its flag, on a Mac by the
+/// socket's option.
+pub const send_flags: u32 = switch (builtin.os.tag) {
+    .linux => std.os.linux.MSG.NOSIGNAL,
+    else => 0,
+};
+
 extern "c" fn posix_spawnattr_setsigdefault(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
 extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
 
@@ -447,8 +454,7 @@ pub const Session = struct {
                 waited = true;
                 continue;
             }
-            const flags: u32 = if (builtin.os.tag == .linux) std.os.linux.MSG.NOSIGNAL else 0;
-            const rc = c.send(fd, bytes[done..].ptr, bytes.len - done, flags);
+            const rc = c.send(fd, bytes[done..].ptr, bytes.len - done, send_flags);
             if (rc < 0) switch (c.errno(rc)) {
                 .INTR => continue,
                 .AGAIN => {
@@ -980,7 +986,6 @@ test "the ssh command line passes the proxy's own check, for its computer only" 
         try testing.expect(has(list, want));
     }
     // ssh itself reads the command line as `ravine proxy` will: allowed, for computer 7 only.
-    if (!fixture.lexists("/usr/bin/ssh")) return error.SkipZigTest;
     var out: [65536]u8 = undefined;
     const got = try ssh.effective.run(testing.allocator, &out, "/usr/bin/ssh", list[1..]);
     switch (ssh.guard.judge(got, .{ .computer = 7 })) {
@@ -1015,7 +1020,7 @@ test "a session past its deadline is killed, its whole group with it" {
     try testing.expectError(error.TimedOut, s.finish());
     // Nothing of the group is left.
     sys.sleepMs(50);
-    try testing.expect(c.kill(-proc.pid, @enumFromInt(0)) != 0);
+    try testing.expect(c.kill(-proc.pid, @fromBackingInt(@intCast(0))) != 0);
     // A child that reads nothing: the stream's writes end at the first deadline.
     const proc2 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30" }, &.{"PATH=/usr/bin:/bin"});
     var s2 = Session.begin(proc2, &stop, .{ .first_ms = 200, .stall_ms = 200 });

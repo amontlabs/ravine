@@ -63,7 +63,10 @@ fn ustarSplit(name: []const u8) ?usize {
 /// Writes the header (and pax header) of `e`. A file's `size` bytes come next, then `pad`.
 pub fn writeHeader(w: *Writer, e: Entry) Writer.Error!void {
     var name_buf: [4096 + 1]u8 = undefined;
-    const dir = e.kind == .directory;
+    const dir = switch (e.kind) {
+        .directory => true,
+        .file, .symlink => false,
+    };
     const name = if (dir) blk: {
         if (e.path.len + 1 > name_buf.len) break :blk e.path;
         @memcpy(name_buf[0..e.path.len], e.path);
