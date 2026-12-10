@@ -31,6 +31,24 @@ enum RavineAccessibilityID {
     static let panelNewComputerCancel = "ravine.panel.newComputer.cancel"
     static let panelNewComputerCreate = "ravine.panel.newComputer.create"
     static let panelNewComputerProgress = "ravine.panel.newComputer.progress"
+    static let panelNewComputerCopyIn = "ravine.panel.newComputer.copyIn"
+    static let panelNewComputerCopyInChoose = "ravine.panel.newComputer.copyIn.choose"
+    static let panelNewComputerCopyInRemove = "ravine.panel.newComputer.copyIn.remove"
+    static let panelNewComputerCopyInIgnored = "ravine.panel.newComputer.copyIn.includeIgnored"
+    static let panelNewComputerCopyInEnv = "ravine.panel.newComputer.copyIn.includeEnv"
+    static let panelNewComputerCopyInHttps = "ravine.panel.newComputer.copyIn.httpsRemotes"
+    static let panelNewComputerCopyInProgress = "ravine.panel.newComputer.copyIn.progress"
+    static let panelImport = "ravine.panel.import"
+    static let panelImportOpen = "ravine.panel.import.open"
+    static let panelImportChoose = "ravine.panel.import.choose"
+    static let panelImportRemove = "ravine.panel.import.remove"
+    static let panelImportDestField = "ravine.panel.import.destField"
+    static let panelImportIgnored = "ravine.panel.import.includeIgnored"
+    static let panelImportEnv = "ravine.panel.import.includeEnv"
+    static let panelImportHttps = "ravine.panel.import.httpsRemotes"
+    static let panelImportSubmit = "ravine.panel.import.submit"
+    static let importLine = "ravine.import.line"
+    static let importLineHide = "ravine.import.line.hide"
     static let panelJumpTo = "ravine.panel.jumpTo"
     static let panelJumpToField = "ravine.panel.jumpTo.field"
     static let panelExtensions = "ravine.panel.extensions"
@@ -53,6 +71,10 @@ enum RavineAccessibilityID {
         panelSecretsHostsField, panelSecretsCancelAdd, panelSecretsSubmitAdd,
         panelNewComputer, panelNewComputerClose, panelNewComputerNameField, panelNewComputerCancel,
         panelNewComputerCreate, panelNewComputerProgress,
+        panelNewComputerCopyIn, panelNewComputerCopyInChoose, panelNewComputerCopyInRemove, panelNewComputerCopyInIgnored,
+        panelNewComputerCopyInEnv, panelNewComputerCopyInHttps, panelNewComputerCopyInProgress,
+        panelImport, panelImportOpen, panelImportChoose, panelImportRemove, panelImportDestField, panelImportIgnored,
+        panelImportEnv, panelImportHttps, panelImportSubmit, importLine, importLineHide,
         panelJumpTo, panelJumpToField,
         switcherList, toastOverlay, menuBarDeck, settingsWindow,
     ]

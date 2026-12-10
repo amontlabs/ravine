@@ -24,14 +24,16 @@ import Testing
         .installExtension(computer: 1, id: "anthropic", shownDigest: String(repeating: "cd", count: 32)),
         .enableExtension(computer: 1, id: "anthropic", shownDigest: String(repeating: "cd", count: 32)),
         .disableExtension(computer: 1, id: "anthropic"), .removeExtension(id: "acme"),
+        .setUpComputerWithCopyIn(name: "dev", networkMode: .limited, copyIn: ImportSpec(source: "/Users/ana/app", dest: "app")),
+        .importFiles(computer: 1, spec: ImportSpec(source: "/Users/ana/app", dest: "app")),
     ]
 
     @Test func everyKindHasOneActionAndItsKey() {
         #expect(Set(Self.everyAction.map(\.kind)) == Set(UserAction.Kind.allCases))
         #expect(Self.everyAction.count == UserAction.Kind.allCases.count)
         let keys = Dictionary(grouping: Self.everyAction, by: \.key).mapValues { $0.map(\.kind) }
-        #expect(keys[.computer(1)].map(Set.init) == [.start, .stop, .pause, .resume, .drop, .createCheckpoint, .restoreCheckpoint])
-        #expect(keys[.newComputer(name: "dev")] == [.setUpComputer, .fork])
+        #expect(keys[.computer(1)].map(Set.init) == [.start, .stop, .pause, .resume, .drop, .createCheckpoint, .restoreCheckpoint, .importFiles])
+        #expect(keys[.newComputer(name: "dev")] == [.setUpComputer, .fork, .setUpComputerWithCopyIn])
         #expect(keys[.networkMode(computer: 1)] == [.setNetworkMode])
         // Allowing and reading one host share its key: each writes the computer's whole policy.
         #expect(keys[.host(computer: 1, host: "a.example")] == [.allowHost, .revokeHost, .readHost, .unreadHost])

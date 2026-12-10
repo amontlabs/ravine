@@ -2,10 +2,12 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-/// The sleek machined `e3` dialog that sets up a computer: its name and starting network mode.
+/// The sleek machined `e3` dialog that sets up a computer: its name, its starting network mode
+/// and, when one is chosen, a file or folder of the Mac copied in once it runs.
 ///
 /// Nothing is shown before the engine has it (`app-shows-only-real-states`): the dialog waits
-/// while setup is under way. Once done, it closes and opens the new computer.
+/// while setup is under way, and with a copy-in through the start and the copy that follow it.
+/// Once done, it closes and opens the new computer, whose screen shows the copy's result.
 struct NewComputerPanel: View {
     let store: RavineStore
     let onClose: @MainActor () -> Void
@@ -14,6 +16,9 @@ struct NewComputerPanel: View {
     @State private var choice = NetworkMode.limited
     @State private var mine: Submission?
     @State private var asked: (name: String, history: String?)?
+    @State private var copyIn = ImportChoice()
+    /// The computer a setup with a copy-in made, while its start and its copy run.
+    @State private var chainComputer: UInt64?
     @FocusState private var nameFocused: Bool
 
     @Environment(\.palette) private var palette
@@ -29,7 +34,18 @@ struct NewComputerPanel: View {
     }
 
     private var busy: Bool {
-        sendingOwn || store.actions[.newComputer(name: trimmedName)] != nil
+        sendingOwn || chainComputer != nil || store.actions[.newComputer(name: trimmedName)] != nil
+    }
+
+    /// Where the setup's copy-in is, once the setup made its computer.
+    private var chainPhase: CopyInPhase? {
+        chainComputer.map { CopyInPhase.of(computer: $0, in: store.projection, imports: store.importsByComputer) }
+    }
+
+    /// Why the copy-in cannot be sent as chosen: its item's name is no destination the engine
+    /// takes.
+    private var copyInProblem: String? {
+        copyIn.destProblem.map(ImportWording.destProblem)
     }
 
     private var activeBaseImageStatus: BaseImageStatus? {
@@ -75,8 +91,16 @@ struct NewComputerPanel: View {
         .onChange(of: store.sent(mine)?.isDone == true) { _, done in
             if done { openMade() }
         }
+        .onChange(of: chainPhase) { _, phase in
+            if case .ended? = phase { openChainComputer() }
+        }
+        .onChange(of: chainComputer.map { store.projection?.computer($0) == nil } ?? false) { _, gone in
+            // Dropped before its copy ended: nothing is left to open.
+            if gone { close() }
+        }
         .onChange(of: name) { if !sendingOwn { mine = nil } }
         .onChange(of: choice) { if !sendingOwn { mine = nil } }
+        .onChange(of: copyIn) { if !sendingOwn { mine = nil } }
     }
 
     private var form: some View {
@@ -121,6 +145,22 @@ struct NewComputerPanel: View {
                 }
                 .foregroundStyle(palette.ink2)
             }
+            VStack(alignment: .leading, spacing: 6) {
+                SectionHeader(DesignCopy.Imports.copyIn)
+                ImportSourceRow(choice: $copyIn, ids: .newComputer)
+                if copyIn.source != nil {
+                    ImportOptionSwitches(choice: $copyIn, ids: .newComputer)
+                }
+                if let copyInProblem {
+                    Text(copyInProblem)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.carmine)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(busy)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCopyIn)
             if let status = activeBaseImageStatus {
                 baseImageProgressCard(status)
             } else if let text = store.sent(mine)?.text {
@@ -177,7 +217,20 @@ struct NewComputerPanel: View {
     private var footer: some View {
         let buttonBusy = busy && activeBaseImageStatus == nil
         return HStack(spacing: 8) {
-            if busy, store.sent(mine)?.text == nil, activeBaseImageStatus == nil {
+            if let phase = chainPhase, let text = phase.progressText {
+                HStack(spacing: 6) {
+                    BusySpinner(size: 11, color: palette.ink2)
+                    Text(text)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink2)
+                        .lineLimit(1)
+                    Text(verbatim: "\(phase.step)/\(CopyInPhase.steps)")
+                        .font(.ravineMono(.caption))
+                        .foregroundStyle(palette.ink3)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCopyInProgress)
+            } else if busy, store.sent(mine)?.text == nil, activeBaseImageStatus == nil {
                 HStack(spacing: 6) {
                     BusySpinner(size: 11, color: palette.ink2)
                     Text(UserAction.Kind.setUpComputer.progressText)
@@ -191,7 +244,7 @@ struct NewComputerPanel: View {
                 .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCancel)
             ActionButton(title: "Set up", role: .primary, isBusy: buttonBusy) { create() }
                 .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCreate)
-                .disabled(!buttonBusy && (busy || trimmedName.isEmpty || !store.connectionState.isLive))
+                .disabled(!buttonBusy && (busy || trimmedName.isEmpty || !store.connectionState.isLive || copyInProblem != nil))
         }
         .padding(.horizontal, 14)
         .frame(height: 46)
@@ -205,15 +258,21 @@ struct NewComputerPanel: View {
     private func close() {
         mine = nil
         asked = nil
+        chainComputer = nil
         onClose()
     }
 
     private func create() {
         let name = trimmedName
-        guard !busy, !name.isEmpty else { return }
+        guard !busy, !name.isEmpty, copyInProblem == nil else { return }
         let history = store.projection?.history
         asked = (name, history)
-        mine.record(store.submit(.setUpComputer(name: name, networkMode: choice), history: history))
+        if copyIn.source != nil {
+            guard let spec = copyIn.spec else { return }
+            mine.record(store.submit(.setUpComputerWithCopyIn(name: name, networkMode: choice, copyIn: spec), history: history))
+        } else {
+            mine.record(store.submit(.setUpComputer(name: name, networkMode: choice), history: history))
+        }
     }
 
     /// The computer to open once the setup named `name`, asked in `history`, is done: the one
@@ -232,8 +291,23 @@ struct NewComputerPanel: View {
               case .done(let accepted) = ended.end
         else { return }
         let made = asked.flatMap { Self.computerToOpen(after: accepted, name: $0.name, askedIn: $0.history, store: store) }
+        // A copy-in goes on after the setup: the panel stays through the start and the copy.
+        if copyIn.source != nil, let made {
+            chainComputer = made
+            if case .ended = CopyInPhase.of(computer: made, in: store.projection, imports: store.importsByComputer) {
+                openChainComputer()
+            }
+            return
+        }
         close()
         if let made { store.openComputer(made) }
+    }
+
+    /// The copy-in ended, placed or not: the computer opens, and its screen shows the result.
+    private func openChainComputer() {
+        guard let made = chainComputer else { return }
+        close()
+        if store.projection?.computer(made) != nil { store.openComputer(made) }
     }
 }
 
