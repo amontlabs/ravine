@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ravine <ravine@localhost>
+Date: Thu, 10 Dec 2026 23:55:12 +0100
+Subject: [PATCH 25/26] x86_64: give a Linux guest the shared ring, described
+ on its command line
+
+VmmBuilder::ravine_ring(bytes) placed the ring's region after RAM on
+every architecture, but only aarch64 told the guest where it is, in a
+device tree node. An x86_64 guest has no device tree.
+
+On x86_64 Linux hosts (not for TEE guests) the guest now gets the ring's
+guest address and length as "ravine.ring=0x<address>,0x<bytes>" on its
+kernel command line, and the range as a reserved entry of its memory
+map, in the zero page of the 64-bit boot protocol and in the PVH map
+alike. The RAM entries are as before, derived from the end of RAM, so
+the ring is never RAM to the guest: its kernel maps the range only where
+the map says reserved. Vmm::ravine_ring(), and so
+krun_vmm_ravine_ring_address and krun_vmm_ravine_ring_size, return the
+region on x86_64 Linux as on aarch64.
+---
+ bindings/libkrun-via-libc/ffier-krun.json |  7 ++-
+ include/libkrun.h                         |  7 ++-
+ src/arch/src/lib.rs                       |  6 +-
+ src/arch/src/x86_64/mod.rs                | 76 +++++++++++++++++++++++
+ src/libkrun/src/api/vmm_builder.rs        | 12 ++--
+ src/libkrun/src/vmm/builder.rs            | 35 ++++++++++-
+ 6 files changed, 129 insertions(+), 14 deletions(-)
+
+diff --git a/bindings/libkrun-via-libc/ffier-krun.json b/bindings/libkrun-via-libc/ffier-krun.json
+index 88c3329f..de277994 100644
+--- a/bindings/libkrun-via-libc/ffier-krun.json
++++ b/bindings/libkrun-via-libc/ffier-krun.json
+@@ -2076,9 +2076,10 @@
+           "name": "ravine_ring",
+           "doc": [
+             " Give the guest a shared ring of `bytes` (a multiple of the page size) outside its RAM,",
+-            " described by a `ravine,ring` device tree node. The guest kernel writes reports into it and",
+-            " the host reads them in place, at [`Vmm::ravine_ring_address`] for",
+-            " [`Vmm::ravine_ring_size`] bytes; no exit per report. aarch64 only."
++            " described by a `ravine,ring` device tree node on aarch64 and, on x86_64 Linux, by",
++            " `ravine.ring=<address>,<bytes>` on the kernel command line with a reserved entry in the",
++            " memory map. The guest kernel writes reports into it and the host reads them in place, at",
++            " [`Vmm::ravine_ring_address`] for [`Vmm::ravine_ring_size`] bytes; no exit per report."
+           ],
+           "receiver": "value",
+           "params": [
+diff --git a/include/libkrun.h b/include/libkrun.h
+index b40419b6..943d39b2 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -612,9 +612,10 @@ void krun_vmm_builder_shutdown_support(KrunVmmBuilder* handle, bool enabled);
+ typedef void (*krun_vmm_builder_shutdown_support_fn)(KrunVmmBuilder* handle, bool enabled);
+ /**
+  * Give the guest a shared ring of `bytes` (a multiple of the page size) outside its RAM,
+- * described by a `ravine,ring` device tree node. The guest kernel writes reports into it and
+- * the host reads them in place, at [`Vmm::ravine_ring_address`] for
+- * [`Vmm::ravine_ring_size`] bytes; no exit per report. aarch64 only.
++ * described by a `ravine,ring` device tree node on aarch64 and, on x86_64 Linux, by
++ * `ravine.ring=<address>,<bytes>` on the kernel command line with a reserved entry in the
++ * memory map. The guest kernel writes reports into it and the host reads them in place, at
++ * [`Vmm::ravine_ring_address`] for [`Vmm::ravine_ring_size`] bytes; no exit per report.
+  */
+ void krun_vmm_builder_ravine_ring(KrunVmmBuilder* handle, size_t bytes);
+ typedef void (*krun_vmm_builder_ravine_ring_fn)(KrunVmmBuilder* handle, size_t bytes);
+diff --git a/src/arch/src/lib.rs b/src/arch/src/lib.rs
+index d3c9c88f..980039dd 100644
+--- a/src/arch/src/lib.rs
++++ b/src/arch/src/lib.rs
+@@ -25,8 +25,10 @@ pub struct ArchMemoryInfo {
+     #[cfg(target_os = "macos")]
+     pub ipa_size: u32,
+     /// The guest address and size of the shared ring the guest kernel writes reports into, if
+-    /// any. It lies outside guest RAM and is described to the guest by a `ravine,ring` node.
+-    #[cfg(target_arch = "aarch64")]
++    /// any. It lies outside guest RAM. aarch64 describes it to the guest by a `ravine,ring`
++    /// node; x86_64, which has no device tree, by `ravine.ring=` on the kernel command line
++    /// and a reserved entry in the memory map.
++    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+     pub ravine_ring: Option<(u64, u64)>,
+ }
+ 
+diff --git a/src/arch/src/x86_64/mod.rs b/src/arch/src/x86_64/mod.rs
+index 39036173..1539b5ac 100644
+--- a/src/arch/src/x86_64/mod.rs
++++ b/src/arch/src/x86_64/mod.rs
+@@ -203,6 +203,7 @@ pub fn arch_memory_regions(
+         page_size,
+         initrd_addr: ram_last_addr.min(MMIO_MEM_START) - initrd_size,
+         firmware_addr,
++        ravine_ring: None,
+     };
+     (info, regions)
+ }
+@@ -276,6 +277,7 @@ pub fn arch_memory_regions(
+         page_size,
+         initrd_addr: layout::INITRD_SEV_START,
+         firmware_addr: 0,
++        ravine_ring: None,
+     };
+     (info, regions)
+ }
+@@ -406,6 +408,10 @@ fn configure_pvh(
+             );
+         }
+     }
++    // The shared ring is not RAM: the guest kernel maps it only where the map says reserved.
++    if let Some((addr, size)) = arch_memory_info.ravine_ring {
++        add_memmap_entry(&mut memmap, addr, size, E820_RESERVED);
++    }
+     let mut start_info = hvm_start_info {
+         magic: XEN_HVM_START_MAGIC_VALUE,
+         version: 1,
+@@ -523,6 +529,11 @@ fn configure_64bit_boot(
+         }
+     }
+ 
++    // The shared ring is not RAM: the guest kernel maps it only where the map says reserved.
++    if let Some((addr, size)) = arch_memory_info.ravine_ring {
++        add_e820_entry(&mut params.0, addr, size, E820_RESERVED)?;
++    }
++
+     let zero_page_addr = GuestAddress(layout::ZERO_PAGE_START);
+     guest_mem
+         .write_obj(params, zero_page_addr)
+@@ -714,6 +725,71 @@ mod tests {
+         .unwrap();
+     }
+ 
++    /// What `configure_system` tells a guest of `mem_mib` of RAM about its memory, as
++    /// `(address, size, type)`, with the shared ring at `ring` or without one.
++    #[cfg(not(feature = "tee"))]
++    fn memory_map(mem_mib: usize, ring: Option<(u64, u64)>, pvh: bool) -> Vec<(u64, u64, u32)> {
++        let (mut info, regions) = arch_memory_regions(mem_mib << 20, None, 0, 0, None);
++        info.ravine_ring = ring;
++        let gm = GuestMemoryMmap::from_ranges(&regions).unwrap();
++        let cmdline = GuestAddress(layout::CMDLINE_START);
++        configure_system(&gm, &info, cmdline, 1, &None, 1, pvh, false, &[], None).unwrap();
++
++        #[cfg(target_os = "linux")]
++        if pvh {
++            let start: hvm_start_info = gm.read_obj(GuestAddress(layout::PVH_INFO_START)).unwrap();
++            let entry_size = std::mem::size_of::<hvm_memmap_table_entry>() as u64;
++            return (0..u64::from(start.memmap_entries))
++                .map(|i| {
++                    let entry: hvm_memmap_table_entry = gm
++                        .read_obj(GuestAddress(start.memmap_paddr + i * entry_size))
++                        .unwrap();
++                    (entry.addr, entry.size, entry.type_)
++                })
++                .collect();
++        }
++        let params: BootParamsWrapper = gm.read_obj(GuestAddress(layout::ZERO_PAGE_START)).unwrap();
++        (0..usize::from(params.0.e820_entries))
++            .map(|i| {
++                let entry = params.0.e820_map[i];
++                (entry.addr, entry.size, entry.type_)
++            })
++            .collect()
++    }
++
++    /// The ring is the map's last entry, reserved, and the RAM before it is the RAM of a guest
++    /// without a ring: none of it reaches the ring.
++    #[cfg(not(feature = "tee"))]
++    fn assert_map_reserves_the_ring(pvh: bool) {
++        // RAM below the 32-bit gap, then RAM on both sides of it.
++        for mem_mib in [128, 3330] {
++            let (info, _) = arch_memory_regions(mem_mib << 20, None, 0, 0, None);
++            let ring = (info.shm_start_addr, 0x40_8000);
++            assert!(ring.0 >= info.ram_last_addr);
++
++            let without = memory_map(mem_mib, None, pvh);
++            let with = memory_map(mem_mib, Some(ring), pvh);
++            assert_eq!(with.len(), without.len() + 1);
++            assert_eq!(with[..without.len()], without[..]);
++            assert_eq!(with[without.len()], (ring.0, ring.1, E820_RESERVED));
++            for &(addr, size, type_) in &without {
++                assert!(type_ != E820_RAM || addr + size <= ring.0);
++            }
++        }
++    }
++
++    #[cfg(not(feature = "tee"))]
++    #[test]
++    fn zero_page_reserves_the_ravine_ring() {
++        assert_map_reserves_the_ring(false);
++    }
++
++    #[cfg(all(not(feature = "tee"), target_os = "linux"))]
++    #[test]
++    fn pvh_memory_map_reserves_the_ravine_ring() {
++        assert_map_reserves_the_ring(true);
++    }
++
+     #[cfg(feature = "tee")]
+     #[test]
+     fn test_arch_memory_regions_tee_dynamic_firmware_hole() {
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index b3cf0fae..bc29c5ce 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -207,9 +207,10 @@ impl<'a> VmmBuilder<'a> {
+     }
+ 
+     /// Give the guest a shared ring of `bytes` (a multiple of the page size) outside its RAM,
+-    /// described by a `ravine,ring` device tree node. The guest kernel writes reports into it and
+-    /// the host reads them in place, at [`Vmm::ravine_ring_address`] for
+-    /// [`Vmm::ravine_ring_size`] bytes; no exit per report. aarch64 only.
++    /// described by a `ravine,ring` device tree node on aarch64 and, on x86_64 Linux, by
++    /// `ravine.ring=<address>,<bytes>` on the kernel command line with a reserved entry in the
++    /// memory map. The guest kernel writes reports into it and the host reads them in place, at
++    /// [`Vmm::ravine_ring_address`] for [`Vmm::ravine_ring_size`] bytes; no exit per report.
+     pub fn ravine_ring(mut self, bytes: usize) -> Self {
+         self.ravine_ring_size = Some(bytes);
+         self
+@@ -448,7 +449,10 @@ impl<'a> Vmm<'a> {
+     /// atomic loads and check every value before use.
+     pub fn ravine_ring(&self) -> Option<(usize, usize)> {
+         match &self.inner {
+-            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
++            #[cfg(any(
++                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
++                all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++            ))]
+             VmmInner::Vmm { vmm, .. } => {
+                 use vm_memory::GuestMemoryBackend;
+                 let vmm = vmm.lock().unwrap();
+diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
+index f7c173af..44ae8870 100644
+--- a/src/libkrun/src/vmm/builder.rs
++++ b/src/libkrun/src/vmm/builder.rs
+@@ -901,6 +901,13 @@ pub fn build_microvm(
+         kernel_cmdline.insert_str(cmdline).unwrap();
+     }
+ 
++    // x86_64 has no device tree to describe the shared ring in: the guest kernel reads where
++    // it is from its command line, and maps it only if the memory map reserves that range.
++    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
++    if let Some((addr, size)) = arch_memory_info.ravine_ring {
++        kernel_cmdline.insert_str(ravine_ring_param(addr, size))?;
++    }
++
+     // Write the TD-Shim initrd trampoline and firmware sections into guest memory
+     // BEFORE setup_vm()/memory_init(). At this point the GuestMemoryMmap is backed
+     // by plain anonymous mmap pages. Once KVM registers the memory slots (memory_init),
+@@ -2106,6 +2113,13 @@ fn map_ram_in_blocks(
+     }
+ }
+ 
++/// The kernel parameter that tells an x86_64 guest where its shared ring is: its guest
++/// address and its length in bytes, both in hexadecimal.
++#[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
++fn ravine_ring_param(addr: u64, size: u64) -> String {
++    format!("ravine.ring={addr:#x},{size:#x}")
++}
++
+ #[allow(clippy::too_many_arguments)]
+ pub fn create_guest_memory(
+     mem_size: usize,
+@@ -2217,7 +2231,10 @@ pub fn create_guest_memory(
+         let _region = shm_manager
+             .create_ring_region(size)
+             .map_err(StartMicrovmError::ShmCreate)?;
+-        #[cfg(target_arch = "aarch64")]
++        #[cfg(any(
++            target_arch = "aarch64",
++            all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++        ))]
+         {
+             arch_mem_info.ravine_ring = Some((_region.guest_addr.raw_value(), _region.size as u64));
+         }
+@@ -2964,7 +2981,21 @@ pub mod tests {
+     }
+ 
+     #[test]
+-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
++    fn test_ravine_ring_param_is_two_hexadecimal_numbers() {
++        let param = ravine_ring_param(0x1_0000_0000, 0x40_8000);
++        assert_eq!(param, "ravine.ring=0x100000000,0x408000");
++        let mut cmdline = Cmdline::new(arch::CMDLINE_MAX_SIZE);
++        cmdline.insert_str("console=hvc0").unwrap();
++        cmdline.insert_str(param).unwrap();
++        assert_eq!(cmdline.as_str(), "console=hvc0 ravine.ring=0x100000000,0x408000");
++    }
++
++    #[test]
++    #[cfg(any(
++        all(target_os = "macos", target_arch = "aarch64"),
++        all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++    ))]
+     fn test_create_guest_memory_places_the_ravine_ring_after_ram() {
+         const MIB: u64 = 1 << 20;
+         let ring = 4 * MIB as usize + 32 * 1024;

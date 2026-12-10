@@ -1,18 +1,18 @@
 # libkrun
 
-libkrun is the virtual machine monitor of a Linux computer on a Mac: it runs the guest kernel on
-Hypervisor.framework and gives it its disk, its network link, its consoles and its vsock
-connections to the Mac. Ravine runs [libkrun](https://github.com/libkrun/libkrun) with the patches
-here.
+libkrun is the virtual machine monitor of a Linux computer: it runs the guest kernel on
+Hypervisor.framework on a Mac and on KVM on x86_64 Linux, and gives it its disk, its network link,
+its consoles and its vsock connections to the host. Ravine runs
+[libkrun](https://github.com/libkrun/libkrun) with the patches here.
 
 ## Base
 
 - `libkrun` at `715c1c9857576c7a1e2057abcaf4a782ba527f97` (main, 2026-11-23),
-- then `patches/0001` to `0024` with `git am`, in order.
+- then `patches/0001` to `0026` with `git am`, in order.
 
 `./verify-patches.sh --test` does exactly that in a temporary clone and runs the tests of
-`krun-utils`, `krun-devices` (features `blk,net`) and `libkrun` (features `blk,net`). `--keep DIR`
-leaves the patched tree in `DIR` for a build.
+`krun-utils`, `krun-arch`, `krun-devices` (features `blk,net`) and `libkrun` (features `blk,net`).
+`--keep DIR` leaves the patched tree in `DIR` for a build.
 
 ## The patches
 
@@ -42,8 +42,31 @@ leaves the patched tree in `DIR` for a build.
 | 0022 | A waited pause or resume that timed out is withdrawn and never happens later |
 | 0023 | On macOS each vCPU has 1 s to answer a pause or resume, as on Linux |
 | 0024 | virtio-blk: the write hook is told when each change ends, with whether it succeeded (`krun_block_device_set_done_hook`) |
+| 0025 | x86_64 Linux: the guest is told where the shared ring is on its kernel command line, and its memory map reserves the ring |
+| 0026 | x86_64 Linux: `krun_vmm_handle_shutdown` presses an ACPI power button |
 
-0001 to 0015 are the series as first built; 0016 to 0024 harden it.
+0001 to 0015 are the series as first built; 0016 to 0024 harden it; 0025 and 0026 are what an
+x86_64 Linux host needs.
+
+## On an x86_64 Linux host
+
+An x86_64 guest has no device tree. What an arm64 guest reads there reaches it another way.
+
+**The shared ring** (0025). The ring's region lies after RAM, as on arm64. libkrun adds
+`ravine.ring=0x<address>,0x<bytes>` to the kernel command line and lists that range as reserved in
+the memory map it gives the guest. A guest of 1 GiB with a 4 MiB ring boots with
+`ravine.ring=0x100000000,0x400000`. The guest kernel takes the range for its ring only when its
+memory map reserves all of it (`vm/kernel/patches/0010`). `krun_vmm_ravine_ring_address` and
+`krun_vmm_ravine_ring_size` return the region as on a Mac.
+
+**Shutdown** (0026). With ACPI tables (`krun_vmm_builder_acpi`) and
+`krun_vmm_builder_shutdown_support`, the guest's ACPI tables describe a power button (`PNP0C0C`)
+and a generic event device (`ACPI0013`) with an interrupt line of its own.
+`krun_vmm_handle_shutdown` raises that line once. The guest then runs the event device's `_EVT`
+method, which notifies the button of a press, and the guest's init system powers off. Powering
+off writes ACPI S5 to the sleep control register, which ends the VM. A press before the guest
+listens to the button is lost. The guest kernel needs `CONFIG_ACPI_BUTTON`. Without ACPI tables
+the guest has no button and `krun_vmm_handle_shutdown` reports that the feature is disabled.
 
 ## What the hardening holds
 
@@ -103,3 +126,9 @@ Each rule above has a test in the series:
 - `muxer::guest_warning_tests`: a guest connecting 1,000 times to a Mac port is refused each time,
   with at most 21 warnings logged.
 - `block::worker` and `fdt` tests for 0016, 0017 and 0024 (a change that lands, fails, is refused or is dropped ends with the right outcome, or not at all), `log_budget` and console tests for 0018.
+- `x86_64::tests` of `krun-arch` for 0025: in the zero page and in the PVH memory map, the ring is
+  the last entry and reserved, and the RAM entries are those of a guest without a ring.
+  `vmm::builder::tests`: the ring's kernel parameter is two hexadecimal numbers.
+- `x86_64::acpi::tests` of `krun-arch` for 0026: the DSDT holds the button, the event device with
+  its edge-triggered interrupt and the `_EVT` method that notifies the button; without the
+  button's interrupt it holds none of them.

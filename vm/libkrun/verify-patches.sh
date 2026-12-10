@@ -1,6 +1,7 @@
 #!/bin/bash
 # Applies Ravine's libkrun series to its upstream base in a temporary clone and, with --test, runs
-# the tests of the crates the series touches. The clone is removed on exit.
+# the tests of the crates the series touches. The clone is removed on exit. The tests of what the
+# series does for x86_64 Linux hosts (patches 0025 and 0026) are compiled only there.
 #
 #   verify-patches.sh [--test] [--keep DIR]
 #
@@ -37,5 +38,6 @@ echo "applied ${#patches[@]} patches on $BASE"
 
 [ $test -eq 1 ] || exit 0
 cargo test -p krun-utils
+cargo test -p krun-arch
 cargo test -p krun-devices --features blk,net
 cargo test -p libkrun --features blk,net

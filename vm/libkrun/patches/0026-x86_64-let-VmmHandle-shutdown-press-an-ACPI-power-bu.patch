@@ -1,0 +1,636 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ravine <ravine@localhost>
+Date: Thu, 10 Dec 2026 23:58:14 +0100
+Subject: [PATCH 26/26] x86_64: let VmmHandle::shutdown press an ACPI power
+ button on Linux
+
+VmmHandle::shutdown, and so krun_vmm_handle_shutdown, returned
+FeatureDisabled everywhere but on aarch64 macOS, where it presses a GPIO
+key. An x86_64 Linux embedder had no way to ask its guest to shut down
+cleanly.
+
+With VmmBuilder::shutdown_support and ACPI enabled, an x86_64 guest on
+Linux (not a TEE guest) now has a power button in its DSDT (PNP0C0C)
+and, because hardware-reduced ACPI has no fixed power button event, a
+generic event device (ACPI0013) whose _EVT method notifies the button of
+a press. The event device's interrupt is edge-triggered, on a line of
+its own taken from the allocator the other devices draw theirs from, and
+an eventfd registered with KVM raises it. shutdown() writes that
+eventfd. A guest that answers by powering off writes S5 to the sleep
+control register, which AcpiPm already turns into the VM's exit.
+
+The VM keeps the eventfd for as long as it lives, so the line stays
+registered whatever the embedder does with its handles. A press before
+the guest listens to the button is lost, as a press of the GPIO key is.
+Without ACPI there is no button and shutdown() returns FeatureDisabled
+as before.
+---
+ bindings/libkrun-via-libc/ffier-krun.json | 13 +++-
+ include/libkrun.h                         | 13 +++-
+ src/arch/src/x86_64/acpi.rs               | 92 +++++++++++++++++++----
+ src/arch/src/x86_64/mod.rs                | 18 ++++-
+ src/libkrun/src/api/vmm_builder.rs        | 83 +++++++++++++++-----
+ src/libkrun/src/vmm/builder.rs            | 29 +++++++
+ src/libkrun/src/vmm/mod.rs                | 10 +++
+ 7 files changed, 216 insertions(+), 42 deletions(-)
+
+diff --git a/bindings/libkrun-via-libc/ffier-krun.json b/bindings/libkrun-via-libc/ffier-krun.json
+index de277994..06a4c569 100644
+--- a/bindings/libkrun-via-libc/ffier-krun.json
++++ b/bindings/libkrun-via-libc/ffier-krun.json
+@@ -2055,8 +2055,11 @@
+             " Enable the optional guest shutdown device.",
+             "",
+             " When enabled on aarch64 macOS, [`VmmHandle::shutdown`] signals the",
+-            " guest through the PL061 GPIO device. The device is not attached by",
+-            " default. On other platforms, shutdown remains unsupported."
++            " guest through the PL061 GPIO device. When enabled on x86_64 Linux",
++            " with ACPI ([`VmmBuilder::acpi`]), it presses an ACPI power button.",
++            " Neither device is attached by default. On other platforms, and on",
++            " x86_64 Linux without ACPI or for a TEE guest, shutdown remains",
++            " unsupported."
+           ],
+           "receiver": "value",
+           "params": [
+@@ -2279,8 +2282,10 @@
+             " This requires [`VmmBuilder::shutdown_support`] to have been enabled",
+             " before building the VMM. On aarch64 macOS it writes to the GPIO",
+             " device's eventfd, which triggers a restart-key press in the guest. On",
+-            " other platforms, or when support was not enabled, it returns",
+-            " [`VmmError::FeatureDisabled`]."
++            " x86_64 Linux it presses the guest's ACPI power button; a guest that",
++            " answers by powering off (ACPI S5) ends the VM. A press before the",
++            " guest listens to the button is lost. On other platforms, or when",
++            " support was not enabled, it returns [`VmmError::FeatureDisabled`]."
+           ],
+           "receiver": "ref",
+           "params": [],
+diff --git a/include/libkrun.h b/include/libkrun.h
+index 943d39b2..ff38388a 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -605,8 +605,11 @@ typedef void (*krun_vmm_builder_add_smbios_oem_string_fn)(KrunVmmBuilder* handle
+  * Enable the optional guest shutdown device.
+  *
+  * When enabled on aarch64 macOS, [`VmmHandle::shutdown`] signals the
+- * guest through the PL061 GPIO device. The device is not attached by
+- * default. On other platforms, shutdown remains unsupported.
++ * guest through the PL061 GPIO device. When enabled on x86_64 Linux
++ * with ACPI ([`VmmBuilder::acpi`]), it presses an ACPI power button.
++ * Neither device is attached by default. On other platforms, and on
++ * x86_64 Linux without ACPI or for a TEE guest, shutdown remains
++ * unsupported.
+  */
+ void krun_vmm_builder_shutdown_support(KrunVmmBuilder* handle, bool enabled);
+ typedef void (*krun_vmm_builder_shutdown_support_fn)(KrunVmmBuilder* handle, bool enabled);
+@@ -690,8 +693,10 @@ typedef KrunResult (*krun_vmm_handle_resume_wait_fn)(KrunVmmHandle handle, uint3
+  * This requires [`VmmBuilder::shutdown_support`] to have been enabled
+  * before building the VMM. On aarch64 macOS it writes to the GPIO
+  * device's eventfd, which triggers a restart-key press in the guest. On
+- * other platforms, or when support was not enabled, it returns
+- * [`VmmError::FeatureDisabled`].
++ * x86_64 Linux it presses the guest's ACPI power button; a guest that
++ * answers by powering off (ACPI S5) ends the VM. A press before the
++ * guest listens to the button is lost. On other platforms, or when
++ * support was not enabled, it returns [`VmmError::FeatureDisabled`].
+  */
+ KrunResult krun_vmm_handle_shutdown(KrunVmmHandle handle, KrunError* err_out);
+ typedef KrunResult (*krun_vmm_handle_shutdown_fn)(KrunVmmHandle handle, KrunError* err_out);
+diff --git a/src/arch/src/x86_64/acpi.rs b/src/arch/src/x86_64/acpi.rs
+index 603af5a7..9b0159f1 100644
+--- a/src/arch/src/x86_64/acpi.rs
++++ b/src/arch/src/x86_64/acpi.rs
+@@ -5,8 +5,8 @@ use std::result;
+ 
+ use acpi_tables::Aml;
+ use acpi_tables::aml::{
+-    AddressSpace, AddressSpaceCacheable, Device, EISAName, IO, Interrupt, Memory32Fixed, Name,
+-    Package, PackageBuilder, Path, ResourceTemplate, Scope, ZERO,
++    AddressSpace, AddressSpaceCacheable, Device, EISAName, IO, Interrupt, Memory32Fixed, Method,
++    Name, Notify, Package, PackageBuilder, Path, ResourceTemplate, Scope, ZERO,
+ };
+ use acpi_tables::fadt::{FADTBuilder, Flags};
+ use acpi_tables::gas::{AccessSize, AddressSpace as AmlAddressSpace, GAS};
+@@ -38,6 +38,8 @@ const PM1A_CNT_BLK: u32 = 0x604;
+ const SLEEP_CONTROL_REG: u32 = PM1A_CNT_BLK;
+ /// Hardware-reduced ACPI sleep status register.
+ const SLEEP_STATUS_REG: u32 = PM1A_CNT_BLK + 1;
++/// The value a button is notified with when it is pressed (ACPI 6.x, 5.6.6).
++const BUTTON_PRESSED: u8 = 0x80;
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub struct PciFunctionInfo {
+@@ -59,7 +61,11 @@ fn build_rsdp(xsdt_addr: u64) -> Vec<u8> {
+     Rsdp::new(*b"LIBKRN", xsdt_addr).as_bytes().to_vec()
+ }
+ 
+-fn build_dsdt(virtio_mmio_devices: &[(u64, u32)], pci_host: Option<&PciHostInfo>) -> Vec<u8> {
++fn build_dsdt(
++    virtio_mmio_devices: &[(u64, u32)],
++    pci_host: Option<&PciHostInfo>,
++    power_button_gsi: Option<u32>,
++) -> Vec<u8> {
+     let mut aml_body = Vec::new();
+ 
+     // (io_base, irq, acpi_device_name) — PC/AT standard COM port assignments
+@@ -146,6 +152,25 @@ fn build_dsdt(virtio_mmio_devices: &[(u64, u32)], pci_host: Option<&PciHostInfo>
+         .to_aml_bytes(&mut aml_body);
+     }
+ 
++    if let Some(gsi) = power_button_gsi {
++        // The power button the guest's ACPI button driver listens to.
++        let hid = Name::new(Path::new("_HID"), &EISAName::new("PNP0C0C"));
++        let uid = Name::new(Path::new("_UID"), &0u32);
++        Device::new(Path::new("PWRB"), vec![&hid, &uid]).to_aml_bytes(&mut aml_body);
++
++        // Hardware-reduced ACPI has no fixed power button event. A generic event device
++        // turns an interrupt into the button's notification instead: the guest runs _EVT
++        // each time the line is raised.
++        let hid = Name::new(Path::new("_HID"), &"ACPI0013");
++        let uid = Name::new(Path::new("_UID"), &0u32);
++        let irq_res = Interrupt::new(true, true, false, false, gsi);
++        let crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(vec![&irq_res]));
++        let button = Path::new("\\_SB_.PWRB");
++        let notify = Notify::new(&button, &BUTTON_PRESSED);
++        let evt = Method::new(Path::new("_EVT"), 1, true, vec![&notify]);
++        Device::new(Path::new("GED0"), vec![&hid, &uid, &crs, &evt]).to_aml_bytes(&mut aml_body);
++    }
++
+     let scope_bytes = Scope::raw(Path::new("\\_SB_"), aml_body);
+     // Both sleep types are zero, matching AcpiPm's S5 encoding.
+     let s5 = Package::new(vec![&0u8, &0u8]);
+@@ -245,18 +270,20 @@ pub enum Error {
+ pub type Result<T> = result::Result<T, Error>;
+ 
+ /// Builds and writes RSDP, XSDT, FADT, DSDT, MCFG (if PCI is enabled) and MADT into guest memory
+-/// starting at `RSDP_ADDR`.
++/// starting at `RSDP_ADDR`. With `power_button_gsi`, the DSDT describes a power button that the
++/// guest takes for pressed each time that interrupt line is raised.
+ pub fn setup_acpi(
+     mem: &GuestMemoryMmap,
+     num_cpus: u8,
+     virtio_mmio_devices: &[(u64, u32)],
+     pci_host: Option<&PciHostInfo>,
++    power_button_gsi: Option<u32>,
+ ) -> Result<()> {
+     if u32::from(num_cpus) > MAX_SUPPORTED_CPUS {
+         return Err(Error::TooManyCpus);
+     }
+ 
+-    let dsdt = build_dsdt(virtio_mmio_devices, pci_host);
++    let dsdt = build_dsdt(virtio_mmio_devices, pci_host, power_button_gsi);
+     let madt = build_madt(num_cpus);
+     let mcfg = pci_host.map(build_mcfg);
+ 
+@@ -364,7 +391,7 @@ mod tests {
+     #[test]
+     fn dsdt_contains_device_nodes() {
+         let devices = vec![(0xd000_0000u64, 5u32), (0xd000_1000, 6)];
+-        let bytes = build_dsdt(&devices, None);
++        let bytes = build_dsdt(&devices, None, None);
+ 
+         assert_eq!(&bytes[..4], b"DSDT");
+ 
+@@ -380,7 +407,7 @@ mod tests {
+ 
+     #[test]
+     fn dsdt_empty_devices() {
+-        let bytes = build_dsdt(&[], None);
++        let bytes = build_dsdt(&[], None, None);
+ 
+         assert_eq!(&bytes[..4], b"DSDT");
+         let sum: u8 = bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+@@ -391,10 +418,49 @@ mod tests {
+         assert!(length > 36);
+     }
+ 
++    fn contains(bytes: &[u8], part: &[u8]) -> bool {
++        bytes.windows(part.len()).any(|window| window == part)
++    }
++
++    #[test]
++    fn dsdt_power_button_is_pressed_by_a_generic_event_device() {
++        let gsi = 5u32;
++        let bytes = build_dsdt(&[], None, Some(gsi));
++        assert_eq!(
++            bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
++            0
++        );
++
++        // The button: a device with the EISA id PNP0C0C.
++        assert!(contains(&bytes, b"PWRB"));
++        assert!(contains(&bytes, &[0x0c, 0x41, 0xd0, 0x0c, 0x0c]));
++
++        // The event device, with one edge-triggered interrupt on the button's line.
++        assert!(contains(&bytes, b"ACPI0013\0"));
++        let mut descriptor = vec![0x89, 6, 0, 0x03, 1];
++        descriptor.extend_from_slice(&gsi.to_le_bytes());
++        assert!(contains(&bytes, &descriptor));
++
++        // _EVT, serialized and of one argument, notifies \_SB_.PWRB of a press.
++        let mut evt = b"_EVT".to_vec();
++        evt.extend_from_slice(&[0x09, 0x86, b'\\', 0x2e]);
++        evt.extend_from_slice(b"_SB_PWRB");
++        evt.extend_from_slice(&[0x0a, BUTTON_PRESSED]);
++        assert!(contains(&bytes, &evt));
++    }
++
++    #[test]
++    fn dsdt_has_no_power_button_without_its_interrupt() {
++        let bytes = build_dsdt(&[(0xd000_0000, 5)], None, None);
++        assert!(!contains(&bytes, b"PWRB"));
++        assert!(!contains(&bytes, b"ACPI0013"));
++        assert!(!contains(&bytes, b"_EVT"));
++    }
++
+     #[test]
+     fn dsdt_virtio_interrupts_are_edge_triggered() {
+         let devices = [(0xd000_0000, 5u32), (0xd000_1000, 6)];
+-        let bytes = build_dsdt(&devices, None);
++        let bytes = build_dsdt(&devices, None, None);
+ 
+         for (_, irq) in devices {
+             let mut descriptor = vec![0x89, 6, 0, 0x03, 1];
+@@ -419,7 +485,7 @@ mod tests {
+                 gsi: 5,
+             }],
+         };
+-        let bytes = build_dsdt(&[], Some(&pci_host));
++        let bytes = build_dsdt(&[], Some(&pci_host), None);
+ 
+         assert!(bytes.windows(4).any(|part| part == b"PCI0"));
+         assert!(bytes.windows(4).any(|part| part == b"_PRT"));
+@@ -497,7 +563,7 @@ mod tests {
+         let window_size = (HIMEM_START - RSDP_ADDR) as usize;
+         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(RSDP_ADDR), window_size)]).unwrap();
+ 
+-        setup_acpi(&mem, 4, &[], None).unwrap();
++        setup_acpi(&mem, 4, &[], None, None).unwrap();
+ 
+         let rsdp: [u8; 8] = {
+             let mut buf = [0u8; 8];
+@@ -518,7 +584,7 @@ mod tests {
+             functions: Vec::new(),
+         };
+ 
+-        setup_acpi(&mem, 1, &[], Some(&pci_host)).unwrap();
++        setup_acpi(&mem, 1, &[], Some(&pci_host), None).unwrap();
+ 
+         let mut rsdp = [0; 36];
+         mem.read_slice(&mut rsdp, GuestAddress(RSDP_ADDR)).unwrap();
+@@ -542,7 +608,7 @@ mod tests {
+     #[test]
+     fn setup_acpi_fails_if_window_too_small() {
+         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(RSDP_ADDR), 8)]).unwrap();
+-        assert!(setup_acpi(&mem, 4, &[], None).is_err());
++        assert!(setup_acpi(&mem, 4, &[], None, None).is_err());
+     }
+ 
+     #[test]
+@@ -550,6 +616,6 @@ mod tests {
+         let window_size = (HIMEM_START - RSDP_ADDR) as usize;
+         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(RSDP_ADDR), window_size)]).unwrap();
+ 
+-        assert_eq!(setup_acpi(&mem, 255, &[], None), Err(Error::TooManyCpus));
++        assert_eq!(setup_acpi(&mem, 255, &[], None, None), Err(Error::TooManyCpus));
+     }
+ }
+diff --git a/src/arch/src/x86_64/mod.rs b/src/arch/src/x86_64/mod.rs
+index 1539b5ac..15c32579 100644
+--- a/src/arch/src/x86_64/mod.rs
++++ b/src/arch/src/x86_64/mod.rs
+@@ -301,6 +301,7 @@ pub fn setup_mptable_for_tdshim(guest_mem: &GuestMemoryMmap, num_cpus: u8) -> su
+ /// * `num_cpus` - Number of virtual CPUs the guest will have.
+ /// * `pvh` - Whether to use the PVH boot protocol.
+ /// * `pci_host` - The PCI host configuration if enabled.
++/// * `power_button_gsi` - The interrupt line of the guest's ACPI power button, if it has one.
+ #[allow(unused_variables, clippy::too_many_arguments)]
+ pub fn configure_system(
+     guest_mem: &GuestMemoryMmap,
+@@ -313,10 +314,17 @@ pub fn configure_system(
+     acpi_enabled: bool,
+     virtio_mmio_devices: &[(u64, u32)],
+     pci_host: Option<&PciHostInfo>,
++    power_button_gsi: Option<u32>,
+ ) -> super::Result<()> {
+     if acpi_enabled {
+-        acpi::setup_acpi(guest_mem, num_cpus, virtio_mmio_devices, pci_host)
+-            .map_err(Error::AcpiSetup)?;
++        acpi::setup_acpi(
++            guest_mem,
++            num_cpus,
++            virtio_mmio_devices,
++            pci_host,
++            power_button_gsi,
++        )
++        .map_err(Error::AcpiSetup)?;
+     } else {
+         // Note that this puts the mptable at the last 1k of Linux's 640k base RAM
+         #[cfg(not(feature = "tee"))]
+@@ -659,6 +667,7 @@ mod tests {
+             false,
+             &[],
+             None,
++            None,
+         );
+         assert!(config_err.is_err());
+         #[cfg(not(feature = "tee"))]
+@@ -683,6 +692,7 @@ mod tests {
+             false,
+             &[],
+             None,
++            None,
+         )
+         .unwrap();
+ 
+@@ -702,6 +712,7 @@ mod tests {
+             false,
+             &[],
+             None,
++            None,
+         )
+         .unwrap();
+ 
+@@ -721,6 +732,7 @@ mod tests {
+             false,
+             &[],
+             None,
++            None,
+         )
+         .unwrap();
+     }
+@@ -733,7 +745,7 @@ mod tests {
+         info.ravine_ring = ring;
+         let gm = GuestMemoryMmap::from_ranges(&regions).unwrap();
+         let cmdline = GuestAddress(layout::CMDLINE_START);
+-        configure_system(&gm, &info, cmdline, 1, &None, 1, pvh, false, &[], None).unwrap();
++        configure_system(&gm, &info, cmdline, 1, &None, 1, pvh, false, &[], None, None).unwrap();
+ 
+         #[cfg(target_os = "linux")]
+         if pvh {
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index bc29c5ce..35daaf34 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -15,7 +15,10 @@ use crate::vmm::resources::VmResources;
+ use crate::vmm::vmm_config::machine_config::VmConfig;
+ use crossbeam_channel::unbounded;
+ use polly::event_manager::EventManager;
+-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[cfg(any(
++    all(target_arch = "aarch64", target_os = "macos"),
++    all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++))]
+ use utils::eventfd::EventFd;
+ #[cfg(any(target_os = "macos", target_os = "linux"))]
+ use utils::pollable_channel::PollableChannelSender;
+@@ -199,8 +202,11 @@ impl<'a> VmmBuilder<'a> {
+     /// Enable the optional guest shutdown device.
+     ///
+     /// When enabled on aarch64 macOS, [`VmmHandle::shutdown`] signals the
+-    /// guest through the PL061 GPIO device. The device is not attached by
+-    /// default. On other platforms, shutdown remains unsupported.
++    /// guest through the PL061 GPIO device. When enabled on x86_64 Linux
++    /// with ACPI ([`VmmBuilder::acpi`]), it presses an ACPI power button.
++    /// Neither device is attached by default. On other platforms, and on
++    /// x86_64 Linux without ACPI or for a TEE guest, shutdown remains
++    /// unsupported.
+     pub fn shutdown_support(mut self, enabled: bool) -> Self {
+         self.shutdown_support = enabled;
+         self
+@@ -228,7 +234,10 @@ enum VmmInner {
+         event_manager: EventManager,
+         #[allow(dead_code)]
+         _worker_sender: crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
+-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++        #[cfg(any(
++            all(target_arch = "aarch64", target_os = "macos"),
++            all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++        ))]
+         shutdown_efd: Option<EventFd>,
+         #[cfg(any(target_os = "macos", target_os = "linux"))]
+         pause_supported: bool,
+@@ -254,7 +263,10 @@ pub struct VmmHandle {
+     vm_ctl_tx: PollableChannelSender<VmCtl>,
+     #[cfg(any(target_os = "macos", target_os = "linux"))]
+     pause_supported: bool,
+-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    #[cfg(any(
++        all(target_arch = "aarch64", target_os = "macos"),
++        all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++    ))]
+     shutdown_efd: Option<EventFd>,
+ }
+ 
+@@ -265,7 +277,10 @@ impl Clone for VmmHandle {
+             vm_ctl_tx: self.vm_ctl_tx.clone(),
+             #[cfg(any(target_os = "macos", target_os = "linux"))]
+             pause_supported: self.pause_supported,
+-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++            #[cfg(any(
++                all(target_arch = "aarch64", target_os = "macos"),
++                all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++            ))]
+             shutdown_efd: self
+                 .shutdown_efd
+                 .as_ref()
+@@ -360,10 +375,15 @@ impl VmmHandle {
+     /// This requires [`VmmBuilder::shutdown_support`] to have been enabled
+     /// before building the VMM. On aarch64 macOS it writes to the GPIO
+     /// device's eventfd, which triggers a restart-key press in the guest. On
+-    /// other platforms, or when support was not enabled, it returns
+-    /// [`VmmError::FeatureDisabled`].
++    /// x86_64 Linux it presses the guest's ACPI power button; a guest that
++    /// answers by powering off (ACPI S5) ends the VM. A press before the
++    /// guest listens to the button is lost. On other platforms, or when
++    /// support was not enabled, it returns [`VmmError::FeatureDisabled`].
+     pub fn shutdown(&self) -> Result<(), VmmError> {
+-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++        #[cfg(any(
++            all(target_arch = "aarch64", target_os = "macos"),
++            all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++        ))]
+         {
+             let Some(shutdown_efd) = &self.shutdown_efd else {
+                 return Err(VmmError::FeatureDisabled());
+@@ -372,7 +392,10 @@ impl VmmHandle {
+                 .write(1)
+                 .map_err(|e| VmmError::Internal(format!("shutdown: {e}")))
+         }
+-        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
++        #[cfg(not(any(
++            all(target_arch = "aarch64", target_os = "macos"),
++            all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++        )))]
+         Err(VmmError::FeatureDisabled())
+     }
+ }
+@@ -388,7 +411,10 @@ impl<'a> Vmm<'a> {
+             VmmInner::Vmm {
+                 #[cfg(any(target_os = "macos", target_os = "linux"))]
+                 vmm,
+-                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++                #[cfg(any(
++                    all(target_arch = "aarch64", target_os = "macos"),
++                    all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++                ))]
+                 shutdown_efd,
+                 #[cfg(any(target_os = "macos", target_os = "linux"))]
+                 pause_supported,
+@@ -398,7 +424,10 @@ impl<'a> Vmm<'a> {
+                 vm_ctl_tx: vmm.lock().unwrap().vm_ctl_sender(),
+                 #[cfg(any(target_os = "macos", target_os = "linux"))]
+                 pause_supported: *pause_supported,
+-                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++                #[cfg(any(
++                    all(target_arch = "aarch64", target_os = "macos"),
++                    all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++                ))]
+                 shutdown_efd: shutdown_efd
+                     .as_ref()
+                     .map(|efd| efd.try_clone().expect("dup shutdown_efd")),
+@@ -620,23 +649,38 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
+ 
+     let (sender, receiver) = unbounded();
+ 
+-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+-    let shutdown_efd = if builder_cfg.shutdown_support {
++    // On x86_64 the button is described in the ACPI tables: without them there is none.
++    #[cfg(any(
++        all(target_arch = "aarch64", target_os = "macos"),
++        all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++    ))]
++    let shutdown_efd = if builder_cfg.shutdown_support
++        && (cfg!(target_arch = "aarch64") || builder_cfg.acpi)
++    {
+         Some(EventFd::new(utils::eventfd::EFD_NONBLOCK).map_err(|_| VmmError::ResourceAlloc())?)
+     } else {
+         None
+     };
+-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
++    #[cfg(not(any(
++        all(target_arch = "aarch64", target_os = "macos"),
++        all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++    )))]
+     let _ = builder_cfg.shutdown_support;
+ 
+     let inner = crate::vmm::builder::build_microvm(
+         &vm_resources,
+         &mut event_manager,
+-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++        #[cfg(any(
++            all(target_arch = "aarch64", target_os = "macos"),
++            all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++        ))]
+         shutdown_efd
+             .as_ref()
+             .map(|efd| EventFd::try_clone(efd).expect("dup shutdown_efd")),
+-        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
++        #[cfg(not(any(
++            all(target_arch = "aarch64", target_os = "macos"),
++            all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++        )))]
+         None,
+         sender.clone(),
+         device_manager,
+@@ -674,7 +718,10 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
+             vmm: inner,
+             event_manager,
+             _worker_sender: sender,
+-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++            #[cfg(any(
++                all(target_arch = "aarch64", target_os = "macos"),
++                all(target_arch = "x86_64", target_os = "linux", not(feature = "tee"))
++            ))]
+             shutdown_efd,
+             #[cfg(any(target_os = "macos", target_os = "linux"))]
+             pause_supported: !cfg!(any(feature = "amd-sev", feature = "tdx"))
+diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
+index 44ae8870..c4e84321 100644
+--- a/src/libkrun/src/vmm/builder.rs
++++ b/src/libkrun/src/vmm/builder.rs
+@@ -1193,6 +1193,20 @@ pub fn build_microvm(
+     // so that devices on different transports never share a line.
+     let irq_allocator = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
+ 
++    // The guest's power button raises an interrupt line of its own, which the ACPI tables
++    // describe: a guest without them gets no button.
++    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
++    let power_button = match _shutdown_efd {
++        Some(efd) if vm_resources.acpi_enabled => {
++            let gsi = irq_allocator
++                .alloc()
++                .map_err(|e| Error::RegisterMMIODevice(e.into()))
++                .map_err(StartMicrovmError::Internal)?;
++            Some((efd, gsi))
++        }
++        _ => None,
++    };
++
+     #[cfg(all(
+         target_arch = "x86_64",
+         any(target_os = "linux", target_os = "windows")
+@@ -1263,6 +1277,19 @@ pub fn build_microvm(
+             Some(intc.clone()),
+         )?;
+ 
++        // Each write to the power button's eventfd raises its line once, as an edge.
++        #[cfg(not(feature = "tee"))]
++        if let Some((efd, gsi)) = &power_button {
++            vm.fd()
++                .register_irqfd(efd, *gsi)
++                .map_err(|e| {
++                    Error::LegacyIOBus(device_manager::legacy::Error::EventFd(
++                        io::Error::from_raw_os_error(e.errno()),
++                    ))
++                })
++                .map_err(StartMicrovmError::Internal)?;
++        }
++
+         let kernel_boot = vm_resources.firmware_config.is_none() && !cfg!(feature = "tee");
+ 
+         vcpus = create_vcpus_x86_64(
+@@ -1447,6 +1474,8 @@ pub fn build_microvm(
+             any(target_os = "linux", target_os = "windows")
+         ))]
+         pci_device_manager,
++        #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
++        power_button,
+         #[cfg(any(target_os = "macos", target_os = "linux"))]
+         vm_ctl_tx,
+         #[cfg(any(target_os = "macos", target_os = "linux"))]
+diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
+index 5481b464..31851d7f 100644
+--- a/src/libkrun/src/vmm/mod.rs
++++ b/src/libkrun/src/vmm/mod.rs
+@@ -181,6 +181,10 @@ pub struct Vmm {
+         any(target_os = "linux", target_os = "windows")
+     ))]
+     pub(crate) pci_device_manager: Option<PciHostManager>,
++    /// The guest's ACPI power button: the eventfd that presses it and the interrupt line it
++    /// raises. KVM raises the line on each write for as long as the eventfd is open.
++    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
++    pub(crate) power_button: Option<(EventFd, u32)>,
+ 
+     // Out-of-band live pause/resume requests: the C API sends `VmCtl` from
+     // another thread; the event loop freezes or wakes the vCPUs. A single
+@@ -657,6 +661,11 @@ impl Vmm {
+             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+             let pci_host_info = None;
+ 
++            #[cfg(all(target_os = "linux", not(feature = "tee")))]
++            let power_button_gsi = self.power_button.as_ref().map(|(_, gsi)| *gsi);
++            #[cfg(not(all(target_os = "linux", not(feature = "tee"))))]
++            let power_button_gsi = None;
++
+             arch::x86_64::configure_system(
+                 &self.guest_memory,
+                 &self.arch_memory_info,
+@@ -668,6 +677,7 @@ impl Vmm {
+                 _acpi_enabled,
+                 _virtio_mmio_devices,
+                 pci_host_info.as_ref(),
++                power_button_gsi,
+             )
+             .map_err(Error::ConfigureSystem)?;
+         }
