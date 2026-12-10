@@ -3,5 +3,6 @@
   "answer": "No. Nothing from your device is shared into a computer, so no Nix store is shared into one, on macOS or on Linux. Each computer keeps its Nix store on its own disk. Ravine keeps the disk it built from a recipe, and each computer made from that recipe starts as a copy of it that shares blocks (`fork-shares-disk-blocks-v3`), so computers of one recipe store what they hold in common once. Two recipes do not share: a package both include is stored once for each.",
   "needs": [
     "fork-shares-disk-blocks-v3"
-  ]
+  ],
+  "verdict": "take"
 }
