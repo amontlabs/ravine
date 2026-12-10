@@ -3,5 +3,6 @@
   "answer": "Ravine ships no copy of vendor-licensed coding agents such as Claude Code or Codex. A recipe that includes a coding agent names its version and that version's SHA-256 checksum. When Ravine builds the recipe inside the isolated build computer, it fetches that version directly from the vendor as a fixed-output fetch and checks it against the checksum; computers made from the recipe start from that cached disk (`nix-store-shared`). If the download fails or the checksum differs, the recipe is not built and no computer is made from it, and Ravine says which download failed and why.",
   "needs": [
     "nix-store-shared"
-  ]
+  ],
+  "verdict": "take"
 }
