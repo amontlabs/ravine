@@ -27,3 +27,11 @@ The options:
 
 Recommended: take it, staying in `later` behind `linux-server-host` and `reaching-a-host`. It gives
 one person several hosts in one app and command while keeping the engine core strictly single-node.
+
+## Protocol model
+
+An agent's part, 10 December 2026. Client-side multiplexing across local and remote SSH-relayed
+engines, transport drops, reconnect/resync, idempotent call retries, and explicit offline-host
+reporting without degrading local operations are modeled in
+`research/2026-12-10-multi-host-and-recipes-tla/` (`MultiHostRelay.tla`: 35,638 generated / 10,786
+distinct states, graph depth 42, 32/32 actions covered, 2 planted faults caught, TLC exit 0).

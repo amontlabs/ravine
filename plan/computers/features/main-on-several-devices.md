@@ -33,3 +33,11 @@ building it earlier than its place in "Later". Two questions follow from it, sti
 - Whether "main on several devices" needs main reached from outside the local network, or whether
   most such Mac minis sit on the same network as the laptop at night.
 
+## Protocol model
+
+An agent's part, 10 December 2026. Cross-machine engine reachability over SSH stdio relay, version
+handshake, follow resync, idempotent call retries (`call-ids`), `outcomeUnknown` honesty, and
+unreachable-host visibility are modeled in `research/2026-12-10-multi-host-and-recipes-tla/`
+(`MultiHostRelay.tla`: 35,638 generated / 10,786 distinct states, graph depth 42, 32/32 actions
+covered, 2 planted faults caught, TLC exit 0).
+

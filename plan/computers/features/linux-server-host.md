@@ -67,3 +67,12 @@ An agent's part, 9 December 2026. Model providers apply stricter reputation scor
 subscription logins originating from cloud and datacenter IP ranges than to native macOS peer
 computers running on a personal Mac (`computers-main-on-a-mac`, `where-computers-run`). API keys
 therefore remain the primary authentication path on remote Linux server hosts.
+
+## Protocol model
+
+An agent's part, 10 December 2026. The Linux server host runs the same single-owner engine and
+per-computer helper protocol already verified for macOS Linux guests (`research/2026-12-08-base-image-prep-tla/`
+for crash-safe offline base-image preparation and `engine/sim/` for storage/helper invariants),
+extended with Linux `FICLONE` reflinks, `/dev/kvm`, and x86_64 PVH `vmlinux` + E820 report ring.
+Remote access over SSH stdio is modeled in `research/2026-12-10-multi-host-and-recipes-tla/`
+(`MultiHostRelay.tla`: 35,638 generated / 10,786 distinct states, 32/32 actions covered, exit 0).

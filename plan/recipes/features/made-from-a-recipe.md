@@ -45,3 +45,11 @@ An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-r
   Each approval is bound to its app's code requirement (`approvals-set-by-a-recipe`).
 - Each computer keeps its own Nix store on its own disk, so there is no shared store to poison
   (`nix-store-shared` holds).
+
+## Protocol model
+
+An agent's part, 10 December 2026. Isolated blank-computer recipe builds, exclusive cache build
+locking, offline identity stripping, crash-safe flush-before-rename cache publishing, concurrent
+create callers, and unique per-computer identity assignment are modeled in
+`research/2026-12-10-multi-host-and-recipes-tla/` (`RecipeBuildCache.tla`: 6,502 generated / 1,854
+distinct states, graph depth 27, 26/26 actions covered, 3 planted faults caught, TLC exit 0).
