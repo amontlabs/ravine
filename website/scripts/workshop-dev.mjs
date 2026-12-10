@@ -23,7 +23,7 @@ const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.woff': 'font/woff',
-  '.mp4': 'video/mp4', '.webm': 'video/webm', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml',
   '.mp3': 'audio/mpeg', '.otf': 'font/otf', '.ttf': 'font/ttf',
 };
 
@@ -125,8 +125,11 @@ export async function startDev({ fake = false, planDir = PLAN, port = 4174, host
       return res.end();
     }
     if (!path) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      return res.end('Not found');
+      // As deployed: the site's 404 page, with its status; plain text when the build has none.
+      const page = await file(join(distDir, '404.html'));
+      res.writeHead(404, { 'Content-Type': page ? TYPES['.html'] : 'text/plain; charset=utf-8' });
+      if (!page || req.method === 'HEAD') return res.end(page ? undefined : 'Not found');
+      return createReadStream(page).on('error', () => res.destroy()).pipe(res);
     }
     res.writeHead(200, { 'Content-Type': TYPES[extname(path)] || 'application/octet-stream' });
     if (req.method === 'HEAD') return res.end();

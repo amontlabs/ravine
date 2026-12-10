@@ -201,6 +201,32 @@ describe('the home page', () => {
     expect(icon).toContain('prefers-color-scheme: dark');
   });
 
+  it('links the SVG icon, the ICO and the touch icon from every page, and the files exist', () => {
+    for (const page of [html, workshop, read('404.html')]) {
+      const links = [...parse(page).querySelectorAll('link[rel~="icon"], link[rel="apple-touch-icon"]')].map((link) => [link.getAttribute('rel'), link.getAttribute('href'), link.getAttribute('sizes') ?? link.getAttribute('type')]);
+      expect(links).toEqual([
+        ['icon', '/favicon.ico', '32x32'],
+        ['icon', '/favicon.svg', 'image/svg+xml'],
+        ['apple-touch-icon', '/apple-touch-icon.png', null],
+      ]);
+    }
+    const png = readFileSync(join(process.cwd(), 'public/apple-touch-icon.png'));
+    expect(png.subarray(1, 4).toString()).toBe('PNG');
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([180, 180]);
+    expect(png[25]).toBe(2); // RGB, no alpha: iOS fills a transparent touch icon with black.
+    expect(existsSync(join(process.cwd(), 'public/apple-touch-icon-precomposed.png'))).toBe(true);
+    const ico = readFileSync(join(process.cwd(), 'public/favicon.ico'));
+    expect([ico.readUInt16LE(2), ico.readUInt16LE(4), ico[6], ico[22]]).toEqual([1, 2, 16, 32]);
+  });
+
+  it('robots.txt names the sitemap and keeps crawlers off the API; the sitemap lists the home page and the Workshop only', () => {
+    expect(read('public/robots.txt').split('\n').filter(Boolean)).toEqual([
+      'User-agent: *', 'Allow: /', 'Disallow: /api/', 'Sitemap: https://ravine.sh/sitemap.xml',
+    ]);
+    const sitemap = parse(read('public/sitemap.xml').replace(/<\?xml[^>]*\?>/, ''));
+    expect([...sitemap.querySelectorAll('loc')].map((loc) => loc.textContent)).toEqual(['https://ravine.sh/', 'https://ravine.sh/workshop']);
+  });
+
   it('keeps the theme picker consistent with the Workshop page', () => {
     expect(theme).not.toMatch(/iframe|postMessage|data-dark-source/);
     expect(html).toContain('data-theme-picker');

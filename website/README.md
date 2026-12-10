@@ -11,7 +11,11 @@ The public site at [ravine.sh](https://ravine.sh), built with Vite. It has two p
   - Anyone signed in with GitHub can upvote, comment, and submit feature proposals via the accessible `+ Propose` modal dialog. Decisions are taken by the owner outside the browser (`plan take` / `plan drop`); the Workshop never commits to the repository.
 - **Films** (`/films/<id>/`, made by `scripts/films.mjs`): standalone film player pages. See [Films](#films).
 
-Shared files: `src/site.css` (tokens, the frame, header, footer, buttons, theme switch), `public/theme.js` (first-paint light/dark/System theme), `public/fonts/` (self-hosted IBM Plex Serif Italic, Sans, and Mono, with local fallback faces sized to Plex's metrics so the swap moves nothing), and `public/favicon.svg` (the Overhang r mark).
+Shared files: `src/site.css` (tokens, the frame, header, footer, buttons, theme switch), `public/theme.js` (first-paint light/dark/System theme), `public/fonts/` (self-hosted IBM Plex Serif Italic, Sans, and Mono, with local fallback faces sized to Plex's metrics so the swap moves nothing), `public/favicon.svg` (the Overhang r mark) and `404.html` (the page for a path with no file: the same header and footer, a heading and two links; `prepare-vercel.mjs` serves it with status 404 for every path but `/api/`, and `workshop:dev` does the same).
+
+`public/robots.txt` allows everything but `/api/` and names `https://ravine.sh/sitemap.xml`; `public/sitemap.xml` lists the home page and the Workshop (film pages are shown inside the Workshop, so they stay out). Both are written by hand; add a page to the sitemap when the site gets one.
+
+Icons: browsers take the SVG; `public/favicon.ico` (16 and 32 px) and `public/apple-touch-icon.png` (180 px on the light page background, opaque because iOS fills a transparent icon with black; also served as `apple-touch-icon-precomposed.png`) are for clients that cannot. They are generated once from `public/favicon.svg`'s light colours and committed, like `public/og.png`. After changing the mark, run `node scripts/make-icons.mjs` (needs Playwright's Chromium) and commit the three files.
 
 Colours carry one meaning each, in both themes: Clay (`--accent`) is Ravine and its outside control (the mark's lower slab, the playhead, the selection edge, the control's bead) and is never drawn thinner than 1.9 px; amber (`--warn`) waits for you (a hold, a gap, a host seen for the first time); carmine (`--bad`) is wrong or denied; emerald (`--ok`) is running, passed or validated; indigo (`--opinion`) is an opinion or an extension. Primary buttons are ink.
 
@@ -96,7 +100,7 @@ The API server uses Node's standard library only (`crypto`, `fetch`, `http`).
 
 ## Films
 
-A film in `films/` is code and sound (`explainer.js`, `film.json`, `voice.json`, and `voice/*.mp3`). The `films` plugin in `vite.config.ts` calls `scripts/films.mjs` during `vite build` to write standalone player pages under `dist/films/<id>/` and shared assets under `dist/films/player/`, refusing symlinks or incomplete film directories. `/films/` answers `Content-Security-Policy: frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`; every other path refuses framing (`frame-ancestors 'none'`, `X-Frame-Options: DENY`).
+A film in `films/` is code and sound (`explainer.js`, `film.json`, `voice.json`, and `voice/*.mp3`). The `films` plugin in `vite.config.ts` calls `scripts/films.mjs` during `vite build` to write standalone player pages under `dist/films/<id>/` and shared assets under `dist/films/player/`, refusing symlinks or incomplete film directories. Each page's head carries what the other pages' do (description from the film's `line`, canonical and `og:` tags with the site's share image, theme colour and the icons), written by `filmHead` in `scripts/films.mjs` beside the film's title. `/films/` answers `Content-Security-Policy: frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`; every other path refuses framing (`frame-ancestors 'none'`, `X-Frame-Options: DENY`).
 
 ## Build and deploy
 
