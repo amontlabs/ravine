@@ -3,5 +3,6 @@
   "answer": "A recipe is a short file in TOML. It names the system, the pieces it includes (once `recipes-of-pieces` is built), the packages it adds by name and version, pinned coding agents, and the rules, secrets, channels and resources its computer needs. The format is Ravine's own, in the shape devbox and Flox use for the same job, so that a person reads a recipe in a minute and a model writes one correctly. Before making or starting a computer, Ravine runs a fail-closed preflight plan that lists every requested host, secret, channel and resource for your yes, names any line it cannot use, and refuses to start if a required capability cannot be satisfied.",
   "needs": [
     "recipe-pieces"
-  ]
+  ],
+  "verdict": "take"
 }
