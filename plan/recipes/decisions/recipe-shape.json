@@ -1,6 +1,6 @@
 {
   "asks": "What shape does a recipe have on each system?",
-  "answer": "A recipe has the same shape on both systems: a system pinned to one version, then a layer built by Nix. On Linux the system is Ubuntu, an ordinary distribution, so that a program an agent downloads runs as on any Linux machine. On macOS it is the version of macOS the recipe names, installed from Apple's own image.",
+  "answer": "A recipe has the same shape on both systems: a pinned base system (`computer-image`), then a layer built by Nix. On Linux the system is Ubuntu, an ordinary distribution, so that a program an agent downloads runs as on any Linux machine. On macOS it is the Mac's own macOS version from Apple's restore image, which a recipe does not pin.",
   "needs": [
     "nix-under-recipes"
   ]

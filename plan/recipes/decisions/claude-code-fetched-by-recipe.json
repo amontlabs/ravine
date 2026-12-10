@@ -1,6 +1,6 @@
 {
-  "asks": "Where does the copy of Claude Code in a computer come from?",
-  "answer": "Ravine ships no copy of Claude Code, since its licence reserves all rights. A recipe that includes Claude Code names its version and that version's checksum. When Ravine builds the recipe on the Mac, it downloads that version from Anthropic and checks it against the checksum; computers made from the recipe start from that build (`nix-store-shared`). If the download fails or the checksum differs, the recipe is not built and no computer is made from it, and Ravine says which download failed and why.",
+  "asks": "Where do coding agent binaries in a recipe come from?",
+  "answer": "Ravine ships no copy of vendor-licensed coding agents such as Claude Code or Codex. A recipe that includes a coding agent names its version and that version's SHA-256 checksum. When Ravine builds the recipe inside the isolated build computer, it fetches that version directly from the vendor as a fixed-output fetch and checks it against the checksum; computers made from the recipe start from that cached disk (`nix-store-shared`). If the download fails or the checksum differs, the recipe is not built and no computer is made from it, and Ravine says which download failed and why.",
   "needs": [
     "nix-store-shared"
   ]

@@ -1,6 +1,6 @@
 {
   "name": "Several personal hosts in one app and command",
-  "what": "You register one or more personal remote Ravine hosts (such as a Linux server or an always-on Mac) reached over your own private network or SSH-forwarded engine socket (`reaching-a-host`) beside your local Mac, with zero Kubernetes or cloud control plane. One Ravine app, one `ravine` command, one SSH config file and one queue of asks multiplex across all registered hosts, and each computer shows which host runs it. This is purely client-side multiplexing in the app and CLI: every host runs an unchanged, independent single-owner engine with its own boundary, secrets and record, with no cross-host forks, no pooled budget ledger and no secret syncing between hosts.",
+  "what": "You register one or more personal remote Ravine hosts (such as a Linux server or an always-on Mac) reached over SSH on your own private network (`reaching-a-host`) beside your local Mac, with zero Kubernetes or cloud control plane. One Ravine app, one `ravine` command, one SSH config file and one queue of asks multiplex across all registered hosts: local computers keep bare names, remote computers use `name.host` in CLI and SSH (`ssh api.devbox`), and the app groups computers by host while clearly stating that root on a remote Linux host can read its secrets. This is purely client-side multiplexing in the app and CLI: every host runs an unchanged, independent single-owner engine with its own boundary, secrets and record, with no cross-host forks, no pooled budget ledger and no secret syncing between hosts.",
   "needs": [
     "linux-server-host",
     "reaching-a-host",
@@ -8,9 +8,48 @@
     "mac-app",
     "ravine-command"
   ],
+  "scenarios": [
+    {
+      "id": "fleet-multiplexes-local-and-remote-hosts-by-name-dot-host",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine"
+      ],
+      "given": "A local Mac host and a registered remote Linux host both running ravine-engine.",
+      "when": "The user lists computers, creates and controls a remote computer via name.host or the host sidebar group, and opens SSH.",
+      "then": [
+        {
+          "id": "hosts-grouped-and-addressed-unambiguously",
+          "check": "Local computers use bare names and remote computers use name.host in CLI and managed SSH config without colliding."
+        },
+        {
+          "id": "remote-lifecycle-works-end-to-end",
+          "check": "Create, start, stop, checkpoint, fork, and SSH actions route cleanly to the selected host's engine."
+        }
+      ]
+    },
+    {
+      "id": "fleet-reports-unreachable-host-without-failing-local-host",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "cli"
+      ],
+      "given": "A local Mac host is live while a registered remote host is unreachable.",
+      "when": "The user lists computers or opens the Mac app.",
+      "contrast": "When the remote host comes back online, its computers appear live and actionable beside local ones.",
+      "then": [
+        {
+          "id": "offline-host-explicit-not-omitted",
+          "check": "The unreachable host is shown as offline with actions disabled and named explicitly in CLI output while local computers remain usable."
+        }
+      ]
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Splits solo multi-host scaling cleanly away from multi-user teams without adding any distributed state to the engine core."
-  },
-  "verdict": "take"
+  }
 }

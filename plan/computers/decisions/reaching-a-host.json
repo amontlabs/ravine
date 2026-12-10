@@ -1,6 +1,6 @@
 {
   "asks": "How is a host reached from another network?",
-  "answer": "Over a private network the user already runs, such as Tailscale or WireGuard. The engine accepts a person's key on that network, as SSH does. Ravine runs no relay of its own, so nothing passes through Amont Labs.",
+  "answer": "Over SSH on a private network the user already runs, such as Tailscale or WireGuard. Ravine opens no network port and runs no relay of its own, so nothing passes through Amont Labs. Client commands and the app talk to the remote engine over an SSH stdio relay authenticated by the user's SSH key.",
   "needs": [
     "main-on-several-devices"
   ]

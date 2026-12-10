@@ -1,0 +1,14 @@
+{
+  "name": "A macOS computer made from a recipe",
+  "what": "macOS computers made from a recipe: Apple's macOS restore image for the Mac's macOS version (`computer-image`), a Nix command-line layer, pinned macOS apps Nix cannot package (`steps-nix-cannot-describe`), and computer-use approvals (`no-approval-by-hand`).",
+  "needs": [
+    "made-from-a-recipe",
+    "steps-nix-cannot-describe",
+    "no-approval-by-hand",
+    "computer-use-approvals"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Splits macOS app installation and SIP/TCC approval trials cleanly away from Linux recipes so Linux recipes can ship first."
+  }
+}

@@ -1,9 +1,54 @@
 {
   "name": "A Linux server as host",
-  "what": "A Linux server as host.",
+  "what": "A Linux server as host: x86_64 Ubuntu Linux computers booted over /dev/kvm via libkrun with Ravine's locked-down kernel, zero-copy block-sharing forks on XFS/Btrfs (or a preallocated XFS store file with online grow controls on ext4 hosts), local peer authentication, and encrypted host-local secrets (with plain disclosure that root on the host can read them).",
   "needs": [
     "engine-on-linux",
-    "computers-are-peers"
+    "computers-are-peers",
+    "fork-shares-disk-blocks-v3",
+    "x86-linux-computers"
+  ],
+  "keeps": [
+    "nothing-shared-from-your-device"
+  ],
+  "scenarios": [
+    {
+      "id": "linux-host-boots-x86-64-vm-and-forks-via-reflink",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "guest"
+      ],
+      "given": "A Linux host with /dev/kvm and a reflink-capable XFS or Btrfs data store.",
+      "when": "A user creates, starts, checkpoints, and forks an x86_64 Ubuntu computer on the Linux host.",
+      "then": [
+        {
+          "id": "x86-64-guest-boots-with-report-ring",
+          "check": "The x86_64 Linux guest boots Ravine's locked-down kernel, maps the non-DT report ring, and answers SSH over vsock."
+        },
+        {
+          "id": "fork-clones-via-ficlone",
+          "check": "Forking the computer uses FICLONE block sharing without copying the full disk."
+        }
+      ]
+    },
+    {
+      "id": "linux-host-refuses-missing-kvm-or-non-reflink-store",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "cli"
+      ],
+      "given": "A Linux host data directory on a filesystem without reflink support (such as ext4) or without accessible /dev/kvm.",
+      "when": "The engine starts or attempts to initialize the helper driver.",
+      "contrast": "Starting on a reflink-capable XFS/Btrfs store with accessible /dev/kvm succeeds cleanly.",
+      "then": [
+        {
+          "id": "refuses-with-remediation",
+          "check": "The engine refuses to start with a clear named failure explaining how to enable /dev/kvm or initialize a preallocated XFS store."
+        }
+      ]
+    }
   ],
   "suggest": {
     "verdict": "take",

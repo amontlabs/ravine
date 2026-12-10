@@ -1,6 +1,44 @@
 {
   "name": "A computer reached from several devices",
-  "what": "You reach a computer from several devices. It runs on one of them.",
+  "what": "You reach a computer from several devices while it runs on one of them, over SSH on your private network (`reaching-a-host`), keeping your Mac's SSH private key local and preserving local SSH guard checks before hopping to the host.",
+  "scenarios": [
+    {
+      "id": "remote-computer-reached-over-ssh-relay-with-local-guard",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A registered remote host running ravine-engine and a running computer on that host.",
+      "when": "A user runs ravine or ssh against the remote computer from another device.",
+      "then": [
+        {
+          "id": "engine-relay-connects-over-ssh",
+          "check": "The client talks to the remote engine over an SSH stdio relay with no forwarded socket file or open port."
+        },
+        {
+          "id": "local-proxy-guards-before-hop",
+          "check": "Local ravine proxy audits the parent ssh command before opening the remote hop using the Mac's local SSH private key."
+        }
+      ]
+    },
+    {
+      "id": "remote-ssh-hop-refuses-forbidden-forwarding-locally",
+      "kind": "failure",
+      "surfaces": [
+        "cli"
+      ],
+      "given": "A user invokes ssh with agent forwarding (-A) or remote forwarding (-R) targeting a remote Ravine computer.",
+      "when": "Local ravine proxy evaluates the parent ssh command.",
+      "contrast": "A plain ssh invocation without agent or remote forwarding passes the guard and connects cleanly.",
+      "then": [
+        {
+          "id": "forbidden-forwarding-blocked-locally",
+          "check": "Local ravine proxy refuses the connection before initiating any SSH hop to the remote host."
+        }
+      ]
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Developers work from more than one machine, and reaching the same computer from each keeps one continuous place where the agents work."

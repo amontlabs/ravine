@@ -1,6 +1,6 @@
 {
   "name": "A computer made from a recipe",
-  "what": "A computer starts blank, as a bare macOS or Linux machine, and its recipe says what goes in it. Ravine makes the whole working computer from the recipe: a pinned base system, then a layer built by Nix, with an ordinary distribution as the base on Linux so that what agents download runs. Ravine keeps the recipe as a property of the computer, not as a folder in one of your repositories.",
+  "what": "A Linux computer starts blank, as a bare Ubuntu machine, and its recipe says what goes in it. Ravine makes the whole working Linux computer from the recipe: a pinned Ubuntu base system, then a layer built by Nix inside an isolated, secret-free blank computer (with coding agents fetched by pinned version and checksum), cached once per host and cloned with fresh machine identity for every new computer. When creating a computer on a remote host, the recipe and its version lock travel with the create call. Ravine keeps the recipe as a property of the computer, not as a folder in one of your repositories. macOS computers made from a recipe live in `macos-made-from-a-recipe`.",
   "needs": [
     "blank-computer",
     "what-a-recipe-sets-up",
@@ -8,13 +8,54 @@
     "no-project-folder",
     "nix-under-recipes",
     "recipe-shape",
-    "steps-nix-cannot-describe",
     "recipe-format",
     "nix-store-shared",
+    "claude-code-fetched-by-recipe",
     "meanings-for-recipes",
     "computer-image",
     "computers-linux-main-on-a-mac",
     "shared-cache"
+  ],
+  "scenarios": [
+    {
+      "id": "recipe-builds-in-isolated-vm-and-stamps-unique-computers",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine",
+        "helper",
+        "guest"
+      ],
+      "given": "A valid Ravine TOML recipe naming Linux packages, resources, and allowed hosts.",
+      "when": "The user registers the recipe, approves the preflight plan, and creates two computers from it.",
+      "then": [
+        {
+          "id": "isolated-build-and-cache",
+          "check": "The recipe builds once inside an isolated secret-free blank computer using pure Nix and caches a cloneable disk."
+        },
+        {
+          "id": "fresh-identity-per-computer",
+          "check": "Each stamped computer receives its own machine-id, SSH host key, and declared network rules."
+        }
+      ]
+    },
+    {
+      "id": "recipe-preflight-refuses-unknown-capability-or-bad-checksum",
+      "kind": "failure",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A TOML recipe with an unsupported capability, unknown key, or mismatched coding-agent SHA-256 checksum.",
+      "when": "The user runs recipe preflight or attempts to create a computer from the recipe.",
+      "contrast": "A valid recipe with matching checksums passes preflight and builds cleanly.",
+      "then": [
+        {
+          "id": "refused-fail-closed",
+          "check": "Ravine fails closed, names the offending line or checksum mismatch, and creates no computer."
+        }
+      ]
+    }
   ],
   "suggest": {
     "verdict": "take",
