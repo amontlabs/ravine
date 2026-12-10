@@ -17,6 +17,8 @@ Shared files: `src/site.css` (tokens, the frame, header, footer, buttons, theme 
 
 Icons: browsers take the SVG; `public/favicon.ico` (16 and 32 px) and `public/apple-touch-icon.png` (180 px on the light page background, opaque because iOS fills a transparent icon with black; also served as `apple-touch-icon-precomposed.png`) are for clients that cannot. They are generated once from `public/favicon.svg`'s light colours and committed, like `public/og.png`. After changing the mark, run `node scripts/make-icons.mjs` (needs Playwright's Chromium) and commit the three files.
 
+Share images: `public/og.png` (home) and `public/og-workshop.png` (Workshop, `?card=workshop`) are 1200 x 630 captures of `scripts/share-image.html` from the dev server.
+
 Colours carry one meaning each, in both themes: Clay (`--accent`) is Ravine and its outside control (the mark's lower slab, the playhead, the selection edge, the control's bead) and is never drawn thinner than 1.9 px; amber (`--warn`) waits for you (a hold, a gap, a host seen for the first time); carmine (`--bad`) is wrong or denied; emerald (`--ok`) is running, passed or validated; indigo (`--opinion`) is an opinion or an extension. Primary buttons are ink.
 
 ## Run locally

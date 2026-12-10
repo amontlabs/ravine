@@ -171,6 +171,18 @@ describe('the home page', () => {
     expect([content('meta[property="og:image:width"]'), content('meta[property="og:image:height"]')]).toEqual(['1200', '630']);
   });
 
+  it('gives the Workshop its own 1200 x 630 PNG share image, not the home page one', () => {
+    const doc = new DOMParser().parseFromString(workshop, 'text/html');
+    const content = (selector: string) => doc.querySelector(selector)?.getAttribute('content');
+    const image = content('meta[property="og:image"]');
+    expect(image).toBe('https://ravine.sh/og-workshop.png');
+    const file = readFileSync(join(process.cwd(), 'public', new URL(image!).pathname));
+    expect(file.subarray(1, 4).toString('latin1')).toBe('PNG');
+    expect([file.readUInt32BE(16), file.readUInt32BE(20)]).toEqual([1200, 630]);
+    expect([content('meta[property="og:image:width"]'), content('meta[property="og:image:height"]')]).toEqual(['1200', '630']);
+    expect(content('meta[property="og:image:alt"]')).toContain('Workshop');
+  });
+
   it('never hides the page while fonts load, and preloads only the faces it shows first', () => {
     for (const page of [html, workshop]) {
       expect(page).not.toMatch(/fonts-pending|visibility:\s*hidden/);
