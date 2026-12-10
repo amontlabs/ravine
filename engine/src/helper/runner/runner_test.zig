@@ -259,6 +259,9 @@ const Fake = struct {
     fn builder_devices(b: *krun.KrunVmmBuilder, m: krun.KrunMmioDeviceManager) callconv(.c) void {
         adopt(m, b.*);
     }
+    fn builder_acpi(_: *krun.KrunVmmBuilder, _: bool, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+        return krun.result_success;
+    }
     fn builder_shutdown(_: *krun.KrunVmmBuilder, _: bool) callconv(.c) void {}
     fn builder_ring(_: *krun.KrunVmmBuilder, bytes: usize) callconv(.c) void {
         ring_bytes = bytes;
@@ -343,6 +346,7 @@ const Fake = struct {
         .krun_vmm_builder_ram_mib = builder_ram,
         .krun_vmm_builder_payload = builder_payload,
         .krun_vmm_builder_devices = builder_devices,
+        .krun_vmm_builder_acpi = builder_acpi,
         .krun_vmm_builder_shutdown_support = builder_shutdown,
         .krun_vmm_builder_ravine_ring = builder_ring,
         .krun_vmm_builder_build = builder_build,

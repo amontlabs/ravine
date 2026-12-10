@@ -1,6 +1,8 @@
 //! The helper's binding to libkrun (`computers-linux-main-on-a-mac`, Cluster A `RavineHelper`), the
-//! virtual machine monitor of a Linux computer on a Mac, built with Ravine's patches 0001 to 0023
-//! (`vm/libkrun/`).
+//! virtual machine monitor of a Linux computer, built with Ravine's patches 0001 to 0026
+//! (`vm/libkrun/`). On a Mac the guest is arm64 and its kernel a raw `Image`; on x86_64 Linux the
+//! guest is x86_64, its kernel an ELF `vmlinux` and its devices described in ACPI tables
+//! (`kernelFormat`, `acpiTables`).
 //!
 //! libkrun is opened at run time with `dlopen` and every symbol the helper calls is resolved at
 //! once (`Lib.open`), so the engine builds and its tests run on a machine with no libkrun. A test
@@ -83,8 +85,28 @@ pub const KrunPushStrVtable = extern struct {
 
 pub const push_str_type_tag: u32 = 16777228;
 
+pub const kernel_format_elf: u32 = 0;
 pub const kernel_format_raw: u32 = 1;
 pub const disk_format_raw: u32 = 0;
+
+/// The format of the guest kernel of a host of `arch`: libkrun loads an x86_64 kernel as an ELF
+/// `vmlinux`, which it enters over PVH, and an arm64 kernel as a raw `Image` (patch 0007).
+pub fn kernelFormat(arch: std.Target.Cpu.Arch) u32 {
+    return switch (arch) {
+        .x86_64 => kernel_format_elf,
+        else => kernel_format_raw,
+    };
+}
+
+/// Whether the guest of a host of `arch` gets ACPI tables. An x86_64 guest finds its
+/// virtio-mmio devices and its power button in them, and powers off through them (patch 0026);
+/// an arm64 guest has a device tree, and libkrun refuses the tables there.
+pub fn acpiTables(arch: std.Target.Cpu.Arch) bool {
+    return switch (arch) {
+        .x86_64 => true,
+        else => false,
+    };
+}
 
 pub const sync_mode_none: u32 = 0;
 pub const sync_mode_relaxed: u32 = 1;
@@ -186,6 +208,7 @@ pub const Syms = struct {
     krun_vmm_builder_ram_mib: *const fn (handle: *KrunVmmBuilder, mib: u32, err_out: *KrunError) callconv(.c) KrunResult,
     krun_vmm_builder_payload: *const fn (handle: *KrunVmmBuilder, payload: KrunPayload) callconv(.c) void,
     krun_vmm_builder_devices: *const fn (handle: *KrunVmmBuilder, devices: KrunMmioDeviceManager) callconv(.c) void,
+    krun_vmm_builder_acpi: *const fn (handle: *KrunVmmBuilder, enabled: bool, err_out: *KrunError) callconv(.c) KrunResult,
     krun_vmm_builder_shutdown_support: *const fn (handle: *KrunVmmBuilder, enabled: bool) callconv(.c) void,
     krun_vmm_builder_ravine_ring: *const fn (handle: *KrunVmmBuilder, bytes: usize) callconv(.c) void,
     krun_vmm_builder_build: *const fn (handle: *KrunVmmBuilder, err_out: *KrunError) callconv(.c) KrunVmm,
@@ -535,7 +558,8 @@ pub const Vsock = struct {
 pub const VmConfig = struct {
     vcpus: u8,
     ram_mib: u32,
-    /// A raw arm64 `Image`, read straight from its file (patch 0007).
+    /// The guest kernel in the format of `kernelFormat`: on a Mac a raw arm64 `Image`, read
+    /// straight from its file (patch 0007); on x86_64 Linux an ELF `vmlinux`.
     kernel_path: []const u8,
     /// Empty: no initrd.
     initrd_path: []const u8 = "",
@@ -551,9 +575,10 @@ pub const VmConfig = struct {
     /// Free pages given back to the Mac, in the mode named, or no balloon.
     balloon: ?u32 = free_page_reporting_replace,
     rng: bool = true,
-    /// The GPIO device `Handle.shutdown` signals the guest through.
+    /// The device `Handle.shutdown` signals the guest through: a GPIO key on a Mac, an ACPI
+    /// power button on x86_64 Linux (patch 0026).
     shutdown_support: bool = true,
-    /// The shared ring's size (patch 0005); 0 for none.
+    /// The shared ring's size (patches 0005 and 0025); 0 for none.
     ring_bytes: usize = 0,
 };
 
@@ -668,7 +693,7 @@ pub const Vm = struct {
         }
 
         var payload: KrunPayload = try lib.checkHandle(
-            s.krun_payload_load_external(str(cfg.kernel_path), kernel_format_raw, optStr(cfg.initrd_path), str(cfg.cmdline), &err),
+            s.krun_payload_load_external(str(cfg.kernel_path), kernelFormat(builtin.cpu.arch), optStr(cfg.initrd_path), str(cfg.cmdline), &err),
             &err,
             "krun_payload_load_external",
             diag,
@@ -691,6 +716,9 @@ pub const Vm = struct {
         // A failed step consumes the builder and nulls `builder`.
         try lib.check(s.krun_vmm_builder_vcpus(&builder, cfg.vcpus, &err), &err, "krun_vmm_builder_vcpus", diag);
         try lib.check(s.krun_vmm_builder_ram_mib(&builder, cfg.ram_mib, &err), &err, "krun_vmm_builder_ram_mib", diag);
+        if (acpiTables(builtin.cpu.arch)) {
+            try lib.check(s.krun_vmm_builder_acpi(&builder, true, &err), &err, "krun_vmm_builder_acpi", diag);
+        }
         s.krun_vmm_builder_payload(&builder, payload);
         payload = null;
         s.krun_vmm_builder_devices(&builder, manager);
@@ -856,6 +884,8 @@ const Mock = struct {
     var net_flags: u32 = 0;
     var net_mac: [6]u8 = @splat(0);
     var kernel_format: u32 = 99;
+    /// What `krun_vmm_builder_acpi` was last called with, or null when it was not called.
+    var acpi: ?bool = null;
     var cmdline: [128]u8 = undefined;
     var cmdline_len: usize = 0;
     /// Whether the initrd was given as absent, a null pointer, rather than as a path.
@@ -894,6 +924,7 @@ const Mock = struct {
         net_features = 0;
         net_flags = 0;
         kernel_format = 99;
+        acpi = null;
         cmdline_len = 0;
         initrd_absent = false;
         initrd_len = 0;
@@ -1107,6 +1138,15 @@ const Mock = struct {
         }
         return result_success;
     }
+    fn builder_acpi(b: *KrunVmmBuilder, enabled: bool, err_out: *KrunError) callconv(.c) KrunResult {
+        acpi = enabled;
+        if (failing("krun_vmm_builder_acpi", err_out)) {
+            free(b.*);
+            b.* = null;
+            return fail_result;
+        }
+        return result_success;
+    }
     fn builder_payload(b: *KrunVmmBuilder, p: KrunPayload) callconv(.c) void {
         adopt(p, b.*);
     }
@@ -1213,6 +1253,7 @@ const Mock = struct {
         .krun_vmm_builder_ram_mib = builder_ram,
         .krun_vmm_builder_payload = builder_payload,
         .krun_vmm_builder_devices = builder_devices,
+        .krun_vmm_builder_acpi = builder_acpi,
         .krun_vmm_builder_shutdown_support = builder_shutdown,
         .krun_vmm_builder_ravine_ring = builder_ring,
         .krun_vmm_builder_build = builder_build,
@@ -1309,6 +1350,7 @@ test "the C types have libkrun.h's layout on this machine" {
     try testing.expectEqual((16777217 << 32) | 7, error_vmm_feature_disabled);
     try testing.expectEqual((16777217 << 32) | 9, error_vmm_internal);
     try testing.expectEqualStrings("root=/dev/vda rw rootfstype=ext4 rootwait console=hvc0 lockdown=integrity", default_cmdline);
+    try testing.expectEqual(0, kernel_format_elf);
     try testing.expectEqual(1, kernel_format_raw);
     try testing.expectEqual(0, disk_format_raw);
     try testing.expectEqual(2, sync_mode_full);
@@ -1385,7 +1427,9 @@ test "a machine with every device builds, runs until its event loop fails, and f
     var vm = try Vm.build(&lib, &cfg, null);
     try testing.expectEqual(4, Mock.vcpus);
     try testing.expectEqual(4096, Mock.ram_mib);
-    try testing.expectEqual(kernel_format_raw, Mock.kernel_format);
+    // The kernel's format and the ACPI tables are the host architecture's.
+    try testing.expectEqual(kernelFormat(builtin.cpu.arch), Mock.kernel_format);
+    try testing.expectEqual(if (acpiTables(builtin.cpu.arch)) @as(?bool, true) else null, Mock.acpi);
     try testing.expectEqualStrings(default_cmdline, Mock.cmdline[0..Mock.cmdline_len]);
     // No initrd is an absent string, never the path "".
     try testing.expect(Mock.initrd_absent);
@@ -1495,8 +1539,17 @@ test "hvc0 is libkrun's log or a pty, and a console that is not a terminal is re
     try lib.close();
 }
 
+test "an x86_64 host loads an ELF kernel with ACPI tables, an arm64 host a raw image without" {
+    try testing.expectEqual(kernel_format_elf, kernelFormat(.x86_64));
+    try testing.expect(acpiTables(.x86_64));
+    try testing.expectEqual(kernel_format_raw, kernelFormat(.aarch64));
+    try testing.expect(!acpiTables(.aarch64));
+}
+
 test "every call that fails leaves nothing behind: no handle, no error, no descriptor" {
-    const steps = [_][]const u8{
+    // The step only a host whose guest has ACPI tables takes.
+    const acpi_steps = if (comptime acpiTables(builtin.cpu.arch)) [_][]const u8{"krun_vmm_builder_acpi"} else [_][]const u8{};
+    const steps = acpi_steps ++ [_][]const u8{
         "krun_console_builder_add_default_console", "krun_console_builder_build",
         "krun_block_device_new",                    "krun_block_device_set_write_hook",
         "krun_block_device_set_written_hook",       "krun_block_device_set_done_hook",

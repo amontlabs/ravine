@@ -1,7 +1,8 @@
-//! First-start Ubuntu arm64 base-image acquisition and offline prep manager (`computer-image`,
-//! `computers-linux-main-on-a-mac`, TLA+ model `research/2026-12-08-base-image-prep-tla/`).
+//! First-start Ubuntu base-image acquisition and offline prep manager (`computer-image`,
+//! `computers-linux-main-on-a-mac`, TLA+ model `research/2026-12-08-base-image-prep-tla/`). The
+//! image is the host architecture's: arm64 on a Mac, amd64 on x86_64 Linux (`defaultImageSpec`).
 //!
-//! Zero host tools beyond `ravine-helper` + bundled `libkrun.dylib` + `Image` are required:
+//! Zero host tools beyond `ravine-helper` + bundled libkrun + guest kernel are required:
 //! - Resumable HTTPS download (`download.zig`) pinned by SHA-256 with mirror fallback
 //! - Pure-Zig qcow2 v3 -> whole-disk ext4 conversion + `/etc/fstab` edit (`storage.diskprep`)
 //! - Pure-Zig per-Mac Ed25519 keypair generation (`ssh_keygen.zig`)
@@ -38,7 +39,7 @@ pub const Error = error{
     ImageRefused,
     /// Offline `ravine-helper` prep boot failed, crashed, or timed out.
     PrepFailed,
-    /// Required runtime asset (`ravine-helper` or `Image`) is missing.
+    /// Required runtime asset (`ravine-helper` or the guest kernel) is missing.
     RuntimeMissing,
     /// Local volume is full (`ENOSPC`).
     NoSpace,
@@ -49,18 +50,68 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Pinned Ubuntu 26.04 LTS arm64 cloud image specification (immutable Canonical release-20261129).
+/// One architecture's Ubuntu 26.04 LTS cloud image in Canonical's immutable release-20261129.
+pub const PinnedImage = struct {
+    /// Ubuntu's name of the architecture: `arm64` or `amd64`.
+    arch: []const u8,
+    display_name: []const u8,
+    primary_url: []const u8,
+    mirror_url: []const u8,
+    /// From Canonical's official release-20261129/SHA256SUMS.
+    sha256_hex: []const u8,
+    expected_bytes: u64,
+};
+
+/// The image of an arm64 guest (~928 MB).
+pub const arm64_image: PinnedImage = .{
+    .arch = "arm64",
+    .display_name = "Ubuntu 26.04 LTS arm64 cloud image",
+    .primary_url = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-arm64.img",
+    .mirror_url = "https://github.com/amontlabs/ravine/releases/download/ubuntu-base-26.04-20261129/ubuntu-26.04-server-cloudimg-arm64.img",
+    .sha256_hex = "acb311a9343b123eab094ffd2bc21ba29dea96a39d40f24f0aff3feef1492a89",
+    .expected_bytes = 928_380_928,
+};
+
+/// The image of an x86_64 guest (~846 MB).
+pub const amd64_image: PinnedImage = .{
+    .arch = "amd64",
+    .display_name = "Ubuntu 26.04 LTS amd64 cloud image",
+    .primary_url = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img",
+    .mirror_url = "https://github.com/amontlabs/ravine/releases/download/ubuntu-base-26.04-20261129/ubuntu-26.04-server-cloudimg-amd64.img",
+    .sha256_hex = "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d",
+    .expected_bytes = 845_607_424,
+};
+
+/// The image a host of `arch` boots: a guest has its host's architecture.
+pub fn pinnedImage(arch: std.Target.Cpu.Arch) PinnedImage {
+    return switch (arch) {
+        .x86_64 => amd64_image,
+        else => arm64_image,
+    };
+}
+
+/// The image of the machine this is built for.
+const host_image = pinnedImage(builtin.cpu.arch);
+
+/// The pinned image of the machine this is built for: amd64 on x86_64, arm64 otherwise. The
+/// same as `ImageSpec{}`, whose fields default to it.
+pub fn defaultImageSpec() ImageSpec {
+    return .{};
+}
+
+/// Pinned Ubuntu 26.04 LTS cloud image specification (immutable Canonical release-20261129). The
+/// image's fields default to the host architecture's (`pinnedImage`).
 pub const ImageSpec = struct {
     /// Human-readable description shown in offline/progress diagnostics.
-    display_name: []const u8 = "Ubuntu 26.04 LTS arm64 cloud image",
+    display_name: []const u8 = host_image.display_name,
     /// Primary official immutable Canonical download URL.
-    primary_url: []const u8 = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-arm64.img",
+    primary_url: []const u8 = host_image.primary_url,
     /// Unmodified mirror fallback URL in case Canonical prunes an older point release.
-    mirror_url: ?[]const u8 = "https://github.com/amontlabs/ravine/releases/download/ubuntu-base-26.04-20261129/ubuntu-26.04-server-cloudimg-arm64.img",
+    mirror_url: ?[]const u8 = host_image.mirror_url,
     /// Pinned 64-hex SHA-256 from Canonical's official release-20261129/SHA256SUMS.
-    sha256_hex: []const u8 = "acb311a9343b123eab094ffd2bc21ba29dea96a39d40f24f0aff3feef1492a89",
-    /// Expected download size in bytes (~928 MB).
-    expected_bytes: u64 = 928_380_928,
+    sha256_hex: []const u8 = host_image.sha256_hex,
+    /// Expected download size in bytes.
+    expected_bytes: u64 = host_image.expected_bytes,
     /// Sparse prepared base disk size (8 GiB, grown by cloud-init resize_rootfs).
     prepared_disk_bytes: u64 = 8 * 1024 * 1024 * 1024,
     /// Only for unit tests against a local loopback HTTP server.
@@ -118,12 +169,13 @@ pub const Config = struct {
     base_disk_path: []const u8,
     /// Bundled or configured `ravine-helper` binary.
     helper_bin: []const u8,
-    /// Bundled or configured Ravine arm64 Linux kernel `Image`.
+    /// Bundled or configured Ravine Linux kernel: the arm64 `Image` on a Mac, the x86_64
+    /// `vmlinux` on x86_64 Linux.
     kernel_path: []const u8,
-    /// Optional explicit `libkrun.dylib` path (empty = helper default resolution).
+    /// Optional explicit libkrun path (empty = helper default resolution).
     libkrun_path: []const u8 = "",
     /// Pinned image coordinates (may be overridden by `RAVINE_BASE_IMAGE_*` env vars).
-    spec: ImageSpec = .{},
+    spec: ImageSpec = defaultImageSpec(),
     /// Whether `RAVINE_BASE_IMAGE_*` environment overrides are consulted.
     read_env_overrides: bool = true,
     /// Total wait limit for the offline prep boot to bring up SSH after setup completes.
@@ -139,6 +191,9 @@ pub const Config = struct {
     /// Whether to require `/etc/cloud/cloud-init.disabled` on the ext4 disk after prep boot.
     require_cloud_disabled: bool = true,
 };
+
+/// What `status.json` says while the image downloads.
+const downloading_message = "Downloading Ubuntu 26.04 " ++ host_image.arch ++ " cloud image.";
 
 /// In-process mutual exclusion guarding concurrent worker threads on the same process.
 var in_process_mutex: sys.Mutex = .{};
@@ -212,7 +267,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
             .expected_bytes = spec.expected_bytes,
             .last_reported = 0,
         };
-        writeStatus(base_dir, .downloading, 0, spec.expected_bytes, spec.display_name, "Downloading Ubuntu 26.04 arm64 cloud image.");
+        writeStatus(base_dir, .downloading, 0, spec.expected_bytes, spec.display_name, downloading_message);
 
         download.fetchVerified(gpa, .{
             .urls = urls_buf[0..urls_len],
@@ -522,7 +577,7 @@ fn onDownloadProgress(raw_ctx: ?*anyopaque, downloaded: u64, total: ?u64) void {
     // Throttle status writes to every ~2 MiB (or start/completion).
     if (downloaded != 0 and downloaded != t and downloaded < ctx.last_reported + 2 * 1024 * 1024) return;
     ctx.last_reported = downloaded;
-    writeStatus(ctx.base_dir, .downloading, downloaded, t, ctx.display_name, "Downloading Ubuntu 26.04 arm64 cloud image.");
+    writeStatus(ctx.base_dir, .downloading, downloaded, t, ctx.display_name, downloading_message);
 }
 
 fn onConvertProgress(raw_ctx: ?*anyopaque, converted: u64, total: u64) void {
@@ -1425,5 +1480,36 @@ test "offline failure reports image name and size in status.json and never publi
     defer gpa.free(st);
     try testing.expect(std.mem.indexOf(u8, st, "\"state\":\"offline\"") != null);
     try testing.expect(std.mem.indexOf(u8, st, "943 MB") != null);
-    try testing.expect(std.mem.indexOf(u8, st, "Ubuntu 26.04 LTS arm64") != null);
+    try testing.expect(std.mem.indexOf(u8, st, host_image.display_name) != null);
+}
+
+test "the pinned image is the host architecture's: amd64 on x86_64, arm64 on aarch64" {
+    const amd64 = pinnedImage(.x86_64);
+    try testing.expectEqualStrings("amd64", amd64.arch);
+    try testing.expectEqualStrings("https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-amd64.img", amd64.primary_url);
+    try testing.expectEqualStrings("28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d", amd64.sha256_hex);
+    try testing.expectEqual(845_607_424, amd64.expected_bytes);
+    try testing.expect(std.mem.endsWith(u8, amd64.mirror_url, "/ubuntu-26.04-server-cloudimg-amd64.img"));
+
+    const arm64 = pinnedImage(.aarch64);
+    try testing.expectEqualStrings("arm64", arm64.arch);
+    try testing.expectEqualStrings("https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-arm64.img", arm64.primary_url);
+    try testing.expectEqualStrings("acb311a9343b123eab094ffd2bc21ba29dea96a39d40f24f0aff3feef1492a89", arm64.sha256_hex);
+    try testing.expectEqual(928_380_928, arm64.expected_bytes);
+
+    for ([_]PinnedImage{ amd64, arm64 }) |image| {
+        try testing.expectEqual(download.sha256_hex_len, image.sha256_hex.len);
+        try testing.expect(std.mem.indexOf(u8, image.display_name, image.arch) != null);
+    }
+
+    // The defaults of a configuration are the host's image, whichever way they are asked for.
+    const host = pinnedImage(builtin.cpu.arch);
+    const config: Config = .{ .base_disk_path = "/d/disk.raw", .helper_bin = "", .kernel_path = "" };
+    for ([_]ImageSpec{ defaultImageSpec(), .{}, config.spec }) |spec| {
+        try testing.expectEqualStrings(host.display_name, spec.display_name);
+        try testing.expectEqualStrings(host.primary_url, spec.primary_url);
+        try testing.expectEqualStrings(host.mirror_url, spec.mirror_url.?);
+        try testing.expectEqualStrings(host.sha256_hex, spec.sha256_hex);
+        try testing.expectEqual(host.expected_bytes, spec.expected_bytes);
+    }
 }
