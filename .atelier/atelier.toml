@@ -1,4 +1,4 @@
-atelier = "0.2.4"
+atelier = "0.2.5"
 integration_branch = "main"
 promotion_wait_seconds = 300
 
@@ -26,7 +26,6 @@ run = ["tools/ci/check.sh", "deps"]
 [[check.steps]]
 name = "typecheck"
 run = ["tools/ci/check.sh", "typecheck"]
-compile = true
 
 [[check.steps]]
 name = "test-suites"

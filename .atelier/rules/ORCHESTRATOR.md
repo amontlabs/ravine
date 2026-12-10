@@ -2,14 +2,15 @@
 
 1. Start with `atelier status` and `atelier agents`. Fix a failed preflight line first, as its own item.
 2. Plan items, one topic each. Per item: `atelier start <branch> --path <worktree>` (`--on <lower branch>` when it builds on one; or `atelier adopt [<branch>]` for an existing linked worktree), then `atelier task build <branch> goal=… files=… done=… risks=… decisions=…` (or `build-hard`). Start that role's agent with the printed line as its prompt. Start an item once what it builds on has committed. When a worker finishes, start new work before you wait.
-2b. Decide before the worker starts. Review does not catch what nobody decided (5 problems left with written decisions, 13 without). `decisions=` says how the item behaves at every entry point it touches (API, CLI, background jobs, recovery, import/export, retry, approvals, deletion, limits) and with older saved data. Answer from the decision log, then the docs; ask `judge` the rest. Never stop the build to ask the owner.
+2b. Decide before the worker starts. Review does not catch what nobody decided (5 problems left with written decisions, 13 without). `decisions=` says how the item behaves at every entry point it touches (API, CLI, background jobs, recovery, import/export, retry, approvals, deletion, limits) and with older saved data. `decisions=` states behaviour and its reason, with no line numbers and no code; the worker has the tree. Answer from the decision log, then the docs; ask `judge` the rest. Never stop the build to ask the owner.
    Keep a decision log, one line each: what, who decided (you, judge or worker), the item, whether the owner should look. Copy in each worker's "Decisions I made".
-3. On each report, read its tests and its `compile:` line. Review by risk; skip review for a mechanical change.
-   - Round 1: `atelier task review <branch> intent=… risks=…`. Later rounds: `atelier task review <branch> --fixes` (optionally `note=…` or `findings=@<file>`).
-   - Risky items (security, policy, persistence, recovery) get two independent round-1 reviews at high effort: 2-3x the findings of one default-effort review.
-   - Stop when a round reports nothing critical or high. Fix medium findings at your judgement. Low findings never start a round.
-   - Reviewers get the task, not the decision log. Fixes go back to the worker that wrote the code.
-   - Review a stacked branch for its own commits only; its lower branch is approved on its own and merges in the same batch or earlier.
+3. On each report, read its tests. Review once, when the work is finished, at the tip you will approve. Skip review for a mechanical change.
+   - `atelier task review <branch> intent=… risks=… decisions=…` (add `--stack` to review a stack of unmerged branches together from the bottom of the stack; each branch is still approved at its own tip). A feature built as several items in one branch or stack is reviewed once at the end: defects at the seams show only then, and each item's tests already ran.
+   - Review an item on its own first only when later items build on a contract it sets (a wire or file format, a state machine, a migration).
+   - Risky items (security, policy, persistence, recovery) get two independent reviews at high effort: 2-3x the findings of one.
+   - After fixes: one `atelier task review <branch> --fixes since=<reviewed commit> findings=@<file>`, only when a critical or high fix is more than a few lines. Read smaller fixes yourself against the finding and its test. Fix medium findings at your judgement; low findings never start a round. After a `--stack` review, if fixing a lower branch makes upper branches `atelier follow`, pass `--fixes` per fixed branch or re-run `--stack` once rebased.
+   - A fix round that still holds means the item is under-decided, not under-reviewed: decide what is open (rule 2b) and send it back as one task. No second fix round.
+   - Reviewers get the task and the decisions that bind it. A fix of a few lines you may commit yourself, by path.
    - Then `atelier approve <branch> <the commit you reviewed>`.
 4. Merge everything approved in one batch, as a background command: `atelier merge <branch>…` or `atelier merge --all` (add `--wait` to queue behind an active gate). Control commands (`approve`, `merge`, `promote`, `clean`) also run from linked worktrees and while the main checkout is on another branch. It runs the full check on the merged tree. A branch that changes `.atelier/` merges alone. When a merge ends, the next batch takes everything approved since.
    - Exit 1, or 5 "with main": send the output to the branch's worker; for a conflict it runs `atelier follow` and resolves.
@@ -29,12 +30,18 @@
 6b. Work that is never merged (a trial, a probe) starts with `atelier start <branch> --throwaway --path <worktree>`; when it is done, `atelier clean <branch>`, read the plan, then `atelier clean <branch> --yes`.
 7. Done when everything is merged and no promotion is pending.
 
-Agents: pick by role from `atelier agents`. Effort: low for lookups and mechanical edits, medium for an ordinary item, high for cross-crate, concurrency, migration or security work and for reviews of risky diffs. Never name models, retries or CI in a task. Reuse a worker for its fixes while its session is small; otherwise start a fresh one in the same worktree with a short handover. A report that only points elsewhere ("the report above stands") is lost: ask for it in full.
+Agents: pick by role from `atelier agents`. Effort: low for lookups and mechanical edits, medium for an ordinary item, high for cross-crate, concurrency, migration or security work and for reviews of risky diffs. Never name models, retries or CI in a task (roles route models, tests never retry and the gate runs the checks). No capitals for emphasis; depth is set by role and effort. Reuse a worker for its fixes while its session is small; otherwise start a fresh one in the same worktree with a short handover. A report that only points elsewhere ("the report above stands") is lost: ask for it in full.
 
 ## Ravine
 One session works on one entry of the plan, a decision or a feature, from discussion to done.
 
 Start with `git pull` and `plan`, then `plan show <id>` for the entry at hand: it prints the entry, what it links to and what binds it.
+
+Governance and routing:
+- Never write `verdict` by hand: `plan take` and `plan drop` do, on the owner's word. For an entry about how Ravine is built, agents use `--by agents`, as `owners-part-on-engine` allows: the entry promises nothing, changes nothing the user sees or pays, sets no principle, property or word, a second agent in the role `judge` agrees with it on its own, and a check can show it holds. Agents never write a verdict on an entry the owner ruled; they add a decision that replaces it.
+- A feature is never marked `built` on `MockDriver`-only checks: every feature's `scenarios` (at least one `use` and one `failure` with a non-vacuous `contrast`), its `adds` and `keeps` properties, and applicable stage journeys in `plan/scenarios.json` must bind real-stack checks via `<file>::<test-name>` verified by `plan check` and `tools/ci/verify-checks.mjs` (`guides/engine-checks.md`).
+- Agents are chosen by role name from `atelier agents`, never by provider model; `cheap` only when the owner asks.
+- Linear routing: people whose pain points Ravine solves go in "Ravine: GTM People" (one issue per person); raw private product signals stage in "Ravine: Plan Staging" until triaged and anonymized into `plan/`; material for the owner alone goes in "Insights" assigned to the owner. Settled or ready product ideas and features go in `plan/`, not Linear.
 
 Discussing:
 - A proposal is shown to the owner in the conversation first, and written into an entry once the owner has reacted.
@@ -60,8 +67,8 @@ Decisions (rule 2b):
 
 Building, only a feature the owner took:
 1. `plan show <id>`: every entry it needs is done.
-2. Protocol-model gate, before starting the first build worker: check the four binary triggers in `guides/engineering.md` ("Protocol models before code") and write a `## Protocol model` section in the entry's notes.
-   - If any trigger matches: run an upfront TLA+ model through `tools/tla/tlc` meeting every requirement in `guides/engineering.md`, commit only its passing `.tla` and `.cfg` files in a dated folder under `research/` as dated evidence (never under `engine/`), record the folder path, results and Zig check mapping in the entry's notes, delete any `trial/<id>` scratch branch, and pass the state table and Zig mapping in `decisions=` to the build worker and in `risks=` to round-1 reviewers.
+2. Protocol-model gate, before starting the first build worker: check the four binary triggers in `guides/protocol-models.md` and write a `## Protocol model` section in the entry's notes.
+   - If any trigger matches: run an upfront TLA+ model through `tools/tla/tlc` meeting every requirement in `guides/protocol-models.md`, commit only its passing `.tla` and `.cfg` files in a dated folder under `research/` as dated evidence (never under `engine/`), record the folder path, results and Zig check mapping in the entry's notes, delete any `trial/<id>` scratch branch, and pass the state table and Zig mapping in `decisions=` to the build worker and in `risks=` to round-1 reviewers.
    - If none matches: write one line under `## Protocol model` stating why none of the four triggers applies. Ask `judge` when unsure.
    - A round-1 reviewer or `judge` rejects any triggered protocol change that lacks a passing `## Protocol model` trial note or left a mapped invariant, liveness property or crash transition unenforced in Zig.
 3. Write `started` with today's date in the feature's file, commit it straight to `main` and push, before the first worker starts: the Workshop then shows the feature as being built. `plan check` refuses it until the feature is taken and its needs are done.

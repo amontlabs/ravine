@@ -4,12 +4,15 @@ How anything in Ravine is designed, named and specified: a concept, a feature, a
 type, or the entry that states one. Read it before you do any of that, or review it. A lookup or
 a mechanical change does not need it.
 
+For upfront TLA+ protocol models, read [`guides/protocol-models.md`](protocol-models.md). For Zig
+engine checks, simulators and feature contracts, read [`guides/engine-checks.md`](engine-checks.md).
+
 The examples come from Ravine's own design. Its words are in `plan/words.json`.
 
 ## The bar
 
 - **A design is solid only when everything in it is clear, complete, thorough and simple to
-  picture.** Until then keep working on it: think it through and take the time.
+  picture.**
 - **The owner gives a direction in rough words.** Understand it and define it properly. The right
   definition feels obvious once stated.
 
@@ -24,92 +27,6 @@ Two steps come first, in this order.
      something alive, so a fork must not act as its parent.
 
 Derive something new only when neither settles it.
-
-## Protocol models before code
-
-Permanent checks of the engine are written in Zig and run the real code. Nothing in a second
-language is maintained beside `engine/` or run in CI (`protocol-model-before-code-v2`). Before
-writing code for a concurrent or multi-actor protocol, however, an agent writes a small TLA+ model
-and checks it with `tools/tla/tlc`. Once it passes, the passing `.tla` and `.cfg` files go into a
-dated folder under `research/` as dated evidence (never under `engine/`, never edited after their
-date to track later code), and any scratch files or trial branch (`trial/<id>`) are discarded.
-
-### When it is mandatory (four binary triggers)
-
-Run an upfront TLA+ trial before starting the first build worker if **any** of these four holds:
-
-1. **Cross-process or cross-machine protocol.** Two or more processes or machines exchange
-   messages and can crash, restart or lag on their own (for example, engine and helper, helper
-   and network stack, engine and boundary, or two devices).
-2. **Multi-step crash recovery or reconciliation.** An operation spans several durable steps that
-   finish or roll back after a crash, or a loop reconciles wanted state with seen state across
-   retries and restarts.
-3. **Racing external actors on shared state.** Independent transition sources can race on the
-   same entity (for example, your approval racing a hold limit, a rule edit or removal, or a
-   client disconnect and retry).
-4. **Non-trivial temporal liveness.** A new property of the form "eventually X holds under
-   fairness" that is not a one-pass drain of a flat queue.
-
-Do **not** write a TLA+ model when none of the four holds: single-process, single-atomic-step
-changes inside `engine/src/core/` stay in Zig (`moves.zig`, `invariants.zig`, `explore.zig`), and
-UI views, CLI formatting and parsers do not use TLA+.
-
-### What the trial must pass
-
-Run `tools/tla/tlc SPEC.tla`. The final run passes none of `-deadlock`, `-simulate`, `-dfid`,
-`--allow-dead-actions` or `--fault-run`, and its `.cfg` does not set `CHECK_DEADLOCK`.
-`tools/tla/tlc` refuses `-deadlock`, `-simulate`, `-dfid` and any `CHECK_DEADLOCK` line unless
-`--fault-run` is passed. `--fault-run` is only for a planted-fault or diagnostic run, and such a
-run never counts. A trial counts only when every item below holds:
-
-1. **Implicit state is explicit.** In-flight messages, pending timers, unflushed writes and stale
-   peer views are explicit state variables. No cross-process jump is modeled as one atomic step.
-2. **Crashes and faults are actions.** Process crash and restart, timeout, and any possible
-   message drop, repeat or reorder are explicit transitions.
-3. **Safety, temporal liveness and deadlocks pass.** At least one safety invariant and one
-   temporal liveness property (under fairness) pass TLC with deadlock checking on.
-   `tools/tla/tlc` refuses a `.cfg` with no `INVARIANT` or no `PROPERTY`.
-4. **Zero dead actions.** The `.cfg` names every action of the next-state relation, read from
-   the spec, on a line `\* ACTIONS: A B C`. `tools/tla/tlc` checks TLC's `-coverage 1` report and
-   fails when any action fired zero times, or when an action named there is not in the report:
-   TLC leaves out an action it never instantiated, such as one under `\E` over an empty set. TLC
-   also gives an `INSTANCE` one line, named after one of its actions (`S!Step`), so the trial
-   defines its actions in the spec or in a module it `EXTENDS`. Two more rules keep every action
-   in the report under its own name:
-   - TLC reports an action written `\E m \in msgs : Deliver(m)` in `Next`, over a state variable,
-     as `<Next ...>`. Name it, `DeliverAny == \E m \in msgs : Deliver(m)`, and put `DeliverAny` in
-     `Next`.
-   - When the names take more than one line, every line begins with `\* ACTIONS:`.
-5. **One planted fault is caught.** Break a guard or invariant on purpose once and confirm TLC
-   prints a counterexample trace (`check-must-catch-a-fault`). Run it with `--fault-run` when the
-   fault leaves an action dead or needs a check turned off.
-6. **A no-fault progress witness.** A liveness property can pass a protocol that lets nothing
-   through: a refused request ends as surely as a forwarded one. So a temporal property states
-   that with no fault, the operation succeeds, such as `SignInCompletesIfNoFault`. When weak
-   fairness on a clock or a time limit would end every run before the operation finishes, and so
-   hide a failure, leave time unforced and state what must happen from the moment the limit
-   passed. Then plant a fault on the fault-free path, so that the operation succeeds only after a
-   fault, or fails with none, and confirm TLC catches it.
-
-### Handoff before writing code
-
-Commit the passing `.tla` and `.cfg` files in a dated folder under `research/` (either the dated
-study folder or `research/<YYYY-MM-DD>-<id>-tla/`, with no TLC state dumps or scratch drafts).
-They are frozen dated evidence and are never edited after their date to track later code. When a
-protocol later changes, start a new dated folder under `research/` and re-check every assumption
-copied from an earlier model against the current plan and code.
-
-Write a `## Protocol model` section in the entry's notes before starting the first build worker:
-
-- the `research/` folder path of the passing `.tla` and `.cfg` files, date, machine, distinct
-  states explored, graph depth, zero dead actions confirmed and the planted faults TLC caught;
-- every counterexample TLC found during design and how the protocol changed to fix it;
-- a mapping table with one row per TLA+ safety invariant, temporal liveness property and
-  crash/fault transition naming the Zig check (`moves.zig`, `invariants.zig`, `laws.zig`,
-  `explore.zig` or `loop_sim.zig`) that will enforce it in code.
-
-Discard scratch files and delete any `trial/<id>` branch and worktree. Never commit `.tla` or
-`.cfg` files under `engine/`, and never run TLC in CI.
 
 ## Concepts
 
@@ -224,70 +141,3 @@ Discard scratch files and delete any `trial/<id>` branch and worktree. Never com
 - **Many review rounds make a design drift.** Each reviewer adds a reading, and poor decisions
   compound. Prefer targeted changes that you check yourself. A finding that would add or change
   something the owner did not say is a question for the owner, not a fix.
-- **What is added to the engine meets every check it already has.** `tools/ci/check.sh engine`
-  runs them in order, and each one reaches new code by itself:
-  - a field or an id added to the state does not compile until `core/invariants.zig` classes it,
-    and `State.check()` holds every state between two inputs to it;
-  - `zig build sim` and `zig build sim-tiny` run the core on random histories and bounded state-space
-    search, checking exact transition, refusal, accepted-reply and liveness laws against a zero-hit
-    coverage gate; `sim-tiny` uses limits so small that every table fills;
-  - `zig build loop-sim` runs the server's own runtime (`loop/runtime.zig`: the store, the
-    record, the vault, and the order every input goes through) on a simulated disk. It fails,
-    drops or crashes each call the runtime makes in a scripted history, runs random histories,
-    and runs histories twice with two values of each secret. It checks nine properties, among
-    them that nothing acknowledged is lost, that no write holds a value the running process was
-    given, as it is, JSON-escaped or in base64 of either alphabet with or without padding, and
-    that the record is the same byte for byte whatever the values;
-  - `test/oom_test.zig` fails in turn every allocation of the entry points its first comment
-    names, a test of `loop/server.zig` does the same for its answers to reads and exports, and
-    `test/server_oom_test.zig` for the server on its socket, each step's allocations failed one
-    at a time and from one on;
-    `test/fuzz_test.zig` fuzzes the parsers and the redaction its first comment names, and runs
-    each on its corpus in every `zig build test`;
-  - `zig build check-source` holds each file of `src/` to the rules of its directory, and fails
-    on a test that nothing runs;
-  - `tools/ci/check.sh engine` fails when a module whose tests run ran none, or when the number
-    of test steps that ran is not the number of such modules in `build.zig`.
-- **A test runs only when something runs its file.** A file's tests run when `build.zig` lists the
-  file as a module whose tests run, or when a test of a file that runs names it with `_ = file;`,
-  through an `@import` of its path, in the same module. For example, `core/core.zig` holds
-  `test { _ = invariants; }`. A file of another module named through `@import("module")` runs
-  none of its tests. The source check fails on a file whose tests nothing reaches.
-- **A check counts once it has caught a fault put in on purpose.** A new rule of the source check
-  comes with its file in `check/planted/`, and a new property of a simulator with its planted
-  fault.
-
-## Feature contracts, scenarios, and parametric checks
-
-Ravine verifies features in five layers so subsystem unit tests and `MockDriver` checks never hide
-broken cross-component seams:
-
-1. **Protocol models (upfront TLA+).** Multi-process protocols, crash recovery, racing actors, and
-   temporal liveness run through `tools/tla/tlc` before implementation and freeze under `research/`.
-2. **Subsystem invariants and fuzzing.** `zig build test`, `zig build check-source`, the six DST
-   simulators (`engine/sim/`), OOM sweeps, and parser fuzzers prove each component in isolation.
-3. **Parametric seam contracts.** Exhaustive compile-time and runtime tables bind surfaces together:
-   - `engine/test/driver_contract_test.zig` (`zig build test-driver-contract`) enumerates every
-     `api.MutationCall`, `api.ReadCall`, `core.Effect`, `PortKind`, and `NetworkMode` and runs
-     shared contract cases against both `MockDriver` and `HelperDriver` (`fakes-share-contract-tests`).
-   - `engine/src/helper/runner/artifacts.zig` registers every file, directory, and socket written by
-     `ravine-helper` or `HelperDriver` with its writer and consumer, preventing silent orphan outputs.
-   - `app/Tests/RavineAppTests/UIContractParityTests.swift` classifies every `UserAction.Kind`,
-     `PortKind`, and `NetworkMode` against engine capabilities.
-   - Pre-existing audited gaps use self-expiring quarantines that fail once fixed so waivers never
-     linger.
-4. **Structured feature scenarios and stage journeys.** A `property` (`plan/**/properties.json`)
-   states a universal invariant across every run. A `scenario` on a feature (`scenarios[]`) or a
-   whole-stage journey (`plan/scenarios.json`) states a concrete end-to-end journey (`id`,
-   `kind: "use" | "failure"`, `surfaces`, `given`, `when`, `contrast`, `then: [{ id, check }]`,
-   `at: "<file>::<test-name>"`). Every `failure` scenario requires an explicit `contrast` proving
-   the matching healthy or permitted path works (non-vacuity). Real-stack VM acceptance runs through
-   `engine/test/acceptance/harness.zig` and `tools/ci/check.sh acceptance`, emitting
-   `executed-checks.jsonl` with verified clause IDs and contrast flags.
-5. **Proof binding and strict `built` gate.** `tools/plan/` enforces scenario schema, Rule 11 on
-   ruled scenario text (while allowing builders to populate or move `at`), and the strict `built`
-   gate (`--strict-contracts`, or automatically once `feature-contracts-and-scenarios` is taken).
-   `tools/ci/verify-checks.mjs` (run by `tools/ci/check.sh plan` and `check.sh acceptance`)
-   verifies statically that every `<file>::<test-name>` exists uncommented and dynamically (with
-   `--manifest`) that every test, every `then[].id` clause, and every failure `contrast` executed
-   and passed. Every contract check includes a planted-fault self-check (`check-must-catch-a-fault`).
