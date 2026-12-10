@@ -4,7 +4,7 @@
 
 Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top.
 
-https://github.com/user-attachments/assets/0bf6ae2b-795c-490a-8985-52c551e2cca6
+https://github.com/user-attachments/assets/80ca2159-e91f-4cd6-a1d2-61432219eb5d
 
 [Website](https://ravine.sh) · [Workshop](https://ravine.sh/workshop) · [Product overview (2:40)](https://ravine.sh/?watch=overview) · [Technical overview (4:19)](https://ravine.sh/?watch=architecture)
 
@@ -29,7 +29,7 @@ Ravine separates autonomy inside from deterministic control outside. Agents get 
 
 ## Architecture & verification
 
-https://github.com/user-attachments/assets/0d387720-795c-4daf-9f7f-a6de843104e2
+https://github.com/user-attachments/assets/c1b00adc-d882-4b40-99b6-4c6e6f4cbf4b
 
 Assume prompt injection or a hostile install script gets `root` inside a computer. Reading `.env` returns a placeholder; probing your host or local network fails; a held call waits at the boundary; a wiped workspace rewinds to a checkpoint.
 
