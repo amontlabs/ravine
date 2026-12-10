@@ -719,7 +719,7 @@ pub fn writeImportFailed(w: *Writer, line: *const api.FilesImported) Error!void 
         },
         .import_too_large => {
             try writeEscaped(w, line.spec.source.slice());
-            try w.writeAll(" holds too much to copy: an import takes at most 200,000 files and 16 GB, paths of 1,024 bytes and folders 64 deep.");
+            try w.writeAll(" holds too much to copy: an import takes at most 200,000 items and 16 GiB, paths of 1,024 bytes and folders 64 deep.");
         },
         .guest_disk_full => {
             try w.writeAll("The computer's disk has too little room for ");
@@ -735,7 +735,7 @@ pub fn writeImportFailed(w: *Writer, line: *const api.FilesImported) Error!void 
             try writeDest(w, &line.spec);
             try w.writeAll(" is not known: look in the computer before you import again.");
         },
-        .invalid_state => try w.writeAll("The computer did not come to run, so nothing was copied."),
+        .invalid_state => try w.writeAll("The computer's setup or start did not leave it running, so nothing was copied."),
         .driver_failed => {
             try w.writeAll("The copy into ");
             try writeDest(w, &line.spec);

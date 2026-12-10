@@ -218,6 +218,16 @@ fn importOnlyAsked(t: *const Transition, its_case: *bool) ?[]const u8 {
     return null;
 }
 
+/// How a copy-in whose setup or start ended with no next step is told: nothing was copied, so a
+/// step done, or one whose outcome is not known, is told `invalid_state`; any other failure as
+/// the step failed.
+fn copyInTold(finished: api.OperationOutcome) api.OperationOutcome {
+    return switch (finished) {
+        .done => .{ .failed = .invalid_state },
+        .failed => |code| if (code == .outcome_unknown) .{ .failed = .invalid_state } else finished,
+    };
+}
+
 fn importsRecordedOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
     // The line the operation the input ends must tell, when it must tell one.
     var want: ?api.FilesImported = null;
@@ -227,10 +237,7 @@ fn importsRecordedOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
             .import_files => |*w| want = .{ .computer = w.computer, .op = op.id, .spec = w.spec, .outcome = finished, .summary = result.summary },
             .setup, .control => if (copyInOf(op)) |copy_in| {
                 const computer = op.computer() orelse return "a copy-in's step names no computer";
-                if (!followedOn(t, computer)) want = .{ .computer = computer, .op = op.id, .spec = copy_in, .outcome = switch (finished) {
-                    .done => .{ .failed = .invalid_state },
-                    .failed => finished,
-                }, .summary = null };
+                if (!followedOn(t, computer)) want = .{ .computer = computer, .op = op.id, .spec = copy_in, .outcome = copyInTold(finished), .summary = null };
             },
             else => {},
         }
@@ -5640,7 +5647,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.started = .{ .control = .{ .control = .start, .computer = w.computer, .before = .stopped, .helper_gen = helper_gen, .policy_epoch = rowEpochOf(before, was), .save = null, .copy_in = copy_in } };
             } else {
                 c.removed = w.computer;
-                c.imported = .{ .computer = w.computer, .op = op.id, .spec = copy_in, .outcome = c.ended.?.outcome, .summary = null };
+                c.imported = .{ .computer = w.computer, .op = op.id, .spec = copy_in, .outcome = copyInTold(c.ended.?.outcome), .summary = null };
             }
         } else madeOrGone(&c, w.computer, done),
         .fork => |*w| madeOrGone(&c, w.fork, done),
@@ -5666,10 +5673,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                         if (done and state == .running) {
                             c.hold = .taken;
                             c.started = .{ .import_files = .{ .computer = w.computer, .spec = copy_in } };
-                        } else c.imported = .{ .computer = w.computer, .op = op.id, .spec = copy_in, .outcome = switch (c.ended.?.outcome) {
-                            .done => .{ .failed = .invalid_state },
-                            .failed => c.ended.?.outcome,
-                        }, .summary = null };
+                        } else c.imported = .{ .computer = w.computer, .op = op.id, .spec = copy_in, .outcome = copyInTold(c.ended.?.outcome), .summary = null };
                     }
                     // A start's helper read the whole policy it was launched with.
                     if (w.control == .start and done) {

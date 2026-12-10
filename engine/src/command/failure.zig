@@ -179,7 +179,7 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .panel_refused => "The panel's spec breaks a rule of panels, or names a file the engine does not hold.",
         .source_unreadable => "The file or folder on your Mac cannot be read: nothing was copied.",
         .destination_exists => "Something is already there in the computer: nothing was replaced.",
-        .import_too_large => "There is too much to copy: an import holds at most 200,000 files and 16 GB, paths of 1,024 bytes and folders 64 deep.",
+        .import_too_large => "There is too much to copy: an import holds at most 200,000 items and 16 GiB, paths of 1,024 bytes and folders 64 deep.",
         .source_changed => "A file changed on your Mac while it was copied: nothing was placed. Import again.",
         .guest_disk_full => "The computer's disk has too little room for the copy: nothing was placed.",
         .nothing_to_import => "What you named is left out by the import's filters itself, an env file or Git-ignored: there is nothing to copy.",

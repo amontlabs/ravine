@@ -3744,12 +3744,15 @@ test "a setup's copy-in goes on to its start, then to its import once the comput
     try h.follow();
 }
 
-test "a copy-in whose setup or start fails, or whose start leaves its computer stopped, ends failed and is told once" {
+test "a copy-in whose setup or start fails, gives up, or leaves its computer stopped, ends failed as placing nothing and is told once" {
     const Case = struct { setup: core.effects.DriverOutcome, start: ?core.effects.DriverOutcome, exit: bool, told: api.ErrorCode };
     const cases = [_]Case{
         .{ .setup = .{ .failed = .disk_too_small }, .start = null, .exit = false, .told = .disk_too_small },
         .{ .setup = .ok, .start = .{ .failed = .failed }, .exit = false, .told = .driver_failed },
-        .{ .setup = .ok, .start = .gave_up, .exit = false, .told = .outcome_unknown },
+        // A setup or start whose outcome is not known issued no import: nothing was copied, so
+        // the copy-in is never told as one that may be in place.
+        .{ .setup = .gave_up, .start = null, .exit = false, .told = .invalid_state },
+        .{ .setup = .ok, .start = .gave_up, .exit = false, .told = .invalid_state },
         // The helper the start launched exited before the start was told done.
         .{ .setup = .ok, .start = .ok, .exit = true, .told = .invalid_state },
     };

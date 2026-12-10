@@ -2401,7 +2401,7 @@ fn endOperation(ctx: *Ctx, index: usize, outcome: moves.Outcome, finished: api.O
         if (op.holds()) |id| if (state_mod.indexOf(&state.computer_marks, id)) |m| {
             state.computer_marks.items[m].swap_exited = false;
         };
-        try importEnded(ctx, &op, finished, follow_up != null);
+        try importEnded(ctx, &op, outcome, finished, follow_up != null);
         try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = finished, .computer = op.computer() } });
         // Started once the operation before it is told finished, so a client never holds more
         // operations than the table does.
@@ -2413,14 +2413,14 @@ fn endOperation(ctx: *Ctx, index: usize, outcome: moves.Outcome, finished: api.O
 /// Tells the end of an import, once and before the end of its operation: an import that ended,
 /// as its driver answered and with what it sent; or a copy-in whose setup or start ended without
 /// a next step, failed with that step's failure, or `invalid_state` when its computer does not
-/// run, with nothing sent.
-fn importEnded(ctx: *Ctx, op: *const Operation, finished: api.OperationOutcome, followed: bool) Error!void {
-    const told = importLine(op, finished, followed, ctx.summary);
+/// run or the step's outcome is not known, with nothing sent (`copyInEnd`).
+fn importEnded(ctx: *Ctx, op: *const Operation, outcome: moves.Outcome, finished: api.OperationOutcome, followed: bool) Error!void {
+    const told = importLine(op, outcome, finished, followed, ctx.summary);
     if (told) |line| try emit(ctx, .{ .files_imported = line });
 }
 
 /// The line `importEnded` tells for `op`, when it tells one.
-fn importLine(op: *const Operation, finished: api.OperationOutcome, followed: bool, summary: ?api.ImportSummary) ?api.FilesImported {
+fn importLine(op: *const Operation, outcome: moves.Outcome, finished: api.OperationOutcome, followed: bool, summary: ?api.ImportSummary) ?api.FilesImported {
     const computer, const spec = switch (op.work) {
         .import_files => |*w| return .{ .computer = w.computer, .op = op.id, .spec = w.spec, .outcome = finished, .summary = summary },
         .setup => |*w| .{ w.computer, w.copy_in },
@@ -2430,12 +2430,18 @@ fn importLine(op: *const Operation, finished: api.OperationOutcome, followed: bo
     };
     const copy_in = spec orelse return null;
     if (followed) return null;
-    // A step of a copy-in that ended done with no next step left its computer not running.
-    const outcome: api.OperationOutcome = switch (finished) {
-        .done => .{ .failed = .invalid_state },
+    return .{ .computer = computer, .op = op.id, .spec = copy_in, .outcome = copyInEnd(outcome, finished), .summary = null };
+}
+
+/// How a copy-in whose setup or start ended as `outcome`, told `finished`, with no next step is
+/// told. No import was ever issued, so nothing was copied: a step that ended done left its
+/// computer not running, and one that gave up is told as not running as well, never as a copy
+/// that may be in place; one that failed is told by its own failure.
+fn copyInEnd(outcome: moves.Outcome, finished: api.OperationOutcome) api.OperationOutcome {
+    return switch (outcome) {
+        .done, .gave_up => .{ .failed = .invalid_state },
         .failed => finished,
     };
-    return .{ .computer = computer, .op = op.id, .spec = copy_in, .outcome = outcome, .summary = null };
 }
 
 /// Ends at once every close of `computer`'s ports waiting to be asked again whose helper is no
