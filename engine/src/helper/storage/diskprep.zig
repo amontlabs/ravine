@@ -94,18 +94,9 @@ fn pwriteAll(fd: c.fd_t, bytes: []const u8, offset: u64) Error!void {
 }
 
 fn fileSize(fd: c.fd_t) Error!u64 {
-    var st: c.Stat = undefined;
-    while (true) {
-        const rc = c.fstat(fd, &st);
-        if (rc == 0) {
-            if (st.size < 0) return error.Refused;
-            return @intCast(st.size);
-        }
-        switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return error.IoFailed,
-        }
-    }
+    const end = c.lseek(fd, 0, c.SEEK.END);
+    if (end < 0) return error.IoFailed;
+    return @intCast(end);
 }
 
 fn setFileSize(fd: c.fd_t, size: u64) Error!void {
