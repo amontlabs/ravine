@@ -11,9 +11,73 @@
     "nothing-shared-from-your-device",
     "grant-needs-a-fact-or-you"
   ],
+  "scenarios": [
+    {
+      "id": "ports-one-click-and-pre-grant",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "cli",
+        "helper",
+        "guest"
+      ],
+      "given": "A running Linux computer with a loopback-only HTTP server and a later server started on a pre-granted port range.",
+      "when": "The user inspects detected listeners, opens the loopback port once, pre-grants a range, closes the opened port, and stops the computer.",
+      "then": [
+        {
+          "id": "listener-reported-not-opened",
+          "check": "A detected guest loopback listener is reported without opening any Mac port automatically."
+        },
+        {
+          "id": "loopback-listener-reached-at-its-address",
+          "check": "Opening the port makes the guest loopback server reachable from the Mac at <port>.c<id>.localhost:<host-port>."
+        },
+        {
+          "id": "pre-granted-listener-opens",
+          "check": "A server started on a pre-granted port opens automatically under that pre-grant and answers at its computer-scoped address."
+        },
+        {
+          "id": "closed-port-refuses",
+          "check": "Closing an opened port removes its row and causes its Mac address to refuse connections."
+        },
+        {
+          "id": "stop-closes-every-port",
+          "check": "Stopping the computer closes every remaining open port and leaves no active listener or reachable Mac address."
+        }
+      ],
+      "at": "engine/test/acceptance/acceptance_runner.zig::ports of a computer reached from your mac in one click and by a pre-grant"
+    },
+    {
+      "id": "ports-report-alone-opens-nothing",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "cli",
+        "helper",
+        "guest"
+      ],
+      "given": "The same running Linux computer with an opened port, a pre-granted range, and a listening port outside that range.",
+      "when": "A Mac client sends Host headers naming another computer or plain localhost, the guest probes the Mac's forwarded port from inside, and the uncovered port is reported.",
+      "contrast": "The opened port's own <port>.c<id>.localhost address serves the page from the Mac, and the guest reaches its own loopback server.",
+      "then": [
+        {
+          "id": "uncovered-listener-stays-closed",
+          "check": "A reported listener outside any pre-grant remains closed and opens no Mac port."
+        },
+        {
+          "id": "other-computer-address-refused",
+          "check": "Requests to the Mac port with another computer's Host or plain localhost are refused with 421 and never serve the page."
+        },
+        {
+          "id": "mac-port-not-reached-from-computer",
+          "check": "Connections from inside the computer to the Mac gateway or host alias on the forwarded port fail to connect."
+        }
+      ],
+      "at": "engine/test/acceptance/acceptance_runner.zig::ports of a computer a report alone never opens and another address never reaches"
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Detecting dev servers and opening a collision-free per-computer address in one click is needed every day for web and local service work."
-  },
-  "verdict": "take"
+  }
 }

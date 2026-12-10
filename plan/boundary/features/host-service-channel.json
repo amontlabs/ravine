@@ -15,9 +15,73 @@
     "grant-needs-a-fact-or-you",
     "no-silent-change-to-traffic"
   ],
+  "scenarios": [
+    {
+      "id": "granted-local-model-call",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary",
+        "guest"
+      ],
+      "given": "A running Linux computer granted a named Mac loopback service port with the Local Model extension enabled.",
+      "when": "Programs inside the computer send an allowed model chat call with a claimed Host and Origin header, and a half-closed GET /api/tags request.",
+      "then": [
+        {
+          "id": "granted-port-reached-from-guest",
+          "check": "The allowed POST /api/chat call reaches the Mac loopback service with its body unchanged and returns the service's answer."
+        },
+        {
+          "id": "host-pinned-origin-stripped",
+          "check": "The Mac service sees Host pinned to 127.0.0.1:<port> with Origin removed, and both header edits are recorded outside."
+        },
+        {
+          "id": "call-recorded-before-forward",
+          "check": "Each forwarded call is recorded as an outside allow fact before the Mac service receives it."
+        },
+        {
+          "id": "half-closed-client-reads-whole-reply",
+          "check": "A guest client that shuts down its write half after sending its request still receives the complete reply."
+        }
+      ],
+      "at": "engine/test/acceptance/acceptance_runner.zig::host service channel carries a granted call to the Mac service"
+    },
+    {
+      "id": "local-model-admin-and-cloud-refused",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary",
+        "guest"
+      ],
+      "given": "The same running Linux computer with the Local Model extension enabled, plus a fork created from its checkpoint.",
+      "when": "The computer sends admin calls (/api/pull, /api/delete), a cloud-model chat call, and an ambiguous JSON body, and the fork attempts to reach the port both over loopback and over raw vsock.",
+      "contrast": "An allowed local-model POST /api/chat call from the granted computer reaches the Mac loopback service and returns 200.",
+      "then": [
+        {
+          "id": "admin-calls-refused-unforwarded",
+          "check": "Admin endpoints are refused with 403, never forwarded to the Mac service, and recorded with the matching deny rule."
+        },
+        {
+          "id": "cloud-model-refused-unforwarded",
+          "check": "A cloud-tagged model call is refused with 403, never forwarded, and recorded with the cloud-model deny rule."
+        },
+        {
+          "id": "ambiguous-body-refused-unforwarded",
+          "check": "A request body with ambiguous model fields is refused with 403, never forwarded, and recorded with a null field value."
+        },
+        {
+          "id": "fork-not-granted",
+          "check": "A fork inherits no Mac service grant, listens on no forwarded port, and has a raw vsock probe refused and recorded without reaching the Mac service."
+        }
+      ],
+      "at": "engine/test/acceptance/acceptance_runner.zig::host service channel refuses calls the rules or the grant do not allow"
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "One narrow opt-in channel lets computers and classifier extensions reach a Mac local model server or host MCP server safely under fail-closed rules, without duplicating GPU weights per VM or putting vendor route lists in core."
-  },
-  "verdict": "take"
+  }
 }

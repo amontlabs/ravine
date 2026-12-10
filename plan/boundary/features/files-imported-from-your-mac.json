@@ -9,9 +9,69 @@
   "keeps": [
     "nothing-shared-from-your-device"
   ],
+  "scenarios": [
+    {
+      "id": "copy-in-at-setup-lands-whole",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine",
+        "helper",
+        "guest"
+      ],
+      "given": "A local folder on the Mac containing clean project files, an inside relative symlink, .git, .env files, and Git-ignored files.",
+      "when": "The user creates a computer with copy-in at setup from that folder and boots it.",
+      "then": [
+        {
+          "id": "copy-in-lands-whole",
+          "check": "The clean files, .gitignore, .git/HEAD, and the inside relative symlink land whole at the chosen destination inside the computer."
+        },
+        {
+          "id": "env-and-ignored-left-on-mac",
+          "check": "Env files and Git-ignored paths are left on the Mac and absent from the computer."
+        },
+        {
+          "id": "import-recorded-outside",
+          "check": "The outside control record holds a done files_imported fact with no excluded env or credential values anywhere in the record."
+        }
+      ],
+      "at": "engine/test/acceptance/acceptance_runner.zig::files imported: a folder copied in at setup lands whole with env and Git-ignored files left on the Mac"
+    },
+    {
+      "id": "nothing-beyond-chosen-files-crosses",
+      "kind": "failure",
+      "surfaces": [
+        "cli",
+        "engine",
+        "helper",
+        "guest"
+      ],
+      "given": "A local folder holding symlinks pointing outside the folder, .env files, Git-ignored files, and a .git/config containing embedded credentials, plus a computer that already has files at the destination.",
+      "when": "The folder is copied in and a second import targets the existing destination.",
+      "contrast": "Importing the same folder to a fresh destination lands its clean files whole with .env left behind.",
+      "then": [
+        {
+          "id": "outside-link-not-followed",
+          "check": "Symlinks escaping the chosen folder are skipped and their target contents never reach the computer."
+        },
+        {
+          "id": "env-value-never-inside",
+          "check": "Excluded env and Git-ignored file values appear nowhere inside the computer."
+        },
+        {
+          "id": "git-credentials-stripped",
+          "check": "Embedded credentials in .git/config are stripped while safe remote entries remain."
+        },
+        {
+          "id": "existing-destination-kept",
+          "check": "A second import targeting an existing destination is refused and leaves the existing files untouched."
+        }
+      ],
+      "at": "engine/test/acceptance/acceptance_runner.zig::files imported: a link to outside the folder, env values and Git credentials never reach the computer, and an existing destination is kept"
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "With nothing shared from your Mac, a one-time copy-in at creation or on demand is the safe onboarding path for local repositories and files without mounting host folders."
-  },
-  "verdict": "take"
+  }
 }
