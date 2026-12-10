@@ -7,5 +7,6 @@
     "which-rule-wins",
     "rule-carries-its-data",
     "rules-are-data"
-  ]
+  ],
+  "verdict": "take"
 }
