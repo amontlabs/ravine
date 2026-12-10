@@ -71,6 +71,18 @@ public final class LiveRavineClient: RavineClientProtocol {
             hostPort: out.host_port == 0 ? nil : out.host_port, secretDetails: secretDetails)
     }
 
+    /// A mutating call that answers nothing but its status: what it did is in the state, which
+    /// the caller follows.
+    private func status(_ call: (UInt64) -> RavineStatus) throws(RavineError) -> RavineAcceptedResult {
+        let raw = try handle.openRaw()
+        try RavineLibrary.withActiveCall { () throws(RavineError) in
+            let status = call(raw)
+            RavineLibrary.afterCall()
+            try checkStatus(status)
+        }
+        return RavineAcceptedResult()
+    }
+
     private func optI64(_ v: Int64?) -> RavineOptI64 {
         RavineOptI64(present: v != nil, value: v ?? 0)
     }
@@ -415,8 +427,8 @@ public final class LiveRavineClient: RavineClientProtocol {
     // ports
     // -----------------------------------------------------------------------------------------
 
-    public func portsList(computer: UInt64?) throws(RavineError) -> [PortRow] {
-        try RavineJSON.rows(PortRow.self, from: read { ravine_ports_list($0, computer ?? 0, $1) })
+    public func portsList(computer: UInt64?) throws(RavineError) -> PortList {
+        try RavineJSON.decode(PortList.self, from: read { ravine_ports_list($0, computer ?? 0, $1) })
     }
 
     public func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult {
@@ -425,6 +437,14 @@ public final class LiveRavineClient: RavineClientProtocol {
 
     public func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult {
         try mutate { ravine_ports_close($0, port, $1) }
+    }
+
+    public func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try status { ravine_ports_grant($0, computer, first, last) }
+    }
+
+    public func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try status { ravine_ports_revoke($0, computer, first, last) }
     }
 
     // -----------------------------------------------------------------------------------------

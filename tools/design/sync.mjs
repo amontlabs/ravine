@@ -398,6 +398,8 @@ ${dictEnum('Panels', copy.panels)}
 
 ${dictEnum('PortKindLabel', copy.portKinds)}
 
+${dictEnum('Ports', copy.ports)}
+
 ${dictEnum('EpistemicBadge', copy.epistemicBadges)}
 
 ${dictEnum('KindLabel', Object.fromEntries(Object.entries(copy.kinds).map(([k, v]) => [camel(k), v.label])))}

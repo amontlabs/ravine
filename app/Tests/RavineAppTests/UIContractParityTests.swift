@@ -20,10 +20,9 @@ import Testing
 
     static func portKindSupport(_ kind: PortKind) -> EngineSupport {
         switch kind {
-        // B13 fixed: one-shot callback ports open automatically via `links.approve` (`BindFirst`);
-        // persistent port forwarding waits for `ports-reached-from-your-mac` (`after-mvp`).
-        case .oneshotCallback: .supported
-        case .forward: .notExposedInMvp
+        // B13 fixed: one-shot callback ports open automatically via `links.approve` (`BindFirst`).
+        // Forwards and the preview proxy open by `ports.open` (`ports-reached-from-your-mac`).
+        case .oneshotCallback, .forward, .preview: .supported
         }
     }
 
@@ -35,39 +34,41 @@ import Testing
              .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret, .detachSecret, .deleteSecret,
              .createCheckpoint, .restoreCheckpoint, .fork,
-             .approveLink, .denyLink, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
+             .approveLink, .denyLink, .openPort, .closePort, .grantPorts, .revokePorts,
+             .setAskUnlisted, .answerAsk, .dismissAsk,
              .installExtension, .enableExtension, .disableExtension, .removeExtension,
              .grantService, .revokeService, .addServiceRule, .removeServiceRule:
             .supported
-        // B13 fixed: manual `ports.open` is refused with `not_supported_in_mvp` and removed from UI;
-        // sign-in callbacks open atomically via `approveLink`.
-        case .openPort:
-            .notExposedInMvp
         }
+    }
+
+    /// The kinds a classification leaves out of the engine, or quarantines, and the kinds whose
+    /// title or progress the app does not say.
+    static func gaps(_ support: (UserAction.Kind) -> EngineSupport) -> [String] {
+        var gaps: [String] = []
+        for kind in UserAction.Kind.allCases {
+            switch support(kind) {
+            case .supported:
+                if kind.title.isEmpty || kind.progressText.isEmpty { gaps.append("\(kind) is not said") }
+            case .notExposedInMvp:
+                gaps.append("\(kind) is not exposed")
+            case .quarantinedAuditGap(let tag):
+                gaps.append("\(kind) is quarantined: \(tag)")
+            }
+        }
+        return gaps
     }
 
     @Test func everyUserActionKindIsClassifiedAgainstEngineCapabilities() {
-        var quarantined: Set<UserAction.Kind> = []
-        for kind in UserAction.Kind.allCases {
-            switch Self.userActionSupport(kind) {
-            case .supported, .notExposedInMvp:
-                #expect(!kind.title.isEmpty)
-                #expect(!kind.progressText.isEmpty)
-            case .quarantinedAuditGap(let tag):
-                #expect(!tag.isEmpty)
-                quarantined.insert(kind)
-            }
-        }
-        // Zero quarantined audit waivers remain (B2 + B13 closed).
-        #expect(quarantined.isEmpty)
-        #expect(UserAction.Kind.allCases.count == 35)
+        // Zero quarantined audit waivers remain (B2 + B13 closed), and every action is the engine's.
+        #expect(Self.gaps(Self.userActionSupport) == [])
+        #expect(UserAction.Kind.allCases.count == 37)
     }
 
     @Test func everyPortKindAndNetworkModeMatchesProtocolCodes() {
-        #expect(Set(PortKind.allCases) == [.oneshotCallback, .forward])
+        #expect(Set(PortKind.allCases) == [.oneshotCallback, .forward, .preview])
         #expect(Set(NetworkMode.allCases) == [.open, .limited, .closed])
-        #expect(Self.portKindSupport(.oneshotCallback) == .supported)
-        #expect(Self.portKindSupport(.forward) == .notExposedInMvp)
+        #expect(PortKind.allCases.allSatisfy { Self.portKindSupport($0) == .supported })
     }
 
     @Test func epistemicClassifierMarksGapDiskGapAndSilenceAsGaps() {
@@ -348,8 +349,16 @@ import Testing
     }
 
     @Test func plantedFaultDetectsUnclassifiedActionMismatch() {
-        // Planted fault check: claiming `.openPort` is `.supported` while quarantined must fail.
-        #expect(Self.userActionSupport(.openPort) != .supported)
-        #expect(Self.userActionSupport(.start) == .supported)
+        // Planted: a classification that leaves pre-grants out of the engine, or quarantines a
+        // close, is caught.
+        let planted: (UserAction.Kind) -> EngineSupport = { kind in
+            switch kind {
+            case .grantPorts: .notExposedInMvp
+            case .closePort: .quarantinedAuditGap("B99")
+            default: Self.userActionSupport(kind)
+            }
+        }
+        #expect(Set(Self.gaps(planted)) == ["grantPorts is not exposed", "closePort is quarantined: B99"])
+        #expect(Self.userActionSupport(.openPort) == .supported)
     }
 }

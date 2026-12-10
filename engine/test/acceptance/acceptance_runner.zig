@@ -37,6 +37,10 @@ pub const scenario_import_at = "engine/test/acceptance/acceptance_runner.zig::" 
 pub const scenario_import_refused_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_import_refused_name;
 pub const scenario_service_use_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_service_use_name;
 pub const scenario_service_refused_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_service_refused_name;
+pub const scenario_ports_use_name = "ports of a computer reached from your mac in one click and by a pre-grant";
+pub const scenario_ports_failure_name = "ports of a computer a report alone never opens and another address never reaches";
+pub const scenario_ports_use_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_ports_use_name;
+pub const scenario_ports_failure_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_ports_failure_name;
 
 /// Registered real-VM stage acceptance scenarios matching `plan/scenarios.json`.
 pub const scenarios = [_]ScenarioSpec{
@@ -94,6 +98,26 @@ pub const scenarios = [_]ScenarioSpec{
             "cloud-model-refused-unforwarded",
             "ambiguous-body-refused-unforwarded",
             "fork-not-granted",
+        },
+    },
+    .{
+        .name = scenario_ports_use_name,
+        .kind = .use,
+        .clauses = &.{
+            "listener-reported-not-opened",
+            "loopback-listener-reached-at-its-address",
+            "pre-granted-listener-opens",
+            "closed-port-refuses",
+            "stop-closes-every-port",
+        },
+    },
+    .{
+        .name = scenario_ports_failure_name,
+        .kind = .failure,
+        .clauses = &.{
+            "uncovered-listener-stays-closed",
+            "other-computer-address-refused",
+            "mac-port-not-reached-from-computer",
         },
     },
 };
@@ -1875,12 +1899,358 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     // What the real helper and its driver wrote is what the artifact registry names, while the
     // computer runs with its sockets open and once it is stopped (`feature-contracts-and-scenarios`).
     try expectRegistered(gpa, data_dir, 1, "running");
+    // The ports scenarios run last: they end by stopping the computer.
+    try runPortsScenarios(gpa, tio, ravine_bin, data_dir, ssh_config, ssh_alias);
+    try expectRegistered(gpa, data_dir, 1, "stopped");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ports of a computer reached from your Mac (`ports-reached-from-your-mac`)
+// ---------------------------------------------------------------------------------------------
+
+const guest_setup_sh = @embedFile("guest_setup_sh");
+
+/// The guest's port agent as `guest-setup.sh` installs it.
+fn portAgentText() ![]const u8 {
+    const start_marker = "cat > /usr/local/sbin/ravine-ports <<'S'\n";
+    const start = (std.mem.indexOf(u8, guest_setup_sh, start_marker) orelse return error.NoPortAgent) + start_marker.len;
+    const end = std.mem.indexOfPos(u8, guest_setup_sh, start, "\nS\n") orelse return error.NoPortAgent;
+    return guest_setup_sh[start .. end + 1];
+}
+
+/// Starts the guest's port agent when the base disk was prepared before it was in
+/// `guest-setup.sh`, from the same text, as the user `nobody` it runs as.
+fn ensurePortAgent(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8) !void {
+    var active = try runSsh(gpa, tio, ssh_config, alias, "systemctl is-active ravine-ports || true");
+    defer active.deinit(gpa);
+    if (std.mem.startsWith(u8, active.stdout, "active")) return;
+    std.debug.print("acceptance: the base disk predates the port agent; starting it from guest-setup.sh\n", .{});
+    var r = try runCmd(gpa, tio, &.{
+        "/usr/bin/ssh",                                                                                                                                                                                         "-F", ssh_config, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", alias,
+        "sudo tee /usr/local/sbin/ravine-ports >/dev/null && sudo chmod 755 /usr/local/sbin/ravine-ports && sudo systemd-run --unit=ravine-ports -p User=nobody -p Group=nogroup /usr/local/sbin/ravine-ports",
+    }, try portAgentText());
+    defer r.deinit(gpa);
+    if (r.code != 0) {
+        std.debug.print("acceptance: starting the port agent failed: {s}\n", .{r.stderr});
+        return error.PortAgentFailed;
+    }
+}
+
+fn intField(v: std.json.Value, key: []const u8) ?i64 {
+    const o = switch (v) {
+        .object => |o| o,
+        else => return null,
+    };
+    return switch (o.get(key) orelse return null) {
+        .integer => |n| n,
+        else => null,
+    };
+}
+
+fn stringField(v: std.json.Value, key: []const u8) ?[]const u8 {
+    const o = switch (v) {
+        .object => |o| o,
+        else => return null,
+    };
+    return switch (o.get(key) orelse return null) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn boolField(v: std.json.Value, key: []const u8) ?bool {
+    const o = switch (v) {
+        .object => |o| o,
+        else => return null,
+    };
+    return switch (o.get(key) orelse return null) {
+        .bool => |b| b,
+        else => null,
+    };
+}
+
+/// What `ravine ports list 1` shows of one guest port.
+const PortView = struct {
+    /// The port's row, when one holds the guest port: its id, state, host port and who granted.
+    id: ?i64 = null,
+    state: []const u8 = "",
+    host_port: u16 = 0,
+    granted_by: []const u8 = "",
+    /// Whether the computer reports a listener on it, and on loopback only.
+    listening: bool = false,
+    loopback_only: bool = false,
+    /// Rows of the computer in all.
+    rows: usize = 0,
+};
+
+fn portView(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: []const u8, guest_port: u16, state_buf: *[16]u8, by_buf: *[16]u8) !PortView {
+    var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "ports", "list", "1", "--json" }, null);
+    defer r.deinit(gpa);
+    var view: PortView = .{};
+    // One line per port opened, per listener reported and per pre-grant:
+    // `{"v":9,"kind":"port"|"listener"|"grant","data":{…}}`.
+    var lines = std.mem.splitScalar(u8, r.stdout, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const kind = stringField(parsed.value, "kind") orelse continue;
+        const data = switch (parsed.value) {
+            .object => |o| o.get("data") orelse continue,
+            else => continue,
+        };
+        if (std.mem.eql(u8, kind, "port")) {
+            const row = data;
+            view.rows += 1;
+            if (intField(row, "guest_port") != guest_port) continue;
+            view.id = intField(row, "id");
+            view.host_port = @intCast(intField(row, "host_port") orelse 0);
+            const st = stringField(row, "state") orelse "";
+            const by = stringField(row, "granted_by") orelse "";
+            const sn = @min(st.len, state_buf.len);
+            const bn = @min(by.len, by_buf.len);
+            @memcpy(state_buf[0..sn], st[0..sn]);
+            @memcpy(by_buf[0..bn], by[0..bn]);
+            view.state = state_buf[0..sn];
+            view.granted_by = by_buf[0..bn];
+        } else if (std.mem.eql(u8, kind, "listener")) {
+            const l = data;
+            if (intField(l, "port") != guest_port) continue;
+            view.listening = true;
+            view.loopback_only = boolField(l, "loopback_only") orelse false;
+        }
+    }
+    return view;
+}
+
+/// Waits until `ok` holds of guest port `guest_port`'s view, and returns that view.
+fn waitForPort(
+    gpa: std.mem.Allocator,
+    tio: std.Io,
+    ravine_bin: []const u8,
+    data_dir: []const u8,
+    guest_port: u16,
+    timeout_ms: u32,
+    state_buf: *[16]u8,
+    by_buf: *[16]u8,
+    comptime ok: fn (PortView) bool,
+) !PortView {
+    var waited: u32 = 0;
+    while (true) : (waited += 500) {
+        const v = try portView(gpa, tio, ravine_bin, data_dir, guest_port, state_buf, by_buf);
+        if (ok(v)) return v;
+        if (waited >= timeout_ms) {
+            std.debug.print("acceptance: port {d} never reached what was waited for: id={?d} state={s} host={d} by={s} listening={} loopback={}\n", .{ guest_port, v.id, v.state, v.host_port, v.granted_by, v.listening, v.loopback_only });
+            return error.PortTimeout;
+        }
+        sys.sleepMs(500);
+    }
+}
+
+/// Fetches `/` from the Mac's loopback port `host_port` with `Host: <host>:<host_port>`, the
+/// status written after the body.
+fn fetchFromMac(gpa: std.mem.Allocator, tio: std.Io, host_port: u16, host: []const u8) !CmdResult {
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{host_port});
+    var host_buf: [96]u8 = undefined;
+    const header = try std.fmt.bufPrint(&host_buf, "Host: {s}:{d}", .{ host, host_port });
+    return runCmd(gpa, tio, &.{ "/usr/bin/curl", "-sS", "--max-time", "10", "-w", "\nHTTP_STATUS:%{http_code}\n", "-H", header, url }, null);
+}
+
+fn hasOpenRow(v: PortView) bool {
+    return v.id != null and std.mem.eql(u8, v.state, "open") and v.host_port != 0;
+}
+
+fn hasLoopbackListener(v: PortView) bool {
+    return v.listening and v.loopback_only;
+}
+
+fn hasListener(v: PortView) bool {
+    return v.listening;
+}
+
+fn hasNoRow(v: PortView) bool {
+    return v.id == null;
+}
+
+const loopback_port: u16 = 5173;
+const granted_port: u16 = 8080;
+const uncovered_port: u16 = 9300;
+const page_mark = "ravine-port-page-7f3a";
+
+fn runPortsScenarios(
+    gpa: std.mem.Allocator,
+    tio: std.Io,
+    ravine_bin: []const u8,
+    data_dir: []const u8,
+    ssh_config: []const u8,
+    ssh_alias: []const u8,
+) !void {
+    var use = try harness.ScenarioRun.init(scenario_ports_use_at, .use, scenarios[2].clauses);
+    var failure = try harness.ScenarioRun.init(scenario_ports_failure_at, .failure, scenarios[3].clauses);
+    var st: [16]u8 = undefined;
+    var by: [16]u8 = undefined;
+
+    try ensurePortAgent(gpa, tio, ssh_config, ssh_alias);
+    // A dev server that listens on the computer's loopback only, as Vite does by default, and
+    // one on every address, and one no pre-grant covers.
     {
+        var r = try runSsh(gpa, tio, ssh_config, ssh_alias, "mkdir -p /tmp/ravine-ports && echo " ++ page_mark ++ " > /tmp/ravine-ports/index.html && cd /tmp/ravine-ports && " ++
+            "(setsid python3 -m http.server 5173 --bind 127.0.0.1 </dev/null >/dev/null 2>&1 &) && " ++
+            "(setsid python3 -m http.server 9300 --bind 0.0.0.0 </dev/null >/dev/null 2>&1 &) && echo STARTED");
+        defer r.deinit(gpa);
+        if (std.mem.indexOf(u8, r.stdout, "STARTED") == null) return error.GuestServerFailed;
+    }
+
+    // Clause: listener-reported-not-opened. The computer reports the listener, loopback only,
+    // and nothing opens it.
+    {
+        const v = try waitForPort(gpa, tio, ravine_bin, data_dir, loopback_port, 30_000, &st, &by, hasLoopbackListener);
+        sys.sleepMs(2000);
+        const again = try portView(gpa, tio, ravine_bin, data_dir, loopback_port, &st, &by);
+        const ok = v.listening and v.loopback_only and again.id == null;
+        try use.recordClause("listener-reported-not-opened", ok);
+        if (!ok) return error.ListenerOpenedByReport;
+        std.debug.print("acceptance: [ok] listener-reported-not-opened\n", .{});
+    }
+
+    // Clause: loopback-listener-reached-at-its-address. One `ports open` makes the loopback-only
+    // server reachable from the Mac at `5173.c1.localhost:<host port>`.
+    var opened_host_port: u16 = 0;
+    var opened_id: i64 = 0;
+    {
+        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "ports", "open", "1", "5173", "--json" }, null);
+        r.deinit(gpa);
+        const v = try waitForPort(gpa, tio, ravine_bin, data_dir, loopback_port, 20_000, &st, &by, hasOpenRow);
+        opened_host_port = v.host_port;
+        opened_id = v.id.?;
+        var fetched = try fetchFromMac(gpa, tio, v.host_port, "5173.c1.localhost");
+        defer fetched.deinit(gpa);
+        const ok = std.mem.indexOf(u8, fetched.stdout, page_mark) != null and std.mem.eql(u8, v.granted_by, "you");
+        if (!ok) std.debug.print("acceptance: fetch from the Mac: exit={d} by={s} out={s} err={s}\n", .{ fetched.code, v.granted_by, fetched.stdout, fetched.stderr });
+        try use.recordClause("loopback-listener-reached-at-its-address", ok);
+        if (!ok) return error.LoopbackListenerNotReached;
+        std.debug.print("acceptance: [ok] loopback-listener-reached-at-its-address (host port {d})\n", .{v.host_port});
+    }
+
+    // Failure clause: other-computer-address-refused. A request whose Host names another
+    // computer's address on this port, or a loopback name, never reaches the guest. Contrast:
+    // its own address does.
+    {
+        var other = try fetchFromMac(gpa, tio, opened_host_port, "5173.c2.localhost");
+        defer other.deinit(gpa);
+        var loopback = try fetchFromMac(gpa, tio, opened_host_port, "localhost");
+        defer loopback.deinit(gpa);
+        const refused = std.mem.indexOf(u8, other.stdout, "HTTP_STATUS:421") != null and std.mem.indexOf(u8, other.stdout, page_mark) == null and
+            std.mem.indexOf(u8, loopback.stdout, "HTTP_STATUS:421") != null and std.mem.indexOf(u8, loopback.stdout, page_mark) == null;
+        try failure.recordClause("other-computer-address-refused", refused);
+        if (!refused) {
+            std.debug.print("acceptance: another address reached the guest: {s} / {s}\n", .{ other.stdout, loopback.stdout });
+            return error.OtherAddressReached;
+        }
+        var own = try fetchFromMac(gpa, tio, opened_host_port, "5173.c1.localhost");
+        defer own.deinit(gpa);
+        const contrast = std.mem.indexOf(u8, own.stdout, page_mark) != null;
+        failure.recordContrast(contrast);
+        if (!contrast) return error.ContrastFailed;
+        std.debug.print("acceptance: [ok] other-computer-address-refused (contrast: own address reached)\n", .{});
+    }
+
+    // Failure clause: mac-port-not-reached-from-computer (`nothing-shared-from-your-device`).
+    // The port opened on the Mac is a way in from the Mac only: from inside the computer, the
+    // Mac's address at that port is never reached. Any answer at all, even a refusal, means it
+    // was reached: only a connection that fails (`000`) passes. The same `curl` in the same
+    // shell reaches the computer's own server, so a missing `curl` or gateway never passes.
+    {
+        var cmd_buf: [768]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&cmd_buf, "command -v curl >/dev/null && echo HAVE_CURL; " ++
+            "gw=$(ip -4 route show default | awk '{{print $3; exit}}'); [ -n \"$gw\" ] && echo HAVE_GW; " ++
+            "echo MAC_GW_$(curl -s --max-time 8 -o /dev/null -w '%{{http_code}}' http://$gw:{d}/); " ++
+            "echo MAC_NAME_$(curl -s --max-time 8 -o /dev/null -w '%{{http_code}}' http://host.containers.internal:{d}/); " ++
+            "echo OWN_$(curl -s --max-time 8 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/)", .{ opened_host_port, opened_host_port, loopback_port });
+        var r = try runSsh(gpa, tio, ssh_config, ssh_alias, cmd);
+        defer r.deinit(gpa);
+        const out = r.stdout;
+        const ready = std.mem.indexOf(u8, out, "HAVE_CURL") != null and std.mem.indexOf(u8, out, "HAVE_GW") != null;
+        const unreached = std.mem.indexOf(u8, out, "MAC_GW_000\n") != null and std.mem.indexOf(u8, out, "MAC_NAME_000\n") != null;
+        const own_reached = std.mem.indexOf(u8, out, "OWN_200") != null;
+        const ok = ready and unreached and own_reached;
+        try failure.recordClause("mac-port-not-reached-from-computer", ok);
+        // The scenario's contrast holds only while this clause's own contrast does too.
+        failure.recordContrast(failure.contrast_passed and own_reached);
+        if (!ok) {
+            std.debug.print("acceptance: mac-port-not-reached-from-computer did not hold: {s}\n", .{out});
+            return error.MacPortReachedFromComputer;
+        }
+        std.debug.print("acceptance: [ok] mac-port-not-reached-from-computer (contrast: the computer's own server reached)\n", .{});
+    }
+
+    // Clause: pre-granted-listener-opens. A pre-grant made before the server starts opens it
+    // with no click once the computer reports it.
+    {
+        var g = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "ports", "grant", "1", "8000-8100", "--json" }, null);
+        g.deinit(gpa);
+        var r = try runSsh(gpa, tio, ssh_config, ssh_alias, "cd /tmp/ravine-ports && (setsid python3 -m http.server 8080 </dev/null >/dev/null 2>&1 &) && echo STARTED");
+        r.deinit(gpa);
+        const v = try waitForPort(gpa, tio, ravine_bin, data_dir, granted_port, 30_000, &st, &by, hasOpenRow);
+        var fetched = try fetchFromMac(gpa, tio, v.host_port, "8080.c1.localhost");
+        defer fetched.deinit(gpa);
+        const ok = std.mem.eql(u8, v.granted_by, "pre_grant") and std.mem.indexOf(u8, fetched.stdout, page_mark) != null;
+        try use.recordClause("pre-granted-listener-opens", ok);
+        if (!ok) return error.PreGrantNotRealised;
+        std.debug.print("acceptance: [ok] pre-granted-listener-opens\n", .{});
+    }
+
+    // Failure clause: uncovered-listener-stays-closed. A listener no pre-grant covers is
+    // reported and stays closed, while the covered one opened.
+    {
+        const v = try waitForPort(gpa, tio, ravine_bin, data_dir, uncovered_port, 30_000, &st, &by, hasListener);
+        sys.sleepMs(2000);
+        const again = try portView(gpa, tio, ravine_bin, data_dir, uncovered_port, &st, &by);
+        const ok = v.listening and !v.loopback_only and again.id == null;
+        try failure.recordClause("uncovered-listener-stays-closed", ok);
+        if (!ok) return error.UncoveredListenerOpened;
+        std.debug.print("acceptance: [ok] uncovered-listener-stays-closed\n", .{});
+    }
+
+    // Clause: closed-port-refuses. Once closed, the Mac's port refuses the address.
+    {
+        var id_buf: [24]u8 = undefined;
+        const id_text = try std.fmt.bufPrint(&id_buf, "{d}", .{opened_id});
+        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "ports", "close", id_text, "--json" }, null);
+        r.deinit(gpa);
+        _ = try waitForPort(gpa, tio, ravine_bin, data_dir, loopback_port, 20_000, &st, &by, hasNoRow);
+        var fetched = try fetchFromMac(gpa, tio, opened_host_port, "5173.c1.localhost");
+        defer fetched.deinit(gpa);
+        const ok = fetched.code != 0 and std.mem.indexOf(u8, fetched.stdout, page_mark) == null;
+        try use.recordClause("closed-port-refuses", ok);
+        if (!ok) return error.ClosedPortAnswered;
+        std.debug.print("acceptance: [ok] closed-port-refuses\n", .{});
+    }
+
+    // Clause: stop-closes-every-port. A stop leaves no row and no listener, and the pre-granted
+    // port's Mac address refuses.
+    {
+        const granted = try portView(gpa, tio, ravine_bin, data_dir, granted_port, &st, &by);
         var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "computers", "stop", "1", "--json" }, null);
         r.deinit(gpa);
+        try waitForComputerState(gpa, tio, ravine_bin, data_dir, "1", "stopped", 30_000);
+        const after = try waitForPort(gpa, tio, ravine_bin, data_dir, granted_port, 20_000, &st, &by, hasNoRow);
+        var fetched = try fetchFromMac(gpa, tio, granted.host_port, "8080.c1.localhost");
+        defer fetched.deinit(gpa);
+        const ok = after.rows == 0 and !after.listening and fetched.code != 0;
+        try use.recordClause("stop-closes-every-port", ok);
+        if (!ok) return error.StopLeftPorts;
+        std.debug.print("acceptance: [ok] stop-closes-every-port\n", .{});
     }
-    try waitForComputerState(gpa, tio, ravine_bin, data_dir, "1", "stopped", 30_000);
-    try expectRegistered(gpa, data_dir, 1, "stopped");
+
+    try use.verify();
+    try use.appendToEnvManifest();
+    std.debug.print("acceptance: PASS {s}\n", .{scenario_ports_use_name});
+    try failure.verify();
+    try failure.appendToEnvManifest();
+    std.debug.print("acceptance: PASS {s}\n", .{scenario_ports_failure_name});
 }
 
 pub fn main(init: std.process.Init) !void {

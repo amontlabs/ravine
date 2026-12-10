@@ -294,7 +294,59 @@ pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
         .link_denied => |link| try w.print("Denied link {d}.\n", .{@backingInt(link)}),
         .port => |x| try w.print("Started operation {d}: port {d} opens at {d} on your Mac.\n", .{ @backingInt(x.op), @backingInt(x.port), x.host_port }),
         .ask_dismissed => |x| try w.print("Set aside line {d} of computer {d}'s ask.\n", .{ x.line, @backingInt(x.computer) }),
+        .ports_granted => |x| {
+            try w.print("Pre-granted ", .{});
+            try writeRange(w, x);
+            try w.print(" of computer {d}: each it listens on opens on your Mac.\n", .{@backingInt(x.computer)});
+        },
+        .ports_revoked => |x| {
+            try w.print("Revoked ", .{});
+            try writeRange(w, x);
+            try w.print(" of computer {d}: the ports it opened close.\n", .{@backingInt(x.computer)});
+        },
     }
+}
+
+fn writeRange(w: *Writer, r: api.PortRange) Error!void {
+    if (r.first == r.last) return w.print("port {d}", .{r.first});
+    try w.print("ports {d}-{d}", .{ r.first, r.last });
+}
+
+/// A port opened on your Mac, as `ports list` shows it: what it reaches, its state, where it is
+/// reached and who granted it. Only a forward has an address of its own: the preview proxy is
+/// the port previews pass through, and a sign-in's callback takes its one response on the
+/// port its link named.
+pub fn writePort(w: *Writer, p: *const api.PortRow) Error!void {
+    const computer = @backingInt(p.computer);
+    try w.print("Port {d}, computer {d}: ", .{ @backingInt(p.id), computer });
+    const state = @tagName(p.state);
+    switch (p.kind) {
+        .forward => try w.print("port {d}, {s}, at http://{d}.c{d}.localhost:{d}", .{ p.guest_port, state, p.guest_port, computer, p.host_port }),
+        .preview => try w.print("preview proxy, {s}, on port {d} of your Mac", .{ state, p.host_port }),
+        .oneshot_callback => try w.print("sign-in callback, {s}, on port {d} of your Mac", .{ state, p.host_port }),
+    }
+    try w.writeAll(switch (p.granted_by) {
+        .link => ", for a link you approved.\n",
+        .you => ", opened by you.\n",
+        .pre_grant => ", opened by your pre-grant.\n",
+    });
+}
+
+/// A port a computer reports it listens on: unverified, as every report. One passed over is
+/// never opened again by a pre-grant until you grant it again: the engine keeps that you closed
+/// its port or that its open failed, not which.
+pub fn writeListener(w: *Writer, l: *const api.ListenerRow) Error!void {
+    try w.print("Computer {d} reports it listens on port {d}", .{ @backingInt(l.computer), l.port });
+    if (l.loopback_only) try w.writeAll(", on loopback only");
+    if (l.passed) try w.writeAll(", not opened again by a pre-grant: you closed it, or its open failed");
+    try w.writeAll(" (unverified).\n");
+}
+
+/// A range of ports you pre-granted.
+pub fn writeGrant(w: *Writer, r: api.PortRange) Error!void {
+    try w.print("Computer {d}: ", .{@backingInt(r.computer)});
+    try writeRange(w, r);
+    try w.writeAll(" pre-granted.\n");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -746,7 +798,7 @@ pub fn writeImportFailed(w: *Writer, line: *const api.FilesImported) Error!void 
         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
         .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .changed_since_shown, .unknown_extension, .shipped_with_ravine => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
         .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
-        .invalid_port, .service_granted, .unknown_service, .once_only => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
+        .invalid_port, .service_granted, .unknown_service, .once_only, .port_grant_overlaps, .unknown_port_grant => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
     }
 }
 
@@ -1286,4 +1338,29 @@ test "an import's text says Git history comes whole only when a repository was s
         try testing.expectEqual(want.text != null, std.mem.indexOf(u8, aw.written(), "history (.git)") != null);
         if (want.text) |t| try testing.expect(std.mem.indexOf(u8, aw.written(), t) != null);
     }
+}
+
+test "a port of `ports list` is written with what reaches it: an address only for a forward" {
+    const rows = [_]api.PortRow{
+        .{ .id = @fromBackingInt(6), .computer = @fromBackingInt(1), .guest_port = 3000, .host_port = 20000, .kind = .forward, .state = .open, .expires_awake_ns = 0, .granted_by = .you },
+        .{ .id = @fromBackingInt(7), .computer = @fromBackingInt(1), .guest_port = 0, .host_port = 20001, .kind = .preview, .state = .opening, .expires_awake_ns = 0, .granted_by = .you },
+        .{ .id = @fromBackingInt(8), .computer = @fromBackingInt(2), .guest_port = 8085, .host_port = 8085, .kind = .oneshot_callback, .state = .open, .expires_awake_ns = 60, .granted_by = .link },
+        .{ .id = @fromBackingInt(9), .computer = @fromBackingInt(2), .guest_port = 5173, .host_port = 20002, .kind = .forward, .state = .closing, .expires_awake_ns = 0, .granted_by = .pre_grant },
+    };
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    for (&rows) |*row| try writePort(&aw.writer, row);
+    try writeListener(&aw.writer, &.{ .computer = @fromBackingInt(1), .port = 3000, .loopback_only = true, .passed = false });
+    try writeListener(&aw.writer, &.{ .computer = @fromBackingInt(2), .port = 5173, .loopback_only = false, .passed = true });
+    try writeGrant(&aw.writer, .{ .computer = @fromBackingInt(2), .first = 5000, .last = 5999 });
+    try testing.expectEqualStrings(
+        \\Port 6, computer 1: port 3000, open, at http://3000.c1.localhost:20000, opened by you.
+        \\Port 7, computer 1: preview proxy, opening, on port 20001 of your Mac, opened by you.
+        \\Port 8, computer 2: sign-in callback, open, on port 8085 of your Mac, for a link you approved.
+        \\Port 9, computer 2: port 5173, closing, at http://5173.c2.localhost:20002, opened by your pre-grant.
+        \\Computer 1 reports it listens on port 3000, on loopback only (unverified).
+        \\Computer 2 reports it listens on port 5173, not opened again by a pre-grant: you closed it, or its open failed (unverified).
+        \\Computer 2: ports 5000-5999 pre-granted.
+        \\
+    , aw.written());
 }

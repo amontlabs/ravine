@@ -206,6 +206,11 @@ public enum HistoryBuilder {
         var states: [UInt64: ComputerState] = [:]
         var portComputers: [UInt64: (computer: UInt64, guestPort: UInt16)] = [:]
 
+        /// `port 3000` or `ports 5170–5180`.
+        static func portsText(_ r: PortRange) -> String {
+            r.first == r.last ? "port \(r.first)" : "ports \(r.first)–\(r.last)"
+        }
+
         init(projection: RavineProjection?, names: [UInt64: String]) {
             self.projection = projection
             self.names = names
@@ -324,9 +329,11 @@ public enum HistoryBuilder {
                 }
             case .portOpening(let row):
                 portComputers[row.id] = (row.computer, row.guestPort)
+                if row.kind == .preview { return make(.boundary, row.computer, "Opened the preview of \(name(row.computer))") }
                 return make(.boundary, row.computer, "Opened port \(row.guestPort) of \(name(row.computer))")
             case .portClosed(let p, let computer):
                 guard let port = portComputers[p] else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
+                if port.guestPort == 0 { return make(.boundary, port.computer, "Closed the preview of \(name(port.computer))") }
                 return make(.boundary, port.computer, "Closed port \(port.guestPort) of \(name(port.computer))")
             case .serviceGranted(let c, let grant):
                 let still = projection?.computer(c)?.services.contains(grant) ?? false
@@ -339,6 +346,10 @@ public enum HistoryBuilder {
                 let r = row.rule
                 let what = ServiceRuleText.callsPhrase(r)
                 return make(.boundary, row.computer, "Added a rule that \(r.action.verb) \(what) of port \(r.service) on this Mac for \(name(row.computer))")
+            case .portGranted(let range):
+                return make(.boundary, range.computer, "Pre-granted \(Self.portsText(range)) of \(name(range.computer))")
+            case .portRevoked(let range):
+                return make(.boundary, range.computer, "Removed the pre-grant of \(Self.portsText(range)) of \(name(range.computer))")
             case .ruleAdded(let row):
                 let r = row.rule
                 let what = [r.method, r.path].filter { !$0.isEmpty }.joined(separator: " ")
@@ -371,7 +382,8 @@ public enum HistoryBuilder {
                     return nil
                 }
             case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,
-                 .operationStarted, .operationFinished, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved:
+                 .operationStarted, .operationFinished, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
+                 .listenersChanged:
                 return nil
             case .filesImported(let e):
                 let dest = "~/\(e.spec.dest)"

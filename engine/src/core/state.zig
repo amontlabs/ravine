@@ -246,6 +246,10 @@ pub const ClosingPort = struct {
     /// The generation of the helper the port is in: a close that fails while a stop or a restore
     /// holds the computer is asked again while that helper may still be the computer's.
     helper_gen: u32,
+    /// A close you did not ask for: of a stop, a restore, a revoke, or of a port opened when it
+    /// was no longer wanted. It is asked again while the helper may hold the port, and never
+    /// leaves the port open (`MustClose`).
+    must: bool,
     retry: effects.Retry = .{},
 };
 
@@ -602,6 +606,21 @@ pub const State = struct {
     extensions: api.List(api.ExtensionRow, limits.extension_installs),
     /// The parts staged for the next install or enable, or for the one under way: at most one.
     extension_staging: api.List(ExtensionStaging, 1),
+    /// What each computer whose run may go on last reported it listens on, with whether each
+    /// was passed over (`ports-reached-from-your-mac`). A computer's rows are together, in the
+    /// order of its last report.
+    listeners: api.List(api.ListenerRow, limits.listeners),
+    /// The ranges of ports you pre-granted on each computer: kept while the computer is, across
+    /// its stops and starts.
+    port_grants: api.List(api.PortRange, limits.port_grants),
+    /// Whether a pre-granted listener still waits to be opened though there is room: one input
+    /// opens as many as its events and effects hold, and the clock is asked for at once for the
+    /// rest.
+    realise_due: bool,
+    /// Where the search for a free port of your Mac starts, as an offset from
+    /// `limits.host_port_first`: just past the last given port your Mac refused as busy, so a
+    /// port another program holds is not given again while another is free.
+    host_port_from: u16,
     ring: events.Ring,
 
     /// The number of the newest policy of `computer` its row holds whole: its last number, or
@@ -652,6 +671,10 @@ pub const State = struct {
         self.ask_gather_ns = limits.ask_gather_ns;
         self.extensions.len = 0;
         self.extension_staging.len = 0;
+        self.listeners.len = 0;
+        self.port_grants.len = 0;
+        self.realise_due = false;
+        self.host_port_from = 0;
         self.ring.last = 0;
     }
 

@@ -41,6 +41,7 @@ const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
 const boundary = @import("boundary");
 const signin_mod = @import("managed_signin.zig");
+const ports_mod = @import("managed_ports.zig");
 const ssh_mod = @import("managed_ssh.zig");
 const ring_map = @import("ring_map.zig");
 const record_mod = @import("managed_record.zig");
@@ -242,6 +243,8 @@ pub const Runner = struct {
     links_running: bool = false,
     ports: signin_mod.Ports = undefined,
     ports_ready: bool = false,
+    /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
+    reached: ports_mod.Ports = undefined,
     threads: [4]?std.Thread = @splat(null),
 
     /// A runner for computer `opts.computer` of `opts.data`, nothing opened yet.
@@ -460,11 +463,14 @@ pub const Runner = struct {
         var env_buf: sys.PathBuf = undefined;
         var services_buf: sys.PathBuf = undefined;
         var services_list_buf: sys.PathBuf = undefined;
+        var agent_buf: sys.PathBuf = undefined;
         const ports = [_]krun.VsockPort{
             .{ .port = 22, .path = try r.pathIn(&ssh_buf, "ssh.sock"), .listen = true },
             // The guest connects out: libkrun connects to the helper's socket.
             .{ .port = signin_mod.browser_port, .path = try r.pathIn(&links_buf, "signin.sock"), .listen = false },
             .{ .port = signin_mod.callback_port, .path = try r.pathIn(&cb_buf, "callback.sock"), .listen = true },
+            // The helper connects in: libkrun connects `ports.sock` to the guest's port agent.
+            .{ .port = ports_mod.agent_port, .path = try r.pathIn(&agent_buf, "ports.sock"), .listen = true },
             // The guest reads the boundary's authority: libkrun connects to the helper's socket.
             .{ .port = net_mod.ca_port, .path = try r.pathIn(&ca_buf, "ca.sock"), .listen = false },
             // The guest reads attached placeholder env vars (never real values): libkrun connects to env.sock (`B2`).
@@ -526,6 +532,8 @@ pub const Runner = struct {
             error.WriteFailed => {},
         };
         try r.ports.init(r.gpa, &r.server, r.dir());
+        try r.reached.init(r.gpa, &r.server, r.dir(), r.opts.computer);
+        r.reached.boundary = .{ .ctx = r, .connect_fn = previewConnect, .refuse_fn = previewRefuse };
         r.ports_ready = true;
         r.server = .{
             .gpa = r.gpa,
@@ -552,7 +560,29 @@ pub const Runner = struct {
             return err;
         };
         r.env_running = true;
+        try r.reached.startProbe();
         r.signals = try sys.Wake.init();
+    }
+
+    /// A preview's `CONNECT` to a host other than the computer's own previews: served by the
+    /// boundary as the computer's own connection, decided, held and recorded as one. A helper
+    /// whose boundary is not up refuses it.
+    fn previewConnect(ctx: *anyopaque, fd: ports_mod.Fd, cancel: ports_mod.Fd) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        const shared = r.net.shared orelse {
+            sys.close(fd);
+            return;
+        };
+        boundary.relay.serveOr(shared, fd, .connect, cancel);
+    }
+
+    /// A preview's plain request to another host, refused: recorded as a connection of the
+    /// computer's that was refused.
+    fn previewRefuse(ctx: *anyopaque, host: []const u8, why: []const u8) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        const shared = r.net.shared orelse return;
+        const id = shared.next_id.fetchAdd(1, .monotonic);
+        shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":false,\"rule\":\"\",\"rule_version\":0", .{ id, host, why });
     }
 
     /// SIGTERM and SIGINT stop the computer as `stop` does. For the program only: a test that
@@ -613,7 +643,10 @@ pub const Runner = struct {
         r.links_running = false;
         if (r.env_running) r.env_server.stop();
         r.env_running = false;
-        if (r.ports_ready) r.ports.closeAll();
+        if (r.ports_ready) {
+            r.ports.closeAll();
+            r.reached.closeAll();
+        }
         r.ports_ready = false;
         if (r.serving) r.server.stop();
         r.serving = false;
@@ -731,7 +764,11 @@ pub const Runner = struct {
         switch (r.phase) {
             .booted => {
                 const h = r.handle orelse return;
-                h.pauseWait(pause_timeout_ms, null) catch return;
+                r.reached.setPaused(true);
+                h.pauseWait(pause_timeout_ms, null) catch {
+                    r.reached.setPaused(false);
+                    return;
+                };
                 r.phase = .paused;
                 if (r.serving) r.server.push(.paused_by_fault);
                 if (r.link) |l| l.storageFault();
@@ -907,6 +944,25 @@ pub const Runner = struct {
             },
             .close_port => |k| {
                 r.ports.close(k.port_id);
+                r.reached.close(k.port_id);
+                return .ok;
+            },
+            // An open asked of another generation reached this helper on the computer's socket:
+            // it binds nothing (`GenFence` in the protocol model).
+            .open_forward => |o| {
+                if (o.helper_gen != r.opts.generation) {
+                    r.reached.refuse(o.port_id);
+                    return refused;
+                }
+                r.reached.open(o.port_id, .forward, o.guest_port, o.host_port) catch return refused;
+                return .ok;
+            },
+            .open_preview => |o| {
+                if (o.helper_gen != r.opts.generation) {
+                    r.reached.refuse(o.port_id);
+                    return refused;
+                }
+                r.reached.open(o.port_id, .preview, 0, o.host_port) catch return refused;
                 return .ok;
             },
             // The held-request table keeps its own lock: an answer never waits on a slow command,
@@ -920,6 +976,8 @@ pub const Runner = struct {
             },
             .ask_again => {
                 r.net.askAgain();
+                // The engine came back: it learns the computer's listeners again too.
+                r.reached.pushLast();
                 return .ok;
             },
             else => {},
@@ -946,7 +1004,7 @@ pub const Runner = struct {
             .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
             .register_launch => |l| r.registerLaunch(l.run, l.name, l.token),
             // Taken before the lock, by `command`.
-            .open_port, .close_port, .answer, .ask_again => refused,
+            .open_port, .close_port, .open_forward, .open_preview, .answer, .ask_again => refused,
             .stop => if (r.requestStop()) .ok else failed,
             // Answered by `connect_fn` and `lifeline_fn`, never here.
             .connect, .lifeline => refused,
@@ -1208,7 +1266,13 @@ pub const Runner = struct {
             .booted => {},
             .waiting, .holding, .exited => return refused,
         }
-        h.pauseWait(pause_timeout_ms, null) catch return failed;
+        // Connections through the computer's ports end before it is paused, and none is taken
+        // while it is.
+        r.reached.setPaused(true);
+        h.pauseWait(pause_timeout_ms, null) catch {
+            r.reached.setPaused(false);
+            return failed;
+        };
         r.phase = .paused;
         // A paused computer's held requests end, saying so; their asks stay open.
         r.net.endHolds();
@@ -1226,6 +1290,7 @@ pub const Runner = struct {
         h.resumeWait(pause_timeout_ms, null) catch return failed;
         if (r.hook_ready) r.hook.unpause();
         r.phase = .booted;
+        r.reached.setPaused(false);
         return .ok;
     }
 
@@ -1378,5 +1443,6 @@ test {
     _ = ssh_mod;
     _ = net_mod;
     _ = signin_mod;
+    _ = ports_mod;
     _ = record_mod;
 }

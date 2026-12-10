@@ -61,6 +61,12 @@ enum RavineAccessibilityID {
     static let boundaryServiceAdd = "ravine.dock.boundary.service.add"
     static let boundaryServiceConfirm = "ravine.dock.boundary.service.confirm"
     static let boundaryServiceGrant = "ravine.dock.boundary.service.grant"
+    static let boundaryPortsGrantField = "ravine.dock.boundary.ports.grantField"
+    /// An open port of the computer by its guest port; 0 is the preview proxy.
+    static func boundaryPort(_ guestPort: UInt16) -> String { "ravine.dock.boundary.port.\(guestPort)" }
+    /// A port the computer reports it listens on.
+    static func boundaryListener(_ port: UInt16) -> String { "ravine.dock.boundary.listener.\(port)" }
+    static let previewWindow = "ravine.preview.window"
 
     // The layers over the window, and the menu bar panel.
     static let switcherList = "ravine.switcher.list"
@@ -82,6 +88,7 @@ enum RavineAccessibilityID {
         panelImportEnv, panelImportHttps, panelImportSubmit, importLine, importLineHide,
         panelJumpTo, panelJumpToField,
         boundaryServicePort, boundaryServiceName, boundaryServiceAdd, boundaryServiceConfirm, boundaryServiceGrant,
+        boundaryPortsGrantField, previewWindow,
         switcherList, toastOverlay, menuBarDeck, settingsWindow,
     ]
 }

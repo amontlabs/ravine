@@ -66,6 +66,11 @@ pub const Sink = struct {
     /// One place per computer: the last exit seen of each, a later generation in place of an
     /// earlier one, since only the current helper's exit means anything to the engine.
     exits: [exits_capacity]?Numbered(core.input.ComputerExited) = @splat(null),
+    /// One place per computer: the latest set of listeners its helper reported, a newer one in
+    /// place of one not taken yet. A set is never dropped for want of room
+    /// (`ports-reached-from-your-mac`): one left out would leave the engine wrong until the set
+    /// changes again.
+    listener_sets: [core.limits.computers]?Numbered(core.input.ListenersSeen) = @splat(null),
     /// The computers the engine holds: only their helpers' exits are kept. Never more than the
     /// engine holds, so never more than there are places.
     live: [core.limits.computers]core.ids.ComputerId = undefined,
@@ -105,7 +110,7 @@ pub const Sink = struct {
         if (self.wake) |w| w.signal();
     }
 
-    /// Takes in what a driver saw. A helper's exit is never refused.
+    /// Takes in what a driver saw. A helper's exit is never refused, nor a set of listeners.
     pub fn observe(self: *Sink, observation: Observation) error{Full}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -118,6 +123,7 @@ pub const Sink = struct {
                 try self.endings.push(.{ .seq = self.next_seq, .item = observation });
             },
             .computer_exited => |e| self.exited(e),
+            .listeners_seen => |*l| self.listened(l),
         }
         self.next_seq += 1;
         if (self.wake) |w| w.signal();
@@ -155,6 +161,28 @@ pub const Sink = struct {
         if (self.exits[at].?.item.helper_gen < e.helper_gen) self.exits[at] = .{ .seq = self.next_seq, .item = e };
     }
 
+    /// Keeps `l` in its computer's place, in place of the set there: the later of two sets is the
+    /// one that holds. A set of a computer the engine does not hold takes no place, so each of
+    /// those it holds always finds one.
+    fn listened(self: *Sink, l: *const core.input.ListenersSeen) void {
+        if (!self.isLive(l.computer)) return;
+        var free: ?usize = null;
+        for (&self.listener_sets, 0..) |*slot, i| {
+            const held = slot.* orelse {
+                if (free == null) free = i;
+                continue;
+            };
+            if (held.item.computer != l.computer) continue;
+            // An older generation's set says nothing once a newer one spoke.
+            if (held.item.helper_gen > l.helper_gen) return;
+            slot.* = .{ .seq = self.next_seq, .item = l.* };
+            return;
+        }
+        // At most one place per computer the engine holds, and no more computers than places.
+        std.debug.assert(free != null);
+        self.listener_sets[free.?] = .{ .seq = self.next_seq, .item = l.* };
+    }
+
     /// The computers the engine holds, as it holds them now: the loop tells the sink after
     /// every input. An exit waiting of any other is let go, and a later one is not kept.
     pub fn setLive(self: *Sink, computers: []const core.ids.ComputerId) void {
@@ -164,6 +192,11 @@ pub const Sink = struct {
         @memcpy(self.live[0..computers.len], computers);
         self.live_len = computers.len;
         for (&self.exits) |*slot| {
+            if (slot.*) |held| if (!self.isLive(held.item.computer)) {
+                slot.* = null;
+            };
+        }
+        for (&self.listener_sets) |*slot| {
             if (slot.*) |held| if (!self.isLive(held.item.computer)) {
                 slot.* = null;
             };
@@ -182,9 +215,9 @@ pub const Sink = struct {
             const same = switch (ending) {
                 .port_finished => |p| switch (queued.*) {
                     .port_finished => |q| p.port == q.port,
-                    .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => false,
+                    .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => false,
                 },
-                .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => false,
+                .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => false,
             };
             if (same) return true;
         }
@@ -195,7 +228,7 @@ pub const Sink = struct {
     pub fn take(self: *Sink) ?Pending {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const From = union(enum) { results, observations, endings, exit: usize };
+        const From = union(enum) { results, observations, endings, exit: usize, listeners: usize };
         var oldest: u64 = std.math.maxInt(u64);
         var from: ?From = null;
         if (self.results.peek()) |r| {
@@ -214,6 +247,10 @@ pub const Sink = struct {
             oldest = e.seq;
             from = .{ .exit = i };
         };
+        for (&self.listener_sets, 0..) |*slot, i| if (slot.*) |*l| if (l.seq < oldest) {
+            oldest = l.seq;
+            from = .{ .listeners = i };
+        };
         return switch (from orelse return null) {
             .results => .{ .driver = self.results.pop().?.item },
             .observations => .{ .observation = self.observations.pop().?.item },
@@ -222,6 +259,11 @@ pub const Sink = struct {
                 const e = self.exits[i].?.item;
                 self.exits[i] = null;
                 break :blk .{ .observation = .{ .computer_exited = e } };
+            },
+            .listeners => |i| blk: {
+                const l = self.listener_sets[i].?.item;
+                self.listener_sets[i] = null;
+                break :blk .{ .observation = .{ .listeners_seen = l } };
             },
         };
     }
@@ -475,16 +517,11 @@ pub const MockDriver = struct {
     /// What the driver answers to `effect`. Asked again about a checkpoint or a fork it made, it
     /// answers the same: a driver treats an effect it has seen as the same request.
     fn answer(self: *MockDriver, effect: *const core.Effect) core.effects.DriverOutcome {
-        // Persistent port forwarding is not supported in MVP (matches HelperDriver, B13).
         switch (effect.*) {
-            .open_port => |e| switch (e.kind) {
-                .forward => return .{ .failed = .failed },
-                .oneshot_callback => {},
-            },
             .import_files => if (self.import_answer) |a| return a,
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
-            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .close_port => {},
+            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
         }
         const faults = if (self.faults) |*f| f else return .ok;
         const random = faults.prng.random();
@@ -517,6 +554,15 @@ pub const MockDriver = struct {
             .open_link, .open_port, .close_port => {},
         }
         if (random.uintLessThan(u8, 100) >= faults.percent) return .ok;
+        // A port's words are the helper driver's: an open fails only when the helper refused
+        // it, a close only when the helper still holds it, and anything else gave up.
+        switch (effect.*) {
+            .open_port => return if (random.boolean()) .{ .failed = .port_busy } else .gave_up,
+            .close_port => return if (random.boolean()) .{ .failed = .failed } else .gave_up,
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
+            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .import_files => {},
+        }
         const failures = [_]core.effects.DriverFailure{ .failed, .disk_too_small, .port_busy };
         return .{ .failed = failures[random.uintLessThan(usize, failures.len)] };
     }
@@ -560,6 +606,14 @@ pub const MockDriver = struct {
         };
         self.held_len = 0;
         return n;
+    }
+
+    /// Reports the TCP ports a program in `computer` listens on, as its helper of generation
+    /// `helper_gen` would: lowest first, each once, the lowest that fit.
+    pub fn reportListeners(self: *MockDriver, computer: core.ids.ComputerId, helper_gen: u32, listeners: []const api.Listener) error{ Full, NoSink }!void {
+        var seen: core.input.ListenersSeen = .{ .computer = computer, .helper_gen = helper_gen, .listeners = .{} };
+        for (listeners[0..@min(listeners.len, core.limits.listeners_per_computer)]) |l| seen.listeners.appendAssumeCapacity(l);
+        return self.observe(.{ .listeners_seen = seen });
     }
 
     /// Reports what a program inside a computer did, as a driver would.
@@ -659,7 +713,7 @@ test "a flood of links never keeps out a port that finished or a helper that exi
     while (sink.take()) |pending| switch (pending) {
         .observation => |o| switch (o) {
             .port_finished, .computer_exited => endings += 1,
-            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => {},
+            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -696,7 +750,7 @@ test "a helper's exit always finds its place, however many ports ended before it
                 exits += 1;
                 try std.testing.expect(e.helper_gen == 1 or e.helper_gen == 2);
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => {},
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -727,7 +781,7 @@ test "a computer dropped long ago never takes a live computer's place, however m
                 try std.testing.expect(@backingInt(e.computer) >= 1000);
                 seen += 1;
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -754,7 +808,7 @@ test "a dropped computer's exit gives way to a live one's, never the other way r
     while (sink.take()) |pending| switch (pending) {
         .observation => |o| switch (o) {
             .computer_exited => |e| seen[@backingInt(e.computer)] = true,
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -787,7 +841,7 @@ test "both helpers of a computer whose swap is out keep their exits: the one it 
                 try std.testing.expect(e.helper_gen == 4 or e.helper_gen == 5);
                 seen[@backingInt(e.computer)][e.helper_gen - 4] = true;
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };

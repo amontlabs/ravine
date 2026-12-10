@@ -159,6 +159,10 @@ import Testing
         return files
     }
 
+    /// Literals that are keywords of another system's format, never text a person reads:
+    /// WebKit's content-rule action `"block"` (`PortPreview.contentRules`).
+    static let formatKeywords: Set<String> = [#""block""#]
+
     /// Every string written in the source of the store and of the app, whether or not a test
     /// above reaches it.
     @Test func noSourceTextOfTheAppUsesABannedWord() throws {
@@ -182,6 +186,7 @@ import Testing
             for match in literal.matches(in: source, range: range) {
                 guard let r = Range(match.range, in: source) else { continue }
                 let text = String(source[r])
+                if Self.formatKeywords.contains(text) { continue }
                 let found = Self.offending(text, banned)
                 #expect(found.isEmpty, "\(file.lastPathComponent): \(text) uses \(found)")
             }

@@ -18,6 +18,7 @@ import Testing
         .deleteSecret(secret: 2), .createCheckpoint(computer: 1), .restoreCheckpoint(computer: 1, checkpoint: 3),
         .fork(computer: 1, checkpoint: 3, name: "dev"), .approveLink(link: 4), .denyLink(link: 4),
         .openPort(computer: 1, guestPort: 3000, kind: .forward), .closePort(port: 5),
+        .grantPorts(computer: 1, first: 5170, last: 5180), .revokePorts(computer: 1, first: 5170, last: 5180),
         .setAskUnlisted(computer: 1, on: true),
         .answerAsk(computer: 1, fingerprint: String(repeating: "ab", count: 32), line: 6, action: .allowOnce, revision: 7),
         .dismissAsk(computer: 1, fingerprint: String(repeating: "ab", count: 32), line: 6),
@@ -46,6 +47,8 @@ import Testing
         #expect(keys[.link(4)] == [.approveLink, .denyLink])
         #expect(keys[.newPort(computer: 1, guestPort: 3000)] == [.openPort])
         #expect(keys[.port(5)] == [.closePort])
+        // Pre-granting and removing one range share its key.
+        #expect(keys[.portGrant(computer: 1, first: 5170, last: 5180)] == [.grantPorts, .revokePorts])
         #expect(keys[.askUnlisted(computer: 1)] == [.setAskUnlisted])
         // One answer or setting aside at a time per line of an ask; another line is another key.
         #expect(keys[.askLine(computer: 1, line: 6)] == [.answerAsk, .dismissAsk])
@@ -55,7 +58,7 @@ import Testing
         // A grant and a revoke of a port share its key; a rule is its own.
         #expect(keys[.service(computer: 1, port: 11434)] == [.grantService, .revokeService])
         #expect(keys[.serviceRule(computer: 1, id: "service-11434-all")] == [.addServiceRule, .removeServiceRule])
-        #expect(keys.count == 16)
+        #expect(keys.count == 17)
         // Each key is of what it names: another computer, host or name is another key.
         #expect(UserAction.start(computer: 1).key != UserAction.start(computer: 2).key)
         #expect(UserAction.allowHost(computer: 1, host: "a.example").key != UserAction.allowHost(computer: 1, host: "b.example").key)

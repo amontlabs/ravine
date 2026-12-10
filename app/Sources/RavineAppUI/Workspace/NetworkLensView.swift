@@ -590,6 +590,7 @@ extension PortKind {
         switch self {
         case .forward: "Forward"
         case .oneshotCallback: "One-shot callback"
+        case .preview: "Preview"
         }
     }
 }

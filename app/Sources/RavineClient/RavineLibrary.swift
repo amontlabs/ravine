@@ -290,6 +290,8 @@ func headerErrorCodes() -> [(name: String, raw: Int32)] {
         ("service_granted", RAVINE_SERVICE_GRANTED),
         ("unknown_service", RAVINE_UNKNOWN_SERVICE),
         ("once_only", RAVINE_ONCE_ONLY),
+        ("port_grant_overlaps", RAVINE_PORT_GRANT_OVERLAPS),
+        ("unknown_port_grant", RAVINE_UNKNOWN_PORT_GRANT),
         ("invalid_handle", RAVINE_INVALID_HANDLE),
         ("handle_closed", RAVINE_HANDLE_CLOSED),
         ("invalid_argument", RAVINE_INVALID_ARGUMENT),

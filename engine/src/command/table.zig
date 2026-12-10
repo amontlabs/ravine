@@ -60,6 +60,8 @@ pub const Action = enum {
     ports_list,
     ports_open,
     ports_close,
+    ports_grant,
+    ports_revoke,
     record_query,
     record_head,
     record_verify,
@@ -640,25 +642,41 @@ pub const specs = [_]Spec{
     .{
         .action = .ports_list,
         .kind = "read",
-        .about = "Lists the ports opened on your Mac, of every computer or of one.",
-        .params = &.{optionalArg("computer", .{ .id = .computer }, "Only this computer's ports.")},
+        .about = "Lists the ports opened on your Mac, each with its address, the ports each computer reports it listens on, and the ports you pre-granted, of every computer or of one. What a computer reports is unverified.",
+        .params = &.{optionalArg("computer", .{ .id = .computer }, "Only this computer's.")},
         .shape = .rows,
         .refusals = &.{.unknown_computer},
-        .empty = "No port is open.",
+        .empty = "No port is open, listened on or pre-granted.",
     },
     .{
         .action = .ports_open,
         .kind = "granting",
-        .about = "Opens a port of a computer on your Mac. A oneshot_callback port takes one response and then closes; a forward port is not available yet.",
+        .about = "Opens a port of a computer on your Mac, at http://<port>.c<computer>.localhost:<port on your Mac>. A forward reaches the port inside the computer; the preview reaches the computer's preview, and takes port 0.",
         .params = &.{
             computer,
-            arg("guest_port", .{ .number = .{ .min = 1, .max = std.math.maxInt(u16) } }, "The port inside the computer."),
-            arg("kind", .{ .choice = words(api.PortKind) }, "What the port does."),
+            arg("guest_port", .{ .number = .{ .min = 0, .max = std.math.maxInt(u16) } }, "The port inside the computer: 0 for the preview."),
+            optionalArg("kind", .{ .choice = words(OpenKind) }, "forward, the default, or preview."),
         },
         .shape = .accepted,
-        .refusals = &.{ .unknown_computer, .port_busy, .not_supported_in_mvp },
+        .refusals = &.{ .unknown_computer, .invalid_state, .port_busy, .invalid_input },
     },
-    .{ .action = .ports_close, .kind = "protective", .about = "Closes a port.", .params = &.{arg("port", .{ .id = .port }, "The port's id.")}, .shape = .accepted, .refusals = &.{.unknown_port} },
+    .{ .action = .ports_close, .kind = "protective", .about = "Closes a port. A pre-grant does not open it again until you grant it again.", .params = &.{arg("port", .{ .id = .port }, "The port's id.")}, .shape = .accepted, .refusals = &.{ .unknown_port, .operation_under_way } },
+    .{
+        .action = .ports_grant,
+        .kind = "granting",
+        .about = "Pre-grants ports of a computer: each it listens on, now or later, opens on your Mac without a click. Kept across stops and starts.",
+        .params = &.{ computer, textArg("ports", 11, .any, "A port from 1024, or a range first-last, such as 5000-5999.") },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_computer, .port_grant_overlaps },
+    },
+    .{
+        .action = .ports_revoke,
+        .kind = "protective",
+        .about = "Takes back a pre-grant, named as it was granted: the ports it opened close.",
+        .params = &.{ computer, textArg("ports", 11, .any, "The port from 1024, or the range first-last, as it was granted.") },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_computer, .unknown_port_grant },
+    },
     // record
     .{
         .action = .record_query,
@@ -811,9 +829,9 @@ const digest_flag = flag("digest", .{ .text = 64 }, "The digest the grants showe
 /// The flags every command takes.
 pub const global_params = [_]Param{
     flag("data", .path, "The engine's data directory. Without it: $RAVINE_DATA, else ~/Library/Application Support/Ravine on a Mac, and $XDG_DATA_HOME/ravine or ~/.local/share/ravine on Linux."),
-    on("json", "Prints one JSON object per line, each with \"v\":8. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
+    on("json", "Prints one JSON object per line, each with \"v\":9. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
     on("help", "Prints how to use ravine, a group or an action. -h is the same."),
-    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":8,\"program\":\"ravine\",\"version\":...,\"protocol\":8}."),
+    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":9,\"program\":\"ravine\",\"version\":...,\"protocol\":9}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
 };
@@ -853,7 +871,7 @@ pub fn groupAbout(group: api.Group) []const u8 {
         .secrets => "Secrets, added from your Mac and attached to computers, which see only placeholders.",
         .checkpoints => "Checkpoints of a computer's disk: take them, list them, restore one, fork from one, compare two.",
         .links => "URLs a program inside a computer asked to open in your Mac's browser.",
-        .ports => "A computer's ports, opened on your Mac.",
+        .ports => "A computer's ports, opened on your Mac, the ports it reports it listens on, and the ports you pre-granted.",
         .record => "A computer's record, or the engine's own: the facts Ravine saw and the reports programs inside told it, as JSON lines.",
         .receipts => "What happened in a computer between two checkpoints, across forks, and its export.",
         .extensions => "Extensions: import one, see what it grants, install it on a computer, disable and enable it there, and remove it.",
@@ -877,7 +895,7 @@ pub fn Line(comptime action: Action) type {
         .checkpoints_list => api.CheckpointRow,
         .checkpoints_diff => api.DiffRow,
         .links_list_pending => api.LinkRow,
-        .ports_list => api.PortRow,
+        .ports_list => PortsLine,
         .record_query => RecordLine,
         .record_head => api.RecordHead,
         .record_verify => api.RecordVerify,
@@ -897,9 +915,20 @@ pub fn Line(comptime action: Action) type {
         .network_grant_service, .network_revoke_service => api.Accepted,
         .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => api.Accepted,
         .checkpoints_create, .checkpoints_restore, .checkpoints_fork => api.Accepted,
-        .links_approve, .links_deny, .ports_open, .ports_close => api.Accepted,
+        .links_approve, .links_deny, .ports_open, .ports_close, .ports_grant, .ports_revoke => api.Accepted,
     };
 }
+
+/// What `ports open` opens: a forward to a port of the computer, or its preview.
+pub const OpenKind = enum { forward, preview };
+
+/// A line of `ports list`: a port opened on your Mac, a port a computer reports it listens on,
+/// or a range of ports you pre-granted.
+pub const PortsLine = union(enum) {
+    port: api.PortRow,
+    listener: api.ListenerRow,
+    grant: api.PortRange,
+};
 
 /// A line of `engine follow`: the whole state, an event, or a `resync`, after which the whole
 /// state follows again.

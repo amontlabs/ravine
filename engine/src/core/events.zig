@@ -105,7 +105,7 @@ pub fn read(
     out.len = 0;
     const check_history = switch (planted) {
         .history_not_checked => false,
-        .none, .repeat_runs_again, .content_differs_ignored, .ring_skips_seq_check, .replay_drops_last_slot => true,
+        .none, .realise_uncovered, .repeat_runs_again, .content_differs_ignored, .ring_skips_seq_check, .replay_drops_last_slot => true,
     };
     if (check_history and history != current) return .resync;
     if (ids.raw(after) > ring.last) return .resync;
@@ -113,7 +113,7 @@ pub fn read(
     // in the ring so that can be checked.
     const check_held = switch (planted) {
         .ring_skips_seq_check => false,
-        .none, .repeat_runs_again, .content_differs_ignored, .history_not_checked, .replay_drops_last_slot => true,
+        .none, .realise_uncovered, .repeat_runs_again, .content_differs_ignored, .history_not_checked, .replay_drops_last_slot => true,
     };
     if (check_held and ids.raw(after) > 0) {
         const held = ring.get(ids.raw(after)) orelse return .resync;
@@ -125,7 +125,7 @@ pub fn read(
     while (seq <= ring.last and out.len < limits.read_events_max) : (seq += 1) {
         const record = switch (planted) {
             .ring_skips_seq_check => plantedSlot(ring, seq),
-            .none, .repeat_runs_again, .content_differs_ignored, .history_not_checked, .replay_drops_last_slot => (ring.get(seq) orelse {
+            .none, .realise_uncovered, .repeat_runs_again, .content_differs_ignored, .history_not_checked, .replay_drops_last_slot => (ring.get(seq) orelse {
                 out.len = 0;
                 return .resync;
             }).*,

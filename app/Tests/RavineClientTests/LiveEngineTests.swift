@@ -109,7 +109,7 @@ extension FFI {
             let client = try engine.connect()
 
             let status = try client.engineStatus()
-            #expect(status.version == 8)
+            #expect(status.version == 9)
             let snapshot = try client.snapshot()
             #expect(snapshot.history == status.history)
             // The history the follow names is the one the state is written with.
@@ -191,7 +191,7 @@ extension FFI {
 
             // Reads of what is not there, and refusals, each with its own code.
             #expect(try client.linksListPending().isEmpty)
-            #expect(try client.portsList(computer: nil).isEmpty)
+            #expect(try client.portsList(computer: nil) == PortList(rows: [], listeners: [], grants: []))
             #expect(try client.receiptsList(computer: computer, sinceNs: nil, untilNs: nil).isEmpty)
             #expect(FFI.code { _ = try client.receiptsGet(receipt: 999) } == .unknownReceipt)
             #expect(FFI.code { _ = try client.receiptsExport(receipt: 999, format: .markdown, includeRecord: false, includeDiffs: false, destPath: nil) } == .unknownReceipt)

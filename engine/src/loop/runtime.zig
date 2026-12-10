@@ -108,7 +108,7 @@ fn addedBy(reply: api.Reply) ?api.SecretId {
     return switch (reply) {
         .accepted => |acc| switch (acc) {
             .secret => |added| added.secret,
-            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => null,
+            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => null,
         },
         .refused => null,
     };

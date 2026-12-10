@@ -262,6 +262,8 @@ pub const Options = struct {
     drop_restore_notice: bool = false,
     /// Optional caller-owned runtime buffers (`runtime.Buffers`) reused across simulated restarts.
     buffers: ?loop.runtime.Buffers = null,
+    /// The scripted history `runScenario` and `sweep` run.
+    history: []const Action = &scenario,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -284,7 +286,7 @@ const Action = union(enum) {
     call: CallFn,
     /// The driver answers the effects under way: done, or failed when the seed says. It answers
     /// each with a chance of `answer_percent`, so an operation can stay under way.
-    drive: struct { fail_percent: u8 = 0, answer_percent: u8 = 100 },
+    drive: Drive,
     /// A program inside `main` asks to open a URL that holds the secrets' values in every form.
     link_requested,
     /// A program inside `main` asks to open a URL that holds the first secret's value
@@ -314,6 +316,11 @@ const Action = union(enum) {
     held_request,
     /// The helper of `main` spends the yes of the first line of its ask.
     yes_spent,
+    /// The helper of `main` reports the ports a program in it listens on: one a pre-grant
+    /// covers, on loopback only, and one it does not.
+    listeners_reported,
+    /// A driver reports what it built from the state as it is; nothing when null.
+    observe: ObserveFn,
     /// The process stops, and `engine/` is lost: moved aside, as a backup would keep it. The
     /// next start makes a new history.
     lose_engine,
@@ -323,6 +330,19 @@ const Action = union(enum) {
 
 /// Builds a call from the state as it is; null when what it needs is not there.
 const CallFn = *const fn (w: *World) ?api.MutationCall;
+/// Builds what a driver reports from the state as it is; null when what it needs is not there.
+const ObserveFn = *const fn (st: *const core.State) ?input.RawObservation;
+
+/// How the driver answers the effects under way.
+const Drive = struct {
+    fail_percent: u8 = 0,
+    answer_percent: u8 = 100,
+    /// The answer to a stop, in place of the one chosen.
+    stop: ?core.effects.DriverOutcome = null,
+    /// Whether the opens and the closes of ports are answered, or left under way.
+    opens: bool = true,
+    closes: bool = true,
+};
 
 const Owner = struct { history: api.HistoryId, id: api.SecretId, value: usize };
 const ReceiptKey = struct { history: u128, computer: u64, checkpoint: u64 };
@@ -1019,7 +1039,7 @@ pub const World = struct {
                         .secret => |added| if (w.adding) |i| {
                             if (w.proc) |p| w.holdValue(p.state(), i, added.secret);
                         },
-                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => {},
+                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => {},
                     },
                 },
             }
@@ -1109,7 +1129,9 @@ pub const World = struct {
         return @intCast(parts.len);
     }
 
-    fn drive(w: *World, p: *Runtime, fail_percent: u8, answer_percent: u8) !void {
+    fn drive(w: *World, p: *Runtime, d: Drive) !void {
+        const fail_percent = d.fail_percent;
+        const answer_percent = d.answer_percent;
         // Every effect under way, as the engine hands them out after a start.
         var rows: std.ArrayList(core.EffectRow) = .empty;
         defer rows.deinit(w.gpa);
@@ -1118,6 +1140,11 @@ pub const World = struct {
         }
         for (rows.items) |*row| {
             if (answer_percent < 100 and w.roll(row.id, 0) >= answer_percent) continue;
+            switch (row.effect) {
+                .open_port => if (!d.opens) continue,
+                .close_port => if (!d.closes) continue,
+                else => {},
+            }
             const outcome: core.effects.DriverOutcome = switch (row.effect) {
                 // A secret whose value the engine does not hold cannot be handed out.
                 .attach_secret => |e| if (!p.vault.has(e.change.secret)) .{ .failed = .failed } else w.chosen(row.id, fail_percent),
@@ -1131,7 +1158,8 @@ pub const World = struct {
                 },
                 .restore_checkpoint => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
                 .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
-                .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
+                .stop_computer => d.stop orelse w.chosen(row.id, fail_percent),
+                .setup_computer, .start_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
                 .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
                 .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .grant_service, .revoke_service => w.chosen(row.id, fail_percent),
                 // An import that fails finds its destination taken; one done sent a folder.
@@ -1168,7 +1196,8 @@ pub const World = struct {
         switch (action) {
             .register => try w.register(p),
             .call => |f| if (f(w)) |c| try w.call(p, c),
-            .drive => |d| try w.drive(p, d.fail_percent, d.answer_percent),
+            .drive => |d| try w.drive(p, d),
+            .observe => |f| if (f(p.state())) |o| try p.fromDriver(.{ .observation = o }, Sink{ .w = w }),
             .link_requested_plain => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
                 try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init("https://login.example.com/cb?x=1&redirect_uri=http://localhost:3000/cb") } } }, Sink{ .w = w });
@@ -1215,6 +1244,14 @@ pub const World = struct {
                     .body_sha256 = null,
                     .rule_version = 0,
                 } } }, Sink{ .w = w });
+            },
+            .listeners_reported => {
+                const st = p.state();
+                const main_id = computerNamed(st, "main") orelse return;
+                var seen: core.input.ListenersSeen = .{ .computer = main_id, .helper_gen = helperGenOf(st, main_id), .listeners = .{} };
+                seen.listeners.appendAssumeCapacity(.{ .port = 3000, .loopback_only = true });
+                if (!seen.listeners.isFull()) seen.listeners.appendAssumeCapacity(.{ .port = 5173, .loopback_only = false });
+                try p.fromDriver(.{ .observation = .{ .listeners_seen = seen } }, Sink{ .w = w });
             },
             .yes_spent => {
                 const st = p.state();
@@ -1328,7 +1365,7 @@ pub const World = struct {
                 std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &w.made, &w.made_aside);
                 w.stats.engines_put_back += 1;
             },
-            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent => {},
+            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe => {},
         }
         w.history = null;
         w.acked = 0;
@@ -1355,7 +1392,7 @@ pub const World = struct {
                 if (w.violation != null) return error.Stopped;
                 return;
             },
-            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent => {},
+            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe => {},
         }
         // A call is made once: after a stop it is sent again as it was, with the same number.
         var made: ?api.MutationCall = null;
@@ -1376,7 +1413,7 @@ pub const World = struct {
                     }
                     break :blk if (made) |c| w.call(p, c) else {};
                 },
-                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .lose_engine, .put_back => w.act(p, action),
+                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe, .lose_engine, .put_back => w.act(p, action),
             };
             done catch |err| {
                 if (stops and err == error.Crashed) {
@@ -1395,7 +1432,7 @@ pub const World = struct {
                             w.session = started.state().next.session - 1;
                             w.next_number = 1;
                         },
-                        .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .call, .drive, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .lose_engine, .put_back => {},
+                        .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .call, .drive, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe, .lose_engine, .put_back => {},
                     }
                     return;
                 }
@@ -1421,7 +1458,7 @@ pub const World = struct {
     fn stopsBeforeLines(w: *const World, action: Action) bool {
         return switch (action) {
             .call => w.session != null,
-            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .link_requested_any, .held_request, .yes_spent => true,
+            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe => true,
             // None is an input.
             .wall, .save, .source_line, .lose_engine, .put_back => false,
         };
@@ -1434,7 +1471,7 @@ pub const World = struct {
     fn repeatsAfterStop(action: Action) bool {
         return switch (action) {
             .call, .drive => true,
-            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .lose_engine, .put_back => false,
+            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe, .lose_engine, .put_back => false,
         };
     }
 
@@ -1443,7 +1480,7 @@ pub const World = struct {
         w.stats.stops_before_lines += 1;
         switch (action) {
             .register => w.stats.stops_before_register += 1,
-            .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .link_requested_any, .held_request, .yes_spent => w.stats.stops_before_observation += 1,
+            .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe => w.stats.stops_before_observation += 1,
             .tick => w.stats.stops_before_expiry += @intFromBool(expiredLink(p)),
             .call, .drive, .wall, .save, .source_line, .lose_engine, .put_back => {},
         }
@@ -1486,7 +1523,7 @@ fn expiredLink(p: *const Runtime) bool {
                 .expired => return true,
                 .approved, .denied, .cancelled => {},
             },
-            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => {},
         }
     }
     return false;
@@ -1704,15 +1741,34 @@ const script = struct {
     fn forkSecretName(w: *World) ?api.MutationCall {
         return .{ .checkpoints = .{ .fork = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .checkpoint = madeCheckpoint(w, 0) orelse return null, .name = api.ComputerName.init(secretValue(w, 1) orelse return null) catch return null } } };
     }
+    /// A forward of a port of `main` no pre-grant covers.
     fn openPort(w: *World) ?api.MutationCall {
-        return callbackPort(w, 8080);
+        return .{ .ports = .{ .open = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .guest_port = 5173, .kind = .forward } } };
     }
+    /// The preview of `main`.
     fn openSecondPort(w: *World) ?api.MutationCall {
-        return callbackPort(w, 8081);
+        return .{ .ports = .{ .open = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .guest_port = 0, .kind = .preview } } };
     }
-    /// A one-shot callback port: the only kind the engine opens in MVP.
-    fn callbackPort(w: *World, guest_port: u16) ?api.MutationCall {
-        return .{ .ports = .{ .open = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .guest_port = guest_port, .kind = .oneshot_callback } } };
+    fn stopMain(w: *World) ?api.MutationCall {
+        return .{ .computers = .{ .stop = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null } } };
+    }
+    /// The close of `main`'s preview.
+    fn closePreview(w: *World) ?api.MutationCall {
+        const st = w.proc.?.state();
+        for (st.ports.constSlice()) |*port| if (port.kind == .preview) return .{ .ports = .{ .close = .{ .port = port.id } } };
+        return null;
+    }
+    /// The helper `main` runs under exits: it crashed, and its ports went with it.
+    fn helperExited(st: *const core.State) ?input.RawObservation {
+        const main_id = computerNamed(st, "main") orelse return null;
+        return .{ .computer_exited = .{ .computer = main_id, .helper_gen = helperGenOf(st, main_id) } };
+    }
+    /// Ports 3000 and 3001 of `main` pre-granted, and revoked.
+    fn grantPorts(w: *World) ?api.MutationCall {
+        return .{ .ports = .{ .grant = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .first = 3000, .last = 3001 } } };
+    }
+    fn revokePorts(w: *World) ?api.MutationCall {
+        return .{ .ports = .{ .revoke = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .first = 3000, .last = 3001 } } };
     }
     fn closePort(w: *World) ?api.MutationCall {
         const st = w.proc.?.state();
@@ -1841,7 +1897,15 @@ const scenario = [_]Action{
     .register,
     .{ .call = script.setupMain },
     .{ .drive = .{} },
+    // Ports pre-granted on a stopped computer; what its helper reports while it starts is
+    // opened once the start ends, then a forward and the preview are opened by hand.
+    .{ .call = script.grantPorts },
     .{ .call = script.startMain },
+    .listeners_reported,
+    .{ .drive = .{} },
+    .{ .drive = .{} },
+    .{ .call = script.openPort },
+    .{ .call = script.openSecondPort },
     .{ .drive = .{} },
     .{ .call = script.importMain },
     .{ .drive = .{} },
@@ -1915,6 +1979,69 @@ const scenario = [_]Action{
     .save,
 };
 
+/// The histories of ports reached from your Mac that the protocol's model names
+/// (`PortsReached.tla`). `main` runs with the pre-granted 3000 and your forward of 5173 open.
+const ports_open = [_]Action{
+    .register,
+    .{ .call = script.setupMain },
+    .{ .drive = .{} },
+    .{ .call = script.grantPorts },
+    .{ .call = script.startMain },
+    .listeners_reported,
+    .{ .drive = .{} },
+    .{ .drive = .{} },
+    .{ .call = script.openPort },
+    .{ .drive = .{} },
+};
+/// A stop that fails with ports open (`HStopRefuse`): its closes, left out with their driver
+/// while it fails, end after it; the computer runs on, and the pre-grant opens 3000 again.
+const ports_stop_fails = [_]Action{
+    .{ .call = script.stopMain },
+    .{ .drive = .{ .stop = .{ .failed = .failed }, .closes = false } },
+    .{ .drive = .{} },
+    .{ .drive = .{} },
+};
+/// A stop that gives up with ports open (`DStopGiveUp`): the helper may live on, and its exit
+/// then stops the computer, its listeners gone and its pre-grants kept.
+const ports_stop_gives_up = [_]Action{
+    .{ .call = script.openPort },
+    .{ .drive = .{} },
+    .{ .call = script.stopMain },
+    .{ .drive = .{ .stop = .gave_up, .closes = false } },
+    .{ .drive = .{} },
+    .{ .observe = script.helperExited },
+    .{ .drive = .{} },
+};
+/// Grant, listener, stop, start and the listener again while the row of the run before still
+/// closes (`PreGrantRealisedIfNoFault`): the port opens once that row goes.
+const ports_start_while_closing = [_]Action{
+    .{ .call = script.startMain },
+    .listeners_reported,
+    .{ .drive = .{} },
+    .{ .drive = .{} },
+    .{ .call = script.stopMain },
+    .{ .drive = .{ .closes = false } },
+    .{ .call = script.startMain },
+    .{ .drive = .{ .closes = false } },
+    .listeners_reported,
+};
+const ports_old_row_closes = [_]Action{
+    .{ .drive = .{} },
+    .{ .drive = .{} },
+};
+/// The helper crashes with a port open, one opening and one closing (`HCrash`, then
+/// `EObserveExit`): the engine learns it from the exit, and every row goes.
+const ports_helper_crashes = [_]Action{
+    .{ .call = script.openSecondPort },
+    .{ .drive = .{} },
+    .{ .call = script.closePreview },
+    .{ .call = script.openPort },
+    .{ .observe = script.helperExited },
+    .{ .drive = .{} },
+    .save,
+};
+const ports_scenario = ports_open ++ ports_stop_fails ++ ports_stop_gives_up ++ ports_start_while_closing ++ ports_old_row_closes ++ ports_helper_crashes;
+
 /// The history the run with stops is held to: a checkpoint made while another is asked for and a
 /// port opened; two ports open, one closed by what a program said and one by a call; a link
 /// approved, which opens its callback port, one denied and one expired; a restore, a fork and a
@@ -1924,7 +2051,16 @@ const stop_scenario = [_]Action{
     .register,
     .{ .call = script.setupMain },
     .{ .drive = .{} },
+    .{ .call = script.grantPorts },
     .{ .call = script.startMain },
+    .listeners_reported,
+    .{ .drive = .{} },
+    // The pre-granted port and a forward are being opened, then revoked and closing, while
+    // the engine may stop at any call.
+    .{ .call = script.openPort },
+    .{ .drive = .{} },
+    .{ .call = script.revokePorts },
+    .{ .call = script.closePort },
     .{ .drive = .{} },
     .{ .call = script.importMain },
     .{ .drive = .{} },
@@ -2034,7 +2170,7 @@ pub fn runScenario(gpa: Allocator, opts: Options, fault: ?sim_sys.Fault, end: ?s
     w.watch();
     machine.fault = fault;
     var struck = false;
-    for (scenario) |action| {
+    for (opts.history) |action| {
         w.run(action) catch break;
         struck = struck or machine.fault == null;
     }
@@ -2059,7 +2195,7 @@ pub fn cleanCalls(gpa: Allocator, opts: Options) !u64 {
     defer w.deinit();
     w.watch();
     // A violation stops the history; it is said below, by its property.
-    for (scenario) |action| w.run(action) catch break;
+    for (opts.history) |action| w.run(action) catch break;
     if (w.violation) |v| {
         std.debug.print("the history with no fault breaks {t}: {s}\n", .{ v.property, v.text() });
         return error.TestUnexpectedResult;
@@ -2258,6 +2394,8 @@ fn randomCall(w: *World) ?api.MutationCall {
         .ports => switch (randomTag(api.PortsMutation, r)) {
             .open => script.openPort(w),
             .close => script.closePort(w),
+            .grant => script.grantPorts(w),
+            .revoke => script.revokePorts(w),
         },
         .extensions => switch (randomTag(api.ExtensionsMutation, r)) {
             .install => random.changeExtension(w, .install),
@@ -2309,6 +2447,8 @@ fn plainCall(w: *World) ?api.MutationCall {
         .ports => switch (randomTag(api.PortsMutation, r)) {
             .open => if (r.boolean()) script.openPort(w) else script.openSecondPort(w),
             .close => script.closePort(w),
+            .grant => script.grantPorts(w),
+            .revoke => script.revokePorts(w),
         },
         .extensions => switch (randomTag(api.ExtensionsMutation, r)) {
             .install => random.changeExtension(w, .install),
@@ -2433,7 +2573,7 @@ pub fn runRandom(gpa: Allocator, opts: Options, steps: u64, stats: *Stats) !?Vio
         else if (roll < 806)
             .held_request
         else if (roll < 810)
-            .yes_spent
+            (if (roll % 2 == 0) Action.yes_spent else Action.listeners_reported)
         else if (roll < 820)
             .link_requested_escaped
         else if (roll < 840)
@@ -2829,6 +2969,9 @@ pub fn main(init: std.process.Init) !void {
     var stats: Stats = .{};
     var failed = false;
     if (try sweep(gpa, .{ .seed = first }, stride, &stats)) |_| failed = true;
+    if (!failed) if (try sweep(gpa, .{ .seed = first, .history = &ports_scenario }, stride, &stats)) |_| {
+        failed = true;
+    };
     if (!failed) {
         const TaskKind = enum { random, diff_random, stops_random, diff_script, stops_script, rebuild };
         const Task = struct { kind: TaskKind, seed: u64 };
@@ -3084,6 +3227,96 @@ test "the scripted history holds with no fault, and every feature that writes ha
     // Refused: a secret's value in its own host, in another secret's name, in a label, in a
     // fork's and a computer's name, and in a host allowed and a host revoked.
     try testing.expect(stats.calls_refused >= 7);
+}
+
+/// Runs `actions` on `w`, and fails on the first violation.
+fn runAll(w: *World, actions: []const Action) !void {
+    for (actions) |action| w.run(action) catch break;
+    try expectNone(w.violation);
+}
+
+/// The ports of `main` the engine holds, by guest port: none when null.
+fn portOfMain(st: *const core.State, guest_port: u16) ?*const api.PortRow {
+    const main_id = computerNamed(st, "main") orelse return null;
+    for (st.ports.constSlice()) |*port| {
+        if (port.computer == main_id and port.guest_port == guest_port) return port;
+    }
+    return null;
+}
+
+fn mainRow(st: *const core.State) !*const api.ComputerRow {
+    const main_id = computerNamed(st, "main") orelse return error.TestUnexpectedResult;
+    for (st.computers.constSlice()) |*row| if (row.id == main_id) return row;
+    return error.TestUnexpectedResult;
+}
+
+test "ports through a stop that fails, one that gives up, a start while the old row closes, and a crash of the helper" {
+    var machine: SimSys = .init(testing.allocator, .{ .seed = 1 });
+    defer machine.deinit();
+    var w: World = try .init(testing.allocator, &machine, .{ .seed = 1, .history = &ports_scenario });
+    defer w.deinit();
+    w.watch();
+    try runAll(&w, &ports_open);
+    var st = w.proc.?.state();
+    try testing.expectEqual(api.PortState.open, portOfMain(st, 3000).?.state);
+    try testing.expectEqual(api.PortGrantedBy.pre_grant, portOfMain(st, 3000).?.granted_by);
+    try testing.expectEqual(api.PortState.open, portOfMain(st, 5173).?.state);
+
+    // The stop fails while its closes are out: they end after it, and the pre-grant opens 3000
+    // again on the computer that runs on. Your forward does not come back.
+    try runAll(&w, &ports_stop_fails);
+    st = w.proc.?.state();
+    try testing.expectEqual(api.ComputerState.running, (try mainRow(st)).state);
+    try testing.expectEqual(api.PortState.open, portOfMain(st, 3000).?.state);
+    try testing.expect(portOfMain(st, 5173) == null);
+    try testing.expectEqual(@as(u16, 0), st.operations.len);
+
+    // The stop gives up; the helper's exit then stops the computer. Its listeners go with the
+    // run, its pre-grants stay.
+    try runAll(&w, &ports_stop_gives_up);
+    st = w.proc.?.state();
+    try testing.expectEqual(api.ComputerState.stopped, (try mainRow(st)).state);
+    try testing.expectEqual(@as(u16, 0), st.ports.len);
+    try testing.expectEqual(@as(u16, 0), st.listeners.len);
+    try testing.expectEqual(@as(u16, 1), st.port_grants.len);
+    try testing.expectEqual(@as(u16, 0), st.operations.len);
+
+    // Started again, stopped with the close of 3000 left out, started again: the listener is
+    // reported while the row of the run before still closes, and nothing opens yet.
+    try runAll(&w, &ports_start_while_closing);
+    st = w.proc.?.state();
+    const old = portOfMain(st, 3000).?;
+    try testing.expectEqual(api.PortState.closing, old.state);
+    try testing.expectEqual(api.ComputerState.running, (try mainRow(st)).state);
+    const old_id = old.id;
+    // The old row goes; the pre-grant opens 3000 for the run that goes on.
+    try runAll(&w, &ports_old_row_closes);
+    st = w.proc.?.state();
+    const now = portOfMain(st, 3000).?;
+    try testing.expect(now.id != old_id);
+    try testing.expectEqual(api.PortState.open, now.state);
+    try testing.expectEqual(api.PortGrantedBy.pre_grant, now.granted_by);
+
+    // A port open, one closing and one opening when the helper crashes: every row goes.
+    try runAll(&w, ports_helper_crashes[0..4]);
+    st = w.proc.?.state();
+    try testing.expectEqual(api.PortState.open, portOfMain(st, 3000).?.state);
+    try testing.expectEqual(api.PortState.closing, portOfMain(st, 0).?.state);
+    try testing.expectEqual(api.PortState.opening, portOfMain(st, 5173).?.state);
+    try runAll(&w, ports_helper_crashes[4..]);
+    st = w.proc.?.state();
+    try testing.expectEqual(api.ComputerState.stopped, (try mainRow(st)).state);
+    try testing.expectEqual(@as(u16, 0), st.ports.len);
+    try testing.expectEqual(@as(u16, 0), st.operations.len);
+    w.finish(.lose_all);
+    try expectNone(w.violation);
+}
+
+test "a failure or a crash at every fifth call of the ports' history loses no acknowledged input" {
+    var stats: Stats = .{};
+    try expectNone(try sweep(testing.allocator, .{ .seed = 5, .history = &ports_scenario }, 5, &stats));
+    try testing.expect(stats.crashes > 0);
+    try testing.expectEqual(stats.runs, stats.faults_struck);
 }
 
 test "the secrets' values differ in length, need JSON's escapes, and differ in base64's two alphabets" {

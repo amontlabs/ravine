@@ -281,6 +281,9 @@ const Watched = struct {
     /// The monitor's connection, opened with `ping`, and what it read of a line so far.
     fd: ?sys.Fd = null,
     len: usize = 0,
+    /// The latest set of listeners this helper reported: handed to the engine again after the
+    /// result of a start or a restore, which a set read before it may have preceded.
+    listeners: ?core.input.ListenersSeen = null,
 };
 
 /// What a command to a helper came to.
@@ -903,6 +906,15 @@ pub const HelperDriver = struct {
                     _ = self.dropped.fetchAdd(1, .monotonic);
                 },
             };
+            // A set read before the result carried a generation the engine did not hold yet: it
+            // is handed over again after it.
+            switch (job.row.effect) {
+                .start_computer => |e| self.listenersAgain(@backingInt(e.computer)),
+                .restore_checkpoint => |e| self.listenersAgain(@backingInt(e.computer)),
+                .setup_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .import_files => {},
+                .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => {},
+                .answer_ask, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
+            }
         }
         self.mutex.lock();
         self.unmarkBusy(job.row.id);
@@ -1985,17 +1997,29 @@ pub const HelperDriver = struct {
         return .ok;
     }
 
+    /// Opens a port of the Mac to the computer: a sign-in's callback with its link, a forward to
+    /// one port of the computer, or the computer's preview, each bound by the helper of the
+    /// generation the port was given in. An open fails only when the helper refused it, binding
+    /// nothing, or no helper runs; anything else gave up, as the port may be bound.
     fn openPort(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.OpenPort) Stopping!Outcome {
-        // A port is opened for a sign-in's callback, with its link: a helper forwards no other.
-        const url = job.snap.link_url orelse return failed;
-        return switch (try self.ask(client, @backingInt(e.computer), .{ .open_port = .{ .port_id = @backingInt(e.port), .link_url = url.slice() } })) {
+        const id = @backingInt(e.computer);
+        const port_id = @backingInt(e.port);
+        const asked = switch (e.kind) {
+            .oneshot_callback => try self.ask(client, id, .{ .open_port = .{ .port_id = port_id, .link_url = (job.snap.link_url orelse return failed).slice() } }),
+            .forward => try self.ask(client, id, .{ .open_forward = .{ .port_id = port_id, .guest_port = e.guest_port, .host_port = e.host_port, .helper_gen = e.helper_gen } }),
+            .preview => try self.ask(client, id, .{ .open_preview = .{ .port_id = port_id, .host_port = e.host_port, .helper_gen = e.helper_gen } }),
+        };
+        return switch (asked) {
             .ok => .ok,
             .err => |code| switch (code) {
                 .refused => .{ .failed = .port_busy },
-                .bad_command, .frame_too_long, .failed => failed,
+                .bad_command, .frame_too_long, .failed => .gave_up,
             },
-            .status, .absent => failed,
-            .lost => .gave_up,
+            .status, .lost => .gave_up,
+            .absent => switch (self.life(id)) {
+                .gone => failed,
+                .alive, .unknown => .gave_up,
+            },
         };
     }
 
@@ -2043,7 +2067,7 @@ pub const HelperDriver = struct {
                 .ok => return .ok,
                 .err => |e| return .{ .err = e.code },
                 .status => |s| return .{ .status = .{ .generation = s.generation, .phase = s.phase } },
-                .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended => self.unasked(id, r),
+                .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => self.unasked(id, r),
             }
         }
     }
@@ -2066,9 +2090,41 @@ pub const HelperDriver = struct {
                 const gen = self.watching(id) orelse return self.dropEvent();
                 break :blk holdObservation(id, gen, r) orelse return self.dropEvent();
             },
+            .listeners => |l| blk: {
+                const gen = self.watching(id) orelse return self.dropEvent();
+                const seen = listenersOf(id, gen, l.ports) orelse return self.dropEvent();
+                self.keepListeners(&seen);
+                break :blk .{ .listeners_seen = seen };
+            },
             .ok, .err, .status => return,
         };
         sink.observe(observation) catch |err| switch (err) {
+            error.Full => self.dropEvent(),
+        };
+    }
+
+    /// Keeps `seen` as the latest set of the helper the monitor watches, when it is that one.
+    fn keepListeners(self: *HelperDriver, seen: *const core.input.ListenersSeen) void {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        const id: u64 = @backingInt(seen.computer);
+        for (&self.watched) |*w| if (w.used and w.computer == id and w.generation == seen.helper_gen) {
+            w.listeners = seen.*;
+        };
+    }
+
+    /// Hands the engine again the latest set of listeners computer `id`'s watched helper
+    /// reported, when it reported one.
+    fn listenersAgain(self: *HelperDriver, id: u64) void {
+        const sink = self.sink orelse return;
+        const seen = blk: {
+            self.watch_mutex.lock();
+            defer self.watch_mutex.unlock();
+            for (&self.watched) |*w| if (w.used and w.computer == id) break :blk w.listeners;
+            break :blk null;
+        } orelse return;
+        sink.observe(.{ .listeners_seen = seen }) catch |err| switch (err) {
+            // A set always finds its computer's place.
             error.Full => self.dropEvent(),
         };
     }
@@ -2289,6 +2345,7 @@ pub const HelperDriver = struct {
                     if (w.fd) |fd| sys.close(fd);
                     w.fd = null;
                     w.len = 0;
+                    w.listeners = null;
                     if (w.lifeline) |fd| sys.close(fd);
                     w.lifeline = null;
                     w.generation = gen;
@@ -2530,7 +2587,7 @@ pub const HelperDriver = struct {
     }
 
     /// As `unasked`, under the watch lock the monitor holds.
-    fn unaskedLocked(self: *HelperDriver, w: *const Watched, r: control.Reply) void {
+    fn unaskedLocked(self: *HelperDriver, w: *Watched, r: control.Reply) void {
         const sink = self.sink orelse return;
         const observation: driver_mod.Observation = switch (r) {
             .link_requested => |l| blk: {
@@ -2543,6 +2600,12 @@ pub const HelperDriver = struct {
                 return;
             },
             .held, .yes_spent, .hold_ended => holdObservation(w.computer, w.generation, r) orelse return self.dropEvent(),
+            .listeners => |l| blk: {
+                const seen = listenersOf(w.computer, w.generation, l.ports) orelse return self.dropEvent();
+                // The monitor holds the watch lock: the set is kept in its place directly.
+                w.listeners = seen;
+                break :blk .{ .listeners_seen = seen };
+            },
             .ok, .err, .status => return,
         };
         sink.observe(observation) catch |err| switch (err) {
@@ -2700,6 +2763,47 @@ fn policyOf(st: *const core.State, id: core.ids.ComputerId) ?PolicyCopy {
     return p;
 }
 
+/// The listeners a helper's `listeners` push names, as the observation of `computer`'s helper of
+/// generation `gen`: each `<port>` or `<port>/loopback`, separated by spaces, lowest first, the
+/// lowest `limits.listeners_per_computer` kept. Null when any of it does not read, a port is 0
+/// or named twice: a push that does not read says nothing.
+pub fn listenersOf(computer: u64, gen: u32, text: []const u8) ?core.input.ListenersSeen {
+    var seen: std.StaticBitSet(65536) = .empty;
+    var loopback: std.StaticBitSet(65536) = .empty;
+    var it = std.mem.tokenizeScalar(u8, text, ' ');
+    while (it.next()) |word| {
+        const number, const only_loopback = if (std.mem.indexOfScalar(u8, word, '/')) |slash| blk: {
+            if (!std.mem.eql(u8, word[slash + 1 ..], "loopback")) return null;
+            break :blk .{ word[0..slash], true };
+        } else .{ word, false };
+        if (number.len == 0 or number.len > 5) return null;
+        for (number) |d| if (!std.ascii.isDigit(d)) return null;
+        const port = std.fmt.parseInt(u16, number, 10) catch return null;
+        if (port == 0 or seen.isSet(port)) return null;
+        seen.set(port);
+        if (only_loopback) loopback.set(port);
+    }
+    var out: core.input.ListenersSeen = .{ .computer = @fromBackingInt(computer), .helper_gen = gen, .listeners = .{} };
+    var bits = seen.iterator(.{});
+    while (bits.next()) |port| {
+        if (out.listeners.isFull()) break;
+        out.listeners.appendAssumeCapacity(.{ .port = @intCast(port), .loopback_only = loopback.isSet(port) });
+    }
+    return out;
+}
+
+test "a listeners push reads as the lowest ports, each once, or not at all" {
+    const read = listenersOf(3, 2, "5173 3000/loopback  8080").?;
+    try std.testing.expectEqual(@as(u32, 2), read.helper_gen);
+    const want = [_]api.Listener{ .{ .port = 3000, .loopback_only = true }, .{ .port = 5173, .loopback_only = false }, .{ .port = 8080, .loopback_only = false } };
+    const n = @min(want.len, core.limits.listeners_per_computer);
+    try std.testing.expectEqualSlices(api.Listener, want[0..n], read.listeners.constSlice());
+    try std.testing.expectEqual(@as(usize, 0), listenersOf(3, 2, "").?.listeners.len);
+    for ([_][]const u8{ "3000 x", "0", "70000", "3000/lo", "3000 3000/loopback", "-1", "3000/loopback/loopback", "+80" }) |bad| {
+        try std.testing.expect(listenersOf(3, 2, bad) == null);
+    }
+}
+
 /// What a helper says of a held request, as an observation; null when it cannot be read.
 fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observation {
     const id: core.ids.ComputerId = @fromBackingInt(computer);
@@ -2731,7 +2835,7 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
             .fingerprint = control.keyOf(e.fingerprint) orelse return null,
             .how = std.meta.stringToEnum(core.input.HoldEnd, e.how) orelse return null,
         } },
-        .ok, .err, .status, .link_requested, .port_finished, .paused_by_fault => return null,
+        .ok, .err, .status, .link_requested, .port_finished, .paused_by_fault, .listeners => return null,
     }
 }
 

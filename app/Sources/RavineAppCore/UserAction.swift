@@ -28,8 +28,12 @@ public enum UserAction: Sendable {
     case fork(computer: UInt64, checkpoint: UInt64, name: String)
     case approveLink(link: UInt64)
     case denyLink(link: UInt64)
+    /// A forward of `guestPort`, or with kind `preview` and guest port 0 the computer's preview proxy.
     case openPort(computer: UInt64, guestPort: UInt16, kind: PortKind)
     case closePort(port: UInt64)
+    /// Pre-grants ports `first` through `last` of the computer: a listener there opens with no click.
+    case grantPorts(computer: UInt64, first: UInt16, last: UInt16)
+    case revokePorts(computer: UInt64, first: UInt16, last: UInt16)
     /// Turns on or off, for the computer in limited mode, holding a request to a host it does
     /// not list for your answer rather than refusing it at once.
     case setAskUnlisted(computer: UInt64, on: Bool)
@@ -64,7 +68,7 @@ public enum UserAction: Sendable {
         case setNetworkMode, allowHost, revokeHost, readHost, unreadHost
         case addSecret, attachSecret, detachSecret, deleteSecret
         case createCheckpoint, restoreCheckpoint, fork
-        case approveLink, denyLink, openPort, closePort
+        case approveLink, denyLink, openPort, closePort, grantPorts, revokePorts
         case setAskUnlisted, answerAsk, dismissAsk
         case installExtension, enableExtension, disableExtension, removeExtension
         case grantService, revokeService, addServiceRule, removeServiceRule
@@ -96,6 +100,8 @@ public enum UserAction: Sendable {
         case .denyLink: .denyLink
         case .openPort: .openPort
         case .closePort: .closePort
+        case .grantPorts: .grantPorts
+        case .revokePorts: .revokePorts
         case .setAskUnlisted: .setAskUnlisted
         case .answerAsk: .answerAsk
         case .dismissAsk: .dismissAsk
@@ -121,6 +127,8 @@ public enum UserAction: Sendable {
         case .unreadHost(_, let host): .unreadHost(host)
         case .openPort(_, let port, let kind): .openPort(guestPort: port, kind: kind)
         case .closePort: closingGuestPort.map { .closePort(guestPort: $0) }
+        case .grantPorts(_, let first, let last): .grantPorts(first: first, last: last)
+        case .revokePorts(_, let first, let last): .revokePorts(first: first, last: last)
         case .attachSecret(let secret, _, let env): .attachSecret(secretId: secret, envVar: env)
         case .detachSecret(let secret, _): .detachSecret(secretId: secret)
         case .addSecret(let name, let hosts, _): .addSecret(name: name, allowedHosts: hosts)
@@ -167,6 +175,8 @@ public enum UserAction: Sendable {
             .newPort(computer: c, guestPort: port)
         case .closePort(let p):
             .port(p)
+        case .grantPorts(let c, let first, let last), .revokePorts(let c, let first, let last):
+            .portGrant(computer: c, first: first, last: last)
         case .setAskUnlisted(let c, _):
             .askUnlisted(computer: c)
         case .answerAsk(let c, _, let line, _, _), .dismissAsk(let c, _, let line):
@@ -212,6 +222,8 @@ public enum UserAction: Sendable {
         case .denyLink(let l): try client.linksDeny(link: l)
         case .openPort(let c, let port, let kind): try client.portsOpen(computer: c, guestPort: port, kind: kind)
         case .closePort(let p): try client.portsClose(port: p)
+        case .grantPorts(let c, let first, let last): try client.portsGrant(computer: c, first: first, last: last)
+        case .revokePorts(let c, let first, let last): try client.portsRevoke(computer: c, first: first, last: last)
         case .setAskUnlisted(let c, let on): try client.networkAskUnlisted(computer: c, on: on)
         case .answerAsk(let c, let fingerprint, let line, let action, let revision):
             try client.networkAnswerAsk(computer: c, fingerprint: fingerprint, line: line, action: action, revision: revision)
@@ -253,7 +265,7 @@ public enum UserAction: Sendable {
         case .setUpComputer, .setUpComputerWithCopyIn, .addSecret, .removeExtension:
             false
         case .importFiles, .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
-             .attachSecret, .detachSecret, .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort,
+             .attachSecret, .detachSecret, .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .grantPorts, .revokePorts,
              .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension, .disableExtension,
              .grantService, .revokeService, .addServiceRule, .removeServiceRule:
             true
@@ -292,7 +304,7 @@ extension UserAction.Kind {
             true
         case .setUpComputer, .setUpComputerWithCopyIn, .importFiles, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
-             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
+             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .grantPorts, .revokePorts, .setAskUnlisted, .answerAsk, .dismissAsk,
              .installExtension, .enableExtension, .disableExtension, .removeExtension,
              .grantService, .revokeService, .addServiceRule, .removeServiceRule:
             false
@@ -308,7 +320,7 @@ extension UserAction.Kind {
         case .drop, .deleteSecret: "This cannot be undone."
         case .setUpComputer, .setUpComputerWithCopyIn, .importFiles, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
-             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
+             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .grantPorts, .revokePorts, .setAskUnlisted, .answerAsk, .dismissAsk,
              .installExtension, .enableExtension, .disableExtension, .removeExtension,
              .grantService, .revokeService, .addServiceRule, .removeServiceRule:
             nil
@@ -342,6 +354,8 @@ extension UserAction.Kind {
         case .denyLink: "Deny link"
         case .openPort: "Open port"
         case .closePort: "Close port"
+        case .grantPorts: "Pre-grant"
+        case .revokePorts: "Remove pre-grant"
         case .setAskUnlisted: "Ask on unlisted hosts"
         case .answerAsk: "Answer ask"
         case .dismissAsk: "Set aside"
@@ -383,6 +397,8 @@ extension UserAction.Kind {
         case .denyLink: "Denying link"
         case .openPort: "Opening port"
         case .closePort: "Closing port"
+        case .grantPorts: "Pre-granting"
+        case .revokePorts: "Removing pre-grant"
         case .setAskUnlisted: "Changing asking on unlisted hosts"
         case .answerAsk: "Answering"
         case .dismissAsk: "Setting aside"

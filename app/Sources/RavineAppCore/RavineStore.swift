@@ -613,6 +613,9 @@ public final class RavineStore {
                 previous.ports.first { $0.id == p } != next.ports.first { $0.id == p }
             case .newPort(let c, let guest):
                 portOpen(previous, c, guest) != portOpen(next, c, guest)
+            case .portGrant(let c, let first, let last):
+                previous.portGrants.contains(PortRange(computer: c, first: first, last: last))
+                    != next.portGrants.contains(PortRange(computer: c, first: first, last: last))
             case .newComputer(let name):
                 previous.computers.contains { $0.name == name } != next.computers.contains { $0.name == name }
             case .newSecret(let name):
@@ -649,7 +652,7 @@ public final class RavineStore {
                  .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .hostRead, .hostUnread,
                  .secretAdded, .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .computerEpochs, .ruleAdded, .ruleRemoved, .askUnlisted, .askLine,
-                 .askLineClosed, .extensionRow, .extensionRowRemoved, .serviceGranted, .serviceRevoked:
+                 .askLineClosed, .extensionRow, .extensionRowRemoved, .serviceGranted, .serviceRevoked, .listenersChanged, .portGranted, .portRevoked:
                 break
             }
         }
@@ -1016,6 +1019,26 @@ public final class RavineStore {
             needs.steps(secret: secret, computer: computer, envVar: envVar, allow: allow, read: read), history: shownIn)
     }
 
+    /// Opens what previewing `guestPort` of `computer` needs, one step at a time: a forward of the
+    /// port when none is there, then the computer's preview proxy when it has none
+    /// (`PortPreview.steps`). Done at once when both are there.
+    @discardableResult
+    public func submitPreview(computer: UInt64, guestPort: UInt16, history shownIn: String? = nil) -> SequenceID {
+        // Another history, or no state yet: `submit` says why when it refuses the forward.
+        guard let projection, shownIn == nil || shownIn == projection.history else {
+            return submitInOrder([.openPort(computer: computer, guestPort: guestPort, kind: .forward)], history: shownIn)
+        }
+        return submitInOrder(PortPreview.steps(computer: computer, guestPort: guestPort, in: projection), history: shownIn)
+    }
+
+    /// Whether what previewing `guestPort` of `computer` needs is opening or closing now
+    /// (`PortPreview.isBusy`): a preview asked for meanwhile would find nothing to show, so the
+    /// view shows it under way and takes no click.
+    public func previewIsBusy(computer: UInt64, guestPort: UInt16) -> Bool {
+        guard let projection else { return false }
+        return PortPreview.isBusy(computer: computer, guestPort: guestPort, in: projection, actions: actions)
+    }
+
     private func keep(_ sequence: ActionSequence) {
         sequences[sequence.id] = sequence
         guard sequences.count > Self.sequenceCapacity else { return }
@@ -1289,7 +1312,7 @@ public final class RavineStore {
                  .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
                  .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
                  .panelRefused, .ruleIdTaken, .sourceUnreadable, .destinationExists, .importTooLarge, .sourceChanged,
-                 .guestDiskFull, .nothingToImport, .invalidPort, .serviceGranted, .unknownService, .onceOnly:
+                 .guestDiskFull, .nothingToImport, .invalidPort, .serviceGranted, .unknownService, .onceOnly, .portGrantOverlaps, .unknownPortGrant:
                 return false
             // The library refused the call before sending anything.
             case .handleClosed, .invalidArgument, .notInitialized, .alreadyInitialized, .leftOpen, .invalidBuffer,
@@ -1326,7 +1349,7 @@ public final class RavineStore {
                  .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
                  .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
                  .panelRefused, .ruleIdTaken, .sourceUnreadable, .destinationExists, .importTooLarge, .sourceChanged,
-                 .guestDiskFull, .nothingToImport, .invalidPort, .serviceGranted, .unknownService, .onceOnly,
+                 .guestDiskFull, .nothingToImport, .invalidPort, .serviceGranted, .unknownService, .onceOnly, .portGrantOverlaps, .unknownPortGrant,
                  .invalidArgument, .outOfMemory, .notInitialized, .alreadyInitialized,
                  .leftOpen, .protocolViolation, .invalidBuffer, .unknown:
                 return false
@@ -2062,7 +2085,7 @@ public final class RavineStore {
                 refreshInspects(computer: c)
             case .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs, .askUnlisted, .askLine,
-                 .askLineClosed, .filesImported, .serviceGranted, .serviceRevoked:
+                 .askLineClosed, .filesImported, .serviceGranted, .serviceRevoked, .listenersChanged, .portGranted, .portRevoked:
                 // The state shown holds them; a computer's record is read again once the
                 // operation that wrote them ends.
                 break

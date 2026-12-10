@@ -402,6 +402,21 @@ private struct MenuBarLabel: View {
             }
         }
         .accessibilityLabel(waiting > 0 ? "Ravine, \(waiting) waiting" : "Ravine")
+        // The menu bar item lives as long as the app: previews follow the state shown from here.
+        .onChange(of: PreviewKeep(store.projection), initial: true) { PreviewWindows.shared.sync(store.projection) }
+    }
+}
+
+/// What the preview windows follow: the computers and their preview proxies.
+private struct PreviewKeep: Equatable {
+    let history: String?
+    let computers: [UInt64]
+    let proxies: [PortRow]
+
+    init(_ p: RavineProjection?) {
+        history = p?.history
+        computers = p?.computers.map(\.id) ?? []
+        proxies = p?.ports.filter { $0.kind == .preview } ?? []
     }
 }
 

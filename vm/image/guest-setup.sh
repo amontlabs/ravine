@@ -5,7 +5,8 @@
 # that the disk has not seen yet), only the ed25519 host key, background timers off, and
 # cloud-init off for every later boot. It also installs what a sign-in and a computer's own
 # certificate authority need: the BROWSER command that hands a link to the Mac, the forwarder that
-# passes the Mac's callback to the program waiting on the computer's loopback, and the boot step
+# passes the Mac's callback to the program waiting on the computer's loopback, the agent that
+# lists the computer's listening ports and bridges the Mac's connections to them, and the boot step
 # that trusts the CA the Mac offers. Run it again on a prepared disk and it changes nothing.
 set -euo pipefail
 rm -f /etc/netplan/*.yaml
@@ -437,6 +438,247 @@ Description=Sign-in callbacks from the Mac to this computer's loopback
 After=network.target
 [Service]
 ExecStart=/usr/local/sbin/ravine-callback
+Restart=always
+RestartSec=1
+User=nobody
+Group=nogroup
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target
+U
+
+# Lists the computer's listening TCP ports and bridges the Mac's connections to them
+# (`ports-reached-from-your-mac`). The Mac connects to vsock port 2205 and writes SILP, to which
+# the reply is the count of listeners in two bytes, then each as its port in two bytes and one
+# byte that is 1 when it listens on loopback only; ports 1024 and up, at most 64. Or the Mac
+# writes SILT and a port in two bytes: the agent connects 127.0.0.1, then ::1, then an address
+# the listener bound, answers one byte (0 connected, 1 refused), then passes bytes both ways
+# until both sides end, or until neither says anything for 10 minutes. At most 64 bridges at
+# once; a connection still sending its first bytes holds one of 8 other slots, so bridges never
+# keep the Mac from reading the listeners. What it lists is a report: nothing is opened because
+# of it.
+cat > /usr/local/sbin/ravine-ports <<'S'
+#!/usr/bin/python3 -I
+import os
+import select
+import socket
+import struct
+import sys
+import threading
+import time
+
+PORT = 2205
+BRIDGES = 64
+# Connections not yet a bridge: reading their first bytes, or answering SILP.
+HEADS = 8
+# A bridge on which neither side said anything for this long ends: a quiet kept-alive
+# connection never holds its slot for ever.
+IDLE_TIMEOUT = 600
+LISTENERS_MAX = 64
+HEAD_TIMEOUT = 5
+CONNECT_TIMEOUT = 5
+CHUNK = 65536
+LISTEN = "0A"
+
+
+def ipv4(hexaddr):
+    return socket.inet_ntop(socket.AF_INET, struct.pack("<I", int(hexaddr, 16)))
+
+
+def ipv6(hexaddr):
+    words = [struct.pack("<I", int(hexaddr[i:i + 8], 16)) for i in range(0, 32, 8)]
+    return socket.inet_ntop(socket.AF_INET6, b"".join(words))
+
+
+def listening():
+    # {port: set of bound addresses}, read from the kernel's own tables.
+    found = {}
+    for path, family, parse in (("/proc/net/tcp", socket.AF_INET, ipv4), ("/proc/net/tcp6", socket.AF_INET6, ipv6)):
+        try:
+            with open(path) as f:
+                next(f, None)
+                for line in f:
+                    fields = line.split()
+                    if len(fields) < 4 or fields[3] != LISTEN:
+                        continue
+                    addr, port = fields[1].split(":")
+                    found.setdefault(int(port, 16), set()).add((family, parse(addr)))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def loopback(family, addr):
+    if family == socket.AF_INET:
+        return addr.startswith("127.")
+    return addr == "::1" or addr.startswith("::ffff:127.")
+
+
+def wildcard(family, addr):
+    return addr in ("0.0.0.0", "::")
+
+
+def listing():
+    # Ports 1024 and up: where programs a user runs listen. Ports below are the system's own.
+    rows = []
+    for port, addrs in sorted(listening().items()):
+        if port < 1024:
+            continue
+        only_loopback = all(loopback(f, a) for f, a in addrs)
+        rows.append(struct.pack(">HB", port, 1 if only_loopback else 0))
+        if len(rows) == LISTENERS_MAX:
+            break
+    return struct.pack(">H", len(rows)) + b"".join(rows)
+
+
+def targets(port):
+    # Loopback first: a listener on 127.0.0.1, ::1 or every address answers there. One bound to
+    # another address of the computer only is reached at that address.
+    addrs = listening().get(port, set())
+    out = [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]
+    for family, addr in sorted(addrs):
+        if not loopback(family, addr) and not wildcard(family, addr):
+            out.append((family, addr))
+    return out
+
+
+def connect(port):
+    for family, host in targets(port):
+        s = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            s.settimeout(CONNECT_TIMEOUT)
+            s.connect((host, port))
+            s.settimeout(None)
+            return s
+        except OSError:
+            s.close()
+    return None
+
+
+def read_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("short read")
+        buf += chunk
+    return buf
+
+
+def pump(a, b, idle=IDLE_TIMEOUT):
+    # Bytes both ways until both sides ended, or until neither said anything for `idle`
+    # seconds; a side that ends its writing is told by a half-close, so a request/reply
+    # protocol sees its end.
+    open_in = {a: True, b: True}
+    peer = {a: b, b: a}
+    while open_in[a] or open_in[b]:
+        readable, _, _ = select.select([s for s in (a, b) if open_in[s]], [], [], idle)
+        if not readable:
+            return
+        for s in readable:
+            try:
+                data = s.recv(CHUNK)
+            except OSError:
+                data = b""
+            if data:
+                try:
+                    peer[s].sendall(data)
+                except OSError:
+                    return
+            else:
+                open_in[s] = False
+                try:
+                    peer[s].shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+
+def handle(conn, heads, bridges):
+    # Holds a slot of `heads` on entry; gives it back once the connection is a bridge, or ended.
+    up = None
+    head_held = True
+    bridge_held = False
+    try:
+        conn.settimeout(HEAD_TIMEOUT)
+        magic = read_exact(conn, 4)
+        if magic == b"SILP":
+            conn.sendall(listing())
+            return
+        if magic != b"SILT":
+            return
+        (port,) = struct.unpack(">H", read_exact(conn, 2))
+        if port == 0:
+            return
+        if not bridges.acquire(blocking=False):
+            # Every bridge is in use: refused, as a port nothing listens on.
+            conn.sendall(b"\x01")
+            return
+        bridge_held = True
+        heads.release()
+        head_held = False
+        up = connect(port)
+        if up is None:
+            conn.sendall(b"\x01")
+            return
+        conn.sendall(b"\x00")
+        conn.settimeout(None)
+        pump(conn, up)
+    except (OSError, EOFError, ValueError):
+        pass
+    finally:
+        if up is not None:
+            up.close()
+        conn.close()
+        if head_held:
+            heads.release()
+        if bridge_held:
+            bridges.release()
+
+
+def serve(listener):
+    heads = threading.BoundedSemaphore(HEADS)
+    bridges = threading.BoundedSemaphore(BRIDGES)
+
+    def work(conn):
+        handle(conn, heads, bridges)
+
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            time.sleep(0.1)
+            continue
+        if not heads.acquire(blocking=False):
+            conn.close()
+            continue
+        try:
+            threading.Thread(target=work, args=(conn,), daemon=True).start()
+        except (RuntimeError, OSError):
+            heads.release()
+            conn.close()
+
+
+def main():
+    listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    listener.bind((socket.VMADDR_CID_ANY, PORT))
+    listener.listen(16)
+    serve(listener)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+S
+chmod 755 /usr/local/sbin/ravine-ports
+cat > /etc/systemd/system/ravine-ports.service <<'U'
+[Unit]
+Description=Ports of this computer reached from the Mac
+After=network.target
+[Service]
+ExecStart=/usr/local/sbin/ravine-ports
 Restart=always
 RestartSec=1
 User=nobody
@@ -944,6 +1186,6 @@ for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc; do
 done
 
 systemctl daemon-reload
-systemctl enable ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service > /dev/null 2>&1
-systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service
+systemctl enable ravine-callback.service ravine-ports.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service > /dev/null 2>&1
+systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ports.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service
 echo setup-done

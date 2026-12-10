@@ -46,7 +46,7 @@ pub fn check(comptime planted: Planted, state: *const State, request: *const inp
     return switch (planted) {
         .repeat_runs_again => .{ .fresh = index },
         .content_differs_ignored => .{ .repeat = last.reply },
-        .none, .ring_skips_seq_check, .history_not_checked, .replay_drops_last_slot => if (same)
+        .none, .realise_uncovered, .ring_skips_seq_check, .history_not_checked, .replay_drops_last_slot => if (same)
             .{ .repeat = last.reply }
         else
             .{ .refuse = .content_differs },

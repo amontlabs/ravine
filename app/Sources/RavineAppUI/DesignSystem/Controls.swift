@@ -325,18 +325,28 @@ struct IconButton: View {
     var compact: Bool = false
     /// Held down: a toggle that is on.
     var isOn: Bool = false
+    /// What it does is under way: a spinner in place of the symbol, and no click.
+    var isBusy: Bool = false
     let action: @MainActor () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: compact ? 11 : 13, weight: .medium))
-                .accessibilityHidden(true)
+            ZStack {
+                Image(systemName: symbol)
+                    .font(.system(size: compact ? 11 : 13, weight: .medium))
+                    .opacity(isBusy ? 0 : 1)
+                    .accessibilityHidden(true)
+                if isBusy {
+                    BusySpinner(size: compact ? 10 : 12)
+                }
+            }
         }
-        .buttonStyle(ActionButtonStyle(role: .ghost, compact: compact, iconOnly: true, isBusy: false, isOn: isOn))
+        .buttonStyle(ActionButtonStyle(role: .ghost, compact: compact, iconOnly: true, isBusy: isBusy, isOn: isOn))
         .focusEffectDisabled()
+        .disabled(isBusy)
         .help(title)
         .accessibilityLabel(title)
+        .accessibilityValue(isBusy ? "In progress" : "")
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }

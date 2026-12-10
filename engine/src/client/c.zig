@@ -39,7 +39,7 @@ pub const RavineAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":8,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":9,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: RavineBuf,
 };
 pub const RavineClient = u64;
@@ -578,6 +578,7 @@ fn detailsOf(a: *const api.Accepted) Details {
         .port => |x| .{ .op = x.op, .port = x.port, .host_port = x.host_port },
         .ask_dismissed => |x| .{ .computer = x.computer },
         .extension_removed => .{},
+        .ports_granted, .ports_revoked => |x| .{ .computer = x.computer },
     };
 }
 
@@ -585,7 +586,7 @@ fn detailsOf(a: *const api.Accepted) Details {
 fn aboutSecret(a: *const api.Accepted) bool {
     return switch (a.*) {
         .secret, .attachment => true,
-        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => false,
+        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => false,
     };
 }
 
@@ -710,7 +711,7 @@ fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.Rea
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
-/// Writes every page of a paged read as `{"v":8,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":9,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
@@ -730,7 +731,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":8,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":9,"rows":[...]}`.
 fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -947,7 +948,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":8,"events":[...]}`.
+/// `{"v":9,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -1410,6 +1411,20 @@ pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16,
 pub export fn ravine_ports_close(h: RavineClient, port: u64, out: ?*RavineAccepted) RavineStatus {
     const c: api.MutationCall = .{ .ports = .{ .close = .{ .port = idOf(api.PortId, port) } } };
     return mutate(h, out, &c);
+}
+
+pub export fn ravine_ports_grant(h: RavineClient, computer: u64, first: u16, last: u16) RavineStatus {
+    const c: api.MutationCall = .{ .ports = .{ .grant = .{ .computer = idOf(api.ComputerId, computer), .first = first, .last = last } } };
+    // The range is all it answers: no buffer is handed out.
+    var accepted: RavineAccepted = undefined;
+    return mutate(h, &accepted, &c);
+}
+
+pub export fn ravine_ports_revoke(h: RavineClient, computer: u64, first: u16, last: u16) RavineStatus {
+    const c: api.MutationCall = .{ .ports = .{ .revoke = .{ .computer = idOf(api.ComputerId, computer), .first = first, .last = last } } };
+    // The range is all it answers: no buffer is handed out.
+    var accepted: RavineAccepted = undefined;
+    return mutate(h, &accepted, &c);
 }
 
 // record ---------------------------------------------------------------------------------------
@@ -1940,11 +1955,11 @@ test "an accepted reply fills the fields its call names, and no other" {
             with.link = 5;
             break :blk with;
         }, .about_secret = false },
-        .{ .accepted = .{ .port = .{ .op = id(api.OperationId, 7), .port = id(api.PortId, 6), .host_port = 49152 } }, .c = blk: {
+        .{ .accepted = .{ .port = .{ .op = id(api.OperationId, 7), .port = id(api.PortId, 6), .host_port = 20000 } }, .c = blk: {
             with = none;
             with.op = 7;
             with.port = 6;
-            with.host_port = 49152;
+            with.host_port = 20000;
             break :blk with;
         }, .about_secret = false },
         .{ .accepted = .{ .ask_dismissed = .{ .computer = id(api.ComputerId, 2), .fingerprint = @splat(7), .line = 3 } }, .c = blk: {
@@ -1954,6 +1969,17 @@ test "an accepted reply fills the fields its call names, and no other" {
         }, .about_secret = false },
         // A removed extension names only itself, which the call named: no field is filled.
         .{ .accepted = .{ .extension_removed = .{ .id = try api.ExtensionId.init("acme") } }, .c = none, .about_secret = false },
+        // A pre-grant made or revoked names its computer.
+        .{ .accepted = .{ .ports_granted = .{ .computer = id(api.ComputerId, 2), .first = 3000, .last = 3009 } }, .c = blk: {
+            with = none;
+            with.computer = 2;
+            break :blk with;
+        }, .about_secret = false },
+        .{ .accepted = .{ .ports_revoked = .{ .computer = id(api.ComputerId, 2), .first = 3000, .last = 3009 } }, .c = blk: {
+            with = none;
+            with.computer = 2;
+            break :blk with;
+        }, .about_secret = false },
     };
     // One case for each shape of an accepted reply.
     try testing.expectEqual(@typeInfo(api.Accepted).@"union".field_names.len, cases.len);
@@ -1969,7 +1995,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":8,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":9,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

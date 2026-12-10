@@ -1,6 +1,6 @@
 import Foundation
 
-/// A named failure of `ravine_client.h`: 1 to 55 are the engine's own, 1001 to 1011 the client's.
+/// A named failure of `ravine_client.h`: 1 to 57 are the engine's own, 1001 to 1011 the client's.
 /// 13 and 18 name nothing since protocol v2, so no number ever names two failures.
 public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
     case engineUnreachable
@@ -56,6 +56,8 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
     case serviceGranted
     case unknownService
     case onceOnly
+    case portGrantOverlaps
+    case unknownPortGrant
 
     case invalidHandle
     case handleClosed
@@ -142,6 +144,8 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         (.serviceGranted, 53, "service_granted"),
         (.unknownService, 54, "unknown_service"),
         (.onceOnly, 55, "once_only"),
+        (.portGrantOverlaps, 56, "port_grant_overlaps"),
+        (.unknownPortGrant, 57, "unknown_port_grant"),
         (.invalidHandle, 1001, "invalid_handle"),
         (.handleClosed, 1002, "handle_closed"),
         (.invalidArgument, 1003, "invalid_argument"),
@@ -182,9 +186,9 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         Self.table.first { $0.code == self }?.name
     }
 
-    /// Whether the engine or the transport named it (1 to 55), rather than the client library.
+    /// Whether the engine or the transport named it (1 to 57), rather than the client library.
     public var isEngineCode: Bool {
-        (1...55).contains(rawCode)
+        (1...57).contains(rawCode)
     }
 
     /// What the person reads: what happened, and what to do next.
@@ -243,6 +247,8 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         case .serviceGranted: "This computer can already reach that port on your Mac. Revoke it first to grant it again."
         case .unknownService: "This computer is not granted that port on your Mac."
         case .onceOnly: "A call to a service on your Mac is answered once: Allow once or Deny. To decide more than one call, add a rule for the service."
+        case .portGrantOverlaps: "These ports overlap a pre-grant the computer already has."
+        case .unknownPortGrant: "The computer has no pre-grant of these ports. Remove the pre-grant as it is listed."
         case .invalidHandle: "This connection to Ravine's engine is not valid. Reconnect, then try again."
         case .handleClosed: "This connection to Ravine's engine is closed. Reconnect, then try again."
         case .invalidArgument: "The app passed a value Ravine cannot use. This is a bug in the app."

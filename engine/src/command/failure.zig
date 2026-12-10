@@ -113,6 +113,7 @@ pub fn exitOfCode(code: api.ErrorCode) Exit {
         .unknown_panel, .panel_refused => .refused,
         .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => .refused,
         .invalid_port, .service_granted, .unknown_service, .once_only => .refused,
+        .port_grant_overlaps, .unknown_port_grant => .refused,
     };
 }
 
@@ -188,6 +189,8 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .service_granted => "This computer already has a channel to that port: revoke it first to grant it again, under another label for instance.",
         .unknown_service => "This computer has no channel to that port.",
         .once_only => "A call held for a service of your Mac is answered for that call alone: allow it once, or deny it. To allow or deny more, add a rule.",
+        .port_grant_overlaps => "The ports overlap ports already pre-granted on the computer: revoke those first.",
+        .unknown_port_grant => "No pre-grant of the computer is exactly these ports: name it as it was granted.",
     };
 }
 

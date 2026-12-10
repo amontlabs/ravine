@@ -87,10 +87,15 @@ public protocol RavineClientProtocol: Sendable {
     func linksDeny(link: UInt64) throws(RavineError) -> RavineAcceptedResult
 
     // ports
-    /// nil lists the ports of every computer.
-    func portsList(computer: UInt64?) throws(RavineError) -> [PortRow]
+    /// nil lists the ports, listeners and pre-grants of every computer.
+    func portsList(computer: UInt64?) throws(RavineError) -> PortList
+    /// A forward of `guestPort`, or with kind `preview` and guest port 0 the computer's preview proxy.
     func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult
     func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult
+    /// Pre-grants ports `first` through `last` of `computer`: a listener on one of them opens with no click.
+    func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult
+    /// Removes the pre-grant of exactly `first` through `last`.
+    func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult
 
     // record
     // A nil computer reads the engine's own record, which holds every event.

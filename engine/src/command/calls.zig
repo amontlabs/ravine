@@ -129,6 +129,10 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .panels_show => panelsShow(s, p),
         .computers_setup => computersSetup(s, p),
         .computers_import => computersImport(s, p),
+        .ports_list => portsList(s, p),
+        .ports_open => portsOpen(s, p),
+        .ports_grant => portsGrant(s, p),
+        .ports_revoke => portsRevoke(s, p),
         inline .engine_status,
         .computers_list,
         .computers_get,
@@ -160,8 +164,6 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .links_list_pending,
         .links_approve,
         .links_deny,
-        .ports_list,
-        .ports_open,
         .ports_close,
         .record_head,
         .record_verify,
@@ -829,6 +831,87 @@ fn networkDismissAsk(s: *Session, p: *const Parsed) RunError!?Failure {
     return mutate(s, action, &c);
 }
 
+/// `ports open <computer> <guest_port> [forward|preview]`: a forward unless said otherwise.
+fn portsOpen(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .ports_open;
+    const kind: api.PortKind = switch (p.optChoice(action, "kind", table.OpenKind) orelse .forward) {
+        .forward => .forward,
+        .preview => .preview,
+    };
+    const c: api.MutationCall = .{ .ports = .{ .open = .{
+        .computer = @fromBackingInt(p.number(action, "computer")),
+        .guest_port = @intCast(p.number(action, "guest_port")),
+        .kind = kind,
+    } } };
+    return mutate(s, action, &c);
+}
+
+/// The ports a `ports grant` or `ports revoke` names: `<first>` or `<first>-<last>`, each from
+/// `api.grant_port_min`, the first not past the last. Null when it does not read.
+pub fn rangeOf(words: []const u8) ?struct { first: u16, last: u16 } {
+    const dash = std.mem.indexOfScalar(u8, words, '-');
+    const first_text = if (dash) |d| words[0..d] else words;
+    const last_text = if (dash) |d| words[d + 1 ..] else words;
+    const first = portNumber(first_text) orelse return null;
+    const last = portNumber(last_text) orelse return null;
+    if (first > last) return null;
+    return .{ .first = first, .last = last };
+}
+
+fn portNumber(digits: []const u8) ?u16 {
+    if (digits.len == 0 or digits.len > 5) return null;
+    for (digits) |d| if (!std.ascii.isDigit(d)) return null;
+    const n = std.fmt.parseInt(u16, digits, 10) catch return null;
+    return if (n < api.grant_port_min) null else n;
+}
+
+/// The ports `ports grant` or `ports revoke` names, of the computer it names.
+fn portRangeOf(p: *const Parsed, comptime action: Action) ?api.PortRange {
+    const range = rangeOf(p.text(action, "ports")) orelse return null;
+    return .{ .computer = @fromBackingInt(p.number(action, "computer")), .first = range.first, .last = range.last };
+}
+
+fn portsGrant(s: *Session, p: *const Parsed) RunError!?Failure {
+    const r = portRangeOf(p, .ports_grant) orelse return notTaken(.ports_grant, .invalid_input);
+    return mutate(s, .ports_grant, &.{ .ports = .{ .grant = r } });
+}
+
+fn portsRevoke(s: *Session, p: *const Parsed) RunError!?Failure {
+    const r = portRangeOf(p, .ports_revoke) orelse return notTaken(.ports_revoke, .invalid_input);
+    return mutate(s, .ports_revoke, &.{ .ports = .{ .revoke = r } });
+}
+
+/// `ports list`: the ports opened on your Mac with their address, then the listeners each
+/// computer reports, then the pre-grants.
+fn portsList(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .ports_list;
+    const filter: ?api.ComputerId = if (p.optNumber(action, "computer")) |id| @fromBackingInt(id) else null;
+    const c: api.ReadCall = .{ .ports = .{ .list = .{ .computer = filter } } };
+    const rc = try s.reads();
+    const r = try rc.readReply(&c);
+    defer s.world.gpa.destroy(r);
+    const list = switch (client_mod.replyAs(.ports_list, r)) {
+        .answer => |v| v,
+        .refused => |code| return .{ .refused = code },
+        .other => return error.ProtocolViolation,
+    };
+    const out = s.world.out;
+    if (s.json) {
+        for (list.rows.constSlice()) |row| try jsonl.line(out, table.PortsLine, &.{ .port = row });
+        for (list.listeners.constSlice()) |row| try jsonl.line(out, table.PortsLine, &.{ .listener = row });
+        for (list.grants.constSlice()) |row| try jsonl.line(out, table.PortsLine, &.{ .grant = row });
+        return null;
+    }
+    if (list.rows.len + list.listeners.len + list.grants.len == 0) {
+        try out.print("{s}\n", .{table.specOf(action).empty});
+        return null;
+    }
+    for (list.rows.constSlice()) |*row| try text.writePort(out, row);
+    for (list.listeners.constSlice()) |*row| try text.writeListener(out, row);
+    for (list.grants.constSlice()) |row| try text.writeGrant(out, row);
+    return null;
+}
+
 /// The whole state, which comes in several messages.
 fn snapshot(s: *Session) RunError!?Failure {
     const got = try (try s.reads()).snapshot();
@@ -1344,7 +1427,7 @@ fn importAndWait(s: *Session, comptime action: Action, c: *const api.MutationCal
                     },
                     .network, .secrets, .checkpoints, .links, .ports, .extensions => return error.ProtocolViolation,
                 },
-                .unchanged, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => return error.ProtocolViolation,
+                .unchanged, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => return error.ProtocolViolation,
             };
         },
     };
@@ -1410,6 +1493,7 @@ fn importLineOf(event: *const api.Event) ?*const api.FilesImported {
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs => null,
         .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => null,
+        .listeners_changed, .port_granted, .port_revoked => null,
     };
 }
 
@@ -1539,7 +1623,7 @@ fn inForce(s: *Session, f: *Follower, comptime change: enum { allow, read }, com
             break :blk switch (a.*) {
                 .unchanged => return null,
                 .op => |op| op,
-                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => return error.ProtocolViolation,
+                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => return error.ProtocolViolation,
             };
         },
     };
@@ -1582,6 +1666,7 @@ fn endOf(event: *const api.Event) ?api.OperationFinished {
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .computer_epochs => null,
         .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => null,
         .service_granted, .service_revoked => null,
+        .listeners_changed, .port_granted, .port_revoked => null,
     };
 }
 
@@ -1737,8 +1822,10 @@ test "every read the command prints whole is answered by the reply named as its 
                 inline else => try testing.expect(client_mod.PageOf(replyOf(action)) == table.Line(action)),
             },
             .rows => switch (action) {
-                // Answered with JSON text in parts, whose rows the command reads itself.
+                // Answered with JSON text in parts, whose rows the command reads itself; and the
+                // ports, whose three lists the command prints one after the other.
                 .extensions_list => {},
+                .ports_list => try testing.expect(client_mod.PageOf(replyOf(action)) == api.PortList),
                 inline else => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == table.Line(action)),
             },
             .accepted, .imported, .record, .follow, .export_text, .panel_list, .panel => {},
@@ -1832,4 +1919,15 @@ test "only an allow rule on a service's port alone lets every call through, and 
         "This rule lets every call to port 11434 through: the computer can ask the service to do anything it supports, including sending your data on, for example through a model that runs in the cloud.",
         try std.fmt.bufPrint(&buf, all_calls_warning, .{all.service}),
     );
+}
+
+test "a pre-grant's ports read from 1024, one or a range, the first not past the last" {
+    try std.testing.expectEqual(@as(u16, 1024), rangeOf("1024").?.first);
+    const r = rangeOf("5000-5999").?;
+    try std.testing.expectEqual(@as(u16, 5000), r.first);
+    try std.testing.expectEqual(@as(u16, 5999), r.last);
+    try std.testing.expectEqual(@as(u16, 65535), rangeOf("65535").?.last);
+    for ([_][]const u8{ "0", "1", "80", "1023", "1023-2000", "1000-1023", "3001-3000", "65536", "", "-", "3000-", "x" }) |words| {
+        try std.testing.expect(rangeOf(words) == null);
+    }
 }

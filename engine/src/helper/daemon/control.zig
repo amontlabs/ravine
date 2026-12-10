@@ -285,6 +285,13 @@ pub const Command = union(enum) {
     fork: struct { target_id: u64, dest_dir: []const u8, fork_id: u64 = 0 },
     open_port: struct { port_id: u64, link_url: []const u8 },
     close_port: struct { port_id: u64 },
+    /// Binds the Mac's loopback at `host_port`, the port the engine gave, and bridges each
+    /// connection to the computer's `guest_port` (`ports-reached-from-your-mac`). Asked again
+    /// with the same ports, it is open already. A helper of another generation than
+    /// `helper_gen` binds nothing, and no helper binds a port id it closed or refused.
+    open_forward: struct { port_id: u64, guest_port: u16, host_port: u16, helper_gen: u64 },
+    /// Binds the computer's preview proxy at `host_port`, as `open_forward` binds a forward.
+    open_preview: struct { port_id: u64, host_port: u16, helper_gen: u64 },
     register_launch: RegisterLaunch,
     /// Your answer to the ask line of a held request (`held-requests-and-asks`): the helper writes
     /// it durably before it answers `ok`, and applies it once it holds rule version
@@ -314,6 +321,8 @@ pub const Command = union(enum) {
             .checkpoint => |k| k.id != 0,
             .close_port => |k| k.port_id != 0,
             .open_port => |o| o.port_id != 0 and o.link_url.len > 0 and plainText(o.link_url),
+            .open_forward => |o| o.port_id != 0 and o.guest_port != 0 and o.host_port != 0,
+            .open_preview => |o| o.port_id != 0 and o.host_port != 0,
             .register_launch => |l| l.run != 0 and l.name.len > 0 and l.token.len > 0 and labelValid(l.name) and labelValid(l.token),
             .answer => |a| a.key() != null and a.line != 0,
             .pause, .@"resume", .stop, .status, .ping, .lifeline, .ask_again => true,
@@ -383,6 +392,10 @@ pub const Reply = union(enum) {
     /// A held request ended without going on: `how` says why (`limit`, `closed`, `stopped`,
     /// `rule`, `you`, `other_copy`). Its ask line stays open.
     hold_ended: struct { fingerprint: []const u8, how: []const u8 },
+    /// The TCP ports a program in the computer listens on, as its port agent reports them: each
+    /// port, followed by `/loopback` when it listens on loopback only, separated by spaces.
+    /// Pushed when the set changes, and again to each monitor that connects.
+    listeners: struct { ports: []const u8 },
 };
 
 pub const Held = struct {

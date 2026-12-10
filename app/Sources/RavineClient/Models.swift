@@ -50,13 +50,24 @@ extension ComputerState {
 public enum PortKind: String, Codable, Sendable, CaseIterable {
     case oneshotCallback = "oneshot_callback"
     case forward
+    /// The computer's isolated preview proxy: guest port 0, at most one per computer. Its host
+    /// port is the loopback port of the proxy the preview browser sends every request through.
+    case preview
 
     var rawCode: Int32 {
         switch self {
         case .oneshotCallback: 1
         case .forward: 2
+        case .preview: 3
         }
     }
+}
+
+/// What opened a port: a sign-in link, you, or a pre-grant you made.
+public enum PortGrantedBy: String, Codable, Sendable, CaseIterable {
+    case link
+    case you
+    case preGrant = "pre_grant"
 }
 
 public enum PortState: String, Codable, Sendable, CaseIterable {
@@ -253,6 +264,88 @@ public struct PortRow: Hashable, Sendable, Decodable {
     public let hostPort: UInt16
     public let kind: PortKind
     public let state: PortState
+    public let grantedBy: PortGrantedBy
+
+    public init(
+        id: UInt64, computer: UInt64, guestPort: UInt16, hostPort: UInt16, kind: PortKind, state: PortState,
+        grantedBy: PortGrantedBy
+    ) {
+        self.id = id
+        self.computer = computer
+        self.guestPort = guestPort
+        self.hostPort = hostPort
+        self.kind = kind
+        self.state = state
+        self.grantedBy = grantedBy
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, computer, guestPort, hostPort, kind, state, grantedBy }
+
+    /// A row recorded before ports named what opened them still reads: a callback was opened by
+    /// its sign-in link, any other port by you.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        computer = try c.decode(UInt64.self, forKey: .computer)
+        guestPort = try c.decode(UInt16.self, forKey: .guestPort)
+        hostPort = try c.decode(UInt16.self, forKey: .hostPort)
+        kind = try c.decode(PortKind.self, forKey: .kind)
+        state = try c.decode(PortState.self, forKey: .state)
+        grantedBy = try c.decodeIfPresent(PortGrantedBy.self, forKey: .grantedBy)
+            ?? (kind == .oneshotCallback ? .link : .you)
+    }
+
+    /// Where a program on the Mac reaches an open forward: a name of its own per computer and
+    /// port, so two computers serving the same port never share an address or its cookies.
+    public var address: String { "http://\(guestPort).c\(computer).localhost:\(hostPort)" }
+}
+
+/// A TCP port a program in the computer listens on, as the computer reports it: a report,
+/// never opened by itself.
+public struct ListenerRow: Hashable, Sendable, Decodable {
+    public let computer: UInt64
+    public let port: UInt16
+    /// It listens on the computer's loopback only (127.0.0.1 or ::1); an open forward bridges to it.
+    public let loopbackOnly: Bool
+    /// Ravine will not open it by a pre-grant again: you closed it, or its open failed.
+    public let passed: Bool
+
+    public init(computer: UInt64, port: UInt16, loopbackOnly: Bool, passed: Bool) {
+        self.computer = computer
+        self.port = port
+        self.loopbackOnly = loopbackOnly
+        self.passed = passed
+    }
+}
+
+/// Ports `first` through `last` of a computer that you pre-granted: a listener on one of them
+/// opens with no click.
+public struct PortRange: Hashable, Sendable, Decodable {
+    public let computer: UInt64
+    public let first: UInt16
+    public let last: UInt16
+
+    public init(computer: UInt64, first: UInt16, last: UInt16) {
+        self.computer = computer
+        self.first = first
+        self.last = last
+    }
+
+    public func contains(_ port: UInt16) -> Bool { first <= port && port <= last }
+    public func overlaps(first f: UInt16, last l: UInt16) -> Bool { f <= last && l >= first }
+}
+
+/// What `ports.list` answers: the open ports, what the computers listen on and the pre-grants.
+public struct PortList: Hashable, Sendable, Decodable {
+    public let rows: [PortRow]
+    public let listeners: [ListenerRow]
+    public let grants: [PortRange]
+
+    public init(rows: [PortRow], listeners: [ListenerRow], grants: [PortRange]) {
+        self.rows = rows
+        self.listeners = listeners
+        self.grants = grants
+    }
 }
 
 public struct OperationRow: Hashable, Sendable, Decodable {
@@ -272,6 +365,10 @@ public struct RavineProjection: Hashable, Sendable, Decodable {
     public let attachments: [AttachmentRow]
     public let links: [LinkRow]
     public let ports: [PortRow]
+    /// The TCP ports programs in each computer listen on, as each computer reports them.
+    public let listeners: [ListenerRow]
+    /// The ports you pre-granted, per computer.
+    public let portGrants: [PortRange]
     public let operations: [OperationRow]
     /// Every computer's rules, in the order each was added.
     public let rules: [RuleRow]
@@ -295,6 +392,26 @@ public struct RavineProjection: Hashable, Sendable, Decodable {
     /// The extensions installed on `computer`.
     public func extensions(of computer: UInt64) -> [ExtensionRow] {
         extensions.filter { $0.computer == computer }
+    }
+
+    /// The ports of `computer`, its preview proxy among them.
+    public func ports(of computer: UInt64) -> [PortRow] {
+        ports.filter { $0.computer == computer }
+    }
+
+    /// What `computer` reports it listens on, by port.
+    public func listeners(of computer: UInt64) -> [ListenerRow] {
+        listeners.filter { $0.computer == computer }.sorted { $0.port < $1.port }
+    }
+
+    /// The pre-grants of `computer`, by first port.
+    public func portGrants(of computer: UInt64) -> [PortRange] {
+        portGrants.filter { $0.computer == computer }.sorted { $0.first < $1.first }
+    }
+
+    /// The preview proxy of `computer`, if it has one.
+    public func previewPort(of computer: UInt64) -> PortRow? {
+        ports.first { $0.computer == computer && $0.kind == .preview }
     }
 }
 
@@ -755,7 +872,7 @@ public enum ExportOutput: Hashable, Sendable {
     case written(path: String)
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
-    /// text; with one it is `{"v":8,"kind":"written","data":"<path>"}`.
+    /// text; with one it is `{"v":9,"kind":"written","data":"<path>"}`.
     static func decode(_ data: Data, wroteToPath: Bool) throws(RavineError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {

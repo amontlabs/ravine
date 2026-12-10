@@ -218,6 +218,93 @@
       ]
     },
     {
+      "id": "ports-reached-from-your-mac",
+      "name": "Ports",
+      "description": "Listeners are reports from the computer, never opened by themselves. An open forward is reached at http://<port>.c<computer id>.localhost:<host port>: fix-auth (c7) and dev-box (c2) both serve 3000 and get two addresses. A pre-grant opens a listener with no click. A paused computer keeps its ports and refuses connections; a stopped one lists none and keeps its pre-grants.",
+      "hostPortFrom": 20000,
+      "computerIds": { "dev-box": 2, "try-bun": 5, "fix-auth": 7, "scratch": 11 },
+      "views": [
+        {
+          "id": "mixed",
+          "label": "Mixed",
+          "computer": "fix-auth",
+          "listeners": [
+            { "port": 3000, "loopback_only": false },
+            { "port": 4173, "loopback_only": false },
+            { "port": 5173, "loopback_only": false },
+            { "port": 6006, "loopback_only": false },
+            { "port": 8080, "loopback_only": true },
+            { "port": 9229, "loopback_only": true },
+            { "port": 5432, "loopback_only": false }
+          ],
+          "ports": [
+            { "id": 31, "guest_port": 3000, "host_port": 20000, "kind": "forward", "state": "open", "granted_by": "pre_grant" },
+            { "id": 32, "guest_port": 5173, "host_port": 20002, "kind": "forward", "state": "open", "granted_by": "you" },
+            { "id": 33, "guest_port": 4000, "host_port": 20003, "kind": "forward", "state": "open", "granted_by": "you" },
+            { "id": 34, "guest_port": 8080, "host_port": 20004, "kind": "forward", "state": "opening", "granted_by": "you" },
+            { "id": 35, "guest_port": 0, "host_port": 20005, "kind": "preview", "state": "closing", "granted_by": "you" },
+            { "id": 36, "guest_port": 41823, "host_port": 41823, "kind": "oneshot_callback", "state": "open", "granted_by": "link" }
+          ],
+          "pregrants": [{ "first": 3000, "last": 3000 }, { "first": 5170, "last": 5180 }]
+        },
+        {
+          "id": "many",
+          "label": "12 listeners",
+          "computer": "dev-box",
+          "listeners": [
+            { "port": 3000, "loopback_only": false },
+            { "port": 3001, "loopback_only": false },
+            { "port": 4173, "loopback_only": false },
+            { "port": 5173, "loopback_only": false },
+            { "port": 5432, "loopback_only": false },
+            { "port": 6379, "loopback_only": true },
+            { "port": 8000, "loopback_only": false },
+            { "port": 8080, "loopback_only": false },
+            { "port": 8787, "loopback_only": true },
+            { "port": 9000, "loopback_only": true },
+            { "port": 9229, "loopback_only": true },
+            { "port": 27017, "loopback_only": false }
+          ],
+          "ports": [
+            { "id": 21, "guest_port": 3000, "host_port": 20001, "kind": "forward", "state": "open", "granted_by": "you" }
+          ],
+          "pregrants": []
+        },
+        {
+          "id": "one",
+          "label": "One listener",
+          "computer": "fix-auth",
+          "listeners": [{ "port": 3000, "loopback_only": false }],
+          "ports": [],
+          "pregrants": []
+        },
+        {
+          "id": "empty",
+          "label": "Empty",
+          "computer": "fix-auth",
+          "listeners": [],
+          "ports": [],
+          "pregrants": []
+        },
+        {
+          "id": "paused",
+          "label": "Paused",
+          "computer": "try-bun",
+          "listeners": [{ "port": 5173, "loopback_only": false }, { "port": 9229, "loopback_only": true }],
+          "ports": [{ "id": 51, "guest_port": 5173, "host_port": 20008, "kind": "forward", "state": "open", "granted_by": "you" }],
+          "pregrants": [{ "first": 5173, "last": 5173 }]
+        },
+        {
+          "id": "stopped",
+          "label": "Stopped",
+          "computer": "scratch",
+          "listeners": [],
+          "ports": [],
+          "pregrants": [{ "first": 3000, "last": 3000 }, { "first": 8000, "last": 8010 }]
+        }
+      ]
+    },
+    {
       "id": "scale-12-peers",
       "name": "Scale · 12 Peers",
       "computerCount": 12,

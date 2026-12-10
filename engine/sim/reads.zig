@@ -236,7 +236,23 @@ pub fn answer(comptime Root: type, root: *const Root, call: *const api.ReadCall,
                         return;
                     }
                 }
-                out.* = .{ .ports = .{ .rows = .{} } };
+                out.* = .{ .ports = .{ .rows = .{}, .listeners = .{}, .grants = .{} } };
+                for (root.listeners.constSlice()) |*row| {
+                    if (filter.computer) |id| {
+                        if (row.computer != id) continue;
+                    }
+                    out.ports.listeners.append(row.*) catch |err| switch (err) {
+                        error.Full => break,
+                    };
+                }
+                for (root.port_grants.constSlice()) |row| {
+                    if (filter.computer) |id| {
+                        if (row.computer != id) continue;
+                    }
+                    out.ports.grants.append(row) catch |err| switch (err) {
+                        error.Full => break,
+                    };
+                }
                 for (root.ports.constSlice()) |*row| {
                     if (filter.computer) |id| {
                         if (row.computer != id) continue;

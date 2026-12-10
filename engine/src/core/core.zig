@@ -70,14 +70,32 @@ pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *
         .out = out,
         .input_seq = try count(state.last_input),
     };
-    switch (in.body) {
-        .register => |r| try register(&ctx, r),
+    const realises = switch (in.body) {
+        .register => |r| blk: {
+            try register(&ctx, r);
+            break :blk false;
+        },
         .request => |*r| try request(p, &ctx, r),
-        .driver => |r| try driverResult(&ctx, r),
-        .observation => |*o| try observation(&ctx, o),
-        .clock => |c| try clock(&ctx, c),
-        .extension_part => |*part| extensionPart(&ctx, part),
-    }
+        .driver => |r| blk: {
+            try driverResult(&ctx, r);
+            break :blk true;
+        },
+        .observation => |*o| blk: {
+            try observation(&ctx, o);
+            break :blk true;
+        },
+        .clock => |c| blk: {
+            try clock(&ctx, c);
+            break :blk true;
+        },
+        .extension_part => |*part| blk: {
+            extensionPart(&ctx, part);
+            break :blk false;
+        },
+    };
+    // Every pre-granted listener with room is opened by level, after whatever the input did
+    // (`Level`): a refused or repeated call changes nothing more.
+    if (realises) try realise(p, &ctx);
     if (out.changed) {
         state.last_input = ctx.input_seq;
         if (out.events != null) state.ring.markEnd();
@@ -88,6 +106,8 @@ pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *
 /// When the core next needs the clock: now, if something is already due, or when the next thing
 /// is: a link's time, an effect's wait before it is asked again, an open one-shot port's time.
 fn deadline(state: *const State) ?u64 {
+    // Listeners left to open for want of events or effects in one input are opened at once.
+    if (state.realise_due) return state.awake_ns;
     var next: ?u64 = null;
     for (state.links.constSlice()) |*link| {
         const due = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
@@ -123,7 +143,7 @@ fn portExpires(p: *const api.PortRow) bool {
     };
     return switch (p.kind) {
         .oneshot_callback => open,
-        .forward => false,
+        .forward, .preview => false,
     };
 }
 
@@ -205,30 +225,32 @@ fn register(ctx: *Ctx, r: input.Register) Error!void {
     ctx.out.answer = .{ .registered = id };
 }
 
-fn request(comptime p: Planted, ctx: *Ctx, r: *const input.Request) Error!void {
+/// Carries out a request, and says whether it was accepted: only then may listeners open after
+/// it.
+fn request(comptime p: Planted, ctx: *Ctx, r: *const input.Request) Error!bool {
     // Where a call comes from is checked first: a call from inside a computer never reads or
     // uses a session of your Mac.
     switch (r.origin) {
         .host => {},
         .computer => {
             ctx.out.answer = .{ .reply = refuse(.not_allowed) };
-            return;
+            return false;
         },
     }
     // A session of another history is not this history's session of the same number.
     if (r.history != ctx.state.history) {
         ctx.out.answer = .{ .reply = refuse(.session_evicted) };
-        return;
+        return false;
     }
     const index = switch (sessions.check(p, ctx.state, r)) {
         .fresh => |i| i,
         .repeat => |reply| {
             ctx.out.answer = .{ .reply = reply };
-            return;
+            return false;
         },
         .refuse => |code| {
             ctx.out.answer = .{ .reply = refuse(code) };
-            return;
+            return false;
         },
     };
     const reply = try execute(ctx, &r.call);
@@ -239,6 +261,10 @@ fn request(comptime p: Planted, ctx: *Ctx, r: *const input.Request) Error!void {
     sessions.record(ctx.state, index, r, reply, ctx.input_seq);
     ctx.out.changed = true;
     ctx.out.answer = .{ .reply = reply };
+    return switch (reply) {
+        .accepted => true,
+        .refused => false,
+    };
 }
 
 fn execute(ctx: *Ctx, call: *const input.Call) Error!api.Reply {
@@ -273,6 +299,8 @@ fn execute(ctx: *Ctx, call: *const input.Call) Error!api.Reply {
         .links_deny => |a| denyLink(ctx, a.link),
         .ports_open => |a| openPort(ctx, a),
         .ports_close => |a| closePort(ctx, a.port),
+        .ports_grant => |a| grantPorts(ctx, a),
+        .ports_revoke => |a| revokePorts(ctx, a),
         .extensions_install => |*a| changeExtension(ctx, a, .install),
         .extensions_enable => |*a| changeExtension(ctx, a, .enable),
         .extensions_disable => |*a| disableExtension(ctx, a),
@@ -285,7 +313,13 @@ fn execute(ctx: *Ctx, call: *const input.Call) Error!api.Reply {
 // ---------------------------------------------------------------------------------------------
 
 fn roomForOperation(ctx: *const Ctx) bool {
-    return !ctx.state.operations.isFull() and !ctx.out.effects.isFull();
+    return roomForOperations(ctx, 1);
+}
+
+/// Whether `n` operations can start in this input: the table holds them, and so do the effects
+/// one input puts out.
+fn roomForOperations(ctx: *const Ctx, n: usize) bool {
+    return ctx.state.operations.len + n <= limits.operations and ctx.out.effects.len + n <= limits.effects_per_input_max;
 }
 
 /// Starts an operation and issues its one effect. The caller checked `roomForOperation`.
@@ -448,7 +482,7 @@ fn stopped(ctx: *Ctx, computer: ids.ComputerId) Error!void {
         .stopped => {},
         .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => try setComputerState(ctx, computer, .stopped),
     }
-    try endRun(ctx, computer);
+    try endRun(ctx, computer, .gone);
     dropHolders(ctx.state, computer);
 }
 
@@ -461,24 +495,36 @@ fn emitEpochs(ctx: *Ctx, c: *const api.ComputerRow) Error!void {
     } });
 }
 
-/// Ends what a computer's run held for programs inside it: its pending links are cancelled and
-/// its open ports closed (`StopCloses`, `RestoreCloses`). A port being opened or closed is left
-/// to its operation, which closes it once it ends, for the computer no longer listens.
-fn endRun(ctx: *Ctx, computer: ids.ComputerId) Error!void {
+/// How a computer's run ends: a stop or a restore was asked, and its helper may still hold its
+/// ports; or the computer is stopped and its helper gone with them.
+const RunEnd = enum { asked, gone };
+
+/// Ends what a computer's run held for programs inside it: its pending links are cancelled.
+/// Once the run is gone, its open ports went with its helper, and its listeners with it; while a
+/// stop or a restore is only asked, its open ports are closed by operations of their own
+/// (`closeRunPorts`, `CloseAtStop`). A port being opened or closed is left to its operation,
+/// which closes it once it ends, for the computer no longer listens.
+fn endRun(ctx: *Ctx, computer: ids.ComputerId, how: RunEnd) Error!void {
     try cancelLinks(ctx, computer);
     const state = ctx.state;
-    var i: usize = 0;
-    while (i < state.ports.len) {
-        const p = &state.ports.items[i];
-        const open = switch (p.state) {
-            .open => true,
-            .opening, .closing => false,
-        };
-        if (p.computer == computer and open) {
-            try removePort(ctx, p.id);
-        } else {
-            i += 1;
-        }
+    switch (how) {
+        .asked => {},
+        .gone => {
+            var i: usize = 0;
+            while (i < state.ports.len) {
+                const p = &state.ports.items[i];
+                const open = switch (p.state) {
+                    .open => true,
+                    .opening, .closing => false,
+                };
+                if (p.computer == computer and open) {
+                    try removePort(ctx, p.id);
+                } else {
+                    i += 1;
+                }
+            }
+            try clearListeners(ctx, computer);
+        },
     }
     // A request held by the helper of the run ended with it: its line waits for the same
     // request sent again.
@@ -753,6 +799,8 @@ fn addComputer(ctx: *Ctx, row: *const api.ComputerRow) Error!void {
 fn launching(ctx: *Ctx, id: ids.ComputerId) Error!void {
     const state = ctx.state;
     const c = rowOf(&state.computers, id);
+    // What an older helper reported is not the next one's.
+    try clearListeners(ctx, id);
     c.helper_gen = markOf(state, id).nextHelperGen() catch |err| switch (err) {
         error.Overflow => return error.CountersExhausted,
     };
@@ -821,14 +869,19 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
         .moves => |m| m,
         .refused => |code| return refuse(code),
     };
-    if (!roomForOperation(ctx)) return refuse(.table_full);
+    // A stop closes each open port of the computer by an operation of its own, started with it.
+    const closes = switch (control_kind) {
+        .stop => openPortsOf(state, id),
+        .start, .pause, .@"resume", .drop => 0,
+    };
+    if (!roomForOperations(ctx, 1 + closes)) return refuse(.table_full);
     const before = c.state;
     c.state = moving.during;
     try emit(ctx, .{ .computer_state = .{ .computer = id, .state = moving.during } });
     var save: ?state_mod.Save = null;
     switch (control_kind) {
         .start => try launching(ctx, id),
-        .stop => try endRun(ctx, id),
+        .stop => try endRun(ctx, id, .asked),
         // A drop takes a checkpoint first, so the computer's last stretch ends at one.
         .drop => save = .{ .checkpoint = try nextId(ids.CheckpointId, &state.next.checkpoint), .taken = false },
         .pause, .@"resume" => {},
@@ -845,6 +898,10 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
             .save = save,
         },
     });
+    switch (control_kind) {
+        .stop => try closeRunPorts(ctx, id),
+        .start, .pause, .@"resume", .drop => {},
+    }
     return accept(.{ .op = op });
 }
 
@@ -2133,12 +2190,13 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
     if (moves.beingMadeOrDropped(c.state) or c.op != null) return refuse(.operation_under_way);
     if (!knownCheckpoint(a.checkpoint, state)) return refuse(.unknown_checkpoint);
     if (!moves.observedAndSettled(c.state)) return refuse(.invalid_state);
-    if (!roomForOperation(ctx)) return refuse(.table_full);
+    // A restore closes each open port of the computer as a stop does.
+    if (!roomForOperations(ctx, 1 + openPortsOf(state, a.computer))) return refuse(.table_full);
     const before = c.state;
     c.state = .restoring;
     try emit(ctx, .{ .computer_state = .{ .computer = a.computer, .state = .restoring } });
     // The run the restore ends holds nothing for programs inside it any more.
-    try endRun(ctx, a.computer);
+    try endRun(ctx, a.computer, .asked);
     // The restore takes a checkpoint of where the computer is first, and swaps its disk only
     // once that is taken (`PreRestoreSaveHolds`).
     const save: state_mod.Save = .{ .checkpoint = try nextId(ids.CheckpointId, &state.next.checkpoint), .taken = false };
@@ -2149,6 +2207,7 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
         .save = save,
         .helper_gen = c.helper_gen,
     } });
+    try closeRunPorts(ctx, a.computer);
     return accept(.{ .op = op });
 }
 
@@ -2318,7 +2377,7 @@ fn servicePortTaken(state: *const State, port: u16) bool {
 }
 
 /// Adds the row of a port being opened. The caller checked the table has room.
-fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, host_port: u16, kind: api.PortKind, expires_awake_ns: u64) Error!effects.OpenPort {
+fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, host_port: u16, kind: api.PortKind, expires_awake_ns: u64, granted_by: api.PortGrantedBy) Error!effects.OpenPort {
     const state = ctx.state;
     const id = try nextId(ids.PortId, &state.next.port);
     const row: api.PortRow = .{
@@ -2329,10 +2388,43 @@ fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, host_port: u16,
         .kind = kind,
         .state = .opening,
         .expires_awake_ns = expires_awake_ns,
+        .granted_by = granted_by,
     };
     state.ports.appendAssumeCapacity(row);
     try emit(ctx, .{ .port_opening = row });
-    return .{ .port = id, .computer = computer, .guest_port = guest_port, .host_port = row.host_port, .kind = kind };
+    return .{ .port = id, .computer = computer, .guest_port = guest_port, .host_port = row.host_port, .kind = kind, .helper_gen = rowOf(&state.computers, computer).helper_gen };
+}
+
+/// The first port the engine gives that no row holds and no computer is granted as a service,
+/// nor has a grant or a revoke of under way, from `State.host_port_from` on and around: a forward
+/// there would take the port the boundary dials for that service. There is one whenever the
+/// table has room, for no more rows and services than the given ports hold.
+fn freeHostPort(state: *const State) ?u16 {
+    // The given ports end below 49152 (`limits.zig`).
+    var k: u16 = 0;
+    while (k < limits.host_ports) : (k += 1) {
+        const port = limits.host_port_first + (state.host_port_from + k) % limits.host_ports;
+        if (!hostPortTaken(state, port) and !servicePortTaken(state, port)) return port;
+    }
+    return null;
+}
+
+/// After your Mac refused `host_port` as busy, the search for a free port starts just past it,
+/// so the next port given is another while one is free.
+fn passBusyHostPort(ctx: *Ctx, host_port: u16) void {
+    const state = ctx.state;
+    if (host_port < limits.host_port_first or host_port - limits.host_port_first >= limits.host_ports) return;
+    const from: u16 = (host_port - limits.host_port_first + 1) % limits.host_ports;
+    if (state.host_port_from == from) return;
+    state.host_port_from = from;
+    ctx.out.changed = true;
+}
+
+/// Whether a port of `computer` can be added: the table, the computer's share and the operations
+/// have room for it and the operation that opens it.
+fn roomForPort(ctx: *const Ctx, computer: ids.ComputerId) bool {
+    const state = ctx.state;
+    return !state.ports.isFull() and countOf(&state.ports, computer) < limits.ports_per_computer and roomForOperation(ctx);
 }
 
 fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
@@ -2359,7 +2451,7 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
         // The port is bound first; the link stays pending, and is approved and opened only once
         // the port is (`BindFirst`). The port's time is the link's.
         const due = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
-        const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due);
+        const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due, .link);
         const op = try startOperation(ctx, .{ .bind_callback = .{
             .link = open,
             .port = port,
@@ -2395,15 +2487,28 @@ fn denyLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     return accept(.{ .link_denied = id });
 }
 
+/// You open a port of the computer to your Mac (`ports-reached-from-your-mac`): a forward to one
+/// of its ports, or its preview proxy. Nothing needs to listen there: a port with nothing
+/// listening refuses connections. The port of your Mac is the lowest the engine gives that is
+/// free.
 fn openPort(ctx: *Ctx, a: api.PortOpen) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
     const c = &state.computers.items[i];
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
-    // Manual port opening waits for `ports-reached-from-your-mac` after MVP; one-shot sign-in
-    // callback ports open automatically on `links.approve` (`BindFirst`, B13).
-    _ = a.kind;
-    return refuse(.not_supported_in_mvp);
+    switch (a.kind) {
+        // A sign-in's callback port opens only with the link you approve (`BindFirst`).
+        .oneshot_callback => return refuse(.not_allowed),
+        .forward, .preview => {},
+    }
+    if (!moves.listens(c.state)) return refuse(.invalid_state);
+    // A computer forwards each of its ports once, and has one preview.
+    if (portBusy(state, a.computer, a.guest_port)) return refuse(.port_busy);
+    if (!roomForPort(ctx, a.computer)) return refuse(.table_full);
+    const host_port = freeHostPort(state) orelse return refuse(.table_full);
+    const port = try addPort(ctx, a.computer, a.guest_port, host_port, a.kind, 0, .you);
+    const op = try startOperation(ctx, .{ .open_port = .{ .port = port, .port_finished = false, .helper_gen = port.helper_gen } });
+    return accept(.{ .port = .{ .op = op, .port = port.port, .host_port = host_port } });
 }
 
 fn closePort(ctx: *Ctx, id: ids.PortId) Error!api.Reply {
@@ -2416,11 +2521,262 @@ fn closePort(ctx: *Ctx, id: ids.PortId) Error!api.Reply {
         .opening, .closing => return refuse(.operation_under_way),
     }
     if (!roomForOperation(ctx)) return refuse(.table_full);
-    p.state = .closing;
-    const computer = p.computer;
-    try emit(ctx, .{ .port_state = .{ .port = id, .state = .closing, .computer = computer } });
-    const op = try startOperation(ctx, .{ .close_port = .{ .port = id, .computer = computer, .port_finished = false, .helper_gen = rowOf(&state.computers, computer).helper_gen } });
-    return accept(.{ .op = op });
+    // You closed it: no pre-grant opens its port again until you grant it again.
+    switch (p.kind) {
+        .forward => try passListener(ctx, p.computer, p.guest_port),
+        .oneshot_callback, .preview => {},
+    }
+    try startClose(ctx, id, false);
+    return accept(.{ .op = state.operations.items[state.operations.len - 1].id });
+}
+
+/// Turns the open port `id` closing, with the operation that closes it. `must`: a close you did
+/// not ask for, which holds (`MustClose`). The caller checked there is room.
+fn startClose(ctx: *Ctx, id: ids.PortId, must: bool) Error!void {
+    const state = ctx.state;
+    const row = rowOf(&state.ports, id);
+    const computer = row.computer;
+    try setPortState(ctx, id, .closing);
+    _ = try startOperation(ctx, .{ .close_port = .{
+        .port = id,
+        .computer = computer,
+        .port_finished = false,
+        .helper_gen = rowOf(&state.computers, computer).helper_gen,
+        .must = must,
+    } });
+}
+
+/// How many of `computer`'s ports are open.
+fn openPortsOf(state: *const State, computer: ids.ComputerId) usize {
+    var n: usize = 0;
+    for (state.ports.constSlice()) |*p| {
+        if (p.computer != computer) continue;
+        switch (p.state) {
+            .open => n += 1,
+            .opening, .closing => {},
+        }
+    }
+    return n;
+}
+
+/// A stop or a restore asked of `computer`: each of its open ports is closed by an operation of
+/// its own, asked of the helper it runs under, and asked again while that helper may hold it
+/// (`CloseAtStop`). The caller checked there is room for them.
+fn closeRunPorts(ctx: *Ctx, computer: ids.ComputerId) Error!void {
+    const state = ctx.state;
+    var i: usize = 0;
+    while (i < state.ports.len) : (i += 1) {
+        const p = &state.ports.items[i];
+        if (p.computer != computer) continue;
+        switch (p.state) {
+            .open => try startClose(ctx, p.id, true),
+            .opening, .closing => {},
+        }
+    }
+}
+
+/// Whether one of `computer`'s pre-grants covers its port `port`.
+fn covered(state: *const State, computer: ids.ComputerId, port: u16) bool {
+    for (state.port_grants.constSlice()) |g| {
+        if (g.computer == computer and g.first <= port and port <= g.last) return true;
+    }
+    return false;
+}
+
+/// Whether port row `p` is still wanted: one you or a link granted, or one a pre-grant still
+/// covers.
+fn portWanted(state: *const State, p: *const api.PortRow) bool {
+    return switch (p.granted_by) {
+        .link, .you => true,
+        .pre_grant => covered(state, p.computer, p.guest_port),
+    };
+}
+
+/// You pre-grant ports `first` to `last` of a computer: each the computer listens on, now or
+/// later, is opened to your Mac without a click. A grant made again clears what passed over a
+/// listener it covers.
+fn grantPorts(ctx: *Ctx, a: api.PortRange) Error!api.Reply {
+    const state = ctx.state;
+    const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
+    if (moves.beingMadeOrDropped(state.computers.items[i].state)) return refuse(.operation_under_way);
+    for (state.port_grants.constSlice()) |g| {
+        if (g.computer == a.computer and g.first <= a.last and a.first <= g.last) return refuse(.port_grant_overlaps);
+    }
+    if (state.port_grants.isFull() or countOf(&state.port_grants, a.computer) >= limits.port_grants_per_computer) return refuse(.table_full);
+    state.port_grants.appendAssumeCapacity(a);
+    try emit(ctx, .{ .port_granted = a });
+    var cleared = false;
+    for (state.listeners.slice()) |*l| {
+        if (l.computer != a.computer or !l.passed or l.port < a.first or l.port > a.last) continue;
+        l.passed = false;
+        cleared = true;
+    }
+    if (cleared) try retellListeners(ctx, a.computer);
+    return accept(.{ .ports_granted = a });
+}
+
+/// You revoke a pre-grant, named exactly. Each open port it opened that no other pre-grant
+/// covers closes, by a close that holds; one still opening closes once its open ends.
+fn revokePorts(ctx: *Ctx, a: api.PortRange) Error!api.Reply {
+    const state = ctx.state;
+    const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
+    if (moves.beingMadeOrDropped(state.computers.items[i].state)) return refuse(.operation_under_way);
+    const at = grantIndex(state, a) orelse return refuse(.unknown_port_grant);
+    const grant = state.port_grants.items[at];
+    // The ports it alone covers once it is gone.
+    var closes: usize = 0;
+    for (state.ports.constSlice()) |*p| {
+        if (revokeCloses(state, &grant, p, at)) closes += 1;
+    }
+    if (!roomForOperations(ctx, closes)) return refuse(.table_full);
+    var marked: [limits.ports_per_computer]ids.PortId = undefined;
+    var n: usize = 0;
+    for (state.ports.constSlice()) |*p| {
+        if (!revokeCloses(state, &grant, p, at)) continue;
+        marked[n] = p.id;
+        n += 1;
+    }
+    state.port_grants.orderedRemove(at);
+    try emit(ctx, .{ .port_revoked = a });
+    for (marked[0..n]) |id| try startClose(ctx, id, true);
+    return accept(.{ .ports_revoked = a });
+}
+
+fn grantIndex(state: *const State, a: api.PortRange) ?usize {
+    for (state.port_grants.constSlice(), 0..) |g, i| {
+        if (g.computer == a.computer and g.first == a.first and g.last == a.last) return i;
+    }
+    return null;
+}
+
+/// Whether revoking the pre-grant at `at`, `grant`, closes port row `p`: an open one it opened
+/// that no other pre-grant of the computer covers.
+fn revokeCloses(state: *const State, grant: *const api.PortRange, p: *const api.PortRow, at: usize) bool {
+    if (p.computer != grant.computer or p.guest_port < grant.first or p.guest_port > grant.last) return false;
+    switch (p.granted_by) {
+        .pre_grant => {},
+        .link, .you => return false,
+    }
+    switch (p.state) {
+        .open => {},
+        .opening, .closing => return false,
+    }
+    for (state.port_grants.constSlice(), 0..) |g, k| {
+        if (k == at or g.computer != p.computer) continue;
+        if (g.first <= p.guest_port and p.guest_port <= g.last) return false;
+    }
+    return true;
+}
+
+/// Tells `computer`'s listeners again, whole: its rows move after every other computer's, as
+/// every client moves them.
+fn retellListeners(ctx: *Ctx, computer: ids.ComputerId) Error!void {
+    const state = ctx.state;
+    var set: api.ListenerSet = .{ .computer = computer, .rows = .{} };
+    var i: usize = 0;
+    while (i < state.listeners.len) {
+        const l = state.listeners.items[i];
+        if (l.computer == computer) {
+            set.rows.appendAssumeCapacity(.{ .port = l.port, .loopback_only = l.loopback_only, .passed = l.passed });
+            state.listeners.orderedRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+    for (set.rows.constSlice()) |*l| state.listeners.appendAssumeCapacity(.{ .computer = computer, .port = l.port, .loopback_only = l.loopback_only, .passed = l.passed });
+    try emit(ctx, .{ .listeners_changed = set });
+}
+
+/// `computer`'s listener on `port`, when it has one, is passed over: no pre-grant opens it again
+/// until you grant it again, or the computer stops listening there.
+fn passListener(ctx: *Ctx, computer: ids.ComputerId, port: u16) Error!void {
+    for (ctx.state.listeners.slice()) |*l| {
+        if (l.computer != computer or l.port != port) continue;
+        if (l.passed) return;
+        l.passed = true;
+        return retellListeners(ctx, computer);
+    }
+}
+
+/// `computer` holds no listener any more: its run is gone, or its helper is another.
+fn clearListeners(ctx: *Ctx, computer: ids.ComputerId) Error!void {
+    if (countOf(&ctx.state.listeners, computer) == 0) return;
+    removeWhere(&ctx.state.listeners, computer);
+    try emit(ctx, .{ .listeners_changed = .{ .computer = computer, .rows = .{} } });
+}
+
+/// A computer's helper reported the ports it listens on. Taken only from the computer's current
+/// helper while its run may go on, starting included (`KeepReports`); a port still reported
+/// keeps whether it was passed over. A report holds at most the computer's share, which the
+/// table holds whatever the other computers hold (`limits.zig`). Nothing opens from the report
+/// itself.
+fn listenersSeen(ctx: *Ctx, l: *const input.ListenersSeen) Error!void {
+    const state = ctx.state;
+    if (!helperIs(state, l.computer, l.helper_gen) or !mayRun(state, l.computer)) return;
+    var set: api.ListenerSet = .{ .computer = l.computer, .rows = .{} };
+    for (l.listeners.constSlice()) |seen| {
+        var passed = false;
+        for (state.listeners.constSlice()) |*was| {
+            if (was.computer == l.computer and was.port == seen.port) passed = was.passed;
+        }
+        set.rows.appendAssumeCapacity(.{ .port = seen.port, .loopback_only = seen.loopback_only, .passed = passed });
+    }
+    // The same set told again changes nothing.
+    var same = countOf(&state.listeners, l.computer) == set.rows.len;
+    if (same) {
+        var k: usize = 0;
+        for (state.listeners.constSlice()) |*was| {
+            if (was.computer != l.computer) continue;
+            const now = set.rows.items[k];
+            if (was.port != now.port or was.loopback_only != now.loopback_only or was.passed != now.passed) same = false;
+            k += 1;
+        }
+    }
+    if (same) return;
+    removeWhere(&state.listeners, l.computer);
+    for (set.rows.constSlice()) |*r| state.listeners.appendAssumeCapacity(.{ .computer = l.computer, .port = r.port, .loopback_only = r.loopback_only, .passed = r.passed });
+    try emit(ctx, .{ .listeners_changed = set });
+}
+
+/// The events one input put out so far.
+fn eventsSoFar(ctx: *const Ctx) u64 {
+    const range = ctx.out.events orelse return 0;
+    return range.last - range.first + 1;
+}
+
+/// Opens every pre-granted listener of a computer that listens that is not passed over and
+/// whose port has no row, lowest port first, while the tables have room (`Realise`): the only
+/// way a report opens a port, and only through a pre-grant of yours
+/// (`grant-needs-a-fact-or-you`). What one input's events and effects cannot hold is opened by
+/// the next, at once (`State.realise_due`).
+fn realise(comptime p: Planted, ctx: *Ctx) Error!void {
+    const state = ctx.state;
+    var due = false;
+    var li: usize = 0;
+    scan: while (li < state.listeners.len) : (li += 1) {
+        const l = state.listeners.items[li];
+        if (l.passed) continue;
+        const c = rowOf(&state.computers, l.computer);
+        if (!moves.listens(c.state)) continue;
+        const grants = switch (p) {
+            // Planted for the simulator: a report alone opens a port.
+            .realise_uncovered => true,
+            .none, .repeat_runs_again, .content_differs_ignored, .ring_skips_seq_check, .history_not_checked, .replay_drops_last_slot => covered(state, l.computer, l.port),
+        };
+        if (!grants or portBusy(state, l.computer, l.port)) continue;
+        if (state.ports.isFull() or state.operations.isFull() or countOf(&state.ports, l.computer) >= limits.ports_per_computer) continue;
+        if (ctx.out.effects.isFull() or eventsSoFar(ctx) + limits.realised_events > limits.events_per_input_max) {
+            due = true;
+            break :scan;
+        }
+        const host_port = freeHostPort(state) orelse continue;
+        const port = try addPort(ctx, l.computer, l.port, host_port, .forward, 0, .pre_grant);
+        _ = try startOperation(ctx, .{ .open_port = .{ .port = port, .port_finished = false, .helper_gen = port.helper_gen } });
+    }
+    if (state.realise_due != due) {
+        state.realise_due = due;
+        ctx.out.changed = true;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2440,6 +2796,24 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
     if (operationOfEffect(state, r.effect)) |i| {
         // A result for another operation than the one under way changes nothing.
         if (state.operations.items[i].id != r.op) return;
+        // A port of your Mac refused as busy is held by another program: the next port given
+        // is another.
+        switch (r.outcome) {
+            .failed => |f| switch (f) {
+                .port_busy => switch (state.operations.items[i].work) {
+                    .open_port => |*w| switch (w.port.kind) {
+                        .forward, .preview => passBusyHostPort(ctx, w.port.host_port),
+                        .oneshot_callback => {},
+                    },
+                    .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => {},
+                    .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .close_port => {},
+                    .import_files, .grant_service, .revoke_service => {},
+                },
+                .failed, .disk_too_small, .unknown_checkpoint => {},
+                .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => {},
+            },
+            .ok, .gave_up => {},
+        }
         // An effect waiting to be asked again is not out with its driver: an answer to it is to
         // an engine that handed it out before it started again, and is taken all the same.
         const outcome: moves.Outcome = switch (r.outcome) {
@@ -2594,7 +2968,7 @@ fn endExited(ctx: *Ctx, computer: ids.ComputerId) Error!void {
     if (!ctx.exited) return;
     switch (rowOf(&ctx.state.computers, computer).state) {
         .stopped => {
-            try endRun(ctx, computer);
+            try endRun(ctx, computer, .gone);
             dropHolders(ctx.state, computer);
         },
         .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
@@ -2660,12 +3034,15 @@ fn retried(state: *const State, op: *const Operation, outcome: moves.Outcome) bo
         },
         .detach_secret => |w| if (!mayRun(state, w.change.computer)) return false,
         .delete_secret => {},
-        // A close while a stop or a restore holds the computer, whose helper may outlive it: the
-        // port is still there should the helper stay.
+        // A close is asked again while its helper may hold the port, unless you asked it of a
+        // port still wanted while the computer listens: that port stays open (`MustClose`). One
+        // of a pre-granted port no pre-grant covers any more holds, whoever asked it.
         .close_port => |*w| {
             if (w.port_finished) return false;
+            if (!helperMayHold(state, w.computer, w.helper_gen)) return false;
             const c = state.computers.items[state_mod.indexOf(&state.computers, w.computer) orelse return false];
-            if (c.helper_gen != w.helper_gen or moves.listens(c.state) or !mayRun(state, w.computer)) return false;
+            const row = state.ports.items[state_mod.indexOf(&state.ports, w.port) orelse return false];
+            if (moves.listens(c.state) and !w.must and portWanted(state, &row)) return false;
         },
         // `RetryBind`: another program may hold the port for a while; it is tried again while the
         // link waits for it, its time has not passed and the run that asked goes on.
@@ -2798,8 +3175,11 @@ fn removeComputer(ctx: *Ctx, id: ids.ComputerId) Error!void {
     removeWhere(&state.rules, id);
     removeWhere(&state.ask_lines, id);
     removeWhere(&state.ask_times, id);
-    // Its extensions' rows go with it, as its rules do.
+    // Its extensions' rows go with it, as its rules do, and so do its listeners and the ports
+    // you pre-granted on it.
     removeWhere(&state.extensions, id);
+    removeWhere(&state.listeners, id);
+    removeWhere(&state.port_grants, id);
     dropHolders(state, id);
     try emit(ctx, .{ .computer_dropped = .{ .computer = id } });
 }
@@ -2896,7 +3276,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                     switch (s) {
                         .stopped => {
                             dropHolders(state, w.computer);
-                            try endRun(ctx, w.computer);
+                            try endRun(ctx, w.computer, .gone);
                         },
                         .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
                     }
@@ -2938,11 +3318,13 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 .running, .paused, .not_observed => holdAttached(state, w.computer),
                 .stopped => {
                     dropHolders(state, w.computer);
-                    try endRun(ctx, w.computer);
+                    try endRun(ctx, w.computer, .gone);
                 },
                 .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring => {},
             }
             if (swapped) {
+                // What the helper the swap replaced reported is not the new one's.
+                try clearListeners(ctx, w.computer);
                 const c = rowOf(&state.computers, w.computer);
                 c.helper_gen = w.helper_gen;
                 try emitEpochs(ctx, c);
@@ -3164,12 +3546,19 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         .open_port => |*w| {
             const c = rowOf(&state.computers, w.port.computer);
             const same_run = c.helper_gen == w.helper_gen and moves.listens(c.state);
+            const wanted = portWanted(state, rowOf(&state.ports, w.port.port));
             switch (outcome) {
-                .done => if (same_run and !w.port_finished) {
+                .done => if (same_run and wanted and !w.port_finished) {
                     try setPortState(ctx, w.port.port, .open);
                     return null;
                 },
                 .failed, .gave_up => {},
+            }
+            // An open asked in this run that ended without the port open passes its listener
+            // over: no pre-grant asks it again in this run.
+            switch (w.port.kind) {
+                .forward => if (same_run) try passListener(ctx, w.port.computer, w.port.guest_port),
+                .oneshot_callback, .preview => {},
             }
             return try portUnwanted(ctx, w.port.port, w.helper_gen, w.port_finished, outcome);
         },
@@ -3207,7 +3596,8 @@ fn portUnwanted(ctx: *Ctx, port: ids.PortId, helper_gen: u32, port_finished: boo
     const c = rowOf(&state.computers, computer);
     if (bound and !port_finished and c.helper_gen == helper_gen and mayRun(state, computer)) {
         try setPortState(ctx, port, .closing);
-        return .{ .close_port = .{ .port = port, .computer = computer, .port_finished = false, .helper_gen = helper_gen } };
+        // Nobody asked for this close: it holds.
+        return .{ .close_port = .{ .port = port, .computer = computer, .port_finished = false, .helper_gen = helper_gen, .must = true } };
     }
     try removePort(ctx, port);
     return null;
@@ -3258,7 +3648,7 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             const p = &state.ports.items[index];
             switch (p.kind) {
                 .oneshot_callback => {},
-                .forward => return,
+                .forward, .preview => return,
             }
             switch (p.state) {
                 .open => try removePort(ctx, ref.port),
@@ -3325,6 +3715,7 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             // A hold of a line already closed, or of a computer dropped, changes nothing.
         },
         .helper_listening => |*l| try helperListening(ctx, l),
+        .listeners_seen => |*l| try listenersSeen(ctx, l),
     }
 }
 
@@ -3334,6 +3725,9 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
 fn helperListening(ctx: *Ctx, l: *const input.HelperListening) Error!void {
     const state = ctx.state;
     if (!helperIs(state, l.computer, l.helper_gen)) return;
+    // A computer being made or dropped takes no operation but the one that makes or drops it: an
+    // answer of its lines goes nowhere.
+    if (moves.beingMadeOrDropped(rowOf(&state.computers, l.computer).state)) return;
     for (state.operations.slice()) |*op| switch (op.work) {
         .answer_ask => |*w| if (w.computer == l.computer) {
             const was = w.retry;
@@ -3436,7 +3830,7 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
     var o: usize = 0;
     var ended_now: usize = 0;
     while (o < state.operations.len) {
-        if (ctx.out.effects.isFull()) break;
+        if (ctx.out.effects.len >= limits.tick_effects_max) break;
         const op = &state.operations.items[o];
         const wait = op.waitingUntil() orelse {
             o += 1;
@@ -3478,13 +3872,11 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
         o += 1;
     }
     var p: usize = 0;
-    while (p < state.ports.len and roomForOperation(ctx)) : (p += 1) {
+    while (p < state.ports.len and roomForOperation(ctx) and ctx.out.effects.len < limits.tick_effects_max) : (p += 1) {
         const port = &state.ports.items[p];
         if (!portExpires(port) or port.expires_awake_ns > state.awake_ns) continue;
-        const id = port.id;
-        const computer = port.computer;
-        try setPortState(ctx, id, .closing);
-        _ = try startOperation(ctx, .{ .close_port = .{ .port = id, .computer = computer, .port_finished = false, .helper_gen = rowOf(&state.computers, computer).helper_gen } });
+        // Its time passed: nobody asked for this close, and it holds.
+        try startClose(ctx, port.id, true);
     }
 }
 

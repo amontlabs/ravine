@@ -25,7 +25,7 @@ fn replyKind(r: control.Reply) ?Want {
             .failed => .failed,
             .frame_too_long => null,
         },
-        .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended => null,
+        .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => null,
     };
 }
 
@@ -59,6 +59,18 @@ pub fn policyEpoch(path: []const u8) !u64 {
     try cl.send(.status);
     return switch (try cl.next()) {
         .status => |s| s.policy_epoch,
+        else => error.UnexpectedReply,
+    };
+}
+
+/// The generation the helper's `status` says it is.
+pub fn generation(path: []const u8) !u64 {
+    var cl: control.Client = undefined;
+    try cl.open(path, sys.geteuid(), 5000);
+    defer cl.close();
+    try cl.send(.status);
+    return switch (try cl.next()) {
+        .status => |s| s.generation,
         else => error.UnexpectedReply,
     };
 }
@@ -108,6 +120,15 @@ pub fn probe(path: []const u8) !void {
     try expectAnswer(path, .{ .open_port = .{ .port_id = 42, .link_url = "not a link" } }, .refused);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 41 } }, .ok);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 41 } }, .ok);
+    // A forward or a preview out of its bounds; one of another generation, and one of an id
+    // closed before, which no helper binds (`GenFence`, `Tombstone`). None of them binds a port.
+    try expectAnswer(path, .{ .open_forward = .{ .port_id = 0, .guest_port = 3000, .host_port = 49152, .helper_gen = 1 } }, .bad_command);
+    try expectAnswer(path, .{ .open_preview = .{ .port_id = 44, .host_port = 0, .helper_gen = 1 } }, .bad_command);
+    const gen = try generation(path);
+    try expectAnswer(path, .{ .open_forward = .{ .port_id = 45, .guest_port = 3000, .host_port = 49152, .helper_gen = gen + 1 } }, .refused);
+    try expectAnswer(path, .{ .close_port = .{ .port_id = 46 } }, .ok);
+    try expectAnswer(path, .{ .open_forward = .{ .port_id = 46, .guest_port = 3000, .host_port = 49152, .helper_gen = gen } }, .refused);
+    try expectAnswer(path, .{ .open_preview = .{ .port_id = 46, .host_port = 49152, .helper_gen = gen } }, .refused);
     // A fork of a checkpoint never taken forks nothing.
     try expectAnswer(path, .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/c-00000000000f0e09" } }, .refused);
 }

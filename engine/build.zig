@@ -240,7 +240,7 @@ pub fn build(b: *std.Build) void {
     // The simulator of the core, over a range of seeds, with the limits of the build or `tiny`.
     const seed = b.option(u64, "seed", "First seed of the simulator (default 1)") orelse 1;
     const seeds = b.option(u64, "seeds", "Number of seeds the simulator runs (default 48)") orelse 48;
-    const steps = b.option(u64, "steps", "Steps of each simulated history (default 20000)") orelse 20000;
+    const steps = b.option(u64, "steps", "Steps of each simulated history (default 24000)") orelse 24000;
     const sim_args = [_][]const u8{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{seeds}), b.fmt("{d}", .{steps}) };
     const sim_exe = b.addExecutable(.{ .name = "sim", .root_module = moduleOf(made, "sim") });
     const run_sim = b.addRunArtifact(sim_exe);
@@ -385,8 +385,9 @@ fn makeModules(
         if (m.header) mod.addImport("ravine_client_h", header);
         if (m.native) linkBoundary(b, mod, target, native, false);
         if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
-        // The acceptance runner reads the guest's forwarder of the Mac's services from the same
-        // script, to put it on a computer whose base disk was prepared before it.
+        // The acceptance runner reads the guest's forwarder of the Mac's services and installs the
+        // guest's port agent from the same script, to put them on a computer whose base disk was
+        // prepared before them.
         if (std.mem.eql(u8, m.name, "drivers") or std.mem.eql(u8, m.name, "acceptance")) {
             mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });
         }

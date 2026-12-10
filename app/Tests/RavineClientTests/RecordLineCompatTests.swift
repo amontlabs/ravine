@@ -38,7 +38,7 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
     /// Records keep their own version, 1, whatever the protocol's (`old-records-stay-readable`).
     @Test func recordsKeepTheirOwnVersion() {
         #expect(RecordLine.formatVersion == 1)
-        #expect(RavineJSON.version == 8)
+        #expect(RavineJSON.version == 9)
     }
 
     @Test func theFrozenFirstVersionStillReads() throws {
@@ -137,7 +137,7 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
             #expect(throws: RavineError.self, "\(parent)") { try line.engineEvent() }
         }
         let live = #"{"seq":3,"ends_input":true,"event":{"kind":"computer_added","data":{"computer":4,"name":"old","state":"setting_up","network_mode":"open","parent_checkpoint":11,"op":null}}}"#
-        #expect(throws: RavineError.self) { try FollowResult.decodeEvents(Data(#"{"v":8,"events":[\#(live)]}"#.utf8)) }
+        #expect(throws: RavineError.self) { try FollowResult.decodeEvents(Data(#"{"v":9,"events":[\#(live)]}"#.utf8)) }
     }
 
     @Test func onlyAnEventsOwnKindFieldIsRenamedBack() throws {
@@ -149,7 +149,9 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         let opening = try RecordLine.decode(line: Self.line(
             source: #"{"engine_event":3,"history":"\#(Self.history)"}"#, kind: "port_opening",
             fields: #","operation_kind":"stop","id":7,"computer_id":2,"guest_port":1,"host_port":2,"port_kind":"oneshot_callback","state":"open""#))
-        #expect(try opening.engineEvent() == .portOpening(PortRow(id: 7, computer: 2, guestPort: 1, hostPort: 2, kind: .oneshotCallback, state: .open)))
+        // A line written before ports named what opened them reads a callback as opened by its link.
+        #expect(try opening.engineEvent() == .portOpening(PortRow(
+            id: 7, computer: 2, guestPort: 1, hostPort: 2, kind: .oneshotCallback, state: .open, grantedBy: .link)))
         // A line naming its kind only by the other's field does not decode as the event.
         let wrong = try RecordLine.decode(line: Self.line(
             source: #"{"engine_event":3,"history":"\#(Self.history)"}"#, kind: "operation_started",
@@ -261,12 +263,12 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
             }
         }
         do {
-            _ = try RavineJSON.decode(SecretAcceptedDetails.self, from: Data(#"{"v":8,"\#(secretish)":{"x":[1,"#.utf8))
+            _ = try RavineJSON.decode(SecretAcceptedDetails.self, from: Data(#"{"v":9,"\#(secretish)":{"x":[1,"#.utf8))
         } catch {
             #expect(!"\(error)".contains(secretish))
         }
         do {
-            _ = try ExportOutput.decode(Data(#"{"v":8,"kind":"\#(secretish)","data":"p"}"#.utf8), wroteToPath: true)
+            _ = try ExportOutput.decode(Data(#"{"v":9,"kind":"\#(secretish)","data":"p"}"#.utf8), wroteToPath: true)
         } catch {
             #expect(!"\(error)".contains(secretish))
         }

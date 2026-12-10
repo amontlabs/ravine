@@ -198,7 +198,7 @@ pub const Coverage = struct {
                                     cov.fault(.table_full);
                                 },
                                 .operation_under_way => if (laws.speaksOf(.import_holds_its_computer, t) and laws.requestOf(t) != null) cov.met(.refused_while_importing),
-                                .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken => {},
+                                .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .port_grant_overlaps, .unknown_port_grant => {},
                                 .content_differs, .source_full, .record_behind, .outcome_unknown, .not_allowed => {},
                                 .disk_too_small, .unknown_computer, .invalid_state => {},
                                 .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret => {},
@@ -304,7 +304,7 @@ pub const Coverage = struct {
                         }
                     },
                     .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed => {},
-                    .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => {},
+                    .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => {},
                 }
             }
         }
@@ -476,8 +476,7 @@ pub fn bucketAt(cov: *Coverage, family: Family, i: usize) ?Bucket {
             if (i >= kinds.len * hows.len) return null;
             const kind = kinds[i / hows.len];
             const how = hows[i % hows.len];
-            // Manual `ports.open` is refused with `not_supported_in_mvp` in MVP (B13).
-            return .{ .family = family, .name = .of("{s} {s}", .{ @tagName(kind), @tagName(how) }), .hits = cov.calls.getPtr(kind).getPtr(how), .tracked = !(kind == .ports_open and how == .accepted) };
+            return .{ .family = family, .name = .of("{s} {s}", .{ @tagName(kind), @tagName(how) }), .hits = cov.calls.getPtr(kind).getPtr(how), .tracked = true };
         },
         .accepted => {
             const tags = std.enums.values(std.meta.Tag(api.Accepted));
