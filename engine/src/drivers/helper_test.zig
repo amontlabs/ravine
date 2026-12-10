@@ -1381,6 +1381,72 @@ test "an import has a thread of its own: a hung one holds no worker, is the same
     b.driver.driver().attach(b.sink);
 }
 
+/// A fake ssh that records each try in `tries` and answers like a computer whose sshd does not
+/// listen: it ends at once, failed.
+fn refusedSsh(b: *Bench, script_buf: *sys.PathBuf) ![:0]const u8 {
+    const script = try b.tmp.sub(script_buf, "refused-ssh");
+    var text_buf: [512]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho try >> {s}/tries\nexit 255\n", .{b.tmp.path()});
+    try sys.writeFileAtomic(b.tmp.path(), "refused-ssh", text);
+    try sys.chmod(script, 0o700);
+    return script;
+}
+
+fn countTries(b: *Bench) !usize {
+    var path_buf: sys.PathBuf = undefined;
+    const path = try b.tmp.sub(&path_buf, "tries");
+    if (!exists(path)) return 0;
+    const text = try readAll(path);
+    defer testing.allocator.free(text);
+    return std.mem.count(u8, text, "try\n");
+}
+
+test "an import waits for sshd only up to its bound: past it the import goes on, ends failed, and the teardown ends the wait at once" {
+    var b: Bench = undefined;
+    try b.make(.{ .workers = 1 });
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .running;
+    var src_buf: sys.PathBuf = undefined;
+    const src = try importSource(&b, &src_buf);
+    var script_buf: sys.PathBuf = undefined;
+    const script = try refusedSsh(&b, &script_buf);
+    var dir_buf: sys.PathBuf = undefined;
+    b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
+    b.driver.config.import_excludes_home = .none;
+
+    // sshd never answers: the wait tries again each second, then ends by itself at its bound.
+    const bound_ms: u32 = 2_500;
+    b.driver.config.import_ssh_wait_ms = bound_ms;
+    const row = rowOf(try importOf(src));
+    const started = try sys.tryAwakeNs();
+    b.driver.driver().issue(&row, b.sink);
+    const result = try resultOf(b.sink, &row);
+    const took_ms = (try sys.tryAwakeNs() - started) / std.time.ns_per_ms;
+    try testing.expectEqual(Outcome{ .failed = .failed }, result.outcome);
+    // It waited the bound out, and not much longer.
+    try testing.expect(took_ms >= bound_ms);
+    try testing.expect(took_ms < bound_ms + 10_000);
+    // The wait made several tries, and the import's own session met the same refusal after them.
+    try testing.expect(try countTries(&b) >= 3);
+
+    // With a bound that would not end the test, letting the driver go ends the wait between two
+    // tries: no result is answered, and the engine issues the import again when it starts.
+    b.driver.config.import_ssh_wait_ms = 600_000;
+    const again = rowOf(try importOf(src));
+    b.driver.driver().issue(&again, b.sink);
+    const seen = try countTries(&b);
+    var waited: u32 = 0;
+    while (try countTries(&b) <= seen and waited < 10_000) : (waited += 5) sys.sleepMs(5);
+    try testing.expect(try countTries(&b) > seen);
+    const before = try sys.tryAwakeNs();
+    b.driver.driver().attach(null);
+    const after = try sys.tryAwakeNs();
+    try testing.expect(after - before < 5 * std.time.ns_per_s);
+    try testing.expect(b.sink.take() == null);
+    b.driver.driver().attach(b.sink);
+}
+
 test "an import's result carries what the Mac sent: done, a commit whose session was lost given up, and a source that does not read failed with nothing sent" {
     var b: Bench = undefined;
     try b.make(.{});
