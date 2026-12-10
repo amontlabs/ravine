@@ -26,7 +26,6 @@ run = ["tools/ci/check.sh", "deps"]
 [[check.steps]]
 name = "typecheck"
 run = ["tools/ci/check.sh", "typecheck"]
-compile = true
 
 [[check.steps]]
 name = "test-suites"

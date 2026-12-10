@@ -3,6 +3,17 @@ One session works on one entry of the plan, a decision or a feature, from discus
 
 Start with `git pull` and `plan`, then `plan show <id>` for the entry at hand: it prints the entry, what it links to and what binds it.
 
+Governance and routing:
+- Never write `verdict` by hand: `plan take` and `plan drop` do, on the owner's word. For an entry about how Ravine is built, agents use `--by agents`, as `owners-part-on-engine` allows: the entry promises nothing, changes nothing the user sees or pays, sets no principle, property or word, a second agent in the role `judge` agrees with it on its own, and a check can show it holds. Agents never write a verdict on an entry the owner ruled; they add a decision that replaces it.
+- A feature is never marked `built` on `MockDriver`-only checks: every feature's `scenarios` (at least one `use` and one `failure` with a non-vacuous `contrast`), its `adds` and `keeps` properties, and applicable stage journeys in `plan/scenarios.json` must bind real-stack checks via `<file>::<test-name>` verified by `plan check` and `tools/ci/verify-checks.mjs` (`guides/engine-checks.md`).
+- Agents are chosen by role name from `atelier agents`, never by provider model; `cheap` only when the owner asks.
+- Linear routing: people whose pain points Ravine solves go in "Ravine: GTM People" (one issue per person); raw private product signals stage in "Ravine: Plan Staging" until triaged and anonymized into `plan/`; material for the owner alone goes in "Insights" assigned to the owner. Settled or ready product ideas and features go in `plan/`, not Linear.
+
+Prompts and reviews:
+- `decisions=` states behaviour and its reason, with no line numbers and no code; the worker has the tree.
+- No capitals for emphasis in task prompts; set depth via role and effort.
+- Review once when the feature or branch is finished (review an item on its own first only when later items build on a contract it sets). Fix critical or high findings with a failing-first test and verify that test and diff yourself; run `--fixes` only when a test cannot state the finding, at most twice (a third round means revisit rule 2b). A fix of a few lines you may commit yourself, by path.
+
 Discussing:
 - A proposal is shown to the owner in the conversation first, and written into an entry once the owner has reacted.
 - What we agree goes in the entry's file and its notes, not only in the chat.
@@ -27,8 +38,8 @@ Decisions (rule 2b):
 
 Building, only a feature the owner took:
 1. `plan show <id>`: every entry it needs is done.
-2. Protocol-model gate, before starting the first build worker: check the four binary triggers in `guides/engineering.md` ("Protocol models before code") and write a `## Protocol model` section in the entry's notes.
-   - If any trigger matches: run an upfront TLA+ model through `tools/tla/tlc` meeting every requirement in `guides/engineering.md`, commit only its passing `.tla` and `.cfg` files in a dated folder under `research/` as dated evidence (never under `engine/`), record the folder path, results and Zig check mapping in the entry's notes, delete any `trial/<id>` scratch branch, and pass the state table and Zig mapping in `decisions=` to the build worker and in `risks=` to round-1 reviewers.
+2. Protocol-model gate, before starting the first build worker: check the four binary triggers in `guides/protocol-models.md` and write a `## Protocol model` section in the entry's notes.
+   - If any trigger matches: run an upfront TLA+ model through `tools/tla/tlc` meeting every requirement in `guides/protocol-models.md`, commit only its passing `.tla` and `.cfg` files in a dated folder under `research/` as dated evidence (never under `engine/`), record the folder path, results and Zig check mapping in the entry's notes, delete any `trial/<id>` scratch branch, and pass the state table and Zig mapping in `decisions=` to the build worker and in `risks=` to round-1 reviewers.
    - If none matches: write one line under `## Protocol model` stating why none of the four triggers applies. Ask `judge` when unsure.
    - A round-1 reviewer or `judge` rejects any triggered protocol change that lacks a passing `## Protocol model` trial note or left a mapped invariant, liveness property or crash transition unenforced in Zig.
 3. Write `started` with today's date in the feature's file, commit it straight to `main` and push, before the first worker starts: the Workshop then shows the feature as being built. `plan check` refuses it until the feature is taken and its needs are done.

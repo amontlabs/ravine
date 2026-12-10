@@ -228,7 +228,7 @@ wider than its box or a wire that rests on a decision no longer in force.
 - Before you add an entry, search `plan/` for one that asks the same thing. When an entry with no
   verdict already covers your question, edit it or split it. Do not add a second entry.
 - Apart from a verdict, every change to the plan is an edit of its files. Check it with
-  `plan check`, and commit it with a subject that starts with `Plan:`.
+  `plan check`, and commit it with a Conventional Commits subject starting with `docs(plan):`.
 - Commit your edits before a verdict: `plan take` and `plan drop` refuse while `plan/` has
   uncommitted changes.
 - The owner's yes to a statement is for its text: a word's `means`, a principle's `says` and
