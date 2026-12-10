@@ -779,7 +779,15 @@ def listen(family, host, port):
     return s
 
 
-def pump(src, dst, ends):
+def end_both(ends):
+    for s in ends:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def pump(src, dst, ends, half_close):
     try:
         while True:
             chunk = src.recv(CHUNK)
@@ -788,18 +796,19 @@ def pump(src, dst, ends):
             dst.sendall(chunk)
     except OSError:
         # A failed side ends both ways.
-        for s in ends:
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        end_both(ends)
         return
-    # The end of one way is passed on as the end of that way only: a client that shuts its
-    # write half after its request still reads the whole reply.
-    try:
-        dst.shutdown(socket.SHUT_WR)
-    except OSError:
-        pass
+    if half_close:
+        # The guest's end is passed on as the end of its request only: a client that shuts its
+        # write half after its request still reads the whole reply.
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    else:
+        # The Mac's end (an idle limit, a refusal, a cut) ends both ways, so a guest that keeps
+        # its socket open never holds one of the forwarder's slots.
+        end_both(ends)
 
 
 def forward(conn, port, slots):
@@ -807,9 +816,9 @@ def forward(conn, port, slots):
     try:
         conn.setblocking(True)
         up = dial_mac(port)
-        back = threading.Thread(target=pump, args=(up, conn, (conn, up)), daemon=True)
+        back = threading.Thread(target=pump, args=(up, conn, (conn, up), False), daemon=True)
         back.start()
-        pump(conn, up, (conn, up))
+        pump(conn, up, (conn, up), True)
         back.join()
     except OSError:
         pass
