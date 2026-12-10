@@ -128,4 +128,26 @@ struct OwnMemoryScanTests {
         let found = copiesInOwnMemory(of: UnsafeRawBufferPointer(n), excluding: [UnsafeRawBufferPointer(n)], read: reading)
         #expect(found == 2, "found \(found) of the 2 copies in the readable pages")
     }
+
+    /// Parallel searches in the same process each read every writable page into a scratch buffer.
+    /// Running them side by side must never let one search count copies sitting in another's scratch.
+    @Test func concurrentSearchesNeverCountEachOthersScratchBuffers() async {
+        // Each task plants its own distinct random secret so no two tasks share a needle;
+        // any count above 1 can only come from another search's scratch buffer copying it.
+        let counts = await withTaskGroup(of: [Int].self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    let region = Region(pages: 4)
+                    let secret = MaskedSecret(count: 48)
+                    region.plant(secret, at: 100)
+                    defer { region.wipe(at: 100, count: 48) }
+                    return (0..<3).map { _ in secret.copies() }
+                }
+            }
+            var all: [Int] = []
+            for await batch in group { all.append(contentsOf: batch) }
+            return all
+        }
+        #expect(counts.allSatisfy { $0 == 1 }, "concurrent searches saw extra copies in sibling scratch buffers: \(counts)")
+    }
 }
