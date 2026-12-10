@@ -310,8 +310,9 @@ test "a saved state of a later or an earlier format is refused by name" {
     // events did not name their computer; 4 the one with no helper generation, policy number or
     // secret digest; 5 the one with no mark, holder or port time; 6 the one with no read hosts;
     // 7 the one with no rules or asks; 8 the one with no extensions, panels or tool rules; 9
-    // the one with no import or copy-in; 10 the one with no services; 12 is a later one.
-    for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 12 }) |format| {
+    // the one with no import or copy-in; 10 the one with no services; 11 the one with no
+    // listeners or pre-grants; 13 is a later one.
+    for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();

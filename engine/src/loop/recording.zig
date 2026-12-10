@@ -386,7 +386,7 @@ pub const Recording = struct {
                             self.releasePendingCut(c, null);
                             break :blk &.{};
                         },
-                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => &.{},
+                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => &.{},
                     };
                     try self.writeEventCut(scope, wall_ns, seq, event, cutoffs);
                     try addTouched(&touched, scope);
@@ -400,7 +400,7 @@ pub const Recording = struct {
                 .computer_dropped => |e| dropped.appendBounded(@backingInt(e.computer)) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                 },
-                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
+                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => {},
             }
         }
         for (touched.items) |s| s.commit() catch |err| switch (err) {
@@ -624,7 +624,7 @@ fn ringHoldsAdded(state: *const core.State, computer: api.ComputerId) bool {
         const r = state.ring.get(seq) orelse continue;
         switch (r.event) {
             .computer_added => |e| if (e.computer == computer) return true,
-            .session_registered, .session_evicted, .call_refused, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
+            .session_registered, .session_evicted, .call_refused, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => {},
         }
     }
     return false;
@@ -636,7 +636,7 @@ fn unlabelled(out: *api.Event, event: *const api.Event) *const api.Event {
     out.* = event.*;
     switch (out.*) {
         .computer_checkpoint => |*e| e.label = null,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => {},
     }
     return out;
 }
@@ -668,6 +668,12 @@ fn computerOf(event: *const api.Event) ?u64 {
         .files_imported => |e| @backingInt(e.computer),
         .service_granted => |e| @backingInt(e.computer),
         .service_revoked => |e| @backingInt(e.computer),
+        // Pre-granting is yours: a fact of the computer's record.
+        .port_granted, .port_revoked => |e| @backingInt(e.computer),
+        // What a computer listens on is what it reported, not a fact Ravine saw: no computer's
+        // record holds it. The engine's own record holds it as every other event, so its lines
+        // stay one per event, which a restart reads to find lines lost.
+        .listeners_changed => null,
         .ask_line => |e| @backingInt(e.computer),
         .ask_line_closed => |e| @backingInt(e.computer),
         .operation_started => |e| if (e.computer) |c| @backingInt(c) else null,

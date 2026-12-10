@@ -351,7 +351,7 @@ pub const Gen = struct {
                     .client = r.uintLessThan(u8, g.clients),
                     .mode = if (mode_roll < 75) .fresh else if (mode_roll < 87) .again else if (mode_roll < 93) .other_content else if (mode_roll < 98) .old_number else .skipped_number,
                     .origin = if (r.uintLessThan(u8, 200) < 3) .computer else .host,
-                    .call = leaf(api.MutationCall, r),
+                    .call = shaped(leaf(api.MutationCall, r)),
                     .distance = r.int(u16),
                     .same_call_other_value = r.boolean(),
                     .reply_lost = r.uintLessThan(u8, 10) == 0,
@@ -368,7 +368,7 @@ pub const Gen = struct {
             // pushes out every session a caller still uses.
             actions.Registers => .{ .count = if (r.uintLessThan(u8, 10) == 0) limits.sessions + 1 else 1 + r.uintLessThan(u16, @min(limits.sessions, 8)) },
             // Most drivers do what they are asked.
-            actions.Driver => .{ .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50), .around = around(r), .summary = if (r.uintLessThan(u8, 4) == 0) null else arbitrary(api.ImportSummary, r) },
+            actions.Driver => .{ .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50), .around = around(r), .applied = r.boolean(), .summary = if (r.uintLessThan(u8, 4) == 0) null else arbitrary(api.ImportSummary, r) },
             actions.StaleResult => .{ .how = r.enumValue(actions.Stale), .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50) },
             actions.Observe => .{ .observation = observation(r), .around = around(r) },
             actions.Clock => blk: {
@@ -405,6 +405,14 @@ fn around(r: std.Random) actions.Around {
         else => .after_flush,
     };
     return .{ .crash = crash, .reconnect = r.int(u8) };
+}
+
+/// What a computer's helper reports it listens on: any ports, which the world keeps to a few.
+fn listening(r: std.Random) input.ListenersSeen {
+    var l: input.ListenersSeen = .{ .computer = arbitrary(ids.ComputerId, r), .helper_gen = arbitrary(u32, r), .listeners = .{} };
+    const n = r.uintAtMost(usize, l.listeners.items.len);
+    for (0..n) |_| l.listeners.appendAssumeCapacity(.{ .port = r.int(u16), .loopback_only = r.boolean() });
+    return l;
 }
 
 /// Whether `T` is one of the kinds of id.
@@ -464,17 +472,20 @@ fn readOfTheCore(r: std.Random) api.ReadCall {
 /// otherwise what a helper says of the requests it holds, or that it listens again, one of four
 /// kinds.
 fn observation(r: std.Random) input.RawObservation {
-    comptime if (@typeInfo(input.RawObservation).@"union".field_names.len != 7) {
+    comptime if (@typeInfo(input.RawObservation).@"union".field_names.len != 8) {
         @compileError("an observation added to the core has no share here");
     };
     return switch (r.uintLessThan(u8, 10)) {
         0...2 => .{ .link_requested = arbitrary(input.AskedLink, r) },
         3...5 => .{ .port_finished = arbitrary(api.PortRef, r) },
         6...8 => .{ .computer_exited = arbitrary(input.ComputerExited, r) },
-        else => switch (r.uintLessThan(u8, 4)) {
+        else => switch (r.uintLessThan(u8, 6)) {
             0 => .{ .held = held(r) },
             1 => .{ .yes_spent = arbitrary(input.YesSpent, r) },
             2 => .{ .helper_listening = arbitrary(input.HelperListening, r) },
+            // What a computer listens on: the world keeps it to a few ports, which change and
+            // repeat.
+            3, 4 => .{ .listeners_seen = listening(r) },
             else => .{ .hold_ended = arbitrary(input.HoldEnded, r) },
         },
     };
@@ -669,6 +680,27 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
     }
 }
 
+/// A call as validation takes it where its fields depend on each other: the preview names no
+/// port of the computer, and a range starts at its first port.
+fn shaped(c: api.MutationCall) api.MutationCall {
+    var out = c;
+    switch (out) {
+        .ports => |*p| switch (p.*) {
+            .open => |*o| if (o.kind == .preview) {
+                o.guest_port = 0;
+            },
+            .grant, .revoke => |*g| if (g.first > g.last) {
+                const first = g.last;
+                g.last = g.first;
+                g.first = first;
+            },
+            .close => {},
+        },
+        .computers, .network, .secrets, .checkpoints, .links, .extensions => {},
+    }
+    return out;
+}
+
 /// One field of a call or an observation: by its type, but where its name says more.
 fn field(comptime Parent: type, comptime name: []const u8, comptime F: type, r: std.Random) F {
     // A port a program listens on, never 0.
@@ -681,7 +713,9 @@ fn field(comptime Parent: type, comptime name: []const u8, comptime F: type, r: 
     // A line of an ask is numbered from 1, and the first lines come most.
     if (F == u32 and comptime std.mem.eql(u8, name, "line")) return 1 + r.uintLessThan(u32, 4);
     // Mostly the kind of port the engine opens.
-    if (F == api.PortKind) return mostlyFirst(F, r, 70);
+    if (F == api.PortKind) return mostlyFirst(F, r, 40);
+    // A port of a range pre-granted: one programs listen on, never 0.
+    if (F == u16 and comptime (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last"))) return 3000 + r.uintLessThan(u16, 6);
     // A rule on the HTTP requests it matches: the simulator's model of validation holds no rule
     // on the tools a provider runs, which names no method and no path.
     if (F == api.ToolMatch) return .none;
@@ -775,7 +809,7 @@ test "the generator makes every kind of action, every call, every read the core 
                     .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => {},
                     .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => {},
                     .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
-                    .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
+                    .ports_close, .ports_grant, .ports_revoke, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
                     .network_grant_service, .network_revoke_service => {},
                     .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => {},
                 }
@@ -811,9 +845,9 @@ test "the generator makes every kind of action, every call, every read the core 
     // Every read the core's tables answer, and none the loop alone answers.
     for (reads_made) |made| try testing.expect(made > 0);
     try testing.expectEqual(@as(u32, 0), reads_of_the_loop);
-    // Most drivers do what they are asked, and most ports are of the kind the engine opens.
+    // Most drivers do what they are asked, and every kind of port is opened often.
     try testing.expect(outcomes.get(.ok) > 2 * outcomes.get(.failed));
-    try testing.expect(port_kinds.get(.oneshot_callback) > 3 * port_kinds.get(.forward));
+    for (std.enums.values(api.PortKind)) |kind| try testing.expect(port_kinds.get(kind) > 10);
     try testing.expect(checkpoints_zero > 0);
 }
 

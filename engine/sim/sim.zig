@@ -215,7 +215,7 @@ fn printViolation(what: []const u8, seed: u64, v: world.Violation) void {
 /// `prod` and `tiny` limits. They are the forty-eight histories `zig build sim` and `zig build
 /// sim-tiny` run by default.
 const fixed_seeds = 48;
-const fixed_steps = 20000;
+const fixed_steps = 24000;
 
 test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
     var sim = try Sim(.none).init(testing.allocator, .{});
@@ -304,9 +304,11 @@ fn catches(comptime core_fault: core.Planted, fault: laws.Planted) !void {
     defer sim.deinit();
     var clean = try Sim(.none).init(testing.allocator, .{});
     defer clean.deinit();
-    // Long enough for the ring to wrap under the client that follows rarely.
+    // Long enough for the ring to wrap under the client that follows rarely. With `tiny` limits
+    // a forward's open told done in a settle comes rarely among every other call: an open that
+    // never reached the helper is first met past seed 130.
     const steps = gen.sleepy_period + 2000;
-    for (1..81) |seed| {
+    for (1..241) |seed| {
         const v = try sim.run(seed, steps) orelse continue;
         if (v.law == laws.caughtBy(fault)) return;
         if (try clean.run(seed, steps)) |without| {
@@ -329,7 +331,7 @@ test "planted in the loop around the core: every fault is caught by its law" {
         try catches(.none, fault);
         planted += 1;
     }
-    try testing.expectEqual(@as(usize, 18), planted);
+    try testing.expectEqual(@as(usize, 21), planted);
 }
 
 /// The faults planted in the core itself, and the fault of the list each one is.
@@ -339,6 +341,7 @@ const core_faults = [_]struct { in_core: core.Planted, fault: laws.Planted }{
     .{ .in_core = .ring_skips_seq_check, .fault = .core_ring_skips_seq_check },
     .{ .in_core = .history_not_checked, .fault = .core_history_not_checked },
     .{ .in_core = .replay_drops_last_slot, .fault = .core_replay_drops_last_slot },
+    .{ .in_core = .realise_uncovered, .fault = .core_realise_uncovered },
 };
 
 comptime {
@@ -383,6 +386,10 @@ test "planted in the core: a read that ignores the history is caught" {
 
 test "planted in the core: a replay that leaves out a slot is caught" {
     try catches(core_faults[4].in_core, core_faults[4].fault);
+}
+
+test "planted in the core: a report alone opens a port" {
+    try catches(core_faults[5].in_core, core_faults[5].fault);
 }
 
 test "a failing history of more than a hundred steps is shrunk to the three that make it fail" {

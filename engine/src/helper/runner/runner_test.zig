@@ -996,6 +996,34 @@ test "a callback port opens on the link's port, and its end reaches the monitors
     try run.stop();
 }
 
+test "a forward opens only for the helper's own generation, and never again once closed or refused" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    var rnd: [2]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const port: u16 = 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
+    // An open asked of another generation reached this helper on the computer's socket: nothing
+    // is bound, and the id is never bound after.
+    try expectErr(.refused, try ask(run.r, .{ .open_forward = .{ .port_id = 5, .guest_port = 3000, .host_port = port, .helper_gen = 2 } }));
+    try testing.expect(!run.r.reached.isOpen(5));
+    try expectErr(.refused, try ask(run.r, .{ .open_forward = .{ .port_id = 5, .guest_port = 3000, .host_port = port, .helper_gen = 1 } }));
+    // Its own generation's opens, asked twice, bind once.
+    try expectOk(try ask(run.r, .{ .open_forward = .{ .port_id = 6, .guest_port = 3000, .host_port = port, .helper_gen = 1 } }));
+    try expectOk(try ask(run.r, .{ .open_forward = .{ .port_id = 6, .guest_port = 3000, .host_port = port, .helper_gen = 1 } }));
+    try testing.expectEqual(@as(?u16, port), run.r.reached.hostPortOf(6));
+    try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 6 } }));
+    try testing.expect(!run.r.reached.isOpen(6));
+    // An open read after its close binds nothing.
+    try expectErr(.refused, try ask(run.r, .{ .open_forward = .{ .port_id = 6, .guest_port = 3000, .host_port = port, .helper_gen = 1 } }));
+    // A close of an id never opened is ok, and the id is never bound after.
+    try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 7 } }));
+    try expectErr(.refused, try ask(run.r, .{ .open_forward = .{ .port_id = 7, .guest_port = 3000, .host_port = port, .helper_gen = 1 } }));
+    try run.stop();
+}
+
 test "the helper's control socket keeps the contract the engine's fake of it is held to" {
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();

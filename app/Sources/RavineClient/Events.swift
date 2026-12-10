@@ -37,6 +37,9 @@ public enum RavineEventKind: String, Codable, Sendable, CaseIterable {
     case filesImported = "files_imported"
     case serviceGranted = "service_granted"
     case serviceRevoked = "service_revoked"
+    case listenersChanged = "listeners_changed"
+    case portGranted = "port_granted"
+    case portRevoked = "port_revoked"
 }
 
 /// What happened: every change of the state a client sees is one of these.
@@ -93,6 +96,13 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     case serviceGranted(computer: UInt64, grant: ServiceGrant)
     /// The computer's channel to a port of your Mac is revoked.
     case serviceRevoked(computer: UInt64, port: UInt16)
+    /// The whole set of TCP ports programs in the computer listen on, as it reports them; an
+    /// empty set when it was cleared.
+    case listenersChanged(computer: UInt64, rows: [ListenerRow])
+    /// Ports you pre-granted on a computer.
+    case portGranted(PortRange)
+    /// A pre-grant you removed.
+    case portRevoked(PortRange)
 
     public struct CallRefused: Hashable, Sendable, Decodable {
         public let session: UInt64
@@ -197,6 +207,9 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .filesImported: .filesImported
         case .serviceGranted: .serviceGranted
         case .serviceRevoked: .serviceRevoked
+        case .listenersChanged: .listenersChanged
+        case .portGranted: .portGranted
+        case .portRevoked: .portRevoked
         }
     }
 
@@ -221,6 +234,8 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     private struct ExtensionRowRef: Decodable { let computer: UInt64; let id: String }
     private struct ServiceGranted: Decodable { let computer: UInt64; let grant: ServiceGrant }
     private struct ServiceRef: Decodable { let computer: UInt64; let port: UInt16 }
+    private struct Listener: Decodable { let port: UInt16; let loopbackOnly: Bool; let passed: Bool }
+    private struct ListenersChanged: Decodable { let computer: UInt64; let rows: [Listener] }
 
     /// `{"kind":"<case>","data":{...}}`.
     public init(from decoder: any Decoder) throws {
@@ -306,6 +321,13 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .serviceRevoked:
             let d = try data(ServiceRef.self)
             self = .serviceRevoked(computer: d.computer, port: d.port)
+        case .listenersChanged:
+            let d = try data(ListenersChanged.self)
+            self = .listenersChanged(
+                computer: d.computer,
+                rows: d.rows.map { ListenerRow(computer: d.computer, port: $0.port, loopbackOnly: $0.loopbackOnly, passed: $0.passed) })
+        case .portGranted: self = .portGranted(try data(PortRange.self))
+        case .portRevoked: self = .portRevoked(try data(PortRange.self))
         }
     }
 }
@@ -366,7 +388,7 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":8,"events":[...]}`.
+    /// `{"v":9,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
         try RavineJSON.decode(Events.self, from: data).events
     }

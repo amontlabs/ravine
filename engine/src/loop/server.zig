@@ -1117,7 +1117,7 @@ pub const Engine = struct {
                 .reply => |reply| switch (reply) {
                     .accepted => |acc| switch (acc) {
                         .extension_removed => s.call.engine.letGo(s.id.slice()) catch return s.call.answer(.{ .reply = .{ .refused = .write_failed } }),
-                        .unchanged, .op, .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {},
+                        .unchanged, .op, .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .ports_granted, .ports_revoked => {},
                     },
                     .refused => {},
                 },
@@ -1774,11 +1774,24 @@ pub const Engine = struct {
             .ports => |p| switch (p) {
                 .list => |f| {
                     if (f.computer) |id| if (indexOf(&st.computers, id) == null) return self.refuse(.unknown_computer);
-                    self.reply.* = .{ .read = .{ .ports_list = .{ .rows = .{} } } };
+                    self.reply.* = .{ .read = .{ .ports_list = .{ .rows = .{}, .listeners = .{}, .grants = .{} } } };
+                    const list = &self.reply.read.ports_list;
+                    // Each list holds every row its table can.
                     for (st.ports.constSlice()) |row| {
                         if (f.computer) |id| if (row.computer != id) continue;
-                        self.reply.read.ports_list.rows.append(row) catch |err| switch (err) {
-                            // The list holds every port the table can.
+                        list.rows.append(row) catch |err| switch (err) {
+                            error.Full => break,
+                        };
+                    }
+                    for (st.listeners.constSlice()) |row| {
+                        if (f.computer) |id| if (row.computer != id) continue;
+                        list.listeners.append(row) catch |err| switch (err) {
+                            error.Full => break,
+                        };
+                    }
+                    for (st.port_grants.constSlice()) |row| {
+                        if (f.computer) |id| if (row.computer != id) continue;
+                        list.grants.append(row) catch |err| switch (err) {
                             error.Full => break,
                         };
                     }

@@ -36,6 +36,8 @@ public enum ActionKey: Hashable, Sendable {
     case newPort(computer: UInt64, guestPort: UInt16)
     /// `closePort`.
     case port(UInt64)
+    /// `grantPorts` and `revokePorts`: one at a time per range of a computer.
+    case portGrant(computer: UInt64, first: UInt16, last: UInt16)
     /// `setAskUnlisted`.
     case askUnlisted(computer: UInt64)
     /// `answerAsk` and `dismissAsk`: one at a time per line of a computer's ask.
@@ -107,6 +109,8 @@ public enum GhostIntent: Equatable, Sendable {
     case unreadHost(String)
     case openPort(guestPort: UInt16, kind: PortKind)
     case closePort(guestPort: UInt16)
+    case grantPorts(first: UInt16, last: UInt16)
+    case revokePorts(first: UInt16, last: UInt16)
     case attachSecret(secretId: UInt64, envVar: String)
     case detachSecret(secretId: UInt64)
     case addSecret(name: String, allowedHosts: [String])
@@ -298,7 +302,7 @@ extension ActionKey {
     public var computer: UInt64? {
         switch self {
         case .computer(let c), .networkMode(let c), .host(let c, _), .attachment(_, let c), .newPort(let c, _),
-             .askUnlisted(let c), .askLine(let c, _), .extensionOn(let c, _), .service(let c, _),
+             .portGrant(let c, _, _), .askUnlisted(let c), .askLine(let c, _), .extensionOn(let c, _), .service(let c, _),
              .serviceRule(let c, _): c
         case .newComputer, .newSecret, .secret, .link, .port, .extension: nil
         }
@@ -311,6 +315,7 @@ extension ActionKey {
         case .host(_, let host): host
         case .newPort(_, let port): "\(port)"
         case .port(let p): "#\(p)"
+        case .portGrant(_, let first, let last): first == last ? "\(first)" : "\(first)–\(last)"
         case .askLine(_, let line): "line \(line)"
         case .extensionOn(_, let id), .extension(let id): id
         case .service(_, let port): "port \(port)"

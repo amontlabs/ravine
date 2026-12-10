@@ -63,12 +63,16 @@ pub const ForkComputer = struct {
     name: api.ComputerName,
 };
 pub const OpenLink = struct { link: ids.LinkId, computer: ids.ComputerId, url: api.Url };
+/// Binds `host_port` of your Mac to the computer: a forward to `guest_port`, the computer's
+/// preview proxy, or a sign-in's callback. `helper_gen` is the computer's helper when the port's
+/// row was made: a helper of any other generation binds nothing.
 pub const OpenPort = struct {
     port: ids.PortId,
     computer: ids.ComputerId,
     guest_port: u16,
     host_port: u16,
     kind: api.PortKind,
+    helper_gen: u32,
 };
 /// Your answer to an ask line, for the helper that holds its request. One the helper did not
 /// take leaves the line unanswered, for you to answer again.

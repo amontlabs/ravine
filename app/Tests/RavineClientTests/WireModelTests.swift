@@ -9,7 +9,7 @@ import Testing
 /// take them again. Those of extensions and panels (`extension*`, `panels_*`,
 /// `snapshot_extensions.json`) are answers of `ravine-e2e-engine`, read in
 /// `ExtensionWireTests.swift`; the rest but one are those of `ravine-engine` (history
-/// `d4d565dce616b7457c867c2c125cc833`), whose driver fails every effect a helper carries out on a
+/// `d53d508bd0f55bbb3d64c8b871038ef2`), whose driver fails every effect a helper carries out on a
 /// Mac with no helper. `record_query_outside.jsonl` is a computer's record of `ravine-e2e-engine`,
 /// whose mock driver completes every effect, less the engine's own lines: no boundary, disk tap or
 /// probe ran there. The test harness wrote each of its lines through the real recorder, naming the
@@ -38,18 +38,18 @@ func json(_ text: String) -> Data { Data(text.utf8) }
 
     @Test func aRealSnapshotDecodes() throws {
         let p = try RavineJSON.decode(RavineProjection.self, from: fixture("snapshot_after.json"))
-        #expect(p.history == "d4d565dce616b7457c867c2c125cc833")
+        #expect(p.history == "d53d508bd0f55bbb3d64c8b871038ef2")
         #expect(p.seq == 10)
         #expect(p.secrets == [SecretRow(id: 1, name: "github", hosts: ["api.github.com"])])
         #expect(p.computers.isEmpty && p.attachments.isEmpty && p.links.isEmpty && p.ports.isEmpty && p.operations.isEmpty)
-        #expect(p.historyId == HistoryId(hi: 0xd4d5_65dc_e616_b745, lo: 0x7c86_7c2c_125c_c833))
+        #expect(p.historyId == HistoryId(hi: 0xd53d_508b_d0f5_5bbb, lo: 0x3d64_c8b8_7103_8ef2))
         let empty = try RavineJSON.decode(RavineProjection.self, from: fixture("snapshot_empty.json"))
         #expect(empty.seq == 1)
     }
 
     @Test func everyRowOfAFullStateDecodes() throws {
         let p = try RavineJSON.decode(RavineProjection.self, from: json("""
-        {"v":8,"history":"0000000000000000000000000000abcd","seq":40,
+        {"v":9,"history":"0000000000000000000000000000abcd","seq":40,
          "computers":[{"id":1,"name":"main","state":"running","network_mode":"limited",
            "last_checkpoint":3,"parent_computer":null,"parent_checkpoint":null,"op":7,"hosts":["api.github.com","pypi.org"],"read_hosts":["api.github.com"],"ask_unlisted":true,"ask_revision":3,"services":[{"port":11434,"name":"ollama","grant":5},{"port":1234,"name":"lm-studio","grant":8}]},
           {"id":2,"name":"try","state":"setting_up","network_mode":"closed",
@@ -57,7 +57,9 @@ func json(_ text: String) -> Data { Data(text.utf8) }
          "secrets":[{"id":4,"name":"github","hosts":["api.github.com"]}],
          "attachments":[{"secret":4,"computer":1,"env_var":"GITHUB_TOKEN"}],
          "links":[{"id":5,"computer":1,"url":"https://github.com/login","callback_port":50946,"requested_awake_ns":1200}],
-         "ports":[{"id":6,"computer":1,"guest_port":3000,"host_port":49152,"kind":"forward","state":"open"}],
+         "ports":[{"id":6,"computer":1,"guest_port":3000,"host_port":49152,"kind":"forward","state":"open","granted_by":"pre_grant"}],
+         "listeners":[{"computer":1,"port":3000,"loopback_only":true,"passed":false}],
+         "port_grants":[{"computer":1,"first":3000,"last":3010}],
          "operations":[{"id":7,"computer":1,"kind":"create_checkpoint"},{"id":8,"computer":null,"kind":"delete_secret"},{"id":9,"computer":1,"kind":"answer_ask"}],
          "rules":[{"computer":1,"rule":{"id":"no-deletes","action":"deny","host":"api.github.com","method":"DELETE","path":"/repos","reason":"No deleting repositories","tool":{"kind":"none"},"extension":"","service":0,"field":null}},
            {"computer":1,"rule":{"id":"hold-anthropic-web-fetch","action":"hold","host":"api.anthropic.com","method":"","path":"","reason":"Fetch?","tool":{"kind":"versioned_prefix","data":"web_fetch_"},"extension":"anthropic","service":0,"field":null}},
@@ -103,12 +105,15 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(p.computers[1].state == .settingUp && p.computers[1].parentComputer == 1 && p.computers[1].parentCheckpoint == 3)
         #expect(p.attachments == [AttachmentRow(secret: 4, computer: 1, envVar: "GITHUB_TOKEN")])
         #expect(p.links[0].callbackPort == 50946)
-        #expect(p.ports[0] == PortRow(id: 6, computer: 1, guestPort: 3000, hostPort: 49152, kind: .forward, state: .open))
+        #expect(p.ports[0] == PortRow(id: 6, computer: 1, guestPort: 3000, hostPort: 49152, kind: .forward, state: .open, grantedBy: .preGrant))
+        #expect(p.ports[0].address == "http://3000.c1.localhost:49152")
+        #expect(p.listeners(of: 1) == [ListenerRow(computer: 1, port: 3000, loopbackOnly: true, passed: false)])
+        #expect(p.portGrants(of: 1) == [PortRange(computer: 1, first: 3000, last: 3010)])
         #expect(p.operations[1] == OperationRow(id: 8, computer: nil, kind: .deleteSecret))
     }
 
     @Test func largeIdsKeepEveryBit() throws {
-        let p = try RavineJSON.decode(OperationRow.self, from: json(#"{"v":8,"id":18446744073709551615,"computer":9007199254740993,"kind":"fork"}"#))
+        let p = try RavineJSON.decode(OperationRow.self, from: json(#"{"v":9,"id":18446744073709551615,"computer":9007199254740993,"kind":"fork"}"#))
         #expect(p.id == UInt64.max)
         #expect(p.computer == 9_007_199_254_740_993)
     }
@@ -188,8 +193,8 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         (#"{"kind":"link_requested","data":{"id":6,"computer":2,"url":"https://github.com/login/device","callback_port":null,"requested_awake_ns":42}}"#,
          .linkRequested(LinkRow(id: 6, computer: 2, url: "https://github.com/login/device", callbackPort: nil, requestedAwakeNs: 42))),
         (#"{"kind":"link_resolved","data":{"link":6,"outcome":"expired","computer":2}}"#, .linkResolved(link: 6, outcome: .expired, computer: 2)),
-        (#"{"kind":"port_opening","data":{"id":7,"computer":2,"guest_port":8080,"host_port":0,"kind":"oneshot_callback","state":"opening"}}"#,
-         .portOpening(PortRow(id: 7, computer: 2, guestPort: 8080, hostPort: 0, kind: .oneshotCallback, state: .opening))),
+        (#"{"kind":"port_opening","data":{"id":7,"computer":2,"guest_port":8080,"host_port":0,"kind":"oneshot_callback","state":"opening","granted_by":"link"}}"#,
+         .portOpening(PortRow(id: 7, computer: 2, guestPort: 8080, hostPort: 0, kind: .oneshotCallback, state: .opening, grantedBy: .link))),
         (#"{"kind":"port_state","data":{"port":7,"state":"closing","computer":2}}"#, .portState(port: 7, state: .closing, computer: 2)),
         (#"{"kind":"port_closed","data":{"port":7,"computer":2}}"#, .portClosed(port: 7, computer: 2)),
         (#"{"kind":"operation_started","data":{"op":8,"computer":2,"kind":"restore_checkpoint","holds_computer":true}}"#,
@@ -217,6 +222,13 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         (#"{"kind":"service_granted","data":{"computer":2,"grant":{"port":11434,"name":"ollama","grant":7}}}"#,
          .serviceGranted(computer: 2, grant: ServiceGrant(port: 11434, name: "ollama", grant: 7))),
         (#"{"kind":"service_revoked","data":{"computer":2,"port":11434}}"#, .serviceRevoked(computer: 2, port: 11434)),
+        (#"{"kind":"listeners_changed","data":{"computer":2,"rows":[{"port":3000,"loopback_only":false,"passed":false},{"port":5173,"loopback_only":true,"passed":true}]}}"#,
+         .listenersChanged(computer: 2, rows: [
+            ListenerRow(computer: 2, port: 3000, loopbackOnly: false, passed: false),
+            ListenerRow(computer: 2, port: 5173, loopbackOnly: true, passed: true),
+         ])),
+        (#"{"kind":"port_granted","data":{"computer":2,"first":5170,"last":5180}}"#, .portGranted(PortRange(computer: 2, first: 5170, last: 5180))),
+        (#"{"kind":"port_revoked","data":{"computer":2,"first":3000,"last":3000}}"#, .portRevoked(PortRange(computer: 2, first: 3000, last: 3000))),
     ]
 
     static func refused(_ session: UInt64, _ number: UInt64, _ code: String) -> RavineEvent.CallRefused {
@@ -226,6 +238,18 @@ func json(_ text: String) -> Data { Data(text.utf8) }
             preconditionFailure("the test's own JSON")
         }
         return r
+    }
+
+    /// The preview proxy's row, and a computer whose listeners were cleared.
+    @Test func aPreviewRowAndClearedListenersDecode() throws {
+        let cases: [(String, RavineEvent)] = [
+            (#"{"kind":"port_opening","data":{"id":9,"computer":2,"guest_port":0,"host_port":49200,"kind":"preview","state":"opening","granted_by":"you"}}"#,
+             .portOpening(PortRow(id: 9, computer: 2, guestPort: 0, hostPort: 49200, kind: .preview, state: .opening, grantedBy: .you))),
+            (#"{"kind":"listeners_changed","data":{"computer":2,"rows":[]}}"#, .listenersChanged(computer: 2, rows: [])),
+        ]
+        for (text, expected) in cases {
+            #expect(try RavineJSON.decoder().decode(RavineEvent.self, from: json(text)) == expected, "\(text)")
+        }
     }
 
     @Test func everyEventCaseDecodes() throws {
@@ -272,7 +296,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         for text in bad {
             #expect(throws: (any Error).self, "\(text)") { try d.decode(RavineEvent.self, from: json(text)) }
         }
-        #expect(throws: RavineError.self) { try FollowResult.decodeEvents(json(#"{"v":8,"events":[{"seq":1,"event":{"kind":"port_closed","data":{"port":1}}}]}"#)) }
+        #expect(throws: RavineError.self) { try FollowResult.decodeEvents(json(#"{"v":9,"events":[{"seq":1,"event":{"kind":"port_closed","data":{"port":1}}}]}"#)) }
         #expect(throws: RavineError.unsupportedVersion(1)) { try FollowResult.decodeEvents(json(#"{"v":1,"events":[]}"#)) }
     }
 
@@ -280,7 +304,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     /// knows.
     @Test func aFollowResultHoldsOnlyWhatTheLibrarySaid() throws {
         #expect(EventBatch([]) == nil)
-        let events = try FollowResult.decodeEvents(json(#"{"v":8,"events":[{"seq":4,"ends_input":false,"event":{"kind":"session_registered","data":{"session":1}}},{"seq":5,"ends_input":true,"event":{"kind":"session_evicted","data":{"session":1}}}]}"#))
+        let events = try FollowResult.decodeEvents(json(#"{"v":9,"events":[{"seq":4,"ends_input":false,"event":{"kind":"session_registered","data":{"session":1}}},{"seq":5,"ends_input":true,"event":{"kind":"session_evicted","data":{"session":1}}}]}"#))
         let batch = try #require(EventBatch(events))
         #expect(batch.records.last?.seq == 5)
         let at = FollowPosition(history: HistoryId(hi: 1, lo: 2), seq: 5)
@@ -292,7 +316,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
 @Suite struct ReadModelTests {
     @Test func realReadsDecode() throws {
         let status = try RavineJSON.decode(EngineStatus.self, from: fixture("engine_status.json"))
-        #expect(status == EngineStatus(version: 6, history: "d4d565dce616b7457c867c2c125cc833", eventSeq: 1, recorderAckedSeq: 1, recorderState: .running, computersCount: 0))
+        #expect(status == EngineStatus(version: 9, history: "d53d508bd0f55bbb3d64c8b871038ef2", eventSeq: 1, recorderAckedSeq: 1, recorderState: .running, computersCount: 0))
         #expect(try RavineJSON.rows(ComputerSummary.self, from: fixture("computers_list.json")).isEmpty)
         #expect(try RavineJSON.rows(CheckpointRow.self, from: fixture("checkpoints_list.json")).isEmpty)
         #expect(try RavineJSON.rows(LinkRow.self, from: fixture("links_list_pending.json")).isEmpty)
@@ -301,18 +325,18 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(try RavineJSON.rows(SecretSummary.self, from: fixture("secrets_list.json"))
             == [SecretSummary(id: 1, name: "github", allowedHosts: ["api.github.com"], attachedComputers: [])])
         let head = try RavineJSON.decode(RecordHead.self, from: fixture("record_head.json"))
-        #expect(head.seq == 4 && head.hash.count == 64 && head.timeNs == 1_796_838_914_714_348_000)
+        #expect(head.seq == 4 && head.hash.count == 64 && head.timeNs == 1_796_930_089_415_336_000)
         #expect(try RavineJSON.decode(RecordVerify.self, from: fixture("record_verify.json")) == RecordVerify(ok: true, checkedLines: 4, firstBadSeq: nil))
     }
 
     /// `ok` is true exactly when no line is bad, as the engine writes it.
     @Test func aVerifyNamesABadLineExactlyWhenItFails() throws {
-        let failed = try RavineJSON.decode(RecordVerify.self, from: json(#"{"v":8,"ok":false,"checked_lines":3,"first_bad_seq":4}"#))
+        let failed = try RavineJSON.decode(RecordVerify.self, from: json(#"{"v":9,"ok":false,"checked_lines":3,"first_bad_seq":4}"#))
         #expect(!failed.ok && failed.firstBadSeq == 4)
         for text in [
-            #"{"v":8,"ok":true,"checked_lines":3,"first_bad_seq":4}"#,
-            #"{"v":8,"ok":false,"checked_lines":3,"first_bad_seq":null}"#,
-            #"{"v":8,"ok":false,"checked_lines":3}"#,
+            #"{"v":9,"ok":true,"checked_lines":3,"first_bad_seq":4}"#,
+            #"{"v":9,"ok":false,"checked_lines":3,"first_bad_seq":null}"#,
+            #"{"v":9,"ok":false,"checked_lines":3}"#,
         ] {
             #expect(throws: RavineError.self, "\(text)") { try RavineJSON.decode(RecordVerify.self, from: json(text)) }
         }
@@ -323,39 +347,39 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     @Test func aParentIsBothFieldsOrNeither() throws {
         for (computer, checkpoint) in [("1", "null"), ("null", "4")] {
             let parent = #""parent_computer":\#(computer),"parent_checkpoint":\#(checkpoint)"#
-            let row = #"{"v":8,"id":2,"name":"b","state":"stopped","network_mode":"closed","last_checkpoint":null,\#(parent),"op":null,"hosts":[],"read_hosts":[],"ask_unlisted":false,"ask_revision":0,"services":[]}"#
+            let row = #"{"v":9,"id":2,"name":"b","state":"stopped","network_mode":"closed","last_checkpoint":null,\#(parent),"op":null,"hosts":[],"read_hosts":[],"ask_unlisted":false,"ask_revision":0,"services":[]}"#
             #expect(throws: RavineError.self, "\(parent)") { try RavineJSON.decode(ComputerRow.self, from: json(row)) }
-            let summary = #"{"v":8,"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"ravine-b","last_checkpoint":null,\#(parent),"op":null}"#
+            let summary = #"{"v":9,"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"ravine-b","last_checkpoint":null,\#(parent),"op":null}"#
             #expect(throws: RavineError.self, "\(parent)") { try RavineJSON.decode(ComputerSummary.self, from: json(summary)) }
             let added = #"{"seq":3,"ends_input":true,"event":{"kind":"computer_added","data":{"computer":2,"name":"b","state":"setting_up","network_mode":"open",\#(parent),"op":8}}}"#
-            #expect(throws: RavineError.self, "\(parent)") { try FollowResult.decodeEvents(json(#"{"v":8,"events":[\#(added)]}"#)) }
+            #expect(throws: RavineError.self, "\(parent)") { try FollowResult.decodeEvents(json(#"{"v":9,"events":[\#(added)]}"#)) }
         }
-        let missing = #"{"v":8,"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"ravine-b","last_checkpoint":null,"parent_computer":1,"op":null}"#
+        let missing = #"{"v":9,"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"ravine-b","last_checkpoint":null,"parent_computer":1,"op":null}"#
         #expect(throws: RavineError.self) { try RavineJSON.decode(ComputerSummary.self, from: json(missing)) }
     }
 
     @Test func everyOtherReadDecodes() throws {
         let computer = try RavineJSON.decode(ComputerSummary.self, from: json("""
-        {"v":8,"id":1,"name":"main","state":"paused","network_mode":"open","ssh_alias":"ravine-main",
+        {"v":9,"id":1,"name":"main","state":"paused","network_mode":"open","ssh_alias":"ravine-main",
          "last_checkpoint":4,"parent_computer":null,"parent_checkpoint":null,"op":null}
         """))
         #expect(computer.sshAlias == "ravine-main" && computer.state == .paused && computer.lastCheckpoint == 4)
         #expect(computer.parentComputer == nil)
-        let list = try RavineJSON.rows(ComputerSummary.self, from: json(#"{"v":8,"rows":[{"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"ravine-b","last_checkpoint":null,"parent_computer":1,"parent_checkpoint":4,"op":9}]}"#))
+        let list = try RavineJSON.rows(ComputerSummary.self, from: json(#"{"v":9,"rows":[{"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"ravine-b","last_checkpoint":null,"parent_computer":1,"parent_checkpoint":4,"op":9}]}"#))
         #expect(list.first?.op == 9 && list.first?.parentComputer == 1 && list.first?.parentCheckpoint == 4)
 
-        let ssh = try RavineJSON.decode(SshInfo.self, from: json(#"{"v":8,"ssh_alias":"ravine-main","user":"agent","config_installed":false,"ssh_command":"ssh ravine-main"}"#))
+        let ssh = try RavineJSON.decode(SshInfo.self, from: json(#"{"v":9,"ssh_alias":"ravine-main","user":"agent","config_installed":false,"ssh_command":"ssh ravine-main"}"#))
         #expect(ssh == SshInfo(sshAlias: "ravine-main", user: "agent", configInstalled: false, sshCommand: "ssh ravine-main"))
 
-        let hosts = try RavineJSON.decode(HostLists.self, from: json(#"{"v":8,"allowed":["pypi.org"],"read":["pypi.org"],"seen":["pypi.org","evil.example"],"denied":["evil.example"]}"#))
+        let hosts = try RavineJSON.decode(HostLists.self, from: json(#"{"v":9,"allowed":["pypi.org"],"read":["pypi.org"],"seen":["pypi.org","evil.example"],"denied":["evil.example"]}"#))
         #expect(hosts.denied == ["evil.example"] && hosts.seen.count == 2)
         #expect(hosts.read == ["pypi.org"])
 
-        let secrets = try RavineJSON.rows(SecretSummary.self, from: json(#"{"v":8,"rows":[{"id":3,"name":"npm","allowed_hosts":["registry.npmjs.org"],"attached_computers":[1,2]}]}"#))
+        let secrets = try RavineJSON.rows(SecretSummary.self, from: json(#"{"v":9,"rows":[{"id":3,"name":"npm","allowed_hosts":["registry.npmjs.org"],"attached_computers":[1,2]}]}"#))
         #expect(secrets.first?.attachedComputers == [1, 2])
 
         let checkpoints = try RavineJSON.rows(CheckpointRow.self, from: json("""
-        {"v":8,"rows":[{"id":1,"created_at_ns":10,"trigger":"asked","label":"before tests","parent":null},
+        {"v":9,"rows":[{"id":1,"created_at_ns":10,"trigger":"asked","label":"before tests","parent":null},
          {"id":2,"created_at_ns":20,"trigger":"scheduled","label":null,"parent":1},
          {"id":3,"created_at_ns":30,"trigger":"before_restore","label":null,"parent":2},
          {"id":4,"created_at_ns":40,"trigger":"before_drop","label":null,"parent":3}]}
@@ -364,32 +388,32 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(checkpoints[0].label == "before tests" && checkpoints[1].parent == 1)
 
         let diffs = try RavineJSON.rows(DiffRow.self, from: json("""
-        {"v":8,"rows":[{"path":"/home/agent/a.py","kind":"added","size_before":null,"size_after":12},
+        {"v":9,"rows":[{"path":"/home/agent/a.py","kind":"added","size_before":null,"size_after":12},
          {"path":"/home/agent/b.py","kind":"removed","size_before":7,"size_after":null},
          {"path":"/etc/hosts","kind":"changed","size_before":100,"size_after":120}]}
         """))
         #expect(diffs.map(\.kind) == [.added, .removed, .changed])
         #expect(diffs[0].sizeBefore == nil && diffs[0].sizeAfter == 12)
 
-        let links = try RavineJSON.rows(LinkRow.self, from: json(#"{"v":8,"rows":[{"id":1,"computer":2,"url":"https://x.example/a","callback_port":8976,"requested_awake_ns":5}]}"#))
+        let links = try RavineJSON.rows(LinkRow.self, from: json(#"{"v":9,"rows":[{"id":1,"computer":2,"url":"https://x.example/a","callback_port":8976,"requested_awake_ns":5}]}"#))
         #expect(links.first?.callbackPort == 8976)
 
-        let ports = try RavineJSON.rows(PortRow.self, from: json(#"{"v":8,"rows":[{"id":1,"computer":2,"guest_port":8976,"host_port":50946,"kind":"oneshot_callback","state":"opening"}]}"#))
+        let ports = try RavineJSON.rows(PortRow.self, from: json(#"{"v":9,"rows":[{"id":1,"computer":2,"guest_port":8976,"host_port":50946,"kind":"oneshot_callback","state":"opening"}]}"#))
         #expect(ports.first?.kind == .oneshotCallback)
 
-        let status = try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":8,"version":1,"history":"0000000000000000000000000000abcd","event_seq":9,"recorder_acked_seq":7,"recorder_state":"behind","computers_count":2}"#))
+        let status = try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":9,"version":1,"history":"0000000000000000000000000000abcd","event_seq":9,"recorder_acked_seq":7,"recorder_state":"behind","computers_count":2}"#))
         #expect(status.recorderState == .behind)
 
-        let verify = try RavineJSON.decode(RecordVerify.self, from: json(#"{"v":8,"ok":false,"checked_lines":12,"first_bad_seq":7}"#))
+        let verify = try RavineJSON.decode(RecordVerify.self, from: json(#"{"v":9,"ok":false,"checked_lines":12,"first_bad_seq":7}"#))
         #expect(verify.firstBadSeq == 7 && !verify.ok)
     }
 
     @Test func receiptsDecodeAsTheFactsRavineSaw() throws {
-        let list = try RavineJSON.rows(ReceiptSummary.self, from: json(#"{"v":8,"rows":[{"id":4,"computer":1,"from":null,"to":4,"started_ns":-5,"ended_ns":100,"title":"main #4"}]}"#))
+        let list = try RavineJSON.rows(ReceiptSummary.self, from: json(#"{"v":9,"rows":[{"id":4,"computer":1,"from":null,"to":4,"started_ns":-5,"ended_ns":100,"title":"main #4"}]}"#))
         #expect(list == [ReceiptSummary(id: 4, computer: 1, from: nil, to: 4, startedNs: -5, endedNs: 100, title: "main #4")])
 
         let detail = try RavineJSON.decode(ReceiptDetail.self, from: json("""
-        {"v":8,"summary":{"id":4,"computer":1,"from":3,"to":4,"started_ns":1,"ended_ns":2,"title":"main #3 to #4"},
+        {"v":9,"summary":{"id":4,"computer":1,"from":3,"to":4,"started_ns":1,"ended_ns":2,"title":"main #3 to #4"},
          "facts":[{"kind":"model_call","text":"claude, 1200 tokens"},{"kind":"tool_call","text":"pytest"},
           {"kind":"file_change","text":"src/a.py"},{"kind":"host_reached","text":"pypi.org"},{"kind":"gap","text":"no record 10:01 to 10:02"}],
          "omitted_facts":7}
@@ -397,7 +421,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(detail.facts.map(\.kind) == ReceiptFactKind.allCases)
         // The facts left out are a count beside the facts, never a fact.
         #expect(detail.omittedFacts == 7)
-        let none = try RavineJSON.decode(ReceiptDetail.self, from: json(#"{"v":8,"summary":{"id":4,"computer":1,"from":null,"to":null,"started_ns":1,"ended_ns":2,"title":""},"facts":[],"omitted_facts":0}"#))
+        let none = try RavineJSON.decode(ReceiptDetail.self, from: json(#"{"v":9,"summary":{"id":4,"computer":1,"from":null,"to":null,"started_ns":1,"ended_ns":2,"title":""},"facts":[],"omitted_facts":0}"#))
         #expect(none.facts.isEmpty && none.omittedFacts == 0)
     }
 
@@ -407,15 +431,15 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         // An export of JSON lines is text even though each line looks like an answer.
         let jsonl = #"{"v":1,"seq":1,"kind":"written","data":"x"}"# + "\n"
         #expect(try ExportOutput.decode(json(jsonl), wroteToPath: false) == .inlineText(jsonl))
-        #expect(try ExportOutput.decode(json(#"{"v":8,"kind":"written","data":"/Users/me/receipt-4"}"#), wroteToPath: true) == .written(path: "/Users/me/receipt-4"))
-        #expect(throws: RavineError.self) { try ExportOutput.decode(json(#"{"v":8,"kind":"text","data":"x"}"#), wroteToPath: true) }
+        #expect(try ExportOutput.decode(json(#"{"v":9,"kind":"written","data":"/Users/me/receipt-4"}"#), wroteToPath: true) == .written(path: "/Users/me/receipt-4"))
+        #expect(throws: RavineError.self) { try ExportOutput.decode(json(#"{"v":9,"kind":"text","data":"x"}"#), wroteToPath: true) }
         #expect(throws: RavineError.self) { try ExportOutput.decode(Data([0xff, 0xfe]), wroteToPath: false) }
     }
 
     @Test func secretDetailsDecodeWithoutAValue() throws {
         let add = try RavineJSON.decode(SecretAcceptedDetails.self, from: fixture("accepted_secrets_add.json"))
         #expect(add == SecretAcceptedDetails(op: nil, computer: nil, secret: 1, secretName: "github", allowedHosts: ["api.github.com"], placeholder: nil))
-        let attach = try RavineJSON.decode(SecretAcceptedDetails.self, from: json(#"{"v":8,"op":7,"computer":2,"secret":3,"checkpoint":null,"link":null,"port":null,"host_port":null,"name":null,"allowed_hosts":null,"placeholder":"ravine-secret-3"}"#))
+        let attach = try RavineJSON.decode(SecretAcceptedDetails.self, from: json(#"{"v":9,"op":7,"computer":2,"secret":3,"checkpoint":null,"link":null,"port":null,"host_port":null,"name":null,"allowed_hosts":null,"placeholder":"ravine-secret-3"}"#))
         #expect(attach.placeholder == "ravine-secret-3" && attach.op == 7 && attach.secretName == nil)
     }
 
@@ -427,21 +451,21 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(throws: RavineError.unsupportedVersion(4)) { try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":4}"#)) }
         #expect(throws: RavineError.unsupportedVersion(5)) { try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":5}"#)) }
         #expect(throws: RavineError.unsupportedVersion(6)) { try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":6}"#)) }
-        #expect(throws: RavineError.unsupportedVersion(7)) { try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":7}"#)) }
-        #expect(throws: RavineError.unsupportedVersion(9)) { try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":9}"#)) }
+        #expect(throws: RavineError.unsupportedVersion(8)) { try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":8}"#)) }
+        #expect(throws: RavineError.unsupportedVersion(10)) { try RavineJSON.decode(EngineStatus.self, from: json(#"{"v":10}"#)) }
         #expect(throws: RavineError.unsupportedVersion(0)) { try RavineJSON.rows(PortRow.self, from: json(#"{"v":0,"rows":[]}"#)) }
         let bad = [
-            "", "{", "[]", "null", #"{"rows":[]}"#, #"{"v":"1","rows":[]}"#, #"{"v":8}"#,
-            #"{"v":8,"rows":[{"id":1}]}"#,
-            #"{"v":8,"rows":[{"id":1,"computer":2,"guest_port":70000,"host_port":1,"kind":"forward","state":"open"}]}"#,
-            #"{"v":8,"rows":[{"id":1,"computer":2,"guest_port":1,"host_port":1,"kind":"tunnel","state":"open"}]}"#,
-            #"{"v":8,"rows":[{"id":-1,"computer":2,"guest_port":1,"host_port":1,"kind":"forward","state":"open"}]}"#,
+            "", "{", "[]", "null", #"{"rows":[]}"#, #"{"v":"1","rows":[]}"#, #"{"v":9}"#,
+            #"{"v":9,"rows":[{"id":1}]}"#,
+            #"{"v":9,"rows":[{"id":1,"computer":2,"guest_port":70000,"host_port":1,"kind":"forward","state":"open"}]}"#,
+            #"{"v":9,"rows":[{"id":1,"computer":2,"guest_port":1,"host_port":1,"kind":"tunnel","state":"open"}]}"#,
+            #"{"v":9,"rows":[{"id":-1,"computer":2,"guest_port":1,"host_port":1,"kind":"forward","state":"open"}]}"#,
         ]
         for text in bad {
             #expect(throws: RavineError.self, "\(text)") { try RavineJSON.rows(PortRow.self, from: json(text)) }
         }
         do {
-            _ = try RavineJSON.rows(PortRow.self, from: json(#"{"v":8,"rows":[{"id":1}]}"#))
+            _ = try RavineJSON.rows(PortRow.self, from: json(#"{"v":9,"rows":[{"id":1}]}"#))
         } catch {
             if case .decodingFailed(let why) = error { #expect(why.contains("missing key")) }
         }
@@ -455,10 +479,10 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         let first = lines[0]
         #expect(first.v == 1)
         #expect(first.prev == String(repeating: "0", count: 64))
-        #expect(first.timeString == "2026-12-09T17:55:14.663311000Z")
-        #expect(first.timeNs == 1_796_838_914_663_311_000)
+        #expect(first.timeString == "2026-12-10T19:14:49.379526000Z")
+        #expect(first.timeNs == 1_796_930_089_379_526_000)
         #expect(first.computer == .computer(1))
-        #expect(first.source == .engineEvent(seq: 2, history: "d4d565dce616b7457c867c2c125cc833"))
+        #expect(first.source == .engineEvent(seq: 2, history: "d53d508bd0f55bbb3d64c8b871038ef2"))
         #expect(first.is == .fact)
         #expect(first.kind == .event(.computerAdded))
         #expect(first.computerId == 1)
@@ -473,7 +497,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         // A line of `operation_finished` does not hold its computer: the scope it is in names it.
         #expect(try lines[3].engineEvent() == .operationFinished(op: 1, outcome: .failed(.driverFailed), computer: 1))
         // The time, to the microsecond a Date holds.
-        #expect(abs(first.time.timeIntervalSince1970 - 1_796_838_914.663311) < 0.000_001)
+        #expect(abs(first.time.timeIntervalSince1970 - 1_796_930_089.379526) < 0.000_001)
         #expect(first.raw.hasPrefix(#"{"v":1,"seq":1,"#))
     }
 
@@ -500,7 +524,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     @Test func renamedFieldsOfPortsAndCheckpointsReadBack() throws {
         let port = try RecordLine.decode(line: #"{"v":1,"seq":5,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":{"engine_event":9,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"port_opening","id":7,"computer_id":2,"guest_port":3000,"host_port":49152,"port_kind":"forward","state":"opening"}"#)
         #expect(port.portKind == .forward && port.computerId == 2)
-        #expect(try port.engineEvent() == .portOpening(PortRow(id: 7, computer: 2, guestPort: 3000, hostPort: 49152, kind: .forward, state: .opening)))
+        #expect(try port.engineEvent() == .portOpening(PortRow(id: 7, computer: 2, guestPort: 3000, hostPort: 49152, kind: .forward, state: .opening, grantedBy: .you)))
 
         let checkpoint = try RecordLine.decode(line: #"{"v":1,"seq":6,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"c2","source":{"engine_event":10,"history":"0000000000000000000000000000abcd"},"is":"fact","kind":"computer_checkpoint","computer_id":2,"checkpoint":4,"parent":3,"taken":true,"label":"before tests"}"#)
         #expect(checkpoint.taken == true && checkpoint.label == "before tests")
@@ -669,10 +693,10 @@ func json(_ text: String) -> Data { Data(text.utf8) }
 
     @Test func aServiceGrantOfTheRowIsRequiredNotGuessed() {
         // A computer row without its services is not a row of this version.
-        let row = #"{"v":8,"id":2,"name":"b","state":"stopped","network_mode":"closed","last_checkpoint":null,"parent_computer":null,"parent_checkpoint":null,"op":null,"hosts":[],"read_hosts":[],"ask_unlisted":false,"ask_revision":0}"#
+        let row = #"{"v":9,"id":2,"name":"b","state":"stopped","network_mode":"closed","last_checkpoint":null,"parent_computer":null,"parent_checkpoint":null,"op":null,"hosts":[],"read_hosts":[],"ask_unlisted":false,"ask_revision":0}"#
         #expect(throws: RavineError.self) { try RavineJSON.decode(ComputerRow.self, from: json(row)) }
         // An answer of the previous version is refused whole.
-        #expect(throws: RavineError.self) { try RavineJSON.decode(ComputerRow.self, from: json(row.replacingOccurrences(of: #""v":8"#, with: #""v":6"#))) }
+        #expect(throws: RavineError.self) { try RavineJSON.decode(ComputerRow.self, from: json(row.replacingOccurrences(of: #""v":9"#, with: #""v":6"#))) }
     }
 
     @Test func theFourNewRefusalsAreNamedInPlainWords() {

@@ -312,6 +312,11 @@ const Fed = union(enum) {
     applied: struct { out: core.Outputs, reply_lost: bool },
 };
 
+/// The ports programs in the computers listen on, and pre-grants are made of: few, so that a
+/// report and a pre-grant often meet, and reports change and repeat.
+pub const listen_first: u16 = 3000;
+pub const listen_ports = 6;
+
 pub fn World(comptime core_fault: core.Planted) type {
     return struct {
         const Self = @This();
@@ -364,6 +369,13 @@ pub fn World(comptime core_fault: core.Planted) type {
         /// it: a start's, or a restore's swap of a computer that ran. Gone once it exits, or is
         /// stopped or dropped.
         live: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+        /// The ports each helper binds, as its drivers were answered: an open done or given up
+        /// binds, by the helper of the generation it names when that one runs, unless the port's
+        /// id was closed before; a close done or given up releases it, and so does the helper's
+        /// exit (`no_binding_without_a_row`).
+        bindings: std.ArrayList(laws.Binding) = .empty,
+        /// The port ids a helper closed or saw finish: it never binds them again (`Tombstone`).
+        closed_ports: std.AutoHashMapUnmanaged(u64, void) = .empty,
         next_history: u128 = first_history,
         awake: u64 = 0,
 
@@ -430,6 +442,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             while (it.next()) |p| p.failed.deinit(gpa);
             w.policies.deinit(gpa);
             w.live.deinit(gpa);
+            w.bindings.deinit(gpa);
+            w.closed_ports.deinit(gpa);
             w.asked_again.deinit(gpa);
             w.delivered.deinit(gpa);
             w.catalog.deinit(gpa);
@@ -446,6 +460,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.log_pos = 0;
             w.log_high = 0;
             w.digests.clearRetainingCapacity();
+            w.bindings.clearRetainingCapacity();
+            w.closed_ports.clearRetainingCapacity();
             w.next_history = first_history;
             w.awake = 0;
             for (w.clients) |*c| {
@@ -472,7 +488,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                 },
                 .driver => |a| if (w.asked.items.len > 0) {
                     const waiting = w.asked.items.len;
-                    try w.answerWith(if (a.pick == actions.asked_last) waiting - 1 else a.pick % waiting, a.outcome, a.around, a.summary);
+                    try w.answerWith(if (a.pick == actions.asked_last) waiting - 1 else a.pick % waiting, a.outcome, a.around, a.applied, a.summary);
                 },
                 .stale_result => |a| try w.doStale(a),
                 .observe => |*a| try w.doObserve(a),
@@ -544,6 +560,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             while (it.next()) |p| p.failed.deinit(w.gpa);
             w.policies.clearRetainingCapacity();
             w.live.clearRetainingCapacity();
+            w.bindings.clearRetainingCapacity();
+            w.closed_ports.clearRetainingCapacity();
             w.cov.newHistory();
             same.project(w.scratch_view, w.state);
             w.lockstep.resetTo(w.scratch_view);
@@ -650,6 +668,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             }
             if (launched) |l| try w.tellHelper(l);
             w.markShownGone();
+            w.checkBindings();
+            if (w.violation != null) return .lost;
             if (!out.changed) {
                 w.cov.record(&t);
                 return w.taken(answered, .{ .out = out, .reply_lost = false });
@@ -813,6 +833,30 @@ pub fn World(comptime core_fault: core.Planted) type {
                         }
                         return;
                     }
+                },
+                // A forward names a port programs listen on, most of the time, and the preview
+                // names none; a pre-grant is a range of the ports programs listen on.
+                api.PortOpen => {
+                    value.computer = w.idOf(ids.ComputerId, Pick.of(value.computer));
+                    switch (value.kind) {
+                        .preview => value.guest_port = 0,
+                        .forward => if (value.guest_port % 4 != 0) {
+                            value.guest_port = listen_first + value.guest_port % listen_ports;
+                        } else if (value.guest_port == 0) {
+                            value.guest_port = 1;
+                        },
+                        .oneshot_callback => if (value.guest_port == 0) {
+                            value.guest_port = 1;
+                        },
+                    }
+                    return;
+                },
+                api.PortRange => {
+                    value.computer = w.idOf(ids.ComputerId, Pick.of(value.computer));
+                    const first = value.first % listen_ports;
+                    value.first = listen_first + first;
+                    value.last = value.first + value.last % (listen_ports - first);
+                    return;
                 },
                 else => {},
             }
@@ -1020,21 +1064,66 @@ pub fn World(comptime core_fault: core.Planted) type {
         // Drivers, observations and the clock
         // -------------------------------------------------------------------------------------
 
-        /// A driver answers the effect at `index` of those it was asked.
-        fn answer(w: *Self, index: usize, wanted: DriverOutcome, around: actions.Around) !void {
-            return w.answerWith(index, wanted, around, null);
+        /// A driver answers the effect at `index` of those it was asked. An answer that gave up
+        /// was carried out by the helper when `applied`, and never reached it otherwise.
+        fn answer(w: *Self, index: usize, wanted: DriverOutcome, around: actions.Around, applied: bool) !void {
+            return w.answerWith(index, wanted, around, applied, null);
         }
 
         /// A driver answers the effect at `index` of those it was asked, saying what an import
         /// sent when it says something.
-        fn answerWith(w: *Self, index: usize, wanted: DriverOutcome, around: actions.Around, summary: ?api.ImportSummary) !void {
+        fn answerWith(w: *Self, index: usize, wanted: DriverOutcome, around: actions.Around, applied: bool, summary: ?api.ImportSummary) !void {
             const asked = w.asked.items[index];
-            const result: DriverResult = .{
+            var result: DriverResult = .{
                 .effect = asked.row.id,
                 .op = asked.row.op,
                 .outcome = try w.catalog.answer(w.gpa, &asked.row.effect, wanted),
                 .summary = summary,
             };
+            // A helper answers an open of a port it binds the same again, and refuses a forward
+            // or a preview it closed (`Tombstone`).
+            switch (asked.row.effect) {
+                .open_port => |e| {
+                    for (w.bindings.items) |b| if (b.port == e.port) {
+                        result.outcome = .ok;
+                    };
+                    if (e.kind != .oneshot_callback and w.closed_ports.contains(ids.raw(e.port))) result.outcome = .{ .failed = .port_busy };
+                },
+                else => {},
+            }
+            // Planted: the open of a port a pre-grant opened is never answered.
+            switch (asked.row.effect) {
+                .open_port => |e| if (w.plants(.forward_never_answered)) if (laws.rowOf(&w.state.ports, e.port)) |row| {
+                    if (row.granted_by == .pre_grant) return;
+                },
+                else => {},
+            }
+            // What the helper did: an answer done or given up was carried out, and stays so
+            // whether the engine takes the answer or not.
+            var holds = true;
+            switch (asked.row.effect) {
+                // Planted: an open the helper never got is told done.
+                .open_port => if (w.plants(.open_never_reaches_the_helper) and result.outcome == .ok) {
+                    holds = false;
+                },
+                // Planted: a close the helper never got is told done.
+                .close_port => if (w.plants(.close_never_reaches_the_helper)) {
+                    result.outcome = .ok;
+                    holds = false;
+                },
+                else => {},
+            }
+            switch (result.outcome) {
+                .gave_up => if (!applied) switch (asked.row.effect) {
+                    .open_port, .close_port => {
+                        holds = false;
+                        w.cov.fault(.gave_up_never_reached_the_helper);
+                    },
+                    else => {},
+                },
+                .ok, .failed => {},
+            }
+            if (holds) try w.helperDid(&asked.row.effect, result.outcome);
             switch (try w.feed(&.{ .driver = result }, around)) {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "a driver's result was refused by validation"),
                 // The answer was lost with the engine: the driver answers again later.
@@ -1052,6 +1141,55 @@ pub fn World(comptime core_fault: core.Planted) type {
                     if (w.delivered.items.len >= delivered_max) _ = w.delivered.orderedRemove(0);
                     try w.delivered.append(w.gpa, result);
                 },
+            }
+        }
+
+        /// Keeps what a helper binds and releases as the driver answers `effect` with `outcome`.
+        fn helperDid(w: *Self, effect: *const core.Effect, outcome: DriverOutcome) !void {
+            switch (outcome) {
+                .ok, .gave_up => {},
+                .failed => return,
+            }
+            switch (effect.*) {
+                // Forwards and previews: a sign-in's one-shot port is bound for one response by
+                // a request of its own, outside the model of these ports.
+                .open_port => |e| {
+                    if (e.kind == .oneshot_callback) return;
+                    if (w.closed_ports.contains(ids.raw(e.port))) return;
+                    // A helper binds only for its own generation (`GenFence`).
+                    const running_gen = w.live.get(ids.raw(e.computer)) orelse return;
+                    if (running_gen != e.helper_gen) return;
+                    for (w.bindings.items) |b| if (b.port == e.port) return;
+                    try w.bindings.append(w.gpa, .{ .computer = e.computer, .helper_gen = running_gen, .port = e.port, .host_port = e.host_port });
+                },
+                .close_port => |e| try w.release(e.port),
+                else => {},
+            }
+        }
+
+        /// The port `port` is released, and never bound again.
+        fn release(w: *Self, port: ids.PortId) !void {
+            try w.closed_ports.put(w.gpa, ids.raw(port), {});
+            var i: usize = 0;
+            while (i < w.bindings.items.len) {
+                if (w.bindings.items[i].port == port) _ = w.bindings.orderedRemove(i) else i += 1;
+            }
+        }
+
+        /// `no_binding_without_a_row`, after every input: a binding of a helper that runs has
+        /// its row. A binding of a helper that no longer runs went with it.
+        fn checkBindings(w: *Self) void {
+            var i: usize = 0;
+            while (i < w.bindings.items.len) {
+                const b = w.bindings.items[i];
+                const running_gen = w.live.get(ids.raw(b.computer));
+                if (running_gen == null or running_gen.? != b.helper_gen) {
+                    _ = w.bindings.orderedRemove(i);
+                    continue;
+                }
+                if (laws.bindingWithoutRow(w.state, &b, running_gen)) |detail| return w.fail(.no_binding_without_a_row, detail);
+                w.cov.checked(.no_binding_without_a_row);
+                i += 1;
             }
         }
 
@@ -1120,12 +1258,35 @@ pub fn World(comptime core_fault: core.Planted) type {
                     if (w.isDead(h.computer, h.helper_gen)) return;
                     if (laws.rowOf(&w.state.computers, h.computer) == null) w.cov.fault(.observation_of_nothing);
                 },
-                .port_finished => |ref| if (laws.rowOf(&w.state.ports, ref.port)) |port| {
-                    switch (port.state) {
-                        .opening, .closing => w.cov.fault(.port_finished_early),
-                        .open => {},
+                .port_finished => |ref| {
+                    if (laws.rowOf(&w.state.ports, ref.port)) |port| {
+                        switch (port.state) {
+                            .opening, .closing => w.cov.fault(.port_finished_early),
+                            .open => {},
+                        }
+                    } else w.cov.fault(.observation_of_nothing);
+                    // The helper closed the one-shot port itself.
+                    try w.release(ref.port);
+                },
+                // A helper reports what its computer listens on only while it runs: lowest
+                // first, each once, none 0, from a few ports pre-grants are made of.
+                .listeners_seen => |*l| {
+                    l.computer = w.running(l.computer, l.helper_gen);
+                    l.helper_gen = w.helperGen(l.computer, l.helper_gen);
+                    if (w.isDead(l.computer, l.helper_gen)) return;
+                    if (laws.rowOf(&w.state.computers, l.computer) == null) w.cov.fault(.observation_of_nothing);
+                    var seen: [listen_ports]bool = @splat(false);
+                    var loopback: [listen_ports]bool = @splat(false);
+                    for (l.listeners.constSlice()) |x| {
+                        seen[x.port % listen_ports] = true;
+                        loopback[x.port % listen_ports] = x.loopback_only;
                     }
-                } else w.cov.fault(.observation_of_nothing),
+                    l.listeners.len = 0;
+                    for (seen, 0..) |on, k| {
+                        if (!on or l.listeners.isFull()) continue;
+                        l.listeners.appendAssumeCapacity(.{ .port = @intCast(listen_first + k), .loopback_only = loopback[k] });
+                    }
+                },
             }
             switch (try w.feed(&.{ .observation = observation }, a.around)) {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "an observation was refused by validation"),
@@ -1178,6 +1339,12 @@ pub fn World(comptime core_fault: core.Planted) type {
                 if (w.plants(.policy_never_answered) and is_policy) continue;
                 if (w.plants(.bind_never_answered) and is_bind) continue;
                 if (w.plants(.import_never_answered) and is_import) continue;
+                switch (effect.*) {
+                    .open_port => |e| if (w.plants(.forward_never_answered)) if (laws.rowOf(&w.state.ports, e.port)) |row| {
+                        if (row.granted_by == .pre_grant) continue;
+                    },
+                    else => {},
+                }
                 if (w.plants(.driver_never_answers) and !is_checkpoint and !is_policy and !is_bind and !is_import and !stuck_generic) {
                     stuck_generic = true;
                     continue;
@@ -1251,12 +1418,23 @@ pub fn World(comptime core_fault: core.Planted) type {
 
         /// `operations_succeed_without_faults`: the operation `op`, whose effect `effect` its
         /// driver was told to answer done, did not end failed when the catalog held what it
-        /// asks for. `after` is the last event before the answer.
+        /// asks for. `after` is the last event before the answer. A forward or a preview whose
+        /// open ended, of a computer that still listens with the helper that bound it, is open
+        /// and bound by that helper, or closing as no longer wanted (`OpenCompletesIfNoFault`);
+        /// a port whose close ended is gone, and no helper binds it (`ClosedIfNoFault`).
         fn succeeded(w: *const Self, op: ids.OperationId, effect: *const core.Effect, after: u64) ?[]const u8 {
+            // An answer the engine never took ends nothing.
+            if (laws.rowOf(&w.state.operations, op) != null) return null;
             const held = switch (effect.*) {
                 .create_checkpoint => true,
                 .fork_computer => |e| w.catalog.made.contains(ids.raw(e.checkpoint)),
                 .restore_checkpoint => |e| w.catalog.made.contains(ids.raw(e.checkpoint)),
+                .open_port => |e| return w.openCompleted(&e),
+                .close_port => |e| {
+                    if (laws.rowOf(&w.state.ports, e.port) != null) return "a port whose close its driver answered done is still there";
+                    for (w.bindings.items) |b| if (b.port == e.port) return "a port whose close its driver answered done is still bound";
+                    return null;
+                },
                 else => return null,
             };
             if (!held) return null;
@@ -1272,6 +1450,29 @@ pub fn World(comptime core_fault: core.Planted) type {
                 }
             }
             return null;
+        }
+
+        /// What is wrong with a forward or a preview whose open its driver answered done.
+        fn openCompleted(w: *const Self, e: *const core.effects.OpenPort) ?[]const u8 {
+            switch (e.kind) {
+                .forward, .preview => {},
+                .oneshot_callback => return null,
+            }
+            // Refused for a close or a refusal before: a fault's mark (`Tombstone`).
+            if (w.closed_ports.contains(ids.raw(e.port))) return null;
+            const computer = laws.rowOf(&w.state.computers, e.computer) orelse return null;
+            if (computer.helper_gen != e.helper_gen or !core.moves.listens(computer.state)) return null;
+            // The helper that bound it is gone, crashed before the faults stopped.
+            const running_gen = w.live.get(ids.raw(e.computer)) orelse return null;
+            if (running_gen != e.helper_gen) return null;
+            const row = laws.rowOf(&w.state.ports, e.port) orelse return "a port whose open its driver answered done is gone, though its computer still listens";
+            switch (row.state) {
+                .open => {},
+                .opening => return "a port whose open its driver answered done is still opening",
+                .closing => return null,
+            }
+            for (w.bindings.items) |b| if (b.port == e.port and b.host_port == row.host_port) return null;
+            return "a port shows open that its helper does not bind";
         }
 
         /// `computer` when it listens or is no computer the state holds; else the computer that
@@ -1422,7 +1623,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     // Planted: the input is refused, with a failure that is not its own.
                     if (w.plants(.malformed_input_refused_as_another)) code.* = switch (code.*) {
                         .invalid_input => .invalid_host,
-                        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken => .invalid_input,
+                        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .port_grant_overlaps, .unknown_port_grant => .invalid_input,
                         .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small => .invalid_input,
                         .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host => .invalid_input,
                         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => .invalid_input,
@@ -1556,8 +1757,10 @@ pub fn World(comptime core_fault: core.Planted) type {
             const wanted = laws.wantedSignIns(w.state);
             const ring_before = w.state.ring.last;
             var checkpoint_work = false;
+            var port_work = false;
             for (w.state.operations.constSlice()) |*op| switch (op.work) {
                 .create_checkpoint, .restore, .fork => checkpoint_work = true,
+                .open_port, .close_port => port_work = true,
                 else => {},
             };
             // The imports and copy-ins under way, and the lines that come to tell them.
@@ -1576,7 +1779,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                         },
                         else => {},
                     }
-                    try w.answerWith(index, told, actions.calm, settle_summary);
+                    try w.answerWith(index, told, actions.calm, true, settle_summary);
                     if (w.violation != null) return;
                     laws.watchImports(w.state, &imports, last);
                     if (w.succeeded(asked.op, &asked.effect, last)) |detail| return w.fail(.operations_succeed_without_faults, detail);
@@ -1593,7 +1796,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                 }
                 if (w.violation != null) return;
             }
-            if (checkpoint_work) w.cov.checked(.operations_succeed_without_faults);
+            if (checkpoint_work or port_work) w.cov.checked(.operations_succeed_without_faults);
             for (w.dead.items) |h| {
                 if (h.shown_gone) continue;
                 // Still held: the operation that holds it is the law of operations' to end.
@@ -1613,6 +1816,21 @@ pub fn World(comptime core_fault: core.Planted) type {
             for (imports.constSlice()) |*i| {
                 if (!i.exited) w.cov.checked(.a_fault_free_import_is_done);
             }
+            // Pre-granted listeners left to open for want of room in one input open with the
+            // clock, and their opens are answered.
+            var rounds: usize = 0;
+            while (w.state.realise_due and rounds < laws.bounds.expiry_ticks) : (rounds += 1) {
+                _ = try w.tick(w.awake, actions.calm);
+                if (w.violation != null) return;
+                var more: usize = 0;
+                while (more < laws.bounds.drain_answers) : (more += 1) {
+                    const index = w.nextToAnswer() orelse break;
+                    try w.answer(index, .ok, actions.calm, true);
+                    if (w.violation != null) return;
+                }
+            }
+            if (laws.listenersOpened(w.state)) |detail| return w.fail(.covered_listener_opens, detail);
+            if (w.state.listeners.len != 0 and w.state.port_grants.len != 0) w.cov.checked(.covered_listener_opens);
             if (laws.operationsEnded(w.state)) |detail| return w.fail(.operations_end_once_drivers_answer, detail);
             if (under_way) w.cov.checked(.operations_end_once_drivers_answer);
 
@@ -1621,7 +1839,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             var oneshot = false;
             for (w.state.ports.constSlice()) |*port| switch (port.kind) {
                 .oneshot_callback => oneshot = true,
-                .forward => {},
+                .forward, .preview => {},
             };
             if (!w.plants(.clock_stands_still)) w.awake += limits.link_ttl_ns;
             var ticks: usize = 0;

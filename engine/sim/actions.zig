@@ -33,6 +33,8 @@
 //! - every `DriverFailure`, for every effect (`Coverage.failures`, `Coverage.works`): the disk
 //!   fills, the port is taken, the checkpoint is not there, the virtual machine dies.
 //! - `port_finished_early`: a one-shot port forwards its response before its driver answered.
+//! - `gave_up_never_reached_the_helper`: a driver gave up on an open or a close of a port its
+//!   helper never got; otherwise the helper carried out what a driver gave up on.
 //! - `observation_of_nothing`: a driver saw something of a computer or a port that is gone.
 //!
 //! The engine's process stops at any point, and its disk tears the write under way:
@@ -76,6 +78,7 @@ pub const Fault = enum {
     result_for_no_effect,
     result_after_a_restart,
     port_finished_early,
+    gave_up_never_reached_the_helper,
     observation_of_nothing,
     stopped_before_a_write,
     write_torn,
@@ -187,6 +190,9 @@ pub const Driver = struct {
     /// What the driver says an import sent, whatever the effect: the core reads it only of an
     /// import.
     summary: ?api.ImportSummary = null,
+    /// Of an answer that gave up: whether the helper carried out what was asked, or never got
+    /// it. The driver cannot tell which (`DGiveUpEarly`, `DGiveUpLost`).
+    applied: bool = true,
 };
 
 pub const Stale = enum(u8) {

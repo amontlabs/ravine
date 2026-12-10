@@ -354,8 +354,13 @@ test "links, callback ports, secrets and hosts follow their events" {
     try h.follow();
     try h.run(.{ .observation = .{ .port_finished = .{ .port = approved.link_callback.port } } });
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
-    try testing.expectEqual(refused(.not_supported_in_mvp), try h.call(s, 7, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
-    try testing.expectEqual(refused(.not_supported_in_mvp), try h.call(s, 8, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8080, .kind = .oneshot_callback } } }));
+    // You open a forward at the lowest port the engine gives; a callback opens only with its link.
+    const forward = try acceptedOf(try h.call(s, 7, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    try testing.expectEqual(limits.host_port_first, forward.port.host_port);
+    try h.driverOk();
+    try testing.expectEqual(api.PortState.open, h.state.ports.items[0].state);
+    try testing.expectEqual(api.PortGrantedBy.you, h.state.ports.items[0].granted_by);
+    try testing.expectEqual(refused(.not_allowed), try h.call(s, 8, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8080, .kind = .oneshot_callback } } }));
 
     // A link left unanswered expires with the clock, which the core asks for.
     try h.run(try asked(m.base, "https://example.com"));
@@ -403,8 +408,15 @@ test "a stop cancels its computer's links and closes its ports; an old helper's 
     try testing.expectEqual(@as(u16, 1), h.state.ports.len);
     _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
     try testing.expectEqual(@as(u16, 0), h.state.links.len);
+    // The open port closes by an operation of its own, started with the stop, that must hold.
+    try testing.expectEqual(api.PortState.closing, h.state.ports.items[0].state);
+    try testing.expectEqual(@as(usize, 2), h.out.effects.len);
+    const stop_row = h.out.effects.constSlice()[0];
+    const close_row = h.out.effects.constSlice()[1];
+    try testing.expect(h.state.operations.items[1].work.close_port.must);
+    try h.finish(close_row, .ok);
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
-    try h.driverOk();
+    try h.finish(stop_row, .ok);
     // A link asked by the helper of the run that ended is not kept, nor one of a stopped computer.
     try h.run(try asked(m.base, "https://example.com/b"));
     try testing.expect(!h.out.changed);
@@ -999,22 +1011,23 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
-    // Format 7, with its checksum made: refused by name, never dropped as a tail.
+    // Format 8, with its checksum made: refused by name, never dropped as a tail.
     var newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 7, .little);
+    std.mem.writeInt(u16, newer[32..34], 8, .little);
     codec.resealSlot(newer[0..slot.len]);
     var body: input.Body = undefined;
     try testing.expectError(error.VersionUnsupported, codec.decodeSlot(newer[0..slot.len], &body));
     try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{newer[0..slot.len]}));
-    // Format 7 without its checksum: damage.
+    // Format 8 without its checksum: damage.
     newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 7, .little);
+    std.mem.writeInt(u16, newer[32..34], 8, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
-    // Formats 1 to 5, the layouts of before: refused by name, never read as damage. Format 3
+    // Formats 1 to 6, the layouts of before: refused by name, never read as damage. Format 3
     // had no rules that name a tool or an extension, no held tool, and no extension parts;
     // format 4 no import and no copy-in; format 5 no calls on services, no service or field
-    // rules and no held service.
-    for ([_]u16{ 1, 2, 3, 4, 5 }) |older| {
+    // rules and no held service; format 6 no calls on ports reached from your Mac and no
+    // listeners.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6 }) |older| {
         var old_slot = log.slots[0];
         std.mem.writeInt(u16, old_slot[32..34], older, .little);
         codec.resealSlot(old_slot[0..slot.len]);
@@ -1034,26 +1047,26 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 11, and a slot as format 6: each has its own version.
-    try testing.expectEqual(@as(u16, 11), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 12, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 12, .little);
+    // A state is saved as format 12, and a slot as format 7: each has its own version.
+    try testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, state_copy[8..10], .little));
+    try testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    // Format 13, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 13, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    // Formats 1 to 10, the layouts of before: refused by name, never read as damage. Format 2
+    // Formats 1 to 11, the layouts of before: refused by name, never read as damage. Format 2
     // held a role on each computer, format 3 events that did not name their computer, and
     // format 4 no helper generation, policy number or secret digest, format 6 no read hosts,
     // format 7 no rules or asks, format 8 no extensions, panels or tool rules, format 9 no
-    // import or copy-in, and format 10 no services.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) |older| {
+    // import or copy-in, format 10 no services, and format 11 no listeners or pre-grants.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 11, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 12, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1168,7 +1181,7 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 9 }) |other| {
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 10 }) |other| {
         raw.frame.header.version = other;
         try testing.expectError(error.VersionUnsupported, input.validate(&raw));
     }
@@ -2499,7 +2512,9 @@ test "a close asked again while a stop or a swap held the computer ends with tha
                 try h.driverOk();
                 try h.driverOk();
                 _ = try acceptedOf(try h.call(s, m.next + 4, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
-                try h.driverOk();
+                // The stop and the close of the callback port it started.
+                const stop_rows = h.out.effects;
+                for (stop_rows.constSlice()) |row| try h.finish(row, .ok);
                 _ = try acceptedOf(try h.call(s, m.next + 5, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
             },
             .swap => {
@@ -3114,6 +3129,24 @@ test "an answer the helper never confirmed is sent again, its tries from zero, o
     try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = line } } });
     try testing.expect(lineAt(&h, m.base, 1) == null);
     try h.follow();
+}
+
+test "an answered line of a computer being dropped is not sent again when its helper is reached" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "new.example", 0, 1));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_once));
+    try h.finish(answerRow(&h) orelse return error.TestUnexpectedResult, .ok);
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 1).?.status);
+    // The computer's helper exits, and a drop of it is under way.
+    try h.run(.{ .observation = .{ .computer_exited = .{ .computer = m.base, .helper_gen = gen } } });
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+    // The helper of the run that ended is reached again: nothing is sent to it.
+    try h.run(.{ .observation = .{ .helper_listening = .{ .computer = m.base, .helper_gen = gen } } });
+    try testing.expect(answerRow(&h) == null);
 }
 
 test "an answer waiting out its pause goes at once, its tries from zero, when the engine reaches the helper again" {
@@ -4152,5 +4185,381 @@ test "a rule names a host or a service, never both; a field is a service rule's,
     deny.field = null;
     _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = deny } } }));
     try testing.expectEqual(@as(u16, 2), h.state.rules.len);
+    try h.follow();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ports reached from your Mac (`ports-reached-from-your-mac`)
+// ---------------------------------------------------------------------------------------------
+
+/// What `computer`'s helper of generation `helper_gen` reports it listens on.
+fn listening(computer: ids.ComputerId, helper_gen: u32, ports: []const u16) input.Raw {
+    var seen: input.ListenersSeen = .{ .computer = computer, .helper_gen = helper_gen, .listeners = .{} };
+    for (ports) |p| seen.listeners.appendAssumeCapacity(.{ .port = p, .loopback_only = p % 2 == 0 });
+    return .{ .observation = .{ .listeners_seen = seen } };
+}
+
+fn portOf(h: *const Harness, computer: ids.ComputerId, guest_port: u16) ?*const api.PortRow {
+    for (h.state.ports.constSlice()) |*p| {
+        if (p.computer == computer and p.guest_port == guest_port) return p;
+    }
+    return null;
+}
+
+fn listenerOf(h: *const Harness, computer: ids.ComputerId, port: u16) ?*const api.ListenerRow {
+    for (h.state.listeners.constSlice()) |*l| {
+        if (l.computer == computer and l.port == port) return l;
+    }
+    return null;
+}
+
+/// Answers every effect the last input put out with `outcome`.
+fn finishAll(h: *Harness, outcome: core.effects.DriverOutcome) !void {
+    const rows = h.out.effects;
+    for (rows.constSlice()) |row| try h.finish(row, outcome);
+}
+
+fn portsGrantCall(computer: ids.ComputerId, first: u16, last: u16) api.MutationCall {
+    return .{ .ports = .{ .grant = .{ .computer = computer, .first = first, .last = last } } };
+}
+
+fn portsRevokeCall(computer: ids.ComputerId, first: u16, last: u16) api.MutationCall {
+    return .{ .ports = .{ .revoke = .{ .computer = computer, .first = first, .last = last } } };
+}
+
+test "every computer holds its whole share of listeners and pre-grants at once" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    var n: u64 = 1;
+    var made: [limits.computers]ids.ComputerId = undefined;
+    for (&made, 0..) |*id, i| {
+        var name_buf: [8]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "m{d}", .{i});
+        id.* = (try acceptedOf(try h.call(s, n, try setupCall(name)))).computer.computer;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, n + 1, .{ .computers = .{ .start = .{ .computer = id.* } } }));
+        try h.driverOk();
+        n += 2;
+        // Pre-grants of ports it does not listen on, so none opens a port.
+        for (0..limits.port_grants_per_computer) |k| {
+            const port: u16 = @intCast(20000 + 10 * k);
+            _ = try acceptedOf(try h.call(s, n, portsGrantCall(id.*, port, port)));
+            n += 1;
+        }
+        var ports: [limits.listeners_per_computer]u16 = undefined;
+        for (&ports, 0..) |*p, k| p.* = @intCast(2000 + k);
+        try h.run(listening(id.*, 1, &ports));
+    }
+    // A computer that fills its share never takes another's: the last one holds all of its own.
+    for (made) |id| {
+        var listeners: usize = 0;
+        for (h.state.listeners.constSlice()) |*l| listeners += @intFromBool(l.computer == id);
+        var grants: usize = 0;
+        for (h.state.port_grants.constSlice()) |*g| grants += @intFromBool(g.computer == id);
+        try testing.expectEqual(@as(usize, limits.listeners_per_computer), listeners);
+        try testing.expectEqual(@as(usize, limits.port_grants_per_computer), grants);
+    }
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try h.follow();
+}
+
+test "a report alone opens nothing; a pre-grant opens what it covers, and only that" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    try h.run(listening(m.base, 1, &.{ 3000, 5173 }));
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try testing.expectEqual(@as(usize, 0), h.out.effects.len);
+    // A report of another generation is not heard.
+    try h.run(listening(m.base, 2, &.{4000}));
+    try testing.expect(!h.out.changed);
+    // The same report again changes nothing.
+    try h.run(listening(m.base, 1, &.{ 3000, 5173 }));
+    try testing.expect(!h.out.changed);
+    const granted = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 5000, 5999)));
+    try testing.expectEqual(@as(u16, 5000), granted.ports_granted.first);
+    // 5173 opens, by the pre-grant, at the lowest port the engine gives; 3000 does not.
+    const row = portOf(&h, m.base, 5173) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(api.PortGrantedBy.pre_grant, row.granted_by);
+    try testing.expectEqual(limits.host_port_first, row.host_port);
+    try testing.expect(portOf(&h, m.base, 3000) == null);
+    switch (h.lastEffect().effect) {
+        .open_port => |e| {
+            try testing.expectEqual(api.PortKind.forward, e.kind);
+            try testing.expectEqual(@as(u32, 1), e.helper_gen);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try h.driverOk();
+    try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 5173).?.state);
+    // A grant that overlaps is refused; one of other ports is not.
+    try testing.expectEqual(refused(.port_grant_overlaps), try h.call(m.session, m.next + 1, portsGrantCall(m.base, 5900, 6100)));
+    // A listener that comes later in a pre-granted range opens as it is reported.
+    try h.run(listening(m.base, 1, &.{ 5173, 5174 }));
+    try testing.expectEqual(api.PortState.opening, portOf(&h, m.base, 5174).?.state);
+    try h.driverOk();
+    try h.follow();
+}
+
+test "you open a forward or the preview; each port of a computer once, only while it listens" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    // A stopped computer listens on nothing.
+    try testing.expectEqual(refused(.invalid_state), try h.call(m.session, m.next, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    try h.driverOk();
+    const forward = try acceptedOf(try h.call(m.session, m.next + 2, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    try h.driverOk();
+    const preview = try acceptedOf(try h.call(m.session, m.next + 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 0, .kind = .preview } } }));
+    try testing.expectEqual(forward.port.host_port + 1, preview.port.host_port);
+    try h.driverOk();
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 4, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, m.next + 5, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 0, .kind = .preview } } }));
+    // A forward of no port, or a preview of one, does not reach the core.
+    try testing.expectError(error.InvalidInput, h.call(m.session, m.next + 6, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 0, .kind = .forward } } }));
+    try testing.expectError(error.InvalidInput, h.call(m.session, m.next + 6, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 80, .kind = .preview } } }));
+    try testing.expectError(error.InvalidInput, h.call(m.session, m.next + 6, portsGrantCall(m.base, 10, 9)));
+    // A pre-grant or its revoke starts at 1024 at the lowest: the ports below are root's.
+    try testing.expectError(error.InvalidInput, h.call(m.session, m.next + 6, portsGrantCall(m.base, 1023, 2000)));
+    try testing.expectError(error.InvalidInput, h.call(m.session, m.next + 6, portsRevokeCall(m.base, 80, 80)));
+    _ = try acceptedOf(try h.call(m.session, m.next + 6, portsGrantCall(m.base, 1024, 1024)));
+    try h.follow();
+}
+
+test "a port of your Mac refused as busy is not given again: the next open, yours or a pre-grant's, takes another" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const first = try acceptedOf(try h.call(m.session, m.next, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    try testing.expectEqual(limits.host_port_first, first.port.host_port);
+    // Another program of your Mac holds it: the helper refuses the open.
+    try h.finish(h.lastEffect(), .{ .failed = .port_busy });
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    const again = try acceptedOf(try h.call(m.session, m.next + 1, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    try testing.expectEqual(limits.host_port_first + 1, again.port.host_port);
+    try h.driverOk();
+    // A pre-grant's open is given the next free one too.
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, portsGrantCall(m.base, 5000, 5000)));
+    try h.run(listening(m.base, 1, &.{5000}));
+    try testing.expectEqual(limits.host_port_first + 2, portOf(&h, m.base, 5000).?.host_port);
+    // It is refused too: the one after it is given next.
+    try h.finish(h.lastEffect(), .{ .failed = .port_busy });
+    const preview = try acceptedOf(try h.call(m.session, m.next + 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 0, .kind = .preview } } }));
+    try testing.expectEqual(limits.host_port_first + 3, preview.port.host_port);
+    try h.driverOk();
+    // A failure that is not your Mac's refusal moves nothing.
+    _ = try acceptedOf(try h.call(m.session, m.next + 4, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 4000, .kind = .forward } } }));
+    try h.finish(h.lastEffect(), .gave_up);
+    try testing.expectEqual(@as(u16, 3), h.state.host_port_from);
+    try h.follow();
+}
+
+test "the search for a free port of your Mac goes around past the last port given" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    // The given ports were refused up to the one before the last.
+    h.state.host_port_from = limits.host_ports - 1;
+    const last = try acceptedOf(try h.call(m.session, m.next, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    try testing.expectEqual(limits.host_port_first + limits.host_ports - 1, last.port.host_port);
+    try h.finish(h.lastEffect(), .{ .failed = .port_busy });
+    try testing.expectEqual(@as(u16, 0), h.state.host_port_from);
+    const around = try acceptedOf(try h.call(m.session, m.next + 1, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    try testing.expectEqual(limits.host_port_first, around.port.host_port);
+    try h.driverOk();
+    // Where the search starts is saved with the state, and so read back.
+    h.state.host_port_from = 1;
+    try h.state.check();
+    h.state.host_port_from = limits.host_ports;
+    try testing.expectError(error.HostPortOutOfRange, h.state.check());
+    h.state.host_port_from = 0;
+}
+
+test "a forward never takes a port of your Mac granted to a computer as a service, or with a grant under way" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    var n = m.next;
+    const open = struct {
+        fn call(computer: ids.ComputerId, guest_port: u16) api.MutationCall {
+            return .{ .ports = .{ .open = .{ .computer = computer, .guest_port = guest_port, .kind = .forward } } };
+        }
+    }.call;
+    // A grant under way already holds the first port the engine gives.
+    _ = try acceptedOf(try h.call(s, n, try grantCall(m.base, limits.host_port_first, "web")));
+    n += 1;
+    const granting = h.lastEffect();
+    const first = try acceptedOf(try h.call(s, n, open(m.base, 3000)));
+    n += 1;
+    try testing.expectEqual(limits.host_port_first + 1, first.port.host_port);
+    try h.driverOk();
+    // Once granted, it is held still.
+    try h.finish(granting, .ok);
+    try testing.expect(grantIn(&h, m.base, limits.host_port_first) != null);
+    const second = try acceptedOf(try h.call(s, n, open(m.base, 4000)));
+    n += 1;
+    try testing.expectEqual(limits.host_port_first + 2, second.port.host_port);
+    try h.driverOk();
+    // Revoked, it is given again.
+    _ = try acceptedOf(try h.call(s, n, revokeCall(m.base, limits.host_port_first)));
+    n += 1;
+    try h.driverOk();
+    const third = try acceptedOf(try h.call(s, n, open(m.base, 5000)));
+    try testing.expectEqual(limits.host_port_first, third.port.host_port);
+    try h.driverOk();
+    try h.follow();
+}
+
+test "a fork does not take its source's pre-grants: what it listens on opens only once you grant it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 3000, 3001)));
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
+    try h.driverOk();
+    const fork = (try acceptedOf(try h.call(m.session, m.next + 2, .{ .checkpoints = .{ .fork = .{
+        .computer = m.base,
+        .checkpoint = ids.make(ids.CheckpointId, 1),
+        .name = try api.ComputerName.init("fork"),
+    } } }))).computer.computer;
+    try h.driverOk();
+    for (h.state.port_grants.constSlice()) |*g| try testing.expect(g.computer != fork);
+    try testing.expectEqual(@as(u16, 1), h.state.port_grants.len);
+    // Started and reporting the port its source pre-granted, the fork opens nothing.
+    _ = try acceptedOf(try h.call(m.session, m.next + 3, .{ .computers = .{ .start = .{ .computer = fork } } }));
+    try h.driverOk();
+    try h.run(listening(fork, 1, &.{3000}));
+    try testing.expect(portOf(&h, fork, 3000) == null);
+    try testing.expectEqual(@as(usize, 0), h.out.effects.len);
+    // Granted on the fork itself, it opens.
+    _ = try acceptedOf(try h.call(m.session, m.next + 4, portsGrantCall(fork, 3000, 3000)));
+    try testing.expectEqual(api.PortState.opening, portOf(&h, fork, 3000).?.state);
+    try h.follow();
+}
+
+test "a port you close passes its listener over until you grant it again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 3000, 3000)));
+    try h.run(listening(m.base, 1, &.{3000}));
+    try h.driverOk();
+    const port = portOf(&h, m.base, 3000).?.id;
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .ports = .{ .close = .{ .port = port } } }));
+    try testing.expect(listenerOf(&h, m.base, 3000).?.passed);
+    try testing.expect(!h.state.operations.items[0].work.close_port.must);
+    try h.driverOk();
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    // Reported again, it stays passed over: nothing opens it.
+    try h.run(listening(m.base, 1, &.{3000}));
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    // Revoked and granted again, it opens.
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, portsRevokeCall(m.base, 3000, 3000)));
+    _ = try acceptedOf(try h.call(m.session, m.next + 3, portsGrantCall(m.base, 3000, 3000)));
+    try testing.expect(!listenerOf(&h, m.base, 3000).?.passed);
+    try testing.expectEqual(api.PortState.opening, portOf(&h, m.base, 3000).?.state);
+    // An open that fails passes it over again.
+    try h.finish(h.lastEffect(), .{ .failed = .port_busy });
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try testing.expect(listenerOf(&h, m.base, 3000).?.passed);
+    try h.follow();
+}
+
+test "a failed close you asked for leaves a wanted port open; one that must hold is asked again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 3000, 3001)));
+    try h.run(listening(m.base, 1, &.{ 3000, 3001 }));
+    try finishAll(&h, .ok);
+    const first = portOf(&h, m.base, 3000).?.id;
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .ports = .{ .close = .{ .port = first } } }));
+    try h.finish(h.lastEffect(), .gave_up);
+    try testing.expectEqual(api.PortState.open, portOf(&h, m.base, 3000).?.state);
+    // A revoke closes both by closes that hold: a failure is asked again, never leaves it open.
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, portsRevokeCall(m.base, 3000, 3001)));
+    try testing.expectEqual(@as(usize, 2), h.out.effects.len);
+    const closes = h.out.effects;
+    for (closes.constSlice()) |row| try h.finish(row, .{ .failed = .failed });
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 3000).?.state);
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 3001).?.state);
+    var guard: usize = 0;
+    while (h.state.ports.len > 0) : (guard += 1) {
+        try testing.expect(guard < 4);
+        try tickToDeadline(&h);
+        try testing.expect(h.out.effects.len > 0);
+        try finishAll(&h, .ok);
+    }
+    try h.follow();
+}
+
+test "a stop closes every open port by a close that holds; a stop that fails opens covered listeners again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 3000, 3000)));
+    try h.run(listening(m.base, 1, &.{3000}));
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+    const stop_row = h.out.effects.constSlice()[0];
+    const close_row = h.out.effects.constSlice()[1];
+    try testing.expectEqual(api.PortState.closing, portOf(&h, m.base, 3000).?.state);
+    // Listeners stay until the computer is stopped.
+    try testing.expect(listenerOf(&h, m.base, 3000) != null);
+    try h.finish(stop_row, .{ .failed = .failed });
+    try testing.expectEqual(api.ComputerState.running, h.state.computers.items[0].state);
+    // The close goes on, and once done the pre-grant opens the listener again.
+    try h.finish(close_row, .ok);
+    try testing.expectEqual(api.PortState.opening, portOf(&h, m.base, 3000).?.state);
+    try h.driverOk();
+    // A stop that runs leaves nothing: the close's row goes once its driver answers, and the
+    // listeners go with the run.
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+    const rows = h.out.effects;
+    try h.finish(rows.constSlice()[0], .ok);
+    try testing.expectEqual(@as(u16, 0), h.state.listeners.len);
+    try h.finish(rows.constSlice()[1], .gave_up);
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+    // The pre-grant stays, across the stop.
+    try testing.expectEqual(@as(u16, 1), h.state.port_grants.len);
+    try h.follow();
+}
+
+test "a report read while the computer starts opens what is pre-granted once the start ends" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 8000, 8001)));
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    const start = h.lastEffect();
+    try h.run(listening(m.base, 1, &.{8000}));
+    try testing.expect(listenerOf(&h, m.base, 8000) != null);
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try h.finish(start, .ok);
+    try testing.expectEqual(api.PortState.opening, portOf(&h, m.base, 8000).?.state);
+    try h.follow();
+}
+
+test "what one input cannot hold opens at once with the next tick" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, portsGrantCall(m.base, 1024, 60000)));
+    var ports: [limits.listeners_per_computer]u16 = undefined;
+    for (&ports, 0..) |*p, i| p.* = @intCast(2000 + i);
+    // Each listener's opening is an effect, and more than one input puts out wait.
+    try h.run(listening(m.base, 1, &ports));
+    const opened = @min(limits.ports_per_computer, limits.listeners_per_computer, limits.operations);
+    var guard: usize = 0;
+    while (h.state.realise_due) : (guard += 1) {
+        try testing.expect(guard < 64);
+        try testing.expectEqual(@as(?u64, h.state.awake_ns), h.out.deadline_awake_ns);
+        try tickToDeadline(&h);
+    }
+    try testing.expectEqual(@as(usize, opened), h.state.ports.len);
     try h.follow();
 }

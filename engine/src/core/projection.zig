@@ -24,6 +24,8 @@ pub const Projection = struct {
     rules: api.List(api.RuleRow, limits.rules),
     ask_lines: api.List(api.AskLineRow, limits.ask_lines),
     extensions: api.List(api.ExtensionRow, limits.extension_installs),
+    listeners: api.List(api.ListenerRow, limits.listeners),
+    port_grants: api.List(api.PortRange, limits.port_grants),
 
     /// The whole state the clients see, at the engine's last event. In place: it is too large
     /// for the stack.
@@ -47,6 +49,8 @@ pub const Projection = struct {
             if (t.shown) self.ask_lines.appendAssumeCapacity(row.*);
         }
         self.extensions = state.extensions;
+        self.listeners = state.listeners;
+        self.port_grants = state.port_grants;
     }
 
     /// Makes this projection equal `other`, copying only the rows in use.
@@ -68,6 +72,8 @@ pub const Projection = struct {
         meta.copyList(&self.rules, &other.rules);
         meta.copyList(&self.ask_lines, &other.ask_lines);
         meta.copyList(&self.extensions, &other.extensions);
+        meta.copyList(&self.listeners, &other.listeners);
+        meta.copyList(&self.port_grants, &other.port_grants);
     }
 
     /// Fails unless everything that holds of a state a client shows holds of this one
@@ -128,6 +134,8 @@ pub const Projection = struct {
                 removeWhere(&self.rules, e.computer);
                 removeWhere(&self.ask_lines, e.computer);
                 removeWhere(&self.extensions, e.computer);
+                removeWhere(&self.listeners, e.computer);
+                removeWhere(&self.port_grants, e.computer);
             },
             .computer_checkpoint => |e| (try self.computer(e.computer)).last_checkpoint = e.checkpoint,
             .computer_epochs => |e| {
@@ -239,6 +247,25 @@ pub const Projection = struct {
                 for (c.services.constSlice(), 0..) |*g, i| {
                     if (g.port == e.port) {
                         c.services.orderedRemove(i);
+                        return;
+                    }
+                }
+                return error.UnknownRow;
+            },
+            // A computer's listeners are told whole: its rows go, and the set told comes last.
+            .listeners_changed => |*e| {
+                _ = try self.computer(e.computer);
+                removeWhere(&self.listeners, e.computer);
+                for (e.rows.constSlice()) |*l| try append(&self.listeners, .{ .computer = e.computer, .port = l.port, .loopback_only = l.loopback_only, .passed = l.passed });
+            },
+            .port_granted => |e| {
+                _ = try self.computer(e.computer);
+                try append(&self.port_grants, e);
+            },
+            .port_revoked => |e| {
+                for (self.port_grants.constSlice(), 0..) |g, i| {
+                    if (g.computer == e.computer and g.first == e.first and g.last == e.last) {
+                        self.port_grants.orderedRemove(i);
                         return;
                     }
                 }

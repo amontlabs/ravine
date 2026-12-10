@@ -61,9 +61,13 @@ enum Wire {
             "ports": p.ports.map { o in
                 [
                     "id": o.id, "computer": o.computer, "guest_port": o.guestPort, "host_port": o.hostPort,
-                    "kind": o.kind.rawValue, "state": o.state.rawValue,
+                    "kind": o.kind.rawValue, "state": o.state.rawValue, "granted_by": o.grantedBy.rawValue,
                 ] as [String: Any]
             },
+            "listeners": p.listeners.map {
+                ["computer": $0.computer, "port": $0.port, "loopback_only": $0.loopbackOnly, "passed": $0.passed] as [String: Any]
+            },
+            "port_grants": p.portGrants.map { ["computer": $0.computer, "first": $0.first, "last": $0.last] as [String: Any] },
             "operations": p.operations.map { o in
                 ["id": o.id, "computer": null(o.computer), "kind": o.kind.rawValue] as [String: Any]
             },

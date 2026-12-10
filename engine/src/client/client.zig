@@ -1792,6 +1792,8 @@ const RebuiltEngine = struct {
         self.whole.rules.len = 0;
         self.whole.ask_lines.len = 0;
         self.whole.extensions.len = 0;
+        self.whole.listeners.len = 0;
+        self.whole.port_grants.len = 0;
 
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);

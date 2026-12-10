@@ -51,17 +51,14 @@ const EffectTag = std.meta.Tag(core.Effect);
 // ---------------------------------------------------------------------------------------------
 
 const MutationExpectation = enum {
-    /// Accepted end-to-end by engine core, MockDriver, and HelperDriver.
+    /// Accepted end-to-end by engine core, MockDriver, and HelperDriver: `ports.open` among them,
+    /// a forward or the preview (`ports-reached-from-your-mac`).
     supported,
-    /// Intentionally refused with `not_supported_in_mvp` in MVP (`B13`): one-shot sign-in callback
-    /// ports open automatically via `links.approve`, and port forwarding waits for `after-mvp`.
-    not_supported_in_mvp,
 };
 
 fn classifyMutation(comptime group: []const u8, comptime action: []const u8) MutationExpectation {
-    if (std.mem.eql(u8, group, "ports") and std.mem.eql(u8, action, "open")) {
-        return .not_supported_in_mvp;
-    }
+    _ = group;
+    _ = action;
     return .supported;
 }
 
@@ -95,7 +92,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 mutation_count += 1;
             }
         }
-        if (mutation_count != 34) @compileError("expected 34 MutationCall variants; update contract matrix");
+        if (mutation_count != 36) @compileError("expected 36 MutationCall variants; update contract matrix");
 
         // Every ReadCall group + action is enumerated and classified.
         var read_count: usize = 0;
@@ -114,7 +111,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
         if (e_info.field_names.len != 26) @compileError("expected 26 core.Effect variants; update contract matrix");
 
         // Every PortKind and NetworkMode variant is accounted for.
-        if (@typeInfo(api.PortKind).@"enum".field_names.len != 2) @compileError("PortKind changed; update contract matrix");
+        if (@typeInfo(api.PortKind).@"enum".field_names.len != 3) @compileError("PortKind changed; update contract matrix");
         if (@typeInfo(api.NetworkMode).@"enum".field_names.len != 3) @compileError("NetworkMode changed; update contract matrix");
     }
 
@@ -298,7 +295,29 @@ const HelperModel = struct {
     taken: [64]u64 = @splat(0),
     taken_len: usize = 0,
     ports: [16]u64 = @splat(0),
+    /// The ids of forwards and previews closed or refused: never bound again (`Tombstone`).
+    closed: [16]u64 = @splat(0),
     launches: usize = 0,
+
+    /// The generation of this helper, as its `status` says.
+    const generation: u64 = 1;
+
+    fn bind(m: *HelperModel, id: u64, gen: u64) control.Reply {
+        if (slotOf(&m.ports, id) != null) return ok;
+        if (gen != generation or slotOf(&m.closed, id) != null) {
+            m.tombstone(id);
+            return refused;
+        }
+        const free = slotOf(&m.ports, 0) orelse return refused;
+        m.ports[free] = id;
+        return ok;
+    }
+
+    fn tombstone(m: *HelperModel, id: u64) void {
+        if (slotOf(&m.closed, id) != null) return;
+        const free = slotOf(&m.closed, 0) orelse return;
+        m.closed[free] = id;
+    }
 
     const ok: control.Reply = .ok;
     const bad: control.Reply = .{ .err = .{ .code = .bad_command } };
@@ -318,8 +337,14 @@ const HelperModel = struct {
             },
             .close_port => |k| {
                 if (slotOf(&m.ports, k.port_id)) |i| m.ports[i] = 0;
+                m.tombstone(k.port_id);
                 return ok;
             },
+            // A forward or a preview binds the port the engine gave, for the helper of its
+            // generation only, once per id; the same open again is the same answer, and an id
+            // closed or refused before is refused (`GenFence`, `Tombstone`).
+            .open_forward => |o| return m.bind(o.port_id, o.helper_gen),
+            .open_preview => |o| return m.bind(o.port_id, o.helper_gen),
             // As a helper's held-request table, which keeps its own lock: an answer to a request
             // it does not hold is kept for the same request sent again, and nothing held is told
             // again.
@@ -335,7 +360,7 @@ const HelperModel = struct {
             .waiting, .holding, .booted, .paused => {},
         }
         return switch (cmd.*) {
-            .ping, .open_port, .close_port, .answer, .ask_again => unreachable,
+            .ping, .open_port, .close_port, .answer, .ask_again, .open_forward, .open_preview => unreachable,
             .register_launch => blk: {
                 m.launches += 1;
                 break :blk ok;
@@ -473,6 +498,26 @@ const ContractFakeHelper = struct {
         f.held = null;
         if (f.line_read) |fd| sys.close(fd);
         f.line_read = null;
+    }
+
+    /// Ends every connection, the monitor's among them, and serves a new listener on the same
+    /// socket, as a helper whose connections dropped serves the next ones.
+    fn serveAgain(f: *ContractFakeHelper) !void {
+        if (f.serving) f.server.stop();
+        f.serving = false;
+        var sb: [socket.path_len_max + 1]u8 = undefined;
+        const sp = try control.socketPath(&sb, f.data, f.id);
+        f.server = .{
+            .gpa = testing.allocator,
+            .listener = try control.Listener.open(sp),
+            .target = .{ .ctx = f, .command_fn = command, .connect_fn = connect, .lifeline_fn = lifeline },
+            .uid = sys.geteuid(),
+        };
+        f.server.start() catch |err| {
+            f.server.listener.close();
+            return err;
+        };
+        f.serving = true;
     }
 
     fn socketPath(f: *const ContractFakeHelper, buf: *[socket.path_len_max + 1]u8) ![:0]const u8 {
@@ -741,8 +786,9 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .{ .effect = .{ .create_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(1), .label = null, .trigger = .asked } } },
         .{ .effect = .{ .open_link = .{ .link = @fromBackingInt(1), .computer = @fromBackingInt(1), .url = try api.Url.init("https://example.com/auth") } } },
         .{ .effect = .{ .close_port = .{ .port = @fromBackingInt(1) } } },
-        // B13 fixed: `open_port(.forward)` fails on BOTH MockDriver and HelperDriver.
-        .{ .effect = .{ .open_port = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1), .guest_port = 3000, .host_port = 3000, .kind = .forward } } },
+        // A forward and the preview, of the helper's own generation, open on both drivers.
+        .{ .effect = .{ .open_port = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1), .guest_port = 3000, .host_port = 49152, .kind = .forward, .helper_gen = 1 } } },
+        .{ .effect = .{ .open_port = .{ .port = @fromBackingInt(3), .computer = @fromBackingInt(1), .guest_port = 0, .host_port = 49153, .kind = .preview, .helper_gen = 1 } } },
     };
 
     for (cases) |tc| {
@@ -965,6 +1011,7 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .guest_port = 8080,
         .host_port = 8080,
         .kind = .oneshot_callback,
+        .helper_gen = 1,
     };
     const cb_url = try api.Url.init("https://auth.example.com/oauth?redirect_uri=http://127.0.0.1:8080/cb");
     try world.state.operations.append(.{
@@ -1059,4 +1106,225 @@ test "planted fault: the contract helper's real socket server refuses invalid co
         // What it lets through: a repeated checkpoint, a repeated port, a fork of nothing.
         try testing.expectError(error.ContractAnswerWrong, contract_probe.expectAnswer(try stamp.socketPath(&sb), .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/x" } }, .refused));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ports reached from your Mac: the driver's words, and a listener set never dropped
+// ---------------------------------------------------------------------------------------------
+
+/// The words of a driver for a port (`ports-reached-from-your-mac`): an open of a computer no
+/// helper runs in failed, and a close of one ok; an open whose answer was lost gave up, as the
+/// port may be bound.
+fn checkPortWords(open_absent: Outcome, close_absent: Outcome, open_lost: Outcome) error{DriverContractDivergence}!void {
+    if (outcomeClass(open_absent) != .failed) return error.DriverContractDivergence;
+    if (outcomeClass(close_absent) != .ok) return error.DriverContractDivergence;
+    if (outcomeClass(open_lost) != .gave_up) return error.DriverContractDivergence;
+}
+
+test "port words: no helper is failed for an open and ok for a close, and a lost answer is gave_up" {
+    // Planted: each word given another way is caught.
+    try testing.expectError(error.DriverContractDivergence, checkPortWords(.gave_up, .ok, .gave_up));
+    try testing.expectError(error.DriverContractDivergence, checkPortWords(.{ .failed = .failed }, .gave_up, .gave_up));
+    try testing.expectError(error.DriverContractDivergence, checkPortWords(.{ .failed = .failed }, .ok, .{ .failed = .failed }));
+
+    var tmp = try Tmp.make();
+    defer tmp.remove();
+    const sink = try testing.allocator.create(Sink);
+    defer testing.allocator.destroy(sink);
+    sink.* = .{};
+    var world = try World.make();
+    defer world.deinit();
+    var opener: StubOpener = .{};
+    const hdrv = try HelperDriver.init(testing.allocator, .{
+        .data_dir = tmp.path(),
+        .helper_bin = "/usr/bin/false",
+        .base_disk_path = "/nonexistent/base.raw",
+        .opener_runner = opener.runner(),
+        .start_timeout_ms = 500,
+        .cmd_timeout_ms = 300,
+        .poll_ms = 5,
+        .workers = 1,
+    });
+    defer {
+        hdrv.driver().setView(null);
+        hdrv.driver().attach(null);
+        hdrv.deinit();
+    }
+    const d = hdrv.driver();
+    d.attach(sink);
+    d.setView(world.view());
+    var id: u64 = 100;
+    // Computer 7: no folder, no helper.
+    const open_absent = try runDriverOutcome(d, sink, &id, .{ .open_port = .{ .port = @fromBackingInt(1), .computer = @fromBackingInt(7), .guest_port = 3000, .host_port = 49152, .kind = .forward, .helper_gen = 1 } });
+    try world.state.ports.append(.{ .id = @fromBackingInt(1), .computer = @fromBackingInt(7), .guest_port = 3000, .host_port = 49152, .kind = .forward, .state = .closing, .expires_awake_ns = 0, .granted_by = .you });
+    const close_absent = try runDriverOutcome(d, sink, &id, .{ .close_port = .{ .port = @fromBackingInt(1) } });
+    // Computer 8: a socket that takes the request and never answers.
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, tmp.path(), 8);
+    try sys.mkdirPrivate(try tmp.sub(&dir_buf, "computers"));
+    try sys.mkdirPrivate(dir);
+    try sys.mkdirPrivate(try tmp.sub(&dir_buf, "h"));
+    var sock_buf: [socket.path_len_max + 1]u8 = undefined;
+    const listen_fd = try socket.listen(try control.socketPath(&sock_buf, tmp.path(), 8));
+    defer sys.close(listen_fd);
+    const open_lost = try runDriverOutcome(d, sink, &id, .{ .open_port = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(8), .guest_port = 3000, .host_port = 49153, .kind = .forward, .helper_gen = 1 } });
+    try checkPortWords(open_absent, close_absent, open_lost);
+}
+
+/// A computer's latest listener set reaches the engine, whatever else filled the sink.
+fn checkListenersKept(taken: ?core.input.ListenersSeen, want: *const core.input.ListenersSeen) error{DriverContractDivergence}!void {
+    const got = taken orelse return error.DriverContractDivergence;
+    if (got.helper_gen != want.helper_gen or got.computer != want.computer) return error.DriverContractDivergence;
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(got.listeners.constSlice()), std.mem.sliceAsBytes(want.listeners.constSlice()))) return error.DriverContractDivergence;
+}
+
+test "a listener set is never dropped: the latest one is handed over after a full sink, and again after a newer one" {
+    var want: core.input.ListenersSeen = .{ .computer = @fromBackingInt(3), .helper_gen = 2, .listeners = .{} };
+    want.listeners.appendAssumeCapacity(.{ .port = 3000, .loopback_only = true });
+    // Planted: a set dropped, or an older one handed over, is caught.
+    try testing.expectError(error.DriverContractDivergence, checkListenersKept(null, &want));
+    var older = want;
+    older.helper_gen = 1;
+    try testing.expectError(error.DriverContractDivergence, checkListenersKept(older, &want));
+
+    // Both drivers hand their sets to the same sink: the MockDriver's, after the queue of what
+    // programs asked for is full.
+    const sink = try testing.allocator.create(Sink);
+    defer testing.allocator.destroy(sink);
+    sink.* = .{};
+    sink.setLive(&.{@fromBackingInt(3)});
+    var mock: MockDriver = .{};
+    const md = mock.driver();
+    md.attach(sink);
+    defer md.attach(null);
+    const url = try api.Url.init("https://example.com/a");
+    var filled: usize = 0;
+    while (true) : (filled += 1) {
+        mock.observe(.{ .link_requested = .{ .computer = @fromBackingInt(3), .helper_gen = 2, .url = url } }) catch |err| switch (err) {
+            error.Full => break,
+            error.NoSink => return error.TestUnexpectedResult,
+        };
+    }
+    try testing.expect(filled > 0);
+    try mock.reportListeners(@fromBackingInt(3), 1, older.listeners.constSlice());
+    try mock.reportListeners(@fromBackingInt(3), 2, want.listeners.constSlice());
+    var taken: ?core.input.ListenersSeen = null;
+    var sets: usize = 0;
+    while (sink.take()) |pending| switch (pending) {
+        .observation => |o| switch (o) {
+            .listeners_seen => |l| {
+                taken = l;
+                sets += 1;
+            },
+            else => {},
+        },
+        .driver => {},
+    };
+    try checkListenersKept(taken, &want);
+    // The newer set took the older one's place: one set, the latest.
+    try testing.expectEqual(@as(usize, 1), sets);
+}
+
+/// The set the driver hands the sink once the helper pushes `ports` on its monitor's connection,
+/// pushed again until it comes, the connection taking a moment to be served; null when none
+/// comes in time.
+fn pushedUntilTaken(fake: *ContractFakeHelper, sink: *Sink, ports: []const u8) ?core.input.ListenersSeen {
+    var waited: u32 = 0;
+    while (waited < 10_000) : (waited += 20) {
+        fake.server.push(.{ .listeners = .{ .ports = ports } });
+        sys.sleepMs(20);
+        while (sink.take()) |pending| switch (pending) {
+            .observation => |o| switch (o) {
+                .listeners_seen => |l| return l,
+                else => {},
+            },
+            .driver => {},
+        };
+    }
+    return null;
+}
+
+/// Whether the driver reached the helper again, by the `helper_listening` it hands the sink;
+/// a listener set it hands meanwhile is returned in `set`.
+fn reachedAgain(sink: *Sink, set: *?core.input.ListenersSeen) bool {
+    var waited: u32 = 0;
+    while (waited < 10_000) : (waited += 10) {
+        while (sink.take()) |pending| switch (pending) {
+            .observation => |o| switch (o) {
+                .helper_listening => return true,
+                .listeners_seen => |l| set.* = l,
+                else => {},
+            },
+            .driver => {},
+        };
+        sys.sleepMs(10);
+    }
+    return false;
+}
+
+test "a listener set reaches the engine again once the monitor's dropped connection comes back and the helper pushes it on it" {
+    var tmp = try Tmp.make();
+    defer tmp.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&dir_buf, "computers"));
+    try sys.mkdirPrivate(try computerDir(&dir_buf, tmp.path(), 9));
+    try sys.mkdirPrivate(try tmp.sub(&dir_buf, "h"));
+    var world = try World.make();
+    defer world.deinit();
+    try world.state.computers.append(.{
+        .id = @fromBackingInt(9),
+        .name = try api.ComputerName.init("main"),
+        .state = .running,
+        .network_mode = .limited,
+        .last_checkpoint = null,
+        .parent_computer = null,
+        .parent_checkpoint = null,
+        .op = null,
+        .hosts = .{},
+        .read_hosts = .{},
+        .helper_gen = 3,
+        .policy_epoch = 1,
+        .acked_epoch = 1,
+    });
+    var fake: ContractFakeHelper = .{ .data = tmp.path(), .id = 9 };
+    try fake.start();
+    defer fake.stop();
+    const sink = try testing.allocator.create(Sink);
+    defer testing.allocator.destroy(sink);
+    sink.* = .{};
+    sink.setLive(&.{@fromBackingInt(9)});
+    var opener: StubOpener = .{};
+    const hdrv = try HelperDriver.init(testing.allocator, .{
+        .data_dir = tmp.path(),
+        .helper_bin = "/usr/bin/false",
+        .base_disk_path = "/nonexistent/base.raw",
+        .opener_runner = opener.runner(),
+        .start_timeout_ms = 500,
+        .cmd_timeout_ms = 500,
+        .poll_ms = 5,
+        .workers = 1,
+    });
+    defer {
+        hdrv.driver().setView(null);
+        hdrv.driver().attach(null);
+        hdrv.deinit();
+    }
+    const d = hdrv.driver();
+    d.attach(sink);
+    // The engine holds the computer running: its helper is watched.
+    d.setView(world.view());
+    var want: core.input.ListenersSeen = .{ .computer = @fromBackingInt(9), .helper_gen = 3, .listeners = .{} };
+    want.listeners.appendAssumeCapacity(.{ .port = 3000, .loopback_only = true });
+    want.listeners.appendAssumeCapacity(.{ .port = 5173, .loopback_only = false });
+    try checkListenersKept(pushedUntilTaken(&fake, sink, "5173 3000/loopback"), &want);
+
+    // The monitor's connection drops and the driver reaches the helper again. Planted: a helper
+    // that pushes nothing on the new connection leaves the engine no set from it, and is caught.
+    try fake.serveAgain();
+    var meanwhile: ?core.input.ListenersSeen = null;
+    try testing.expect(reachedAgain(sink, &meanwhile));
+    try testing.expectError(error.DriverContractDivergence, checkListenersKept(meanwhile, &want));
+    // The helper pushes its set again on the new connection, as it does on every one: the driver
+    // hands it over again, of the same generation.
+    try checkListenersKept(pushedUntilTaken(&fake, sink, "5173 3000/loopback"), &want);
 }

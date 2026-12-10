@@ -40,6 +40,8 @@ pub const Call = union(enum(u8)) {
     links_deny: api.LinkRef = 18,
     ports_open: api.PortOpen = 19,
     ports_close: api.PortRef = 20,
+    ports_grant: api.PortRange = 35,
+    ports_revoke: api.PortRange = 36,
     network_read_host: api.HostChange = 21,
     network_unread_host: api.HostChange = 22,
     network_add_rule: api.RuleAdd = 23,
@@ -149,6 +151,15 @@ pub const HoldEnded = struct { computer: ids.ComputerId, helper_gen: u32, finger
 /// or opened again: every answer the helper has not confirmed can be sent to it now.
 pub const HelperListening = struct { computer: ids.ComputerId, helper_gen: u32 };
 
+/// The TCP ports a program in `computer` listens on, as its helper of generation `helper_gen`
+/// reports them: lowest first, each once, none 0. A report says nothing the computer could not
+/// lie about: it never opens a port by itself (`grant-needs-a-fact-or-you`).
+pub const ListenersSeen = struct {
+    computer: ids.ComputerId,
+    helper_gen: u32,
+    listeners: api.List(api.Listener, limits.listeners_per_computer),
+};
+
 /// What a driver saw without being asked, as it reports it.
 pub const RawObservation = union(enum(u8)) {
     link_requested: AskedLink = 1,
@@ -159,6 +170,7 @@ pub const RawObservation = union(enum(u8)) {
     yes_spent: YesSpent = 5,
     hold_ended: HoldEnded = 6,
     helper_listening: HelperListening = 7,
+    listeners_seen: ListenersSeen = 8,
 };
 
 /// What a driver saw without being asked, once validated.
@@ -170,6 +182,7 @@ pub const Observation = union(enum(u8)) {
     yes_spent: YesSpent = 5,
     hold_ended: HoldEnded = 6,
     helper_listening: HelperListening = 7,
+    listeners_seen: ListenersSeen = 8,
 };
 
 pub const Clock = struct { awake_ns: u64 };
@@ -250,6 +263,7 @@ fn observed(o: *const RawObservation) ValidationError!Observation {
         .yes_spent => |y| .{ .yes_spent = y },
         .hold_ended => |e| .{ .hold_ended = e },
         .helper_listening => |l| .{ .helper_listening = l },
+        .listeners_seen => |*l| .{ .listeners_seen = l.* },
     };
 }
 
@@ -304,7 +318,7 @@ fn asCalled(call: *const Call) Call {
         .network_grant_service, .network_revoke_service => {},
         .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => {},
         .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close => {},
-        .extensions_disable, .extensions_remove => {},
+        .ports_grant, .ports_revoke, .extensions_disable, .extensions_remove => {},
     }
     return out;
 }
@@ -358,6 +372,8 @@ fn mutation(wire: *const api.SealedCall) Call {
         .ports => |c| switch (c) {
             .open => |a| .{ .ports_open = a },
             .close => |a| .{ .ports_close = a },
+            .grant => |a| .{ .ports_grant = a },
+            .revoke => |a| .{ .ports_revoke = a },
         },
         .extensions => |c| switch (c) {
             .install => |a| .{ .extensions_install = a },
@@ -386,6 +402,14 @@ fn check(body: *const Body) ValidationError!void {
                 if (try callbackPort(url) != l.callback_port) return error.InvalidInput;
             },
             .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
+            .listeners_seen => |*l| {
+                const ports = l.listeners.checkedSlice() orelse return error.InvalidInput;
+                // Lowest first, each once: a listener is told apart by its port alone.
+                for (ports, 0..) |p, i| {
+                    if (p.port == 0) return error.InvalidInput;
+                    if (i > 0 and ports[i - 1].port >= p.port) return error.InvalidInput;
+                }
+            },
             .held => |*h| {
                 // A held call to a service names its port and no host; any other names a host.
                 if (h.service != 0) {
@@ -485,10 +509,15 @@ fn checkCall(call: *const Call) ValidationError!void {
             try checkName(try text(&a.name));
         },
         .links_approve, .links_deny => {},
-        .ports_open => |a| {
-            if (a.guest_port == 0) return error.InvalidInput;
+        // A forward names the computer's port; the preview proxy names none.
+        .ports_open => |a| switch (a.kind) {
+            .forward, .oneshot_callback => if (a.guest_port == 0) return error.InvalidInput,
+            .preview => if (a.guest_port != 0) return error.InvalidInput,
         },
         .ports_close => {},
+        .ports_grant, .ports_revoke => |a| {
+            if (a.first < api.grant_port_min or a.first > a.last) return error.InvalidInput;
+        },
         .extensions_install, .extensions_enable => |*a| {
             if (!validExtensionId(try text(&a.id))) return error.InvalidInput;
             if (a.total > limits.extension_items) return error.InvalidInput;

@@ -839,17 +839,46 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqualStrings("No link waits.\n", try live.text("links", "list_pending", &.{}));
     try live.refused("links", "approve", &.{num(&b2, int(links[0], "id"))}, .unknown_link);
 
-    // ports: manual ports.open is refused in MVP for both kinds (B13); sign-in callbacks open via links.approve.
-    try live.refused("ports", "open", &.{ m, "8080", "oneshot_callback" }, .not_supported_in_mvp);
-    try live.refused("ports", "open", &.{ m, "8081", "forward" }, .not_supported_in_mvp);
-    try testing.expectEqual(@as(usize, 1), (try live.lines("ports", "list", &.{})).len);
-    try testing.expectEqual(@as(usize, 1), (try live.lines("ports", "list", &.{m})).len);
-    try testing.expectEqual(@as(usize, 0), (try live.lines("ports", "list", &.{num(&b2, fork)})).len);
-    try expectHolds(try live.text("ports", "list", &.{}), "oneshot_callback");
-    const cb_port = num(&b3, int(dataOf(callback), "port"));
-    _ = try live.one("ports", "close", &.{cb_port});
+    // ports: a sign-in's callback opens only with its link, and is no kind `ports open` takes; a
+    // forward, the default, and the preview open by hand at the lowest ports of your Mac the
+    // engine gives, each listed with its address.
+    const forward = try live.one("ports", "open", &.{ m, "8081" });
+    try testing.expectEqual(@as(i64, 20000), int(dataOf(forward), "host_port"));
+    const preview = try live.one("ports", "open", &.{ m, "0", "preview" });
+    try testing.expectEqual(@as(i64, 20001), int(dataOf(preview), "host_port"));
     try support.waitIdle(d);
-    try testing.expectEqualStrings("No port is open.\n", try live.text("ports", "list", &.{}));
+    try live.refused("ports", "open", &.{ m, "8081", "forward" }, .port_busy);
+    try testing.expectEqual(@as(usize, 3), (try live.lines("ports", "list", &.{})).len);
+    try testing.expectEqual(@as(usize, 3), (try live.lines("ports", "list", &.{m})).len);
+    try testing.expectEqual(@as(usize, 0), (try live.lines("ports", "list", &.{num(&b2, fork)})).len);
+    const ports_listed = try live.text("ports", "list", &.{});
+    // Only the forward has an address: the callback and the preview proxy are named by their
+    // port of your Mac.
+    try expectHolds(ports_listed, ": sign-in callback, open, on port 50946 of your Mac, for a link you approved.\n");
+    try expectHolds(ports_listed, ": preview proxy, open, on port 20001 of your Mac, opened by you.\n");
+    try expectHolds(ports_listed, ": port 8081, open, at http://8081.c");
+    try expectHolds(ports_listed, ".localhost:20000, opened by you.\n");
+    try testing.expect(std.mem.indexOf(u8, ports_listed, "http://0.c") == null);
+    try testing.expect(std.mem.indexOf(u8, ports_listed, "http://50946.c") == null);
+    // Pre-grants: a range, one overlapping it refused, revoked only as granted.
+    _ = try live.one("ports", "grant", &.{ m, "3000-3001" });
+    try live.refused("ports", "grant", &.{ m, "3001" }, .port_grant_overlaps);
+    try expectHolds(try live.text("ports", "list", &.{m}), "ports 3000-3001 pre-granted.");
+    try live.refused("ports", "grant", &.{ m, "3001-3000" }, .invalid_input);
+    // Ports below 1024 are root's: no pre-grant or revoke names them.
+    try live.refused("ports", "grant", &.{ m, "80" }, .invalid_input);
+    try live.refused("ports", "grant", &.{ m, "1-2000" }, .invalid_input);
+    try live.refused("ports", "revoke", &.{ m, "1023" }, .invalid_input);
+    _ = try live.one("ports", "revoke", &.{ m, "3000-3001" });
+    try live.refused("ports", "revoke", &.{ m, "3000-3001" }, .unknown_port_grant);
+    const cb_port = num(&b3, int(dataOf(callback), "port"));
+    var forward_buf: [24]u8 = undefined;
+    var preview_buf: [24]u8 = undefined;
+    _ = try live.one("ports", "close", &.{cb_port});
+    _ = try live.one("ports", "close", &.{num(&forward_buf, int(dataOf(forward), "port"))});
+    _ = try live.one("ports", "close", &.{num(&preview_buf, int(dataOf(preview), "port"))});
+    try support.waitIdle(d);
+    try testing.expectEqualStrings("No port is open, listened on or pre-granted.\n", try live.text("ports", "list", &.{}));
     try live.refused("ports", "close", &.{cb_port}, .unknown_port);
 
     // A computer is dropped once it is stopped, a fork as any other.

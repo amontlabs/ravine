@@ -26,7 +26,10 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes. Version 8: you may grant a computer a channel
+/// The protocol version this definition describes. Version 9: a computer's listening ports are
+/// reported (`listeners_changed`), a port is opened as a forward or as the computer's preview
+/// (`ports.open`), and ports are pre-granted and revoked by range (`ports.grant`,
+/// `ports.revoke`); a port's row says who granted it. Version 8: you may grant a computer a channel
 /// to one TCP port of your Mac's loopback (`ComputerRow.services`, `network.grant_service` and
 /// `network.revoke_service`), and a rule may name such a service and a field of a request's JSON
 /// body (`Rule.service`, `Rule.field`); an ask line may hold a call to one. Version 7: a file or a
@@ -43,9 +46,9 @@ pub const limits_profile = @import("build_options").limits_profile;
 /// of its own. Version 3 had none of them; it carried, as version 4 does, the nonce a `welcome`
 /// gives every later message, and the states, events and outcomes of a helper's generation and
 /// policy numbers, which version 2 had not.
-pub const version: u16 = 8;
+pub const version: u16 = 9;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{8};
+pub const versions_read = [_]u16{9};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -292,6 +295,10 @@ pub const ErrorCode = enum(u16) {
     unknown_service = 54,
     /// A held call to a service is answered once: Allow once or Deny, never a rule.
     once_only = 55,
+    /// The range overlaps a range of ports already pre-granted on the computer.
+    port_grant_overlaps = 56,
+    /// No pre-grant of the computer is exactly this range.
+    unknown_port_grant = 57,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -531,7 +538,12 @@ pub const ComputerState = enum(u8) {
     /// deadline. It stays so until its helper is seen gone, or a stop proves it.
     not_observed = 11,
 };
-pub const PortKind = enum(u8) { oneshot_callback = 1, forward = 2 };
+/// What a port of your Mac reaches: a sign-in's one-shot callback, a forward to one port of the
+/// computer, or the computer's preview proxy (`guest_port` 0), at most one per computer.
+pub const PortKind = enum(u8) { oneshot_callback = 1, forward = 2, preview = 3 };
+/// Who granted a port: a sign-in link you approved, you by `ports.open`, or a pre-grant of yours
+/// that covers a port the computer listens on.
+pub const PortGrantedBy = enum(u8) { link = 1, you = 2, pre_grant = 3 };
 pub const PortState = enum(u8) { opening = 1, open = 2, closing = 3 };
 /// `cancelled`: the computer that asked stopped, was restored, exited or was closed before the
 /// link was answered.
@@ -795,7 +807,27 @@ pub const PortRow = struct {
     state: PortState,
     /// The awake time a one-shot port closes at, whatever it forwarded by then.
     expires_awake_ns: u64,
+    granted_by: PortGrantedBy,
 };
+
+/// A TCP port a program in a computer listens on, as the computer reports it: on every address,
+/// or on loopback only.
+pub const Listener = struct { port: u16, loopback_only: bool };
+/// A computer's listener as the engine holds it. `passed`: you closed its port, or an open of it
+/// asked in this run ended without the port open, so no pre-grant opens it again until you grant
+/// it again or the computer stops listening on it.
+pub const ListenerRow = struct { computer: ComputerId, port: u16, loopback_only: bool, passed: bool };
+pub const ListenerState = struct { port: u16, loopback_only: bool, passed: bool };
+/// The most listeners of one computer the engine holds: a report with more keeps the lowest
+/// ports.
+pub const listeners_per_computer_max = 32;
+/// Every listener of one computer, whole.
+pub const ListenerSet = struct { computer: ComputerId, rows: List(ListenerState, listeners_per_computer_max) };
+/// The ports `first` to `last` of a computer, both included, `grant_port_min <= first <= last`.
+pub const PortRange = struct { computer: ComputerId, first: u16, last: u16 };
+/// The lowest port a pre-grant may cover: below it are the ports only root binds, which a
+/// computer's agent never reports as listeners.
+pub const grant_port_min: u16 = 1024;
 
 pub const OperationRow = struct {
     id: OperationId,
@@ -1114,7 +1146,7 @@ pub const CheckpointsMutation = union(enum(u8)) { create: CheckpointCreate = 1, 
 pub const CheckpointsRead = union(enum(u8)) { list: CheckpointsQuery = 2, diff: Diff = 5 };
 pub const LinksMutation = union(enum(u8)) { approve: LinkRef = 2, deny: LinkRef = 3 };
 pub const LinksRead = union(enum(u8)) { list_pending: LinksQuery = 1 };
-pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3 };
+pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3, grant: PortRange = 4, revoke: PortRange = 5 };
 pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1 };
 /// A null computer reads the engine's own record, which holds every event.
 pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3, opinions: OpinionsQuery = 4 };
@@ -1257,6 +1289,10 @@ pub const Accepted = union(enum(u8)) {
     ask_dismissed: AskDismiss = 11,
     /// `extensions.remove`: the extension is installed nowhere now, and is no longer kept.
     extension_removed: ExtensionRemove = 12,
+    /// `ports.grant`: the range pre-granted.
+    ports_granted: PortRange = 13,
+    /// `ports.revoke`: the range no longer pre-granted.
+    ports_revoked: PortRange = 14,
 };
 
 pub const Reply = union(enum(u8)) {
@@ -1504,6 +1540,10 @@ pub const Event = union(enum(u8)) {
     files_imported: FilesImported = 33,
     service_granted: ServiceGranted = 34,
     service_revoked: ServiceRef = 35,
+    /// A computer's listeners, whole: reported, passed over, or cleared.
+    listeners_changed: ListenerSet = 36,
+    port_granted: PortRange = 37,
+    port_revoked: PortRange = 38,
 };
 
 /// An event with its number. `ends_input` marks the last event of one input: a client applies
@@ -1582,7 +1622,8 @@ pub const DiffKind = enum(u8) { added = 1, removed = 2, changed = 3 };
 pub const DiffRow = struct { path: Path, kind: DiffKind, size_before: ?u64, size_after: ?u64 };
 pub const DiffList = struct { rows: List(DiffRow, 48), next: ?u32 };
 pub const LinkList = struct { rows: List(LinkRow, 32), next: ?LinkId };
-pub const PortList = struct { rows: List(PortRow, 128) };
+/// The ports, the listeners and the pre-grants of every computer, or of one.
+pub const PortList = struct { rows: List(PortRow, 128), listeners: List(ListenerRow, 1024), grants: List(PortRange, 256) };
 /// The most rules one computer holds: every shipped model extension's together (Anthropic,
 /// OpenAI, Google and Local Model bring 39) with room for rules of your own. Every row at its
 /// longest still fits `network.list_rules` in one frame.
@@ -1996,8 +2037,9 @@ test "a header round-trips and its reserved bytes must be zero" {
 
     // Version 1, of before computers were peers, 2 and 3, of before the welcome's nonce and the
     // hosts read, 4, of before rules and asks, 5, of before tool rules and extensions, 6, of
-    // before files imported from your Mac, 7, of before services, and a later one.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 9 }) |other| {
+    // before files imported from your Mac, 7, of before services, 8, of before ports reached from
+    // your Mac, and a later one.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 10 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));

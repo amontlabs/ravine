@@ -980,11 +980,17 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     func linksListPending() throws(RavineError) -> [LinkRow] { try inner.linksListPending() }
     func linksApprove(link: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.linksApprove(link: link) }
     func linksDeny(link: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.linksDeny(link: link) }
-    func portsList(computer: UInt64?) throws(RavineError) -> [PortRow] { try inner.portsList(computer: computer) }
+    func portsList(computer: UInt64?) throws(RavineError) -> PortList { try inner.portsList(computer: computer) }
     func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult {
         try inner.portsOpen(computer: computer, guestPort: guestPort, kind: kind)
     }
     func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.portsClose(port: port) }
+    func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try inner.portsGrant(computer: computer, first: first, last: last)
+    }
+    func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try inner.portsRevoke(computer: computer, first: first, last: last)
+    }
     func recordEntries(_ query: RecordQuery) throws(RavineError) -> [RecordEntry] { try inner.recordEntries(query) }
     func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(RavineError) {
         try inner.recordEntries(query, onPage: onPage)

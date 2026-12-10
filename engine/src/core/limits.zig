@@ -30,6 +30,10 @@ const Sizes = struct {
     ask_lines_per_computer: comptime_int,
     extension_items: comptime_int,
     extension_installs: comptime_int,
+    listeners: comptime_int,
+    listeners_per_computer: comptime_int,
+    port_grants: comptime_int,
+    port_grants_per_computer: comptime_int,
 };
 
 const sizes: Sizes = switch (api.limits_profile) {
@@ -54,6 +58,10 @@ const sizes: Sizes = switch (api.limits_profile) {
         .ask_lines_per_computer = 5,
         .extension_items = 32,
         .extension_installs = 256,
+        .listeners = 1024,
+        .listeners_per_computer = 32,
+        .port_grants = 256,
+        .port_grants_per_computer = 8,
     },
     .tiny => .{
         .sessions = 4,
@@ -65,16 +73,20 @@ const sizes: Sizes = switch (api.limits_profile) {
         .ports = 4,
         .ports_per_computer = 3,
         .operations = 6,
-        .events = 32,
+        .events = 36,
         .link_expiries_per_tick = 2,
         .failed_checkpoints = 3,
-        .read_events_max = 16,
+        .read_events_max = 18,
         .link_ttl_ns = 60 * 1_000_000_000,
         .rules = 4,
         .ask_lines = 6,
         .ask_lines_per_computer = 2,
         .extension_items = 4,
         .extension_installs = 4,
+        .listeners = 6,
+        .listeners_per_computer = 2,
+        .port_grants = 6,
+        .port_grants_per_computer = 2,
     },
 };
 
@@ -112,6 +124,13 @@ pub const ports: comptime_int = sizes.ports;
 /// and closes all of them in the one input that stops it.
 pub const links_per_computer: comptime_int = sizes.links_per_computer;
 pub const ports_per_computer: comptime_int = sizes.ports_per_computer;
+/// The listeners the computers report, every computer together, and of one computer at most: a
+/// report with more keeps the lowest ports. Past the table, a report keeps what room is left.
+pub const listeners: comptime_int = sizes.listeners;
+pub const listeners_per_computer: comptime_int = sizes.listeners_per_computer;
+/// The ranges of ports pre-granted, every computer together, and of one computer at most.
+pub const port_grants: comptime_int = sizes.port_grants;
+pub const port_grants_per_computer: comptime_int = sizes.port_grants_per_computer;
 /// Operations under way. Each holds the one effect it issued, so there are as many effects.
 pub const operations: comptime_int = sizes.operations;
 /// The ring of recent events.
@@ -127,16 +146,23 @@ pub const events_worst = struct {
     /// closes it ends whose wait passed and that are no longer wanted, at most four events each
     /// (the bind's link expired, its port closed or its close started, and its end); and the
     /// one-shot ports it closes, two events each (the port closing, its close started), no more
-    /// than the effects one input puts out. Effects asked again tell nothing.
+    /// than the effects one tick puts out. Effects asked again tell nothing.
     /// The lines of asks it shows share the links' count.
-    pub const tick = link_expiries_per_tick + 4 * waits_ended_per_tick + 2 * effects_per_input_max;
+    pub const tick = link_expiries_per_tick + 4 * waits_ended_per_tick + 2 * tick_effects_max;
     /// A `secrets.add`: the secret and each of its hosts, and its operation.
     pub const secret_added = 2 + api.secret_hosts_max;
     /// The end of a run, as the end of the operation that held its computer, or its helper's
     /// exit: the computer's state, the checkpoint it is at, its helper generation, the
-    /// operation's end; each of its links cancelled; and each of its ports, an open one closed,
-    /// or one whose close waited ended with that close, two events.
-    pub const run_ended = 4 + links_per_computer + 2 * ports_per_computer;
+    /// operation's end, its listeners cleared; each of its links cancelled and each line of its
+    /// ask let go; and each of its ports, an open one closed, or one whose close waited ended
+    /// with that close, two events.
+    pub const run_ended = 5 + links_per_computer + ask_lines_per_computer + 2 * ports_per_computer;
+    /// A stop or a restore asked: the computer's state and the operation; each of its links
+    /// cancelled and each line of its ask let go; and each of its ports, an open one closing
+    /// with its close started, or one whose close waited ended with that close, two events.
+    pub const run_ending = 2 + links_per_computer + ask_lines_per_computer + 2 * ports_per_computer;
+    /// A `ports.revoke`: the range, and each port it closes, closing with its close started.
+    pub const grant_revoked = 1 + 2 * ports_per_computer;
     /// A `secrets.delete`: each attachment of the secret, at most one per computer, and its
     /// operation.
     pub const secret_deleted = 1 + computers;
@@ -155,13 +181,19 @@ pub const events_worst = struct {
 /// The most events one input can put out: the worst of `events_worst`.
 pub const events_per_input_max = @max(
     @max(@max(events_worst.tick, events_worst.secret_added), @max(events_worst.run_ended, events_worst.secret_deleted)),
-    @max(@max(events_worst.extension_changed, events_worst.extension_removed), events_worst.import_ended),
+    @max(@max(events_worst.extension_changed, events_worst.extension_removed), @max(events_worst.import_ended, @max(events_worst.run_ending, events_worst.grant_revoked))),
 );
 /// Checkpoints whose creation failed, kept so a restore or a fork of one is refused.
 pub const failed_checkpoints: comptime_int = sizes.failed_checkpoints;
-/// The most effects one input can put out: a tick of the clock asks again for what waited, and
-/// closes ports whose time passed, up to this many.
-pub const effects_per_input_max = 2;
+/// The most effects one input can put out: a stop or a restore and the close of each open port of
+/// its computer. Pre-granted listeners are opened at the end of an input with what is left of
+/// it (`realised_events`).
+pub const effects_per_input_max = 1 + ports_per_computer;
+/// The most effects one tick of the clock puts out: it asks again for what waited, and closes
+/// ports whose time passed, up to this many.
+pub const tick_effects_max = 2;
+/// The events of one pre-granted listener opened: its port, and the operation that opens it.
+pub const realised_events = 2;
 /// The most binds and closes one tick of the clock ends because their wait passed and they are
 /// no longer wanted. When more are due, the core asks for the clock again at once.
 pub const waits_ended_per_tick = 1;
@@ -182,8 +214,15 @@ pub const read_events_max: comptime_int = sizes.read_events_max;
 
 /// How long a link waits for your answer, in awake time.
 pub const link_ttl_ns: u64 = sizes.link_ttl_ns;
-/// The first host port given to a port; ports take the lowest free one from here.
-pub const host_port_first: u16 = 49152;
+/// The first host port given to a port; ports take the first free one from here, starting just
+/// past the last one your Mac refused as busy (`State.host_port_from`). The given ports end below
+/// 49152, where macOS hands out ports of its own to any program's outgoing connection.
+pub const host_port_first: u16 = 20000;
+/// How many host ports a forward or a preview may be given, from `host_port_first` on: one for
+/// each row of the table, and one more for each service any computer may be granted, since a
+/// port granted as a service is never given (`host-service-channel`). There is a free one
+/// whenever the table has room.
+pub const host_ports: comptime_int = ports + computers * api.services_max;
 
 /// The size of one slot of the engine's log. One input fills one slot.
 pub const log_slot_size = 4096;
@@ -199,17 +238,28 @@ comptime {
     if (events_per_input_max > api.events_per_message_max) @compileError("one input's events must fit in one message");
     if (events_per_input_max < 2 + api.secret_hosts_max) @compileError("a secret and its hosts must fit in one input");
     if (read_events_max < events_per_input_max) @compileError("a read must hold one whole input");
-    for (.{ events_worst.tick, events_worst.secret_added, events_worst.run_ended, events_worst.secret_deleted, events_worst.extension_changed, events_worst.extension_removed, events_worst.import_ended }) |worst| {
+    for (.{ events_worst.tick, events_worst.secret_added, events_worst.run_ended, events_worst.secret_deleted, events_worst.extension_changed, events_worst.extension_removed, events_worst.import_ended, events_worst.run_ending, events_worst.grant_revoked }) |worst| {
         if (events_per_input_max < worst) @compileError("an input's events at their worst must fit in one input");
     }
     if (links_per_computer > links or ports_per_computer > ports) @compileError("a computer cannot hold more than the table");
+    if (listeners_per_computer > listeners or port_grants_per_computer > port_grants) @compileError("a computer cannot hold more than the table");
+    if (listeners_per_computer > api.listeners_per_computer_max) @compileError("a computer's listeners must fit `listeners_changed`");
+    if (listeners > @FieldType(api.PortList, "listeners").capacity) @compileError("`ports.list` cannot hold every listener");
+    if (port_grants > @FieldType(api.PortList, "grants").capacity) @compileError("`ports.list` cannot hold every pre-grant");
+    if (tick_effects_max > effects_per_input_max) @compileError("a tick cannot put out more effects than an input");
+    // A stop's closes are started in the input that asks it: the table holds them with it.
+    if (operations < effects_per_input_max) @compileError("the operations table must hold a stop and its closes");
     if (ask_lines > api.ask_lines_max) @compileError("`network.list_asks` cannot hold every line");
     // Every line at its longest fits in one frame: `network.list_asks` answers with all of them.
     if (api.maxEncodedSize(api.AskList) > api.body_size_max) @compileError("`network.list_asks` with every line cannot fit in one frame");
     // Every computer's share fits at once: no computers together ever take another's lines.
     if (ask_lines < computers * ask_lines_per_computer) @compileError("every computer's share of ask lines must fit the table at once");
+    // The same for listeners and pre-grants: computers that fill their share never take
+    // another's.
+    if (listeners < computers * listeners_per_computer) @compileError("every computer's share of listeners must fit the table at once");
+    if (port_grants < computers * port_grants_per_computer) @compileError("every computer's share of pre-grants must fit the table at once");
     if (read_events_max > events) @compileError("a read cannot hold more than the ring");
-    if (@as(u32, host_port_first) + ports > std.math.maxInt(u16)) @compileError("host ports overflow");
+    if (@as(u32, host_port_first) + host_ports > 49152) @compileError("the given host ports must end below macOS's ephemeral ports");
     if (secret_attachments < secrets) @compileError("every secret needs room for one attachment");
     // A read answers with every row of these tables in one message.
     if (computers > @FieldType(api.ComputerList, "rows").capacity) @compileError("`computers.list` cannot hold every computer");

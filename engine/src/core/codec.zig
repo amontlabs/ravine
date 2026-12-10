@@ -30,7 +30,10 @@ const Planted = @import("planted.zig").Planted;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
-/// The format of the saved state this build writes, and the ones it reads. Version 11: the
+/// The format of the saved state this build writes, and the ones it reads. Version 12: the
+/// listeners the computers report and the ports pre-granted on them, who granted each port, the
+/// generation an open names, whether a close must hold, and where the search for a free port of
+/// your Mac starts. Version 11: the
 /// services granted to a computer and the grants and revokes of them under way, rules that name a
 /// service or a field of a body, and the service a held call names. Version 10: an import under
 /// way and a setup's copy-in, the start that follows it, the failures of an import, and the
@@ -39,19 +42,21 @@ const State = state_mod.State;
 /// held request names. Version 8: the computers' rules and open asks, and a computer's asking on
 /// unlisted hosts. Version 7: a computer carries the hosts whose traffic is read. Version 6 had
 /// none.
-pub const state_format_version: u16 = 11;
-pub const state_formats_read = [_]u16{11};
+pub const state_format_version: u16 = 12;
+pub const state_formats_read = [_]u16{12};
 /// The format of a slot of the log this build writes, and the ones it reads.
-/// Version 6: calls that grant and revoke a service, rules that name a service or a field of a
-/// body, and the service an observation of a held call names. Version 5: `computers.import`, a
-/// setup's copy-in, the failures of an import and the summary a driver's result carries.
+/// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
+/// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
+/// that name a service or a field of a body, and the service an observation of a held call names.
+/// Version 5: `computers.import`, a setup's copy-in, the failures of an import and the summary a
+/// driver's result carries.
 /// Version 4: calls on extensions and panels, rules that name a tool or an extension, the rule
 /// and tool an observation of a held request names, and the parts of an extension. Version 3:
 /// calls on rules and asks, and the observations of held requests. Version 2: an observation
 /// names the generation of the helper that saw it, a driver may say it gave up, and a computer's
 /// exit is an observation. Version 1 had none of them.
-pub const slot_format_version: u16 = 6;
-pub const slot_formats_read = [_]u16{6};
+pub const slot_format_version: u16 = 7;
+pub const slot_formats_read = [_]u16{7};
 
 // ---------------------------------------------------------------------------------------------
 // The saved state
@@ -278,7 +283,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
     var stop: usize = slots.len;
     const skip_at: ?usize = switch (p) {
         .replay_drops_last_slot => lastOfSave(slots, out.history, saved.save),
-        .none, .repeat_runs_again, .content_differs_ignored, .ring_skips_seq_check, .history_not_checked => null,
+        .none, .realise_uncovered, .repeat_runs_again, .content_differs_ignored, .ring_skips_seq_check, .history_not_checked => null,
     };
     for (slots, 0..) |bytes, i| {
         const slot = decodeSlotHeader(bytes) catch |err| switch (err) {

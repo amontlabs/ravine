@@ -54,9 +54,11 @@ struct EngineLauncherTests {
         func linksListPending() throws(RavineError) -> [LinkRow] { [] }
         func linksApprove(link: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func linksDeny(link: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
-        func portsList(computer: UInt64?) throws(RavineError) -> [PortRow] { [] }
+        func portsList(computer: UInt64?) throws(RavineError) -> PortList { PortList(rows: [], listeners: [], grants: []) }
         func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func recordEntries(_ query: RecordQuery) throws(RavineError) -> [RecordEntry] { [] }
         func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { throw .failed(.notSupportedInMvp, message: "stub") }
         func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { throw .failed(.notSupportedInMvp, message: "stub") }

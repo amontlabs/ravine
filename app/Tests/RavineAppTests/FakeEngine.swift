@@ -12,6 +12,9 @@ struct FakeState: Hashable, Sendable {
     var attachments: [AttachmentRow] = []
     var links: [LinkRow] = []
     var ports: [Port] = []
+    /// What each computer reports it listens on, and the ports you pre-granted.
+    var listeners: [ListenerRow] = []
+    var portGrants: [PortRange] = []
     var operations: [Operation] = []
     var rules: [Rule] = []
     var askLines: [AskLine] = []
@@ -96,6 +99,7 @@ struct FakeState: Hashable, Sendable {
         var hostPort: UInt16
         var kind: PortKind
         var state: PortState
+        var grantedBy: PortGrantedBy = .you
     }
 
     struct Operation: Hashable, Sendable {
@@ -696,6 +700,8 @@ final class FakeEngine: @unchecked Sendable {
         }
         events.append((.operationFinished, ["op": op, "outcome": Self.outcomeJSON(outcome), "computer": Wire.null(r.computer)]))
         input(events)
+        // A pre-granted forward whose pre-grant was revoked while it opened closes once open.
+        if r.kind == .openPort, let c = r.computer { closeUnwantedPorts(c) }
         if let next = followUps.removeValue(forKey: op) { next(self, outcome) }
     }
 
@@ -860,6 +866,8 @@ final class FakeEngine: @unchecked Sendable {
         state.attachments.removeAll { $0.computer == c }
         state.links.removeAll { $0.computer == c }
         state.ports.removeAll { $0.computer == c }
+        state.listeners.removeAll { $0.computer == c }
+        state.portGrants.removeAll { $0.computer == c }
         return [(.computerDropped, ["computer": c])]
     }
 
@@ -1141,16 +1149,25 @@ final class FakeEngine: @unchecked Sendable {
         return RavineAcceptedResult(op: op, computer: f, checkpoint: cp)
     }
 
-    func openPort(_ c: UInt64, _ guest: UInt16, _ kind: PortKind) throws(RavineError) -> RavineAcceptedResult {
+    /// A forward of `guest`, or with kind `preview` and guest port 0 the computer's preview proxy:
+    /// one forward per guest port and one preview per computer, as the engine holds them.
+    func openPort(
+        _ c: UInt64, _ guest: UInt16, _ kind: PortKind, by grantedBy: PortGrantedBy = .you
+    ) throws(RavineError) -> RavineAcceptedResult {
         _ = try computer(c)
-        guard !state.ports.contains(where: { $0.computer == c && $0.guestPort == guest }) else {
+        switch kind {
+        case .preview: guard guest == 0 else { throw .failed(.invalidInput, message: "") }
+        case .forward, .oneshotCallback: guard guest != 0 else { throw .failed(.invalidInput, message: "") }
+        }
+        guard !state.ports.contains(where: { $0.computer == c && $0.guestPort == guest && ($0.kind == .preview) == (kind == .preview) }) else {
             throw .failed(.portBusy, message: "")
         }
         let p = id()
         let host = UInt16(40_000 + p % 1000)
-        state.ports.append(.init(id: p, computer: c, guestPort: guest, hostPort: host, kind: kind, state: .opening))
+        state.ports.append(.init(id: p, computer: c, guestPort: guest, hostPort: host, kind: kind, state: .opening, grantedBy: grantedBy))
         let opening: (RavineEventKind, [String: Any]) = (.portOpening, [
             "id": p, "computer": c, "guest_port": guest, "host_port": host, "kind": kind.rawValue, "state": "opening",
+            "granted_by": grantedBy.rawValue,
         ])
         let op = start(.openPort, computer: c, holds: false, after: [opening]) { e, outcome in
             guard let i = e.state.ports.firstIndex(where: { $0.id == p }) else { return [] }
@@ -1162,6 +1179,66 @@ final class FakeEngine: @unchecked Sendable {
             return [(.portState, ["port": p, "state": "open", "computer": c])]
         }
         return RavineAcceptedResult(op: op, computer: c, port: p, hostPort: host)
+    }
+
+    /// Pre-grants ports `first` through `last` of `c`; a listener there not passed over opens.
+    func grantPorts(_ c: UInt64, _ first: UInt16, _ last: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        _ = try computer(c)
+        guard PortGrantInput.isRange(first: first, last: last) else { throw .failed(.invalidInput, message: "") }
+        guard !state.portGrants.contains(where: { $0.computer == c && $0.overlaps(first: first, last: last) }) else {
+            throw .failed(.portGrantOverlaps, message: "")
+        }
+        state.portGrants.append(PortRange(computer: c, first: first, last: last))
+        input([(.portGranted, ["computer": c, "first": first, "last": last])])
+        try realiseGrants(c)
+        return RavineAcceptedResult(computer: c)
+    }
+
+    /// Revokes the pre-grant of exactly `first` through `last`: each open port it opened that no
+    /// other pre-grant covers closes, and one still opening closes once open, as the engine does.
+    func revokePorts(_ c: UInt64, _ first: UInt16, _ last: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        guard PortGrantInput.isRange(first: first, last: last) else { throw .failed(.invalidInput, message: "") }
+        guard let i = state.portGrants.firstIndex(of: PortRange(computer: c, first: first, last: last)) else {
+            throw .failed(.unknownPortGrant, message: "")
+        }
+        state.portGrants.remove(at: i)
+        input([(.portRevoked, ["computer": c, "first": first, "last": last])])
+        closeUnwantedPorts(c)
+        return RavineAcceptedResult(computer: c)
+    }
+
+    /// Closes each open port of `c` a pre-grant opened that no pre-grant covers any more.
+    private func closeUnwantedPorts(_ c: UInt64) {
+        let unwanted = state.ports.filter { p in
+            p.computer == c && p.grantedBy == .preGrant && p.state == .open
+                && !state.portGrants.contains { $0.computer == c && $0.contains(p.guestPort) }
+        }
+        for p in unwanted {
+            guard let op = (try? closePort(p.id))?.op else { continue }
+            if autoFinish { finishLocked(op, outcome: autoOutcome) }
+        }
+    }
+
+    /// The computer reports what it listens on, whole: `(port, loopback only)`.
+    func reportListeners(_ c: UInt64, _ rows: [(UInt16, Bool)]) throws(RavineError) {
+        let passed = Set(state.listeners.filter { $0.computer == c && $0.passed }.map(\.port))
+        state.listeners.removeAll { $0.computer == c }
+        state.listeners += rows.map { ListenerRow(computer: c, port: $0.0, loopbackOnly: $0.1, passed: passed.contains($0.0)) }
+        input([(.listenersChanged, [
+            "computer": c,
+            "rows": rows.map { ["port": $0.0, "loopback_only": $0.1, "passed": passed.contains($0.0)] as [String: Any] },
+        ])])
+        try realiseGrants(c)
+    }
+
+    /// Opens a forward for every listener of `c` a pre-grant covers that is not passed over and
+    /// has none.
+    private func realiseGrants(_ c: UInt64) throws(RavineError) {
+        for l in state.listeners where l.computer == c && !l.passed
+            && state.portGrants.contains(where: { $0.computer == c && $0.contains(l.port) })
+            && !state.ports.contains(where: { $0.computer == c && $0.kind == .forward && $0.guestPort == l.port }) {
+            _ = try openPort(c, l.port, .forward, by: .preGrant)
+        }
     }
 
     func closePort(_ p: UInt64) throws(RavineError) -> RavineAcceptedResult {
@@ -1706,12 +1783,18 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
         try engine.mutate(self) { e throws(RavineError) in try e.resolveLink(link, .denied) }
     }
 
-    func portsList(computer: UInt64?) throws(RavineError) -> [PortRow] { try notHere() }
+    func portsList(computer: UInt64?) throws(RavineError) -> PortList { try notHere() }
     func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.openPort(computer, guestPort, kind) }
     }
     func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.closePort(port) }
+    }
+    func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.grantPorts(computer, first, last) }
+    }
+    func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.revokePorts(computer, first, last) }
     }
 
     func recordEntries(_ query: RecordQuery) throws(RavineError) -> [RecordEntry] {

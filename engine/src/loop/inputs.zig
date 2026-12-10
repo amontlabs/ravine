@@ -159,7 +159,7 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
             .approve, .deny => false,
         },
         .ports => |pc| switch (pc) {
-            .open, .close => false,
+            .open, .close, .grant, .revoke => false,
         },
         // What an extension brings is checked by the engine as it stages it (`partHoldsSecret`).
         .extensions => |*e| switch (e.*) {
@@ -327,7 +327,8 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
                 _ = wipeHeld(h);
                 return true;
             },
-            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => return false,
+            // A port number says nothing a value could hide in.
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => return false,
         },
         .frame, .driver, .clock, .extension_part => return false,
     }
@@ -358,7 +359,7 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                 }
                 return .keep;
             },
-            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
         },
         .frame, .driver, .clock, .extension_part => {},
     }
@@ -479,7 +480,7 @@ pub fn followAndRecord(
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},
             .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
-            .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
+            .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => {},
         }
     }
     recording.record(state, range, wall_ns) catch |err| switch (err) {
@@ -508,7 +509,7 @@ pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Rep
                     error.Full, error.TooLong => return error.WriteFailed,
                 };
             },
-            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => {},
+            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => {},
         },
         .refused => {},
     }

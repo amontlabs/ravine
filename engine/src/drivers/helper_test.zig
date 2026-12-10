@@ -195,9 +195,21 @@ const Seen = struct {
     fn exitOf(s: *const Seen, computer: u64) ?u32 {
         for (s.all()) |o| switch (o) {
             .computer_exited => |e| if (e.computer == cid(computer)) return e.helper_gen,
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => {},
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
         };
         return null;
+    }
+
+    /// The last set of listeners seen of `computer`.
+    fn listenersOf(s: *const Seen, computer: u64) ?core.input.ListenersSeen {
+        var last: ?core.input.ListenersSeen = null;
+        for (s.all()) |o| switch (o) {
+            .listeners_seen => |l| if (l.computer == cid(computer)) {
+                last = l;
+            },
+            .computer_exited, .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => {},
+        };
+        return last;
     }
 };
 
@@ -301,6 +313,9 @@ const Fake = struct {
     wiped: u64 = 0,
     checkpointed: u64 = 0,
     port: u64 = 0,
+    /// The guest port, host port and generation of the last forward or preview asked; a
+    /// preview's guest port is 0.
+    forward: struct { u16, u16, u64 } = .{ 0, 0, 0 },
     port_url: [256]u8 = undefined,
     port_url_len: usize = 0,
     fork_checkpoint: u64 = 0,
@@ -594,7 +609,7 @@ const Fake = struct {
                 r = f.apply_reply;
                 switch (r) {
                     .ok => f.policy = a.policy(),
-                    .err, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended => {},
+                    .err, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => {},
                 }
             },
             .attach_secret => |a| {
@@ -627,6 +642,16 @@ const Fake = struct {
                 @memcpy(f.port_url[0..o.link_url.len], o.link_url);
                 f.port_url_len = o.link_url.len;
             },
+            .open_forward => |o| {
+                r = f.open_port_reply;
+                f.port = o.port_id;
+                f.forward = .{ o.guest_port, o.host_port, o.helper_gen };
+            },
+            .open_preview => |o| {
+                r = f.open_port_reply;
+                f.port = o.port_id;
+                f.forward = .{ 0, o.host_port, o.helper_gen };
+            },
             .close_port => |k| f.port = k.port_id,
             .fork => |k| {
                 r = f.fork_reply;
@@ -652,6 +677,7 @@ const Fake = struct {
             .stop => true,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
             .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again => false,
+            .open_forward, .open_preview => false,
         };
     }
 
@@ -1188,7 +1214,7 @@ test "a port opens with its sign-in's link, a port taken is port_busy, a port cl
     defer f.stop();
     const link = "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fcb&state=s";
     const open_link: core.effects.OpenLink = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init(link) };
-    const port: core.effects.OpenPort = .{ .port = @fromBackingInt(6), .computer = cid(1), .guest_port = 5000, .host_port = 5000, .kind = .oneshot_callback };
+    const port: core.effects.OpenPort = .{ .port = @fromBackingInt(6), .computer = cid(1), .guest_port = 5000, .host_port = 5000, .kind = .oneshot_callback, .helper_gen = 1 };
     try b.world.operation(60, .{ .bind_callback = .{ .link = open_link, .port = port, .requested_awake_ns = 0, .port_finished = false, .helper_gen = 1 } });
     const bind: EffectRow = .{ .id = @fromBackingInt(60), .op = @fromBackingInt(60), .effect = .{ .open_port = port } };
     try testing.expectEqual(ok, try b.runRow(&bind));
@@ -1198,10 +1224,19 @@ test "a port opens with its sign-in's link, a port taken is port_busy, a port cl
     f.open_port_reply = .{ .err = .{ .code = .refused } };
     const again: EffectRow = .{ .id = @fromBackingInt(61), .op = @fromBackingInt(60), .effect = .{ .open_port = port } };
     try testing.expectEqual(Outcome{ .failed = .port_busy }, try b.runRow(&again));
-    // A port with no sign-in's link is one no helper forwards.
-    try testing.expectEqual(failed, try b.run(.{ .open_port = .{ .port = @fromBackingInt(7), .computer = cid(1), .guest_port = 8080, .host_port = 8080, .kind = .forward } }));
+    // A forward and a preview name the ports and the generation the engine gave; the helper's
+    // refusal is the only failure, anything else gave up.
+    f.open_port_reply = .ok;
+    try testing.expectEqual(ok, try b.run(.{ .open_port = .{ .port = @fromBackingInt(7), .computer = cid(1), .guest_port = 8080, .host_port = 49152, .kind = .forward, .helper_gen = 3 } }));
+    try testing.expectEqual(@as(u64, 7), f.port);
+    try testing.expectEqual(.{ @as(u16, 8080), @as(u16, 49152), @as(u64, 3) }, f.forward);
+    try testing.expectEqual(ok, try b.run(.{ .open_port = .{ .port = @fromBackingInt(8), .computer = cid(1), .guest_port = 0, .host_port = 49153, .kind = .preview, .helper_gen = 3 } }));
+    try testing.expectEqual(.{ @as(u16, 0), @as(u16, 49153), @as(u64, 3) }, f.forward);
+    f.open_port_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .open_port = .{ .port = @fromBackingInt(9), .computer = cid(1), .guest_port = 8081, .host_port = 49154, .kind = .forward, .helper_gen = 3 } }));
+    f.open_port_reply = .ok;
     // Closed.
-    try b.world.operation(62, .{ .close_port = .{ .port = @fromBackingInt(6), .computer = cid(1), .port_finished = false, .helper_gen = 1 } });
+    try b.world.operation(62, .{ .close_port = .{ .port = @fromBackingInt(6), .computer = cid(1), .port_finished = false, .helper_gen = 1, .must = false } });
     const close: EffectRow = .{ .id = @fromBackingInt(62), .op = @fromBackingInt(62), .effect = .{ .close_port = .{ .port = @fromBackingInt(6) } } };
     try testing.expectEqual(ok, try b.runRow(&close));
     try testing.expectEqual(@as(usize, 1), f.asked(.close_port));
@@ -1232,6 +1267,7 @@ test "what a running helper says unasked reaches the sink, and its exit once its
     try testing.expect(f.pinged());
     try f.emit(.{ .link_requested = .{ .url = "https://auth.example.com/login?state=x" } });
     try f.emit(.{ .port_finished = .{ .port_id = 12 } });
+    try f.emit(.{ .listeners = .{ .ports = "5173 3000/loopback" } });
     try waitSeen(b.sink, &b.seen, struct {
         fn both(s: *const Seen) bool {
             var link = false;
@@ -1239,9 +1275,9 @@ test "what a running helper says unasked reaches the sink, and its exit once its
             for (s.all()) |o| switch (o) {
                 .link_requested => |l| link = link or (@backingInt(l.computer) == 4 and l.helper_gen == 6 and std.mem.eql(u8, l.url.slice(), "https://auth.example.com/login?state=x")),
                 .port_finished => |p| port = port or @backingInt(p.port) == 12,
-                .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => {},
+                .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
             };
-            return link and port;
+            return link and port and s.listenersOf(4) != null;
         }
     }.both);
     try testing.expect(b.seen.exitOf(4) == null);
@@ -1274,7 +1310,7 @@ test "a helper the monitor reaches again is said to listen again, of its generat
                 .helper_listening => |l| {
                     if (@backingInt(l.computer) == 4 and l.helper_gen == 6) n += 1;
                 },
-                .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended => {},
+                .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .listeners_seen => {},
             };
             return n;
         }

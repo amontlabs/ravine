@@ -272,6 +272,13 @@ pub const registry = [_]Artifact{
         .purpose = "A sign-in's callback forwarded into the guest",
     },
     .{
+        .pattern = "computers/<id>/ports.sock",
+        .kind = .guest_channel,
+        .writer = "libkrun (vsock port agent port, listening)",
+        .consumer = "src/helper/runner/managed_ports.zig -> HelperDriver listeners, forwards and preview",
+        .purpose = "The guest's listening ports read, and the Mac's connections bridged to them",
+    },
+    .{
         .pattern = "computers/<id>/ca.sock",
         .kind = .guest_channel,
         .writer = "src/helper/runner/managed_net.zig",

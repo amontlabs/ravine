@@ -111,6 +111,7 @@ test "the header's numbers and layouts are the library's" {
     }
     try testing.expectEqual(@as(i64, @backingInt(api.NetworkMode.closed)), @as(i64, h.RAVINE_NETWORK_CLOSED));
     try testing.expectEqual(@as(i64, @backingInt(api.PortKind.forward)), @as(i64, h.RAVINE_PORT_FORWARD));
+    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.preview)), @as(i64, h.RAVINE_PORT_PREVIEW));
     try testing.expectEqual(@as(i64, @backingInt(api.ExportFormat.bundle)), @as(i64, h.RAVINE_EXPORT_BUNDLE));
     try testing.expectEqual(@as(i64, ravine.follow_resync), @as(i64, h.RAVINE_FOLLOW_RESYNC));
     try testing.expectEqual(@as(i64, api.version), @as(i64, h.RAVINE_PROTOCOL_VERSION));
@@ -122,6 +123,7 @@ test "W4A: every word and bit the header names has the protocol's number" {
     }
     try testing.expectEqual(@as(i64, @backingInt(api.PortKind.oneshot_callback)), @as(i64, h.RAVINE_PORT_ONESHOT_CALLBACK));
     try testing.expectEqual(@as(i64, @backingInt(api.PortKind.forward)), @as(i64, h.RAVINE_PORT_FORWARD));
+    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.preview)), @as(i64, h.RAVINE_PORT_PREVIEW));
     inline for (@typeInfo(api.RuleAction).@"enum".field_names) |name| {
         try testing.expectEqual(@as(i64, @backingInt(@field(api.RuleAction, name))), @as(i64, @field(h, "RAVINE_RULE_" ++ upper(name))));
     }
@@ -149,7 +151,7 @@ test "W4A: every word and bit the header names has the protocol's number" {
     try testing.expectEqual(@as(i64, ravine.follow_events), @as(i64, h.RAVINE_FOLLOW_EVENTS));
     // Every word has its number in the header, and no number two words.
     try testing.expectEqual(3, @typeInfo(api.NetworkMode).@"enum".field_names.len);
-    try testing.expectEqual(2, @typeInfo(api.PortKind).@"enum".field_names.len);
+    try testing.expectEqual(3, @typeInfo(api.PortKind).@"enum".field_names.len);
     try testing.expectEqual(7, @typeInfo(api.RecordKind).@"enum".field_names.len);
 }
 
@@ -2288,7 +2290,7 @@ const exported = [_][]const u8{
     "ravine_extensions_inspect",       "ravine_extensions_import",            "ravine_extensions_install",      "ravine_extensions_enable",
     "ravine_extensions_disable",       "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",
     "ravine_computers_import",         "ravine_computers_setup_with_copy_in", "ravine_network_grant_service",   "ravine_network_revoke_service",
-    "ravine_network_add_service_rule",
+    "ravine_network_add_service_rule", "ravine_ports_grant",                  "ravine_ports_revoke",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2313,7 +2315,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 73), exported.len);
+    try testing.expectEqual(@as(usize, 75), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2801,17 +2803,17 @@ fn everyFunction() !void {
     try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("ravine_links_approve")(a, link1, &acc));
     try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("ravine_links_deny")(a, link2, &acc));
 
-    // ports: manual ports.open is not supported in MVP (both kinds); one-shot callback ports open
-    // atomically via links.approve (already opened as `callback_port` above, B13).
-    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
-    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_ports_open")(a, main, 8081, h.RAVINE_PORT_FORWARD, &acc));
+    // ports: a one-shot callback port opens only with its link (already opened as `callback_port`
+    // above).
+    try expectCode(@backingInt(api.ErrorCode.not_allowed), lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
     {
         const of_main = try takeText(lib("ravine_ports_list")(a, main, &out), &out);
         defer gpa.free(of_main);
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
+        try expectHolds(of_main, "\"granted_by\":\"link\"");
         const of_fork = try takeText(lib("ravine_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
-        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"rows\":[]}", of_fork);
+        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"rows\":[],\"listeners\":[],\"grants\":[]}", of_fork);
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
@@ -2822,9 +2824,42 @@ fn everyFunction() !void {
     {
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
-        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"rows\":[]}", of_all);
+        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"rows\":[],\"listeners\":[],\"grants\":[]}", of_all);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, callback_port, &acc));
+
+    // A forward and the preview, each at the lowest port of your Mac the engine gives; the same
+    // port of the computer twice is refused.
+    try expectOk(lib("ravine_ports_open")(a, main, 8081, h.RAVINE_PORT_FORWARD, &acc));
+    try testing.expectEqual(@as(u16, 20000), acc.host_port);
+    const forward_port = acc.port;
+    try expectOk(lib("ravine_ports_open")(a, main, 0, h.RAVINE_PORT_PREVIEW, &acc));
+    try testing.expectEqual(@as(u16, 20001), acc.host_port);
+    const preview_port = acc.port;
+    try support.waitIdle(data);
+    try expectCode(@backingInt(api.ErrorCode.port_busy), lib("ravine_ports_open")(a, main, 8081, h.RAVINE_PORT_FORWARD, &acc));
+    {
+        const of_main = try takeText(lib("ravine_ports_list")(a, main, &out), &out);
+        defer gpa.free(of_main);
+        try expectHolds(of_main, "\"kind\":\"forward\",\"state\":\"open\"");
+        try expectHolds(of_main, "\"kind\":\"preview\",\"state\":\"open\"");
+    }
+    // Pre-grants: kept as given, one overlapping refused, revoked only as granted.
+    try expectOk(lib("ravine_ports_grant")(a, main, 3000, 3001));
+    try expectCode(@backingInt(api.ErrorCode.port_grant_overlaps), lib("ravine_ports_grant")(a, main, 3001, 3005));
+    // Ports below 1024 are root's: no pre-grant or revoke names them.
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_ports_grant")(a, main, 80, 80));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_ports_revoke")(a, main, 1023, 3001));
+    {
+        const of_main = try takeText(lib("ravine_ports_list")(a, main, &out), &out);
+        defer gpa.free(of_main);
+        try expectHolds(of_main, "\"grants\":[{\"computer\":");
+    }
+    try expectOk(lib("ravine_ports_revoke")(a, main, 3000, 3001));
+    try expectCode(@backingInt(api.ErrorCode.unknown_port_grant), lib("ravine_ports_revoke")(a, main, 3000, 3001));
+    try expectOk(lib("ravine_ports_close")(a, forward_port, &acc));
+    try expectOk(lib("ravine_ports_close")(a, preview_port, &acc));
+    try support.waitIdle(data);
 
     // A computer is dropped once nothing is under way on it, whatever it was made from.
     try expectOk(lib("ravine_computers_drop")(a, fork, &acc));

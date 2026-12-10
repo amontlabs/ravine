@@ -106,6 +106,9 @@ fn text(comptime T: type, s: []const u8) T {
     };
 }
 
+/// The first of the ports the search's computers listen on and pre-grant.
+const listen_first: u16 = 3000;
+
 fn numbered(comptime T: type, comptime prefix: []const u8, n: u64) T {
     var buf: [32]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, prefix ++ "{d}", .{n}) catch |err| switch (err) {
@@ -161,6 +164,12 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
     .ask_gather_ns = .left_out,
     .extensions = .read,
     .extension_staging = .read,
+    .listeners = .read,
+    .port_grants = .read,
+    // Whether opens are left for the next input is read from the listeners and the ports.
+    .realise_due = .left_out,
+    // Where the next port of your Mac is given from.
+    .host_port_from = .read,
     // What was said is past: the events decide nothing.
     .ring = .left_out,
 };
@@ -708,7 +717,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 if (laws.refusedWith(reply, &.{.expired})) met(races, .answer_on_an_older_ask_refused);
                 break :blk null;
             },
-            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => null,
+            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service, .ports_grant, .ports_revoke => null,
         };
         if (asked) |checkpoint| {
             if (laws.refusedWith(reply, &.{.unknown_checkpoint})) {
@@ -739,7 +748,7 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
                 }
                 if (before.links.len == limits.links or share == limits.links_per_computer) met(races, .full_links_push_the_oldest_out);
             },
-            .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => {},
+            .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
         },
         .register => |r| switch (r.origin) {
             .host => if (before.sessions.len == limits.sessions and t.after.sessions.len == limits.sessions) met(races, .register_pushed_a_session_out),
@@ -761,7 +770,7 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
 pub const Options = struct {
     /// The most states the search holds. It stops taking new ones there, and still makes every
     /// move from each state it holds. It holds every start at least.
-    states_max: usize = 16_000,
+    states_max: usize = 20_000,
 };
 
 /// Of the calls refused with one failure, one in this many is sent again, the first of them
@@ -1303,14 +1312,19 @@ const Moves = struct {
                 try m.call(.host, .{ .links_deny = .{ .link = ids.make(ids.LinkId, state.next.link) } });
                 for (state.links.constSlice()) |*link| try m.call(.host, .{ .links_deny = .{ .link = link.id } });
             },
-            .ports_open => {
-                for (state.computers.constSlice()) |*c| {
-                    try m.call(.host, .{ .ports_open = .{ .computer = c.id, .guest_port = guest_port, .kind = .oneshot_callback } });
-                }
-                // A kind of port the engine does not open yet.
-                if (state.computers.len > 0) {
-                    try m.call(.host, .{ .ports_open = .{ .computer = state.computers.items[0].id, .guest_port = guest_port + 1, .kind = .forward } });
-                }
+            // A forward of a port listened on, the preview, and a callback, which opens only with
+            // its link.
+            .ports_open => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .ports_open = .{ .computer = c.id, .guest_port = guest_port, .kind = .oneshot_callback } });
+                try m.call(.host, .{ .ports_open = .{ .computer = c.id, .guest_port = listen_first, .kind = .forward } });
+                try m.call(.host, .{ .ports_open = .{ .computer = c.id, .guest_port = 0, .kind = .preview } });
+            },
+            // A pre-grant of the ports listened on.
+            .ports_grant => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .ports_grant = .{ .computer = c.id, .first = listen_first, .last = listen_first + 1 } });
+            },
+            .ports_revoke => for (state.port_grants.constSlice()) |g| {
+                try m.call(.host, .{ .ports_revoke = g });
             },
             .ports_close => {
                 try m.call(.host, .{ .ports_close = .{ .port = ids.make(ids.PortId, state.next.port) } });
@@ -1435,6 +1449,16 @@ const Moves = struct {
                 for ([_]u32{ c.helper_gen, c.helper_gen -| 1 }) |helper_gen| {
                     try m.add(.{ .observation = .{ .helper_listening = .{ .computer = c.id, .helper_gen = helper_gen } } });
                 }
+            },
+            // Of the computer's current helper: nothing, and a port a pre-grant may cover; of the
+            // one before it, that port.
+            .listeners_seen => for (state.computers.constSlice()) |*c| {
+                var seen: input.ListenersSeen = .{ .computer = c.id, .helper_gen = c.helper_gen, .listeners = .{} };
+                try m.add(.{ .observation = .{ .listeners_seen = seen } });
+                seen.listeners.appendAssumeCapacity(.{ .port = listen_first, .loopback_only = true });
+                try m.add(.{ .observation = .{ .listeners_seen = seen } });
+                seen.helper_gen = c.helper_gen -| 1;
+                try m.add(.{ .observation = .{ .listeners_seen = seen } });
             },
         }
     }

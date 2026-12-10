@@ -128,6 +128,7 @@ struct BoundaryGhosts: Equatable {
     var unreading: [String] = []
     var opening: [OpenPort] = []
     var closing: [UInt16] = []
+    var preGranting: [ClosedRange<UInt16>] = []
     var attaching: [Attach] = []
     var detaching: [UInt64] = []
     /// A grant of a service under way, by its port and the label asked.
@@ -176,12 +177,15 @@ struct BoundaryGhosts: Equatable {
             case .unreadHost(let host): unreading.append(host)
             case .openPort(let port, let kind): opening.append(OpenPort(guestPort: port, kind: kind))
             case .closePort(let port): closing.append(port)
+            case .grantPorts(let first, let last): preGranting.append(first...last)
             case .attachSecret(let secret, let envVar): attaching.append(Attach(secretId: secret, envVar: envVar))
             case .detachSecret(let secret): detaching.append(secret)
             case .grantService(let port, let name): granting.append(Granting(port: port, name: name))
             case .revokeService(let port): revokingServices.append(port)
             case .addServiceRule, .removeServiceRule: continue
-            case .addSecret, .deleteSecret, .setUpComputer, .forkComputer, .createCheckpoint, .restoreCheckpoint, .lifecycle:
+            // A pre-grant being removed shows on its own row, which is still listed.
+            case .revokePorts, .addSecret, .deleteSecret, .setUpComputer, .forkComputer, .createCheckpoint, .restoreCheckpoint,
+                 .lifecycle:
                 continue
             }
         }
@@ -783,74 +787,6 @@ private struct BoundarySeenSection: View {
     }
 }
 
-private struct BoundaryPortsSection: View {
-    let store: RavineStore
-    let computer: ComputerRow
-    let ports: [PortRow]
-    let ghosts: BoundaryGhosts
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let history = store.projection?.history
-        VStack(alignment: .leading, spacing: 6) {
-            BoundarySectionTitle("Sign-in callbacks", count: ports.count)
-            VStack(alignment: .leading, spacing: 0) {
-                if ports.isEmpty && ghosts.opening.isEmpty {
-                    Text("None active — opened automatically when you approve a sign-in link")
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.ink3)
-                        .padding(.vertical, 2)
-                }
-                ForEach(ports, id: \.id) { port in
-                    let key = ActionKey.port(port.id)
-                    let kindText = port.kind == .forward
-                        ? DesignCopy.PortKindLabel.forward
-                        : DesignCopy.PortKindLabel.oneshot_callback
-                    BoundaryRow {
-                        HStack(spacing: 4) {
-                            Text(verbatim: "\(port.guestPort) → localhost:\(port.hostPort)")
-                                .font(RavineFonts.monoFont(size: 12))
-                                .foregroundStyle(palette.ink)
-                                .lineLimit(1)
-                                .textSelection(.enabled)
-                            Text(verbatim: "· \(kindText)")
-                                .font(RavineFonts.monoFont(size: 11.5))
-                                .foregroundStyle(palette.ink3)
-                                .lineLimit(1)
-                            if port.state != .open {
-                                StatusBadge(text: port.state.workspaceTitle, mono: false)
-                            }
-                        }
-                    } trailing: {
-                        if store.actions[key] != nil || port.state == .closing {
-                            BusySpinner(size: 11, color: palette.ink3)
-                                .frame(width: 22, height: 22)
-                        } else {
-                            BoundaryRemoveButton(title: "Close port \(port.guestPort)") {
-                                store.submit(.closePort(port: port.id), history: history)
-                            }
-                            .disabled(!store.connectionState.isLive)
-                        }
-                    }
-                    if let problem = store.lastProblem(key) {
-                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
-                            .padding(.top, 4)
-                    }
-                }
-                ForEach(ghosts.opening.filter { open in !ports.contains { $0.guestPort == open.guestPort } }, id: \.guestPort) { open in
-                    GhostPendingRow(progress: DesignCopy.Progress.openPort, subject: "\(open.guestPort) · \(open.kind.boundaryTitle)")
-                        .padding(.top, 2)
-                }
-                ForEach(ghosts.closing, id: \.self) { port in
-                    GhostPendingRow(progress: DesignCopy.Progress.closePort, subject: "\(port)")
-                        .padding(.top, 2)
-                }
-            }
-        }
-    }
-}
-
 private struct BoundarySecretsSection: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -1011,6 +947,7 @@ extension PortKind {
         switch self {
         case .forward: "Forward"
         case .oneshotCallback: "Callback"
+        case .preview: "Preview"
         }
     }
 }

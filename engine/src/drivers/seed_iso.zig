@@ -563,7 +563,7 @@ test "the guest setup writes the forwarder of the Mac's granted ports and its ha
     const setup = guest_setup_sh;
     const script_at = std.mem.indexOf(u8, setup, "cat > /usr/local/sbin/ravine-mac-services <<'S'").?;
     const unit_at = std.mem.indexOf(u8, setup, "cat > /etc/systemd/system/ravine-mac-services.service <<'U'").?;
-    const enable_at = std.mem.indexOf(u8, setup, "systemctl enable ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service").?;
+    const enable_at = std.mem.indexOf(u8, setup, "systemctl enable ravine-callback.service ravine-ports.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service").?;
     try testing.expect(script_at < unit_at and unit_at < enable_at);
     const script = setup[script_at..unit_at];
     // The grant list is read from vsock port 2207, a connection goes to 2206 behind the frame RVHS.
@@ -577,7 +577,7 @@ test "the guest setup writes the forwarder of the Mac's granted ports and its ha
         try testing.expect(std.mem.indexOf(u8, unit, line) != null);
     }
     // Setup fails, under `set -e`, when the unit is not enabled.
-    try testing.expect(std.mem.indexOf(u8, setup, "systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service") != null);
+    try testing.expect(std.mem.indexOf(u8, setup, "systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ports.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service") != null);
 }
 
 /// Runs the forwarder's own `forward`, as `vm/image/guest-setup.sh` writes it, over loopback TCP:

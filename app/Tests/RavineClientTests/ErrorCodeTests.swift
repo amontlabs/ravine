@@ -6,8 +6,8 @@ import Testing
 @Suite struct ErrorCodeTests {
     @Test func everyCodeOfTheHeaderHasItsNumberAndName() {
         let header = headerErrorCodes()
-        #expect(header.count == 64)
-        #expect(RavineErrorCode.allCases.count == 64)
+        #expect(header.count == 66)
+        #expect(RavineErrorCode.allCases.count == 66)
         for (name, raw) in header {
             let code = RavineErrorCode(rawCode: raw)
             #expect(code.rawCode == raw, "\(name)")
@@ -16,17 +16,17 @@ import Testing
             if case .unknown = code { Issue.record("\(name) (\(raw)) has no case") }
         }
         // No two codes share a number or a name.
-        #expect(Set(RavineErrorCode.allCases.map(\.rawCode)).count == 64)
-        #expect(Set(RavineErrorCode.allCases.compactMap(\.engineName)).count == 64)
+        #expect(Set(RavineErrorCode.allCases.map(\.rawCode)).count == 66)
+        #expect(Set(RavineErrorCode.allCases.compactMap(\.engineName)).count == 66)
     }
 
-    @Test func theEngineOwnsOneTo55AndTheClient1001To1011() {
+    @Test func theEngineOwnsOneTo57AndTheClient1001To1011() {
         for code in RavineErrorCode.allCases {
-            #expect(code.isEngineCode == (code.rawCode <= 55))
+            #expect(code.isEngineCode == (code.rawCode <= 57))
         }
         // 13 and 18 named failures of protocol v1 that v2 dropped: they name nothing, so no
         // number ever names two failures.
-        #expect(RavineErrorCode.allCases.filter(\.isEngineCode).count == 53)
+        #expect(RavineErrorCode.allCases.filter(\.isEngineCode).count == 55)
         #expect(Self.unnamed(RavineErrorCode(rawCode: 13)) == 13)
         #expect(Self.unnamed(RavineErrorCode(rawCode: 18)) == 18)
         #expect(RavineErrorCode(engineName: "already_set_up") == nil)
@@ -41,7 +41,7 @@ import Testing
 
     @Test func aNumberThisBuildDoesNotNameIsKept() {
         #expect(Self.unnamed(RavineErrorCode(rawCode: 0)) == 0)
-        #expect(Self.unnamed(RavineErrorCode(rawCode: 56)) == 56)
+        #expect(Self.unnamed(RavineErrorCode(rawCode: 58)) == 58)
         #expect(Self.unnamed(RavineErrorCode(rawCode: 1012)) == 1012)
         let unknown = RavineErrorCode(rawCode: 77)
         #expect(unknown.rawCode == 77)
@@ -99,7 +99,7 @@ import Testing
             }
         }
         // Each code says something of its own.
-        #expect(Set(RavineErrorCode.allCases.map(\.userMessage)).count == 64)
+        #expect(Set(RavineErrorCode.allCases.map(\.userMessage)).count == 66)
     }
 
     @Test func anErrorDescribesItselfWithItsUserMessage() {

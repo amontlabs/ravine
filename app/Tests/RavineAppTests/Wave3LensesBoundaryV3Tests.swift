@@ -227,7 +227,7 @@ import Testing
     }
 
     private func port(_ id: UInt64, computer: UInt64, guest: UInt16) -> PortRow {
-        PortRow(id: id, computer: computer, guestPort: guest, hostPort: guest + 10000, kind: .forward, state: .open)
+        PortRow(id: id, computer: computer, guestPort: guest, hostPort: guest + 10000, kind: .forward, state: .open, grantedBy: .you)
     }
 
     @Test func everyBoundaryChangeUnderWayIsAGhostOfWhatWasAsked() {

@@ -14,4 +14,6 @@ pub const Planted = enum {
     history_not_checked,
     /// A replay of the log leaves out its last slot.
     replay_drops_last_slot,
+    /// A listener the computer reports is opened though no pre-grant covers it.
+    realise_uncovered,
 };

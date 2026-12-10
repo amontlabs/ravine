@@ -106,6 +106,17 @@ pub const InvariantError = error{
     /// or past the computer's newest policy: a grant the computer was never given, as a fork
     /// that took its source's would hold (`ForkNeverInheritsGrant`).
     ServiceGrantWrong,
+    /// A computer's listeners are not each once, lowest first and together, or are more than
+    /// its share.
+    ListenerWrong,
+    /// A computer's pre-grants are empty ranges, overlap, or are more than its share.
+    GrantWrong,
+    /// A port's kind and who granted it disagree, or an open pre-granted port is one no
+    /// pre-grant covers (`OpenIsWanted`).
+    PortNotGranted,
+    /// A computer that listens has a listener a pre-grant covers, not passed over, with no port,
+    /// though the tables have room and no opening is due (`PreGrantHasRow`).
+    ListenerNotOpened,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -151,6 +162,10 @@ const state_fields: Fields(State) = .{
     .ask_gather_ns = .scalar,
     .extensions = .table,
     .extension_staging = .table,
+    .listeners = .table,
+    .port_grants = .table,
+    .realise_due = .scalar,
+    .host_port_from = .scalar,
     .ring = .ring,
 };
 
@@ -166,6 +181,8 @@ const projection_fields: Fields(Projection) = .{
     .rules = .table,
     .ask_lines = .table,
     .extensions = .table,
+    .listeners = .table,
+    .port_grants = .table,
 };
 
 /// What an id written in a row has to be.
@@ -255,6 +272,8 @@ const state_rules = [_]Rule{
     // Parts staged for a computer since dropped are dropped with the next part 0, or refused
     // with the change they were staged for.
     .{ .path = "extension_staging.computer", .rule = .issued },
+    .{ .path = "listeners.computer", .rule = .live },
+    .{ .path = "port_grants.computer", .rule = .live },
 };
 
 const projection_rules = [_]Rule{
@@ -276,6 +295,8 @@ const projection_rules = [_]Rule{
     .{ .path = "rules.computer", .rule = .live },
     .{ .path = "ask_lines.computer", .rule = .live },
     .{ .path = "extensions.computer", .rule = .live },
+    .{ .path = "listeners.computer", .rule = .live },
+    .{ .path = "port_grants.computer", .rule = .live },
 };
 
 /// Where the rows an id names are kept, and the counter that hands it out.
@@ -564,15 +585,108 @@ fn checkAttachments(attachments: []const api.AttachmentRow) InvariantError!void 
 fn checkPorts(ports: []const api.PortRow) InvariantError!void {
     const first: u32 = limits.host_port_first;
     for (ports, 0..) |*p, i| {
+        // A callback is a link's, and only a link's port is one; a forward names a port of the
+        // computer, and its preview none.
+        const by_link = switch (p.granted_by) {
+            .link => true,
+            .you, .pre_grant => false,
+        };
+        const by_you = switch (p.granted_by) {
+            .you => true,
+            .link, .pre_grant => false,
+        };
+        const granted = switch (p.kind) {
+            .oneshot_callback => by_link,
+            .forward => !by_link and p.guest_port != 0,
+            .preview => by_you and p.guest_port == 0,
+        };
+        if (!granted) return error.PortNotGranted;
         // A callback's port is the one of its `redirect_uri`, on your Mac as in the computer;
         // any other is one the engine gave, from the first on.
-        const given = p.host_port >= first and p.host_port < first + limits.ports;
+        const given = p.host_port >= first and p.host_port < first + limits.host_ports;
         if (!given and p.host_port != p.guest_port) return error.HostPortOutOfRange;
         for (ports[0..i]) |*earlier| {
             if (earlier.host_port == p.host_port) return error.HostPortNotUnique;
             if (earlier.computer == p.computer and earlier.guest_port == p.guest_port) return error.GuestPortNotUnique;
         }
     }
+}
+
+/// Each computer's listeners are together, each port once, lowest first, within its share.
+fn checkListeners(listeners: []const api.ListenerRow) InvariantError!void {
+    for (listeners, 0..) |*l, i| {
+        if (l.port == 0) return error.ListenerWrong;
+        var mine: usize = 1;
+        for (listeners[0..i], 0..) |*earlier, k| {
+            if (earlier.computer != l.computer) continue;
+            mine += 1;
+            // Together: the row just before is the computer's.
+            if (k != i - 1 and listeners[i - 1].computer != l.computer) return error.ListenerWrong;
+            if (earlier.port >= l.port) return error.ListenerWrong;
+        }
+        if (mine > limits.listeners_per_computer) return error.ListenerWrong;
+    }
+}
+
+/// Each pre-grant is a range of ports that are not 0, and no two of a computer overlap.
+fn checkGrants(grants: []const api.PortRange) InvariantError!void {
+    for (grants, 0..) |g, i| {
+        if (g.first == 0 or g.first > g.last) return error.GrantWrong;
+        var mine: usize = 1;
+        for (grants[0..i]) |earlier| {
+            if (earlier.computer != g.computer) continue;
+            mine += 1;
+            if (earlier.first <= g.last and g.first <= earlier.last) return error.GrantWrong;
+        }
+        if (mine > limits.port_grants_per_computer) return error.GrantWrong;
+    }
+}
+
+fn coveredBy(grants: []const api.PortRange, computer: ids.ComputerId, port: u16) bool {
+    for (grants) |g| {
+        if (g.computer == computer and g.first <= port and port <= g.last) return true;
+    }
+    return false;
+}
+
+/// What a report and a pre-grant leave: listeners only of a computer whose run may go on; an
+/// open pre-granted port covered by a pre-grant; and a covered listener not passed over of a
+/// computer that listens has its port, unless a table is full or its opening is due.
+fn checkReach(state: *const State) InvariantError!void {
+    for (state.listeners.constSlice()) |*l| {
+        const c = try computerOf(state, l.computer);
+        if (!mayRunIn(c.state)) return error.RunOutlived;
+    }
+    for (state.ports.constSlice()) |*p| {
+        switch (p.state) {
+            .open => switch (p.granted_by) {
+                .pre_grant => if (!coveredBy(state.port_grants.constSlice(), p.computer, p.guest_port)) return error.PortNotGranted,
+                .link, .you => {},
+            },
+            .opening, .closing => {},
+        }
+    }
+    if (state.realise_due or state.ports.isFull() or state.operations.isFull()) return;
+    for (state.listeners.constSlice()) |*l| {
+        if (l.passed or !coveredBy(state.port_grants.constSlice(), l.computer, l.port)) continue;
+        if (!moves.listens((try computerOf(state, l.computer)).state)) continue;
+        var mine: usize = 0;
+        var has_row = false;
+        for (state.ports.constSlice()) |*p| {
+            if (p.computer != l.computer) continue;
+            mine += 1;
+            if (p.guest_port == l.port) has_row = true;
+        }
+        if (!has_row and mine < limits.ports_per_computer) return error.ListenerNotOpened;
+    }
+}
+
+/// Whether a helper may run in a computer in `state`.
+fn mayRunIn(state: api.ComputerState) bool {
+    return switch (state) {
+        .setting_up, .stopped, .dropping => false,
+        .starting, .running, .stopping, .pausing, .paused, .resuming, .restoring, .not_observed => true,
+    };
 }
 
 fn checkFailedCheckpoints(state: *const State) InvariantError!void {
@@ -925,6 +1039,11 @@ fn opens(o: *const effects.OpenPort, p: *const api.PortRow) bool {
     return o.computer == p.computer and o.guest_port == p.guest_port and o.host_port == p.host_port and o.kind == p.kind;
 }
 
+/// Whether the generation an opening names is the one its effect names.
+fn sameGen(o: *const effects.OpenPort, helper_gen: u32) bool {
+    return o.helper_gen == helper_gen;
+}
+
 /// A port is opening while an operation opens it, closing while one closes it, and open
 /// otherwise, and the operation on it names the port as it is.
 fn checkPortStates(state: *const State) InvariantError!void {
@@ -938,7 +1057,7 @@ fn checkPortStates(state: *const State) InvariantError!void {
                     opening += 1;
                 },
                 .open_port => |*w| if (w.port.port == p.id) {
-                    if (!opens(&w.port, p)) return error.PortStateMismatch;
+                    if (!opens(&w.port, p) or !sameGen(&w.port, w.helper_gen)) return error.PortStateMismatch;
                     opening += 1;
                 },
                 .close_port => |w| if (w.port == p.id) {
@@ -1012,6 +1131,14 @@ fn checkRuns(state: *const State) InvariantError!void {
             .opening, .closing => {},
         }
     }
+    // A close waiting to be asked again ends once its computer is stopped: the port went with
+    // the helper (`StoppedHoldsNothing`).
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .close_port => |*w| if (op.waitingUntil() != null and !mayRunIn((try computerOf(state, w.computer)).state)) return error.RunOutlived,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .change_rules, .answer_ask, .apply_extension => {},
+        .import_files, .grant_service, .revoke_service => {},
+    };
     for (state.computers.constSlice()) |*c| {
         var links: usize = 0;
         for (state.links.constSlice()) |*link| {
@@ -1342,6 +1469,9 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkSecrets(state.secrets.constSlice());
     try checkAttachments(state.attachments.constSlice());
     try checkPorts(state.ports.constSlice());
+    if (state.host_port_from >= limits.host_ports) return error.HostPortOutOfRange;
+    try checkListeners(state.listeners.constSlice());
+    try checkGrants(state.port_grants.constSlice());
     try checkFailedCheckpoints(state);
     try checkImports(state);
     try checkHolds(state);
@@ -1349,6 +1479,7 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkPortStates(state);
     try checkEpochs(state);
     try checkRuns(state);
+    try checkReach(state);
     try checkDigests(state);
     try checkMarks(state);
     try checkHolders(state);
@@ -1382,6 +1513,7 @@ fn passed(result: InvariantError!void) bool {
         error.ParentCheckpointWrong, error.CheckpointUnusable => return false,
         error.EpochAhead, error.RunOutlived, error.DigestMismatch, error.MarkMismatch, error.HolderMissing => return false,
         error.RuleNotUnique, error.AskLineWrong, error.ExtensionRowWrong, error.ImportNotHeld, error.ServiceGrantWrong => return false,
+        error.ListenerWrong, error.GrantWrong, error.PortNotGranted, error.ListenerNotOpened => return false,
     };
     return true;
 }
@@ -1415,6 +1547,8 @@ pub fn checkProjection(view: *const Projection) InvariantError!void {
     try checkSecrets(view.secrets.constSlice());
     try checkAttachments(view.attachments.constSlice());
     try checkPorts(view.ports.constSlice());
+    try checkListeners(view.listeners.constSlice());
+    try checkGrants(view.port_grants.constSlice());
     try checkRules(view.computers.constSlice(), view.rules.constSlice());
     try checkExtensions(view.extensions.constSlice(), view.rules.constSlice());
     try checkAskLines(view.computers.constSlice(), view.ask_lines.constSlice(), null);
@@ -1497,6 +1631,7 @@ pub const Planted = enum {
     two_secrets_under_one_variable,
     two_ports_on_one_host_port,
     host_port_not_given,
+    host_search_past_the_given,
     two_ports_on_one_guest_port,
     held_computer_names_no_operation,
     computer_between_states_with_no_operation,
@@ -1544,6 +1679,13 @@ pub const Planted = enum {
     fork_with_a_grant,
     service_below_1024,
     service_already_granted,
+    listener_of_a_stopped_computer,
+    listener_told_twice,
+    pre_grants_overlap,
+    open_pre_granted_port_not_covered,
+    callback_port_granted_by_you,
+    covered_listener_without_its_port,
+    close_waiting_on_a_stopped_computer,
 };
 
 /// The failure each planted violation is caught as.
@@ -1559,7 +1701,7 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .host_allowed_twice, .host_read_twice => error.HostNotUnique,
         .two_secrets_under_one_variable => error.AttachmentNotUnique,
         .two_ports_on_one_host_port => error.HostPortNotUnique,
-        .host_port_not_given => error.HostPortOutOfRange,
+        .host_port_not_given, .host_search_past_the_given => error.HostPortOutOfRange,
         .two_ports_on_one_guest_port => error.GuestPortNotUnique,
         .held_computer_names_no_operation, .computer_between_states_with_no_operation => error.ComputerHeldWrongly,
         .operation_on_a_computer_being_dropped => error.OperationRacesSetupOrDrop,
@@ -1586,6 +1728,11 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .import_of_a_computer_not_running => error.ImportNotHeld,
         .service_granted_twice, .grant_past_the_policy, .fork_with_a_grant, .service_below_1024 => error.ServiceGrantWrong,
         .service_already_granted => error.OperationCannotFinish,
+        .listener_of_a_stopped_computer, .close_waiting_on_a_stopped_computer => error.RunOutlived,
+        .listener_told_twice => error.ListenerWrong,
+        .pre_grants_overlap => error.GrantWrong,
+        .open_pre_granted_port_not_covered, .callback_port_granted_by_you => error.PortNotGranted,
+        .covered_listener_without_its_port => error.ListenerNotOpened,
     };
 }
 
@@ -1627,12 +1774,13 @@ pub fn fixture(state: *State) void {
         .guest_port = 3000,
         .host_port = limits.host_port_first + 1,
         .kind = .oneshot_callback,
+        .helper_gen = 1,
     };
 
     state.init(ids.make(ids.HistoryId, 1));
     state.last_input = 20;
     state.awake_ns = 1000;
-    state.next = .{ .session = 3, .computer = 4, .secret = 3, .link = 2, .port = 3, .operation = 5, .effect = 5, .checkpoint = 5 };
+    state.next = .{ .session = 3, .computer = 4, .secret = 3, .link = 2, .port = 4, .operation = 5, .effect = 5, .checkpoint = 5 };
 
     state.sessions.appendAssumeCapacity(.{
         .id = ids.make(ids.SessionId, 1),
@@ -1717,6 +1865,7 @@ pub fn fixture(state: *State) void {
         .kind = .oneshot_callback,
         .state = .open,
         .expires_awake_ns = 5000,
+        .granted_by = .link,
     });
     state.ports.appendAssumeCapacity(.{
         .id = opening.port,
@@ -1726,7 +1875,23 @@ pub fn fixture(state: *State) void {
         .kind = opening.kind,
         .state = .opening,
         .expires_awake_ns = 5000,
+        .granted_by = .link,
     });
+    // The base computer listens on 5173, which a pre-grant of 5000 to 5199 opened, and on 9000,
+    // which no pre-grant covers.
+    state.ports.appendAssumeCapacity(.{
+        .id = ids.make(ids.PortId, 3),
+        .computer = base,
+        .guest_port = 5173,
+        .host_port = limits.host_port_first + 2,
+        .kind = .forward,
+        .state = .open,
+        .expires_awake_ns = 0,
+        .granted_by = .pre_grant,
+    });
+    state.port_grants.appendAssumeCapacity(.{ .computer = base, .first = 5000, .last = 5199 });
+    state.listeners.appendAssumeCapacity(.{ .computer = base, .port = 5173, .loopback_only = true, .passed = false });
+    state.listeners.appendAssumeCapacity(.{ .computer = base, .port = 9000, .loopback_only = false, .passed = false });
 
     state.operations.appendAssumeCapacity(.{
         .id = ids.make(ids.OperationId, 1),
@@ -1840,6 +2005,7 @@ pub fn plant(state: *State, fault: Planted) void {
         }),
         .two_ports_on_one_host_port => ports[1].host_port = ports[0].host_port,
         .host_port_not_given => ports[0].host_port = 80,
+        .host_search_past_the_given => state.host_port_from = limits.host_ports,
         .two_ports_on_one_guest_port => ports[1].guest_port = ports[0].guest_port,
         .held_computer_names_no_operation => computers[1].op = null,
         .computer_between_states_with_no_operation => computers[2].state = .stopping,
@@ -2013,6 +2179,33 @@ pub fn plant(state: *State, fault: Planted) void {
             state.next.operation = 6;
             state.next.effect = 6;
             computers[2].op = ids.make(ids.OperationId, 5);
+        },
+        .listener_of_a_stopped_computer => state.listeners.items[1].computer = computers[2].id,
+        .listener_told_twice => state.listeners.appendAssumeCapacity(state.listeners.items[1]),
+        .pre_grants_overlap => state.port_grants.appendAssumeCapacity(.{ .computer = computers[0].id, .first = 5100, .last = 5300 }),
+        .open_pre_granted_port_not_covered => state.port_grants.len = 0,
+        .callback_port_granted_by_you => ports[0].granted_by = .you,
+        .covered_listener_without_its_port => state.ports.orderedRemove(2),
+        // A port of the stopped computer whose close waits to be asked again.
+        .close_waiting_on_a_stopped_computer => {
+            state.ports.appendAssumeCapacity(.{
+                .id = ids.make(ids.PortId, 4),
+                .computer = computers[2].id,
+                .guest_port = 7000,
+                .host_port = limits.host_port_first + 3,
+                .kind = .forward,
+                .state = .closing,
+                .expires_awake_ns = 0,
+                .granted_by = .you,
+            });
+            state.next.port = 5;
+            state.operations.appendAssumeCapacity(.{
+                .id = ids.make(ids.OperationId, 5),
+                .effect = ids.make(ids.EffectId, 5),
+                .work = .{ .close_port = .{ .port = ids.make(ids.PortId, 4), .computer = computers[2].id, .port_finished = false, .helper_gen = 0, .must = true, .retry = .{ .tries = 1, .wait_until = 2000 } } },
+            });
+            state.next.operation = 6;
+            state.next.effect = 6;
         },
     }
 }
