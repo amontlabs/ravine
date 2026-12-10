@@ -331,9 +331,7 @@ pub const Gen = struct {
         return switch (made.*) {
             .computers => |c| switch (c) {
                 .start, .stop, .pause, .@"resume" => |a| a.computer,
-                // An import is chased by a drop of its computer, which it holds.
-                .import => |a| a.computer,
-                .setup, .drop => null,
+                .setup, .drop, .import => null,
             },
             .checkpoints => |c| switch (c) {
                 .restore => |a| a.computer,
@@ -571,6 +569,13 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
         },
         // A request's fingerprint from a small pool, so the same request is held again.
         [32]u8 => return @splat(r.uintLessThan(u8, 3)),
+        // One setup in four copies a folder in: a copy-in holds its computer through its start
+        // and its import, and the other setups leave computers free for the controls.
+        api.Setup => return .{
+            .name = arbitraryText(api.ComputerName, r),
+            .network_mode = r.enumValue(api.NetworkMode),
+            .copy_in = if (r.uintLessThan(u8, 4) == 0) arbitrary(api.ImportSpec, r) else null,
+        },
         // A rule you add names no extension, and one that matches tools names no method or
         // path; most rules match requests.
         api.Rule => {
