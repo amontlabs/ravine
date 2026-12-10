@@ -45,6 +45,7 @@ pub const shipped = [_]Shipped{
     .{ .id = "github", .bytes = @embedFile("shipped_github") },
     .{ .id = "npm", .bytes = @embedFile("shipped_npm") },
     .{ .id = "pypi", .bytes = @embedFile("shipped_pypi") },
+    .{ .id = "local-model", .bytes = @embedFile("shipped_local_model") },
 };
 
 /// The bytes of the file `name` beside the shipped manifest of `id`, or null when it ships none.
@@ -235,7 +236,8 @@ pub const Registry = struct {
     }
 
     /// What enabling the extension on a computer with `policy` would change: the hosts it would
-    /// allow and read, and the rules it would add, that the computer does not have yet, and the
+    /// allow and read, and the rules it would add, that the computer does not have yet, the
+    /// services of your Mac it asks to reach and the
     /// computer's rules of an earlier version of this extension that its rules of the same id
     /// replace. `shown` is the digest of the manifest whose grants the user saw
     /// (`GrantSummary.digest`): a manifest changed since is refused, so what is enabled is what
@@ -250,6 +252,12 @@ pub const Registry = struct {
         plan.id = try a.dupe(u8, m.id);
         plan.hosts_to_allow = try missing(a, m.hosts, policy.hosts);
         plan.hosts_to_read = try missing(a, m.read, policy.read);
+        var services: std.ArrayList(manifest.Service) = .empty;
+        for (m.services) |svc| {
+            const granted = std.mem.findScalar(u16, policy.services, svc.port) != null;
+            if (!granted) try services.append(a, try copyService(a, svc));
+        }
+        plan.services_to_reach = services.items;
         var rules: std.ArrayList(manifest.Rule) = .empty;
         for (m.rules) |r| {
             if (!policy.hasRule(m.id, r.id, r.digest)) try rules.append(a, try copyRule(a, r));
@@ -431,6 +439,16 @@ fn missing(a: std.mem.Allocator, wanted: []const []const u8, have: []const []con
     return out.items;
 }
 
+fn copyService(a: std.mem.Allocator, svc: manifest.Service) error{OutOfMemory}!manifest.Service {
+    return .{ .id = try a.dupe(u8, svc.id), .name = try a.dupe(u8, svc.name), .port = svc.port };
+}
+
+fn copyField(a: std.mem.Allocator, f: manifest.Field) error{OutOfMemory}!manifest.Field {
+    const values = try a.alloc([]const u8, f.values.len);
+    for (f.values, values) |v, *out| out.* = try a.dupe(u8, v);
+    return .{ .key = try a.dupe(u8, f.key), .op = f.op, .values = values };
+}
+
 fn copyRule(a: std.mem.Allocator, r: manifest.Rule) error{OutOfMemory}!manifest.Rule {
     return .{
         .id = try a.dupe(u8, r.id),
@@ -444,6 +462,10 @@ fn copyRule(a: std.mem.Allocator, r: manifest.Rule) error{OutOfMemory}!manifest.
         .action = r.action,
         .ask = if (r.ask) |ask| try a.dupe(u8, ask) else null,
         .digest = r.digest,
+        .service = r.service,
+        .method = try a.dupe(u8, r.method),
+        .path = try a.dupe(u8, r.path),
+        .field = if (r.field) |f| try copyField(a, f) else null,
     };
 }
 
@@ -477,6 +499,8 @@ pub const Policy = struct {
     hosts: []const []const u8 = &.{},
     read: []const []const u8 = &.{},
     rules: []const RuleRef = &.{},
+    /// The ports of your Mac the computer may already reach (`ComputerRow.services`).
+    services: []const u16 = &.{},
 
     /// Whether this exact version of the rule is on the computer: the same id with another
     /// digest is another rule.
@@ -498,6 +522,10 @@ pub const EnablePlan = struct {
     hosts_to_allow: []const []const u8 = &.{},
     hosts_to_read: []const []const u8 = &.{},
     rules_to_add: []const manifest.Rule = &.{},
+    /// The services of your Mac the extension asks to reach that the computer may not reach yet.
+    /// They are shown and never granted: enabling installs rules only, and the grant is a call of
+    /// its own (`grant-needs-a-fact-or-you`).
+    services_to_reach: []const manifest.Service = &.{},
     /// The computer's rules of an earlier version of this extension that rules of the same id
     /// in `rules_to_add` replace.
     rules_replaced: []const RuleRef = &.{},

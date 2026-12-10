@@ -140,9 +140,10 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
         .network => |*n| switch (n.*) {
             .allow_host, .revoke_host, .read_host, .unread_host => |*h| textHolds(vault, &h.host),
             .add_rule => |*a| textHolds(vault, &a.rule.id) or textHolds(vault, &a.rule.host) or textHolds(vault, &a.rule.method) or
-                textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason) or toolHolds(vault, &a.rule.tool),
+                textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason) or toolHolds(vault, &a.rule.tool) or fieldHolds(vault, &a.rule.field),
             .remove_rule => |*r| textHolds(vault, &r.id),
-            .set_mode, .ask_unlisted, .answer_ask, .dismiss_ask => false,
+            .grant_service => |*g| textHolds(vault, &g.name),
+            .set_mode, .ask_unlisted, .answer_ask, .dismiss_ask, .revoke_service => false,
         },
         .secrets => |*sc| switch (sc.*) {
             .add => |*a| textHolds(vault, &a.name) or hostsHold(vault, &a.allowed_hosts),
@@ -175,7 +176,8 @@ pub fn partHoldsSecret(vault: *const Vault, item: *const input.ExtensionItem) bo
     return switch (item.*) {
         .host, .read_host => |*h| textHolds(vault, h),
         .rule => |*r| textHolds(vault, &r.id) or textHolds(vault, &r.host) or textHolds(vault, &r.reason) or
-            toolHolds(vault, &r.tool) or textHolds(vault, &r.extension),
+            toolHolds(vault, &r.tool) or textHolds(vault, &r.extension) or textHolds(vault, &r.method) or textHolds(vault, &r.path) or
+            fieldHolds(vault, &r.field),
     };
 }
 
@@ -184,6 +186,14 @@ fn toolHolds(vault: *const Vault, tool: *const api.ToolMatch) bool {
         .none, .any => false,
         .equals, .versioned_prefix => |*kind| textHolds(vault, kind),
     };
+}
+
+fn fieldHolds(vault: *const Vault, field: *const ?api.FieldMatch) bool {
+    const f = if (field.*) |*f| f else return false;
+    if (textHolds(vault, &f.key)) return true;
+    const values = f.values.checkedSlice() orelse return false;
+    for (values) |*v| if (textHolds(vault, v)) return true;
+    return false;
 }
 
 fn textHolds(vault: *const Vault, t: anytype) bool {
@@ -262,6 +272,7 @@ fn fromOutside(comptime kind: api.TextKind) bool {
     return switch (kind) {
         .computer_name, .secret_name, .host, .env_var, .label, .url, .path, .guest_path => true,
         .rule_id, .rule_method, .rule_path, .rule_reason, .tool_kind, .extension_id => true,
+        .service_name, .field_key, .field_value => true,
         // A value never enters the state; the others are the engine's own words, or never in the
         // state.
         .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => false,
@@ -468,7 +479,7 @@ pub fn followAndRecord(
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},
             .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
-            .extension_row, .extension_row_removed, .files_imported => {},
+            .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
         }
     }
     recording.record(state, range, wall_ns) catch |err| switch (err) {

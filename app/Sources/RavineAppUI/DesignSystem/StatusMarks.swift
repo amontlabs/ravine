@@ -126,11 +126,17 @@ extension NetworkMode {
 
     /// What the mode lets the computer reach, in six words or fewer: the tooltip. Even an open
     /// computer never reaches the local network or the Mac.
-    var summary: String {
+    var summary: String { summary(services: 0) }
+
+    /// The same for a computer granted `services` ports of your Mac, which it reaches in every
+    /// mode: the line says so in place of claiming it reaches nothing of the Mac.
+    func summary(services: Int) -> String {
+        let granted = services == 1 ? DesignCopy.Hosts.modeServicesOne : DesignCopy.Hosts.modeServicesMany
+        let tail = granted.replacingOccurrences(of: "{n}", with: String(services))
         switch self {
-        case .open: "Public internet; no LAN or Mac"
-        case .limited: "Only listed hosts; no LAN"
-        case .closed: "No network access"
+        case .open: return services == 0 ? "Public internet; no LAN or Mac" : "Public internet; no LAN; \(tail)"
+        case .limited: return services == 0 ? "Only listed hosts; no LAN" : "Only listed hosts; no LAN; \(tail)"
+        case .closed: return services == 0 ? "No network access" : "No internet; \(tail)"
         }
     }
 }
@@ -141,6 +147,8 @@ extension NetworkMode {
 struct NetworkModeBadge: View {
     let mode: NetworkMode
     var compact: Bool = false
+    /// How many ports of your Mac the computer is granted.
+    var services: Int = 0
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.palette) private var palette
@@ -163,10 +171,10 @@ struct NetworkModeBadge: View {
         .frame(minHeight: compact ? 16 : 18)
         .background(shape.fill(palette.hover))
         .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
-        .help(mode.summary)
+        .help(mode.summary(services: services))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Network \(mode.title.lowercased())")
-        .accessibilityValue(mode.summary)
+        .accessibilityValue(mode.summary(services: services))
     }
 }
 

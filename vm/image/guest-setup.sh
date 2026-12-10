@@ -677,6 +677,229 @@ NoNewPrivileges=yes
 WantedBy=sysinit.target
 U
 
+# Opens, on this computer's loopback, each port of the Mac the user granted this computer, and
+# passes what connects there to the Mac. Every 2 s it reads the granted ports from the Mac's vsock
+# port 2207 (one decimal per line, until the Mac closes; anything that is not a port from 1024 to
+# 65535 is ignored, as are all past eight), listens on 127.0.0.1 and ::1 at each one, and stops
+# listening at the ones no longer listed. A connection is passed to the Mac's vsock port 2206 with
+# the frame RVHS and the port in two bytes first, then both ways until either side closes. The Mac
+# decides every call: this is a convenience, and a port it does not grant is closed there. A port
+# some program of this computer holds is skipped, and tried again at the next read.
+cat > /usr/local/sbin/ravine-mac-services <<'S'
+#!/usr/bin/python3 -I
+import select
+import socket
+import struct
+import sys
+import threading
+import time
+
+HOST_CID = 2
+LIST_PORT = 2207
+SERVICE_PORT = 2206
+POLL = 2.0
+LIST_TIMEOUT = 2.0
+CONNECT_TIMEOUT = 5.0
+LIST_MAX = 4096
+PORTS_MAX = 8
+PORT_MIN = 1024
+CONNECTIONS_MAX = 64
+CHUNK = 65536
+LOOPBACKS = ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"))
+
+
+def parse_ports(data):
+    ports = []
+    for line in data.split(b"\n"):
+        line = line.strip()
+        if not (1 <= len(line) <= 5 and line.isdigit() and line[:1] != b"0"):
+            continue
+        port = int(line)
+        if PORT_MIN <= port <= 65535 and port not in ports:
+            ports.append(port)
+        if len(ports) == PORTS_MAX:
+            break
+    return ports
+
+
+def vsock_connect(port, timeout):
+    s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect((HOST_CID, port))
+    except BaseException:
+        s.close()
+        raise
+    return s
+
+
+def fetch_ports():
+    deadline = time.monotonic() + LIST_TIMEOUT
+    s = vsock_connect(LIST_PORT, LIST_TIMEOUT)
+    try:
+        buf = bytearray()
+        while len(buf) < LIST_MAX:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            s.settimeout(left)
+            chunk = s.recv(LIST_MAX - len(buf))
+            if not chunk:
+                break
+            buf += chunk
+        return parse_ports(bytes(buf))
+    finally:
+        s.close()
+
+
+def dial_mac(port):
+    s = vsock_connect(SERVICE_PORT, CONNECT_TIMEOUT)
+    try:
+        s.settimeout(CONNECT_TIMEOUT)
+        s.sendall(b"RVHS" + struct.pack(">H", port))
+        s.settimeout(None)
+    except BaseException:
+        s.close()
+        raise
+    return s
+
+
+def listen(family, host, port):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind((host, port))
+        s.listen(16)
+        s.setblocking(False)
+    except OSError:
+        s.close()
+        return None
+    return s
+
+
+def end_both(ends):
+    for s in ends:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def pump(src, dst, ends, half_close):
+    try:
+        while True:
+            chunk = src.recv(CHUNK)
+            if not chunk:
+                break
+            dst.sendall(chunk)
+    except OSError:
+        # A failed side ends both ways.
+        end_both(ends)
+        return
+    if half_close:
+        # The guest's end is passed on as the end of its request only: a client that shuts its
+        # write half after its request still reads the whole reply.
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    else:
+        # The Mac's end (an idle limit, a refusal, a cut) ends both ways, so a guest that keeps
+        # its socket open never holds one of the forwarder's slots.
+        end_both(ends)
+
+
+def forward(conn, port, slots):
+    up = None
+    try:
+        conn.setblocking(True)
+        up = dial_mac(port)
+        back = threading.Thread(target=pump, args=(up, conn, (conn, up), False), daemon=True)
+        back.start()
+        pump(conn, up, (conn, up), True)
+        back.join()
+    except OSError:
+        pass
+    finally:
+        if up is not None:
+            up.close()
+        conn.close()
+        slots.release()
+
+
+def accept(listener, port, slots):
+    try:
+        conn, _ = listener.accept()
+    except OSError:
+        return
+    if not slots.acquire(blocking=False):
+        conn.close()
+        return
+    try:
+        threading.Thread(target=forward, args=(conn, port, slots), daemon=True).start()
+    except (RuntimeError, OSError):
+        slots.release()
+        conn.close()
+
+
+def main():
+    slots = threading.BoundedSemaphore(CONNECTIONS_MAX)
+    listeners = {}
+    next_read = 0.0
+    while True:
+        now = time.monotonic()
+        if now >= next_read:
+            next_read = now + POLL
+            try:
+                granted = fetch_ports()
+            except OSError:
+                # No answer says nothing about the grants: what is open stays so, and the Mac
+                # closes whatever it does not grant.
+                granted = None
+            if granted is not None:
+                for key in [k for k in listeners if k[0] not in granted]:
+                    listeners.pop(key).close()
+                for port in granted:
+                    for family, host in LOOPBACKS:
+                        if (port, family) not in listeners:
+                            s = listen(family, host, port)
+                            if s is not None:
+                                listeners[(port, family)] = s
+        by_socket = {s: k[0] for k, s in listeners.items()}
+        wait = max(0.0, next_read - time.monotonic())
+        if not by_socket:
+            time.sleep(wait)
+            continue
+        ready, _, _ = select.select(list(by_socket), [], [], wait)
+        for s in ready:
+            accept(s, by_socket[s], slots)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+S
+chmod 755 /usr/local/sbin/ravine-mac-services
+cat > /etc/systemd/system/ravine-mac-services.service <<'U'
+[Unit]
+Description=Ports of the Mac that were granted to this computer, on its loopback
+After=network.target
+[Service]
+ExecStart=/usr/local/sbin/ravine-mac-services
+Restart=always
+RestartSec=1
+User=nobody
+Group=nogroup
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target
+U
+
 # The environment of every login and every program started over SSH: the BROWSER command, the
 # system's certificate bundle (which holds the computer's CA once installed) for Node.js, Python
 # and curl, and the computer's attached secret placeholders synced from host vsock port 2204.
@@ -721,6 +944,6 @@ for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc; do
 done
 
 systemctl daemon-reload
-systemctl enable ravine-callback.service ravine-ca-install.service ravine-env-sync.service > /dev/null 2>&1
-systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service ravine-env-sync.service
+systemctl enable ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service > /dev/null 2>&1
+systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service
 echo setup-done

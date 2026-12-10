@@ -940,6 +940,8 @@ pub const Engine = struct {
         for (computer.hosts.constSlice(), hosts) |*h, *out| out.* = h.slice();
         const read_hosts = try arena.alloc([]const u8, computer.read_hosts.len);
         for (computer.read_hosts.constSlice(), read_hosts) |*h, *out| out.* = h.slice();
+        const ports = try arena.alloc(u16, computer.services.len);
+        for (computer.services.constSlice(), ports) |*g, *out| out.* = g.port;
         var rules: std.ArrayList(extensions.registry.RuleRef) = .empty;
         for (st.rules.constSlice()) |*row| {
             if (row.computer != computer.id or row.rule.extension.len == 0) continue;
@@ -960,7 +962,7 @@ pub const Engine = struct {
                 .digest = digest,
             });
         }
-        return .{ .hosts = hosts, .read = read_hosts, .rules = rules.items };
+        return .{ .hosts = hosts, .read = read_hosts, .rules = rules.items, .services = ports };
     }
 
     /// What the engine stages for an install or an enable of `id` on `computer`, shown as
@@ -1156,7 +1158,7 @@ pub const Engine = struct {
             error.ShippedWithRavine => return self.importRefused(.shipped_with_ravine, "shippedWithRavine", "id"),
             error.RegistryFull => return self.importRefused(.table_full, "registryFull", ""),
             error.TooLarge, error.NotJson, error.DuplicateKey, error.UnknownField, error.MissingField, error.WrongType => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
-            error.BadVersion, error.UnsupportedKind, error.BadId, error.BadText, error.BadHost, error.HostNotListed => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
+            error.BadVersion, error.UnsupportedKind, error.BadId, error.BadText, error.BadHost, error.HostNotListed, error.BadPort, error.ServiceNotListed => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
             error.BadEnvVar, error.BadPlace, error.BadPrefix, error.BadAction, error.BadAsk, error.BadRule, error.BadPath => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
             error.BadPanel, error.UnknownTool, error.TooMany, error.DuplicateEntry => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
             // Its file is in the store, though its directory was not synced, and the registry
@@ -1412,7 +1414,7 @@ pub const Engine = struct {
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => {},
             .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
-            .change_rules, .answer_ask, .apply_extension, .import_files => {},
+            .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
         self.opts.driver.issue(row, &self.sink);
     }
@@ -2340,7 +2342,7 @@ pub const Engine = struct {
             .refused => |code| return self.refuse(code),
             .ok => |p| p,
         };
-        self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .read = st.computers.items[i].read_hosts, .seen = .{}, .denied = .{} } } };
+        self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .read = st.computers.items[i].read_hosts, .seen = .{}, .denied = .{}, .services = st.computers.items[i].services } } };
         const out = &self.reply.read.network_list_hosts;
         for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
             for (pair[0].items.items) |host| {
@@ -3420,6 +3422,7 @@ fn freshNumber(state: *const core.State, session: u64, number: u64) bool {
 /// rule is one the boundary cannot hold: a fact other than `tool_declared`, or a text longer
 /// than a rule holds.
 fn ruleOfManifest(extension_id: []const u8, r: *const extensions.manifest.Rule) ?api.Rule {
+    if (r.service != 0) return serviceRuleOfManifest(extension_id, r);
     if (!std.mem.eql(u8, r.fact, "tool_declared")) return null;
     return .{
         .id = api.RuleId.init(r.id) catch return null,
@@ -3438,6 +3441,41 @@ fn ruleOfManifest(extension_id: []const u8, r: *const extensions.manifest.Rule) 
             .equals => |e| .{ .equals = api.ToolKind.init(e) catch return null },
         },
         .extension = api.ExtensionId.init(extension_id) catch return null,
+    };
+}
+
+/// The rule a manifest's rule on a service of your Mac is on a computer: no host and no tool, the
+/// port, the method and path prefix it names, and its field. Null when a part does not fit.
+fn serviceRuleOfManifest(extension_id: []const u8, r: *const extensions.manifest.Rule) ?api.Rule {
+    var field: ?api.FieldMatch = null;
+    if (r.field) |f| {
+        var values: api.List(api.FieldValue, api.field_values_max) = .{};
+        for (f.values) |v| values.append(api.FieldValue.init(v) catch return null) catch return null;
+        field = .{
+            .key = api.FieldKey.init(f.key) catch return null,
+            .op = switch (f.op) {
+                .equals => .equals,
+                .prefix => .prefix,
+                .suffix => .suffix,
+            },
+            .values = values,
+        };
+    }
+    return .{
+        .id = api.RuleId.init(r.id) catch return null,
+        .action = switch (r.action) {
+            .allow => .allow,
+            .hold => .hold,
+            .deny => .deny,
+        },
+        .host = .{},
+        .method = api.RuleMethod.init(r.method) catch return null,
+        .path = api.RulePath.init(r.path) catch return null,
+        .reason = api.RuleReason.init(r.ask orelse "") catch return null,
+        .tool = .none,
+        .extension = api.ExtensionId.init(extension_id) catch return null,
+        .service = r.service,
+        .field = field,
     };
 }
 
@@ -3531,6 +3569,20 @@ fn writeInspect(w: *std.Io.Writer, gpa: std.mem.Allocator, entry: *const extensi
     try s.write(p.hosts_to_allow);
     try s.objectField("hosts_to_read");
     try s.write(p.hosts_to_read);
+    // The services of your Mac it asks to reach: shown, and never granted by enabling.
+    try s.objectField("services_to_reach");
+    try s.beginArray();
+    for (p.services_to_reach) |svc| {
+        try s.beginObject();
+        try s.objectField("id");
+        try s.write(svc.id);
+        try s.objectField("name");
+        try s.write(svc.name);
+        try s.objectField("port");
+        try s.write(svc.port);
+        try s.endObject();
+    }
+    try s.endArray();
     try s.objectField("rules_to_add");
     try s.beginArray();
     for (p.rules_to_add) |r| {
@@ -3541,6 +3593,8 @@ fn writeInspect(w: *std.Io.Writer, gpa: std.mem.Allocator, entry: *const extensi
         try s.write(@tagName(r.action));
         try s.objectField("host");
         try s.write(r.host);
+        try s.objectField("service");
+        try s.write(r.service);
         try s.endObject();
     }
     try s.endArray();
@@ -3574,6 +3628,7 @@ fn summaryOf(row: *const api.ComputerRow, driver: drivers.Driver) api.ComputerSu
         .parent_computer = row.parent_computer,
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
+        .services = row.services,
     };
 }
 

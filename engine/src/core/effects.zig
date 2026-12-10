@@ -139,6 +139,9 @@ pub const Effect = union(enum(u8)) {
     answer_ask: AnswerAsk = 23,
     apply_extension: Policy(ExtensionChange) = 24,
     import_files: ImportFiles = 25,
+    /// A service granted: the grant's id is the policy's own number, `epoch`.
+    grant_service: Policy(api.ServiceGrantChange) = 26,
+    revoke_service: Policy(api.ServiceRef) = 27,
 };
 
 /// An effect under way, and the operation it belongs to.

@@ -233,6 +233,17 @@ pub const Projection = struct {
                 const i = self.extension(e.computer, &e.id) orelse return error.UnknownRow;
                 self.extensions.orderedRemove(i);
             },
+            .service_granted => |*e| try append(&(try self.computer(e.computer)).services, e.grant),
+            .service_revoked => |e| {
+                const c = try self.computer(e.computer);
+                for (c.services.constSlice(), 0..) |*g, i| {
+                    if (g.port == e.port) {
+                        c.services.orderedRemove(i);
+                        return;
+                    }
+                }
+                return error.UnknownRow;
+            },
             .operation_finished => |e| {
                 const i = state_mod.indexOf(&self.operations, e.op) orelse return error.UnknownRow;
                 const computer_id = self.operations.items[i].computer;

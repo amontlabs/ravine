@@ -44,6 +44,7 @@ public struct HistoryRevertAction: Hashable, Sendable {
         case unreadHost(computer: UInt64, host: String)
         case setNetworkMode(computer: UInt64, mode: NetworkMode)
         case detachSecret(secret: UInt64, computer: UInt64)
+        case revokeService(computer: UInt64, port: UInt16)
     }
 
     public let history: String
@@ -62,6 +63,7 @@ public struct HistoryRevertAction: Hashable, Sendable {
         case .unreadHost(let c, let host): .unreadHost(computer: c, host: host)
         case .setNetworkMode(let c, let mode): .setNetworkMode(computer: c, mode: mode)
         case .detachSecret(let s, let c): .detachSecret(secret: s, computer: c)
+        case .revokeService(let c, let port): .revokeService(computer: c, port: port)
         }
     }
 
@@ -73,6 +75,7 @@ public struct HistoryRevertAction: Hashable, Sendable {
         case .unreadHost: "Turn reading off"
         case .setNetworkMode(_, let mode): "Set back to \(mode.rawValue)"
         case .detachSecret: "Detach"
+        case .revokeService: "Revoke"
         }
     }
 }
@@ -325,6 +328,17 @@ public enum HistoryBuilder {
             case .portClosed(let p, let computer):
                 guard let port = portComputers[p] else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
                 return make(.boundary, port.computer, "Closed port \(port.guestPort) of \(name(port.computer))")
+            case .serviceGranted(let c, let grant):
+                let still = projection?.computer(c)?.services.contains(grant) ?? false
+                return make(
+                    .boundary, c, "Let \(name(c)) reach port \(grant.port) on this Mac, as \(grant.name)",
+                    still ? revert(.revokeService(computer: c, port: grant.port)) : nil)
+            case .serviceRevoked(let c, let port):
+                return make(.boundary, c, "Took back port \(port) of this Mac from \(name(c))")
+            case .ruleAdded(let row) where row.rule.isServiceRule:
+                let r = row.rule
+                let what = ServiceRuleText.callsPhrase(r)
+                return make(.boundary, row.computer, "Added a rule that \(r.action.verb) \(what) of port \(r.service) on this Mac for \(name(row.computer))")
             case .ruleAdded(let row):
                 let r = row.rule
                 let what = [r.method, r.path].filter { !$0.isEmpty }.joined(separator: " ")
@@ -334,6 +348,16 @@ public enum HistoryBuilder {
                 return make(.boundary, c, "Removed rule \(id) of \(name(c))")
             case .askUnlisted(let c, let on):
                 return make(.boundary, c, on ? "Turned asking on unlisted hosts on for \(name(c))" : "Turned asking on unlisted hosts off for \(name(c))")
+            case .askLine(let row) where row.isServiceCall:
+                switch row.status {
+                case .held where row.copies == 1:
+                    return make(.boundary, row.computer, "Held a call to port \(row.service) on this Mac for \(name(row.computer)) for your answer")
+                case .answered:
+                    guard let answer = row.answer else { return nil }
+                    return make(.boundary, row.computer, "\(answer.title) for a call to port \(row.service) on this Mac for \(name(row.computer))")
+                case .held, .notAnswered:
+                    return nil
+                }
             case .askLine(let row):
                 // A line is told once when it is first held and once when it is answered; the
                 // copies a burst adds and the steps between are not.

@@ -1,5 +1,5 @@
 /*
- * ravine_client.h: the C interface of Ravine's engine client, protocol v7.
+ * ravine_client.h: the C interface of Ravine's engine client, protocol v8.
  *
  * The app links libravine_client and calls these functions; the engine runs as its own program
  * and the client speaks to it on its Unix socket.
@@ -43,7 +43,7 @@
  *   its session or taken a later number of it, or what then answered at its socket was another
  *   version, another user or broke the protocol. The next call then goes in a new session.
  * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
- *   is {"v":7,"rows":[...]}, every page of it: the library pages through the engine's answer.
+ *   is {"v":8,"rows":[...]}, every page of it: the library pages through the engine's answer.
  *   ravine_record_query answers with the stored record lines, one per line, each with its "v":
  *   the version of the record, 1, which records keep so that old ones stay readable.
  */
@@ -59,9 +59,9 @@
 extern "C" {
 #endif
 
-#define RAVINE_PROTOCOL_VERSION 7
+#define RAVINE_PROTOCOL_VERSION 8
 
-/* Named failures. 1 to 51 are the engine's own: 1 to 34 with the numbers of protocol v2. 13 and 18
+/* Named failures. 1 to 55 are the engine's own: 1 to 34 with the numbers of protocol v2. 13 and 18
    name nothing, so no number ever names two failures. */
 typedef enum RavineErrorCode {
     RAVINE_OK = 0,
@@ -118,6 +118,10 @@ typedef enum RavineErrorCode {
     RAVINE_SOURCE_CHANGED = 49,
     RAVINE_GUEST_DISK_FULL = 50,
     RAVINE_NOTHING_TO_IMPORT = 51,
+    RAVINE_INVALID_PORT = 52,
+    RAVINE_SERVICE_GRANTED = 53,
+    RAVINE_UNKNOWN_SERVICE = 54,
+    RAVINE_ONCE_ONLY = 55,
 
     /* The client's own. */
     RAVINE_INVALID_HANDLE = 1001,
@@ -180,6 +184,13 @@ typedef enum RavineToolMatch {
     RAVINE_TOOL_VERSIONED_PREFIX = 4
 } RavineToolMatch;
 
+/* How a service rule compares the field of a call's JSON body with each of its values. */
+typedef enum RavineFieldOp {
+    RAVINE_FIELD_EQUALS = 1,
+    RAVINE_FIELD_PREFIX = 2,
+    RAVINE_FIELD_SUFFIX = 3
+} RavineFieldOp;
+
 typedef enum RavineAskAction {
     RAVINE_ASK_ALLOW_ONCE = 1,
     RAVINE_ASK_ALLOW_AND_ADD = 2,
@@ -224,7 +235,7 @@ typedef struct RavineAccepted {
     uint64_t port;
     uint16_t host_port;
     /* For ravine_secrets_add and ravine_secrets_attach: what the engine holds of the secret (its
-     * name, its hosts, the placeholder a computer sees), as {"v":7,...}. Owned by the caller,
+     * name, its hosts, the placeholder a computer sees), as {"v":8,...}. Owned by the caller,
      * who frees it with ravine_buf_free. {NULL, 0} for every other call. */
     RavineBuf details_json;
 } RavineAccepted;
@@ -293,11 +304,11 @@ RavineStatus ravine_client_close(RavineClient client);
 
 /* engine */
 RavineStatus ravine_engine_status(RavineClient client, RavineBuf *out_json);
-/* The whole state the client holds, as {"v":7,"history":...,"seq":...,...}. ravine_engine_follow
+/* The whole state the client holds, as {"v":8,"history":...,"seq":...,...}. ravine_engine_follow
  * then hands out every event after it, in order, or RAVINE_FOLLOW_RESYNC. */
 RavineStatus ravine_engine_snapshot(RavineClient client, RavineBuf *out_json);
 /* Waits up to timeout_ms (-1: no limit; below -1: RAVINE_INVALID_ARGUMENT) for the engine's next
- * events, and applies them. events_json is {"v":7,"events":[...]}. RAVINE_FOLLOW_RESYNC means the
+ * events, and applies them. events_json is {"v":8,"events":[...]}. RAVINE_FOLLOW_RESYNC means the
  * client's state is not the one last handed out (the first follow before any snapshot, a rebuilt
  * engine, events that could not be handed out): read it again with ravine_engine_snapshot. */
 RavineStatus ravine_engine_follow(RavineClient client, int32_t timeout_ms, RavineFollow *out);
@@ -345,16 +356,38 @@ RavineStatus ravine_network_add_rule(RavineClient client, uint64_t computer, Rav
  * RAVINE_TOOL_VERSIONED_PREFIX of kind, which is empty for RAVINE_TOOL_ANY. reason may be empty. */
 RavineStatus ravine_network_add_tool_rule(RavineClient client, uint64_t computer, RavineStr id, int32_t action, RavineStr host,
                                           int32_t match, RavineStr kind, RavineStr reason, RavineAccepted *out);
+/* A rule on a service of your Mac: the calls a computer makes to the port it is granted
+ * (ravine_network_grant_service), which no rule on a host decides. port is from 1024. method, path and
+ * reason may be empty. field_key names a top-level key of the call's JSON body, field_op
+ * (RAVINE_FIELD_*) how it is compared with each of the 1 to 8 field_values: an allow matches only a
+ * body that shows the key as one text that matches, a hold or deny unless it does. Without a field
+ * match, field_key is empty, field_op 0 and there are no values. An allow rule with no method,
+ * path or field lets every call to the port through. */
+RavineStatus ravine_network_add_service_rule(RavineClient client, uint64_t computer, RavineStr id, int32_t action, uint16_t port,
+                                             RavineStr method, RavineStr path, RavineStr field_key, int32_t field_op,
+                                             const RavineStr *field_values, size_t field_values_len, RavineStr reason,
+                                             RavineAccepted *out);
+/* Lets a computer reach one port of your Mac's loopback, 127.0.0.1:port, from 1024, through the
+ * boundary and under the computer's rules, in every network mode. name is a label you choose: 1 to 32
+ * of a-z, 0-9 and -, starting with a letter. The grant is in the computer's "services" row once the
+ * helper has it. RAVINE_INVALID_PORT, RAVINE_SERVICE_GRANTED and RAVINE_PORT_BUSY (the port is one a
+ * computer's forwarded port uses) refuse it. */
+RavineStatus ravine_network_grant_service(RavineClient client, uint64_t computer, uint16_t port, RavineStr name, RavineAccepted *out);
+/* Takes the computer's channel to port away: every call on it is cut. RAVINE_UNKNOWN_SERVICE when
+ * the computer has none. */
+RavineStatus ravine_network_revoke_service(RavineClient client, uint64_t computer, uint16_t port, RavineAccepted *out);
 RavineStatus ravine_network_remove_rule(RavineClient client, uint64_t computer, RavineStr id, RavineAccepted *out);
 /* Whether a limited computer holds requests to hosts it does not list for your answer. */
 RavineStatus ravine_network_ask_unlisted(RavineClient client, uint64_t computer, bool on, RavineAccepted *out);
-/* {"v":7,"ask_unlisted":bool,"rows":[rule...]} */
+/* {"v":8,"ask_unlisted":bool,"rows":[rule...]} */
 RavineStatus ravine_network_list_rules(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* The open lines of a computer's ask, or of every computer's when computer is 0:
- * {"v":7,"revision":n,"rows":[line...]}, revision the computer's ask revision, 0 for all. */
+ * {"v":8,"revision":n,"rows":[line...]}, revision the computer's ask revision, 0 for all. */
 RavineStatus ravine_network_list_asks(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Answers a line of an ask: fingerprint is its 64 hex digits, line its number and revision the
- * ask revision it was read at; RAVINE_EXPIRED when the ask changed since. action: RAVINE_ASK_*. */
+ * ask revision it was read at; RAVINE_EXPIRED when the ask changed since. action: RAVINE_ASK_*.
+ * A line held for a call to a service of your Mac ("service" is its port in the line) takes only
+ * RAVINE_ASK_ALLOW_ONCE and RAVINE_ASK_DENY: the others are refused as RAVINE_ONCE_ONLY. */
 RavineStatus ravine_network_answer_ask(RavineClient client, uint64_t computer, RavineStr fingerprint, uint32_t line,
                                        int32_t action, uint64_t revision, RavineAccepted *out);
 /* Sets aside a line of an ask: it closes, and the same request sent again opens a new line. An
@@ -425,7 +458,7 @@ RavineStatus ravine_record_opinions(RavineClient client, uint64_t computer, Ravi
  *
  * ravine_receipts_export and ravine_receipts_export_between: with an empty dest_path, out holds the
  * exported Markdown or JSON lines. With dest_path, the engine writes the export there and out is
- * {"v":7,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
+ * {"v":8,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
  * for a bundle, which needs dest_path and holds receipt.md, record.jsonl with include_record, and
  * diffs.json ({"v":2,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and
  * put in place in one step. A directory already at dest_path is replaced only when it is empty

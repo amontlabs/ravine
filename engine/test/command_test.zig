@@ -1158,6 +1158,63 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
     try r.stop(gpa);
 }
 
+test "network list-hosts and computers get show the services of your Mac a computer is granted, as JSON lines and as text" {
+    var tmp = try support.TmpDir.make("cmd-svc");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    const d = tmp.path();
+    var b1: [24]u8 = undefined;
+
+    const main = int(dataOf(try live.one("computers", "setup", &.{ "main", "closed" })), "computer");
+    const m = num(&b1, main);
+    try support.waitIdle(d);
+    // None granted: an empty list, and `-` as text.
+    try testing.expectEqual(@as(usize, 0), (try live.one("network", "list-hosts", &.{m})).get("services").?.array.items.len);
+    try testing.expectEqual(@as(usize, 0), (try live.one("computers", "get", &.{m})).get("services").?.array.items.len);
+    try expectHolds(try live.text("network", "list-hosts", &.{m}), "services (0)\nnone\n");
+
+    _ = try live.one("network", "grant-service", &.{ m, "11434", "--name", "ollama" });
+    try support.waitIdle(d);
+    _ = try live.one("network", "grant-service", &.{ m, "8080", "--name", "web" });
+    try support.waitIdle(d);
+    const hosts = try live.one("network", "list-hosts", &.{m});
+    const listed = hosts.get("services").?.array.items;
+    try testing.expectEqual(@as(usize, 2), listed.len);
+    try testing.expectEqual(@as(i64, 11434), int(listed[0].object, "port"));
+    try testing.expectEqualStrings("ollama", str(listed[0].object, "name"));
+    try testing.expect(int(listed[0].object, "grant") > 0);
+    try testing.expectEqual(@as(i64, 8080), int(listed[1].object, "port"));
+    try testing.expect(int(listed[1].object, "grant") != int(listed[0].object, "grant"));
+    const got = (try live.one("computers", "get", &.{m})).get("services").?.array.items;
+    try testing.expectEqual(@as(usize, 2), got.len);
+    try testing.expectEqual(int(listed[0].object, "grant"), int(got[0].object, "grant"));
+    try testing.expectEqualStrings("web", str(got[1].object, "name"));
+    for ([_][]const u8{ "network", "computers" }, [_][]const u8{ "list-hosts", "get" }) |group, action| {
+        const text = try live.text(group, action, &.{m});
+        try expectHolds(text, "services (2)\nport   name    grant\n11434  ollama  ");
+        try expectHolds(text, "\n8080   web     ");
+    }
+
+    // A revoke takes it off both.
+    _ = try live.one("network", "revoke-service", &.{ m, "11434" });
+    try support.waitIdle(d);
+    const left = (try live.one("network", "list-hosts", &.{m})).get("services").?.array.items;
+    try testing.expectEqual(@as(usize, 1), left.len);
+    try testing.expectEqual(@as(i64, 8080), int(left[0].object, "port"));
+    try testing.expectEqual(@as(usize, 1), (try live.one("computers", "get", &.{m})).get("services").?.array.items.len);
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "an extension whose manifest left the store while the engine was down is removed from where it is installed, disabled" {
     var tmp = try support.TmpDir.make("cmd-ext-missing");
     defer tmp.remove();
@@ -1874,9 +1931,10 @@ fn commandLineOf(a: std.mem.Allocator, action: table.Action, form: ?[]const []co
     try words.append(a, @tagName(table.groupOf(action)));
     try words.append(a, table.nameOf(action));
     for (s.params) |*p| {
-        const wanted = if (form) |names| for (names) |n| {
+        // What is always given, and the parameters of the form.
+        const wanted = p.required or if (form) |names| for (names) |n| {
             if (std.mem.eql(u8, n, p.name)) break true;
-        } else false else p.required;
+        } else false else false;
         if (!wanted) continue;
         const value: []const u8 = switch (p.value) {
             .id => "7",
@@ -1953,7 +2011,7 @@ test "a command line made from each action's schema reads, and one without a req
     // A group's schemas, and one action's.
     const group = try runArgs(&.{ "--schema", "network" }, .{});
     defer group.deinit();
-    try testing.expectEqual(@as(usize, 13), std.mem.count(u8, group.out, "\n"));
+    try testing.expectEqual(@as(usize, 15), std.mem.count(u8, group.out, "\n"));
 
     // A bundle needs --dest-path: the schema says it as the parser holds to it.
     const exported = try runArgs(&.{ "--schema", "receipts", "export" }, .{});

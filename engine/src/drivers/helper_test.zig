@@ -923,6 +923,58 @@ test "a policy reaches the lease and the running helper; a stopped computer's le
     try testing.expect((try b.leaseOf(2)).policy.allows("anything.example.com"));
 }
 
+test "a service granted reaches the lease and the running helper with its grant's id, and a revoke takes it out of both" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .closed);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    const name = try api.ServiceName.init("ollama");
+    try testing.expectEqual(ok, try b.run(.{ .grant_service = .{ .change = .{ .computer = cid(1), .port = 11434, .name = name }, .epoch = 2 } }));
+    const granted = try b.leaseOf(1);
+    try testing.expectEqual(@as(u64, 2), granted.policy.services.byPort(11434).?.grant);
+    try testing.expectEqualStrings("ollama", granted.policy.services.byPort(11434).?.name());
+    try testing.expectEqual(@as(u64, 2), f.policy.?.services.byPort(11434).?.grant);
+    // The engine's row holds the grant from now on, under its id.
+    try b.computerRow(0).services.append(.{ .port = 11434, .name = name, .grant = 2 });
+    try testing.expectEqual(ok, try b.run(.{ .revoke_service = .{ .change = .{ .computer = cid(1), .port = 11434 }, .epoch = 3, .narrowing = true } }));
+    try testing.expect((try b.leaseOf(1)).policy.services.byPort(11434) == null);
+    try testing.expect(f.policy.?.services.byPort(11434) == null);
+    try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
+}
+
+test "a revoke the engine confirms while no helper runs is never undone by a start that took the policy before it" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .closed);
+    const name = try api.ServiceName.init("ollama");
+    // No helper runs: the lease alone holds the grant, which the next helper reads whole.
+    try testing.expectEqual(ok, try b.run(.{ .grant_service = .{ .change = .{ .computer = cid(1), .port = 11434, .name = name }, .epoch = 2 } }));
+    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.services.byPort(11434).?.grant);
+    // The revoke, with no helper running: in the lease at once, confirmed by the engine itself.
+    try testing.expectEqual(ok, try b.run(.{ .revoke_service = .{ .change = .{ .computer = cid(1), .port = 11434 }, .epoch = 3, .narrowing = true } }));
+    const revoked = try b.leaseOf(1);
+    try testing.expectEqual(@as(u64, 3), revoked.policy.epoch);
+    try testing.expect(revoked.policy.services.byPort(11434) == null);
+    // A start that took the row's policy before the revoke, the grant in it, runs only now: the
+    // helper it starts reads the newer policy, and the revoked grant never comes back.
+    try b.computerRow(0).services.append(.{ .port = 11434, .name = name, .grant = 2 });
+    b.computerRow(0).state = .starting;
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 2 } }));
+    const started = try b.leaseOf(1);
+    try testing.expect(started.run);
+    try testing.expectEqual(@as(u64, 3), started.policy.epoch);
+    try testing.expect(started.policy.services.byPort(11434) == null);
+}
+
 test "a widening the running helper does not apply leaves the lease as it was, and one a newer policy passed fails" {
     var b: Bench = undefined;
     try b.make(.{});

@@ -132,6 +132,92 @@
       }
     },
     {
+      "id": "services-on-this-mac",
+      "name": "Services on this Mac",
+      "description": "A computer is granted a channel to one port of your Mac, with a name you choose. It reaches that port in every network mode, closed included, and each call is decided by the rules of that service. A service has no rule at first, so every call is refused; All calls is one allow rule that names only the port, and it comes with a warning. A held call is answered Allow once or Deny, never with a rule.",
+      "computer": "dev-box",
+      "networkMode": "limited",
+      "askRevision": 12,
+      "preset": { "extension": "local-model", "name": "Local Model", "services": [{ "id": "ollama", "name": "Ollama", "port": 11434 }] },
+      "states": [
+        { "id": "none", "name": "No service", "services": [] },
+        {
+          "id": "one",
+          "name": "One service",
+          "services": [
+            {
+              "port": 11434,
+              "name": "ollama",
+              "grant": 5,
+              "rules": [
+                { "id": "service-11434-1f3a9c20", "action": "allow", "method": "GET", "path": "/api/tags" },
+                { "id": "service-11434-7be40d11", "action": "allow", "method": "POST", "path": "/api/chat", "field": { "key": "model", "op": "prefix", "values": ["llama3:"] } },
+                { "id": "service-11434-c05e8a37", "action": "deny", "method": "POST", "path": "/api/pull" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "several",
+          "name": "Several services",
+          "services": [
+            {
+              "port": 11434,
+              "name": "ollama",
+              "grant": 5,
+              "rules": [
+                { "id": "service-11434-1f3a9c20", "action": "allow", "method": "GET", "path": "/api/tags" },
+                { "id": "service-11434-7be40d11", "action": "allow", "method": "POST", "path": "/api/chat", "field": { "key": "model", "op": "prefix", "values": ["llama3:"] } },
+                { "id": "service-11434-c05e8a37", "action": "deny", "method": "POST", "path": "/api/pull" }
+              ]
+            },
+            { "port": 1234, "name": "lm-studio", "grant": 8, "rules": [] },
+            { "port": 8787, "name": "notes-api", "grant": 9, "rules": [{ "id": "service-8787-all", "action": "allow", "allCalls": true }] }
+          ]
+        },
+        {
+          "id": "revoking",
+          "name": "A revoke under way",
+          "services": [
+            { "port": 11434, "name": "ollama", "grant": 5, "rules": [{ "id": "service-11434-1f3a9c20", "action": "allow", "method": "GET", "path": "/api/tags" }] },
+            { "port": 1234, "name": "lm-studio", "grant": 8, "rules": [] }
+          ],
+          "revoking": [1234]
+        },
+        {
+          "id": "all-calls",
+          "name": "All calls on",
+          "services": [
+            { "port": 8787, "name": "notes-api", "grant": 9, "rules": [{ "id": "service-8787-all", "action": "allow", "allCalls": true }] }
+          ],
+          "warning": true
+        },
+        {
+          "id": "held",
+          "name": "A held call",
+          "services": [
+            {
+              "port": 11434,
+              "name": "ollama",
+              "grant": 5,
+              "rules": [
+                { "id": "service-11434-1f3a9c20", "action": "allow", "method": "GET", "path": "/api/tags" },
+                { "id": "service-11434-e19b6d02", "action": "hold", "method": "POST", "path": "/api/chat" }
+              ]
+            }
+          ],
+          "lines": [
+            { "line": 21, "host": "", "service": 11434, "port": 0, "method": "POST", "path": "/api/chat", "copies": 1, "status": "held", "rule": "service-11434-e19b6d02", "tool": "", "offers": ["deny", "allow_once"] }
+          ]
+        }
+      ],
+      "calls": [
+        { "port": 11434, "name": "ollama", "method": "GET", "path": "/api/tags", "verdict": "allowed", "rule": "service-11434-1f3a9c20", "notes": [] },
+        { "port": 11434, "name": "ollama", "method": "POST", "path": "/api/chat", "verdict": "allowed", "rule": "service-11434-7be40d11", "field": "model=llama3:8b", "notes": [{ "note": "header-set", "name": "host", "was": "localhost:11434" }] },
+        { "port": 11434, "name": "ollama", "method": "POST", "path": "/api/pull", "verdict": "denied", "rule": "service-11434-c05e8a37", "notes": [{ "note": "header-removed", "name": "origin", "count": 1 }] }
+      ]
+    },
+    {
       "id": "scale-12-peers",
       "name": "Scale · 12 Peers",
       "computerCount": 12,

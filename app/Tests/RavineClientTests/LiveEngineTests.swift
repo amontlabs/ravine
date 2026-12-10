@@ -109,7 +109,7 @@ extension FFI {
             let client = try engine.connect()
 
             let status = try client.engineStatus()
-            #expect(status.version == 7)
+            #expect(status.version == 8)
             let snapshot = try client.snapshot()
             #expect(snapshot.history == status.history)
             // The history the follow names is the one the state is written with.
@@ -158,6 +158,18 @@ extension FFI {
             _ = try client.recordQuery(RecordQuery(computer: computer, kinds: [.gap, .report], filter: .reports))
             #expect(try client.recordHead(computer: computer).seq == lines.last?.seq)
             #expect(try client.recordVerify(computer: computer).ok)
+
+            // The calls of a service reach the engine with each argument where it reads it: a
+            // reason with spaces is a reason, and a key with spaces is refused as a key.
+            func serviceRule(key: String, reason: String) -> Rule {
+                Rule(
+                    id: "deny-cloud", action: .deny, host: "", method: "POST", path: "/api/chat", reason: reason,
+                    service: 11434, field: FieldMatch(key: key, op: .suffix, values: ["-cloud", ":cloud"]))
+            }
+            #expect(FFI.code { _ = try client.networkAddRule(computer: 999, rule: serviceRule(key: "model", reason: "No model in the cloud.")) } == .unknownComputer)
+            #expect(FFI.code { _ = try client.networkAddRule(computer: 999, rule: serviceRule(key: "two words", reason: "plain")) } == .invalidInput)
+            #expect(FFI.code { _ = try client.networkGrantService(computer: 999, port: 11434, name: "ollama") } == .unknownComputer)
+            #expect(FFI.code { _ = try client.networkRevokeService(computer: 999, port: 11434) } == .unknownComputer)
 
             // A secret: added, listed, refused twice; its value wiped every time.
             let value = SecretBytes(copying: Array("ghp_live_value".utf8))

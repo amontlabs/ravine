@@ -56,6 +56,11 @@ enum RavineAccessibilityID {
     static let panelExtensionsImport = "ravine.panel.extensions.import"
     static let panelExtensionsSignInWarning = "ravine.panel.extensions.signInWarning"
     static let boundaryExtensionsOpen = "ravine.dock.boundary.extensions"
+    static let boundaryServicePort = "ravine.dock.boundary.service.port"
+    static let boundaryServiceName = "ravine.dock.boundary.service.name"
+    static let boundaryServiceAdd = "ravine.dock.boundary.service.add"
+    static let boundaryServiceConfirm = "ravine.dock.boundary.service.confirm"
+    static let boundaryServiceGrant = "ravine.dock.boundary.service.grant"
 
     // The layers over the window, and the menu bar panel.
     static let switcherList = "ravine.switcher.list"
@@ -76,6 +81,7 @@ enum RavineAccessibilityID {
         panelImport, panelImportOpen, panelImportChoose, panelImportRemove, panelImportDestField, panelImportIgnored,
         panelImportEnv, panelImportHttps, panelImportSubmit, importLine, importLineHide,
         panelJumpTo, panelJumpToField,
+        boundaryServicePort, boundaryServiceName, boundaryServiceAdd, boundaryServiceConfirm, boundaryServiceGrant,
         switcherList, toastOverlay, menuBarDeck, settingsWindow,
     ]
 }

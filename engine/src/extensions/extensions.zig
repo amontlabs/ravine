@@ -13,4 +13,5 @@ test {
     _ = registry;
     _ = @import("extensions_test.zig");
     _ = @import("shipped_test.zig");
+    _ = @import("local_model_test.zig");
 }

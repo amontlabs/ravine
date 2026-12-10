@@ -413,6 +413,7 @@ fn sectionOf(l: *const Line) Section {
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
             .held, .hold_ended, .yes_spent, .host_reconnected => .boundary,
+            .service, .service_call, .header_set, .header_removed => .boundary,
         },
     };
 }
@@ -1629,7 +1630,7 @@ const SectionModel = struct {
             "first_seen_host",  "lookup",           "handshake_failed", "request_refused",       "foreign_credential", "secret_swapped",
             "placeholder_seen", "request",          "reply_refused",    "request_body_not_read", "reply_cut",          "secret_removed",
             "reply",            "reply_rewritten",  "websocket",        "network",               "held",               "hold_ended",
-            "yes_spent",        "host_reconnected",
+            "yes_spent",        "host_reconnected", "service",          "service_call",          "header_set",         "header_removed",
         };
         for (names) |n| if (std.mem.eql(u8, @tagName(k), n)) return true;
         return false;
@@ -1670,7 +1671,7 @@ fn checkSectionsAgainstModel(section: *const fn (*const Line) Section, seed: u64
         "{\"outside\":\"disk_tap\"}",
         "{\"inside\":\"probe\"}",
     };
-    // Deterministic sweep: every kind (all 20 boundary kinds included) x every source x fact/report.
+    // Deterministic sweep: every kind (all 24 boundary kinds included) x every source x fact/report.
     var seq: usize = 1;
     for (kinds) |kind| {
         for (sources) |src| {
@@ -1708,6 +1709,7 @@ test "planted: a receipt that sorts a line by its kind alone is caught" {
                 .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
                 .reply, .reply_rewritten, .websocket, .network => .boundary,
                 .held, .hold_ended, .yes_spent, .host_reconnected => .boundary,
+                .service, .service_call, .header_set, .header_removed => .boundary,
                 .control, .event, .mark, .caller, .keychain_store, .report, .other => .engine,
             };
         }

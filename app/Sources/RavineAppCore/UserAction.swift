@@ -48,6 +48,15 @@ public enum UserAction: Sendable {
     case disableExtension(computer: UInt64, id: String)
     /// Removes an imported extension that no computer has enabled.
     case removeExtension(id: String)
+    /// Grants the computer a channel to `127.0.0.1:port` of this Mac, under the label `name`
+    /// (`host-service-channel`). Never an effect of enabling an extension: it is its own step.
+    case grantService(computer: UInt64, port: UInt16, name: String)
+    /// Takes the computer's channel to that port back.
+    case revokeService(computer: UInt64, port: UInt16)
+    /// Adds a rule of a service: `rule.service` is its port, and it names no host.
+    case addServiceRule(computer: UInt64, rule: Rule)
+    /// Removes a rule of a service by its id.
+    case removeServiceRule(computer: UInt64, id: String)
 
     /// Which action it is, without any value it carries.
     public enum Kind: String, Hashable, Sendable, CaseIterable {
@@ -58,6 +67,7 @@ public enum UserAction: Sendable {
         case approveLink, denyLink, openPort, closePort
         case setAskUnlisted, answerAsk, dismissAsk
         case installExtension, enableExtension, disableExtension, removeExtension
+        case grantService, revokeService, addServiceRule, removeServiceRule
     }
 
     public var kind: Kind {
@@ -93,6 +103,10 @@ public enum UserAction: Sendable {
         case .enableExtension: .enableExtension
         case .disableExtension: .disableExtension
         case .removeExtension: .removeExtension
+        case .grantService: .grantService
+        case .revokeService: .revokeService
+        case .addServiceRule: .addServiceRule
+        case .removeServiceRule: .removeServiceRule
         }
     }
 
@@ -117,6 +131,10 @@ public enum UserAction: Sendable {
             .forkComputer(sourceComputer: source, checkpoint: checkpoint, name: name)
         case .createCheckpoint(_, let name): .createCheckpoint(name: name)
         case .restoreCheckpoint(_, let checkpoint): .restoreCheckpoint(checkpoint: checkpoint)
+        case .grantService(_, let port, let name): .grantService(port: port, name: name)
+        case .revokeService(_, let port): .revokeService(port: port)
+        case .addServiceRule(_, let rule): .addServiceRule(rule)
+        case .removeServiceRule(_, let id): .removeServiceRule(id: id)
         case .start, .stop, .pause, .resume, .drop: .lifecycle(kind)
         case .approveLink, .denyLink, .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension,
              .disableExtension, .removeExtension, .importFiles: nil
@@ -157,6 +175,12 @@ public enum UserAction: Sendable {
             .extensionOn(computer: c, id: id)
         case .removeExtension(let id):
             .extension(id: id)
+        case .grantService(let c, let port, _), .revokeService(let c, let port):
+            .service(computer: c, port: port)
+        case .addServiceRule(let c, let rule):
+            .serviceRule(computer: c, id: rule.id)
+        case .removeServiceRule(let c, let id):
+            .serviceRule(computer: c, id: id)
         }
     }
 
@@ -201,6 +225,10 @@ public enum UserAction: Sendable {
             try client.extensionsDisable(computer: c, id: id)
         case .removeExtension(let id):
             try client.extensionsRemove(id: id)
+        case .grantService(let c, let port, let name): try client.networkGrantService(computer: c, port: port, name: name)
+        case .revokeService(let c, let port): try client.networkRevokeService(computer: c, port: port)
+        case .addServiceRule(let c, let rule): try client.networkAddRule(computer: c, rule: rule)
+        case .removeServiceRule(let c, let id): try client.networkRemoveRule(computer: c, id: id)
         }
     }
 
@@ -226,7 +254,8 @@ public enum UserAction: Sendable {
             false
         case .importFiles, .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .attachSecret, .detachSecret, .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort,
-             .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension, .disableExtension:
+             .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension, .disableExtension,
+             .grantService, .revokeService, .addServiceRule, .removeServiceRule:
             true
         }
     }
@@ -264,7 +293,8 @@ extension UserAction.Kind {
         case .setUpComputer, .setUpComputerWithCopyIn, .importFiles, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
              .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
-             .installExtension, .enableExtension, .disableExtension, .removeExtension:
+             .installExtension, .enableExtension, .disableExtension, .removeExtension,
+             .grantService, .revokeService, .addServiceRule, .removeServiceRule:
             false
         }
     }
@@ -279,7 +309,8 @@ extension UserAction.Kind {
         case .setUpComputer, .setUpComputerWithCopyIn, .importFiles, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
              .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
-             .installExtension, .enableExtension, .disableExtension, .removeExtension:
+             .installExtension, .enableExtension, .disableExtension, .removeExtension,
+             .grantService, .revokeService, .addServiceRule, .removeServiceRule:
             nil
         }
     }
@@ -318,6 +349,10 @@ extension UserAction.Kind {
         case .enableExtension: "Enable"
         case .disableExtension: "Disable"
         case .removeExtension: "Remove"
+        case .grantService: "Grant service"
+        case .revokeService: "Revoke service"
+        case .addServiceRule: "Add service rule"
+        case .removeServiceRule: "Remove service rule"
         }
     }
 
@@ -355,6 +390,10 @@ extension UserAction.Kind {
         case .enableExtension: "Enabling"
         case .disableExtension: "Disabling"
         case .removeExtension: "Removing"
+        case .grantService: "Granting service"
+        case .revokeService: "Revoking service"
+        case .addServiceRule: "Adding service rule"
+        case .removeServiceRule: "Removing service rule"
         }
     }
 }

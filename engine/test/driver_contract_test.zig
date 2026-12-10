@@ -95,7 +95,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 mutation_count += 1;
             }
         }
-        if (mutation_count != 32) @compileError("expected 32 MutationCall variants; update contract matrix");
+        if (mutation_count != 34) @compileError("expected 34 MutationCall variants; update contract matrix");
 
         // Every ReadCall group + action is enumerated and classified.
         var read_count: usize = 0;
@@ -111,7 +111,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
-        if (e_info.field_names.len != 24) @compileError("expected 24 core.Effect variants; update contract matrix");
+        if (e_info.field_names.len != 26) @compileError("expected 26 core.Effect variants; update contract matrix");
 
         // Every PortKind and NetworkMode variant is accounted for.
         if (@typeInfo(api.PortKind).@"enum".field_names.len != 2) @compileError("PortKind changed; update contract matrix");
@@ -123,11 +123,11 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
     var helper_count: usize = 0;
     inline for (std.enums.values(EffectTag)) |tag| {
         switch (tag) {
-            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .answer_ask, .import_files => helper_count += 1,
         }
     }
-    try testing.expectEqual(@as(usize, 10), local_count);
+    try testing.expectEqual(@as(usize, 12), local_count);
     try testing.expectEqual(@as(usize, 14), helper_count);
 }
 
@@ -900,6 +900,61 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         try testing.expectError(error.DriverContractDivergence, assertImportParity(again_m, again_h));
     }
 
+    // 6. A service of your Mac: a grant reaches the helper's lease with its id, a service rule
+    // with the field it matches, and a revoke takes the grant out; both drivers apply them.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, tmp.path(), 1);
+        const grant_eff: core.Effect = .{ .grant_service = .{ .change = .{ .computer = @fromBackingInt(1), .port = 11434, .name = try api.ServiceName.init("ollama") }, .epoch = 16 } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, grant_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, grant_eff),
+            false,
+        );
+        const granted = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 16), granted.policy.epoch);
+        try testing.expectEqual(@as(u64, 16), granted.policy.services.byPort(11434).?.grant);
+        var values: api.List(api.FieldValue, api.field_values_max) = .{};
+        try values.append(try api.FieldValue.init("llama3:"));
+        const chat: api.Rule = .{
+            .id = try api.RuleId.init("chat"),
+            .action = .allow,
+            .host = .{},
+            .method = try api.RuleMethod.init("POST"),
+            .path = try api.RulePath.init("/api/chat"),
+            .reason = .{},
+            .service = 11434,
+            .field = .{ .key = try api.FieldKey.init("model"), .op = .prefix, .values = values },
+        };
+        const rule_eff: core.Effect = .{ .change_rules = .{ .change = .{ .computer = @fromBackingInt(1), .edit = .{ .add = chat } }, .epoch = 17 } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, rule_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, rule_eff),
+            false,
+        );
+        const ruled = try lease_mod.read(dir);
+        const leased = ruled.policy.rules.slice()[ruled.policy.rules.slice().len - 1];
+        try testing.expectEqual(@as(u16, 11434), leased.service);
+        try testing.expectEqualStrings("", leased.host());
+        try testing.expectEqualStrings("model", leased.fieldKey());
+        try testing.expectEqualStrings("llama3:", leased.fieldValue(0));
+        // The engine's row holds the grant once it is applied; the revoke takes it out.
+        try world.state.computers.items[0].services.append(.{ .port = 11434, .name = try api.ServiceName.init("ollama"), .grant = 16 });
+        defer world.state.computers.items[0].services.len = 0;
+        const revoke_eff: core.Effect = .{ .revoke_service = .{ .change = .{ .computer = @fromBackingInt(1), .port = 11434 }, .epoch = 18, .narrowing = true } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, revoke_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, revoke_eff),
+            false,
+        );
+        const revoked = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 18), revoked.policy.epoch);
+        try testing.expect(revoked.policy.services.byPort(11434) == null);
+        // The revoke narrows what the grant's lease let through: the helper cuts what it
+        // admitted before it confirms (`RevokeAckedOnlyAfterCut`).
+        try testing.expect(granted.policy.widerThan(&revoked.policy));
+    }
+
     // B13 fixed: link-driven `open_port(.oneshot_callback)` (via a `bind_callback` operation in
     // engine state) succeeds on BOTH MockDriver and HelperDriver.
     // `runDriverOutcome` increments `helper_id` before constructing the EffectRow, so the next op/effect id is `helper_id + 1`.
@@ -927,6 +982,23 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
     const m_cb = try runDriverOutcome(mock_drv, mock_sink, &mock_id, .{ .open_port = cb_port });
     const h_cb = try runDriverOutcome(helper_drv, helper_sink, &helper_id, .{ .open_port = cb_port });
     try assertDriverParity(m_cb, h_cb, false);
+}
+
+test "planted fault: a revoke whose lease kept the grant, or granted it again under the revoked id, is caught as wider than asked" {
+    var granted: lease_mod.Policy = .{ .epoch = 2, .mode = .closed };
+    try granted.services.add(try lease_mod.Service.init(11434, 2, "ollama"));
+    var revoked: lease_mod.Policy = .{ .epoch = 3, .mode = .closed };
+    try testing.expect(granted.widerThan(&revoked));
+    // Planted: the revoke's lease kept the grant. The policy it holds is the granted one, and is
+    // no narrowing of it: a helper handed it would cut nothing.
+    var kept = revoked;
+    try kept.services.add(try lease_mod.Service.init(11434, 2, "ollama"));
+    try testing.expect(!granted.widerThan(&kept));
+    try testing.expect(kept.widerThan(&revoked));
+    // A grant again of the port is a grant of its own: the policy before it is wider all the same.
+    var again: lease_mod.Policy = .{ .epoch = 4, .mode = .closed };
+    try again.services.add(try lease_mod.Service.init(11434, 4, "ollama"));
+    try testing.expect(granted.widerThan(&again));
 }
 
 test "planted fault: driver parity comparator catches unquarantined divergence and stale waivers" {

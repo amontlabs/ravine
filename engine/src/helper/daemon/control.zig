@@ -42,7 +42,7 @@ const socket = io.socket;
 pub const Fd = sys.Fd;
 
 /// The longest frame, its newline included.
-pub const frame_max = 64 * 1024;
+pub const frame_max = 128 * 1024;
 /// The parser's scratch for one frame: the strings it decodes and the lists it builds. A frame's
 /// strings never decode longer than the frame, and each string of a list takes one slice.
 pub const scratch_size = 4 * frame_max;
@@ -50,7 +50,7 @@ pub const scratch_size = 4 * frame_max;
 comptime {
     // The longest `apply_policy` the engine sends fits one frame: its keys, epoch and mode in
     // well under 256 bytes, and each host and read host at its longest, quoted, with a comma.
-    const policy_frame_max = 256 + 2 * lease.hosts_max * (lease.host_len_max + 3) + lease.rules_max * rule_text_max;
+    const policy_frame_max = 256 + 2 * lease.hosts_max * (lease.host_len_max + 3) + lease.rules_max * rule_text_max + lease.services_max * service_text_max;
     if (policy_frame_max > frame_max) @compileError("the longest apply_policy does not fit a frame");
 }
 const Scratch = [scratch_size]u8;
@@ -66,23 +66,38 @@ pub fn socketPath(buf: *[socket.path_len_max + 1]u8, data_dir: []const u8, compu
     return socket.helperSocketPath(buf, data_dir, computer);
 }
 
-/// The longest rule as a frame carries it: its eight texts at their longest, seven tabs written
-/// `\t`, the quotes and a comma.
-pub const rule_text_max = 8 + lease.rule_id_max + lease.host_len_max + lease.rule_method_max + lease.rule_path_max + lease.rule_reason_max +
-    "versioned_prefix".len + lease.rule_tool_kind_max + 7 * 2 + 3;
+/// The longest rule as a frame carries it, each tab written `\t`, with its quotes and a comma:
+/// a tool rule's eight texts at their longest, or a service rule's at its longest, which names
+/// no host and no kind, and up to `lease.rule_field_values_max` values.
+pub const rule_text_max: usize = @max(
+    8 + lease.rule_id_max + lease.host_len_max + lease.rule_method_max + lease.rule_path_max + lease.rule_reason_max +
+        "versioned_prefix".len + lease.rule_tool_kind_max + 7 * 2 + 3,
+    8 + lease.rule_id_max + lease.rule_method_max + lease.rule_path_max + lease.rule_reason_max + "service".len + 5 +
+        "suffix".len + lease.rule_field_max + lease.rule_field_values_max * lease.rule_field_max + (10 + lease.rule_field_values_max) * 2 + 3,
+);
+/// The longest service as a frame carries it: its port, its grant's id and its label, two tabs
+/// written `\t`, its quotes and a comma.
+pub const service_text_max = 5 + 20 + lease.service_name_max + 2 * 2 + 3;
+/// The most texts a rule is written in: a service rule's eleven and its values.
+const rule_parts_max = 11 + lease.rule_field_values_max;
 
 /// A rule as one text: `action\tid\thost\tmethod\tpath\treason`, an empty method or path naming
 /// none, and for a tool rule `\ttool\tkind` after, `tool` one of `any`, `equals` and
-/// `versioned_prefix`, `kind` empty for `any`. A rule's texts hold no control byte, so a tab
+/// `versioned_prefix`, `kind` empty for `any`. A service rule names no host, and has
+/// `\tservice\tport` after, then for a field it matches `\top\tkey` and each value after a tab,
+/// `op` one of `equals`, `prefix` and `suffix`. A rule's texts hold no control byte, so a tab
 /// never stands inside one.
 pub fn ruleOf(text: []const u8) ?lease.Rule {
     var it = std.mem.splitScalar(u8, text, '\t');
-    var parts: [8][]const u8 = undefined;
+    var parts: [rule_parts_max][]const u8 = undefined;
     var n: usize = 0;
     while (it.next()) |part| : (n += 1) {
         if (n == parts.len) return null;
         parts[n] = part;
     }
+    if (n < 6) return null;
+    const action = std.meta.stringToEnum(lease.RuleAction, parts[0]) orelse return null;
+    if (n >= 8 and std.mem.eql(u8, parts[6], "service")) return serviceRuleOf(action, parts[0..n]);
     const tool: lease.ToolMatch = switch (n) {
         6 => .none,
         8 => switch (std.meta.stringToEnum(lease.ToolMatch, parts[6]) orelse return null) {
@@ -94,7 +109,6 @@ pub fn ruleOf(text: []const u8) ?lease.Rule {
         },
         else => return null,
     };
-    const action = std.meta.stringToEnum(lease.RuleAction, parts[0]) orelse return null;
     const plain = lease.Rule.init(action, parts[1], parts[2], parts[3], parts[4], parts[5]) catch |err| switch (err) {
         error.BadRule => return null,
     };
@@ -103,12 +117,54 @@ pub fn ruleOf(text: []const u8) ?lease.Rule {
     };
 }
 
+/// A service rule from its texts: eight with no field, or eleven and up to
+/// `lease.rule_field_values_max` more with one.
+fn serviceRuleOf(action: lease.RuleAction, parts: []const []const u8) ?lease.Rule {
+    if (parts[2].len != 0) return null;
+    const port = std.fmt.parseInt(u16, parts[7], 10) catch return null;
+    const plain = lease.Rule.initService(action, parts[1], port, parts[3], parts[4], parts[5]) catch |err| switch (err) {
+        error.BadRule => return null,
+    };
+    if (parts.len == 8) return plain;
+    if (parts.len < 11) return null;
+    const op = std.meta.stringToEnum(lease.FieldOp, parts[8]) orelse return null;
+    return plain.withField(op, parts[9], parts[10..]) catch |err| switch (err) {
+        error.BadRule => null,
+    };
+}
+
 /// Writes `r` as `ruleOf` reads it.
 pub fn ruleText(buf: *[rule_text_max]u8, r: *const lease.Rule) []const u8 {
+    if (r.service != 0) {
+        var w: std.Io.Writer = .fixed(buf);
+        w.print("{t}\t{s}\t\t{s}\t{s}\t{s}\tservice\t{d}", .{ r.action, r.id(), r.method(), r.path(), r.reason(), r.service }) catch return buf[0..0];
+        if (r.field_op) |op| {
+            w.print("\t{t}\t{s}", .{ op, r.fieldKey() }) catch return buf[0..0];
+            for (0..r.field_values_len) |i| w.print("\t{s}", .{r.fieldValue(i)}) catch return buf[0..0];
+        }
+        return w.buffered();
+    }
     return switch (r.tool) {
         .none => std.fmt.bufPrint(buf, "{t}\t{s}\t{s}\t{s}\t{s}\t{s}", .{ r.action, r.id(), r.host(), r.method(), r.path(), r.reason() }),
         .any, .equals, .versioned_prefix => std.fmt.bufPrint(buf, "{t}\t{s}\t{s}\t{s}\t{s}\t{s}\t{t}\t{s}", .{ r.action, r.id(), r.host(), r.method(), r.path(), r.reason(), r.tool, r.toolKind() }),
     } catch buf[0..0];
+}
+
+/// A service as one text: `port\tgrant\tname`.
+pub fn serviceOf(text: []const u8) ?lease.Service {
+    var it = std.mem.splitScalar(u8, text, '\t');
+    const port_text = it.next() orelse return null;
+    const grant_text = it.next() orelse return null;
+    const name_text = it.next() orelse return null;
+    if (it.next() != null) return null;
+    const port = std.fmt.parseInt(u16, port_text, 10) catch return null;
+    const grant = std.fmt.parseInt(u64, grant_text, 10) catch return null;
+    return lease.Service.init(port, grant, name_text) catch null;
+}
+
+/// Writes `sv` as `serviceOf` reads it.
+pub fn serviceText(buf: *[service_text_max]u8, sv: *const lease.Service) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}\t{d}\t{s}", .{ sv.port, sv.grant, sv.name() }) catch buf[0..0];
 }
 
 pub const ApplyPolicy = struct {
@@ -128,15 +184,24 @@ pub const ApplyPolicy = struct {
     rules: []const []const u8 = &.{},
     /// In a limited computer, whether a host off its list is held for your answer.
     ask_unlisted: bool = false,
+    /// The services of your Mac granted to the computer, each as `serviceOf` reads it
+    /// (`host-service-channel`); none when the engine names none.
+    services: []const []const u8 = &.{},
 
-    /// The policy it names; null when a host or read host is not a host name, a rule cannot be
-    /// read, or there are too many.
+    /// The policy it names; null when a host or read host is not a host name, a rule or a
+    /// service cannot be read, two services share a port, or there are too many.
     pub fn policy(a: *const ApplyPolicy) ?lease.Policy {
         var p: lease.Policy = .{ .epoch = a.epoch, .mode = a.mode, .ask_unlisted = a.ask_unlisted };
         for (a.hosts) |h| p.hosts.add(h) catch return null;
         for (a.read_hosts) |h| p.read_hosts.add(h) catch return null;
         if (a.rules.len > lease.rules_max) return null;
         for (a.rules) |text| p.rules.add(ruleOf(text) orelse return null) catch return null;
+        if (a.services.len > lease.services_max) return null;
+        for (a.services) |text| {
+            const sv = serviceOf(text) orelse return null;
+            if (p.services.byPort(sv.port) != null) return null;
+            p.services.add(sv) catch return null;
+        }
         return p;
     }
 };
@@ -337,6 +402,9 @@ pub const Held = struct {
     /// The kind of the tool a tool rule holds it for (`tools-the-provider-runs`); empty when a
     /// rule on the request holds it, or the tool's kind could not be read.
     tool: []const u8 = "",
+    /// The port of the service of your Mac a held call goes to; 0 for a request on the network.
+    /// A held call to a service names no host.
+    service: u16 = 0,
 };
 
 /// What serves a helper's commands.
@@ -1911,6 +1979,47 @@ test "a tool rule travels as eight texts and reads back whole; one that matches 
         "deny\tr\ta.example\t\t\t\tany",
         "deny\tr\ta.example\t\t\t\tany\t\t",
     }) |bad| try testing.expect(ruleOf(bad) == null);
+}
+
+test "a service rule travels with its port and field, a service as its port, grant and label, and the longest policy fits a frame" {
+    const chat = try (try lease.Rule.initService(.allow, "chat", 11434, "POST", "/api/chat", "")).withField(.suffix, "model", &.{ "-cloud", ":cloud" });
+    const pull = try lease.Rule.initService(.deny, "no-pull", 11434, "POST", "/api/pull", "");
+    var a: [rule_text_max]u8 = undefined;
+    try testing.expectEqualStrings("allow\tchat\t\tPOST\t/api/chat\t\tservice\t11434\tsuffix\tmodel\t-cloud\t:cloud", ruleText(&a, &chat));
+    try testing.expect(ruleOf(ruleText(&a, &chat)).?.same(&chat));
+    try testing.expectEqualStrings("deny\tno-pull\t\tPOST\t/api/pull\t\tservice\t11434", ruleText(&a, &pull));
+    try testing.expect(ruleOf(ruleText(&a, &pull)).?.same(&pull));
+    for ([_][]const u8{
+        // A host, a port below 1024 or not a number, a field with no value, an unknown
+        // comparison, and nine values.
+        "allow\tr\ta.example\t\t\t\tservice\t11434",
+        "allow\tr\t\t\t\t\tservice\t80",
+        "allow\tr\t\t\t\t\tservice\tx",
+        "allow\tr\t\t\t\t\tservice\t11434\tequals\tmodel",
+        "allow\tr\t\t\t\t\tservice\t11434\tlike\tmodel\ta",
+        "allow\tr\t\t\t\t\tservice\t11434\tequals\tmodel\ta\tb\tc\td\te\tf\tg\th\ti",
+    }) |bad| try testing.expect(ruleOf(bad) == null);
+    const sv = try lease.Service.init(11434, 7, "ollama");
+    var b: [service_text_max]u8 = undefined;
+    try testing.expectEqualStrings("11434\t7\tollama", serviceText(&b, &sv));
+    try testing.expect(serviceOf(serviceText(&b, &sv)).?.same(&sv));
+    for ([_][]const u8{ "80\t7\tollama", "11434\t0\tollama", "11434\t7\tOllama", "11434\t7", "11434\t7\tollama\tx" }) |bad| try testing.expect(serviceOf(bad) == null);
+    // A policy carries its services; two on one port refuse it.
+    const services = [_][]const u8{ "11434\t7\tollama", "5000\t8\tweb" };
+    const policy_cmd: Command = .{ .apply_policy = .{ .epoch = 8, .mode = .closed, .services = &services } };
+    const p = policy_cmd.apply_policy.policy() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u8, 2), p.services.len);
+    const twice = [_][]const u8{ "11434\t7\tollama", "11434\t8\tollama" };
+    const twice_cmd: Command = .{ .apply_policy = .{ .epoch = 8, .mode = .closed, .services = &twice } };
+    try testing.expect(twice_cmd.apply_policy.policy() == null);
+    // The longest service rule fits its bound.
+    var id: [lease.rule_id_max]u8 = @splat('i');
+    var path: [lease.rule_path_max]u8 = @splat('p');
+    path[0] = '/';
+    const value: [lease.rule_field_max]u8 = @splat('v');
+    const values: [lease.rule_field_values_max][]const u8 = @splat(&value);
+    const longest = try (try lease.Rule.initService(.hold, &id, 65535, &(@as([lease.rule_method_max]u8, @splat('M'))), &path, &(@as([lease.rule_reason_max]u8, @splat('r'))))).withField(.suffix, &value, &values);
+    try testing.expect(ruleOf(ruleText(&a, &longest)).?.same(&longest));
 }
 
 test "an answer names a fingerprint of 64 hex digits and a line, and a held event reaches the engine" {

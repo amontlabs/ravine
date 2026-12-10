@@ -286,6 +286,20 @@ pub const registry = [_]Artifact{
         .purpose = "Read-only placeholder environment-variable channel (ENV_VAR=ravine-secret-<16hex>, never real values)",
     },
     .{
+        .pattern = "computers/<id>/services.sock",
+        .kind = .guest_channel,
+        .writer = "src/helper/runner/managed_net.zig (boundary.service.listen)",
+        .consumer = "guest ravine-mac-services over vsock port 2206 -> src/helper/boundary/service.zig -> the granted service on 127.0.0.1:<port>",
+        .purpose = "The channel to the services of your Mac the computer is granted (host-service-channel): RVHS and a port, then HTTP/1.1 the boundary decides, records and forwards",
+    },
+    .{
+        .pattern = "computers/<id>/services-list.sock",
+        .kind = .guest_channel,
+        .writer = "src/helper/runner/managed_net.zig (boundary.service.listenList)",
+        .consumer = "guest ravine-mac-services over vsock port 2207 (which ports to listen on inside)",
+        .purpose = "The ports of the services of your Mac the computer is granted, one per line, read-only",
+    },
+    .{
         .pattern = "computers/<id>/handoff.sock",
         .kind = .internal_state,
         .writer = "src/helper/runner/managed_net.zig",
@@ -733,6 +747,7 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
         .{ .plant = c ++ "ckpt-1.idx", .remove = c ++ "ckpt-1.idx" },
         // A socket's name, as a regular file.
         .{ .plant = c ++ "env.sock", .remove = c ++ "env.sock" },
+        .{ .plant = c ++ "services.sock", .remove = c ++ "services.sock" },
         // A file under a directory no pattern names.
         .{ .plant = c ++ "deltas/0", .remove = c ++ "deltas" },
         // A folder that is no computer's.

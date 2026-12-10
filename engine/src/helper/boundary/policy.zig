@@ -19,6 +19,7 @@
 //! allows is cut before its request goes on.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const config = @import("config.zig");
 const swap = @import("swap.zig");
 const mint = @import("mint.zig");
@@ -140,6 +141,13 @@ pub const RuleText = struct {
     id: [rules.id_max]u8,
     reason: [rules.reason_max]u8,
     reason_len: usize,
+    /// The key of the field a service rule that decided a call matched; empty for none.
+    field: [rules.field_max]u8 = undefined,
+    field_len: usize = 0,
+
+    pub fn fieldKey(t: *const RuleText) []const u8 {
+        return t.field[0..t.field_len];
+    }
 
     pub fn reasonText(t: *const RuleText) []const u8 {
         return t.reason[0..t.reason_len];
@@ -349,6 +357,33 @@ pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, rules_digest: [32]
     return true;
 }
 
+/// The grant of the service on `port` that `p` holds, if any.
+pub fn grantOf(p: *const Config, port: u16) ?config.Service {
+    for (p.services) |sv| if (sv.port == port) return sv;
+    return null;
+}
+
+/// Whether `p` still holds the grant a service connection was admitted under: the same port,
+/// with the same grant id.
+fn holdsGrant(p: *const Config, port: u16, grant: u64, by_port: bool) bool {
+    const sv = grantOf(p, port) orelse return false;
+    // Tests only: the planted fault `CutByGrantId` of the protocol model, a grant matched by
+    // its port alone.
+    if (builtin.is_test and by_port) return true;
+    return sv.grant == grant;
+}
+
+/// Whether the service rules of `p` still let a call on the service on `port` go on, decided
+/// again on what was read of it: a call your yes let go while no rule denies it, any other
+/// while a rule allows it, as when it was decided (`DenyAlwaysWins`).
+pub fn callStillAllowed(p: *const Config, port: u16, call: *const rules.ServiceFacts, by_you: bool) bool {
+    return switch (rules.decideService(p.rules, port, call.*).action) {
+        .allow => true,
+        .hold => by_you,
+        .deny => false,
+    };
+}
+
 /// The most secrets one connection holds the values of.
 pub const held_max = 32;
 
@@ -373,11 +408,32 @@ pub const Entry = struct {
     cut: bool = false,
     /// Held, and let go by your yes (`Registry.release`).
     released: bool = false,
+    /// A connection on the channel to a service of your Mac (`host-service-channel`): the
+    /// service's port, and the id of the grant it was admitted under. 0 for one on the network.
+    /// It is allowed while the policy in force holds that grant, by its id: a revoke cuts it,
+    /// and so does a revoke then a new grant of the same port.
+    service: u16 = 0,
+    grant: u64 = 0,
+    /// The call on it decided and not yet answered whole: what was read of it, owned by the
+    /// connection, which takes it back (`Registry.callOff`) before that memory changes. A newer
+    /// policy whose rules no longer let it go on cuts the connection, whether the call is being
+    /// dialed, sent or answered. Null between calls, which the next call's decision covers.
+    call: ?*const rules.ServiceFacts = null,
+    /// The call was let go by your yes, not by a rule.
+    call_by_you: bool = false,
+    /// The label of the service's grant, as the record names it.
+    label_buf: [64]u8 = undefined,
+    label_len: u8 = 0,
     registered: bool = false,
     next: ?*Entry = null,
 
     pub fn heldSlice(e: *const Entry) []const Held {
         return e.held[0..e.held_len];
+    }
+
+    /// The label of the service it calls.
+    pub fn label(e: *const Entry) []const u8 {
+        return e.label_buf[0..e.label_len];
     }
 
     fn shutDown(e: *Entry) void {
@@ -405,6 +461,15 @@ pub const Registry = struct {
     head: ?*Entry = null,
     /// Connections marked cut that have not left yet.
     cutting: usize = 0,
+    /// Tests only: a service connection is kept while its port is granted, whatever the grant's
+    /// id (the planted fault `CutByGrantId`). Outside tests it is never on.
+    test_cut_by_port: bool = false,
+    /// Tests only: a service connection is kept whatever its call's rules now say (a planted
+    /// fault). Outside tests it is never on.
+    test_call_kept: bool = false,
+    /// Tests only: `gate` lets every connection on, cut or not (a planted fault of
+    /// `NoCallWithoutGrant`). Outside tests it is never on.
+    test_gate_skipped: bool = false,
 
     pub fn init(policy: *const Config) Registry {
         return .{ .policy = policy };
@@ -428,6 +493,8 @@ pub const Registry = struct {
         e.ask = ask;
         e.ask.host = e.host_buf[0..n];
         e.fds = .{ -1, -1 };
+        e.service = 0;
+        e.grant = 0;
         r.fill(e, hold);
         e.cut = false;
         e.released = false;
@@ -435,6 +502,27 @@ pub const Registry = struct {
         e.next = r.head;
         r.head = e;
         return e.decision;
+    }
+
+    /// Admits a connection on the channel to the service on `port`, by the grant the policy in
+    /// force holds for it, and registers it under that grant's id. Returns the grant, or null,
+    /// without registering it, when the port is not granted.
+    pub fn enterService(r: *Registry, e: *Entry, port: u16) ?config.Service {
+        r.lock();
+        defer r.unlock();
+        const sv = grantOf(r.policy, port) orelse return null;
+        e.* = .{};
+        e.service = port;
+        e.grant = sv.grant;
+        e.label_len = @intCast(@min(sv.name.len, e.label_buf.len));
+        @memcpy(e.label_buf[0..e.label_len], sv.name[0..e.label_len]);
+        e.epoch = r.policy.epoch;
+        e.mode = r.policy.mode;
+        e.decision = .read;
+        e.registered = true;
+        e.next = r.head;
+        r.head = e;
+        return sv;
     }
 
     /// Decides again, by the policy in force, a held connection a rule let go: it goes on as a
@@ -510,9 +598,10 @@ pub const Registry = struct {
     pub fn gate(r: *Registry, e: *Entry) ?config.NetworkMode {
         r.lock();
         defer r.unlock();
+        if (builtin.is_test and r.test_gate_skipped) return r.policy.mode;
         if (e.cut) return null;
         if (e.epoch == r.policy.epoch) return e.mode;
-        if (stillAllows(r.policy, e.ask, e.decision, e.rules, e.heldSlice(), e.released)) {
+        if (r.allows(r.policy, e)) {
             e.epoch = r.policy.epoch;
             e.mode = r.policy.mode;
             return e.mode;
@@ -537,6 +626,128 @@ pub const Registry = struct {
         defer r.unlock();
         e.released = true;
         return !e.cut;
+    }
+
+    /// Whether policy `p` still allows registered connection `e`: a service connection while
+    /// `p` holds the grant it was admitted under and its rules let its call in flight go on,
+    /// any other as `stillAllows` says.
+    fn allows(r: *const Registry, p: *const Config, e: *const Entry) bool {
+        if (e.service != 0) {
+            if (!holdsGrant(p, e.service, e.grant, r.test_cut_by_port)) return false;
+            if (builtin.is_test and r.test_call_kept) return true;
+            const call = e.call orelse return true;
+            return callStillAllowed(p, e.service, call, e.call_by_you);
+        }
+        return stillAllows(p, e.ask, e.decision, e.rules, e.heldSlice(), e.released);
+    }
+
+    /// Registers the call service connection `e` is about to dial or send, decided as `call`
+    /// says, let go by your yes when `by_you`: from now until `callOff`, a newer policy whose
+    /// rules no longer let it go on cuts the connection. `call` stays where it is and unchanged
+    /// until then. Returns false, registering nothing, when the connection is cut or the policy
+    /// in force no longer lets the call go on: one that came into force since it was decided.
+    pub fn callOn(r: *Registry, e: *Entry, call: *const rules.ServiceFacts, by_you: bool) bool {
+        r.lock();
+        defer r.unlock();
+        if (e.cut or !holdsGrant(r.policy, e.service, e.grant, r.test_cut_by_port)) return false;
+        if (!callStillAllowed(r.policy, e.service, call, by_you)) return false;
+        e.call = call;
+        e.call_by_you = by_you;
+        e.epoch = r.policy.epoch;
+        e.mode = r.policy.mode;
+        return true;
+    }
+
+    /// Takes back the call `callOn` registered: it was answered whole, or ended.
+    pub fn callOff(r: *Registry, e: *Entry) void {
+        r.lock();
+        defer r.unlock();
+        e.call = null;
+        e.call_by_you = false;
+    }
+
+    /// The verdict of the service rules in force on a call to the service on `port`
+    /// (`rules.decideService`), the rule version it is given under, and the id of the rule that
+    /// gave it, empty when none did, copied with its reason into `text`.
+    pub fn serviceVerdict(r: *Registry, port: u16, f: rules.ServiceFacts, text: *RuleText) struct { v: rules.ServiceVerdict, version: u64, rule: []const u8 } {
+        r.lock();
+        defer r.unlock();
+        const v = rules.decideService(r.policy.rules, port, f);
+        return .{ .v = v, .version = r.policy.rule_version, .rule = r.serviceText(v.rule, text) };
+    }
+
+    /// The deny the service rules in force give a call to the service on `port` by its method
+    /// and path alone, whatever its body (`rules.decideServiceHead`), with the rule version and
+    /// the id of the rule that gave it, copied with its reason into `text`; null when its body
+    /// may change the verdict.
+    pub fn serviceHeadVerdict(r: *Registry, port: u16, method: []const u8, path: []const u8, text: *RuleText) ?struct { version: u64, rule: []const u8 } {
+        r.lock();
+        defer r.unlock();
+        const v = rules.decideServiceHead(r.policy.rules, port, method, path) orelse return null;
+        return .{ .version = r.policy.rule_version, .rule = r.serviceText(v.rule, text) };
+    }
+
+    /// Whether the service rules in force read the body of a call to the service on `port` with
+    /// this method and path (`rules.serviceReadsBody`).
+    pub fn serviceReadsBody(r: *Registry, port: u16, method: []const u8, path: []const u8) bool {
+        r.lock();
+        defer r.unlock();
+        return rules.serviceReadsBody(r.policy.rules, port, method, path);
+    }
+
+    /// Copies the id, reason and field key of service rule `which` of the policy in force into
+    /// `text`. Returns the id, empty for none. Called with the lock held.
+    fn serviceText(r: *Registry, which: ?usize, text: *RuleText) []const u8 {
+        text.reason_len = 0;
+        text.field_len = 0;
+        const i = which orelse return text.id[0..0];
+        const rule = &r.policy.rules[i];
+        @memcpy(text.id[0..rule.id.len], rule.id);
+        @memcpy(text.reason[0..rule.reason.len], rule.reason);
+        text.reason_len = rule.reason.len;
+        // The field the rule matched, as the record names it.
+        if (rule.field) |fm| {
+            @memcpy(text.field[0..fm.key.len], fm.key);
+            text.field_len = fm.key.len;
+        }
+        return text.id[0..rule.id.len];
+    }
+
+    /// The keys of a call's body the service rules in force on `port` name, each once, copied
+    /// into `out`. Returns how many.
+    pub fn serviceKeys(r: *Registry, port: u16, out: *[rules.rules_max][rules.field_max]u8, lens: *[rules.rules_max]usize) usize {
+        r.lock();
+        defer r.unlock();
+        var n: usize = 0;
+        for (r.policy.rules) |rule| {
+            if (rule.service != port) continue;
+            const fm = rule.field orelse continue;
+            const known = for (out[0..n], lens[0..n]) |*k, len| {
+                if (std.mem.eql(u8, k[0..len], fm.key)) break true;
+            } else false;
+            if (known or n == out.len) continue;
+            @memcpy(out[n][0..fm.key.len], fm.key);
+            lens[n] = fm.key.len;
+            n += 1;
+        }
+        return n;
+    }
+
+    /// The id of the grant of `port` the policy in force holds; null when it holds none.
+    pub fn grantNow(r: *Registry, port: u16) ?u64 {
+        r.lock();
+        defer r.unlock();
+        const sv = grantOf(r.policy, port) orelse return null;
+        return sv.grant;
+    }
+
+    /// The ports the policy in force grants, in `out`. Returns how many.
+    pub fn grantedPorts(r: *Registry, out: *[config.services_max]u16) usize {
+        r.lock();
+        defer r.unlock();
+        const n = @min(r.policy.services.len, out.len);
+        for (r.policy.services[0..n], out[0..n]) |sv, *o| o.* = sv.port;
+        return n;
     }
 
     /// The verdict of the rules in force on `f`, the rule version it is given under, and the id
@@ -650,7 +861,7 @@ pub const Registry = struct {
         var it = r.head;
         while (it) |e| : (it = e.next) {
             if (e.cut) continue;
-            if (stillAllows(next, e.ask, e.decision, e.rules, e.heldSlice(), e.released)) {
+            if (r.allows(next, e)) {
                 e.epoch = next.epoch;
                 e.mode = next.mode;
             } else r.markCut(e);
@@ -846,7 +1057,40 @@ const Model = struct {
         };
     }
 
+    /// The action of a service's rules on a call to `path`, as the history writes them: each
+    /// rule names the whole service or a path, an allow that path and the paths under it, a
+    /// hold or a deny every path that starts with it; the strictest that names the call's path
+    /// wins, and a call none names is denied.
+    fn serviceAction(p: *const Config, port: u16, path: []const u8) rules.Action {
+        var best: ?rules.Action = null;
+        for (p.rules) |r| {
+            if (r.service != port) continue;
+            if (r.path_prefix) |pre| {
+                const starts = std.mem.startsWith(u8, path, pre);
+                const under = starts and (path.len == pre.len or path[pre.len] == '/');
+                if (!(if (r.action.allows()) under else starts)) continue;
+            }
+            const stricter = if (best) |b| r.action.rank() > b.rank() else true;
+            if (stricter) best = r.action;
+        }
+        return best orelse .deny;
+    }
+
     fn allowed(p: *const Config, e: *const Entry) bool {
+        // A call to a service: while the grant it was admitted under, by its id, is held, and
+        // the rules let its call in flight go on: by a rule, or by your yes while none denies it.
+        if (e.service != 0) {
+            const granted = for (p.services) |sv| {
+                if (sv.port == e.service) break sv.grant == e.grant;
+            } else false;
+            if (!granted) return false;
+            const call = e.call orelse return true;
+            return switch (serviceAction(p, e.service, call.path orelse return false)) {
+                .allow => true,
+                .hold => e.call_by_you,
+                .deny => false,
+            };
+        }
         if (!decision(p, e.ask).same(e.decision)) return false;
         if (!std.mem.eql(u8, &rulesOf(p, e.ask.host), &e.rules)) return false;
         for (e.heldSlice()) |h| {
@@ -861,11 +1105,18 @@ const Model = struct {
     }
 };
 
-test "model: after every policy applied, no connection the policy in force does not allow is left, and none of them is let through" {
-    // Random histories of connections opening, requests read and policies applied, each checked
-    // after every step against the model: once `wait` returns, every connection still
-    // registered is one the policy in force allows (`ConnsCut`), and a request on a connection
-    // it does not allow never goes on (`NoPostRevocationTraffic`).
+/// Random histories of connections opening, requests read and policies applied, each checked
+/// after every step against the model: once `wait` returns, every connection still registered is
+/// one the policy in force allows (`ConnsCut`), and a request on a connection it does not allow
+/// never goes on (`NoPostRevocationTraffic`). Calls to the services of your Mac are among the
+/// connections, and grants, revokes and grants again of a port among the policies
+/// (`RevokeAckedOnlyAfterCut`); so are the calls in flight on them, and service rules narrowed
+/// and widened. `fault` plants `CutByGrantId`, or a call kept whatever its rules now say.
+const ModelFault = enum { none, cut_by_port, call_kept };
+
+fn registryModel(fault: ModelFault) !void {
+    const ports = [_]u16{ 2000, 3000, 4000 };
+    const call_paths = [_][]const u8{ "/a", "/a/x", "/ab", "/b" };
     const hosts = [_][]const u8{ "api.anthropic.com", "github.com", "example.com", "printer.local" };
     const modes = [_][]const u8{ "open", "limited", "closed" };
     const values = [_][]const u8{ "value-one-aaaaaaaaaaaa", "value-two-bbbbbbbbbbbb" };
@@ -881,8 +1132,10 @@ test "model: after every policy applied, no connection the policy in force does 
         policies.deinit(testing.allocator);
     }
     var epoch: u64 = 1;
+    // The grant id of each of the first two ports, 0 while not granted.
+    var grants: [2]u64 = @splat(0);
     const makePolicy = struct {
-        fn f(rr: std.Random, e: u64, list: *std.ArrayList(*Config)) !*Config {
+        fn f(rr: std.Random, e: u64, list: *std.ArrayList(*Config), granted: *[2]u64) !*Config {
             var text: std.ArrayList(u8) = .empty;
             defer text.deinit(testing.allocator);
             try text.print(testing.allocator, "{{\"computer\":\"c1\",\"epoch\":{d},\"mode\":\"{s}\",\"roots\":\"r\",\"allow\":[", .{ e, modes[rr.uintLessThan(usize, modes.len)] });
@@ -912,6 +1165,38 @@ test "model: after every policy applied, no connection the policy in force does 
                     if (i == 0) "" else ",", i, i, values[rr.uintLessThan(usize, values.len)], hosts[rr.uintLessThan(usize, 2)],
                 });
             }
+            // Each port revoked, kept, or granted again with the policy's number as its id.
+            try text.appendSlice(testing.allocator, "],\"services\":[");
+            first = true;
+            for (granted, 0..) |*g, i| {
+                switch (rr.uintLessThan(u8, 3)) {
+                    0 => g.* = 0,
+                    1 => if (g.* == 0) {
+                        g.* = e;
+                    },
+                    else => g.* = e,
+                }
+                if (g.* == 0) continue;
+                try text.print(testing.allocator, "{s}{{\"port\":{d},\"name\":\"s\",\"grant\":{d}}}", .{ if (first) "" else ",", ports[i], g.* });
+                first = false;
+            }
+            // Each granted port's rules, drawn anew: All calls, a path allowed, held or denied,
+            // so that a call in flight is often narrowed out, and often widened or kept.
+            try text.appendSlice(testing.allocator, "],\"rules\":[");
+            first = true;
+            for (ports[0..2], 0..) |port, i| {
+                const shapes = [_][]const u8{
+                    "\"action\":\"allow\"",
+                    "\"action\":\"allow\",\"path_prefix\":\"/a\"",
+                    "\"action\":\"hold\",\"path_prefix\":\"/a\"",
+                    "\"action\":\"deny\",\"path_prefix\":\"/b\"",
+                    "\"action\":\"deny\",\"path_prefix\":\"/a\"",
+                };
+                for (0..rr.uintLessThan(usize, 3)) |k| {
+                    try text.print(testing.allocator, "{s}{{\"id\":\"s{d}{d}\",\"host\":\"\",\"service\":{d},{s}}}", .{ if (first) "" else ",", i, k, port, shapes[rr.uintLessThan(usize, shapes.len)] });
+                    first = false;
+                }
+            }
             try text.appendSlice(testing.allocator, "]}");
             const p = try testing.allocator.create(Config);
             errdefer testing.allocator.destroy(p);
@@ -921,17 +1206,53 @@ test "model: after every policy applied, no connection the policy in force does 
         }
     }.f;
 
-    var reg = Registry.init(try makePolicy(r, epoch, &policies));
+    var reg = Registry.init(try makePolicy(r, epoch, &policies, &grants));
+    switch (fault) {
+        .none => {},
+        .cut_by_port => reg.test_cut_by_port = true,
+        .call_kept => reg.test_call_kept = true,
+    }
     var entries: [8]Entry = @splat(.{});
+    // The call each service connection has in flight, as it was read.
+    var calls: [8]rules.ServiceFacts = undefined;
+    var call_cuts: usize = 0;
+    var service_cuts: usize = 0;
     var forwarded_while_disallowed: usize = 0;
     var cuts: usize = 0;
     var steps: usize = 0;
     while (steps < 4000) : (steps += 1) {
         const slot = r.uintLessThan(usize, entries.len);
         const e = &entries[slot];
-        switch (r.uintLessThan(u8, 4)) {
+        switch (r.uintLessThan(u8, 5)) {
+            // On a service connection, a call is decided and goes on, its rules permitting, or
+            // the one in flight is answered whole.
+            4 => if (e.registered and e.service != 0) {
+                if (e.call != null) {
+                    reg.callOff(e);
+                } else {
+                    const path = call_paths[r.uintLessThan(usize, call_paths.len)];
+                    calls[slot] = .{ .method = "POST", .path = path };
+                    const action = rules.decideService(reg.policy.rules, e.service, calls[slot]).action;
+                    try testing.expectEqual(Model.serviceAction(reg.policy, e.service, path), action);
+                    // A held call goes on only by your yes; a denied one never.
+                    const by_you, const goes = switch (action) {
+                        .allow => .{ false, true },
+                        .hold => .{ true, true },
+                        .deny => .{ false, false },
+                    };
+                    const on = reg.callOn(e, &calls[slot], by_you);
+                    try testing.expectEqual(goes, on);
+                    if (on) try testing.expect(Model.allowed(reg.policy, e));
+                }
+            },
             // A connection opens, or one ends.
-            0 => if (e.registered) reg.leave(e) else {
+            0 => if (e.registered) reg.leave(e) else if (r.uintLessThan(u8, 3) == 0) {
+                // A call to a service: admitted only under a grant the policy holds.
+                const port = ports[r.uintLessThan(usize, ports.len)];
+                const got = reg.enterService(e, port);
+                try testing.expectEqual(grantOf(reg.policy, port), got);
+                if (got) |sv| try testing.expectEqual(sv.grant, e.grant) else try testing.expect(!e.registered);
+            } else {
                 const ask: Ask = .{ .host = hosts[r.uintLessThan(usize, hosts.len)], .ech = r.uintLessThan(u8, 8) == 0 };
                 const got = reg.enter(e, ask, NoHold{});
                 // Decided as the model says, except a connection refused for holding more
@@ -956,11 +1277,16 @@ test "model: after every policy applied, no connection the policy in force does 
             // A newer policy, applied: the connections it cut leave, as their threads do.
             else => {
                 epoch += 1 + r.uintLessThan(u64, 2);
-                const next = try makePolicy(r, epoch, &policies);
+                const next = try makePolicy(r, epoch, &policies, &grants);
                 _ = try reg.begin(next);
                 for (&entries) |*x| {
                     if (x.registered and x.cut) {
                         cuts += 1;
+                        if (x.service != 0) service_cuts += 1;
+                        // Cut by its call's rules alone: its grant still held.
+                        if (x.call != null) if (grantOf(reg.policy, x.service)) |sv| {
+                            if (sv.grant == x.grant) call_cuts += 1;
+                        };
                         reg.leave(x);
                     }
                 }
@@ -975,8 +1301,29 @@ test "model: after every policy applied, no connection the policy in force does 
         }
         try testing.expectEqual(@as(usize, 0), forwarded_while_disallowed);
     }
-    // The history narrowed often enough to cut connections.
+    // The history narrowed often enough to cut connections, calls to services among them, and
+    // calls whose grant still held but whose rules no longer let them go on.
     try testing.expect(cuts > 0);
+    try testing.expect(service_cuts > 0);
+    try testing.expect(call_cuts > 0);
+}
+
+test "model: after every policy applied, no connection the policy in force does not allow is left, and none of them is let through" {
+    try registryModel(.none);
+}
+
+test "planted: a registry that keeps a call to a service while its port is granted again under another id is caught" {
+    if (registryModel(.cut_by_port)) |_| return error.TestUnexpectedResult else |err| switch (err) {
+        error.TestUnexpectedResult => {},
+        else => return err,
+    }
+}
+
+test "planted: a registry that keeps a call to a service its narrowed rules no longer let go on is caught" {
+    if (registryModel(.call_kept)) |_| return error.TestUnexpectedResult else |err| switch (err) {
+        error.TestUnexpectedResult => {},
+        else => return err,
+    }
 }
 
 test "a narrowing shuts the sockets of the connections it cuts and waits for them to leave" {

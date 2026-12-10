@@ -746,6 +746,7 @@ pub fn writeImportFailed(w: *Writer, line: *const api.FilesImported) Error!void 
         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
         .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .changed_since_shown, .unknown_extension, .shipped_with_ravine => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
         .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
+        .invalid_port, .service_granted, .unknown_service, .once_only => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
     }
 }
 

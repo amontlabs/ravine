@@ -444,6 +444,14 @@ pub const Shared = struct {
     /// Tests only: called once a connection a hold let go has its address, before it is decided
     /// again and forwarded.
     test_resolved: ?TestHook = null,
+    /// Tests only: called once a call to a service of your Mac is decided and in flight, before
+    /// it is checked again and the service is dialed.
+    test_service_dial: ?TestHook = null,
+    /// The bytes of bodies the calls on the channel to the services of your Mac hold at once,
+    /// read whole for the rules that name their fields or hold them, and the most they may hold:
+    /// past it a body is not read whole, and only a rule that names no field lets it go on.
+    service_bodies: std.atomic.Value(usize) = .init(0),
+    service_bodies_max: usize = 64 * 1024 * 1024,
     /// Limits on each phase of a connection.
     timeouts: Timeouts = .{},
     /// The placeholder addresses Ravine's resolver gave names not on the list.
@@ -532,8 +540,11 @@ pub const Shared = struct {
             std.fmt.bufPrint(&by_buf, ",\"rule\":\"{s}\",\"tool\":\"{s}\"", .{ fp.heldRule(), rec.esc(&tool_buf, fp.heldTool()) }) catch ""
         else
             std.fmt.bufPrint(&by_buf, ",\"rule\":\"{s}\"", .{fp.heldRule()}) catch "";
-        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}", .{
-            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version, by,
+        // A held call to a service of your Mac names its port, and no host.
+        var service_buf: [24]u8 = undefined;
+        const service: []const u8 = if (fp.service == 0) "" else std.fmt.bufPrint(&service_buf, ",\"service\":{d}", .{fp.service}) catch "";
+        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}{s}", .{
+            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version, by, service,
         });
         if (self.hold_events) |e| e.held(e.ctx, fp, version, copies);
     }
@@ -552,6 +563,17 @@ pub const Shared = struct {
     fn decideHook(ctx: *anyopaque, fp: *const hold.Fingerprint) ?hold.Action {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         var rule_text: policy.RuleText = undefined;
+        // A call to a service is decided by its service's rules alone, on the fields it kept:
+        // one not kept is unclear, which never lets more through.
+        if (fp.service != 0) {
+            var kept: [hold.fields_kept]rules.FieldFact = undefined;
+            const facts: rules.ServiceFacts = .{ .method = fp.method(), .path = fp.rulePath() orelse return .hold, .fields = fp.keptFields(&kept) };
+            return switch (self.policies.registry.serviceVerdict(fp.service, facts, &rule_text).v.action) {
+                .allow => .allow,
+                .hold => .hold,
+                .deny => .deny,
+            };
+        }
         // A path too long to keep is not decided here: the request stays held, and the relay
         // decides it on its whole path when it is let go.
         const facts: rules.Facts = if (fp.read) .{ .host = fp.host(), .method = fp.method(), .path = fp.rulePath() orelse return .hold } else .{ .host = fp.host() };
@@ -847,6 +869,7 @@ pub const HandoffListener = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     workers: net.Workers(max_workers) = .{},
     limit: usize = max_workers,
+    serve_fn: Serve = serveHandoff,
     thread: ?std.Thread = null,
     /// Its write end is closed when the listener stops: every connection's waits end at once.
     cancel_pipe: [2]net.Fd = .{ -1, -1 },
@@ -859,7 +882,18 @@ pub const HandoffListener = struct {
     pub const Options = struct {
         /// Connections served at once; past it one is closed as soon as it is taken.
         max_workers: usize = max_workers,
+        /// What serves each connection: the network stack's handoffs, or another channel of the
+        /// computer's that is served the same way, such as a service's (`service.zig`).
+        serve: Serve = serveHandoff,
     };
+
+    /// Serves one connection taken on the socket, every wait of which ends once `cancel` is
+    /// readable, and closes it.
+    pub const Serve = *const fn (shared: *Shared, fd: net.Fd, cancel: net.Fd) void;
+
+    fn serveHandoff(shared: *Shared, fd: net.Fd, cancel: net.Fd) void {
+        serveOr(shared, fd, .handoff, cancel);
+    }
 
     /// Listens at `path`, and serves every connection there until `stop`.
     pub fn start(l: *HandoffListener, shared: *Shared, path: []const u8, options: Options) !void {
@@ -867,7 +901,7 @@ pub const HandoffListener = struct {
         if (c.pipe(&pipe) != 0) return error.NoPipe;
         errdefer for (pipe) |fd| net.close(fd);
         const listener = try net.listenUnix(path);
-        l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .cancel_pipe = pipe };
+        l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .serve_fn = options.serve, .cancel_pipe = pipe };
         @memcpy(l.path_buf[0..path.len], path);
         l.path_len = path.len;
         // The pipe is closed by the `errdefer` above, once.
@@ -918,7 +952,7 @@ pub const HandoffListener = struct {
 
     fn serveOne(l: *HandoffListener, fd: net.Fd, slot: usize) void {
         defer l.workers.release(slot);
-        serveOr(l.shared, fd, .handoff, l.cancel_pipe[0]);
+        l.serve_fn(l.shared, fd, l.cancel_pipe[0]);
     }
 };
 
@@ -1567,7 +1601,7 @@ const Connection = struct {
 /// Whether the peer of `fd` left, even with bytes of it still unread: a held connection's hello
 /// stays in the socket while it waits. A reset or an error always says so; the end of what the
 /// peer sends only when `end_is_gone`. Uses `EV_EOF` of kqueue on macOS, and `poll` elsewhere.
-fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
+pub fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
     if (builtin.os.tag.isDarwin()) {
         const kq = c.kqueue();
         if (kq < 0) return false;
@@ -3643,11 +3677,11 @@ const Exchange = struct {
 const testing = std.testing;
 
 /// The program's or the host's end of a test connection.
-const Peer = struct {
+pub const Peer = struct {
     fd: c.fd_t,
 
     /// Reads what is there, waiting at most 5 s. 0 at the end.
-    fn readSome(p: Peer, buf: []u8) !usize {
+    pub fn readSome(p: Peer, buf: []u8) !usize {
         var pfd = [1]c.pollfd{.{ .fd = p.fd, .events = c.POLL.IN, .revents = 0 }};
         if (c.poll(&pfd, 1, 5000) <= 0) return error.TimedOut;
         const n = c.read(p.fd, buf.ptr, buf.len);
@@ -3656,7 +3690,7 @@ const Peer = struct {
         return @intCast(n);
     }
 
-    fn write(p: Peer, bytes: []const u8) !void {
+    pub fn write(p: Peer, bytes: []const u8) !void {
         var done: usize = 0;
         while (done < bytes.len) {
             const n = c.write(p.fd, bytes[done..].ptr, bytes.len - done);
@@ -3667,7 +3701,7 @@ const Peer = struct {
 
     /// One HTTP message, its body framed by `Content-Length`. What came before the end when the
     /// stream ends first: empty when nothing did.
-    fn message(p: Peer, buf: []u8) ![]u8 {
+    pub fn message(p: Peer, buf: []u8) ![]u8 {
         var have: usize = 0;
         while (true) {
             if (std.mem.find(u8, buf[0..have], "\r\n\r\n")) |e| {
@@ -3679,7 +3713,7 @@ const Peer = struct {
         }
     }
 
-    fn ended(p: Peer) !bool {
+    pub fn ended(p: Peer) !bool {
         var b: [64]u8 = undefined;
         return try p.readSome(&b) == 0;
     }
@@ -3780,13 +3814,13 @@ const FakeDecoders = struct {
 };
 
 /// A boundary with no TLS: its connections are handed over already decided, as `run` does.
-const Harness = struct {
+pub const Harness = struct {
     record: rec.Record,
     log: [2]c.fd_t,
     shared: *Shared,
     text: std.ArrayList(u8) = .empty,
 
-    fn create(cfg_text: []const u8, decoders: ?model.Decoders) !*Harness {
+    pub fn create(cfg_text: []const u8, decoders: ?model.Decoders) !*Harness {
         return createWith(try config.parse(testing.allocator, cfg_text), decoders);
     }
 
@@ -3823,7 +3857,7 @@ const Harness = struct {
         return h;
     }
 
-    fn destroy(h: *Harness) void {
+    pub fn destroy(h: *Harness) void {
         const gpa = testing.allocator;
         h.shared.policies.deinit();
         h.shared.deinitLeaves();
@@ -3835,12 +3869,12 @@ const Harness = struct {
         gpa.destroy(h);
     }
 
-    fn apply(h: *Harness, cfg_text: []const u8, timeout_ms: i64) !void {
+    pub fn apply(h: *Harness, cfg_text: []const u8, timeout_ms: i64) !void {
         try h.shared.policies.apply(try config.parse(testing.allocator, cfg_text), timeout_ms);
     }
 
     /// Everything recorded so far.
-    fn lines(h: *Harness) ![]const u8 {
+    pub fn lines(h: *Harness) ![]const u8 {
         var buf: [4096]u8 = undefined;
         while (true) {
             const n = c.read(h.log[0], &buf, buf.len);
@@ -4124,14 +4158,14 @@ const charge = std.fmt.comptimePrint("POST /v1/charges HTTP/1.1\r\nHost: api.exa
 const hold_charges = ",\"rules\":[{\"id\":\"charges\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\",\"path_prefix\":\"/v1/charges\",\"reason\":\"money moves\"}]";
 
 /// Applies a policy on its own thread from inside a connection, and returns once it is in force.
-const ApplyMeanwhile = struct {
+pub const ApplyMeanwhile = struct {
     h: *Harness,
     cfg: []const u8,
     version: u64,
     thread: ?std.Thread = null,
     failed: ?anyerror = null,
 
-    fn hook(self: *ApplyMeanwhile) TestHook {
+    pub fn hook(self: *ApplyMeanwhile) TestHook {
         return .{ .ctx = self, .f = fire };
     }
     fn fire(ctx: *anyopaque) void {
@@ -4149,7 +4183,7 @@ const ApplyMeanwhile = struct {
             self.failed = err;
         };
     }
-    fn join(self: *ApplyMeanwhile) !void {
+    pub fn join(self: *ApplyMeanwhile) !void {
         if (self.thread) |t| t.join();
         if (self.failed) |err| return err;
     }
@@ -5353,7 +5387,7 @@ const MockHost = struct {
 };
 
 /// A path for a test's Unix socket, under the temporary directory.
-fn testSocketPath(buf: []u8, tag: []const u8) ![]const u8 {
+pub fn testSocketPath(buf: []u8, tag: []const u8) ![]const u8 {
     const dir = if (c.getenv("TMPDIR")) |d| std.mem.trimEnd(u8, std.mem.span(d), "/") else "/tmp";
     var rnd: [4]u8 = undefined;
     net.entropy(&rnd);
@@ -5361,7 +5395,7 @@ fn testSocketPath(buf: []u8, tag: []const u8) ![]const u8 {
 }
 
 /// Connects to the Unix socket at `path`.
-fn connectUnix(path: []const u8) !net.Fd {
+pub fn connectUnix(path: []const u8) !net.Fd {
     var sa = std.mem.zeroes(c.sockaddr.un);
     sa.family = c.AF.UNIX;
     @memcpy(sa.path[0..path.len], path);

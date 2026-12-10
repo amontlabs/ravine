@@ -82,7 +82,7 @@ pub const reason_max = 200;
 /// The longest tool kind a tool rule names, and the longest a tool's kind is kept.
 pub const tool_kind_max = 64;
 /// The most rules one computer holds.
-pub const rules_max = 32;
+pub const rules_max = 64;
 
 /// Which tools a tool rule matches; `none` for a rule that matches requests.
 pub const ToolMatch = union(enum) {
@@ -95,15 +95,40 @@ pub const ToolMatch = union(enum) {
     versioned_prefix: []const u8,
 };
 
+/// How a service rule compares a field of a call's JSON body with each of its values.
+pub const FieldOp = enum {
+    equals,
+    prefix,
+    suffix,
+
+    pub fn parse(text: []const u8) ?FieldOp {
+        return std.meta.stringToEnum(FieldOp, text);
+    }
+};
+
+/// The longest key of a body's field a service rule names, and of each value it compares it
+/// with; and the most values.
+pub const field_max = 64;
+pub const field_values_max = 8;
+/// The lowest port a service is granted on.
+pub const service_port_min: u16 = 1024;
+
+/// A top-level field of a call's JSON body a service rule matches (`operation-of-a-request`).
+pub const FieldMatch = struct {
+    key: []const u8,
+    op: FieldOp,
+    values: []const []const u8,
+};
+
 pub const Rule = struct {
     /// Stable, chosen by the engine: what the record and a refusal name.
     id: []const u8,
     action: Action,
-    /// Lowercase, without its last dot.
+    /// Lowercase, without its last dot. Empty for a service rule, which names no host.
     host: []const u8,
     /// When set, the request's method, exactly (`GET`, `POST`).
     method: ?[]const u8 = null,
-    /// When set, a prefix the request's path starts with.
+    /// When set, the path the request's path is, or is under (`prefixMatch`).
     path_prefix: ?[]const u8 = null,
     /// What a refusal by this rule says it refused, in plain words. Empty: the refusal says the
     /// rule's id and the host.
@@ -111,6 +136,12 @@ pub const Rule = struct {
     /// The tools of a model call it matches: any but `none` makes it a tool rule, which names
     /// no method or path and takes part only in `decideTools`.
     tool: ToolMatch = .none,
+    /// The port of the service of your Mac whose calls it decides; 0 for a rule on the network.
+    /// A service rule names no host and no tool, and takes no part in any decision on the
+    /// network: it decides only the calls on its service's channel.
+    service: u16 = 0,
+    /// The field of a call's body a service rule matches, with its method and path.
+    field: ?FieldMatch = null,
 
     /// Whether the rule names more than a host: then it matches only a request Ravine reads.
     pub fn narrow(r: *const Rule) bool {
@@ -125,10 +156,25 @@ pub const Rule = struct {
         };
     }
 
+    /// Whether the rule decides calls to a service of your Mac rather than the network.
+    pub fn isService(r: *const Rule) bool {
+        return r.service != 0;
+    }
+
     /// Whether every field is within its bounds and of the form the boundary reads.
     pub fn valid(r: *const Rule) bool {
         if (r.id.len == 0 or r.id.len > id_max or !printable(r.id)) return false;
-        if (r.host.len == 0 or r.host.len > 253 or !hostLike(r.host)) return false;
+        if (r.service != 0) {
+            // A service rule names exactly its service: no host and no tool.
+            if (r.service < service_port_min or r.host.len != 0 or r.isTool()) return false;
+        } else {
+            if (r.host.len == 0 or r.host.len > 253 or !hostLike(r.host)) return false;
+            if (r.field != null) return false;
+        }
+        if (r.field) |f| {
+            if (!validFieldText(f.key) or f.values.len == 0 or f.values.len > field_values_max) return false;
+            for (f.values) |v| if (!validFieldText(v)) return false;
+        }
         switch (r.tool) {
             .none => {},
             .any => if (r.narrow()) return false,
@@ -175,6 +221,14 @@ fn dotSegment(seg: []const u8) bool {
         dots += 1;
     }
     return dots == 1 or dots == 2;
+}
+
+/// A field's key or a value a service rule compares it with: 1 to `field_max` visible ASCII
+/// bytes, no quote or back slash.
+pub fn validFieldText(text: []const u8) bool {
+    if (text.len == 0 or text.len > field_max) return false;
+    for (text) |ch| if (ch <= 0x20 or ch >= 0x7f or ch == '"' or ch == '\\') return false;
+    return true;
 }
 
 /// A tool kind a rule names: 1 to `tool_kind_max` visible ASCII bytes, no quote or back slash.
@@ -256,6 +310,12 @@ const Known = struct { host: []const u8, method: ?[]const u8, paths: ?Paths };
 
 fn matchOf(r: *const Rule, f: *const Known) Match {
     if (!std.ascii.eqlIgnoreCase(r.host, f.host)) return .no;
+    return narrowMatchOf(r, f);
+}
+
+/// How a rule's method and path compare with what is known of a request, whatever it names
+/// besides.
+fn narrowMatchOf(r: *const Rule, f: *const Known) Match {
     var out: Match = .yes;
     if (r.method) |m| {
         if (f.method) |fm| {
@@ -274,7 +334,7 @@ fn matchOf(r: *const Rule, f: *const Known) Match {
         const allows = r.action.allows();
         var path_match: Match = if (allows) .yes else .no;
         for (paths.each[0..paths.len]) |path| {
-            const m = prefixMatch(want, path);
+            const m = prefixMatch(want, path, allows);
             path_match = if (allows)
                 @fromBackingInt(@intCast(@min(@backingInt(path_match), @backingInt(m))))
             else
@@ -308,16 +368,59 @@ fn knownOf(f: Facts, bufs: *PathBufs) Known {
     return .{ .host = f.host, .method = f.method, .paths = paths };
 }
 
-fn prefixMatch(want: []const u8, path: ?[]const u8) Match {
+/// How a rule's prefix `want` compares with one reading of a path, both normalized. An allow
+/// names the path it says and the paths under it, exactly: `/api/tags` is `/api/tags` and
+/// `/api/tags/...`, never `/api/tagsX`, `/API/tags` or `/api/tags%3Ax`. A hold or a deny may
+/// match whatever a service could take for its prefix (fails closed): its letters in any case,
+/// every escape read as its byte (`/v1/models%3Aload` for `/v1/models:load`), and a path that
+/// only begins with it (`/adminX` for `/admin`).
+fn prefixMatch(want: []const u8, path: ?[]const u8, allows: bool) Match {
     const got = path orelse return .maybe;
-    return if (std.mem.startsWith(u8, got, want)) .yes else .no;
+    if (allows) return if (underPrefix(got, want)) .yes else .no;
+    return if (looselyStartsWith(got, want)) .yes else .no;
+}
+
+/// Whether `path` is `prefix` or a path under it: the prefix ends on a segment's end.
+fn underPrefix(path: []const u8, prefix: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, prefix)) return false;
+    return path.len == prefix.len or prefix[prefix.len - 1] == '/' or path[prefix.len] == '/';
+}
+
+/// Whether `path` starts with `prefix` once each escape of either is read as its byte and their
+/// letters are read without their case.
+fn looselyStartsWith(path: []const u8, prefix: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (j < prefix.len) {
+        if (i >= path.len) return false;
+        const a = decodedAt(path, &i);
+        const b = decodedAt(prefix, &j);
+        if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
+    }
+    return true;
+}
+
+/// The byte at `at.*` of `s`, an escape read as the byte it names; `at` moves past it.
+fn decodedAt(s: []const u8, at: *usize) u8 {
+    const k = at.*;
+    if (s[k] == '%' and s.len - k >= 3) {
+        const hi = std.fmt.charToDigit(s[k + 1], 16) catch 0xff;
+        const lo = std.fmt.charToDigit(s[k + 2], 16) catch 0xff;
+        if (hi != 0xff and lo != 0xff) {
+            at.* = k + 3;
+            return hi * 16 + lo;
+        }
+    }
+    at.* = k + 1;
+    return s[k];
 }
 
 /// Whether a rule takes part in the verdict on `f`: one that surely matches, and one that may,
 /// when it refuses rather than allows.
 fn counts(r: *const Rule, f: *const Known) bool {
-    // A tool rule matches the tools of a model call, never a request.
-    if (r.isTool()) return false;
+    // A tool rule matches the tools of a model call, never a request; a service rule matches
+    // only the calls on its service's channel.
+    if (r.isTool() or r.isService()) return false;
     return switch (matchOf(r, f)) {
         .no => false,
         .yes => true,
@@ -330,7 +433,7 @@ fn counts(r: *const Rule, f: *const Known) bool {
 pub fn listed(list: []const []const u8, rules: []const Rule, host: []const u8) bool {
     for (list) |h| if (std.ascii.eqlIgnoreCase(h, host)) return true;
     for (rules) |*r| {
-        if (r.action.allows() and !r.narrow() and !r.isTool() and std.ascii.eqlIgnoreCase(r.host, host)) return true;
+        if (r.action.allows() and !r.narrow() and !r.isTool() and !r.isService() and std.ascii.eqlIgnoreCase(r.host, host)) return true;
     }
     return false;
 }
@@ -339,7 +442,7 @@ pub fn listed(list: []const []const u8, rules: []const Rule, host: []const u8) b
 /// is never looked up upstream and never opens an ask (`AlwaysDenyNoUpstream`).
 pub fn hostDenied(rules: []const Rule, host: []const u8) bool {
     for (rules) |*r| {
-        if (r.action.denies() and !r.narrow() and !r.isTool() and std.ascii.eqlIgnoreCase(r.host, host)) return true;
+        if (r.action.denies() and !r.narrow() and !r.isTool() and !r.isService() and std.ascii.eqlIgnoreCase(r.host, host)) return true;
     }
     return false;
 }
@@ -680,6 +783,178 @@ pub fn decideTools(rules: []const Rule, host: []const u8, tools: []const Tool, o
     }
     // A call that turns on no tool past the boundary leaves the tool rules nothing to decide.
     return best orelse .{ .action = .allow, .rule = null, .tool = null };
+}
+
+/// What reading a call's body gave for one key a service rule names (`operation-of-a-request`).
+pub const FieldRead = union(enum) {
+    /// Exactly one string value of the key, of 1 to `field_max` visible ASCII bytes.
+    one: []const u8,
+    /// Anything else: the key absent or written twice, a value that is not a string or does not
+    /// fit, or a body that was not read whole as one JSON object.
+    unclear,
+};
+
+/// One key of a call's body, as it was read.
+pub const FieldFact = struct { key: []const u8, read: FieldRead };
+
+/// What the boundary knows of a call on a service's channel when it decides it.
+pub const ServiceFacts = struct {
+    method: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    /// What the body gave for each key the service's rules name. A key not here is unclear.
+    fields: []const FieldFact = &.{},
+
+    /// What the body gave for `key`.
+    pub fn fieldOf(f: *const ServiceFacts, key: []const u8) FieldRead {
+        for (f.fields) |ff| if (std.mem.eql(u8, ff.key, key)) return ff.read;
+        return .unclear;
+    }
+};
+
+/// The verdict of the service rules on a call.
+pub const ServiceVerdict = struct {
+    /// Never null: a call no rule allows is denied.
+    action: Action,
+    /// The rule that gave it, by its index in the list; null when no rule matched.
+    rule: ?usize,
+
+    pub fn allows(v: ServiceVerdict) bool {
+        return v.action.allows();
+    }
+};
+
+/// How a rule's field matcher compares with what the body gave. A value that compares true
+/// exactly matches; one that compares true only once letters are read without their case may
+/// match, since a service may read a name either way; an unclear read may match anything.
+fn fieldMatchOf(fm: FieldMatch, read: FieldRead) Match {
+    const v = switch (read) {
+        .one => |v| v,
+        .unclear => return .maybe,
+    };
+    var out: Match = .no;
+    for (fm.values) |want| {
+        if (fieldCompares(fm.op, v, want, false)) return .yes;
+        if (fieldCompares(fm.op, v, want, true)) out = .maybe;
+    }
+    return out;
+}
+
+fn fieldCompares(op: FieldOp, v: []const u8, want: []const u8, fold: bool) bool {
+    const part = switch (op) {
+        .equals => if (v.len == want.len) v else return false,
+        .prefix => if (v.len >= want.len) v[0..want.len] else return false,
+        .suffix => if (v.len >= want.len) v[v.len - want.len ..] else return false,
+    };
+    return if (fold) std.ascii.eqlIgnoreCase(part, want) else std.mem.eql(u8, part, want);
+}
+
+/// How service rule `r` matches a call to the service on `port`: its method, path and field,
+/// each yes, maybe or no, all three needed.
+fn serviceMatchOf(r: *const Rule, port: u16, f: *const Known, facts: *const ServiceFacts) Match {
+    if (port == 0 or r.service != port) return .no;
+    var out = narrowMatchOf(r, f);
+    if (r.field) |fm| {
+        const m = fieldMatchOf(fm, facts.fieldOf(fm.key));
+        out = @fromBackingInt(@intCast(@min(@backingInt(out), @backingInt(m))));
+    }
+    return out;
+}
+
+/// Whether service rule `r` takes part in the verdict on a call: one that surely matches, and
+/// one that may, when it holds or refuses.
+fn countsService(r: *const Rule, port: u16, f: *const Known, facts: *const ServiceFacts) bool {
+    return switch (serviceMatchOf(r, port, f, facts)) {
+        .no => false,
+        .yes => true,
+        .maybe => !r.action.allows(),
+    };
+}
+
+/// The verdict of the rules on a call to the service on `port` (`operation-of-a-request`): the
+/// strictest action among the service rules that match it, deny over hold over allow, and a call
+/// no rule allows is denied. No network setting, list or ask on unlisted hosts takes part: a
+/// service's channel is not the network. A rule that may match counts only when it holds or
+/// refuses, so that what is not known of a call (a path read two ways, a field not read) never
+/// lets more through. Of several rules of the strictest action, the one named is the one with
+/// the smallest id, whatever the order (`StrictestWinsOrderFree`).
+pub fn decideService(rules: []const Rule, port: u16, raw: ServiceFacts) ServiceVerdict {
+    var bufs: PathBufs = undefined;
+    const known = knownOf(.{ .host = "", .method = raw.method, .path = raw.path }, &bufs);
+    var pick: ?usize = null;
+    for (rules, 0..) |*r, i| {
+        if (!countsService(r, port, &known, &raw)) continue;
+        const better = if (pick) |p| switch (std.math.order(r.action.rank(), rules[p].action.rank())) {
+            .gt => true,
+            .lt => false,
+            .eq => switch (std.mem.order(u8, r.id, rules[p].id)) {
+                .lt => true,
+                .eq, .gt => false,
+            },
+        } else true;
+        if (better) pick = i;
+    }
+    const p = pick orelse return .{ .action = .deny, .rule = null };
+    return .{ .action = rules[p].action, .rule = p };
+}
+
+/// The verdict on a call to the service on `port` from its method and path alone, when its body
+/// cannot change it; null when it can. That is a deny: by a rule that names no field and may
+/// match, the one with the smallest id named, or by none, when no allow surely matches the method
+/// and path and no hold may. `decideService` gives a deny on that call whatever its body.
+pub fn decideServiceHead(rules: []const Rule, port: u16, method: []const u8, path: []const u8) ?ServiceVerdict {
+    var bufs: PathBufs = undefined;
+    const known = knownOf(.{ .host = "", .method = method, .path = path }, &bufs);
+    var deny: ?usize = null;
+    var may_go = false;
+    for (rules, 0..) |*r, i| {
+        if (r.service != port) continue;
+        // Whether the method and path may match, and surely do.
+        const may, const sure = switch (narrowMatchOf(r, &known)) {
+            .no => .{ false, false },
+            .maybe => .{ true, false },
+            .yes => .{ true, true },
+        };
+        switch (r.action) {
+            .deny => if (r.field == null and may) {
+                const smaller = if (deny) |d| switch (std.mem.order(u8, r.id, rules[d].id)) {
+                    .lt => true,
+                    .eq, .gt => false,
+                } else true;
+                if (smaller) deny = i;
+            },
+            .hold => if (may) {
+                may_go = true;
+            },
+            .allow => if (sure) {
+                may_go = true;
+            },
+        }
+    }
+    if (deny) |d| return .{ .action = .deny, .rule = d };
+    if (!may_go) return .{ .action = .deny, .rule = null };
+    return null;
+}
+
+/// Whether the body of a call to the service on `port` with this method and path is read before
+/// it is decided: a rule that may match it names a field of the body, or holds it, and a held
+/// call's yes is given for its exact body. Otherwise the rules decide it by its method and path
+/// alone, whatever its body.
+pub fn serviceReadsBody(rules: []const Rule, port: u16, method: []const u8, path: []const u8) bool {
+    var bufs: PathBufs = undefined;
+    const known = knownOf(.{ .host = "", .method = method, .path = path }, &bufs);
+    for (rules) |*r| {
+        if (r.service != port) continue;
+        const holds = switch (r.action) {
+            .hold => true,
+            .allow, .deny => false,
+        };
+        if (r.field == null and !holds) continue;
+        switch (narrowMatchOf(r, &known)) {
+            .no => {},
+            .maybe, .yes => return true,
+        }
+    }
+    return false;
 }
 
 // Tests.
@@ -1088,6 +1363,72 @@ test "a path with escaped or back slashes, path parameters, or a rule prefix wit
     try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = "/admin/public" }).allows());
 }
 
+test "an allow's prefix ends on a segment's end and is matched exactly, and a hold's or a deny's matches in any case, its escapes decoded, on the network and on a service's channel" {
+    const service_rules = [_]Rule{
+        .{ .id = "tags", .action = .allow, .host = "", .service = 11434, .path_prefix = "/api/tags" },
+        .{ .id = "models", .action = .allow, .host = "", .service = 11434, .path_prefix = "/v1/models" },
+        .{ .id = "admin", .action = .deny, .host = "", .service = 11434, .path_prefix = "/admin" },
+        .{ .id = "load", .action = .deny, .host = "", .service = 11434, .path_prefix = "/v1/models:load" },
+        .{ .id = "show", .action = .hold, .host = "", .service = 11434, .path_prefix = "/api/show" },
+    };
+    const Case = struct { path: []const u8, want: Action, rule: ?[]const u8 };
+    for ([_]Case{
+        .{ .path = "/api/tags", .want = .allow, .rule = "tags" },
+        .{ .path = "/api/tags/x", .want = .allow, .rule = "tags" },
+        .{ .path = "/api/tagsX", .want = .deny, .rule = null },
+        .{ .path = "/api/tags.json", .want = .deny, .rule = null },
+        .{ .path = "/API/tags", .want = .deny, .rule = null },
+        .{ .path = "/v1/models", .want = .allow, .rule = "models" },
+        .{ .path = "/v1/models/llama3", .want = .allow, .rule = "models" },
+        // `:` is not a segment's end: the allow does not name it, and the deny does.
+        .{ .path = "/v1/models:load", .want = .deny, .rule = "load" },
+        .{ .path = "/v1/models%3Aload", .want = .deny, .rule = "load" },
+        .{ .path = "/v1/models%3aload", .want = .deny, .rule = "load" },
+        .{ .path = "/V1/Models:Load", .want = .deny, .rule = "load" },
+        .{ .path = "/v1/models%3Aunload", .want = .deny, .rule = null },
+        .{ .path = "/admin", .want = .deny, .rule = "admin" },
+        .{ .path = "/Admin", .want = .deny, .rule = "admin" },
+        .{ .path = "/ADMIN/users", .want = .deny, .rule = "admin" },
+        .{ .path = "/%41dmin", .want = .deny, .rule = "admin" },
+        .{ .path = "/adminX", .want = .deny, .rule = "admin" },
+        .{ .path = "/API/Show", .want = .hold, .rule = "show" },
+        .{ .path = "/api/sh%6Fw", .want = .hold, .rule = "show" },
+    }) |k| {
+        const v = decideService(&service_rules, 11434, .{ .method = "POST", .path = k.path });
+        testing.expectEqual(k.want, v.action) catch |err| {
+            std.debug.print("service path {s}\n", .{k.path});
+            return err;
+        };
+        try expectNamed(k.rule, &service_rules, v.rule);
+    }
+    // The same matcher on the network: an allow is not widened by case, escapes or a longer
+    // segment, and a deny or a hold is not narrowed by them.
+    const net_rules = [_]Rule{
+        .{ .id = "pub", .action = .allow, .host = "x.com", .path_prefix = "/v1/public" },
+        .{ .id = "admin", .action = .deny, .host = "x.com", .path_prefix = "/admin" },
+        .{ .id = "load", .action = .hold, .host = "x.com", .path_prefix = "/v1/models:load" },
+    };
+    for ([_]Case{
+        .{ .path = "/v1/public", .want = .allow, .rule = "pub" },
+        .{ .path = "/v1/public/a", .want = .allow, .rule = "pub" },
+        .{ .path = "/v1/publicX", .want = .deny, .rule = null },
+        .{ .path = "/V1/public/a", .want = .deny, .rule = null },
+        .{ .path = "/Admin", .want = .deny, .rule = "admin" },
+        .{ .path = "/v1/models%3Aload", .want = .hold, .rule = "load" },
+    }) |k| {
+        const v = decide(.limited, &.{}, false, &net_rules, .{ .host = "x.com", .method = "GET", .path = k.path });
+        const got = v.action orelse .deny;
+        testing.expectEqual(k.want, got) catch |err| {
+            std.debug.print("network path {s}\n", .{k.path});
+            return err;
+        };
+        switch (v.by) {
+            .rule => |i| try testing.expectEqualStrings(k.rule.?, net_rules[i].id),
+            else => try testing.expect(k.rule == null),
+        }
+    }
+}
+
 test "normalizing a path" {
     var buf: [64]u8 = undefined;
     const cases = [_]struct { in: []const u8, out: ?[]const u8 }{
@@ -1222,5 +1563,391 @@ test "an empty segment before .. is read both collapsed and kept, as RFC 3986 an
         for (&allow_rules) |*r| {
             try testing.expectEqual(counts(r, &all_z), counts(r, &fast_z));
         }
+    }
+}
+
+test "a call on a service's channel is decided by that service's rules alone: deny beats hold beats allow, and a call no rule allows is denied" {
+    const field: FieldMatch = .{ .key = "model", .op = .prefix, .values = &.{"llama3:"} };
+    const rules = [_]Rule{
+        .{ .id = "tags", .action = .allow, .host = "", .service = 11434, .method = "GET", .path_prefix = "/api/tags" },
+        .{ .id = "chat", .action = .allow, .host = "", .service = 11434, .method = "POST", .path_prefix = "/api/chat", .field = field },
+        .{ .id = "pull", .action = .deny, .host = "", .service = 11434, .path_prefix = "/api/pull" },
+        .{ .id = "show", .action = .hold, .host = "", .service = 11434, .path_prefix = "/api/show" },
+        .{ .id = "other", .action = .allow, .host = "", .service = 8080 },
+        // A rule on the network, even one that allows everything on a host, decides no call.
+        .{ .id = "net", .action = .allow, .host = "127.0.0.1" },
+    };
+    const llama: []const FieldFact = &.{.{ .key = "model", .read = .{ .one = "llama3:8b" } }};
+    try testing.expectEqual(Action.allow, decideService(&rules, 11434, .{ .method = "GET", .path = "/api/tags" }).action);
+    try testing.expectEqualStrings("chat", rules[decideService(&rules, 11434, .{ .method = "POST", .path = "/api/chat", .fields = llama }).rule.?].id);
+    try testing.expectEqual(Action.deny, decideService(&rules, 11434, .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = .{ .one = "qwen:7b" } }} }).action);
+    try testing.expectEqual(Action.deny, decideService(&rules, 11434, .{ .method = "POST", .path = "/api/chat" }).action);
+    try testing.expectEqualStrings("pull", rules[decideService(&rules, 11434, .{ .method = "POST", .path = "/api/pull" }).rule.?].id);
+    try testing.expectEqual(Action.hold, decideService(&rules, 11434, .{ .method = "POST", .path = "/api/show" }).action);
+    // No rule names it: denied by none.
+    const none = decideService(&rules, 11434, .{ .method = "GET", .path = "/api/ps" });
+    try testing.expectEqual(Action.deny, none.action);
+    try testing.expect(none.rule == null);
+    // Another port's rules: All calls there, nothing here.
+    try testing.expectEqual(Action.allow, decideService(&rules, 8080, .{ .method = "DELETE", .path = "/x" }).action);
+    try testing.expectEqual(Action.deny, decideService(&rules, 9090, .{ .method = "GET", .path = "/" }).action);
+    // A path read two ways by a host: the deny on any reading counts.
+    try testing.expectEqual(Action.deny, decideService(&rules, 11434, .{ .method = "GET", .path = "/api/tags/..%2F..%2Fapi/pull" }).action);
+}
+
+test "a field matcher: an allow matches only one value that compares true, a hold or deny matches unless the one value compares false" {
+    const allow_rule: Rule = .{ .id = "a", .action = .allow, .host = "", .service = 11434, .field = .{ .key = "model", .op = .equals, .values = &.{ "llama3", "qwen2.5" } } };
+    const deny_rule: Rule = .{ .id = "d", .action = .deny, .host = "", .service = 11434, .field = .{ .key = "model", .op = .suffix, .values = &.{ "-cloud", ":cloud" } } };
+    const both = [_]Rule{ allow_rule, deny_rule };
+    const Case = struct { read: FieldRead, want: Action };
+    for ([_]Case{
+        .{ .read = .{ .one = "llama3" }, .want = .allow },
+        .{ .read = .{ .one = "qwen2.5" }, .want = .allow },
+        // Compares true only without case: not allowed.
+        .{ .read = .{ .one = "LLAMA3" }, .want = .deny },
+        .{ .read = .{ .one = "mistral" }, .want = .deny },
+        .{ .read = .unclear, .want = .deny },
+    }) |k| {
+        const facts: ServiceFacts = .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = k.read }} };
+        try testing.expectEqual(k.want, decideService(&.{allow_rule}, 11434, facts).action);
+    }
+    // The deny: matched by `-cloud`, by a case it may be read as, and by what is unclear; not by
+    // a value it surely does not name, which the allow then lets through.
+    for ([_]Case{
+        .{ .read = .{ .one = "llama3" }, .want = .allow },
+        .{ .read = .{ .one = "gpt-oss:120b-cloud" }, .want = .deny },
+        .{ .read = .{ .one = "llama3:cloud" }, .want = .deny },
+        .{ .read = .{ .one = "gpt-oss:120b-CLOUD" }, .want = .deny },
+        .{ .read = .unclear, .want = .deny },
+    }) |k| {
+        const facts: ServiceFacts = .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = k.read }} };
+        const v = decideService(&both, 11434, facts);
+        try testing.expectEqual(k.want, v.action);
+        if (k.want == .deny) try testing.expectEqualStrings("d", both[v.rule.?].id);
+    }
+    // A key no fact names is unclear: the hold that names it counts, and holds.
+    const hold_rule: Rule = .{ .id = "h", .action = .hold, .host = "", .service = 11434, .field = .{ .key = "stream", .op = .equals, .values = &.{"x"} } };
+    try testing.expectEqual(Action.hold, decideService(&.{ allow_rule, hold_rule }, 11434, .{ .fields = &.{.{ .key = "model", .read = .{ .one = "llama3" } }} }).action);
+}
+
+test "service rules never take part in a verdict on the network, the list, a host denied whole or a model call's tools" {
+    const service_rules = [_]Rule{
+        .{ .id = "0a", .action = .allow, .host = "", .service = 11434 },
+        .{ .id = "0d", .action = .deny, .host = "", .service = 11434, .method = "POST" },
+        .{ .id = "0h", .action = .hold, .host = "", .service = 11434, .field = .{ .key = "model", .op = .equals, .values = &.{"m"} } },
+    };
+    const net_rules = [_]Rule{
+        .{ .id = "a", .action = .allow, .host = "x.example" },
+        .{ .id = "h", .action = .hold, .host = "y.example", .method = "POST" },
+    };
+    var both: [5]Rule = undefined;
+    @memcpy(both[0..2], &net_rules);
+    @memcpy(both[2..], &service_rules);
+    for ([_]Mode{ .open, .limited, .closed }) |mode| for ([_]bool{ false, true }) |ask| for ([_]Facts{
+        .{ .host = "x.example" },
+        .{ .host = "y.example", .method = "POST", .path = "/" },
+        .{ .host = "", .method = "POST", .path = "/" },
+        .{ .host = "127.0.0.1", .method = "GET", .path = "/" },
+    }) |f| {
+        const want = decide(mode, &.{}, ask, &net_rules, f);
+        const got = decide(mode, &.{}, ask, &both, f);
+        try testing.expectEqual(want.action, got.action);
+        try testing.expectEqual(std.meta.activeTag(want.by), std.meta.activeTag(got.by));
+    };
+    for ([_][]const u8{ "", "x.example", "127.0.0.1" }) |h| {
+        try testing.expectEqual(listed(&.{}, &net_rules, h), listed(&.{}, &both, h));
+        try testing.expectEqual(hostDenied(&net_rules, h), hostDenied(&both, h));
+        try testing.expectEqual(decideTools(&net_rules, h, &.{.{ .kind = "web_search_1", .unclear = false }}, false), decideTools(&both, h, &.{.{ .kind = "web_search_1", .unclear = false }}, false));
+    }
+    // And the network's rules decide no call to a service.
+    for ([_][]const u8{ "GET", "POST" }) |m| {
+        const alone = decideService(&service_rules, 11434, .{ .method = m, .path = "/" });
+        const mixed = decideService(&both, 11434, .{ .method = m, .path = "/" });
+        try testing.expectEqual(alone.action, mixed.action);
+        try testing.expectEqualStrings(service_rules[alone.rule.?].id, both[mixed.rule.?].id);
+    }
+}
+
+/// The specification of `decideService`, stated rule by rule: each part a rule names is sure,
+/// may be or is not of the call; a rule counts when every part surely is, or every part may be
+/// and the rule holds or refuses; the strictest action that counts wins, with the smallest id
+/// named, and a call no rule counts for is denied. Its paths are those that read one way only.
+fn serviceSpec(rules: []const Rule, port: u16, f: ServiceFacts) struct { action: Action, rule: ?[]const u8 } {
+    var best: u8 = 0;
+    var named: ?[]const u8 = null;
+    for (rules) |*r| {
+        if (r.service != port) continue;
+        var sure = true;
+        var may = true;
+        if (r.method) |m| if (f.method) |fm| {
+            if (!std.mem.eql(u8, m, fm)) may = false;
+        } else {
+            sure = false;
+        };
+        if (r.path_prefix) |p| if (f.path) |fp| {
+            if (!specPrefix(fp, p, r.action.allows())) may = false;
+        } else {
+            sure = false;
+        };
+        if (r.field) |fm| switch (f.fieldOf(fm.key)) {
+            .unclear => sure = false,
+            .one => |v| {
+                var exact = false;
+                var folded = false;
+                for (fm.values) |want| {
+                    const fits = switch (fm.op) {
+                        .equals => v.len == want.len,
+                        .prefix, .suffix => v.len >= want.len,
+                    };
+                    if (!fits) continue;
+                    const part = switch (fm.op) {
+                        .equals, .prefix => v[0..want.len],
+                        .suffix => v[v.len - want.len ..],
+                    };
+                    if (std.mem.eql(u8, part, want)) exact = true;
+                    if (std.ascii.eqlIgnoreCase(part, want)) folded = true;
+                }
+                if (!exact) sure = false;
+                if (!folded) may = false;
+            },
+        };
+        const counted = may and (sure or !r.action.allows());
+        if (!counted) continue;
+        const rank = r.action.rank();
+        const smaller = if (named) |n| switch (std.mem.order(u8, r.id, n)) {
+            .lt => true,
+            .eq, .gt => false,
+        } else true;
+        if (rank > best or (rank == best and smaller)) {
+            best = rank;
+            named = r.id;
+        }
+    }
+    return .{ .action = Action.ofRank(best) orelse .deny, .rule = named };
+}
+
+/// The specification of a prefix, on a path that reads one way: an allow's is the path or a
+/// segment under it, byte for byte; a hold's or a deny's, any path whose start reads as it once
+/// every escape is decoded and every letter lowered.
+fn specPrefix(path: []const u8, prefix: []const u8, allows: bool) bool {
+    if (allows) {
+        if (std.mem.eql(u8, path, prefix)) return true;
+        const dir = if (std.mem.endsWith(u8, prefix, "/")) prefix[0 .. prefix.len - 1] else prefix;
+        return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+    }
+    var a: [256]u8 = undefined;
+    var b: [256]u8 = undefined;
+    const pa = specDecoded(path, &a);
+    const pb = specDecoded(prefix, &b);
+    return std.mem.startsWith(u8, pa, pb);
+}
+
+fn specDecoded(s: []const u8, out: *[256]u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (n += 1) {
+        if (s[i] == '%' and i + 3 <= s.len and std.ascii.isHex(s[i + 1]) and std.ascii.isHex(s[i + 2])) {
+            const hi: u8 = std.fmt.charToDigit(s[i + 1], 16) catch 0;
+            const lo: u8 = std.fmt.charToDigit(s[i + 2], 16) catch 0;
+            out[n] = std.ascii.toLower(hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        out[n] = std.ascii.toLower(s[i]);
+        i += 1;
+    }
+    return out[0..n];
+}
+
+test "StrictestWinsOrderFree: every set of service rules, field matchers among them, in every order, gives the strictest verdict and names the same rule" {
+    // The universe: every action on the service, port-wide, narrowed to a method, by an allowed
+    // model and by a model it refuses; and one rule of another port.
+    var universe: [13]Rule = undefined;
+    var ids: [13][3]u8 = undefined;
+    var n: usize = 0;
+    const local: FieldMatch = .{ .key = "model", .op = .prefix, .values = &.{"llama3:"} };
+    const cloud: FieldMatch = .{ .key = "model", .op = .suffix, .values = &.{ "-cloud", ":cloud" } };
+    for ([_]Action{ .allow, .hold, .deny }) |a| for ([_]u2{ 0, 1, 2, 3 }) |kind| {
+        ids[n] = .{ 's', '0' + @as(u8, @intCast(n / 10)), '0' + @as(u8, @intCast(n % 10)) };
+        universe[n] = .{ .id = &ids[n], .action = a, .host = "", .service = 11434 };
+        switch (kind) {
+            0 => {},
+            1 => universe[n].method = "POST",
+            2 => universe[n].field = local,
+            3 => universe[n].field = cloud,
+        }
+        n += 1;
+    };
+    ids[n] = "s99".*;
+    universe[n] = .{ .id = &ids[n], .action = .deny, .host = "", .service = 8080 };
+    n += 1;
+    const facts = [_]ServiceFacts{
+        .{ .method = "GET", .path = "/api/tags" },
+        .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = .{ .one = "llama3:8b" } }} },
+        .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = .{ .one = "llama3:cloud" } }} },
+        .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = .{ .one = "LLAMA3:8B" } }} },
+        .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = .{ .one = "qwen" } }} },
+        .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = .unclear }} },
+        .{ .method = "GET", .path = "/api/chat" },
+        .{},
+    };
+    var prng = std.Random.DefaultPrng.init(20261210);
+    const random = prng.random();
+    var checked: usize = 0;
+    var mask: u32 = 0;
+    while (mask < (1 << universe.len)) : (mask += 1) {
+        var set: [13]Rule = undefined;
+        var len: usize = 0;
+        for (universe, 0..) |r, i| if (mask & (@as(u32, 1) << @intCast(i)) != 0) {
+            set[len] = r;
+            len += 1;
+        };
+        var shuffled = set;
+        random.shuffle(Rule, shuffled[0..len]);
+        var reversed = set;
+        std.mem.reverse(Rule, reversed[0..len]);
+        for ([_]u16{ 11434, 8080 }) |port| for (facts) |f| {
+            const want = serviceSpec(set[0..len], port, f);
+            for ([_][]const Rule{ set[0..len], shuffled[0..len], reversed[0..len] }) |order| {
+                const got = decideService(order, port, f);
+                try testing.expectEqual(want.action, got.action);
+                try expectNamed(want.rule, order, got.rule);
+            }
+            checked += 1;
+        };
+    }
+    try testing.expect(checked > 100_000);
+}
+
+/// That `got`, an index in `rules`, names the rule whose id is `want`, or none when `want` is null.
+fn expectNamed(want: ?[]const u8, rules: []const Rule, got: ?usize) !void {
+    const id = want orelse return testing.expect(got == null);
+    const i = got orelse return error.TestExpectedEqual;
+    try testing.expectEqualStrings(id, rules[i].id);
+}
+
+const DecideService = fn ([]const Rule, u16, ServiceFacts) ServiceVerdict;
+
+/// Random sets of service rules and random calls, `steps` of them, each decided by `decideFn`
+/// and checked against `serviceSpec` and the laws of a field not read.
+fn serviceModel(comptime decideFn: DecideService, steps_max: usize) !void {
+    const methods = [_]?[]const u8{ null, "GET", "POST" };
+    const prefixes = [_]?[]const u8{ null, "/api/", "/api/chat", "/v1", "/v1/models:load" };
+    const paths = [_]?[]const u8{ null, "/api/chat", "/api/tags", "/v1/models", "/", "/api/chatX", "/API/chat", "/v1x", "/v1/models%3Aload", "/v1/models%3aload/x", "/V1/MODELS:LOAD" };
+    const keys = [_][]const u8{ "model", "stream" };
+    const values = [_][]const u8{ "llama3", "llama3:8b", "LLAMA3:8B", "x-cloud", "x:Cloud", "qwen", "l" };
+    const reads = [_][]const u8{ "llama3", "llama3:8b", "LLAMA3:8b", "gpt:120b-cloud", "x:cloud", "qwen2", "l", "z" };
+    var prng = std.Random.DefaultPrng.init(0x5e_41ce);
+    const random = prng.random();
+    var ids: [8][2]u8 = undefined;
+    var value_lists: [8][3][]const u8 = undefined;
+    var head_denied: usize = 0;
+    var body_unread: usize = 0;
+    var steps: usize = 0;
+    while (steps < steps_max) : (steps += 1) {
+        // A random set of rules, some on another port.
+        var set: [8]Rule = undefined;
+        const len = random.uintLessThan(usize, set.len + 1);
+        for (set[0..len], 0..) |*r, i| {
+            ids[i] = .{ 'r', '0' + @as(u8, @intCast(i)) };
+            r.* = .{
+                .id = &ids[i],
+                .action = random.enumValue(Action),
+                .host = "",
+                .service = if (random.uintLessThan(u8, 6) == 0) 8080 else 11434,
+                .method = methods[random.uintLessThan(usize, methods.len)],
+                .path_prefix = prefixes[random.uintLessThan(usize, prefixes.len)],
+            };
+            if (random.boolean()) {
+                const nv = 1 + random.uintLessThan(usize, 3);
+                for (value_lists[i][0..nv]) |*v| v.* = values[random.uintLessThan(usize, values.len)];
+                r.field = .{ .key = keys[random.uintLessThan(usize, keys.len)], .op = random.enumValue(FieldOp), .values = value_lists[i][0..nv] };
+            }
+        }
+        // A random call: each key read as one value, unclear, or not read at all.
+        var fields: [keys.len]FieldFact = undefined;
+        var nf: usize = 0;
+        for (keys) |k| switch (random.uintLessThan(u8, 3)) {
+            0 => {},
+            1 => {
+                fields[nf] = .{ .key = k, .read = .unclear };
+                nf += 1;
+            },
+            else => {
+                fields[nf] = .{ .key = k, .read = .{ .one = reads[random.uintLessThan(usize, reads.len)] } };
+                nf += 1;
+            },
+        };
+        const f: ServiceFacts = .{ .method = methods[random.uintLessThan(usize, methods.len)], .path = paths[random.uintLessThan(usize, paths.len)], .fields = fields[0..nf] };
+        const want = serviceSpec(set[0..len], 11434, f);
+        const got = decideFn(set[0..len], 11434, f);
+        try testing.expectEqual(want.action, got.action);
+        try expectNamed(want.rule, set[0..len], got.rule);
+        // Fails closed: the same call with any one field read unclear is allowed only when it
+        // was, and refused whenever a rule refused it; and nothing is allowed by a rule whose
+        // field was not read as one value.
+        for (0..nf) |i| {
+            var blurred = fields;
+            blurred[i].read = .unclear;
+            const b = decideFn(set[0..len], 11434, .{ .method = f.method, .path = f.path, .fields = blurred[0..nf] });
+            if (b.allows()) try testing.expect(got.allows());
+            if (got.action.denies() and got.rule != null) try testing.expectEqual(Action.deny, b.action);
+        }
+        if (got.action.allows()) {
+            const i = got.rule orelse return error.TestUnexpectedResult;
+            if (set[i].field) |fm| switch (f.fieldOf(fm.key)) {
+                .one => {},
+                .unclear => return error.TestUnexpectedResult,
+            };
+        }
+        // Decided before its body is read: a deny that every body gets, by a rule that names no
+        // field; and a call whose body is not read gets the verdict it gets with no field read.
+        const method = f.method orelse continue;
+        const path = f.path orelse continue;
+        if (decideServiceHead(set[0..len], 11434, method, path)) |early| {
+            head_denied += 1;
+            try testing.expectEqual(Action.deny, early.action);
+            try testing.expectEqual(Action.deny, got.action);
+            if (early.rule) |i| {
+                try testing.expectEqual(Action.deny, set[i].action);
+                try testing.expect(set[i].field == null);
+                try testing.expectEqual(Action.deny, serviceSpec(set[i .. i + 1], 11434, .{ .method = method, .path = path }).action);
+            }
+        }
+        if (!serviceReadsBody(set[0..len], 11434, method, path)) {
+            body_unread += 1;
+            const bare = decideFn(set[0..len], 11434, .{ .method = method, .path = path });
+            try testing.expectEqual(bare.action, got.action);
+            switch (got.action) {
+                .hold => return error.TestUnexpectedResult,
+                .allow, .deny => {},
+            }
+        }
+    }
+    try testing.expect(head_denied > 0 and body_unread > 0);
+}
+
+test "model: random service rules and calls give the reference verdict, and a field read unclear never loosens one" {
+    try serviceModel(decideService, 20_000);
+}
+
+/// Planted: a field read unclear is taken as the value an allow rule names.
+fn unclearAllowed(rules: []const Rule, port: u16, f: ServiceFacts) ServiceVerdict {
+    var fields: [4]FieldFact = undefined;
+    @memcpy(fields[0..f.fields.len], f.fields);
+    for (fields[0..f.fields.len]) |*ff| switch (ff.read) {
+        .one => {},
+        .unclear => for (rules) |r| if (r.action.allows()) if (r.field) |fm| if (std.mem.eql(u8, fm.key, ff.key)) {
+            ff.read = .{ .one = fm.values[0] };
+            break;
+        },
+    };
+    return decideService(rules, port, .{ .method = f.method, .path = f.path, .fields = fields[0..f.fields.len] });
+}
+
+test "planted: the service model catches a field read unclear that an allow matches" {
+    // Caught by the reference or by the law of a field not read, whichever step sees it first.
+    if (serviceModel(unclearAllowed, 20_000)) |_| return error.TestUnexpectedResult else |err| switch (err) {
+        error.TestExpectedEqual, error.TestUnexpectedResult => {},
     }
 }

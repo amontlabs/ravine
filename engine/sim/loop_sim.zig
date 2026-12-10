@@ -1133,7 +1133,7 @@ pub const World = struct {
                 .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
                 .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
                 .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
-                .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => w.chosen(row.id, fail_percent),
+                .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .grant_service, .revoke_service => w.chosen(row.id, fail_percent),
                 // An import that fails finds its destination taken; one done sent a folder.
                 .import_files => switch (w.chosen(row.id, fail_percent)) {
                     .ok => .ok,
@@ -1486,7 +1486,7 @@ fn expiredLink(p: *const Runtime) bool {
                 .expired => return true,
                 .approved, .denied, .cancelled => {},
             },
-            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
         }
     }
     return false;
@@ -1741,6 +1741,11 @@ const script = struct {
     }
     fn setupSecretName(w: *World) ?api.MutationCall {
         return .{ .computers = .{ .setup = .{ .name = api.ComputerName.init(secretValue(w, 1) orelse return null) catch return null, .network_mode = .closed } } };
+    }
+    /// A service granted under a label that is a secret's value: refused by the vault's check.
+    fn grantSecretName(w: *World) ?api.MutationCall {
+        const name = api.ServiceName.init(secretValue(w, 1) orelse return null) catch return null;
+        return .{ .network = .{ .grant_service = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .port = 11434, .name = name } } };
     }
     /// A host that holds a secret's value: a valid host, refused by the vault's check.
     fn allowSecretHost(w: *World) ?api.MutationCall {
@@ -2222,6 +2227,8 @@ fn randomCall(w: *World) ?api.MutationCall {
             .ask_unlisted => random.askUnlisted(w),
             .answer_ask => random.answerAsk(w),
             .dismiss_ask => random.dismissAsk(w),
+            .grant_service => if (r.boolean()) random.grantService(w) else script.grantSecretName(w),
+            .revoke_service => random.revokeService(w),
         },
         .secrets => switch (randomTag(api.SecretsMutation, r)) {
             .add => switch (r.uintLessThan(u8, 5)) {
@@ -2286,6 +2293,8 @@ fn plainCall(w: *World) ?api.MutationCall {
             .ask_unlisted => random.askUnlisted(w),
             .answer_ask => random.answerAsk(w),
             .dismiss_ask => random.dismissAsk(w),
+            .grant_service => random.grantService(w),
+            .revoke_service => random.revokeService(w),
         },
         .secrets => null,
         .checkpoints => switch (randomTag(api.CheckpointsMutation, r)) {
@@ -2330,6 +2339,16 @@ const random = struct {
     }
     fn unreadHost(w: *World) ?api.MutationCall {
         return .{ .network = .{ .unread_host = .{ .computer = anyComputer(w) orelse return null, .host = text(api.Host, "pypi.org") } } };
+    }
+    /// A grant of one of two ports a service may be granted on, or of one below 1024.
+    fn grantService(w: *World) ?api.MutationCall {
+        const ports = [_]u16{ 11434, 5000, 80 };
+        const port = ports[w.rng.random().uintLessThan(usize, ports.len)];
+        return .{ .network = .{ .grant_service = .{ .computer = anyComputer(w) orelse return null, .port = port, .name = text(api.ServiceName, "ollama") } } };
+    }
+    fn revokeService(w: *World) ?api.MutationCall {
+        const port: u16 = if (w.rng.random().boolean()) 11434 else 5000;
+        return .{ .network = .{ .revoke_service = .{ .computer = anyComputer(w) orelse return null, .port = port } } };
     }
     fn setMode(w: *World) ?api.MutationCall {
         const modes = comptime std.enums.values(api.NetworkMode);

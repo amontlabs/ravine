@@ -3,7 +3,7 @@ import RavineClient
 
 /// The manifest of a data-only extension, as the files of `extensions/` hold it
 /// (`extension-manifest-and-presets`): the hosts it allows, the hosts it reads by default, its
-/// secret templates, its rules, decoders and panels. The engine's reader
+/// secret templates, the services of your Mac it asks to reach, its rules, decoders and panels. The engine's reader
 /// (`engine/src/extensions/manifest.zig`) is the only reader: the app reads a manifest through
 /// the client library (`ravine_extension_manifest_read`), so it refuses exactly what the engine
 /// refuses, for the same reason and at the same place, and never shows a manifest the engine
@@ -28,6 +28,15 @@ public struct ExtensionManifest: Equatable, Sendable {
         public let hosts: [String]
         public let read: [String]
         public let secrets: [SecretTemplate]
+        public let services: [Service]
+    }
+
+    /// A service of your Mac the extension asks to reach: a port of `127.0.0.1` and the name it
+    /// is shown by. Enabling the extension never grants it; the grant is a call of its own.
+    public struct Service: Equatable, Sendable {
+        public let id: String
+        public let name: String
+        public let port: Int
     }
 
     /// What the Add Secret form is filled with. It holds no value.
@@ -48,10 +57,39 @@ public struct ExtensionManifest: Equatable, Sendable {
         /// The question a hold asks; only a hold has one.
         public let ask: String?
 
+        /// What a rule applies to: a host (`host`, `fact` and `kind`), or a service of your Mac
+        /// (`service`, with a `method`, a `path` prefix and a `field` of the body to narrow it,
+        /// and no host, fact or kind). A rule on a service has an empty `host` and `fact`.
         public struct When: Equatable, Sendable {
             public let host: String
             public let fact: String
             public let kind: Kind?
+            /// The port of the service the rule is on; nil for a rule on a host.
+            public let service: Int?
+            public let method: String?
+            public let path: String?
+            public let field: Field?
+
+            /// A top-level field of a request's JSON body: its value compared, by `op`, with each of
+            /// `values`.
+            public struct Field: Equatable, Sendable {
+                public enum Op: String, Equatable, Sendable {
+                    case equals, prefix, suffix
+
+                    /// How the engine writes the comparison in a grant line.
+                    var words: String {
+                        switch self {
+                        case .equals: "equals"
+                        case .prefix: "starts with"
+                        case .suffix: "ends with"
+                        }
+                    }
+                }
+
+                public let key: String
+                public let op: Op
+                public let values: [String]
+            }
 
             /// Exactly one of the two: a kind that begins with a text, or one that is it.
             public struct Kind: Equatable, Sendable {
@@ -113,6 +151,13 @@ public struct ExtensionManifest: Equatable, Sendable {
         public static let placeBytes = 72
         public static let prefixBytes = 32
         public static let rules = 64
+        public static let services = 8
+        public static let portMin = 1024
+        public static let portMax = 65535
+        public static let methodBytes = 16
+        public static let pathBytes = 256
+        public static let fieldValues = 8
+        public static let fieldBytes = 64
         public static let askBytes = 200
         public static let factBytes = 64
         public static let matchBytes = 128
@@ -152,8 +197,12 @@ public struct ExtensionManifestError: Error, Equatable, Sendable, CustomStringCo
         /// A text that is empty, too long, or holds a control or an invisible character.
         case badText
         case badHost
+        /// A port outside 1024 to 65535.
+        case badPort
         /// A host read, sent a secret or ruled on that the manifest does not allow.
         case hostNotListed
+        /// A rule on a service that `presets.services` does not name.
+        case serviceNotListed
         case badEnvVar
         case badPlace
         case badPrefix
@@ -217,6 +266,7 @@ public struct ExtensionGrantPreview: Equatable, Sendable {
     public let needsComputer: Bool
     public let hostsToAllow: [String]
     public let hostsToRead: [String]
+    public let services: [ExtensionManifest.Service]
     public let secretTemplates: [ExtensionManifest.SecretTemplate]
     public let rules: [ExtensionManifest.Rule]
     public let decoders: [String]
@@ -233,6 +283,7 @@ public struct ExtensionGrantPreview: Equatable, Sendable {
         var out = ["\(name) (\(id)): data only, makes no computer"]
         out.append("Hosts allowed: \(list(hostsToAllow))")
         out.append("Hosts read: \(list(hostsToRead))")
+        for service in services { out.append("Asks to reach port \(service.port) on your Mac (\(service.name))") }
         if secretTemplates.isEmpty {
             out.append("Secret templates: none")
         } else {
@@ -245,6 +296,18 @@ public struct ExtensionGrantPreview: Equatable, Sendable {
         }
         out.append("Rules: \(allowCount) allow, \(holdCount) hold, \(denyCount) deny")
         for r in rules {
+            if let port = r.when.service {
+                var line = "  \(r.action.rawValue) \(r.id): port \(port)"
+                if let method = r.when.method { line += ", method \(method)" }
+                if let path = r.when.path { line += ", path \(path)" }
+                if let field = r.when.field {
+                    line += ", field \(field.key) \(field.op.words) "
+                    line += field.values.map { "\"\($0)\"" }.joined(separator: " or ")
+                }
+                if let ask = r.ask { line += ", asks \"\(ask)\"" }
+                out.append(line)
+                continue
+            }
             var line = "  \(r.action.rawValue) \(r.id): \(r.when.fact) on \(r.when.host)"
             if let prefix = r.when.kind?.versionedPrefix { line += ", kind \(prefix)*" }
             if let equals = r.when.kind?.equals { line += ", kind \(equals)" }
@@ -312,7 +375,8 @@ public struct ExtensionPresetCatalog: Equatable, Sendable {
     public static func grantPreview(for manifest: ExtensionManifest) -> ExtensionGrantPreview {
         ExtensionGrantPreview(
             id: manifest.id, name: manifest.name, needsComputer: false, hostsToAllow: manifest.presets.hosts,
-            hostsToRead: manifest.presets.read, secretTemplates: manifest.presets.secrets, rules: manifest.rules,
+            hostsToRead: manifest.presets.read, services: manifest.presets.services,
+            secretTemplates: manifest.presets.secrets, rules: manifest.rules,
             decoders: manifest.decoders, panels: manifest.panels.map(\.name), digest: manifest.digest)
     }
 }
@@ -342,7 +406,18 @@ private struct WireManifest: Decodable {
         for r in rules {
             guard let action = ExtensionManifest.Action(rawValue: r.action) else { return nil }
             let kind = r.when.kind.map { ExtensionManifest.Rule.When.Kind(versionedPrefix: $0.versionedPrefix, equals: $0.equals) }
-            out.append(.init(id: r.id, when: .init(host: r.when.host, fact: r.when.fact, kind: kind), action: action, ask: r.ask))
+            var field: ExtensionManifest.Rule.When.Field?
+            if let f = r.when.field {
+                guard let op = ExtensionManifest.Rule.When.Field.Op(rawValue: f.op) else { return nil }
+                field = .init(key: f.key, op: op, values: f.values)
+            }
+            out.append(
+                .init(
+                    id: r.id,
+                    when: .init(
+                        host: r.when.host ?? "", fact: r.when.fact ?? "", kind: kind, service: r.when.service,
+                        method: r.when.method, path: r.when.path, field: field),
+                    action: action, ask: r.ask))
         }
         return ExtensionManifest(
             v: v, kind: kind, id: id, name: name, about: about,
@@ -350,7 +425,8 @@ private struct WireManifest: Decodable {
                 hosts: presets.hosts, read: presets.read,
                 secrets: presets.secrets.map {
                     .init(template: $0.template, envVar: $0.envVar, hosts: $0.hosts, places: $0.places, knownPrefix: $0.knownPrefix)
-                }),
+                },
+                services: presets.services.map { .init(id: $0.id, name: $0.name, port: $0.port) }),
             rules: out, decoders: decoders, panels: panels.map(\.panel), tools: tools, digest: digest)
     }
 }
@@ -359,6 +435,13 @@ private struct WirePresets: Decodable {
     let hosts: [String]
     let read: [String]
     let secrets: [WireSecret]
+    let services: [WireService]
+}
+
+private struct WireService: Decodable {
+    let id: String
+    let name: String
+    let port: Int
 }
 
 private struct WireSecret: Decodable {
@@ -382,10 +465,22 @@ private struct WireRule: Decodable {
     let ask: String?
 }
 
+/// The `when` of a rule as the library writes it: a rule on a host has `host`, `fact` and `kind`, a
+/// rule on a service has `service`, `method`, `path` and `field`, `null` for what it leaves out.
 private struct WireWhen: Decodable {
-    let host: String
-    let fact: String
+    let host: String?
+    let fact: String?
     let kind: WireKind?
+    let service: Int?
+    let method: String?
+    let path: String?
+    let field: WireField?
+}
+
+private struct WireField: Decodable {
+    let key: String
+    let op: String
+    let values: [String]
 }
 
 private struct WireKind: Decodable {

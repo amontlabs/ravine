@@ -882,6 +882,730 @@
    "to": "\"where\":[[[[[[[1e9999]]]]]]]",
    "refused": "tooMany",
    "at": "panels[1]"
+  },
+  {
+   "name": "a service the manifest asks to reach",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]}",
+   "accepted": [
+    "Acme API (acme): data only, makes no computer",
+    "Hosts allowed: api.acme.dev, cdn.acme.dev",
+    "Hosts read: api.acme.dev",
+    "Asks to reach port 11434 on your Mac (Ollama)",
+    "Secret templates:",
+    "  acme-key: ACME_API_KEY, sent to api.acme.dev in header:x-acme-key, begins with acme_",
+    "Rules: 1 allow, 1 hold, 1 deny",
+    "  hold hold-acme-delete: tool_declared on api.acme.dev, kind delete_*, asks \"Allow a delete call?\"",
+    "  deny deny-acme-admin: tool_declared on api.acme.dev, kind admin",
+    "  allow allow-acme-search: tool_declared on api.acme.dev",
+    "Decoders: acme.rvn",
+    "Panels: acme-calls.json, acme-summary",
+    "Tools: none",
+    "Digest: c1e1d6e4066122391e3d3f80fd0c0160891a96644fb3edf5553dd6ef62df49ca"
+   ]
+  },
+  {
+   "name": "two services and a rule on each, one narrowed by method, path and field",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434},{\"id\":\"lm-studio\",\"name\":\"LM Studio\",\"port\":1234}]},\n \"rules\":[{\"id\":\"allow-lm-chat\",\"when\":{\"service\":1234,\"method\":\"POST\",\"path\":\"/v1/chat/completions\"},\"action\":\"allow\"},{\"id\":\"allow-ollama-chat\",\"when\":{\"service\":11434,\"method\":\"POST\",\"path\":\"/api/chat\",\"field\":{\"key\":\"model\",\"prefix\":[\"llama3.2:\",\"qwen3:\"]}},\"action\":\"allow\"},",
+   "accepted": [
+    "Acme API (acme): data only, makes no computer",
+    "Hosts allowed: api.acme.dev, cdn.acme.dev",
+    "Hosts read: api.acme.dev",
+    "Asks to reach port 11434 on your Mac (Ollama)",
+    "Asks to reach port 1234 on your Mac (LM Studio)",
+    "Secret templates:",
+    "  acme-key: ACME_API_KEY, sent to api.acme.dev in header:x-acme-key, begins with acme_",
+    "Rules: 3 allow, 1 hold, 1 deny",
+    "  allow allow-lm-chat: port 1234, method POST, path /v1/chat/completions",
+    "  allow allow-ollama-chat: port 11434, method POST, path /api/chat, field model starts with \"llama3.2:\" or \"qwen3:\"",
+    "  hold hold-acme-delete: tool_declared on api.acme.dev, kind delete_*, asks \"Allow a delete call?\"",
+    "  deny deny-acme-admin: tool_declared on api.acme.dev, kind admin",
+    "  allow allow-acme-search: tool_declared on api.acme.dev",
+    "Decoders: acme.rvn",
+    "Panels: acme-calls.json, acme-summary",
+    "Tools: none",
+    "Digest: 3bfb1b5b8c169b9cc0758ee4500c358352aea9ae901e5560ca5c80a356fbdf17"
+   ]
+  },
+  {
+   "name": "a rule that names only its service, held, a deny of a path and a deny by the end of a field",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"hold-ollama-all\",\"when\":{\"service\":11434},\"action\":\"hold\",\"ask\":\"Let the computer call Ollama?\"},{\"id\":\"deny-ollama-pull\",\"when\":{\"service\":11434,\"path\":\"/api/pull\"},\"action\":\"deny\"},{\"id\":\"deny-ollama-cloud\",\"when\":{\"service\":11434,\"method\":\"POST\",\"path\":\"/api/chat\",\"field\":{\"key\":\"model\",\"suffix\":[\"-cloud\",\":cloud\"]}},\"action\":\"deny\"},",
+   "accepted": [
+    "Acme API (acme): data only, makes no computer",
+    "Hosts allowed: api.acme.dev, cdn.acme.dev",
+    "Hosts read: api.acme.dev",
+    "Asks to reach port 11434 on your Mac (Ollama)",
+    "Secret templates:",
+    "  acme-key: ACME_API_KEY, sent to api.acme.dev in header:x-acme-key, begins with acme_",
+    "Rules: 1 allow, 2 hold, 3 deny",
+    "  hold hold-ollama-all: port 11434, asks \"Let the computer call Ollama?\"",
+    "  deny deny-ollama-pull: port 11434, path /api/pull",
+    "  deny deny-ollama-cloud: port 11434, method POST, path /api/chat, field model ends with \"-cloud\" or \":cloud\"",
+    "  hold hold-acme-delete: tool_declared on api.acme.dev, kind delete_*, asks \"Allow a delete call?\"",
+    "  deny deny-acme-admin: tool_declared on api.acme.dev, kind admin",
+    "  allow allow-acme-search: tool_declared on api.acme.dev",
+    "Decoders: acme.rvn",
+    "Panels: acme-calls.json, acme-summary",
+    "Tools: none",
+    "Digest: 2d301404edb9bdfc3a92267d36ea55e18bc8456ab6805272fa4197116b77996d"
+   ]
+  },
+  {
+   "name": "a field that compares equal to one value",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":[\"llama3.2\"]}},\"action\":\"allow\"},",
+   "accepted": [
+    "Acme API (acme): data only, makes no computer",
+    "Hosts allowed: api.acme.dev, cdn.acme.dev",
+    "Hosts read: api.acme.dev",
+    "Asks to reach port 11434 on your Mac (Ollama)",
+    "Secret templates:",
+    "  acme-key: ACME_API_KEY, sent to api.acme.dev in header:x-acme-key, begins with acme_",
+    "Rules: 2 allow, 1 hold, 1 deny",
+    "  allow r: port 11434, field model equals \"llama3.2\"",
+    "  hold hold-acme-delete: tool_declared on api.acme.dev, kind delete_*, asks \"Allow a delete call?\"",
+    "  deny deny-acme-admin: tool_declared on api.acme.dev, kind admin",
+    "  allow allow-acme-search: tool_declared on api.acme.dev",
+    "Decoders: acme.rvn",
+    "Panels: acme-calls.json, acme-summary",
+    "Tools: none",
+    "Digest: 3c220c6c599c4e2b0d92aca9ba4fc5a481d00e749613deb1afe538696a954a63"
+   ]
+  },
+  {
+   "name": "the lowest and the highest port",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"low\",\"name\":\"Low\",\"port\":1024},{\"id\":\"high\",\"name\":\"High\",\"port\":65535}]}",
+   "accepted": [
+    "Acme API (acme): data only, makes no computer",
+    "Hosts allowed: api.acme.dev, cdn.acme.dev",
+    "Hosts read: api.acme.dev",
+    "Asks to reach port 1024 on your Mac (Low)",
+    "Asks to reach port 65535 on your Mac (High)",
+    "Secret templates:",
+    "  acme-key: ACME_API_KEY, sent to api.acme.dev in header:x-acme-key, begins with acme_",
+    "Rules: 1 allow, 1 hold, 1 deny",
+    "  hold hold-acme-delete: tool_declared on api.acme.dev, kind delete_*, asks \"Allow a delete call?\"",
+    "  deny deny-acme-admin: tool_declared on api.acme.dev, kind admin",
+    "  allow allow-acme-search: tool_declared on api.acme.dev",
+    "Decoders: acme.rvn",
+    "Panels: acme-calls.json, acme-summary",
+    "Tools: none",
+    "Digest: 8826a3d3775eef6d64e47036c1c5a279b88335e15826b0c0233f1d40720bc73b"
+   ]
+  },
+  {
+   "name": "eight services",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"s0\",\"name\":\"S0\",\"port\":2000},{\"id\":\"s1\",\"name\":\"S1\",\"port\":2001},{\"id\":\"s2\",\"name\":\"S2\",\"port\":2002},{\"id\":\"s3\",\"name\":\"S3\",\"port\":2003},{\"id\":\"s4\",\"name\":\"S4\",\"port\":2004},{\"id\":\"s5\",\"name\":\"S5\",\"port\":2005},{\"id\":\"s6\",\"name\":\"S6\",\"port\":2006},{\"id\":\"s7\",\"name\":\"S7\",\"port\":2007}]}",
+   "accepted": [
+    "Acme API (acme): data only, makes no computer",
+    "Hosts allowed: api.acme.dev, cdn.acme.dev",
+    "Hosts read: api.acme.dev",
+    "Asks to reach port 2000 on your Mac (S0)",
+    "Asks to reach port 2001 on your Mac (S1)",
+    "Asks to reach port 2002 on your Mac (S2)",
+    "Asks to reach port 2003 on your Mac (S3)",
+    "Asks to reach port 2004 on your Mac (S4)",
+    "Asks to reach port 2005 on your Mac (S5)",
+    "Asks to reach port 2006 on your Mac (S6)",
+    "Asks to reach port 2007 on your Mac (S7)",
+    "Secret templates:",
+    "  acme-key: ACME_API_KEY, sent to api.acme.dev in header:x-acme-key, begins with acme_",
+    "Rules: 1 allow, 1 hold, 1 deny",
+    "  hold hold-acme-delete: tool_declared on api.acme.dev, kind delete_*, asks \"Allow a delete call?\"",
+    "  deny deny-acme-admin: tool_declared on api.acme.dev, kind admin",
+    "  allow allow-acme-search: tool_declared on api.acme.dev",
+    "Decoders: acme.rvn",
+    "Panels: acme-calls.json, acme-summary",
+    "Tools: none",
+    "Digest: c5979f618b6c51cae2698162bd65031b5155ba2fe0edf168c86bb10b4a8f650b"
+   ]
+  },
+  {
+   "name": "a path prefix that holds an escaped letter and a dot in a name",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"method\":\"GET\",\"path\":\"/api/%41.b\"},\"action\":\"allow\"},",
+   "accepted": [
+    "Acme API (acme): data only, makes no computer",
+    "Hosts allowed: api.acme.dev, cdn.acme.dev",
+    "Hosts read: api.acme.dev",
+    "Asks to reach port 11434 on your Mac (Ollama)",
+    "Secret templates:",
+    "  acme-key: ACME_API_KEY, sent to api.acme.dev in header:x-acme-key, begins with acme_",
+    "Rules: 2 allow, 1 hold, 1 deny",
+    "  allow r: port 11434, method GET, path /api/%41.b",
+    "  hold hold-acme-delete: tool_declared on api.acme.dev, kind delete_*, asks \"Allow a delete call?\"",
+    "  deny deny-acme-admin: tool_declared on api.acme.dev, kind admin",
+    "  allow allow-acme-search: tool_declared on api.acme.dev",
+    "Decoders: acme.rvn",
+    "Panels: acme-calls.json, acme-summary",
+    "Tools: none",
+    "Digest: 4cf56fba3d25108acaccd4b896560954f4aed4efd2263381a0fd895f0108cf71"
+   ]
+  },
+  {
+   "name": "a field with eight values",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":[\"v0\",\"v1\",\"v2\",\"v3\",\"v4\",\"v5\",\"v6\",\"v7\"]}},\"action\":\"allow\"},",
+   "accepted": [
+    "Acme API (acme): data only, makes no computer",
+    "Hosts allowed: api.acme.dev, cdn.acme.dev",
+    "Hosts read: api.acme.dev",
+    "Asks to reach port 11434 on your Mac (Ollama)",
+    "Secret templates:",
+    "  acme-key: ACME_API_KEY, sent to api.acme.dev in header:x-acme-key, begins with acme_",
+    "Rules: 2 allow, 1 hold, 1 deny",
+    "  allow r: port 11434, field model equals \"v0\" or \"v1\" or \"v2\" or \"v3\" or \"v4\" or \"v5\" or \"v6\" or \"v7\"",
+    "  hold hold-acme-delete: tool_declared on api.acme.dev, kind delete_*, asks \"Allow a delete call?\"",
+    "  deny deny-acme-admin: tool_declared on api.acme.dev, kind admin",
+    "  allow allow-acme-search: tool_declared on api.acme.dev",
+    "Decoders: acme.rvn",
+    "Panels: acme-calls.json, acme-summary",
+    "Tools: none",
+    "Digest: b1b59976920d88e726fdf75e750af5488e215a9107a38598ae1098038edac54c"
+   ]
+  },
+  {
+   "name": "a service port below 1024",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":1023}]}",
+   "refused": "badPort",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a service port of 0",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":0}]}",
+   "refused": "badPort",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a service port of 65536",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":65536}]}",
+   "refused": "badPort",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a negative service port",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":-11434}]}",
+   "refused": "badPort",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a service port written as a string",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":\"11434\"}]}",
+   "refused": "wrongType",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a service port with a fraction",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434.0}]}",
+   "refused": "wrongType",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a service port in an exponent",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":1.1434e4}]}",
+   "refused": "wrongType",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a service port past a 64-bit integer",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":99999999999999999999}]}",
+   "refused": "wrongType",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "null as a service port",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":null}]}",
+   "refused": "wrongType",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a service with no port",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\"}]}",
+   "refused": "missingField",
+   "at": "presets.services[0].port"
+  },
+  {
+   "name": "a service with no id",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"name\":\"Ollama\",\"port\":11434}]}",
+   "refused": "missingField",
+   "at": "presets.services[0].id"
+  },
+  {
+   "name": "a service with no name",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"port\":11434}]}",
+   "refused": "missingField",
+   "at": "presets.services[0].name"
+  },
+  {
+   "name": "a service id in capitals",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"Ollama\",\"name\":\"Ollama\",\"port\":11434}]}",
+   "refused": "badId",
+   "at": "presets.services[0].id"
+  },
+  {
+   "name": "a service id that leaves its folder",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"../x\",\"name\":\"Ollama\",\"port\":11434}]}",
+   "refused": "badId",
+   "at": "presets.services[0].id"
+  },
+  {
+   "name": "a service name with a line feed",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Olla\\nma\",\"port\":11434}]}",
+   "refused": "badText",
+   "at": "presets.services[0].name"
+  },
+  {
+   "name": "a service name that reverses",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Olla\\u202ema\",\"port\":11434}]}",
+   "refused": "badText",
+   "at": "presets.services[0].name"
+  },
+  {
+   "name": "an empty service name",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"\",\"port\":11434}]}",
+   "refused": "badText",
+   "at": "presets.services[0].name"
+  },
+  {
+   "name": "a service with a key the manifest does not have",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434,\"host\":\"example.com\"}]}",
+   "refused": "unknownField",
+   "at": "presets.services[0].host"
+  },
+  {
+   "name": "a service id listed twice",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434},{\"id\":\"ollama\",\"name\":\"Other\",\"port\":8080}]}",
+   "refused": "duplicateEntry",
+   "at": "presets.services[1].id"
+  },
+  {
+   "name": "a service port listed twice",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434},{\"id\":\"other\",\"name\":\"Other\",\"port\":11434}]}",
+   "refused": "duplicateEntry",
+   "at": "presets.services[1].port"
+  },
+  {
+   "name": "nine services",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"s0\",\"name\":\"S0\",\"port\":2000},{\"id\":\"s1\",\"name\":\"S1\",\"port\":2001},{\"id\":\"s2\",\"name\":\"S2\",\"port\":2002},{\"id\":\"s3\",\"name\":\"S3\",\"port\":2003},{\"id\":\"s4\",\"name\":\"S4\",\"port\":2004},{\"id\":\"s5\",\"name\":\"S5\",\"port\":2005},{\"id\":\"s6\",\"name\":\"S6\",\"port\":2006},{\"id\":\"s7\",\"name\":\"S7\",\"port\":2007},{\"id\":\"s8\",\"name\":\"S8\",\"port\":2008}]}",
+   "refused": "tooMany",
+   "at": "presets.services"
+  },
+  {
+   "name": "services that are not a list",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}}",
+   "refused": "wrongType",
+   "at": "presets.services"
+  },
+  {
+   "name": "null as services",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":null}",
+   "refused": "wrongType",
+   "at": "presets.services"
+  },
+  {
+   "name": "a service that is a number",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[11434]}",
+   "refused": "wrongType",
+   "at": "presets.services[0]"
+  },
+  {
+   "name": "the services twice",
+   "from": "\"known_prefix\":\"acme_\"}]}",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}],\"services\":[]}",
+   "refused": "duplicateKey",
+   "at": "presets.services"
+  },
+  {
+   "name": "a rule on a service the manifest does not name",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":8080},\"action\":\"allow\"},",
+   "refused": "serviceNotListed",
+   "at": "rules[0].when.service"
+  },
+  {
+   "name": "a rule on a service when none is named",
+   "from": "]},\n \"rules\":[",
+   "to": "]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434},\"action\":\"allow\"},",
+   "refused": "serviceNotListed",
+   "at": "rules[0].when.service"
+  },
+  {
+   "name": "a rule on a port below 1024",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":80},\"action\":\"allow\"},",
+   "refused": "badPort",
+   "at": "rules[0].when.service"
+  },
+  {
+   "name": "a rule on a service written as a string",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":\"11434\"},\"action\":\"allow\"},",
+   "refused": "wrongType",
+   "at": "rules[0].when.service"
+  },
+  {
+   "name": "a rule on a service and a host",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"host\":\"api.acme.dev\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.host"
+  },
+  {
+   "name": "a rule on a service and a fact",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"fact\":\"tool_declared\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.fact"
+  },
+  {
+   "name": "a rule on a service and a kind",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"kind\":{\"equals\":\"x\"}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.kind"
+  },
+  {
+   "name": "a rule with a method and no host or service",
+   "from": "]},\n \"rules\":[",
+   "to": "]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"method\":\"GET\"},\"action\":\"allow\"},",
+   "refused": "missingField",
+   "at": "rules[0].when.host"
+  },
+  {
+   "name": "a method on a rule on a host",
+   "from": "\"fact\":\"tool_declared\",\"kind\":{\"equals\":\"admin\"}",
+   "to": "\"fact\":\"tool_declared\",\"method\":\"GET\",\"kind\":{\"equals\":\"admin\"}",
+   "refused": "badRule",
+   "at": "rules[1].when.method"
+  },
+  {
+   "name": "a path on a rule on a host",
+   "from": "\"fact\":\"tool_declared\",\"kind\":{\"equals\":\"admin\"}",
+   "to": "\"fact\":\"tool_declared\",\"path\":\"/a\",\"kind\":{\"equals\":\"admin\"}",
+   "refused": "badRule",
+   "at": "rules[1].when.path"
+  },
+  {
+   "name": "a field on a rule on a host",
+   "from": "\"fact\":\"tool_declared\",\"kind\":{\"equals\":\"admin\"}",
+   "to": "\"fact\":\"tool_declared\",\"field\":{\"key\":\"a\",\"equals\":[\"b\"]},\"kind\":{\"equals\":\"admin\"}",
+   "refused": "badRule",
+   "at": "rules[1].when.field"
+  },
+  {
+   "name": "a method in lower case",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"method\":\"get\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.method"
+  },
+  {
+   "name": "a method with a digit",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"method\":\"G3T\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.method"
+  },
+  {
+   "name": "an empty method",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"method\":\"\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.method"
+  },
+  {
+   "name": "a method of 17 letters",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"method\":\"ABCDEFGHIJKLMNOPQ\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.method"
+  },
+  {
+   "name": "a method that is a number",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"method\":7},\"action\":\"allow\"},",
+   "refused": "wrongType",
+   "at": "rules[0].when.method"
+  },
+  {
+   "name": "a path with no slash",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"api/tags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "an empty path",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with a dot segment",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api/./tags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with a dot-dot segment",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api/../tags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with an escaped dot-dot segment",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api/%2e%2E/tags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with a parameter",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api;x/tags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with an escaped slash",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api%2Ftags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with an escaped back slash",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api%5ctags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with a back slash",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api\\\\tags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with a space",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api tags\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path with a letter that is not ASCII",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":\"/api/\u00e9\"},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a path that is a list",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"path\":[\"/api\"]},\"action\":\"allow\"},",
+   "refused": "wrongType",
+   "at": "rules[0].when.path"
+  },
+  {
+   "name": "a field that is not an object",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":\"model\"},\"action\":\"allow\"},",
+   "refused": "wrongType",
+   "at": "rules[0].when.field"
+  },
+  {
+   "name": "a field with no key",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"equals\":[\"a\"]}},\"action\":\"allow\"},",
+   "refused": "missingField",
+   "at": "rules[0].when.field.key"
+  },
+  {
+   "name": "a field with no comparison",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\"}},\"action\":\"allow\"},",
+   "refused": "missingField",
+   "at": "rules[0].when.field.equals"
+  },
+  {
+   "name": "a field with two comparisons",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":[\"a\"],\"prefix\":[\"b\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.prefix"
+  },
+  {
+   "name": "a field with a comparison it does not have",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"contains\":[\"a\"]}},\"action\":\"allow\"},",
+   "refused": "unknownField",
+   "at": "rules[0].when.field.contains"
+  },
+  {
+   "name": "a field with an empty key",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"\",\"equals\":[\"a\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.key"
+  },
+  {
+   "name": "a field key with a space",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"my model\",\"equals\":[\"a\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.key"
+  },
+  {
+   "name": "a field key that is a number",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":7,\"equals\":[\"a\"]}},\"action\":\"allow\"},",
+   "refused": "wrongType",
+   "at": "rules[0].when.field.key"
+  },
+  {
+   "name": "a field key of 65 bytes",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\",\"equals\":[\"a\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.key"
+  },
+  {
+   "name": "a field with no values",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":[]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.equals"
+  },
+  {
+   "name": "a field with nine values",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":[\"v0\",\"v1\",\"v2\",\"v3\",\"v4\",\"v5\",\"v6\",\"v7\",\"v8\"]}},\"action\":\"allow\"},",
+   "refused": "tooMany",
+   "at": "rules[0].when.field.equals"
+  },
+  {
+   "name": "a field value that is a string, not a list",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":\"a\"}},\"action\":\"allow\"},",
+   "refused": "wrongType",
+   "at": "rules[0].when.field.equals"
+  },
+  {
+   "name": "a field value that is a number",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"prefix\":[\"a\",7]}},\"action\":\"allow\"},",
+   "refused": "wrongType",
+   "at": "rules[0].when.field.prefix[1]"
+  },
+  {
+   "name": "an empty field value",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"prefix\":[\"a\",\"\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.prefix[1]"
+  },
+  {
+   "name": "a field value with a space",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"suffix\":[\"a b\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.suffix[0]"
+  },
+  {
+   "name": "a field value with a quote",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"suffix\":[\"a\\\"b\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.suffix[0]"
+  },
+  {
+   "name": "a field value with a back slash",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"suffix\":[\"a\\\\b\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.suffix[0]"
+  },
+  {
+   "name": "a field value of 65 bytes",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":[\"vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.equals[0]"
+  },
+  {
+   "name": "a field value listed twice",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":[\"a\",\"b\",\"a\"]}},\"action\":\"allow\"},",
+   "refused": "duplicateEntry",
+   "at": "rules[0].when.field.equals[2]"
+  },
+  {
+   "name": "a field value that is not ASCII",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"field\":{\"key\":\"model\",\"equals\":[\"\u00e9\"]}},\"action\":\"allow\"},",
+   "refused": "badRule",
+   "at": "rules[0].when.field.equals[0]"
+  },
+  {
+   "name": "a question on an allow of a service",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434},\"action\":\"allow\",\"ask\":\"Why?\"},",
+   "refused": "badAsk",
+   "at": "rules[0].ask"
+  },
+  {
+   "name": "a hold on a service with no question",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434},\"action\":\"hold\"},",
+   "refused": "badAsk",
+   "at": "rules[0].ask"
+  },
+  {
+   "name": "the service of a rule twice",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"r\",\"when\":{\"service\":11434,\"service\":11434},\"action\":\"allow\"},",
+   "refused": "duplicateKey",
+   "at": "rules[0].when.service"
+  },
+  {
+   "name": "a rule on a service that takes the id of a rule on a host",
+   "from": "\"known_prefix\":\"acme_\"}]},\n \"rules\":[",
+   "to": "\"known_prefix\":\"acme_\"}],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":11434}]},\n \"rules\":[{\"id\":\"deny-acme-admin\",\"when\":{\"service\":11434},\"action\":\"deny\"},",
+   "refused": "duplicateEntry",
+   "at": "rules[2].id"
   }
  ]
 }

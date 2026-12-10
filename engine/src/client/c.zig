@@ -39,7 +39,7 @@ pub const RavineAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":7,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":8,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: RavineBuf,
 };
 pub const RavineClient = u64;
@@ -710,7 +710,7 @@ fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.Rea
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
-/// Writes every page of a paged read as `{"v":7,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":8,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
@@ -730,7 +730,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":7,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":8,"rows":[...]}`.
 fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -947,7 +947,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":7,"events":[...]}`.
+/// `{"v":8,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -1146,6 +1146,75 @@ pub export fn ravine_network_add_tool_rule(
         .tool = tool,
     };
     const c: api.MutationCall = .{ .network = .{ .add_rule = .{ .computer = idOf(api.ComputerId, computer), .rule = rule } } };
+    return mutate(h, out, &c);
+}
+
+/// Adds a rule on a service of the Mac, the port `port` a computer is granted: `action` 1 allows,
+/// 2 holds for your answer, 3 denies. `method`, `path` and `reason` may be empty. A field match
+/// names a top-level key of the call's JSON body in `field_key`, how it is compared in
+/// `field_op` (1 equals, 2 starts with, 3 ends with) and one to eight values; with no key, `field_op`
+/// is 0 and there are no values.
+pub export fn ravine_network_add_service_rule(
+    h: RavineClient,
+    computer: u64,
+    id: RavineStr,
+    action: i32,
+    port: u16,
+    method: RavineStr,
+    path: RavineStr,
+    field_key: RavineStr,
+    field_op: i32,
+    field_values: ?[*]const RavineStr,
+    field_values_len: usize,
+    reason: RavineStr,
+    out: ?*RavineAccepted,
+) RavineStatus {
+    clearAccepted(out);
+    const key = strOf(field_key) orelse return invalidArg("field_key");
+    var field: ?api.FieldMatch = null;
+    if (key.len == 0) {
+        if (field_op != 0 or field_values_len != 0) return refused(.invalid_input);
+    } else {
+        if (field_values_len == 0 or field_values_len > api.field_values_max) return refused(.invalid_input);
+        var m: api.FieldMatch = .{
+            .key = textOf(api.FieldKey, field_key) orelse return refused(.invalid_input),
+            .op = std.enums.fromInt(api.FieldOp, field_op) orelse return refused(.invalid_input),
+            .values = .{},
+        };
+        const given = (field_values orelse return invalidArg("field_values"))[0..field_values_len];
+        for (given) |v| {
+            m.values.append(textOf(api.FieldValue, v) orelse return refused(.invalid_input)) catch |err| switch (err) {
+                error.Full => return refused(.invalid_input),
+            };
+        }
+        field = m;
+    }
+    const rule: api.Rule = .{
+        .id = textOf(api.RuleId, id) orelse return refused(.invalid_input),
+        .action = std.enums.fromInt(api.RuleAction, action) orelse return refused(.invalid_input),
+        .host = .{},
+        .method = textOf(api.RuleMethod, method) orelse return refused(.invalid_input),
+        .path = textOf(api.RulePath, path) orelse return refused(.invalid_input),
+        .reason = textOf(api.RuleReason, reason) orelse return refused(.invalid_input),
+        .service = port,
+        .field = field,
+    };
+    const c: api.MutationCall = .{ .network = .{ .add_rule = .{ .computer = idOf(api.ComputerId, computer), .rule = rule } } };
+    return mutate(h, out, &c);
+}
+
+/// Lets a computer reach the port `port` of the Mac's loopback, under the label `name`.
+pub export fn ravine_network_grant_service(h: RavineClient, computer: u64, port: u16, name: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const label = textOf(api.ServiceName, name) orelse return refused(.invalid_input);
+    const c: api.MutationCall = .{ .network = .{ .grant_service = .{ .computer = idOf(api.ComputerId, computer), .port = port, .name = label } } };
+    return mutate(h, out, &c);
+}
+
+/// Takes a computer's channel to the port `port` away.
+pub export fn ravine_network_revoke_service(h: RavineClient, computer: u64, port: u16, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const c: api.MutationCall = .{ .network = .{ .revoke_service = .{ .computer = idOf(api.ComputerId, computer), .port = port } } };
     return mutate(h, out, &c);
 }
 
@@ -1900,7 +1969,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":7,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":8,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

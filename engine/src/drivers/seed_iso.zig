@@ -558,3 +558,108 @@ test "cidata ISO 9660 image carries valid PVD, Joliet SVD, Rock Ridge NM entries
     try testing.expect(found_ud);
     try testing.expect(found_md);
 }
+
+test "the guest setup writes the forwarder of the Mac's granted ports and its hardened unit, and enables the unit" {
+    const setup = guest_setup_sh;
+    const script_at = std.mem.indexOf(u8, setup, "cat > /usr/local/sbin/ravine-mac-services <<'S'").?;
+    const unit_at = std.mem.indexOf(u8, setup, "cat > /etc/systemd/system/ravine-mac-services.service <<'U'").?;
+    const enable_at = std.mem.indexOf(u8, setup, "systemctl enable ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service").?;
+    try testing.expect(script_at < unit_at and unit_at < enable_at);
+    const script = setup[script_at..unit_at];
+    // The grant list is read from vsock port 2207, a connection goes to 2206 behind the frame RVHS.
+    try testing.expect(std.mem.indexOf(u8, script, "LIST_PORT = 2207") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "SERVICE_PORT = 2206") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "b\"RVHS\" + struct.pack(\">H\", port)") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "\"127.0.0.1\"") != null and std.mem.indexOf(u8, script, "\"::1\"") != null);
+    // The unit runs it without privilege, as the other forwarder of the computer is run.
+    const unit = setup[unit_at..enable_at];
+    for ([_][]const u8{ "ExecStart=/usr/local/sbin/ravine-mac-services", "User=nobody", "Group=nogroup", "NoNewPrivileges=yes", "CapabilityBoundingSet=", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "WantedBy=multi-user.target" }) |line| {
+        try testing.expect(std.mem.indexOf(u8, unit, line) != null);
+    }
+    // Setup fails, under `set -e`, when the unit is not enabled.
+    try testing.expect(std.mem.indexOf(u8, setup, "systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service") != null);
+}
+
+/// Runs the forwarder's own `forward`, as `vm/image/guest-setup.sh` writes it, over loopback TCP:
+/// one socket pair stands for the guest program and its connection, another for the Mac's end of
+/// the service channel, which `dial_mac` hands out. Prints one line per case that holds.
+const forwarder_cases_py =
+    \\import socket, sys, threading
+    \\ns = {"__name__": "ravine_mac_services"}
+    \\exec(compile(sys.stdin.read(), "ravine-mac-services", "exec"), ns)
+    \\
+    \\def pair():
+    \\    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    \\    ls.bind(("127.0.0.1", 0))
+    \\    ls.listen(1)
+    \\    a = socket.create_connection(ls.getsockname())
+    \\    b, _ = ls.accept()
+    \\    ls.close()
+    \\    return a, b
+    \\
+    \\def start():
+    \\    app, conn = pair()
+    \\    mac, up = pair()
+    \\    ns["dial_mac"] = lambda port: up
+    \\    slots = threading.BoundedSemaphore(1)
+    \\    slots.acquire()
+    \\    t = threading.Thread(target=ns["forward"], args=(conn, 11434, slots), daemon=True)
+    \\    t.start()
+    \\    for s in (app, mac):
+    \\        s.settimeout(3)
+    \\    return app, mac, slots, t
+    \\
+    \\def read_all(s):
+    \\    out = b""
+    \\    while True:
+    \\        chunk = s.recv(65536)
+    \\        if not chunk:
+    \\            return out
+    \\        out += chunk
+    \\
+    \\def ended(slots, t):
+    \\    t.join(3)
+    \\    return not t.is_alive() and slots.acquire(blocking=False)
+    \\
+    \\# The Mac ends the call (an idle limit, a refusal, a cut) while the guest keeps its socket open.
+    \\app, mac, slots, t = start()
+    \\app.sendall(b"GET /api/tags")
+    \\assert mac.recv(64) == b"GET /api/tags"
+    \\mac.sendall(b"reply")
+    \\mac.close()
+    \\assert read_all(app) == b"reply", "the guest did not read the reply and its end"
+    \\assert ended(slots, t), "a closed Mac side left the forwarder slot held"
+    \\print("mac-close-frees-slot")
+    \\app.close()
+    \\
+    \\# The guest shuts its write half after its request: the Mac reads the request whole, and the
+    \\# guest the whole reply.
+    \\app, mac, slots, t = start()
+    \\app.sendall(b"POST /api/chat")
+    \\app.shutdown(socket.SHUT_WR)
+    \\assert read_all(mac) == b"POST /api/chat", "the guest's half-close did not reach the Mac as the end of its request"
+    \\big = bytes(range(256)) * 8192
+    \\def reply():
+    \\    mac.sendall(big)
+    \\    mac.close()
+    \\sender = threading.Thread(target=reply, daemon=True)
+    \\sender.start()
+    \\assert read_all(app) == big, "the guest did not read the whole reply after its half-close"
+    \\sender.join(3)
+    \\assert ended(slots, t), "the forwarder slot was held after both sides ended"
+    \\print("guest-half-close-reads-reply")
+    \\app.close()
+;
+
+test "the forwarder frees its slot once the Mac closes, though the guest holds its socket open, and a guest's half-close still reads the whole reply" {
+    const fixture = @import("import/fixture_test.zig");
+    const script_at = std.mem.indexOf(u8, guest_setup_sh, "cat > /usr/local/sbin/ravine-mac-services <<'S'\n").?;
+    const body_at = script_at + "cat > /usr/local/sbin/ravine-mac-services <<'S'\n".len;
+    const script = guest_setup_sh[body_at .. std.mem.indexOfPos(u8, guest_setup_sh, body_at, "\nS\n").? + 1];
+    const r = try fixture.run(testing.allocator, &.{ "python3", "-I", "-c", forwarder_cases_py }, script, null);
+    defer testing.allocator.free(r.out);
+    if (r.code != 0) std.debug.print("forwarder cases exited {d}:\n{s}\n", .{ r.code, r.out });
+    try testing.expectEqual(@as(u8, 0), r.code);
+    try testing.expect(std.mem.indexOf(u8, r.out, "mac-close-frees-slot\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r.out, "guest-half-close-reads-reply\n") != null);
+}

@@ -58,7 +58,7 @@ enum RecordKindFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
         case .event, .control, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network: return .control
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved: return .control
         }
     }
 }

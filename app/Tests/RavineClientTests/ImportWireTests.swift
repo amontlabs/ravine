@@ -60,7 +60,7 @@ import Testing
     }
 
     @Test func theImportOperationKindDecodes() throws {
-        let row = try RavineJSON.decode(OperationRow.self, from: json(#"{"v":7,"id":4,"computer":2,"kind":"import_files"}"#))
+        let row = try RavineJSON.decode(OperationRow.self, from: json(#"{"v":8,"id":4,"computer":2,"kind":"import_files"}"#))
         #expect(row.kind == .importFiles)
     }
 

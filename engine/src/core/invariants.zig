@@ -102,6 +102,10 @@ pub const InvariantError = error{
     /// An import under way is of a computer the state does not hold, that does not run, or
     /// whose row does not name the import as what holds it (`ImportHoldsComputer`).
     ImportNotHeld,
+    /// A computer's services name one port twice, a port below 1024, or a grant whose id is 0
+    /// or past the computer's newest policy: a grant the computer was never given, as a fork
+    /// that took its source's would hold (`ForkNeverInheritsGrant`).
+    ServiceGrantWrong,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -237,6 +241,8 @@ const state_rules = [_]Rule{
     .{ .path = "operations.work.change_rules.change.computer", .rule = .live },
     .{ .path = "operations.work.answer_ask.computer", .rule = .live },
     .{ .path = "operations.work.apply_extension.change.computer", .rule = .live },
+    .{ .path = "operations.work.grant_service.change.computer", .rule = .live },
+    .{ .path = "operations.work.revoke_service.change.computer", .rule = .live },
     .{ .path = "failed_checkpoints", .rule = .issued },
     .{ .path = "secret_digests.id", .rule = .key },
     .{ .path = "computer_marks.id", .rule = .key },
@@ -512,7 +518,29 @@ fn checkComputers(computers: []const api.ComputerRow) InvariantError!void {
         }
         try hostsUnique(c.hosts.constSlice());
         try hostsUnique(c.read_hosts.constSlice());
+        try checkServices(c);
     }
+}
+
+/// A computer's services: each on a port a service may be granted on, no two on one port, and
+/// each grant's id the number of a policy of the computer, so no two share one and a computer
+/// with no policy asked, as a fork starts, holds none (`TypeOK`, `ForkNeverInheritsGrant`).
+fn checkServices(c: *const api.ComputerRow) InvariantError!void {
+    const grants = c.services.constSlice();
+    for (grants, 0..) |*g, i| {
+        if (g.port < 1024) return error.ServiceGrantWrong;
+        if (g.grant == 0 or g.grant > c.policy_epoch) return error.ServiceGrantWrong;
+        for (grants[0..i]) |*earlier| {
+            if (earlier.port == g.port or earlier.grant == g.grant) return error.ServiceGrantWrong;
+        }
+    }
+}
+
+fn serviceListed(c: *const api.ComputerRow, port: u16) bool {
+    for (c.services.constSlice()) |*g| {
+        if (g.port == port) return true;
+    }
+    return false;
 }
 
 fn checkSecrets(secrets: []const api.SecretRow) InvariantError!void {
@@ -572,6 +600,7 @@ fn held(c: *const api.ComputerRow, op: *const Operation) bool {
         .import_files => runs(c.state),
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => false,
         .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => false,
+        .grant_service, .revoke_service => false,
     };
 }
 
@@ -604,6 +633,7 @@ fn checkImports(state: *const State) InvariantError!void {
             .import_files => |*w| w.computer,
             .setup, .fork, .control, .restore, .create_checkpoint, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => continue,
             .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .apply_extension => continue,
+            .grant_service, .revoke_service => continue,
         };
         const index = state_mod.indexOf(&state.computers, computer) orelse return error.ImportNotHeld;
         const c = &state.computers.items[index];
@@ -636,8 +666,9 @@ fn checkHolds(state: *const State) InvariantError!void {
 fn widens(op: *const Operation) ?ids.ComputerId {
     return switch (op.work) {
         .allow_host, .read_host => |*w| w.change.computer,
+        .grant_service => |*w| w.change.computer,
         .set_mode => |w| if (w.narrowing) null else w.change.computer,
-        .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
+        .revoke_host, .unread_host, .revoke_service, .attach_secret, .detach_secret, .delete_secret => null,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => null,
         .change_rules => |*w| if (w.narrowing) null else w.change.computer,
         .apply_extension => |*w| if (w.narrowing) null else w.change.computer,
@@ -659,6 +690,7 @@ fn computersOf(touch: Touch) [2]?ids.ComputerId {
         .rules => |r| .{ r.computer, null },
         .answer => |a| .{ a.computer, null },
         .extension => |e| .{ e.computer, null },
+        .service => |e| .{ e.computer, null },
         .secret => .{ null, null },
     };
 }
@@ -674,7 +706,7 @@ fn attachmentRaces(other: Touch, secret: ids.SecretId, computer: ids.ComputerId,
         },
         .detach => |d| return d.secret == secret and d.computer == computer,
         .secret => |id| return id == secret,
-        .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
+        .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => return false,
     }
 }
 
@@ -684,15 +716,15 @@ fn races(a: Touch, b: Touch) bool {
     switch (a) {
         .host => |x| switch (b) {
             .host => |y| return x.computer == y.computer and x.host.eql(y.host),
-            .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
+            .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => return false,
         },
         .read => |x| switch (b) {
             .read => |y| return x.computer == y.computer and x.host.eql(y.host),
-            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
+            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => return false,
         },
         .network_mode => |x| switch (b) {
             .network_mode => |y| return x == y,
-            .computer, .fork, .host, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
+            .computer, .fork, .host, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => return false,
         },
         .attach => |x| return attachmentRaces(b, x.secret, x.computer, x.env_var),
         .detach => |x| return attachmentRaces(b, x.secret, x.computer, null),
@@ -700,29 +732,33 @@ fn races(a: Touch, b: Touch) bool {
             .secret => |y| return x == y,
             .attach => |y| return y.secret == x,
             .detach => |y| return y.secret == x,
-            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
+            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => return false,
         },
         .checkpoint_being_made => |x| switch (b) {
             .checkpoint_being_made => |y| return x.checkpoint == y.checkpoint,
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .restore, .link, .port, .rules, .answer, .extension => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .restore, .link, .port, .rules, .answer, .extension, .service => return false,
         },
         .port => |x| switch (b) {
             .port => |y| return x.port == y.port,
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .rules, .answer, .extension => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .rules, .answer, .extension, .service => return false,
         },
         .rules => |x| switch (b) {
             .rules => |y| return x.computer == y.computer and sameRuleTarget(x.edit, y.edit),
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .answer, .extension => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .answer, .extension, .service => return false,
         },
         .answer => |x| switch (b) {
             .answer => |y| return x.computer == y.computer and std.mem.eql(u8, x.fingerprint, y.fingerprint),
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .extension => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .extension, .service => return false,
         },
         // One extension's change at a time on each computer, and one install or enable at a
         // time of every computer: its parts are staged in one place.
         .extension => |x| switch (b) {
             .extension => |y| return x.computer == y.computer or (x.stages and y.stages),
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .service => return false,
+        },
+        .service => |x| switch (b) {
+            .service => |y| return x.computer == y.computer and x.port == y.port,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
         },
         .computer, .fork, .restore, .link => return false,
     }
@@ -798,7 +834,7 @@ fn checkOperations(state: *const State) InvariantError!void {
                         .host => |h| if (h.allows and h.computer == w.change.computer) {
                             allows += 1;
                         },
-                        .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => {},
+                        .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => {},
                     }
                 }
                 if (c.hosts.len + allows > limits.allowed_hosts_per_computer) return error.OperationCannotFinish;
@@ -815,7 +851,7 @@ fn checkOperations(state: *const State) InvariantError!void {
                         .read => |r| if (r.reads and r.computer == w.change.computer) {
                             reads += 1;
                         },
-                        .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => {},
+                        .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension, .service => {},
                     }
                 }
                 if (c.read_hosts.len + reads > limits.read_hosts_per_computer) return error.OperationCannotFinish;
@@ -859,6 +895,23 @@ fn checkOperations(state: *const State) InvariantError!void {
                 };
             },
             .apply_extension => |*w| try extensionChangeCanFinish(state, operations, w),
+            .grant_service => |*w| {
+                const c = try computerOf(state, w.change.computer);
+                if (serviceListed(c, w.change.port)) return error.OperationCannotFinish;
+                // Every service being granted has its room.
+                var grants: usize = 0;
+                for (operations) |*other| {
+                    switch (state_mod.touches(&other.work)) {
+                        .service => |g| if (g.grants and g.computer == w.change.computer) {
+                            grants += 1;
+                        },
+                        .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => {},
+                    }
+                }
+                if (c.services.len + grants > api.services_max) return error.OperationCannotFinish;
+            },
+            // A revoke is in force from its call on: the service is out of the row.
+            .revoke_service => |*w| if (serviceListed(try computerOf(state, w.change.computer), w.change.port)) return error.OperationCannotFinish,
             .setup, .control, .set_mode, .delete_secret, .create_checkpoint => {},
             .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
         }
@@ -894,6 +947,7 @@ fn checkPortStates(state: *const State) InvariantError!void {
                 },
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
                 .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                .grant_service, .revoke_service => {},
             }
         }
         const as_it_is = switch (p.state) {
@@ -923,6 +977,8 @@ fn checkEpochs(state: *const State) InvariantError!void {
             },
             .change_rules => |*w| .{ w.change.computer, w.epoch },
             .apply_extension => |*w| .{ w.change.computer, w.epoch },
+            .grant_service => |*w| .{ w.change.computer, w.epoch },
+            .revoke_service => |*w| .{ w.change.computer, w.epoch },
             // An answer carries the rule version it was given under: the one of the rule it
             // adds, or the computer's own when it adds none, which may be 0.
             .answer_ask => |*w| {
@@ -1026,7 +1082,7 @@ fn checkHolders(state: *const State) InvariantError!void {
         .attach_secret => |*w| if (!holdsNothing(state, w.change.computer) and !holderListed(state, w.change.secret, w.change.computer)) return error.HolderMissing,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
-        .change_rules, .answer_ask, .apply_extension, .import_files => {},
+        .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     };
 }
 
@@ -1143,7 +1199,7 @@ fn ruleAddHasRoom(state: *const State, operations: []const Operation, computer: 
             .host, .read_host => {},
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files, .grant_service, .revoke_service => {},
     };
     var count_here: usize = 0;
     for (state.rules.constSlice()) |*r| {
@@ -1325,7 +1381,7 @@ fn passed(result: InvariantError!void) bool {
         error.PortStateMismatch, error.RingDamaged, error.FromTheFuture, error.WentBackwards => return false,
         error.ParentCheckpointWrong, error.CheckpointUnusable => return false,
         error.EpochAhead, error.RunOutlived, error.DigestMismatch, error.MarkMismatch, error.HolderMissing => return false,
-        error.RuleNotUnique, error.AskLineWrong, error.ExtensionRowWrong, error.ImportNotHeld => return false,
+        error.RuleNotUnique, error.AskLineWrong, error.ExtensionRowWrong, error.ImportNotHeld, error.ServiceGrantWrong => return false,
     };
     return true;
 }
@@ -1346,7 +1402,7 @@ fn shownHeld(c: *const api.ComputerRow, kind: api.OperationKind) bool {
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return false,
         .open_link, .open_port, .close_port => return false,
         .change_rules, .answer_ask => return false,
-        .install_extension, .disable_extension, .enable_extension => return false,
+        .install_extension, .disable_extension, .enable_extension, .grant_service, .revoke_service => return false,
     };
     return c.state == during;
 }
@@ -1482,6 +1538,12 @@ pub const Planted = enum {
     extension_rule_of_a_disabled_extension,
     extension_change_without_its_parts,
     import_of_a_computer_not_running,
+    service_granted_twice,
+    grant_past_the_policy,
+    /// A fork being started holds a grant of its source's: it was never granted one.
+    fork_with_a_grant,
+    service_below_1024,
+    service_already_granted,
 };
 
 /// The failure each planted violation is caught as.
@@ -1522,6 +1584,8 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .extension_installed_twice, .extension_rule_of_a_disabled_extension => error.ExtensionRowWrong,
         .extension_change_without_its_parts => error.OperationCannotFinish,
         .import_of_a_computer_not_running => error.ImportNotHeld,
+        .service_granted_twice, .grant_past_the_policy, .fork_with_a_grant, .service_below_1024 => error.ServiceGrantWrong,
+        .service_already_granted => error.OperationCannotFinish,
     };
 }
 
@@ -1735,6 +1799,8 @@ pub fn fixture(state: *State) void {
         .tool = .{ .versioned_prefix = fixtureText(api.ToolKind, "delete_") },
         .extension = fixtureText(api.ExtensionId, "acme"),
     } });
+    // A service of your Mac granted to the base computer, by its policy 2.
+    state.computers.items[0].services.appendAssumeCapacity(.{ .port = 11434, .name = fixtureText(api.ServiceName, "ollama"), .grant = 2 });
     fixtureEvent(&state.ring, 1, 1);
     fixtureEvent(&state.ring, 2, 2);
 }
@@ -1896,6 +1962,26 @@ pub fn plant(state: *State, fault: Planted) void {
         },
         .extension_installed_twice => state.extensions.appendAssumeCapacity(state.extensions.items[0]),
         .extension_rule_of_a_disabled_extension => state.extensions.items[0].enabled = false,
+        .service_granted_twice => {
+            var again = computers[0].services.items[0];
+            again.grant = 3;
+            computers[0].services.appendAssumeCapacity(again);
+        },
+        .grant_past_the_policy => computers[0].services.items[0].grant = computers[0].policy_epoch + 1,
+        // The fork takes its source's grant, which no policy of its own made.
+        .fork_with_a_grant => computers[1].services.appendAssumeCapacity(computers[0].services.items[0]),
+        .service_below_1024 => computers[0].services.items[0].port = 80,
+        // A grant under way on the stopped computer of a port its row holds already.
+        .service_already_granted => {
+            computers[2].services.appendAssumeCapacity(.{ .port = 8080, .name = fixtureText(api.ServiceName, "web"), .grant = 1 });
+            state.operations.appendAssumeCapacity(.{
+                .id = ids.make(ids.OperationId, 5),
+                .effect = ids.make(ids.EffectId, 5),
+                .work = .{ .grant_service = .{ .change = .{ .computer = computers[2].id, .port = 8080, .name = fixtureText(api.ServiceName, "web") }, .epoch = computers[2].policy_epoch } },
+            });
+            state.next.operation = 6;
+            state.next.effect = 6;
+        },
         // An install under way on the stopped computer whose parts were never staged.
         .extension_change_without_its_parts => {
             state.operations.appendAssumeCapacity(.{

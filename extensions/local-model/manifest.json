@@ -1,0 +1,46 @@
+{
+  "v": 1,
+  "kind": "declarative",
+  "id": "local-model",
+  "name": "Local Model",
+  "about": "Models that run on your Mac, through Ollama or LM Studio: asks to reach their ports, allows only local models and denies cloud ones.",
+  "presets": {
+    "services": [
+      {"id": "ollama", "name": "Ollama", "port": 11434},
+      {"id": "lm-studio", "name": "LM Studio", "port": 1234}
+    ]
+  },
+  "rules": [
+    {"id": "allow-ollama-list-models", "when": {"service": 11434, "method": "GET", "path": "/api/tags"}, "action": "allow"},
+    {"id": "allow-ollama-version", "when": {"service": 11434, "method": "GET", "path": "/api/version"}, "action": "allow"},
+    {"id": "allow-ollama-openai-models", "when": {"service": 11434, "method": "GET", "path": "/v1/models"}, "action": "allow"},
+    {"id": "allow-ollama-chat-model", "when": {"service": 11434, "method": "POST", "path": "/api/chat", "field": {"key": "model", "equals": ["llama3.2", "llama3.1", "qwen3", "qwen2.5-coder", "gemma3", "mistral", "deepseek-r1", "gpt-oss"]}}, "action": "allow"},
+    {"id": "allow-ollama-chat-model-tag", "when": {"service": 11434, "method": "POST", "path": "/api/chat", "field": {"key": "model", "prefix": ["llama3.2:", "llama3.1:", "qwen3:", "qwen2.5-coder:", "gemma3:", "mistral:", "deepseek-r1:", "gpt-oss:"]}}, "action": "allow"},
+    {"id": "allow-ollama-generate-model", "when": {"service": 11434, "method": "POST", "path": "/api/generate", "field": {"key": "model", "equals": ["llama3.2", "llama3.1", "qwen3", "qwen2.5-coder", "gemma3", "mistral", "deepseek-r1", "gpt-oss"]}}, "action": "allow"},
+    {"id": "allow-ollama-generate-model-tag", "when": {"service": 11434, "method": "POST", "path": "/api/generate", "field": {"key": "model", "prefix": ["llama3.2:", "llama3.1:", "qwen3:", "qwen2.5-coder:", "gemma3:", "mistral:", "deepseek-r1:", "gpt-oss:"]}}, "action": "allow"},
+    {"id": "allow-ollama-show-model", "when": {"service": 11434, "method": "POST", "path": "/api/show", "field": {"key": "model", "equals": ["llama3.2", "llama3.1", "qwen3", "qwen2.5-coder", "gemma3", "mistral", "deepseek-r1", "gpt-oss"]}}, "action": "allow"},
+    {"id": "allow-ollama-show-model-tag", "when": {"service": 11434, "method": "POST", "path": "/api/show", "field": {"key": "model", "prefix": ["llama3.2:", "llama3.1:", "qwen3:", "qwen2.5-coder:", "gemma3:", "mistral:", "deepseek-r1:", "gpt-oss:"]}}, "action": "allow"},
+    {"id": "allow-ollama-openai-chat-model", "when": {"service": 11434, "method": "POST", "path": "/v1/chat/completions", "field": {"key": "model", "equals": ["llama3.2", "llama3.1", "qwen3", "qwen2.5-coder", "gemma3", "mistral", "deepseek-r1", "gpt-oss"]}}, "action": "allow"},
+    {"id": "allow-ollama-openai-chat-model-tag", "when": {"service": 11434, "method": "POST", "path": "/v1/chat/completions", "field": {"key": "model", "prefix": ["llama3.2:", "llama3.1:", "qwen3:", "qwen2.5-coder:", "gemma3:", "mistral:", "deepseek-r1:", "gpt-oss:"]}}, "action": "allow"},
+    {"id": "deny-ollama-pull", "when": {"service": 11434, "path": "/api/pull"}, "action": "deny"},
+    {"id": "deny-ollama-push", "when": {"service": 11434, "path": "/api/push"}, "action": "deny"},
+    {"id": "deny-ollama-delete", "when": {"service": 11434, "path": "/api/delete"}, "action": "deny"},
+    {"id": "deny-ollama-create", "when": {"service": 11434, "path": "/api/create"}, "action": "deny"},
+    {"id": "deny-ollama-copy", "when": {"service": 11434, "path": "/api/copy"}, "action": "deny"},
+    {"id": "deny-ollama-blobs", "when": {"service": 11434, "path": "/api/blobs/"}, "action": "deny"},
+    {"id": "deny-ollama-cloud-chat", "when": {"service": 11434, "method": "POST", "path": "/api/chat", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "deny-ollama-cloud-generate", "when": {"service": 11434, "method": "POST", "path": "/api/generate", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "deny-ollama-cloud-show", "when": {"service": 11434, "method": "POST", "path": "/api/show", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "deny-ollama-cloud-embed", "when": {"service": 11434, "method": "POST", "path": "/api/embed", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "deny-ollama-cloud-embeddings", "when": {"service": 11434, "method": "POST", "path": "/api/embeddings", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "deny-ollama-cloud-openai-chat", "when": {"service": 11434, "method": "POST", "path": "/v1/chat/completions", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "deny-ollama-cloud-openai-completions", "when": {"service": 11434, "method": "POST", "path": "/v1/completions", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "deny-ollama-cloud-openai-embeddings", "when": {"service": 11434, "method": "POST", "path": "/v1/embeddings", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "deny-ollama-cloud-openai-responses", "when": {"service": 11434, "method": "POST", "path": "/v1/responses", "field": {"key": "model", "suffix": ["-cloud", ":cloud", "-Cloud", ":Cloud", "-CLOUD", ":CLOUD"]}}, "action": "deny"},
+    {"id": "allow-lm-studio-models", "when": {"service": 1234, "method": "GET", "path": "/v1/models"}, "action": "allow"},
+    {"id": "allow-lm-studio-chat", "when": {"service": 1234, "method": "POST", "path": "/v1/chat/completions"}, "action": "allow"}
+  ],
+  "decoders": [],
+  "panels": [],
+  "tools": []
+}

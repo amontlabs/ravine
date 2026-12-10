@@ -79,7 +79,7 @@ enum RavineJSON {
     /// Every answer of this build's form carries `"v": 7`, the protocol's version. Record lines
     /// carry the record's own version instead (`RecordLine.formatVersion`), and the JSON text of
     /// an extensions or a panels read, which the engine writes as its own form, carries none.
-    static let version = 7
+    static let version = 8
 
     static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
@@ -159,7 +159,7 @@ enum RavineJSON {
         }
     }
 
-    /// `{"v":7,"rows":[...]}`.
+    /// `{"v":8,"rows":[...]}`.
     static func rows<Row: Decodable>(_ type: Row.Type, from data: Data) throws(RavineError) -> [Row] {
         try decode(Rows<Row>.self, from: data).rows
     }

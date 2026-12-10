@@ -172,7 +172,7 @@ pub const Catalog = struct {
             .fork_computer => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
-            .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+            .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
         return wanted;
     }
@@ -247,6 +247,8 @@ fn policyAnswered(state: *const core.State, in: *const core.input.Body) ?PolicyA
         .detach_secret => |w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .change_rules => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .apply_extension => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .grant_service => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .revoke_service => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .control => |w| switch (w.control) {
             .start => if (ok) .{ .computer = w.computer, .op = op.id, .epoch = w.policy_epoch, .whole = true, .ok = true } else null,
             .stop, .pause, .@"resume", .drop => null,
@@ -1161,7 +1163,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     else => false,
                 };
                 const is_policy = switch (effect.*) {
-                    .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .change_rules, .answer_ask, .apply_extension => true,
+                    .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .change_rules, .answer_ask, .apply_extension, .grant_service, .revoke_service => true,
                     else => false,
                 };
                 const is_bind = switch (effect.*) {
@@ -1425,7 +1427,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                         .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host => .invalid_input,
                         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => .invalid_input,
                         .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged => .invalid_input,
-                        .log_damaged, .driver_failed, .unknown_panel, .panel_refused => .invalid_input,
+                        .log_damaged, .driver_failed, .unknown_panel, .panel_refused, .invalid_port, .service_granted, .unknown_service, .once_only => .invalid_input,
                         .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => .invalid_input,
                     };
                     // Planted: the input is refused, and one byte of the state changes all the

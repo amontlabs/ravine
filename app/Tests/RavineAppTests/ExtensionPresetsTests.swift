@@ -17,11 +17,12 @@ import Testing
 
     @Test func everyShippedManifestIsReadWithItsPresets() throws {
         let catalog = try Self.catalog()
-        #expect(catalog.manifests.map(\.id) == ["anthropic", "github", "google", "npm", "openai", "pypi"])
+        #expect(catalog.manifests.map(\.id) == ["anthropic", "github", "google", "local-model", "npm", "openai", "pypi"])
         for manifest in catalog.manifests {
             #expect(manifest.v == 1 && manifest.kind == "declarative")
             #expect(manifest.tools.isEmpty)
-            #expect(manifest.presets.secrets.count == 1)
+            // The Local Model asks to reach ports of your Mac and holds no secret template.
+            #expect(manifest.presets.secrets.count == (manifest.id == "local-model" ? 0 : 1))
             #expect(Set(manifest.presets.read).isSubset(of: Set(manifest.presets.hosts)))
         }
         let anthropic = try #require(catalog.manifest(id: "anthropic"))
@@ -85,6 +86,41 @@ import Testing
         // The digest is the SHA-256 of the file, as the engine writes it.
         #expect(anthropic.digest.count == 64)
         #expect(anthropic.digest.allSatisfy { "0123456789abcdef".contains($0) })
+    }
+
+    /// The Local Model asks to reach two ports of your Mac, shows each as a line of its own, and
+    /// brings rules on them that name no host.
+    @Test func theLocalModelShowsTheServicesItAsksToReachAndTheRulesOnThem() throws {
+        let local = try #require(try Self.catalog().manifest(id: "local-model"))
+        #expect(local.presets.hosts.isEmpty && local.presets.read.isEmpty && local.presets.secrets.isEmpty)
+        #expect(local.presets.services == [
+            .init(id: "ollama", name: "Ollama", port: 11434),
+            .init(id: "lm-studio", name: "LM Studio", port: 1234),
+        ])
+        #expect(local.decoders.isEmpty && local.panels.isEmpty && local.tools.isEmpty)
+        #expect(local.rules.count == 28)
+        for rule in local.rules {
+            #expect(rule.when.host.isEmpty && rule.when.fact.isEmpty && rule.when.kind == nil)
+            #expect([11434, 1234].contains(rule.when.service ?? 0), "\(rule.id)")
+        }
+        let preview = ExtensionPresetCatalog.grantPreview(for: local)
+        #expect(!preview.needsComputer)
+        #expect(preview.lines.prefix(5) == [
+            "Local Model (local-model): data only, makes no computer",
+            "Hosts allowed: none",
+            "Hosts read: none",
+            "Asks to reach port 11434 on your Mac (Ollama)",
+            "Asks to reach port 1234 on your Mac (LM Studio)",
+        ])
+        #expect(preview.lines.contains("  allow allow-ollama-list-models: port 11434, method GET, path /api/tags"))
+        #expect(preview.lines.contains("  deny deny-ollama-pull: port 11434, path /api/pull"))
+        #expect(preview.lines.contains {
+            $0.hasPrefix("  allow allow-ollama-chat-model-tag: port 11434, method POST, path /api/chat, field model starts with \"llama3.2:\" or ")
+        })
+        #expect(preview.lines.contains {
+            $0.hasPrefix("  deny deny-ollama-cloud-chat: port 11434, method POST, path /api/chat, field model ends with \"-cloud\" or \":cloud\"")
+        })
+        #expect(preview.allowCount == 13 && preview.holdCount == 0 && preview.denyCount == 15)
     }
 
     static let acme = """
@@ -269,7 +305,7 @@ import Testing
         let corpus = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let base = Array(try #require(corpus["base"] as? String).utf8)
         let cases = try #require(corpus["cases"] as? [[String: Any]])
-        #expect(cases.count >= 100)
+        #expect(cases.count >= 190)
         for c in cases {
             let name = c["name"] as? String ?? ""
             let bytes = try Self.caseBytes(base: base, case: c)

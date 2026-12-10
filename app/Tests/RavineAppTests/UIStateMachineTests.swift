@@ -565,7 +565,7 @@ struct QuitPolicyTests {
                 "id": id, "name": name, "state": state, "network_mode": "closed",
                 "last_checkpoint": NSNull(), "parent_computer": NSNull(),
                 "parent_checkpoint": NSNull(), "op": NSNull(), "hosts": [] as [String], "read_hosts": [] as [String],
-                "ask_unlisted": false, "ask_revision": UInt64(0),
+                "ask_unlisted": false, "ask_revision": UInt64(0), "services": [Any](),
             ]
         }
         let ops: [[String: Any]] = (0..<opsCount).map { i in

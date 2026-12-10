@@ -38,6 +38,14 @@ struct FakeState: Hashable, Sendable {
         var readHosts: [String] = []
         var askUnlisted = false
         var askRevision: UInt64 = 0
+        /// The ports of the Mac the computer is granted, in the order granted.
+        var services: [Service] = []
+    }
+
+    struct Service: Hashable, Sendable {
+        var port: UInt16
+        var name: String
+        var grant: UInt64
     }
 
     struct Rule: Hashable, Sendable {
@@ -47,6 +55,11 @@ struct FakeState: Hashable, Sendable {
         var host: String
         /// The tools it matches; `none` for a rule on requests.
         var tool: ToolMatch = .none
+        /// The port of the Mac a rule of a service names; 0 for a rule on the network.
+        var service: UInt16 = 0
+        var method: String = ""
+        var path: String = ""
+        var field: FieldMatch? = nil
     }
 
     /// A line of a computer's open ask, as the core's `ask_lines` table holds it.
@@ -66,6 +79,8 @@ struct FakeState: Hashable, Sendable {
         /// rule holds the call for.
         var rule: String = ""
         var tool: String = ""
+        /// The port of the Mac a held call goes to; 0 for a request on the network.
+        var service: UInt16 = 0
     }
 
     struct Secret: Hashable, Sendable {
@@ -126,6 +141,8 @@ final class FakeEngine: @unchecked Sendable {
 
     // The engine's state. Guarded by `cond`.
     private(set) var generation: UInt64 = 1
+    /// The number of the last policy a grant of a service was made under.
+    var policyEpoch: UInt64 = 0
     var state: FakeState
     private(set) var up = true
     /// Every whole state of every history, by "history:seq": what the app may show.
@@ -916,6 +933,60 @@ final class FakeEngine: @unchecked Sendable {
         return RavineAcceptedResult(op: op, computer: c)
     }
 
+    /// As the core: a grant widens what the computer may reach, so it is in the row once the helper
+    /// confirms, with the id of the policy that made it; a port below 1024, a port granted already
+    /// and a ninth grant are refused.
+    func grantService(_ c: UInt64, _ port: UInt16, _ name: String) throws(RavineError) -> RavineAcceptedResult {
+        let row = try computer(c)
+        guard port >= 1024 else { throw .failed(.invalidPort, message: "") }
+        guard !row.services.contains(where: { $0.port == port }) else { throw .failed(.serviceGranted, message: "") }
+        guard row.services.count < 8 else { throw .failed(.tableFull, message: "") }
+        if wideningUnderWay(c) { throw .failed(.operationUnderWay, message: "") }
+        let op = start(.grantService, computer: c, holds: false, widening: true) { e, outcome in
+            guard outcome == .done, let i = e.index(c), !e.state.computers[i].services.contains(where: { $0.port == port }) else { return [] }
+            e.policyEpoch += 1
+            let grant = FakeState.Service(port: port, name: name, grant: e.policyEpoch)
+            e.state.computers[i].services.append(grant)
+            return [(.serviceGranted, ["computer": c, "grant": ["port": port, "name": name, "grant": grant.grant] as [String: Any]])]
+        }
+        return RavineAcceptedResult(op: op, computer: c)
+    }
+
+    /// As the core: a narrowing, in the row from the call on; the operation ends once the helper
+    /// has cut every call under the grant.
+    func revokeService(_ c: UInt64, _ port: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        let row = try computer(c)
+        guard row.services.contains(where: { $0.port == port }) else { throw .failed(.unknownService, message: "") }
+        if let i = index(c) { state.computers[i].services.removeAll { $0.port == port } }
+        let op = start(.revokeService, computer: c, holds: false, first: [(.serviceRevoked, ["computer": c, "port": port])]) { _, _ in [] }
+        return RavineAcceptedResult(op: op, computer: c)
+    }
+
+    /// A rule of the computer: an allow widens, so it is in force once the helper confirms.
+    func addRule(_ c: UInt64, _ rule: RavineClient.Rule) throws(RavineError) -> RavineAcceptedResult {
+        _ = try computer(c)
+        if state.rules.contains(where: { $0.computer == c && $0.id == rule.id }) { throw .failed(.ruleIdTaken, message: "") }
+        let row = FakeState.Rule(
+            computer: c, id: rule.id, action: rule.action, host: rule.host, tool: rule.tool, service: rule.service,
+            method: rule.method, path: rule.path, field: rule.field)
+        let widening = rule.action == .allow
+        if widening && wideningUnderWay(c) { throw .failed(.operationUnderWay, message: "") }
+        let op = start(.changeRules, computer: c, holds: false, widening: widening) { e, outcome in
+            guard outcome == .done else { return [] }
+            e.state.rules.append(row)
+            return [(.ruleAdded, Wire.rule(row))]
+        }
+        return RavineAcceptedResult(op: op, computer: c)
+    }
+
+    func removeRule(_ c: UInt64, _ id: String) throws(RavineError) -> RavineAcceptedResult {
+        _ = try computer(c)
+        guard state.rules.contains(where: { $0.computer == c && $0.id == id }) else { throw .failed(.invalidInput, message: "") }
+        state.rules.removeAll { $0.computer == c && $0.id == id }
+        let op = start(.changeRules, computer: c, holds: false, first: [(.ruleRemoved, ["computer": c, "id": id])]) { _, _ in [] }
+        return RavineAcceptedResult(op: op, computer: c)
+    }
+
     func revokeHost(_ c: UInt64, _ host: String) throws(RavineError) -> RavineAcceptedResult {
         let row = try computer(c)
         guard row.hosts.contains(host) else { return RavineAcceptedResult() }
@@ -1128,7 +1199,8 @@ final class FakeEngine: @unchecked Sendable {
     /// a copy of a request already held is counted on its line, a new one opens the next line.
     @discardableResult
     func holdRequest(
-        _ c: UInt64, host: String, method: String = "GET", path: String = "/", port: UInt16 = 0, rule: String = "", tool: String = ""
+        _ c: UInt64, host: String, method: String = "GET", path: String = "/", port: UInt16 = 0, rule: String = "", tool: String = "",
+        service: UInt16 = 0
     ) -> UInt32? {
         locked {
             guard let i = index(c) else { return nil }
@@ -1149,7 +1221,7 @@ final class FakeEngine: @unchecked Sendable {
             nextAskLine += 1
             state.askLines.append(.init(
                 computer: c, fingerprint: fingerprint, line: nextAskLine, host: host, port: port, method: method, path: path,
-                status: .held, answer: nil, copies: 1, revision: 0, rule: rule, tool: tool))
+                status: .held, answer: nil, copies: 1, revision: 0, rule: rule, tool: tool, service: service))
             input([askLineChanged(state.askLines.count - 1, computer: i)])
             return nextAskLine
         }
@@ -1185,6 +1257,8 @@ final class FakeEngine: @unchecked Sendable {
         guard state.askLines[at].status == .held || state.askLines[at].status == .notAnswered else {
             throw .failed(.invalidInput, message: "")
         }
+        // A held call to a service is answered once: never a rule.
+        if state.askLines[at].service != 0, action == .allowAndAdd || action == .alwaysDeny { throw .failed(.onceOnly, message: "") }
         // As the core: a line a rule holds is never allowed and added, since a hold beats an allow.
         if action == .allowAndAdd, !state.askLines[at].rule.isEmpty { throw .failed(.invalidInput, message: "") }
         var first: [(RavineEventKind, [String: Any])] = []
@@ -1562,8 +1636,18 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.unreadHost(computer, host) }
     }
-    func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult { try notHere() }
-    func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
+    func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.addRule(computer, rule) }
+    }
+    func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.removeRule(computer, id) }
+    }
+    func networkGrantService(computer: UInt64, port: UInt16, name: String) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.grantService(computer, port, name) }
+    }
+    func networkRevokeService(computer: UInt64, port: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.revokeService(computer, port) }
+    }
     func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.setAskUnlisted(computer, on) }
     }

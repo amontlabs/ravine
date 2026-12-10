@@ -2135,6 +2135,8 @@ extension OperationKind {
         case .disableExtension: "Disabling extension"
         case .enableExtension: "Enabling extension"
         case .importFiles: DesignCopy.Progress.importFiles
+        case .grantService: DesignCopy.Progress.grantService
+        case .revokeService: DesignCopy.Progress.revokeService
         }
     }
 }

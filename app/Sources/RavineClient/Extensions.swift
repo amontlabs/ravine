@@ -5,7 +5,7 @@ import Foundation
 // `ravine_panels_show` hand them out. Lists, inspections and panels are JSON text the engine writes
 // in a form of its own, with no `"v"` (`engine/src/loop/server.zig`,
 // `engine/src/loop/panels_read.zig`, `engine/src/panels/eval.zig`); an import's answer is the
-// protocol's own form, `{"v":7,"id":...,"digest":...}`.
+// protocol's own form, `{"v":8,"id":...,"digest":...}`.
 
 // ---------------------------------------------------------------------------------------------
 // Extensions
@@ -93,6 +93,25 @@ public struct ExtensionGrants: Hashable, Sendable, Decodable {
     public let panels: [String]
     /// Always empty: a data-only extension runs no program.
     public let tools: [String]
+    /// The ports of your Mac its presets name. Enabling it never grants one: the grant is a step
+    /// of its own that you confirm (`host-service-channel`). Absent for an extension of none.
+    public let services: [ExtensionServicePreset]?
+
+    /// The services its presets name, none when it names none.
+    public var servicePresets: [ExtensionServicePreset] { services ?? [] }
+}
+
+/// A port of your Mac an extension's preset names: `{"id":"ollama","name":"Ollama","port":11434}`.
+public struct ExtensionServicePreset: Hashable, Sendable, Decodable {
+    public let id: String
+    public let name: String
+    public let port: UInt16
+
+    public init(id: String, name: String, port: UInt16) {
+        self.id = id
+        self.name = name
+        self.port = port
+    }
 }
 
 /// A secret template: what the Add Secret form is filled with. It holds no value.
@@ -119,23 +138,35 @@ public struct ExtensionRuleGrants: Hashable, Sendable, Decodable {
 public struct ExtensionRuleGrant: Hashable, Sendable, Decodable {
     public let id: String
     public let action: RuleAction
+    /// The host it names; empty for a rule of a service.
     public let host: String
     public let fact: String
     /// `any`, `equals` or `versionedPrefix`: a manifest's rule never matches no tool.
     public let match: ToolMatch
     /// The question a hold asks; only a hold has one.
     public let ask: String?
+    /// The port of your Mac a rule of a service names; 0 for a rule on the network.
+    public let service: UInt16
+    public let method: String
+    public let path: String
+    public let field: FieldMatch?
 
-    private enum Keys: String, CodingKey { case id, action, host, fact, versionedPrefix, equals, ask }
+    private enum Keys: String, CodingKey {
+        case id, action, host, fact, versionedPrefix, equals, ask, service, method, path, field
+    }
 
     /// The engine names the kind under `versioned_prefix` or `equals`, and neither for `any`.
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         id = try c.decode(String.self, forKey: .id)
         action = try c.decode(RuleAction.self, forKey: .action)
-        host = try c.decode(String.self, forKey: .host)
-        fact = try c.decode(String.self, forKey: .fact)
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        fact = try c.decodeIfPresent(String.self, forKey: .fact) ?? ""
         ask = try c.decodeIfPresent(String.self, forKey: .ask)
+        service = try c.decodeIfPresent(UInt16.self, forKey: .service) ?? 0
+        method = try c.decodeIfPresent(String.self, forKey: .method) ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        field = try c.decodeIfPresent(FieldMatch.self, forKey: .field)
         let prefix = try c.decodeIfPresent(String.self, forKey: .versionedPrefix)
         let equals = try c.decodeIfPresent(String.self, forKey: .equals)
         switch (prefix, equals) {
@@ -213,14 +244,53 @@ public struct ExtensionPlan: Hashable, Sendable, Decodable {
     public let enabled: Bool
     public let hostsToAllow: [String]
     public let hostsToRead: [String]
+    /// The ports of your Mac it asks to reach: shown, never granted by enabling it.
+    public let servicesToReach: [ExtensionServicePreset]
     public let rulesToAdd: [PlannedRule]
     /// Rules of the computer whose ids the extension's rules take, with what each does now.
     public let rulesReplaced: [ReplacedRule]
 
+    private enum Keys: String, CodingKey {
+        case computer, installed, enabled, hostsToAllow, hostsToRead, servicesToReach, rulesToAdd, rulesReplaced
+    }
+
+    /// A plan from an engine that sends no `services_to_reach` asks for none.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        computer = try c.decode(UInt64.self, forKey: .computer)
+        installed = try c.decode(Bool.self, forKey: .installed)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        hostsToAllow = try c.decode([String].self, forKey: .hostsToAllow)
+        hostsToRead = try c.decode([String].self, forKey: .hostsToRead)
+        servicesToReach = try c.decodeIfPresent([ExtensionServicePreset].self, forKey: .servicesToReach) ?? []
+        rulesToAdd = try c.decode([PlannedRule].self, forKey: .rulesToAdd)
+        rulesReplaced = try c.decode([ReplacedRule].self, forKey: .rulesReplaced)
+    }
+
     public struct PlannedRule: Hashable, Sendable, Decodable {
         public let id: String
         public let action: RuleAction
+        /// The host it names; empty for a rule of a service.
         public let host: String
+        /// The port of your Mac a rule of a service names; 0 for a rule on the network.
+        public let service: UInt16
+
+        private enum Keys: String, CodingKey { case id, action, host, service }
+
+        public init(id: String, action: RuleAction, host: String, service: UInt16 = 0) {
+            self.id = id
+            self.action = action
+            self.host = host
+            self.service = service
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            id = try c.decode(String.self, forKey: .id)
+            action = try c.decode(RuleAction.self, forKey: .action)
+            host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+            service = try c.decodeIfPresent(UInt16.self, forKey: .service) ?? 0
+        }
     }
 
     public struct ReplacedRule: Hashable, Sendable, Decodable {
@@ -269,7 +339,7 @@ public struct ExtensionImportRefusal: Hashable, Sendable {
     }
 }
 
-/// An import's answer: `{"v":7,"id":...,"digest":...}`.
+/// An import's answer: `{"v":8,"id":...,"digest":...}`.
 struct ExtensionImported: Decodable {
     let id: String
     let digest: String

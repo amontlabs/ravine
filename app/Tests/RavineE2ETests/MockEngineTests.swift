@@ -50,6 +50,30 @@ extension RavineE2ETests {
             }
         }
 
+        /// A port of this Mac granted to a computer, a rule on it with a field and a reason, and
+        /// the revoke, through the real library and loop: each comes back in the state as the app
+        /// sent it, and a second grant of the port is refused.
+        @MainActor @Test func aServiceItsRuleAndItsRevoke() async throws {
+            try await E2EEnvironment.run(.mock) { env in
+                let main = try await env.setUp("e2e-service", mode: .closed)
+                try await env.act(.grantService(computer: main, port: 11434, name: "ollama"), "grant port 11434") {
+                    env.computer(main)?.services.map(\.port) == [11434]
+                }
+                #expect(env.computer(main)?.services.first?.name == "ollama")
+                let rule = Rule(
+                    id: "deny-cloud", action: .deny, host: "", method: "POST", path: "/api/chat",
+                    reason: "No model that runs in the cloud.", service: 11434,
+                    field: FieldMatch(key: "model", op: .suffix, values: ["-cloud", ":cloud"]))
+                try await env.act(.addServiceRule(computer: main, rule: rule), "add a rule on the service") {
+                    (try? env.projection.rules(of: main).contains(rule)) == true
+                }
+                try await env.actFails(.grantService(computer: main, port: 11434, name: "again"), with: .serviceGranted, "grant the port twice")
+                try await env.act(.revokeService(computer: main, port: 11434), "revoke port 11434") {
+                    env.computer(main)?.services.isEmpty == true
+                }
+            }
+        }
+
         /// One action under way per key, against the real loop: two submits of one computer in
         /// one turn start one call, one of another key starts its own, and each ends `done` once
         /// the state shown holds it. A secret's value is wiped once its call returned, and the
@@ -913,6 +937,12 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     }
     func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult {
         try inner.networkRemoveRule(computer: computer, id: id)
+    }
+    func networkGrantService(computer: UInt64, port: UInt16, name: String) throws(RavineError) -> RavineAcceptedResult {
+        try inner.networkGrantService(computer: computer, port: port, name: name)
+    }
+    func networkRevokeService(computer: UInt64, port: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try inner.networkRevokeService(computer: computer, port: port)
     }
     func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult {
         try inner.networkAskUnlisted(computer: computer, on: on)

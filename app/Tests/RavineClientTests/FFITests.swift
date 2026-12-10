@@ -53,6 +53,13 @@ import Testing
         ("ravine_network_read_host", { _ = try $0.networkReadHost(computer: 1, host: "pypi.org") }),
         ("ravine_network_unread_host", { _ = try $0.networkUnreadHost(computer: 1, host: "pypi.org") }),
         ("ravine_network_list_hosts", { _ = try $0.networkListHosts(computer: 1) }),
+        ("ravine_network_grant_service", { _ = try $0.networkGrantService(computer: 1, port: 11434, name: "ollama") }),
+        ("ravine_network_revoke_service", { _ = try $0.networkRevokeService(computer: 1, port: 11434) }),
+        ("ravine_network_add_service_rule", {
+            _ = try $0.networkAddRule(computer: 1, rule: Rule(
+                id: "deny-cloud", action: .deny, host: "", method: "POST", path: "/api/chat", reason: "No model in the cloud.",
+                service: 11434, field: FieldMatch(key: "model", op: .suffix, values: ["-cloud", ":cloud"])))
+        }),
         ("ravine_secrets_add", { _ = try $0.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: SecretBytes(copying: Array("v".utf8))) }),
         ("ravine_secrets_list", { _ = try $0.secretsList() }),
         ("ravine_secrets_attach", { _ = try $0.secretsAttach(secret: 1, computer: 1, envVar: "TOKEN") }),
@@ -137,7 +144,7 @@ import Testing
                     #expect(FFI.code { try call(client) } == .handleClosed, "\(name) on closed \(raw)")
                 }
             }
-            #expect(FFI.everyCall.count == 46)
+            #expect(FFI.everyCall.count == 49)
             FFI.stopClean()
         }
 

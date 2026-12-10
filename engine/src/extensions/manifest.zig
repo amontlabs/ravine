@@ -1,6 +1,7 @@
 //! The manifest of a data-only extension (`declarative-extensions-need-no-computer`): its
-//! presets (hosts, the hosts read by default and secret templates), its rules, its decoders and
-//! its panels, read from plain JSON and refused whole when any part of it is wrong.
+//! presets (hosts, the hosts read by default, secret templates and the services of your Mac it
+//! asks to reach), its rules, its decoders and its panels, read from plain JSON and refused whole
+//! when any part of it is wrong.
 //!
 //! The extensions Ravine ships use the same manifest as any other
 //! (`shipped-extensions-use-the-manifest`, `shipped-as-readable-files`). Reading one makes no
@@ -30,6 +31,19 @@ pub const limits = struct {
     pub const env_var_bytes = 63;
     pub const prefix_bytes = 32;
     pub const rules = 64;
+    /// The services of your Mac a manifest may name (`api.services_max`).
+    pub const services = 8;
+    /// The lowest port of your Mac a service may be on: below it, only a privileged program
+    /// listens (`core.input.service_port_min`).
+    pub const port_min = 1024;
+    pub const port_max = 65535;
+    /// The longest method and path prefix of a rule (`api.RuleMethod`, `api.RulePath`).
+    pub const method_bytes = 16;
+    pub const path_bytes = 256;
+    /// How many values a field match names, and the longest key or value
+    /// (`api.field_values_max`, `api.FieldKey`).
+    pub const field_values = 8;
+    pub const field_bytes = 64;
     pub const ask_bytes = 200;
     pub const fact_bytes = 64;
     pub const match_bytes = 128;
@@ -70,6 +84,10 @@ pub const Error = error{
     /// A host that is not a public DNS name: an address, a single label, a wildcard, upper case,
     /// or a name of a private or reserved zone.
     BadHost,
+    /// A port outside 1024 to 65535.
+    BadPort,
+    /// A rule on a service that the manifest does not name in `presets.services`.
+    ServiceNotListed,
     /// A host read by default, one a secret goes to, or one a rule applies to, that the manifest
     /// does not allow.
     HostNotListed,
@@ -115,8 +133,30 @@ pub const Match = union(enum) {
     equals: []const u8,
 };
 
+/// A service of your Mac an extension asks to reach: a port of `127.0.0.1` and the name it is
+/// shown by. Enabling the extension never grants it; the grant is a call of its own.
+pub const Service = struct {
+    id: []const u8,
+    name: []const u8,
+    port: u16,
+};
+
+/// How a field match compares a body's field with each of its values.
+pub const FieldOp = enum { equals, prefix, suffix };
+
+/// A top-level field of a request's JSON body a service rule matches (`api.FieldMatch`).
+pub const Field = struct {
+    key: []const u8,
+    op: FieldOp,
+    values: []const []const u8,
+};
+
 /// A rule an extension brings, shown before it is enabled. How it is enforced is the rules'
 /// own (`allow-hold-or-deny`); the manifest says only what it applies to and what it does.
+///
+/// A rule is on a host (`host` and `fact`, and `match` on the kind), or on a service of your Mac
+/// (`service`, which names a port of `presets.services`, and no host, fact or kind, with a
+/// `method`, a `path` prefix and a `field` of the body to narrow it).
 pub const Rule = struct {
     id: []const u8,
     host: []const u8,
@@ -127,6 +167,13 @@ pub const Rule = struct {
     ask: ?[]const u8,
     /// The SHA-256 of all of the above (`ruleDigest`): a changed rule is a new one.
     digest: [32]u8,
+    /// The port of the service the rule is on; 0 for a rule on a host.
+    service: u16 = 0,
+    /// Upper-case letters; empty when the rule names no method. Only on a service rule.
+    method: []const u8 = "",
+    /// A path prefix; empty when the rule names none. Only on a service rule.
+    path: []const u8 = "",
+    field: ?Field = null,
 };
 
 /// A secret template: what the Add Secret form is filled with. It holds no value.
@@ -165,6 +212,7 @@ pub const Manifest = struct {
     hosts: []const []const u8,
     read: []const []const u8,
     secrets: []const SecretTemplate,
+    services: []const Service,
     rules: []const Rule,
     decoders: []const []const u8,
     panels: []const Panel,
@@ -220,6 +268,10 @@ pub const Manifest = struct {
             try s.endObject();
         }
         try s.endArray();
+        try s.objectField("services");
+        try s.beginArray();
+        for (self.services) |svc| try writeServiceJson(&s, svc);
+        try s.endArray();
         try s.endObject();
         try s.objectField("rules");
         try s.beginArray();
@@ -228,6 +280,17 @@ pub const Manifest = struct {
             try s.objectField("id");
             try s.write(r.id);
             try s.objectField("when");
+            if (r.service != 0) {
+                try s.beginObject();
+                try writeServiceWhenFields(&s, r);
+                try s.endObject();
+                try s.objectField("action");
+                try s.write(@tagName(r.action));
+                try s.objectField("ask");
+                try s.write(r.ask);
+                try s.endObject();
+                continue;
+            }
             try s.beginObject();
             try s.objectField("host");
             try s.write(r.host);
@@ -295,6 +358,7 @@ pub const Manifest = struct {
             .hosts_to_allow = self.hosts,
             .hosts_to_read = self.read,
             .secret_templates = self.secrets,
+            .services = self.services,
             .rule_counts = counts,
             .rules = self.rules,
             .decoders = self.decoders,
@@ -319,6 +383,8 @@ pub const GrantSummary = struct {
     hosts_to_allow: []const []const u8,
     hosts_to_read: []const []const u8,
     secret_templates: []const SecretTemplate,
+    /// The services of your Mac the extension asks to reach. Enabling never grants one.
+    services: []const Service,
     rule_counts: RuleCounts,
     rules: []const Rule,
     decoders: []const []const u8,
@@ -344,6 +410,10 @@ pub const GrantSummary = struct {
         try s.write(self.hosts_to_allow);
         try s.objectField("hosts_to_read");
         try s.write(self.hosts_to_read);
+        try s.objectField("services");
+        try s.beginArray();
+        for (self.services) |svc| try writeServiceJson(&s, svc);
+        try s.endArray();
         try s.objectField("secret_templates");
         try s.beginArray();
         for (self.secret_templates) |t| {
@@ -377,6 +447,15 @@ pub const GrantSummary = struct {
             try s.write(r.id);
             try s.objectField("action");
             try s.write(@tagName(r.action));
+            if (r.service != 0) {
+                try writeServiceWhenFields(&s, r);
+                if (r.ask) |ask| {
+                    try s.objectField("ask");
+                    try s.write(ask);
+                }
+                try s.endObject();
+                continue;
+            }
             try s.objectField("host");
             try s.write(r.host);
             try s.objectField("fact");
@@ -416,6 +495,7 @@ pub const GrantSummary = struct {
         try w.print("{s} ({s}): data only, makes no computer\n", .{ self.name, self.id });
         try writeList(w, "Hosts allowed", self.hosts_to_allow);
         try writeList(w, "Hosts read", self.hosts_to_read);
+        for (self.services) |svc| try w.print("Asks to reach port {d} on your Mac ({s})\n", .{ svc.port, svc.name });
         if (self.secret_templates.len == 0) try w.writeAll("Secret templates: none\n");
         if (self.secret_templates.len > 0) try w.writeAll("Secret templates:\n");
         for (self.secret_templates) |t| {
@@ -428,6 +508,23 @@ pub const GrantSummary = struct {
         }
         try w.print("Rules: {d} allow, {d} hold, {d} deny\n", .{ self.rule_counts.allow, self.rule_counts.hold, self.rule_counts.deny });
         for (self.rules) |r| {
+            if (r.service != 0) {
+                try w.print("  {s} {s}: port {d}", .{ @tagName(r.action), r.id, r.service });
+                if (r.method.len > 0) try w.print(", method {s}", .{r.method});
+                if (r.path.len > 0) try w.print(", path {s}", .{r.path});
+                if (r.field) |f| {
+                    const word = switch (f.op) {
+                        .equals => "equals",
+                        .prefix => "starts with",
+                        .suffix => "ends with",
+                    };
+                    try w.print(", field {s} {s} ", .{ f.key, word });
+                    for (f.values, 0..) |v, i| try w.print("{s}\"{s}\"", .{ if (i == 0) "" else " or ", v });
+                }
+                if (r.ask) |ask| try w.print(", asks \"{s}\"", .{ask});
+                try w.writeAll("\n");
+                continue;
+            }
             try w.print("  {s} {s}: {s} on {s}", .{ @tagName(r.action), r.id, r.fact, r.host });
             switch (r.match) {
                 .any => {},
@@ -449,6 +546,39 @@ pub const GrantSummary = struct {
         try w.print("Digest: {s}\n", .{&digestHex(self.digest)});
     }
 };
+
+fn writeServiceJson(s: *std.json.Stringify, svc: Service) std.Io.Writer.Error!void {
+    try s.beginObject();
+    try s.objectField("id");
+    try s.write(svc.id);
+    try s.objectField("name");
+    try s.write(svc.name);
+    try s.objectField("port");
+    try s.write(svc.port);
+    try s.endObject();
+}
+
+/// The keys that say where a rule on a service applies: its port, and `null` for a method, path
+/// or field the rule leaves out.
+fn writeServiceWhenFields(s: *std.json.Stringify, r: Rule) std.Io.Writer.Error!void {
+    try s.objectField("service");
+    try s.write(r.service);
+    try s.objectField("method");
+    try s.write(if (r.method.len == 0) null else r.method);
+    try s.objectField("path");
+    try s.write(if (r.path.len == 0) null else r.path);
+    try s.objectField("field");
+    if (r.field) |f| {
+        try s.beginObject();
+        try s.objectField("key");
+        try s.write(f.key);
+        try s.objectField("op");
+        try s.write(@tagName(f.op));
+        try s.objectField("values");
+        try s.write(f.values);
+        try s.endObject();
+    } else try s.write(null);
+}
 
 /// A digest as the grants write it: 64 lower-case hex digits.
 pub fn digestHex(digest: [32]u8) [64]u8 {
@@ -584,16 +714,18 @@ pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagn
     var hosts: []const []const u8 = &.{};
     var read: []const []const u8 = &.{};
     var secrets: []const SecretTemplate = &.{};
+    var services: []const Service = &.{};
     if (top.get("presets")) |p| {
         const presets = try r.object(p, "presets");
         const mark = r.enter("presets.", .{});
-        try r.only(presets, &.{ "hosts", "read", "secrets" });
+        try r.only(presets, &.{ "hosts", "read", "secrets", "services" });
         hosts = try r.hostList(presets.get("hosts"), limits.hosts, "hosts", null);
         read = try r.hostList(presets.get("read"), limits.hosts, "read", hosts);
         secrets = try r.secretList(presets.get("secrets"), hosts);
+        services = try r.serviceList(presets.get("services"));
         r.leave(mark);
     }
-    const rules = try r.ruleList(top.get("rules"), hosts);
+    const rules = try r.ruleList(top.get("rules"), hosts, services);
     const decoders = try r.fileList(top.get("decoders"), limits.decoders, ".rvn", "decoders");
     const panels = try r.panelList(top.get("panels"));
     if (top.get("tools")) |t| {
@@ -614,6 +746,7 @@ pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagn
         .hosts = hosts,
         .read = read,
         .secrets = secrets,
+        .services = services,
         .rules = rules,
         .decoders = decoders,
         .panels = panels,
@@ -777,8 +910,9 @@ pub fn samePlace(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-/// The SHA-256 of what a rule does: its id, host, fact, match, action and question. A rule
-/// whose digest differs is another rule, even under the same id.
+/// The SHA-256 of what a rule does: its id, host, fact, match, action and question, and for a
+/// rule on a service its port, method, path and field. A rule whose digest differs is another
+/// rule, even under the same id.
 fn ruleDigest(r: Rule) [32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     const match_tag: []const u8, const match_text: []const u8 = switch (r.match) {
@@ -793,6 +927,37 @@ fn ruleDigest(r: Rule) [32]u8 {
         h.update(part);
     }
     h.update(if (r.ask == null) "\x00" else "\x01");
+    // What only a rule on a service has is hashed only when it is one, so that the digest of a
+    // rule on a host, which an installed computer holds, stays what it was.
+    if (r.service != 0) {
+        var port: [2]u8 = undefined;
+        std.mem.writeInt(u16, &port, r.service, .little);
+        h.update(&port);
+        for ([_][]const u8{ r.method, r.path }) |part| {
+            var len: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len, part.len, .little);
+            h.update(&len);
+            h.update(part);
+        }
+        if (r.field) |f| {
+            h.update("\x01");
+            for ([_][]const u8{ f.key, @tagName(f.op) }) |part| {
+                var len: [8]u8 = undefined;
+                std.mem.writeInt(u64, &len, part.len, .little);
+                h.update(&len);
+                h.update(part);
+            }
+            var count: [8]u8 = undefined;
+            std.mem.writeInt(u64, &count, f.values.len, .little);
+            h.update(&count);
+            for (f.values) |v| {
+                var len: [8]u8 = undefined;
+                std.mem.writeInt(u64, &len, v.len, .little);
+                h.update(&len);
+                h.update(v);
+            }
+        } else h.update("\x00");
+    }
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;
@@ -953,9 +1118,70 @@ const Reader = struct {
         return out;
     }
 
-    /// The rules, each on a host the manifest allows: a rule never reaches a host the grants
-    /// do not list.
-    fn ruleList(self: *Reader, v: ?std.json.Value, allowed: []const []const u8) Error![]const Rule {
+    /// A port: an integer of 1024 to 65535.
+    fn port(self: *const Reader, v: std.json.Value, comptime at: []const u8) Error!u16 {
+        const n = switch (v) {
+            .integer => |n| n,
+            else => return self.fail(error.WrongType, at, .{}),
+        };
+        if (n < limits.port_min or n > limits.port_max) return self.fail(error.BadPort, at, .{});
+        return @intCast(n);
+    }
+
+    /// The services of `presets.services`: an id, a name and a port each, none twice.
+    fn serviceList(self: *Reader, v: ?std.json.Value) Error![]const Service {
+        const items = try self.array(v orelse return &.{}, limits.services, "services");
+        const out = try self.a.alloc(Service, items.len);
+        for (items, out, 0..) |item, *o, i| {
+            const mark = self.enter("services[{d}].", .{i});
+            const s = try self.object(item, "");
+            try self.only(s, &.{ "id", "name", "port" });
+            const id = try self.ident(try self.need(s, "id"), "id");
+            const name = try self.text(try self.need(s, "name"), limits.name_bytes, "name");
+            const given = try self.port(try self.need(s, "port"), "port");
+            for (out[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier.id, id)) return self.fail(error.DuplicateEntry, "id", .{});
+                if (earlier.port == given) return self.fail(error.DuplicateEntry, "port", .{});
+            }
+            o.* = .{ .id = id, .name = name, .port = given };
+            self.leave(mark);
+        }
+        return out;
+    }
+
+    /// The `field` of a rule on a service: a key and one of `equals`, `prefix` and `suffix`, each
+    /// naming 1 to `limits.field_values` texts.
+    fn field(self: *Reader, v: std.json.Value) Error!Field {
+        const f = try self.object(v, "field");
+        const mark = self.enter("field.", .{});
+        try self.only(f, &.{ "key", "equals", "prefix", "suffix" });
+        const key = try self.string(try self.need(f, "key"), "key");
+        if (!validFieldText(key)) return self.fail(error.BadRule, "key", .{});
+        var found: ?Field = null;
+        inline for (.{ "equals", "prefix", "suffix" }) |name| {
+            if (f.get(name)) |list| {
+                // One comparison: a field named with two is as ambiguous as a key named twice.
+                if (found != null) return self.fail(error.BadRule, name, .{});
+                const items = try self.array(list, limits.field_values, name);
+                if (items.len == 0) return self.fail(error.BadRule, name, .{});
+                const values = try self.a.alloc([]const u8, items.len);
+                for (items, values, 0..) |item, *value, i| {
+                    const text_value = try self.itemString(item, name, i);
+                    if (!validFieldText(text_value)) return self.fail(error.BadRule, name ++ "[{d}]", .{i});
+                    if (listed(values[0..i], text_value)) return self.fail(error.DuplicateEntry, name ++ "[{d}]", .{i});
+                    value.* = try self.a.dupe(u8, text_value);
+                }
+                found = .{ .key = try self.a.dupe(u8, key), .op = @field(FieldOp, name), .values = values };
+            }
+        }
+        const out = found orelse return self.fail(error.MissingField, "equals", .{});
+        self.leave(mark);
+        return out;
+    }
+
+    /// The rules, each on a host the manifest allows or a service it names: a rule never reaches
+    /// a host the grants do not list, nor a port of your Mac they do not.
+    fn ruleList(self: *Reader, v: ?std.json.Value, allowed: []const []const u8, services: []const Service) Error![]const Rule {
         const items = try self.array(v orelse return &.{}, limits.rules, "rules");
         const out = try self.a.alloc(Rule, items.len);
         for (items, out, 0..) |item, *o, i| {
@@ -976,14 +1202,48 @@ const Reader = struct {
             if (holds != (ask != null)) return self.fail(error.BadAsk, "ask", .{});
             const when = try self.object(try self.need(r, "when"), "when");
             const when_mark = self.enter("when.", .{});
-            try self.only(when, &.{ "host", "fact", "kind" });
-            const host = try self.string(try self.need(when, "host"), "host");
-            if (!validHost(host)) return self.fail(error.BadHost, "host", .{});
-            if (!listed(allowed, host)) return self.fail(error.HostNotListed, "host", .{});
-            const fact = try self.string(try self.need(when, "fact"), "fact");
-            if (!validFact(fact)) return self.fail(error.BadRule, "fact", .{});
+            try self.only(when, &.{ "host", "fact", "kind", "service", "method", "path", "field" });
+            var host: []const u8 = "";
+            var fact: []const u8 = "";
+            var service: u16 = 0;
+            var method: []const u8 = "";
+            var path: []const u8 = "";
+            var field_match: ?Field = null;
+            if (when.get("service")) |sv| {
+                service = try self.port(sv, "service");
+                var named = false;
+                for (services) |svc| {
+                    if (svc.port == service) named = true;
+                }
+                if (!named) return self.fail(error.ServiceNotListed, "service", .{});
+                // A rule is on a host or on a service, never on both.
+                inline for (.{ "host", "fact", "kind" }) |key| {
+                    if (when.get(key) != null) return self.fail(error.BadRule, key, .{});
+                }
+                if (when.get("method")) |m| {
+                    const given = try self.string(m, "method");
+                    if (!validMethod(given)) return self.fail(error.BadRule, "method", .{});
+                    method = try self.a.dupe(u8, given);
+                }
+                if (when.get("path")) |pv| {
+                    const given = try self.string(pv, "path");
+                    if (!validPrefixPath(given)) return self.fail(error.BadRule, "path", .{});
+                    path = try self.a.dupe(u8, given);
+                }
+                if (when.get("field")) |fv| field_match = try self.field(fv);
+            } else {
+                host = try self.string(try self.need(when, "host"), "host");
+                if (!validHost(host)) return self.fail(error.BadHost, "host", .{});
+                if (!listed(allowed, host)) return self.fail(error.HostNotListed, "host", .{});
+                fact = try self.string(try self.need(when, "fact"), "fact");
+                if (!validFact(fact)) return self.fail(error.BadRule, "fact", .{});
+                // What narrows a call to a service means nothing on a host.
+                inline for (.{ "method", "path", "field" }) |key| {
+                    if (when.get(key) != null) return self.fail(error.BadRule, key, .{});
+                }
+            }
             var match: Match = .any;
-            if (when.get("kind")) |k| {
+            if (service == 0) if (when.get("kind")) |k| {
                 const kind = try self.object(k, "kind");
                 if (kind.count() != 1) return self.fail(error.BadRule, "kind", .{});
                 const kind_mark = self.enter("kind.", .{});
@@ -997,7 +1257,7 @@ const Reader = struct {
                 self.leave(kind_mark);
                 const copy = try self.a.dupe(u8, value);
                 match = if (std.mem.eql(u8, key, "equals")) .{ .equals = copy } else .{ .versioned_prefix = copy };
-            }
+            };
             self.leave(when_mark);
             o.* = .{
                 .id = id,
@@ -1007,6 +1267,10 @@ const Reader = struct {
                 .action = action,
                 .ask = ask,
                 .digest = undefined,
+                .service = service,
+                .method = method,
+                .path = path,
+                .field = field_match,
             };
             o.digest = ruleDigest(o.*);
             self.leave(mark);
@@ -1247,6 +1511,58 @@ fn validMatch(s: []const u8) bool {
     for (s) |c| {
         const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == ':' or c == '/';
         if (!ok) return false;
+    }
+    return true;
+}
+
+/// A rule's method: 1 to `limits.method_bytes` capital letters (`core.input.validMethod`).
+pub fn validMethod(s: []const u8) bool {
+    if (s.len == 0 or s.len > limits.method_bytes) return false;
+    for (s) |c| {
+        if (c < 'A' or c > 'Z') return false;
+    }
+    return true;
+}
+
+/// A key of a body or a value a field is compared with: 1 to `limits.field_bytes` visible ASCII
+/// bytes other than `"` and `\` (`core.input.validFieldText`).
+pub fn validFieldText(s: []const u8) bool {
+    if (s.len == 0 or s.len > limits.field_bytes) return false;
+    for (s) |c| {
+        if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
+    }
+    return true;
+}
+
+/// A rule's path prefix as the rules of a computer hold it (`core.input.validRulePath`, never
+/// empty here): it starts with a slash and reads the same to every host, with no path parameter,
+/// escaped slash or back slash, and no `.` or `..` segment, escaped or not.
+pub fn validPrefixPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > limits.path_bytes) return false;
+    // A request's path is visible ASCII, so a prefix of any other byte could never match one.
+    for (path) |c| {
+        if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
+    }
+    if (path[0] != '/' or std.mem.findScalar(u8, path, ';') != null) return false;
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, path, i, '%')) |at| : (i = at + 1) {
+        if (path.len - at < 3) continue;
+        const code = path[at + 1 .. at + 3];
+        if (std.ascii.eqlIgnoreCase(code, "2f") or std.ascii.eqlIgnoreCase(code, "5c")) return false;
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        var dots: usize = 0;
+        var j: usize = 0;
+        const only_dots = while (j < seg.len) {
+            if (seg[j] == '.') {
+                j += 1;
+            } else if (seg.len - j >= 3 and seg[j] == '%' and std.ascii.eqlIgnoreCase(seg[j + 1 .. j + 3], "2e")) {
+                j += 3;
+            } else break false;
+            dots += 1;
+        } else true;
+        if (only_dots and (dots == 1 or dots == 2)) return false;
     }
     return true;
 }

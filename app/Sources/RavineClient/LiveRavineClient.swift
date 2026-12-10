@@ -249,6 +249,16 @@ public final class LiveRavineClient: RavineClientProtocol {
     }
 
     public func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult {
+        if rule.isServiceRule {
+            // A rule of a service names no host and no tool: one that does is not sent with them lost.
+            guard rule.host.isEmpty, !rule.isToolRule else {
+                throw .failed(.invalidArgument, message: "a service rule names no host or tool")
+            }
+            return try networkAddServiceRule(computer: computer, rule: rule)
+        }
+        guard rule.field == nil else {
+            throw .failed(.invalidArgument, message: "only a service rule names a field")
+        }
         if rule.isToolRule {
             // A tool rule names no method and no path: one that does is not sent with them lost.
             guard rule.method.isEmpty, rule.path.isEmpty else {
@@ -262,6 +272,26 @@ public final class LiveRavineClient: RavineClientProtocol {
                 ravine_network_add_rule(h, computer, s[0], rule.action.rawCode, s[1], s[2], s[3], s[4], out)
             }
         }
+    }
+
+    private func networkAddServiceRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult {
+        let values = rule.field?.values ?? []
+        return try mutate { h, out in
+            withRavineStrs([rule.id, rule.method, rule.path, rule.reason, rule.field?.key ?? ""] + values) { s in
+                let rest = s.count > 5 ? UnsafeBufferPointer(rebasing: s[5...]) : UnsafeBufferPointer<RavineStr>(start: nil, count: 0)
+                return ravine_network_add_service_rule(
+                    h, computer, s[0], rule.action.rawCode, rule.service, s[1], s[2], s[4],
+                    rule.field?.op.rawCode ?? 0, rest.baseAddress, rest.count, s[3], out)
+            }
+        }
+    }
+
+    public func networkGrantService(computer: UInt64, port: UInt16, name: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withRavineStr(name) { ravine_network_grant_service(h, computer, port, $0, out) } }
+    }
+
+    public func networkRevokeService(computer: UInt64, port: UInt16) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { ravine_network_revoke_service($0, computer, port, $1) }
     }
 
     public func networkAddToolRule(

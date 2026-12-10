@@ -14,7 +14,8 @@
 //! 4. **Machine.** The kernel and its command line (` ravine.fork=<token>` when the folder holds a
 //!    fork's token, so a fork makes its own SSH host keys), the root disk with the write hook,
 //!    the report ring, the network link, vsock (SSH on 22, the `BROWSER` links on 2201, the
-//!    callbacks on 2202, the boundary's authority on 2203), hvc0 on a pty read into
+//!    callbacks on 2202, the boundary's authority on 2203, the services of your Mac on 2206 and
+//!    their ports on 2207), hvc0 on a pty read into
 //!    `console.log`, a balloon, a random number device and the stop device.
 //! 5. **Control.** `{data}/h/<hex16>.sock`, served to every connection at once (`serve.zig`).
 //!
@@ -457,6 +458,8 @@ pub const Runner = struct {
         var cb_buf: sys.PathBuf = undefined;
         var ca_buf: sys.PathBuf = undefined;
         var env_buf: sys.PathBuf = undefined;
+        var services_buf: sys.PathBuf = undefined;
+        var services_list_buf: sys.PathBuf = undefined;
         const ports = [_]krun.VsockPort{
             .{ .port = 22, .path = try r.pathIn(&ssh_buf, "ssh.sock"), .listen = true },
             // The guest connects out: libkrun connects to the helper's socket.
@@ -466,6 +469,10 @@ pub const Runner = struct {
             .{ .port = net_mod.ca_port, .path = try r.pathIn(&ca_buf, "ca.sock"), .listen = false },
             // The guest reads attached placeholder env vars (never real values): libkrun connects to env.sock (`B2`).
             .{ .port = net_mod.env_port, .path = try r.pathIn(&env_buf, "env.sock"), .listen = false },
+            // The guest calls the services of your Mac it is granted, and reads their ports:
+            // libkrun connects to the boundary's sockets (`host-service-channel`).
+            .{ .port = net_mod.services_port, .path = try r.pathIn(&services_buf, "services.sock"), .listen = false },
+            .{ .port = net_mod.services_list_port, .path = try r.pathIn(&services_list_buf, "services-list.sock"), .listen = false },
         };
         var console: krun.Console = .log;
         if (r.opts.pty) {
@@ -865,6 +872,7 @@ pub const Runner = struct {
             .copies = copies,
             .rule = fp.heldRule(),
             .tool = fp.heldTool(),
+            .service = fp.service,
         } });
     }
 

@@ -39,6 +39,18 @@ const rules = @import("rules.zig");
 
 pub const Key = [32]u8;
 
+/// The most fields of a held call to a service its fingerprint keeps.
+pub const fields_kept = 4;
+
+/// One field of a held call to a service: its key, and its one value when it read as one.
+pub const KeptField = struct {
+    key_buf: [rules.field_max]u8 = undefined,
+    key_len: u8 = 0,
+    value_buf: [rules.field_max]u8 = undefined,
+    value_len: u8 = 0,
+    one: bool = false,
+};
+
 /// The longest host, method and target an ask shows.
 pub const host_max = 253;
 pub const method_max = 16;
@@ -95,6 +107,14 @@ pub const Fingerprint = struct {
     tools_overflow: bool = false,
     /// Whether the tool rules decide it.
     tools_ruled: bool = false,
+    /// The port of the service of your Mac a held call goes to (`host-service-channel`); 0 for a
+    /// request on the network. A call to a service names no host.
+    service: u16 = 0,
+    /// What its body gave for the keys of the service's rules when it was held, which the rules
+    /// decide it by again while it waits. A key not kept is read as unclear. Kept in memory only:
+    /// after a restart every key is unclear, which never lets more through.
+    fields: [fields_kept]KeptField = undefined,
+    fields_len: u8 = 0,
     /// The tools whose kind holds a value of a secret of the computer: the answers log keeps
     /// each as a tool whose kind could not be read, so that no byte of the value is written down
     /// and, after a restart, only a deny matches it.
@@ -102,6 +122,39 @@ pub const Fingerprint = struct {
 
     pub fn host(f: *const Fingerprint) []const u8 {
         return f.host_buf[0..f.host_len];
+    }
+
+    /// Keeps what the body gave for each key of `facts` that fits, up to `fields_kept` of them.
+    pub fn keepFields(f: *Fingerprint, facts: []const rules.FieldFact) void {
+        f.fields_len = 0;
+        for (facts) |ff| {
+            if (f.fields_len == fields_kept) break;
+            if (ff.key.len > rules.field_max) continue;
+            const k = &f.fields[f.fields_len];
+            k.key_len = @intCast(ff.key.len);
+            @memcpy(k.key_buf[0..ff.key.len], ff.key);
+            switch (ff.read) {
+                .one => |v| {
+                    if (v.len > rules.field_max) continue;
+                    k.one = true;
+                    k.value_len = @intCast(v.len);
+                    @memcpy(k.value_buf[0..v.len], v);
+                },
+                .unclear => {
+                    k.one = false;
+                    k.value_len = 0;
+                },
+            }
+            f.fields_len += 1;
+        }
+    }
+
+    /// The fields kept, as the rules read them, in `buf`.
+    pub fn keptFields(f: *const Fingerprint, buf: *[fields_kept]rules.FieldFact) []const rules.FieldFact {
+        for (f.fields[0..f.fields_len], buf[0..f.fields_len]) |*k, *out| {
+            out.* = .{ .key = k.key_buf[0..k.key_len], .read = if (k.one) .{ .one = k.value_buf[0..k.value_len] } else .unclear };
+        }
+        return buf[0..f.fields_len];
     }
     /// The id of the rule that holds it; empty when asking on unlisted hosts does.
     pub fn heldRule(f: *const Fingerprint) []const u8 {
@@ -212,6 +265,27 @@ pub const Fingerprint = struct {
             const q = std.mem.findScalar(u8, target, '?') orelse target.len;
             f.setRulePath(target[0..q]);
             return .{ .h = h, .f = f };
+        }
+
+        /// A call to the service on `port` under grant `grant_id`, begun from its whole target:
+        /// the port, the grant, method, target and body make its key, and its ask names no host.
+        /// A yes kept for the next copy is a yes under that grant: a revoke and a new grant of
+        /// the port make another key, which no yes given before matches.
+        pub fn ofService(port_number: u16, grant_id: u64, method_name: []const u8, target: []const u8) Begun {
+            var b = of("", method_name, target);
+            var h = Sha256.init(.{});
+            part(&h, "service");
+            var p: [2]u8 = undefined;
+            std.mem.writeInt(u16, &p, port_number, .big);
+            h.update(&p);
+            var g: [8]u8 = undefined;
+            std.mem.writeInt(u64, &g, grant_id, .big);
+            h.update(&g);
+            part(&h, method_name);
+            part(&h, target);
+            b.h = h;
+            b.f.service = port_number;
+            return b;
         }
 
         pub fn finish(b: *Begun, body_sha: [32]u8) Fingerprint {
@@ -1067,7 +1141,9 @@ pub const Table = struct {
 
 /// The longest line of the log: a late yes with its request's host, method and rule path in hex.
 const line_max = 160 + fp_text_max;
-const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max) + tools_text_max;
+const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max) + tools_text_max + service_text_max;
+/// A call to a service's port as a line keeps it: ` S` and up to five digits.
+const service_text_max = 7;
 /// The tools of a model call as a line keeps them: ` T`, `!` when there were more, and each
 /// tool's runner and kind in hex, with a comma between two.
 const tools_text_max = 3 + model.tools_max * (2 + 2 * model.tool_kind_max);
@@ -1079,9 +1155,12 @@ const tools_text_max = 3 + model.tools_max * (2 + 2 * model.tool_kind_max);
 /// known.
 fn fpText(fp: ?Fingerprint, buf: *[fp_text_max]u8) []const u8 {
     const f = fp orelse return "";
-    const head = std.fmt.bufPrint(buf, " {s} x{x} x{x} {s}{x}", .{
+    const plain = std.fmt.bufPrint(buf, " {s} x{x} x{x} {s}{x}", .{
         if (f.read) "R" else "C", f.host(), f.method(), if (f.logged_cut) "-" else "x", f.logged_buf[0..f.logged_len],
     }) catch return "";
+    // A call to a service: ` S` and its port, so that its rules decide it after a restart.
+    const service = if (f.service == 0) "" else std.fmt.bufPrint(buf[plain.len..], " S{d}", .{f.service}) catch return "";
+    const head = buf[0 .. plain.len + service.len];
     if (!f.tools_ruled) return head;
     const tools = toolsText(&f, buf[head.len..]) catch return "";
     return buf[0 .. head.len + tools.len];
@@ -1151,8 +1230,14 @@ fn fpRead(key: Key, it: *std.mem.TokenIterator(u8, .scalar)) error{Bad}!?Fingerp
         var rule_buf: [rule_path_max]u8 = undefined;
         f.setRulePath(try hexField(rule, &rule_buf));
     }
-    // A line written before tools were kept has none: the tool rules do not decide it.
-    if (it.next()) |tools| try toolsRead(&f, tools);
+    // A line written before tools were kept has none: the tool rules do not decide it. One
+    // written before services has no port: it is a request on the network.
+    while (it.next()) |more| {
+        if (more.len > 0 and more[0] == 'S') {
+            f.service = std.fmt.parseInt(u16, more[1..], 10) catch return error.Bad;
+            if (f.service == 0) return error.Bad;
+        } else try toolsRead(&f, more);
+    }
     return f;
 }
 

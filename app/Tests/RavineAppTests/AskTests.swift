@@ -281,7 +281,7 @@ import Testing
             let row = Wire.decode(AskLineRow.self, [
                 "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": l.line, "host": l.host, "port": l.port,
                 "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status,
-                "answer": NSNull(), "copies": l.copies, "revision": 1, "rule": l.rule ?? "", "tool": l.tool ?? "",
+                "answer": NSNull(), "copies": l.copies, "revision": 1, "rule": l.rule ?? "", "tool": l.tool ?? "", "service": 0,
             ] as [String: Any])
             #expect(AskAnswers.offered(for: row).map(\.action.rawValue) == l.offers, "line \(l.line)")
             let scope = try #require(l.alwaysDenyScope)
@@ -386,7 +386,7 @@ import Testing
                 "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": l.line, "host": l.host, "port": l.port,
                 "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status,
                 "answer": NSNull(), "copies": l.copies, "revision": scenario.askRevision ?? 0,
-                "rule": "", "tool": "",
+                "rule": "", "tool": "", "service": 0,
             ] as [String: Any])
         }
         // A burst, a connection held whole, and a line that ended unanswered: each still waits.

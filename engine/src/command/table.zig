@@ -40,6 +40,8 @@ pub const Action = enum {
     network_ask_unlisted,
     network_answer_ask,
     network_dismiss_ask,
+    network_grant_service,
+    network_revoke_service,
     network_list_rules,
     network_list_asks,
     secrets_add,
@@ -364,7 +366,7 @@ pub const specs = [_]Spec{
         .refusals = &.{ .invalid_input, .disk_too_small, .table_full, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import },
     },
     .{ .action = .computers_list, .kind = "read", .about = "Lists the computers.", .shape = .rows, .empty = "No computer is set up." },
-    .{ .action = .computers_get, .kind = "read", .about = "Prints one computer.", .params = &.{computer}, .shape = .one, .refusals = &.{.unknown_computer} },
+    .{ .action = .computers_get, .kind = "read", .about = "Prints one computer, with the ports of your Mac it is granted.", .params = &.{computer}, .shape = .one, .refusals = &.{.unknown_computer} },
     .{ .action = .computers_start, .kind = "protective / control", .about = "Starts a computer.", .params = &.{computer}, .shape = .accepted, .refusals = &.{ .unknown_computer, .invalid_state, .operation_under_way } },
     .{ .action = .computers_stop, .kind = "protective / control", .about = "Stops a computer: every program running in it ends.", .params = &.{computer}, .shape = .accepted, .refusals = &.{ .unknown_computer, .invalid_state, .operation_under_way } },
     .{ .action = .computers_pause, .kind = "protective / control", .about = "Pauses a computer: its programs are frozen where they are until you resume it.", .params = &.{computer}, .shape = .accepted, .refusals = &.{ .unknown_computer, .invalid_state, .operation_under_way } },
@@ -426,7 +428,7 @@ pub const specs = [_]Spec{
     .{
         .action = .network_list_hosts,
         .kind = "read",
-        .about = "Lists the hosts a computer may reach, the hosts whose traffic Ravine reads, the hosts it reached, and the hosts it was denied.",
+        .about = "Lists the hosts a computer may reach, the hosts whose traffic Ravine reads, the hosts it reached, the hosts it was denied, and the ports of your Mac it is granted (network grant-service), each with its label and grant id.",
         .params = &.{computer},
         .shape = .one,
         .refusals = &.{.unknown_computer},
@@ -434,18 +436,25 @@ pub const specs = [_]Spec{
     .{
         .action = .network_add_rule,
         .kind = "granting (allow) / protective (hold, deny)",
-        .about = "Adds a rule to a computer: it allows a host, holds its requests for your answer, or denies them, in every network mode. A rule that holds or denies wins over one that allows; with --method or --path it names only the requests Ravine reads that match. With --tool it matches instead the tools a limited computer's model call to the host turns on that the provider runs: a call goes on only when such rules allow every one of its tools.",
+        .about = "Adds a rule to a computer: it allows a host, holds its requests for your answer, or denies them, in every network mode. A rule that holds or denies wins over one that allows; with --method or --path it names only the requests Ravine reads that match. With --tool it matches instead the tools a limited computer's model call to the host turns on that the provider runs: a call goes on only when such rules allow every one of its tools. With --service in place of the host, it decides the calls to a port of your Mac that the computer is granted (network grant-service), which no rule on a host decides. Then --field with --equals, --prefix or --suffix also matches one key of the call's JSON body, such as model: an allow rule matches only a body that shows that key as one text matching a value, and a hold or deny rule matches unless it does. An allow rule that names only --service lets every call to that port through, and prints a warning.",
         .params = &.{
             computer,
             textArg("id", api.RuleId.capacity, .any, "The rule's id: letters, digits, -, _ and ., not starting with ask-, which names the rules your answers to asks add."),
             arg("action", .{ .choice = words(api.RuleAction) }, "What the rule does."),
-            host("A host name, such as pypi.org."),
+            .{ .name = "host", .value = .{ .text = api.Host.capacity }, .flag = false, .required = false, .rule = .host, .about = "A host name, such as pypi.org." },
+            flag("service", .{ .number = .{ .min = 1, .max = std.math.maxInt(u16) } }, "A port of your Mac's loopback the computer is granted, from 1024, in place of the host."),
             flag("method", .{ .text = api.RuleMethod.capacity }, "Only requests of this method, in capital letters, such as POST."),
             flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/: no ;, escaped slash, or . or .. segment."),
+            flag("field", .{ .text = api.FieldKey.capacity }, "For a service: the top-level key of the JSON body to match, such as model. It needs one of --equals, --prefix and --suffix."),
+            list("equals", .{ .text = api.FieldValue.capacity }, false, api.field_values_max, "The field's whole value is this one, or another of those given."),
+            list("prefix", .{ .text = api.FieldValue.capacity }, false, api.field_values_max, "The field's value starts with this one, or another of those given, such as llama3:."),
+            list("suffix", .{ .text = api.FieldValue.capacity }, false, api.field_values_max, "The field's value ends with this one, or another of those given, such as -cloud."),
             flag("reason", .{ .text = api.RuleReason.capacity }, "Why: a refusal says it to the program."),
             flagOr("tool", .{ .choice = words(std.meta.Tag(api.ToolMatch)) }, "none", "The tools the provider runs it matches: any, those whose kind equals --tool-kind, or those whose kind starts with it, such as web_fetch_. none: it matches requests."),
             flag("tool_kind", .{ .text = api.ToolKind.capacity }, "The kind --tool equals or starts with, such as web_search_ or googleSearch."),
         },
+        .forms = &.{ &.{"host"}, &.{"service"} },
+        .exclusive = &.{ "equals", "prefix", "suffix" },
         .needs = &.{
             .{ .choice = "tool", .word = "equals", .needs = "tool_kind", .why = "It names the kind a tool equals" },
             .{ .choice = "tool", .word = "versioned_prefix", .needs = "tool_kind", .why = "It names the kind a tool starts with" },
@@ -472,7 +481,7 @@ pub const specs = [_]Spec{
     .{
         .action = .network_answer_ask,
         .kind = "granting (allow) / protective (deny)",
-        .about = "Answers a line of a computer's ask, as network list-asks prints it: allow_once lets that request through once, allow_and_add allows its host from now on (only on a line held because its host is not listed), deny refuses it, always_deny refuses its host from now on, or only the tool a tool rule held it for.",
+        .about = "Answers a line of a computer's ask, as network list-asks prints it: allow_once lets that request through once, allow_and_add allows its host from now on (only on a line held because its host is not listed), deny refuses it, always_deny refuses its host from now on, or only the tool a tool rule held it for. A line held for a call to a service of your Mac takes only allow_once and deny.",
         .params = &.{
             computer,
             textArg("fingerprint", 64, .any, "The line's fingerprint, 64 hex digits."),
@@ -481,7 +490,7 @@ pub const specs = [_]Spec{
             arg("revision", .{ .number = .{ .min = 0, .max = std.math.maxInt(u64) } }, "The ask's revision, as network list-asks printed it: a line that changed since is refused as expired."),
         },
         .shape = .accepted,
-        .refusals = &.{ .invalid_input, .unknown_computer, .expired, .operation_under_way, .table_full },
+        .refusals = &.{ .invalid_input, .unknown_computer, .expired, .once_only, .operation_under_way, .table_full },
     },
     .{
         .action = .network_dismiss_ask,
@@ -494,6 +503,29 @@ pub const specs = [_]Spec{
         },
         .shape = .accepted,
         .refusals = &.{ .invalid_input, .unknown_computer, .expired, .operation_under_way },
+    },
+    .{
+        .action = .network_grant_service,
+        .kind = "granting",
+        .about = "Lets a computer reach one port of your Mac's loopback, 127.0.0.1:<port>, through the boundary and under the computer's rules, in every network mode. Nothing else on the Mac is reachable. The name is a label you choose for what runs there, such as ollama. A fork is never granted what its source was.",
+        .params = &.{
+            computer,
+            arg("port", .{ .number = .{ .min = 1, .max = std.math.maxInt(u16) } }, "The port on your Mac, from 1024."),
+            .{ .name = "name", .value = .{ .text = api.ServiceName.capacity }, .flag = true, .required = true, .about = "A label: lowercase letters, digits and -, starting with a letter, such as ollama." },
+        },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_computer, .invalid_input, .invalid_port, .service_granted, .port_busy, .operation_under_way, .table_full },
+    },
+    .{
+        .action = .network_revoke_service,
+        .kind = "protective",
+        .about = "Takes a computer's channel to a port of your Mac away: every call on it is cut.",
+        .params = &.{
+            computer,
+            arg("port", .{ .number = .{ .min = 1, .max = std.math.maxInt(u16) } }, "The port on your Mac."),
+        },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_computer, .unknown_service, .operation_under_way, .table_full },
     },
     .{
         .action = .network_list_rules,
@@ -779,9 +811,9 @@ const digest_flag = flag("digest", .{ .text = 64 }, "The digest the grants showe
 /// The flags every command takes.
 pub const global_params = [_]Param{
     flag("data", .path, "The engine's data directory. Without it: $RAVINE_DATA, else ~/Library/Application Support/Ravine on a Mac, and $XDG_DATA_HOME/ravine or ~/.local/share/ravine on Linux."),
-    on("json", "Prints one JSON object per line, each with \"v\":7. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
+    on("json", "Prints one JSON object per line, each with \"v\":8. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
     on("help", "Prints how to use ravine, a group or an action. -h is the same."),
-    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":7,\"program\":\"ravine\",\"version\":...,\"protocol\":7}."),
+    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":8,\"program\":\"ravine\",\"version\":...,\"protocol\":8}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
 };
@@ -862,6 +894,7 @@ pub fn Line(comptime action: Action) type {
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => api.Accepted,
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => api.Accepted,
         .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => api.Accepted,
+        .network_grant_service, .network_revoke_service => api.Accepted,
         .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => api.Accepted,
         .checkpoints_create, .checkpoints_restore, .checkpoints_fork => api.Accepted,
         .links_approve, .links_deny, .ports_open, .ports_close => api.Accepted,

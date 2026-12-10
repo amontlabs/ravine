@@ -15,7 +15,7 @@ import Testing
     @Test func theExtensionListDecodes() throws {
         let list = try RavineJSON.decodeText(ExtensionList.self, from: fixture("extensions_list.json"))
         #expect(list.store == ExtensionStore(loaded: true, refused: nil))
-        #expect(list.extensions.map(\.id) == ["anthropic", "openai", "google", "github", "npm", "pypi"])
+        #expect(list.extensions.map(\.id) == ["anthropic", "openai", "google", "github", "npm", "pypi", "local-model"])
         #expect(list.extensions.allSatisfy { $0.origin == .shipped && $0.installations.isEmpty && $0.grants?.id == $0.id })
         let anthropic = try #require(list.extensions.first)
         #expect(anthropic.name == "Anthropic" && anthropic.digest == Self.anthropicDigest && anthropic.about != nil)

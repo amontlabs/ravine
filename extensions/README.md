@@ -12,6 +12,7 @@ can read each one before you enable it. None is enabled until you enable it.
 | `github` | `github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`, `raw.githubusercontent.com` | `api.github.com` | `GITHUB_TOKEN` |
 | `npm` | `registry.npmjs.org` | none | `NPM_TOKEN` |
 | `pypi` | `pypi.org`, `upload.pypi.org`, `files.pythonhosted.org` | none | `PYPI_TOKEN` |
+| `local-model` | none | none | none (it asks to reach port 11434 for Ollama and port 1234 for LM Studio on your Mac) |
 
 GitHub reads only its API by default: git and downloads from the other four hosts reach the
 computer without the boundary ending their encrypted connections. A secret is swapped in only on
@@ -19,6 +20,33 @@ a host that is read, so adding `GITHUB_TOKEN` for `github.com` also asks to read
 GitHub's template names no known beginning, since its tokens begin in several ways (`ghp_`,
 `github_pat_`, `ghs_`). PyPI's token goes to `pypi.org` and to `upload.pypi.org`, where
 `twine upload` sends packages.
+
+## The local model
+
+`local-model` is for a model that runs on your Mac, through Ollama (port 11434) or LM Studio
+(port 1234). It names no host and holds no secret. It asks to reach each port on your Mac, and it
+brings the rules that say what a computer may ask once you grant it one of them:
+
+- Ollama: allow `GET /api/tags`, `/api/version` and `/v1/models`; allow `POST /api/chat`,
+  `/api/generate`, `/api/show` and `/v1/chat/completions` only when the body's `model` is one of
+  `llama3.2`, `llama3.1`, `qwen3`, `qwen2.5-coder`, `gemma3`, `mistral`, `deepseek-r1` and
+  `gpt-oss`, alone or followed by `:` and a tag (`gemma3:27b`); deny `/api/pull`, `/api/push`,
+  `/api/delete`, `/api/create`, `/api/copy` and `/api/blobs/`; deny any call to an inference route
+  whose `model` ends with `-cloud` or `:cloud`, since a model of that name runs in the cloud;
+- LM Studio: allow `GET /v1/models` and `POST /v1/chat/completions`.
+
+A model name that is not listed is denied. You add your own, such as `phi4`, with a rule of your
+own on the same port, a `model` field and the name. A body that does not name its model once, as
+a string (not JSON, no `model`, `model` twice), is never read as naming a listed one. No rule
+rewrites a body to make a call pass.
+
+Enabling the extension adds these rules and shows each port on a line of its own:
+`Asks to reach port 11434 on your Mac (Ollama)`. It never grants a port: that is the separate call
+that lets one computer reach one port, and it is yours to make.
+
+A rule that names only the service lets every call through: the computer can ask the service to
+do anything it supports, including sending your data on, for example through a model that runs in
+the cloud.
 
 ## The model providers
 
@@ -69,8 +97,8 @@ reads the same manifests to fill its forms (`app/Sources/RavineAppCore/Extension
 Both read the cases of `engine/src/extensions/parity_corpus.json` and must refuse each one for the
 same reason, at the same place, or show every grant it brings in the same words, line for line.
 
-Built so far: reading and refusing manifests, the grants they show, importing, and the plan of
-what enabling would change, in the engine; compiling the shipped reading maps and showing the
+Built so far: reading and refusing manifests, the grants and services they show, importing, and the
+plan of what enabling would change, in the engine; compiling the shipped reading maps and showing the
 shipped panels over the record, in the engine's tests; reading the same manifests and filling the
 Add Host and Add Secret forms, in the app's model. Not built yet: a `ravine extensions` command,
 the app's screens for them, applying a plan to a computer, the boundary holding a request by an
@@ -129,10 +157,23 @@ decoders.
 | `presets.hosts` | the hosts enabling the extension allows; they fill the Add Host form |
 | `presets.read` | the hosts among them whose traffic is read by default |
 | `presets.secrets` | templates for the Add Secret form: a name, the variable, the hosts the secret goes to, where in a request it goes, and how every value begins. A template holds no value. Its `places` fill the form and are shown; the boundary does not yet limit a secret to the places of its template |
-| `rules` | rules that allow, hold or deny a request: `{"id", "when": {"host", "fact", "kind"}, "action", "ask"}`, on a host of `presets.hosts`. A rule that holds has an `ask`, the question the hold asks, and no other rule has one |
+| `presets.services` | the services of your Mac the extension asks to reach, at most 8: `{"id", "name", "port"}`, the id written as an extension's, the name as the other names, the port from 1024 to 65535 (`127.0.0.1` on your Mac), no id or port twice. Each is shown on a line of its own when you look at what enabling would change, and enabling never grants one |
+| `rules` | rules that allow, hold or deny a request: `{"id", "when", "action", "ask"}`. A rule is on a host of `presets.hosts`, with `when` `{"host", "fact", "kind"}`, or on a service of `presets.services`, with `when` `{"service", "method", "path", "field"}` and no `host`, `fact` or `kind`. A rule that holds has an `ask`, the question the hold asks, and no other rule has one |
 | `decoders` | file names of decoders beside the manifest, ending in `.rvn` |
 | `panels` | file names of panels beside the manifest, ending in `.json`, or panels written in place with an `id` and a `title` |
 | `tools` | empty: an extension of data only runs no program, so it uses no tool |
+
+A rule on a service names the port in `service` (one of `presets.services`) and, to narrow it,
+any of these, which a rule on a host does not take:
+
+| Key | Holds |
+|---|---|
+| `method` | a method, capital letters, such as `POST` |
+| `path` | a path prefix, starting with `/`, that reads the same to every host: no `.` or `..` segment, escaped or not, no `;`, no back slash and no escaped `/` or `\`, in visible ASCII |
+| `field` | `{"key", "equals" or "prefix" or "suffix": [...]}`: a top-level key of the request's JSON body, and one comparison with 1 to 8 values of 1 to 64 visible ASCII bytes that hold no `"` or `\`. An allow matches only when the body names the key once, as one string, and the string compares true with one of the values. A hold or a deny matches unless it does |
+
+A rule that names only its `service` has no `method`, `path` or `field`, so it matches every call
+to the service.
 
 A rule written in a manifest:
 
@@ -166,6 +207,12 @@ the same place. Ravine refuses a manifest that:
   a wildcard, a port, upper case, or a name under `localhost`, `local`, `internal`, `lan`,
   `home.arpa` or another private or reserved zone;
 - reads a host, sends a secret to a host, or sets a rule on a host, that it does not allow;
+- sets a rule on a service that `presets.services` does not name, gives a port outside 1024 to
+  65535 or one that is not an integer, gives a rule a `service` and a `host`, `fact` or `kind`, or
+  gives a rule on a host a `method`, `path` or `field`;
+- writes a method that is not capital letters, a path that does not read the same to every host,
+  or a `field` that has no key, names no comparison or two, or has no value, more than 8, a value
+  twice or one that is empty, over 64 bytes or not visible ASCII;
 - names a variable outside `A-Z`, `0-9` and `_`, or one programs read to find, load or start
   code, to know the user, or to choose their proxy or certificates, such as `PATH`,
   `NODE_OPTIONS`, `HTTPS_PROXY` or one beginning with `LD_` or `DYLD_`;
@@ -174,8 +221,8 @@ the same place. Ravine refuses a manifest that:
   `query:<name>`, `cookie:<name>`, `basic-password` or `path-segment`;
 - gives a rule an action other than `allow`, `hold` or `deny`, or an `ask` where it does not hold;
 - points a decoder or panel at anything but a plain file name beside it, so neither `..` nor `/`;
-- goes over a limit: 32 hosts, 8 secret templates, 64 rules, 16 decoders, 16 panels, a panel
-  nesting 8 levels deep, the manifest 12 levels deep, or 4096 values;
+- goes over a limit: 32 hosts, 8 secret templates, 8 services, 64 rules, 16 decoders, 16 panels,
+  8 values of a field, a panel nesting 8 levels deep, the manifest 12 levels deep, or 4096 values;
 - takes the id of an extension Ravine ships.
 
 ## Importing and enabling
@@ -189,7 +236,9 @@ undone and refused (or, if it cannot be undone either, kept, and the failure is 
 whose file is gone removes the extension even then.
 
 Enabling it on a computer first shows what that computer could then do that it cannot do now:
-the hosts it does not allow or read yet, and the rules it does not have. A rule whose id the
+the hosts it does not allow or read yet, the rules it does not have, and each service of your Mac
+it asks to reach that the computer cannot reach yet. A service is only shown: enabling installs
+rules and never grants a port. A rule whose id the
 computer has from an earlier version of the extension, but which says something else, is a new
 rule and replaces the old one. When the extension grants nothing new, it is enabled in one step
 with nothing to show: a rule that holds or denies takes away rather than grants, but replacing a

@@ -1,1 +1,1 @@
-{"v":7,"events":[{"seq":11,"ends_input":true,"event":{"kind":"operation_started","data":{"op":2,"computer":null,"kind":"delete_secret","holds_computer":false}}}]}
+{"v":8,"events":[{"seq":11,"ends_input":true,"event":{"kind":"operation_started","data":{"op":2,"computer":null,"kind":"delete_secret","holds_computer":false}}}]}

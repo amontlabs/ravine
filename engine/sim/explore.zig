@@ -51,6 +51,8 @@ const import_spec: api.ImportSpec = .{
 };
 /// The id of the one rule the search adds.
 const rule_id = "r1";
+/// The port of your Mac the search grants.
+const service_port: u16 = 11434;
 /// The fingerprint of the one request the search holds.
 const held_fingerprint: [32]u8 = @splat(7);
 
@@ -188,7 +190,7 @@ const Canon = struct {
                 .restore => |w| c.name(w.checkpoint),
                 .create_checkpoint => |*w| c.name(w.checkpoint),
                 .setup, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-                .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
             }
         }
         for (state.failed_checkpoints.constSlice()) |id| c.name(id);
@@ -289,7 +291,7 @@ const Canon = struct {
                     // The search gives every new computer and secret a name no other has, and
                     // one label, one URL and one import to all: none tells two states apart.
                     .computer_name, .secret_name, .label, .url, .path, .guest_path => {},
-                    .host, .env_var, .rule_id, .rule_method, .rule_path, .rule_reason, .tool_kind, .extension_id => {
+                    .host, .env_var, .rule_id, .rule_method, .rule_path, .rule_reason, .tool_kind, .extension_id, .service_name, .field_key, .field_value => {
                         c.place(v.len);
                         c.put(v.slice());
                     },
@@ -650,7 +652,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 }
             },
             .set_mode, .delete_secret, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .open_link => {},
-            .change_rules, .apply_extension, .import_files => {},
+            .change_rules, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
     }
     if (laws.carriedOut(t)) |r| {
@@ -667,7 +669,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                             .import_files => |*w| if (w.computer == a.computer) met(races, .drop_refused_while_importing),
                             .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
                             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => {},
-                            .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
+                            .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .grant_service, .revoke_service => {},
                         }
                     }
                 }
@@ -706,7 +708,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 if (laws.refusedWith(reply, &.{.expired})) met(races, .answer_on_an_older_ask_refused);
                 break :blk null;
             },
-            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => null,
+            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => null,
         };
         if (asked) |checkpoint| {
             if (laws.refusedWith(reply, &.{.unknown_checkpoint})) {
@@ -717,7 +719,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                     switch (op.work) {
                         .create_checkpoint => |*w| if (w.checkpoint == checkpoint) met(races, .checkpoint_being_made_refused),
                         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                     }
                 }
             }
@@ -1333,6 +1335,18 @@ const Moves = struct {
                 const c = &state.computers.items[0];
                 try m.call(.host, .{ .network_ask_unlisted = .{ .computer = c.id, .on = !c.ask_unlisted } });
             },
+            // A grant of the search's port to each computer, and one of a port below 1024 to the
+            // first.
+            .network_grant_service => {
+                for (state.computers.constSlice()) |*c| {
+                    try m.call(.host, .{ .network_grant_service = .{ .computer = c.id, .port = service_port, .name = text(api.ServiceName, "ollama") } });
+                }
+                if (state.computers.len > 0) try m.call(.host, .{ .network_grant_service = .{ .computer = state.computers.items[0].id, .port = 80, .name = text(api.ServiceName, "ollama") } });
+            },
+            // A revoke of the search's port of each computer, granted or not.
+            .network_revoke_service => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .network_revoke_service = .{ .computer = c.id, .port = service_port } });
+            },
             // Each answer to each line open, on the ask as it is now; and one on the ask before it.
             .network_answer_ask => for (state.ask_lines.constSlice()) |*l| {
                 const revision = if (laws.rowOf(&state.computers, l.computer)) |c| c.ask_revision else 0;
@@ -1465,7 +1479,7 @@ fn mayExist(state: *const State, checkpoint: u64) bool {
         switch (op.work) {
             .create_checkpoint => |*w| if (ids.raw(w.checkpoint) == checkpoint) return false,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
     }
     return true;
@@ -1493,7 +1507,7 @@ fn checkpointsFor(state: *const State, computer: *const api.ComputerRow) api.Lis
         switch (op.work) {
             .create_checkpoint => |*w| refused = ids.raw(w.checkpoint),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
     }
     if (state.failed_checkpoints.len > 0) refused = ids.raw(state.failed_checkpoints.items[0]);

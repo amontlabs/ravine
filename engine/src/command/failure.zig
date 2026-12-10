@@ -112,6 +112,7 @@ pub fn exitOfCode(code: api.ErrorCode) Exit {
         .extension_installed, .extension_not_installed, .rule_id_taken => .refused,
         .unknown_panel, .panel_refused => .refused,
         .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => .refused,
+        .invalid_port, .service_granted, .unknown_service, .once_only => .refused,
     };
 }
 
@@ -183,6 +184,10 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .source_changed => "A file changed on your Mac while it was copied: nothing was placed. Import again.",
         .guest_disk_full => "The computer's disk has too little room for the copy: nothing was placed.",
         .nothing_to_import => "What you named is left out by the import's filters itself, an env file or Git-ignored: there is nothing to copy.",
+        .invalid_port => "A service is on a port from 1024 to 65535: below 1024 only a program with special rights listens, and no computer is given a channel to one.",
+        .service_granted => "This computer already has a channel to that port: revoke it first to grant it again, under another label for instance.",
+        .unknown_service => "This computer has no channel to that port.",
+        .once_only => "A call held for a service of your Mac is answered for that call alone: allow it once, or deny it. To allow or deny more, add a rule.",
     };
 }
 
