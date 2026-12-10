@@ -586,6 +586,167 @@ pub fn writeResync(w: *Writer, history: api.HistoryId, seq: api.EventSeq) Error!
 }
 
 // ---------------------------------------------------------------------------------------------
+// Files imported from your Mac
+// ---------------------------------------------------------------------------------------------
+
+/// A count with its thousands separated by commas: `1,204`.
+pub fn writeCount(w: *Writer, n: u64) Error!void {
+    var digits: [20]u8 = undefined;
+    const text = std.fmt.bufPrint(&digits, "{d}", .{n}) catch |err| switch (err) {
+        // Twenty digits hold every u64.
+        error.NoSpaceLeft => return w.print("{d}", .{n}),
+    };
+    for (text, 0..) |c, i| {
+        if (i > 0 and (text.len - i) % 3 == 0) try w.writeByte(',');
+        try w.writeByte(c);
+    }
+}
+
+/// A size in decimal units, one decimal past bytes: `512 bytes`, `38.2 MB`.
+pub fn writeSize(w: *Writer, bytes: u64) Error!void {
+    const units = [_][]const u8{ "kB", "MB", "GB", "TB", "PB", "EB" };
+    if (bytes < 1000) return w.print("{d} {s}", .{ bytes, if (bytes == 1) "byte" else "bytes" });
+    var tenths: u64 = bytes / 100;
+    var unit: usize = 0;
+    while (tenths >= 10_000 and unit + 1 < units.len) : (unit += 1) tenths /= 1000;
+    try w.print("{d}.{d} {s}", .{ tenths / 10, tenths % 10, units[unit] });
+}
+
+/// `n` and the word for one, or for several.
+fn writeCounted(w: *Writer, n: u64, one: []const u8, several: []const u8) Error!void {
+    try writeCount(w, n);
+    try w.print(" {s}", .{if (n == 1) one else several});
+}
+
+/// Where an import lands in the computer, as a path in its home: `~/app`.
+fn writeDest(w: *Writer, spec: *const api.ImportSpec) Error!void {
+    try w.writeAll("~/");
+    try writeEscaped(w, spec.dest.slice());
+}
+
+/// Writes `items`, each with its count, between commas and `last` before the last, those counted
+/// none left out.
+const Counted = struct { n: u64, one: []const u8, several: []const u8 };
+
+fn writeList(w: *Writer, items: []const Counted, comptime last: []const u8) Error!usize {
+    var given: usize = 0;
+    for (items) |item| given += @intFromBool(item.n > 0);
+    var said: usize = 0;
+    for (items) |item| {
+        if (item.n == 0) continue;
+        if (said > 0) try w.writeAll(if (said + 1 == given) last else ", ");
+        try writeCounted(w, item.n, item.one, item.several);
+        said += 1;
+    }
+    return said;
+}
+
+/// What an import that ended done sent and left behind, as your Mac counted it, and where the
+/// computer reports the copy in place.
+pub fn writeImported(w: *Writer, line: *const api.FilesImported) Error!void {
+    const sum = line.summary orelse {
+        try w.writeAll("The computer reports the copy in place at ");
+        try writeDest(w, &line.spec);
+        return w.writeAll(".\n");
+    };
+    try w.writeAll("Your Mac sent ");
+    var said = try writeList(w, &[_]Counted{
+        .{ .n = sum.files, .one = "file", .several = "files" },
+        .{ .n = sum.dirs, .one = "folder", .several = "folders" },
+        .{ .n = sum.links, .one = "link", .several = "links" },
+    }, " and ");
+    if (said == 0) try w.writeAll("nothing");
+    try w.writeAll(" (");
+    try writeSize(w, sum.bytes);
+    try w.writeAll("). The computer reports them in place at ");
+    try writeDest(w, &line.spec);
+    try w.writeAll(".\n");
+    // What the filters kept on your Mac, each kind once.
+    const kept = [_]Counted{
+        .{ .n = sum.skipped_env, .one = "env file", .several = "env files" },
+        .{ .n = sum.skipped_ignored, .one = "Git-ignored", .several = "Git-ignored" },
+        .{ .n = sum.skipped_links_outside, .one = "link to outside the folder", .several = "links to outside the folder" },
+        .{ .n = sum.skipped_special, .one = "special file", .several = "special files" },
+        .{ .n = sum.skipped_unreadable, .one = "unreadable", .several = "unreadable" },
+    };
+    var any = false;
+    for (kept) |k| any = any or k.n > 0;
+    if (any) {
+        try w.writeAll("Left on your Mac: ");
+        said = try writeList(w, &kept, ", ");
+        try w.writeAll(".\n");
+    }
+    // A folder may hold a repository, whose history comes with it.
+    if (sum.dirs > 0) try w.writeAll("Git history (.git), where there is one, is copied whole.\n");
+    if (sum.credentials_removed > 0) {
+        try writeCounted(w, sum.credentials_removed, "credential was", "credentials were");
+        try w.writeAll(" taken out of the copied Git config.\n");
+    }
+    if (sum.remotes_rewritten > 0) {
+        try writeCounted(w, sum.remotes_rewritten, "SSH Git remote was", "SSH Git remotes were");
+        try w.writeAll(" rewritten to HTTPS in the copy.\n");
+    }
+    if (sum.ssh_remotes > sum.remotes_rewritten) {
+        const n = sum.ssh_remotes - sum.remotes_rewritten;
+        try writeCounted(w, n, "Git remote uses", "Git remotes use");
+        try w.print(" SSH; the computer has no key for {s}. Import again with --https-remotes, or run git remote set-url inside.\n", .{if (n == 1) "it" else "them"});
+    }
+    if (sum.attempts > 1) try w.print("Your Mac sent the copy {d} times: an earlier try was cut.\n", .{sum.attempts});
+}
+
+/// Why an import, or a copy-in, placed nothing, naming the place: one sentence.
+pub fn writeImportFailed(w: *Writer, line: *const api.FilesImported) Error!void {
+    const code = switch (line.outcome) {
+        .failed => |code| code,
+        .done => return writeImported(w, line),
+    };
+    switch (code) {
+        .destination_exists => {
+            try writeDest(w, &line.spec);
+            try w.writeAll(" already exists in the computer: nothing was replaced.");
+        },
+        .source_changed => {
+            try w.writeAll("A file changed on your Mac while it was copied: nothing was placed at ");
+            try writeDest(w, &line.spec);
+            try w.writeAll(". Import again.");
+        },
+        .source_unreadable => {
+            try writeEscaped(w, line.spec.source.slice());
+            try w.writeAll(" cannot be read on your Mac: nothing was copied.");
+        },
+        .import_too_large => {
+            try writeEscaped(w, line.spec.source.slice());
+            try w.writeAll(" holds too much to copy: an import takes at most 200,000 files and 16 GB, paths of 1,024 bytes and folders 64 deep.");
+        },
+        .guest_disk_full => {
+            try w.writeAll("The computer's disk has too little room for ");
+            try writeEscaped(w, line.spec.source.slice());
+            try w.writeAll(": nothing was placed.");
+        },
+        .nothing_to_import => {
+            try writeEscaped(w, line.spec.source.slice());
+            try w.writeAll(" is itself an env file or Git-ignored: give --include-env or --include-ignored to send it.");
+        },
+        .outcome_unknown => {
+            try w.writeAll("Whether the copy is in place at ");
+            try writeDest(w, &line.spec);
+            try w.writeAll(" is not known: look in the computer before you import again.");
+        },
+        .invalid_state => try w.writeAll("The computer did not come to run, so nothing was copied."),
+        .driver_failed => {
+            try w.writeAll("The copy into ");
+            try writeDest(w, &line.spec);
+            try w.writeAll(" failed: nothing was placed.");
+        },
+        .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .content_differs, .source_full => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
+        .table_full, .record_behind, .not_allowed, .disk_too_small, .unknown_computer, .operation_under_way, .computer_running, .invalid_host => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
+        .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
+        .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .changed_since_shown, .unknown_extension, .shipped_with_ravine => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
+        .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused => try w.print("Nothing was copied: the computer's setup or start failed ({s}).", .{@tagName(code)}),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Panels: what the engine folded, as it folded it
 // ---------------------------------------------------------------------------------------------
 

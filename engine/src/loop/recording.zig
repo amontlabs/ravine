@@ -372,7 +372,7 @@ pub const Recording = struct {
                                 .create_checkpoint, .restore_checkpoint, .drop => self.holdPendingCut(c, e.op),
                                 .setup, .start, .stop, .pause, .@"resume", .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
                                 .attach_secret, .detach_secret, .delete_secret, .fork, .open_link, .open_port, .close_port => {},
-                                .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension => {},
+                                .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension, .import_files => {},
                             };
                             break :blk &.{};
                         },
@@ -386,7 +386,7 @@ pub const Recording = struct {
                             self.releasePendingCut(c, null);
                             break :blk &.{};
                         },
-                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => &.{},
+                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => &.{},
                     };
                     try self.writeEventCut(scope, wall_ns, seq, event, cutoffs);
                     try addTouched(&touched, scope);
@@ -400,7 +400,7 @@ pub const Recording = struct {
                 .computer_dropped => |e| dropped.appendBounded(@backingInt(e.computer)) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                 },
-                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
+                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
             }
         }
         for (touched.items) |s| s.commit() catch |err| switch (err) {
@@ -624,7 +624,7 @@ fn ringHoldsAdded(state: *const core.State, computer: api.ComputerId) bool {
         const r = state.ring.get(seq) orelse continue;
         switch (r.event) {
             .computer_added => |e| if (e.computer == computer) return true,
-            .session_registered, .session_evicted, .call_refused, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
+            .session_registered, .session_evicted, .call_refused, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
         }
     }
     return false;
@@ -636,7 +636,7 @@ fn unlabelled(out: *api.Event, event: *const api.Event) *const api.Event {
     out.* = event.*;
     switch (out.*) {
         .computer_checkpoint => |*e| e.label = null,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
     }
     return out;
 }
@@ -665,6 +665,7 @@ fn computerOf(event: *const api.Event) ?u64 {
         .ask_unlisted => |e| @backingInt(e.computer),
         .extension_row => |e| @backingInt(e.computer),
         .extension_row_removed => |e| @backingInt(e.computer),
+        .files_imported => |e| @backingInt(e.computer),
         .ask_line => |e| @backingInt(e.computer),
         .ask_line_closed => |e| @backingInt(e.computer),
         .operation_started => |e| if (e.computer) |c| @backingInt(c) else null,
@@ -794,6 +795,8 @@ test "the line of an event names its computer, so the engine's own record holds 
         .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(4), .outcome = .done, .computer = @fromBackingInt(1) } }, .line = "{\"op\":4,\"outcome\":{\"kind\":\"done\"},\"computer_id\":1}" },
         .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(5), .outcome = .done, .computer = null } }, .line = "{\"op\":5,\"outcome\":{\"kind\":\"done\"},\"computer_id\":null}" },
         .{ .event = .{ .computer_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(2), .parent = null, .taken = true, .label = try api.Label.init("before"), .trigger = .asked } }, .line = "{\"computer_id\":1,\"checkpoint\":2,\"parent\":null,\"taken\":true,\"label\":\"before\",\"trigger\":\"asked\"}" },
+        // An import's line names where it went and how it ended; its computer files it.
+        .{ .event = .{ .files_imported = .{ .computer = @fromBackingInt(1), .op = @fromBackingInt(6), .spec = .{ .source = try api.Path.init("/Users/me/app"), .dest = try api.GuestPath.init("app"), .include_ignored = false, .include_env = false, .https_remotes = true }, .outcome = .{ .failed = .destination_exists }, .summary = null } }, .line = "{\"computer_id\":1,\"op\":6,\"spec\":{\"source\":\"/Users/me/app\",\"dest\":\"app\",\"include_ignored\":false,\"include_env\":false,\"https_remotes\":true},\"outcome\":{\"kind\":\"failed\",\"data\":\"destination_exists\"},\"summary\":null}" },
     };
     for (&cases) |*c| {
         var aw: std.Io.Writer.Allocating = .init(testing.allocator);

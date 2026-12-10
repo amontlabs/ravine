@@ -46,6 +46,17 @@ pub const Controlling = struct {
     policy_epoch: u64,
     /// A drop's `before_drop` checkpoint; null for every other control.
     save: ?Save,
+    /// A start that a setup's copy-in follows up: once the computer runs, the copy is imported.
+    /// Null for every other control.
+    copy_in: ?api.ImportSpec = null,
+};
+
+/// A setup under way, and the copy-in that follows it once the computer is set up and started.
+pub const SettingUp = struct {
+    computer: ids.ComputerId,
+    name: api.ComputerName,
+    network_mode: api.NetworkMode,
+    copy_in: ?api.ImportSpec,
 };
 
 /// A restore under way: the state its computer is in again once the driver has answered, and
@@ -241,7 +252,7 @@ pub const ClosingPort = struct {
 /// What an operation under way does, with what it needs to end. Its effect, its kind and its
 /// computer are all read from this one value, so they cannot disagree.
 pub const Work = union(enum(u8)) {
-    setup: effects.SetupComputer = 1,
+    setup: SettingUp = 1,
     fork: effects.ForkComputer = 2,
     control: Controlling = 3,
     restore: Restoring = 4,
@@ -261,6 +272,7 @@ pub const Work = union(enum(u8)) {
     change_rules: effects.Policy(api.RulesChange) = 18,
     answer_ask: effects.AnswerAsk = 19,
     apply_extension: effects.Policy(effects.ExtensionChange) = 20,
+    import_files: effects.ImportFiles = 21,
 };
 
 /// An operation under way, and the one effect it issued. One row holds both, so there is never
@@ -301,6 +313,7 @@ pub const Operation = struct {
             .open_link => .open_link,
             .bind_callback, .open_port => .open_port,
             .close_port => .close_port,
+            .import_files => .import_files,
         };
     }
 
@@ -324,6 +337,7 @@ pub const Operation = struct {
             .bind_callback => |*w| w.port.computer,
             .open_port => |*w| w.port.computer,
             .close_port => |w| w.computer,
+            .import_files => |*w| w.computer,
         };
     }
 
@@ -336,6 +350,8 @@ pub const Operation = struct {
             .control => |w| w.computer,
             .restore => |w| w.computer,
             .create_checkpoint => |*w| w.computer,
+            // An import holds its computer running: nothing stops or swaps what it copies into.
+            .import_files => |*w| w.computer,
             .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
             .open_link, .bind_callback, .open_port, .close_port, .apply_extension => null,
         };
@@ -349,7 +365,7 @@ pub const Operation = struct {
             .restore => |*w| if (w.save.taken) null else w.save.checkpoint,
             .control => |*w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
             .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-            .open_link, .bind_callback, .open_port, .close_port, .apply_extension => null,
+            .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => null,
         };
     }
 
@@ -369,7 +385,9 @@ pub const Operation = struct {
             .bind_callback => |*w| &w.retry,
             .close_port => |*w| &w.retry,
             .setup, .fork, .control, .restore, .allow_host, .read_host, .attach_secret, .create_checkpoint => null,
-            .open_link, .open_port => null,
+            // An import is never asked again by the core: a copy that may have been placed is
+            // told as such (`outcome_unknown`), never placed twice.
+            .open_link, .open_port, .import_files => null,
         };
     }
 
@@ -389,7 +407,7 @@ pub const Operation = struct {
 
 fn effectOf(work: *const Work) effects.Effect {
     return switch (work.*) {
-        .setup => |w| .{ .setup_computer = w },
+        .setup => |w| .{ .setup_computer = .{ .computer = w.computer, .name = w.name, .network_mode = w.network_mode } },
         .fork => |w| .{ .fork_computer = w },
         .control => |w| if (w.save) |save| (if (save.taken)
             controlEffect(w)
@@ -415,6 +433,7 @@ fn effectOf(work: *const Work) effects.Effect {
         .bind_callback => |w| .{ .open_port = w.port },
         .open_port => |w| .{ .open_port = w.port },
         .close_port => |w| .{ .close_port = .{ .port = w.port } },
+        .import_files => |w| .{ .import_files = w },
     };
 }
 
@@ -433,7 +452,7 @@ fn controlEffect(w: Controlling) effects.Effect {
 /// of an operation, and learns from it what the operation holds.
 pub fn holdsComputer(kind: api.OperationKind) bool {
     return switch (kind) {
-        .setup, .start, .stop, .pause, .@"resume", .drop, .create_checkpoint, .restore_checkpoint, .fork => true,
+        .setup, .start, .stop, .pause, .@"resume", .drop, .create_checkpoint, .restore_checkpoint, .fork, .import_files => true,
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => false,
         .open_link, .open_port, .close_port => false,
         .install_extension, .disable_extension, .enable_extension => false,
@@ -472,6 +491,7 @@ pub fn touches(work: *const Work) Touch {
         .setup => |*w| .{ .computer = w.computer },
         .fork => |*w| .{ .fork = .{ .fork = w.fork, .source = w.source } },
         .control => |w| .{ .computer = w.computer },
+        .import_files => |*w| .{ .computer = w.computer },
         .restore => |w| .{ .restore = w.computer },
         .set_mode => |w| .{ .network_mode = w.change.computer },
         .allow_host => |*w| .{ .host = .{ .computer = w.change.computer, .host = &w.change.host, .allows = true } },
@@ -584,7 +604,7 @@ pub const State = struct {
                 .change_rules => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
                 .apply_extension => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
                 .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .answer_ask => continue,
-                .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+                .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
             };
             if (on != computer or mark.passed(widening)) continue;
             epoch = @min(epoch, widening - 1);

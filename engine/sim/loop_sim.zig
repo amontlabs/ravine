@@ -23,7 +23,9 @@
 //! - every line of a source's count the recorder acknowledged is in the record
 //!   (`RavineRecordCounts`);
 //! - every checkpoint names the one its computer stood on as its parent, and the receipt cut
-//!   along those parents is the same at every later start (`ReceiptLineage`).
+//!   along those parents is the same at every later start (`ReceiptLineage`);
+//! - each import is told by one line of its computer's record at most, and only once it ended,
+//!   across every stop (`RecordedOnce`).
 //!
 //! The same history is run with two values of each secret: no byte of either is anywhere on the
 //! machine, and the record is the same byte for byte (`secret-values`): the value changes
@@ -88,6 +90,9 @@ pub const Property = enum {
     /// back to, and the receipt that ends at it, cut along those parents, is the same at every
     /// later start (`ReceiptLineage`: `CausalSpanExact`, `EndingAtExact`, `CrossForkMonotonic`).
     receipts_follow_lineage,
+    /// Each import is told by one `files_imported` line of its computer's record at most, and
+    /// only once its operation ended, after every stop (`RecordedOnce`).
+    imports_recorded_once,
 };
 
 pub const Violation = struct {
@@ -140,6 +145,8 @@ pub const Planted = enum {
     /// After every start a checkpoint's line is written to `main`'s record naming a parent that
     /// is not the checkpoint `main` stands on.
     parent_rewritten,
+    /// After every start the line of an import is written to `main`'s record twice.
+    import_told_twice,
 };
 
 /// The fault planted for each property: every property has one, and each fault is planted for
@@ -159,9 +166,11 @@ pub const plants: std.EnumArray(Property, Planted) = .init(.{
     .value_is_its_own = .values_swapped,
     .acked_lines_durable = .ack_before_flush,
     .receipts_follow_lineage = .parent_rewritten,
+    .imports_recorded_once = .import_told_twice,
 });
 
 comptime {
+    @setEvalBranchQuota(10_000);
     for (std.enums.values(Planted)) |p| {
         var uses: usize = 0;
         for (std.enums.values(Property)) |property| uses += @intFromBool(plants.get(property) == p);
@@ -201,6 +210,8 @@ pub const Stats = struct {
     acked_lines_checked: u64 = 0,
     /// Receipts cut along their checkpoints' parents and compared with their first cut.
     receipts_compared: u64 = 0,
+    /// Lines of imports found once each in their computer's record after a start.
+    imports_checked: u64 = 0,
     /// Times `engine/` was lost, and put back.
     engines_lost: u64 = 0,
     engines_put_back: u64 = 0,
@@ -409,7 +420,7 @@ pub const World = struct {
                 w.lying.flushDir = noFlushDir;
             },
             .write_refused => w.lying.pwriteAll = refusedWrite,
-            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten => {},
+            .none, .layout_damaged, .state_broken, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => {},
         }
         return w;
     }
@@ -498,18 +509,18 @@ pub const World = struct {
         errdefer w.gpa.destroy(p);
         const unlabelled = switch (w.opts.planted) {
             .unlabelled_catch_up => true,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten => false,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => false,
         };
         w.kc_iface = w.kc.keychain();
         const kc: ?*const keychain.Keychain = switch (w.opts.planted) {
             .memory_only_vault => null,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .values_swapped, .ack_before_flush, .parent_rewritten => &w.kc_iface,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => &w.kc_iface,
         };
         // The values swapped under the secrets' names are taken only by an engine that trusts the
         // items' own digests alone: the core's keeps them out.
         const item_digest_only = switch (w.opts.planted) {
             .values_swapped => true,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten => false,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten, .import_told_twice => false,
         };
         try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled, .item_digest_only = item_digest_only, .keychain = kc, .buffers = w.opts.buffers });
         return p;
@@ -627,6 +638,67 @@ pub const World = struct {
         w.checkVault(p);
         w.checkAckedLines(p);
         w.checkLineage(p);
+        w.checkImports(p);
+    }
+
+    /// In every computer's record: each import is told by one line at most, and none of an
+    /// import still under way.
+    fn checkImports(w: *World, p: *Runtime) void {
+        const st = p.state();
+        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var id: u64 = 1;
+        while (id < st.next.computer) : (id += 1) {
+            _ = arena_state.reset(.retain_capacity);
+            const lines = w.scopeLines(arena, st.history, id) catch |err| {
+                w.fail(.imports_recorded_once, "the record of computer {d} does not read: {t}", .{ id, err });
+                return;
+            };
+            var told: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            for (lines) |*l| {
+                if (!receipts.fromEngine(l) or !std.mem.eql(u8, l.kind, "files_imported")) continue;
+                const op = receipts.intField(l.object, "op") orelse {
+                    w.fail(.imports_recorded_once, "a line of an import of computer {d} names no operation", .{id});
+                    return;
+                };
+                const was = told.fetchPut(arena, op, {}) catch @panic("out of memory");
+                if (was != null) {
+                    w.fail(.imports_recorded_once, "the import of operation {d} is told twice in the record of computer {d}", .{ op, id });
+                    return;
+                }
+                for (st.operations.constSlice()) |*under_way| {
+                    if (@backingInt(under_way.id) != op) continue;
+                    switch (under_way.work) {
+                        .import_files => {
+                            w.fail(.imports_recorded_once, "the import of operation {d} is told while it is under way", .{op});
+                            return;
+                        },
+                        else => {},
+                    }
+                }
+                w.stats.imports_checked += 1;
+            }
+        }
+    }
+
+    /// The plant `import_told_twice`: the line of an import, written to `main`'s record as the
+    /// engine writes one, at the scope's last event.
+    fn writeImportLine(w: *World, p: *Runtime) void {
+        const main_id = computerNamed(p.state(), "main") orelse return;
+        const scope = p.recording.scopeFor(@backingInt(main_id)) catch return;
+        const Fields = struct {
+            pub fn writeFields(_: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                try jw.objectField("computer_id");
+                try jw.write(@as(u64, 1));
+                try jw.objectField("op");
+                try jw.write(@as(u64, 9_999));
+            }
+        };
+        const now = w.ops.wallNs() catch return;
+        const source: recorder.Source = .{ .engine_event = .{ .seq = scope.last_engine_event, .history = @backingInt(p.state().history) } };
+        scope.append(@max(now, scope.last_time_ns orelse now), "files_imported", source, Fields{}) catch return;
+        scope.commit() catch return;
     }
 
     /// Every secret of the state has its value back, and it is its own.
@@ -885,7 +957,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             .layout_damaged => w.machine.writeDurable(data_path ++ "/LAYOUT", "ravine-data 9\n"),
             .values_swapped => w.swapValues(),
-            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten => {},
+            .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten, .import_told_twice => {},
         }
     }
 
@@ -917,6 +989,10 @@ pub const World = struct {
             },
             .descriptor_leaked => _ = w.ops.open(data_path ++ "/LAYOUT", .read) catch return,
             .parent_rewritten => w.writeWrongParent(p),
+            .import_told_twice => {
+                w.writeImportLine(p);
+                w.writeImportLine(p);
+            },
             .none, .layout_damaged, .write_refused, .nothing_flushed, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush => {},
         }
     }
@@ -971,7 +1047,7 @@ pub const World = struct {
         switch (w.opts.planted) {
             // The vault forgets every value an input gave it.
             .vault_not_told => for (p.state().secrets.constSlice()) |*s| p.vault.remove(s.id),
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => {},
         }
         if (w.acked < p.state().last_input) w.stats.inputs_acked += 1;
         w.acked = p.state().last_input;
@@ -1068,8 +1144,17 @@ pub const World = struct {
                 .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
                 .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
                 .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => w.chosen(row.id, fail_percent),
+                // An import that fails finds its destination taken; one done sent a folder.
+                .import_files => switch (w.chosen(row.id, fail_percent)) {
+                    .ok => .ok,
+                    .failed, .gave_up => .{ .failed = .destination_exists },
+                },
             };
-            try p.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } }, Sink{ .w = w });
+            const summary: ?api.ImportSummary = switch (row.effect) {
+                .import_files => import_summary,
+                else => null,
+            };
+            try p.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome, .summary = summary } }, Sink{ .w = w });
         }
     }
 
@@ -1185,7 +1270,7 @@ pub const World = struct {
         const sc = try p.recording.countsFor(@backingInt(main_id));
         switch (w.opts.planted) {
             .ack_before_flush => sc.counts.planted = .answer_before_flush,
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .parent_rewritten => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => {},
         }
         const now = try w.ops.awakeNs();
         var replies_buf: [recorder.counts.replies_max]recorder.counts.Reply = undefined;
@@ -1411,7 +1496,7 @@ fn expiredLink(p: *const Runtime) bool {
                 .expired => return true,
                 .approved, .denied, .cancelled => {},
             },
-            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
         }
     }
     return false;
@@ -1592,7 +1677,7 @@ const script = struct {
                 const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
                 return checkpoint(w, &hex);
             },
-            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten => {},
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .unlabelled_catch_up, .memory_only_vault, .values_swapped, .ack_before_flush, .parent_rewritten, .import_told_twice => {},
         }
         return checkpoint(w, "first");
     }
@@ -1650,6 +1735,20 @@ const script = struct {
         return null;
     }
     /// A computer named with a secret's value: a valid name, refused by the vault's check.
+    /// A folder of your Mac imported into main once it runs.
+    fn importMain(w: *World) ?api.MutationCall {
+        return .{ .computers = .{ .import = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .spec = importSpec("/Users/me/app", "app") } } };
+    }
+    /// A source path that holds a secret's value: refused before the core sees it.
+    fn importSecretPath(w: *World) ?api.MutationCall {
+        var buf: [256]u8 = undefined;
+        const source = std.fmt.bufPrint(&buf, "/Users/me/{s}", .{secretValue(w, 0) orelse return null}) catch return null;
+        return .{ .computers = .{ .import = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .spec = importSpec(source, "app") } } };
+    }
+    /// A computer set up with a copy-in: set up, started and copied into, one after the other.
+    fn setupCopyIn(_: *World) ?api.MutationCall {
+        return .{ .computers = .{ .setup = .{ .name = text(api.ComputerName, "copied"), .network_mode = .limited, .copy_in = importSpec("/Users/me/notes", "notes") } } };
+    }
     fn setupSecretName(w: *World) ?api.MutationCall {
         return .{ .computers = .{ .setup = .{ .name = api.ComputerName.init(secretValue(w, 1) orelse return null) catch return null, .network_mode = .closed } } };
     }
@@ -1735,12 +1834,25 @@ fn extensionChange(comptime which: enum { install, enable }, computer: api.Compu
     } };
 }
 
+/// What the driver says every import sent.
+const import_summary: api.ImportSummary = .{ .files = 12, .dirs = 3, .links = 0, .bytes = 40_960, .skipped_ignored = 2, .skipped_env = 1, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 };
+
+fn importSpec(source: []const u8, dest: []const u8) api.ImportSpec {
+    return .{ .source = text(api.Path, source), .dest = text(api.GuestPath, dest), .include_ignored = false, .include_env = false, .https_remotes = false };
+}
+
 /// The scripted history.
 const scenario = [_]Action{
     .register,
     .{ .call = script.setupMain },
     .{ .drive = .{} },
     .{ .call = script.startMain },
+    .{ .drive = .{} },
+    .{ .call = script.importMain },
+    .{ .drive = .{} },
+    .{ .call = script.setupCopyIn },
+    .{ .drive = .{} },
+    .{ .drive = .{} },
     .{ .drive = .{} },
     .source_line,
     .source_line,
@@ -1818,6 +1930,8 @@ const stop_scenario = [_]Action{
     .{ .call = script.setupMain },
     .{ .drive = .{} },
     .{ .call = script.startMain },
+    .{ .drive = .{} },
+    .{ .call = script.importMain },
     .{ .drive = .{} },
     .{ .call = script.allowHost },
     .{ .drive = .{} },
@@ -2101,6 +2215,11 @@ fn randomCall(w: *World) ?api.MutationCall {
             .pause => random.ofAny(w, .pause),
             .@"resume" => random.ofAny(w, .@"resume"),
             .drop => script.dropFork(w),
+            .import => switch (r.uintLessThan(u8, 3)) {
+                0 => script.importMain(w),
+                1 => script.importSecretPath(w),
+                else => script.setupCopyIn(w),
+            },
         },
         .network => switch (randomTag(api.NetworkMutation, r)) {
             .set_mode => random.setMode(w),
@@ -2164,6 +2283,7 @@ fn plainCall(w: *World) ?api.MutationCall {
             .pause => random.ofAny(w, .pause),
             .@"resume" => random.ofAny(w, .@"resume"),
             .drop => script.dropFork(w),
+            .import => if (r.boolean()) script.importMain(w) else script.setupCopyIn(w),
         },
         .network => switch (randomTag(api.NetworkMutation, r)) {
             .set_mode => random.setMode(w),
@@ -2600,7 +2720,7 @@ fn stopsDifferentialWithBuffers(gpa: Allocator, seed: u64, steps: ?u64, planted:
 
 /// The events the scripted history of stops must write lines of: those whose lines a catch-up
 /// once wrote from what the process held rather than from the event alone.
-const stop_kinds = [_][]const u8{ "computer_checkpoint", "operation_finished", "link_resolved", "port_state", "port_closed" };
+const stop_kinds = [_][]const u8{ "computer_checkpoint", "operation_finished", "link_resolved", "port_state", "port_closed", "files_imported" };
 
 /// The lines of one scope of the record, each without its time and the hash of the line before.
 const ScopeLines = struct { name: []const u8, lines: []const []const u8 };
@@ -2675,7 +2795,7 @@ fn runPlantedWithBuffers(gpa: Allocator, property: Property, buffers: ?loop.runt
         .descriptor_leaked => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers }, null, null, stats),
         // The machine stops right after the source's lines, before any input flushes them.
         .ack_before_flush => runActions(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers }, &source_scenario, null, .lose_all, stats),
-        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers }, null, .lose_all, stats),
+        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers }, null, .lose_all, stats),
     };
 }
 
@@ -2823,7 +2943,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (leaked) return error.MemoryLeak;
     }
-    std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} receipts compared, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.receipts_compared, stats.engines_lost, stats.engines_put_back });
+    std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} receipts compared, {d} import lines checked, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.receipts_compared, stats.imports_checked, stats.engines_lost, stats.engines_put_back });
     std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets, {d} stops before lines ({d} of registers, {d} of programs' words, {d} of ticks that expired a link), {d} lines compared after them\n", .{
         stats.runs,            stats.faults_struck,      stats.actions,               stats.inputs_acked,             stats.starts,
         stats.stops_by_fault,  stats.crashes,            stats.warm_restarts,         stats.saves,                    stats.segments_rotated,
@@ -2983,6 +3103,7 @@ test "the scripted history acknowledges a source's lines and cuts receipts along
     var stats: Stats = .{};
     try expectNone(try runScenario(testing.allocator, .{ .seed = 3 }, null, .lose_all, &stats));
     try testing.expect(stats.acked_lines_checked > 0);
+    try testing.expect(stats.imports_checked > 0);
     try testing.expect(stats.receipts_compared > 0);
 }
 

@@ -187,7 +187,7 @@ fn writeSchemaOf(jw: *Stringify, comptime T: type) Error!void {
 /// id as a whole number, a history as 32 hex digits, a hash as hex, a word of the state as its
 /// name, and a union as an object whose `kind` names its case and whose `data` holds its
 /// payload. What it holds is named by reference. With `versioned`, the object also holds
-/// `"v":6`, the form's version, first.
+/// `"v":7`, the form's version, first.
 pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: bool) Error!void {
     @setEvalBranchQuota(200_000);
     if (T == api.HistoryId) return hexString(jw, 32);
@@ -348,7 +348,7 @@ fn writeDefs(jw: *Stringify) Error!void {
     }
     inline for (line_types) |T| {
         try jw.objectField("line." ++ comptime defName(T));
-        if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else if (T == table.ExtensionsLine) try writeExtensionsLineSchema(jw) else if (T == table.PanelLine) try writePanelLineSchema(jw) else try writeTypeSchema(jw, T, true);
+        if (T == table.ImportLine) try writeImportLineSchema(jw) else if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else if (T == table.ExtensionsLine) try writeExtensionsLineSchema(jw) else if (T == table.PanelLine) try writePanelLineSchema(jw) else try writeTypeSchema(jw, T, true);
     }
     try jw.endObject();
 }
@@ -582,6 +582,20 @@ fn writePanelWidgetSchema(jw: *Stringify, comptime kind: []const u8, comptime fi
 }
 
 /// The schema of a line of `panels show`: the engine's JSON of the panel, after `v`.
+/// The schema of a line of `computers setup` and `computers import`: what the engine accepted,
+/// or the line of the import once it ended.
+fn writeImportLineSchema(jw: *Stringify) Error!void {
+    try jw.beginObject();
+    try jw.objectField("description");
+    try jw.write("What the engine accepted of the call; then, when there is an import, its line once it ended: files_imported, with where it went, how it ended, and what your Mac sent and left behind.");
+    try jw.objectField("anyOf");
+    try jw.beginArray();
+    try writeTypeSchema(jw, api.Accepted, true);
+    try writeTypeSchema(jw, api.FilesImported, true);
+    try jw.endArray();
+    try jw.endObject();
+}
+
 fn writePanelLineSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
     try jw.objectField("type");
@@ -876,6 +890,9 @@ fn writeErrors(jw: *Stringify) Error!void {
             failure.Failure{ .usage = .{ .scope = .{}, .problem = .no_group } }
         else if (std.mem.eql(u8, name, "manifest_refused"))
             failure.Failure{ .manifest_refused = .{ .code = .manifest_refused, .reason = .{}, .field = .{} } }
+        else if (std.mem.eql(u8, name, "import_failed"))
+            // Named by the failure its line tells, as `refused` is: each is listed with the codes.
+            null
         else
             @unionInit(failure.Failure, name, {});
         if (f) |known| {
@@ -970,7 +987,7 @@ pub fn writeManifest(w: *Writer) Error!void {
     try jw.objectField("protocol");
     try jw.write(api.version);
     try jw.objectField("about");
-    try jw.write("ravine calls Ravine's engine on this Mac, through the same API as the Mac app: plain text for a person, and with --json one JSON object per line, each with \"v\":6. A line of the record keeps the record's own \"v\":1.");
+    try jw.write("ravine calls Ravine's engine on this Mac, through the same API as the Mac app: plain text for a person, and with --json one JSON object per line, each with \"v\":7. A line of the record keeps the record's own \"v\":1.");
     try jw.objectField("usage");
     try jw.write("ravine <group> <action> [arguments] [flags]");
     try jw.objectField("conventions");
@@ -979,7 +996,7 @@ pub fn writeManifest(w: *Writer) Error!void {
         "Groups, actions, flags and the words of a choice are written with _ as the engine's API names them; - is read as _.",
         "A flag is written --name value or --name=value, before or after the arguments. After --, every word is an argument.",
         "An argument's place is its x-ravine-argument in the action's input schema; a flag is written as its x-ravine-flag. A flag of type array is given once for each value.",
-        "With --json, an error goes to standard error as one line: {\"v\":6,\"error\":name,\"exit\":code,\"message\":text}.",
+        "With --json, an error goes to standard error as one line: {\"v\":7,\"error\":name,\"exit\":code,\"message\":text}.",
         "A read opens no session of the engine's: any number of reads takes none from the app or another caller.",
         "A secret's value is never an argument: secrets add reads it at a prompt that does not show it, or from --value-stdin or --value-fd, and never prints it.",
         "A call returns once the engine has accepted it: an operation it starts ends later, and engine follow shows when.",

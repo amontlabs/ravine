@@ -103,7 +103,7 @@ test "the header's numbers and layouts are the library's" {
     inline for (@typeInfo(ravine.Code).@"enum".field_names) |name| {
         try testing.expectEqual(@as(i64, @backingInt(@field(ravine.Code, name))), @as(i64, @field(h, "RAVINE_" ++ upper(name))));
     }
-    inline for (.{ .{ ravine.RavineStr, h.RavineStr }, .{ ravine.RavineBuf, h.RavineBuf }, .{ ravine.RavineStatus, h.RavineStatus }, .{ ravine.RavineAccepted, h.RavineAccepted }, .{ ravine.RavineOptI64, h.RavineOptI64 }, .{ ravine.RavineOptU32, h.RavineOptU32 }, .{ ravine.RavineOptU64, h.RavineOptU64 }, .{ ravine.RavineFollow, h.RavineFollow } }) |pair| {
+    inline for (.{ .{ ravine.RavineStr, h.RavineStr }, .{ ravine.RavineBuf, h.RavineBuf }, .{ ravine.RavineStatus, h.RavineStatus }, .{ ravine.RavineAccepted, h.RavineAccepted }, .{ ravine.RavineOptI64, h.RavineOptI64 }, .{ ravine.RavineOptU32, h.RavineOptU32 }, .{ ravine.RavineOptU64, h.RavineOptU64 }, .{ ravine.RavineFollow, h.RavineFollow }, .{ ravine.RavineImportSpec, h.RavineImportSpec } }) |pair| {
         try testing.expectEqual(@sizeOf(pair[1]), @sizeOf(pair[0]));
         inline for (@typeInfo(pair[0]).@"struct".field_names) |f| {
             try testing.expectEqual(@offsetOf(pair[1], f), @offsetOf(pair[0], f));
@@ -2246,23 +2246,24 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",         "ravine_client_deinit",           "ravine_buf_free",                "ravine_client_open",
-    "ravine_client_close",        "ravine_engine_status",           "ravine_engine_snapshot",         "ravine_engine_follow",
-    "ravine_engine_stop",         "ravine_computers_setup",         "ravine_computers_list",          "ravine_computers_get",
-    "ravine_computers_start",     "ravine_computers_stop",          "ravine_computers_pause",         "ravine_computers_resume",
-    "ravine_computers_drop",      "ravine_computers_ssh_info",      "ravine_network_set_mode",        "ravine_network_allow_host",
-    "ravine_network_revoke_host", "ravine_network_read_host",       "ravine_network_unread_host",     "ravine_network_list_hosts",
-    "ravine_secrets_add",         "ravine_secrets_list",            "ravine_secrets_attach",          "ravine_secrets_detach",
-    "ravine_secrets_delete",      "ravine_checkpoints_create",      "ravine_checkpoints_list",        "ravine_checkpoints_restore",
-    "ravine_checkpoints_fork",    "ravine_checkpoints_diff",        "ravine_links_list_pending",      "ravine_links_approve",
-    "ravine_links_deny",          "ravine_ports_list",              "ravine_ports_open",              "ravine_ports_close",
-    "ravine_record_query",        "ravine_record_query_pages",      "ravine_record_head",             "ravine_record_verify",
-    "ravine_record_opinions",     "ravine_receipts_list",           "ravine_receipts_get",            "ravine_receipts_get_between",
-    "ravine_receipts_export",     "ravine_receipts_export_between", "ravine_extension_manifest_read", "ravine_network_add_rule",
-    "ravine_network_remove_rule", "ravine_network_ask_unlisted",    "ravine_network_list_rules",      "ravine_network_list_asks",
-    "ravine_network_answer_ask",  "ravine_network_dismiss_ask",     "ravine_network_add_tool_rule",   "ravine_extensions_list",
-    "ravine_extensions_inspect",  "ravine_extensions_import",       "ravine_extensions_install",      "ravine_extensions_enable",
-    "ravine_extensions_disable",  "ravine_extensions_remove",       "ravine_panels_list",             "ravine_panels_show",
+    "ravine_client_init",         "ravine_client_deinit",                "ravine_buf_free",                "ravine_client_open",
+    "ravine_client_close",        "ravine_engine_status",                "ravine_engine_snapshot",         "ravine_engine_follow",
+    "ravine_engine_stop",         "ravine_computers_setup",              "ravine_computers_list",          "ravine_computers_get",
+    "ravine_computers_start",     "ravine_computers_stop",               "ravine_computers_pause",         "ravine_computers_resume",
+    "ravine_computers_drop",      "ravine_computers_ssh_info",           "ravine_network_set_mode",        "ravine_network_allow_host",
+    "ravine_network_revoke_host", "ravine_network_read_host",            "ravine_network_unread_host",     "ravine_network_list_hosts",
+    "ravine_secrets_add",         "ravine_secrets_list",                 "ravine_secrets_attach",          "ravine_secrets_detach",
+    "ravine_secrets_delete",      "ravine_checkpoints_create",           "ravine_checkpoints_list",        "ravine_checkpoints_restore",
+    "ravine_checkpoints_fork",    "ravine_checkpoints_diff",             "ravine_links_list_pending",      "ravine_links_approve",
+    "ravine_links_deny",          "ravine_ports_list",                   "ravine_ports_open",              "ravine_ports_close",
+    "ravine_record_query",        "ravine_record_query_pages",           "ravine_record_head",             "ravine_record_verify",
+    "ravine_record_opinions",     "ravine_receipts_list",                "ravine_receipts_get",            "ravine_receipts_get_between",
+    "ravine_receipts_export",     "ravine_receipts_export_between",      "ravine_extension_manifest_read", "ravine_network_add_rule",
+    "ravine_network_remove_rule", "ravine_network_ask_unlisted",         "ravine_network_list_rules",      "ravine_network_list_asks",
+    "ravine_network_answer_ask",  "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule",   "ravine_extensions_list",
+    "ravine_extensions_inspect",  "ravine_extensions_import",            "ravine_extensions_install",      "ravine_extensions_enable",
+    "ravine_extensions_disable",  "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",
+    "ravine_computers_import",    "ravine_computers_setup_with_copy_in",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2287,7 +2288,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 68), exported.len);
+    try testing.expectEqual(@as(usize, 70), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3096,6 +3097,34 @@ fn everyFunction() !void {
         defer gpa.free(shown);
         try expectHolds(shown, "\"skipped\":0,\"counted\":0,\"calls_split\":0,");
         try expectCode(@backingInt(api.ErrorCode.unknown_panel), lib("ravine_panels_show")(a, main, str("anthropic"), str("nothing"), &out));
+    }
+
+    // Files imported from your Mac: a computer set up with a copy-in is set up, started and
+    // copied into, and a second import into it once it runs.
+    {
+        const spec: ravine.RavineImportSpec = .{ .source = str("/Users/me/app"), .dest = str("app"), .include_ignored = false, .include_env = false, .https_remotes = true };
+        try expectOk(lib("ravine_computers_setup_with_copy_in")(a, str("copied"), h.RAVINE_NETWORK_LIMITED, &spec, &acc));
+        const copied = acc.computer;
+        try testing.expect(copied != 0 and acc.op != 0);
+        try support.waitIdle(data);
+        {
+            const got = try takeText(lib("ravine_computers_get")(a, copied, &out), &out);
+            defer gpa.free(got);
+            try expectHolds(got, "\"name\":\"copied\",\"state\":\"running\"");
+        }
+        const again: ravine.RavineImportSpec = .{ .source = str("/Users/me/notes.md"), .dest = str("docs/notes.md"), .include_ignored = true, .include_env = false, .https_remotes = false };
+        try expectOk(lib("ravine_computers_import")(a, copied, &again, &acc));
+        try testing.expect(acc.op != 0);
+        try testing.expectEqual(@as(u64, 0), acc.computer | acc.secret | acc.checkpoint);
+        try support.waitIdle(data);
+        try expectCode(unknown_computer, lib("ravine_computers_import")(a, 99, &again, &acc));
+        // A destination that leaves the home, a relative source, and no spec at all.
+        const outside: ravine.RavineImportSpec = .{ .source = str("/Users/me/app"), .dest = str("../etc"), .include_ignored = false, .include_env = false, .https_remotes = false };
+        try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_computers_import")(a, copied, &outside, &acc));
+        const relative: ravine.RavineImportSpec = .{ .source = str("app"), .dest = str("app2"), .include_ignored = false, .include_env = false, .https_remotes = false };
+        try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_computers_import")(a, copied, &relative, &acc));
+        try expectCode(@backingInt(ravine.Code.invalid_argument), lib("ravine_computers_import")(a, copied, null, &acc));
+        try expectCode(@backingInt(ravine.Code.invalid_argument), lib("ravine_computers_setup_with_copy_in")(a, str("other"), h.RAVINE_NETWORK_LIMITED, null, &acc));
     }
 
     {

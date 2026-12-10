@@ -99,6 +99,9 @@ pub const InvariantError = error{
     /// A computer holds two rows of one extension, a rule of an extension that is not enabled
     /// on it, or more rules of one extension than one change adds.
     ExtensionRowWrong,
+    /// An import under way is of a computer the state does not hold, that does not run, or
+    /// whose row does not name the import as what holds it (`ImportHoldsComputer`).
+    ImportNotHeld,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -196,6 +199,7 @@ const state_rules = [_]Rule{
     // never shared, but not in the order of their operations.
     .{ .path = "operations.effect", .rule = .issued },
     .{ .path = "operations.work.setup.computer", .rule = .live },
+    .{ .path = "operations.work.import_files.computer", .rule = .live },
     .{ .path = "operations.work.fork.source", .rule = .live },
     .{ .path = "operations.work.fork.checkpoint", .rule = .issued },
     .{ .path = "operations.work.fork.fork", .rule = .live },
@@ -565,8 +569,16 @@ fn held(c: *const api.ComputerRow, op: *const Operation) bool {
         },
         .restore => |w| restoring(c.state) and moves.observedAndSettled(w.before),
         .create_checkpoint => moves.observedAndSettled(c.state),
+        .import_files => runs(c.state),
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => false,
         .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => false,
+    };
+}
+
+fn runs(state: api.ComputerState) bool {
+    return switch (state) {
+        .running => true,
+        .setting_up, .stopped, .starting, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => false,
     };
 }
 
@@ -582,6 +594,21 @@ fn restoring(state: api.ComputerState) bool {
         .restoring => true,
         .setting_up, .stopped, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .not_observed => false,
     };
+}
+
+/// `ImportHoldsComputer`: an import under way is of a computer that runs, whose row names the
+/// import as what holds it. Nothing stops, pauses, swaps or drops what it copies into.
+fn checkImports(state: *const State) InvariantError!void {
+    for (state.operations.constSlice()) |*op| {
+        const computer = switch (op.work) {
+            .import_files => |*w| w.computer,
+            .setup, .fork, .control, .restore, .create_checkpoint, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => continue,
+            .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .apply_extension => continue,
+        };
+        const index = state_mod.indexOf(&state.computers, computer) orelse return error.ImportNotHeld;
+        const c = &state.computers.items[index];
+        if (!runs(c.state) or c.op != op.id) return error.ImportNotHeld;
+    }
 }
 
 /// Each computer and the operation that holds it name each other, and a computer no operation
@@ -614,7 +641,7 @@ fn widens(op: *const Operation) ?ids.ComputerId {
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => null,
         .change_rules => |*w| if (w.narrowing) null else w.change.computer,
         .apply_extension => |*w| if (w.narrowing) null else w.change.computer,
-        .answer_ask => null,
+        .answer_ask, .import_files => null,
     };
 }
 
@@ -833,7 +860,7 @@ fn checkOperations(state: *const State) InvariantError!void {
             },
             .apply_extension => |*w| try extensionChangeCanFinish(state, operations, w),
             .setup, .control, .set_mode, .delete_secret, .create_checkpoint => {},
-            .open_link, .bind_callback, .open_port, .close_port => {},
+            .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
         }
     }
     // Every attachment under way has its room.
@@ -866,7 +893,7 @@ fn checkPortStates(state: *const State) InvariantError!void {
                     closing += 1;
                 },
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-                .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask, .apply_extension => {},
+                .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask, .apply_extension, .import_files => {},
             }
         }
         const as_it_is = switch (p.state) {
@@ -903,7 +930,7 @@ fn checkEpochs(state: *const State) InvariantError!void {
                 continue;
             },
             .setup, .fork, .restore, .delete_secret, .create_checkpoint => continue,
-            .open_link, .bind_callback, .open_port, .close_port => continue,
+            .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
         };
         const c = try computerOf(state, computer);
         if (epoch == 0 or epoch > c.policy_epoch) return error.EpochAhead;
@@ -999,7 +1026,7 @@ fn checkHolders(state: *const State) InvariantError!void {
         .attach_secret => |*w| if (!holdsNothing(state, w.change.computer) and !holderListed(state, w.change.secret, w.change.computer)) return error.HolderMissing,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
-        .change_rules, .answer_ask, .apply_extension => {},
+        .change_rules, .answer_ask, .apply_extension, .import_files => {},
     };
 }
 
@@ -1116,7 +1143,7 @@ fn ruleAddHasRoom(state: *const State, operations: []const Operation, computer: 
             .host, .read_host => {},
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files => {},
     };
     var count_here: usize = 0;
     for (state.rules.constSlice()) |*r| {
@@ -1260,6 +1287,7 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkAttachments(state.attachments.constSlice());
     try checkPorts(state.ports.constSlice());
     try checkFailedCheckpoints(state);
+    try checkImports(state);
     try checkHolds(state);
     try checkOperations(state);
     try checkPortStates(state);
@@ -1297,7 +1325,7 @@ fn passed(result: InvariantError!void) bool {
         error.PortStateMismatch, error.RingDamaged, error.FromTheFuture, error.WentBackwards => return false,
         error.ParentCheckpointWrong, error.CheckpointUnusable => return false,
         error.EpochAhead, error.RunOutlived, error.DigestMismatch, error.MarkMismatch, error.HolderMissing => return false,
-        error.RuleNotUnique, error.AskLineWrong, error.ExtensionRowWrong => return false,
+        error.RuleNotUnique, error.AskLineWrong, error.ExtensionRowWrong, error.ImportNotHeld => return false,
     };
     return true;
 }
@@ -1314,6 +1342,7 @@ fn shownHeld(c: *const api.ComputerRow, kind: api.OperationKind) bool {
         .drop => .dropping,
         .restore_checkpoint => .restoring,
         .create_checkpoint => return moves.observedAndSettled(c.state),
+        .import_files => .running,
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return false,
         .open_link, .open_port, .close_port => return false,
         .change_rules, .answer_ask => return false,
@@ -1452,6 +1481,7 @@ pub const Planted = enum {
     extension_installed_twice,
     extension_rule_of_a_disabled_extension,
     extension_change_without_its_parts,
+    import_of_a_computer_not_running,
 };
 
 /// The failure each planted violation is caught as.
@@ -1491,6 +1521,7 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .rule_widening_already_in_force => error.OperationCannotFinish,
         .extension_installed_twice, .extension_rule_of_a_disabled_extension => error.ExtensionRowWrong,
         .extension_change_without_its_parts => error.OperationCannotFinish,
+        .import_of_a_computer_not_running => error.ImportNotHeld,
     };
 }
 
@@ -1879,6 +1910,23 @@ pub fn plant(state: *State, fault: Planted) void {
             });
             state.next.operation = 6;
             state.next.effect = 6;
+        },
+        // An import under way that holds the stopped computer.
+        .import_of_a_computer_not_running => {
+            state.operations.appendAssumeCapacity(.{
+                .id = ids.make(ids.OperationId, 5),
+                .effect = ids.make(ids.EffectId, 5),
+                .work = .{ .import_files = .{ .computer = computers[2].id, .spec = .{
+                    .source = fixtureText(api.Path, "/Users/me/app"),
+                    .dest = fixtureText(api.GuestPath, "app"),
+                    .include_ignored = false,
+                    .include_env = false,
+                    .https_remotes = false,
+                } } },
+            });
+            state.next.operation = 6;
+            state.next.effect = 6;
+            computers[2].op = ids.make(ids.OperationId, 5);
         },
     }
 }

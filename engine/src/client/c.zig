@@ -21,6 +21,15 @@ const Follower = client_mod.Follower;
 pub const RavineStr = extern struct { ptr: ?[*]const u8, len: usize };
 pub const RavineBuf = extern struct { ptr: ?[*]u8, len: usize };
 pub const RavineStatus = extern struct { code: i32, message: RavineBuf };
+/// What to copy from your Mac into a computer, once: `source` an absolute path on your Mac,
+/// `dest` a path relative to the computer's home.
+pub const RavineImportSpec = extern struct {
+    source: RavineStr,
+    dest: RavineStr,
+    include_ignored: bool,
+    include_env: bool,
+    https_remotes: bool,
+};
 pub const RavineAccepted = extern struct {
     op: u64,
     computer: u64,
@@ -30,7 +39,7 @@ pub const RavineAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":6,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":7,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: RavineBuf,
 };
 pub const RavineClient = u64;
@@ -701,7 +710,7 @@ fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.Rea
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
-/// Writes every page of a paged read as `{"v":6,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":7,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
@@ -721,7 +730,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":6,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":7,"rows":[...]}`.
 fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -938,7 +947,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":6,"events":[...]}`.
+/// `{"v":7,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -966,6 +975,36 @@ pub export fn ravine_computers_list(h: RavineClient, out: ?*RavineBuf) RavineSta
 
 pub export fn ravine_computers_get(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     return readOf(readJson, h, out, "computers", "get", .{ .computer = idOf(api.ComputerId, computer) });
+}
+
+fn importSpecOf(spec: *const RavineImportSpec) ?api.ImportSpec {
+    return .{
+        .source = textOf(api.Path, spec.source) orelse return null,
+        .dest = textOf(api.GuestPath, spec.dest) orelse return null,
+        .include_ignored = spec.include_ignored,
+        .include_env = spec.include_env,
+        .https_remotes = spec.https_remotes,
+    };
+}
+
+/// Sets a computer up, then starts it and copies `copy_in` from your Mac into it, once. The
+/// copy's end is told by a `files_imported` event.
+pub export fn ravine_computers_setup_with_copy_in(h: RavineClient, name: RavineStr, mode: i32, copy_in: ?*const RavineImportSpec, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const n = nameOf(name) orelse return refused(.invalid_input);
+    const m = modeOf(mode) orelse return refused(.invalid_input);
+    const spec = importSpecOf(copy_in orelse return invalidArg("copy_in is null")) orelse return refused(.invalid_input);
+    const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = n, .network_mode = m, .copy_in = spec } } };
+    return mutate(h, out, &c);
+}
+
+/// Copies a file or a folder of your Mac into a running computer, once. The import holds the
+/// computer until it ends, which a `files_imported` event tells.
+pub export fn ravine_computers_import(h: RavineClient, computer: u64, spec: ?*const RavineImportSpec, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const s = importSpecOf(spec orelse return invalidArg("spec is null")) orelse return refused(.invalid_input);
+    const c: api.MutationCall = .{ .computers = .{ .import = .{ .computer = idOf(api.ComputerId, computer), .spec = s } } };
+    return mutate(h, out, &c);
 }
 
 fn computerCall(h: RavineClient, out: ?*RavineAccepted, comptime action: std.meta.Tag(api.ComputersMutation), computer: u64) RavineStatus {
@@ -1861,7 +1900,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":6,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":7,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

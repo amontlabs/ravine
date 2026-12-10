@@ -95,7 +95,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 mutation_count += 1;
             }
         }
-        if (mutation_count != 31) @compileError("expected 31 MutationCall variants; update contract matrix");
+        if (mutation_count != 32) @compileError("expected 32 MutationCall variants; update contract matrix");
 
         // Every ReadCall group + action is enumerated and classified.
         var read_count: usize = 0;
@@ -111,7 +111,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
-        if (e_info.field_names.len != 23) @compileError("expected 23 core.Effect variants; update contract matrix");
+        if (e_info.field_names.len != 24) @compileError("expected 24 core.Effect variants; update contract matrix");
 
         // Every PortKind and NetworkMode variant is accounted for.
         if (@typeInfo(api.PortKind).@"enum".field_names.len != 2) @compileError("PortKind changed; update contract matrix");
@@ -124,11 +124,11 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
     inline for (std.enums.values(EffectTag)) |tag| {
         switch (tag) {
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
-            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .answer_ask => helper_count += 1,
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .answer_ask, .import_files => helper_count += 1,
         }
     }
     try testing.expectEqual(@as(usize, 10), local_count);
-    try testing.expectEqual(@as(usize, 13), helper_count);
+    try testing.expectEqual(@as(usize, 14), helper_count);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -510,6 +510,90 @@ fn denyRule(id: []const u8, host: []const u8) !api.Rule {
     };
 }
 
+fn importSpec() !api.ImportSpec {
+    return .{
+        .source = try api.Path.init("/Users/me/app"),
+        .dest = try api.GuestPath.init("app"),
+        .include_ignored = false,
+        .include_env = false,
+        .https_remotes = false,
+    };
+}
+
+/// The result a driver gives `effect`, whole: its outcome and what an import says it sent.
+fn runDriverResult(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effect) !core.effects.DriverResult {
+    id_counter.* += 1;
+    const row: EffectRow = .{
+        .id = @fromBackingInt(id_counter.*),
+        .op = @fromBackingInt(id_counter.*),
+        .effect = effect,
+    };
+    d.issue(&row, sink);
+    var waited: u32 = 0;
+    while (waited < 15_000) : (waited += 5) {
+        while (sink.take()) |p| switch (p) {
+            .driver => |res| if (res.effect == row.id) return res,
+            .observation => {},
+        };
+        sys.sleepMs(5);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "MockDriver answers an import with what it sent, and every failure an import can end with" {
+    const sink = try testing.allocator.create(Sink);
+    defer testing.allocator.destroy(sink);
+    sink.* = .{};
+    var mock: MockDriver = .{};
+    const d = mock.driver();
+    d.attach(sink);
+    defer d.attach(null);
+    var id: u64 = 0;
+    const effect: core.Effect = .{ .import_files = .{ .computer = @fromBackingInt(1), .spec = try importSpec() } };
+    // Done, with the summary the walk counted.
+    const done = try runDriverResult(d, sink, &id, effect);
+    try testing.expectEqual(Outcome.ok, done.outcome);
+    try testing.expectEqualDeep(@as(?api.ImportSummary, MockDriver.import_summary), done.summary);
+    // Every failure of an import, as a test asks for it: a walk that could not start sends
+    // nothing; one that ran says what it sent.
+    for (MockDriver.import_failures) |failure| {
+        mock.import_answer = .{ .failed = failure };
+        const r = try runDriverResult(d, sink, &id, effect);
+        try testing.expectEqual(Outcome{ .failed = failure }, r.outcome);
+        const walked = switch (failure) {
+            .source_unreadable, .import_too_large, .nothing_to_import => false,
+            else => true,
+        };
+        try testing.expectEqual(walked, r.summary != null);
+    }
+    // Given up: the copy may be in place, and the walk's summary comes with it.
+    mock.import_answer = .gave_up;
+    const unknown = try runDriverResult(d, sink, &id, effect);
+    try testing.expectEqual(Outcome.gave_up, unknown.outcome);
+    try testing.expect(unknown.summary != null);
+    // No other effect carries a summary.
+    mock.import_answer = null;
+    const start = try runDriverResult(d, sink, &id, .{ .start_computer = .{ .computer = @fromBackingInt(1), .helper_gen = 1, .policy_epoch = 0 } });
+    try testing.expectEqual(Outcome.ok, start.outcome);
+    try testing.expect(start.summary == null);
+    // With faults from a seed, an import ends with each of its failures and with a give-up.
+    var faulty: MockDriver = .{ .faults = .init(7, 100) };
+    const fd = faulty.driver();
+    fd.attach(sink);
+    defer fd.attach(null);
+    var seen: std.EnumSet(core.effects.DriverFailure) = .empty;
+    var gave_up = false;
+    for (0..400) |_| {
+        switch ((try runDriverResult(fd, sink, &id, effect)).outcome) {
+            .ok => {},
+            .failed => |f| seen.insert(f),
+            .gave_up => gave_up = true,
+        }
+    }
+    for (MockDriver.import_failures) |failure| try testing.expect(seen.contains(failure));
+    try testing.expect(gave_up);
+}
+
 fn runDriverOutcome(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effect) !Outcome {
     id_counter.* += 1;
     const row: EffectRow = .{
@@ -637,6 +721,9 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .{ .effect = .{ .close_port = .{ .port = @fromBackingInt(1) } } },
         // B13 fixed: `open_port(.forward)` fails on BOTH MockDriver and HelperDriver.
         .{ .effect = .{ .open_port = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1), .guest_port = 3000, .host_port = 3000, .kind = .forward } } },
+        // An import: the MockDriver copies, and the HelperDriver does not run the copy yet, so it
+        // fails. Quarantined until the HelperDriver copies; the waiver then fails as stale.
+        .{ .effect = .{ .import_files = .{ .computer = @fromBackingInt(1), .spec = try importSpec() } }, .quarantined_divergence = true },
     };
 
     for (cases) |tc| {

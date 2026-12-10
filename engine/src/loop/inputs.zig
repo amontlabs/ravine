@@ -124,12 +124,17 @@ pub fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
     return r.number == next;
 }
 
+fn importHolds(vault: *const Vault, spec: *const api.ImportSpec) bool {
+    return textHolds(vault, &spec.source) or textHolds(vault, &spec.dest);
+}
+
 /// Whether any text of `call` that the engine keeps holds a value the vault holds. Every call is
 /// named, so a call added later does not compile until it says what text it carries.
 fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
     return switch (call.*) {
         .computers => |*c| switch (c.*) {
-            .setup => |*s| textHolds(vault, &s.name),
+            .setup => |*s| textHolds(vault, &s.name) or (if (s.copy_in) |*spec| importHolds(vault, spec) else false),
+            .import => |*i| importHolds(vault, &i.spec),
             .start, .stop, .pause, .@"resume", .drop => false,
         },
         .network => |*n| switch (n.*) {
@@ -255,7 +260,7 @@ fn textsHold(forms: *const secret_vault.Forms, item: anytype) bool {
 /// computer, and enters the state as it came.
 fn fromOutside(comptime kind: api.TextKind) bool {
     return switch (kind) {
-        .computer_name, .secret_name, .host, .env_var, .label, .url, .path => true,
+        .computer_name, .secret_name, .host, .env_var, .label, .url, .path, .guest_path => true,
         .rule_id, .rule_method, .rule_path, .rule_reason, .tool_kind, .extension_id => true,
         // A value never enters the state; the others are the engine's own words, or never in the
         // state.
@@ -463,7 +468,7 @@ pub fn followAndRecord(
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},
             .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
-            .extension_row, .extension_row_removed => {},
+            .extension_row, .extension_row_removed, .files_imported => {},
         }
     }
     recording.record(state, range, wall_ns) catch |err| switch (err) {

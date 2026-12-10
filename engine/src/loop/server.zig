@@ -1412,7 +1412,7 @@ pub const Engine = struct {
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => {},
             .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
-            .change_rules, .answer_ask, .apply_extension => {},
+            .change_rules, .answer_ask, .apply_extension, .import_files => {},
         }
         self.opts.driver.issue(row, &self.sink);
     }

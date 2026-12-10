@@ -417,7 +417,7 @@ fn refusedText(p: *const Param, raw: []const u8) bool {
     return switch (p.value) {
         .text => switch (p.rule) {
             .any => false,
-            .computer_name, .secret_name, .env_var, .label, .host => convert(p, raw) == null,
+            .computer_name, .secret_name, .env_var, .label, .host, .guest_path => convert(p, raw) == null,
         },
         .id, .choice, .number, .time, .path, .fd, .on => false,
     };
@@ -643,7 +643,7 @@ pub fn parse(args: []const []const u8) Request {
             }
             const distinct = switch (p.rule) {
                 .host => p.most > 1,
-                .any, .computer_name, .secret_name, .env_var, .label => false,
+                .any, .computer_name, .secret_name, .env_var, .label, .guest_path => false,
             };
             if (distinct) {
                 for (slot.values[0..slot.len]) |earlier| {

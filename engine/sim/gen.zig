@@ -331,6 +331,8 @@ pub const Gen = struct {
         return switch (made.*) {
             .computers => |c| switch (c) {
                 .start, .stop, .pause, .@"resume" => |a| a.computer,
+                // An import is chased by a drop of its computer, which it holds.
+                .import => |a| a.computer,
                 .setup, .drop => null,
             },
             .checkpoints => |c| switch (c) {
@@ -368,7 +370,7 @@ pub const Gen = struct {
             // pushes out every session a caller still uses.
             actions.Registers => .{ .count = if (r.uintLessThan(u8, 10) == 0) limits.sessions + 1 else 1 + r.uintLessThan(u16, @min(limits.sessions, 8)) },
             // Most drivers do what they are asked.
-            actions.Driver => .{ .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50), .around = around(r) },
+            actions.Driver => .{ .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50), .around = around(r), .summary = if (r.uintLessThan(u8, 4) == 0) null else arbitrary(api.ImportSummary, r) },
             actions.StaleResult => .{ .how = r.enumValue(actions.Stale), .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50) },
             actions.Observe => .{ .observation = observation(r), .around = around(r) },
             actions.Clock => blk: {
@@ -528,6 +530,7 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         // A link with a loopback callback, or one without.
         .url => text(T, if (r.boolean()) url else plain_url),
         .path => numbered(T, "/tmp/ravine-", r.uintLessThan(u32, 4)),
+        .guest_path => numbered(T, "app-", r.uintLessThan(u32, 4)),
         .secret_value => numbered(T, "value-", r.int(u32)),
         // Never `ask-`, which only an answer to an ask names.
         .rule_id => numbered(T, "r", r.uintLessThan(u32, 4)),
@@ -725,7 +728,7 @@ test "the generator makes every kind of action, every call, every read the core 
                 calls.getPtr(std.meta.activeTag(in.body.request.call)).* += 1;
                 switch (in.body.request.call) {
                     .ports_open => |a| port_kinds.getPtr(a.kind).* += 1,
-                    .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
+                    .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => {},
                     .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => {},
                     .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
                     .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
@@ -848,7 +851,7 @@ test "half the controls and restores are followed by a drop of the same computer
                 .drop => |a| if (a.computer == computer) {
                     chased += 1;
                 },
-                .setup, .start, .stop, .pause, .@"resume" => return error.TestUnexpectedResult,
+                .setup, .start, .stop, .pause, .@"resume", .import => return error.TestUnexpectedResult,
             }
         }
         before = g.chase;

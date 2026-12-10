@@ -222,6 +222,12 @@ fn violation(schema: Value, value: Value) ?[]const u8 {
         const target = (defs orelse return "a $ref with no $defs").get(name) orelse return "a $ref to nothing";
         return violation(target, value);
     }
+    if (s.get("anyOf")) |any| {
+        for (any.array.items) |branch| {
+            if (violation(branch, value) == null) return null;
+        }
+        return "a value no branch of anyOf holds";
+    }
     if (s.get("type")) |t| {
         const want = t.string;
         const ok = switch (value) {
@@ -941,6 +947,100 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqual(@as(i64, @intCast(r.engine.state().ring.last)), int(snap, "seq"));
     try testing.expectEqual(@as(usize, 1), snap.get("computers").?.array.items.len);
     try expectHolds(try live.text("engine", "snapshot", &.{}), "computers (1)\n");
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "computers import and setup --import wait for the copy, and print what your Mac sent and left behind, or why nothing was placed" {
+    var tmp = try support.TmpDir.make("cmd-import");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    const d = tmp.path();
+    var b1: [24]u8 = undefined;
+
+    // A setup with a copy-in: the engine sets the computer up, starts it and copies into it; the
+    // command waits for the copy's line, which follows what the engine accepted.
+    const made = try live.lines("computers", "setup", &.{ "main", "limited", "--import", d, "--to", "app", "--https-remotes" });
+    try testing.expectEqual(@as(usize, 2), made.len);
+    try testing.expectEqualStrings("computer", str(made[0], "kind"));
+    try testing.expectEqualStrings("app", str(made[1].get("spec").?.object, "dest"));
+    try testing.expect(made[1].get("spec").?.object.get("https_remotes").?.bool);
+    try testing.expectEqualStrings("done", str(made[1].get("outcome").?.object, "kind"));
+    try testing.expectEqual(@as(i64, 42), int(made[1].get("summary").?.object, "files"));
+    const m = num(&b1, int(dataOf(made[0]), "computer"));
+    try support.waitIdle(d);
+    try testing.expectEqualStrings("running", str(try live.one("computers", "get", &.{m}), "state"));
+
+    // An import into it, for a person: what the Mac sent, what it left, and the remote that uses
+    // SSH. The counts are your Mac's; "in place" is what the computer reported.
+    const said = try live.text("computers", "import", &.{ m, d, "--to", "docs/copy" });
+    try expectHolds(said, "Your Mac sent 42 files, 7 folders and 1 link (123.4 kB). The computer reports them in place at ~/docs/copy.\n");
+    try expectHolds(said, "Left on your Mac: 1 env file, 3 Git-ignored, 1 link to outside the folder.\n");
+    try expectHolds(said, "Git history (.git), where there is one, is copied whole.\n");
+    try expectHolds(said, "1 Git remote uses SSH; the computer has no key for it. Import again with --https-remotes, or run git remote set-url inside.\n");
+    try support.waitIdle(d);
+
+    // Without --to, the copy lands under the last name of the path, resolved as realpath finds it.
+    const plain = try live.lines("computers", "import", &.{ m, d });
+    try testing.expectEqual(@as(usize, 2), plain.len);
+    const spec = plain[1].get("spec").?.object;
+    try testing.expectEqualStrings(std.fs.path.basename(str(spec, "source")), str(spec, "dest"));
+    try testing.expect(std.fs.path.isAbsolute(str(spec, "source")));
+    try support.waitIdle(d);
+
+    // A destination taken: exit 1, and the reason names the place.
+    mock.import_answer = .{ .failed = .destination_exists };
+    {
+        const ran = try runIn(d, &.{ "computers", "import", m, d, "--to", "app" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try expectHolds(ran.err, "ravine: ~/app already exists in the computer: nothing was replaced.");
+    }
+    try support.waitIdle(d);
+    {
+        const ran = try runIn(d, &.{ "computers", "import", m, d, "--to", "app", "--json" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try manifest.expectLinesHold("computers", "import", ran.out);
+        try manifest.expectErrorHolds(ran.err);
+        try expectHolds(ran.err, "\"error\":\"destination_exists\"");
+    }
+    try support.waitIdle(d);
+    // Not known to be in place: said so, and how to look.
+    mock.import_answer = .gave_up;
+    {
+        const ran = try runIn(d, &.{ "computers", "import", m, d, "--to", "maybe" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+        try expectHolds(ran.err, "Whether the copy is in place at ~/maybe is not known: look in the computer before you import again.");
+    }
+    mock.import_answer = null;
+    try support.waitIdle(d);
+
+    // What the engine's validation, or this Mac, refuses whatever the state is never sent.
+    try live.refused("computers", "import", &.{ m, "/no/such/path-9f3c" }, .source_unreadable);
+    try refusedUnsent(&live, "computers", "import", &.{ m, d, "--to", "../x" }, "../x", .invalid_input);
+    try refusedUnsent(&live, "computers", "import", &.{ m, d, "--to", ".ravine/x" }, ".ravine/x", .invalid_input);
+    // An import's flags with no --import import nothing: a wrong command line.
+    {
+        const ran = try runIn(d, &.{ "computers", "setup", "other", "limited", "--to", "app" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+    }
+    // A computer that does not run takes no import.
+    _ = try live.one("computers", "stop", &.{m});
+    try support.waitIdle(d);
+    try live.refused("computers", "import", &.{ m, d }, .invalid_state);
+    try live.refused("computers", "import", &.{ "99", d }, .unknown_computer);
 
     stopped = true;
     try r.stop(gpa);
@@ -1786,6 +1886,7 @@ fn commandLineOf(a: std.mem.Allocator, action: table.Action, form: ?[]const []co
                 // has two labels at least.
                 .host => "x.org",
                 .any, .computer_name, .secret_name, .label => "x",
+                .guest_path => "app",
             },
             .choice => |ws| ws[0],
             .number => |range| if (range.min == 0) "0" else "1",
@@ -1934,7 +2035,7 @@ test "every value of the protocol the command prints holds to the schema --llms 
     defer manifest.deinit();
     inline for (comptime std.enums.values(table.Action)) |action| {
         const T = table.Line(action);
-        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.OpinionLine and T != table.FollowLine and T != table.ExportLine and T != table.ExtensionsLine and T != table.PanelLine and T != engine.core.projection.Projection;
+        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.OpinionLine and T != table.FollowLine and T != table.ExportLine and T != table.ExtensionsLine and T != table.PanelLine and T != table.ImportLine and T != engine.core.projection.Projection;
         if (printed_whole) {
             inline for (.{ false, true }) |alt| {
                 const v = try gpa.create(T);
@@ -1946,6 +2047,25 @@ test "every value of the protocol the command prints holds to the schema --llms 
                 try manifest.expectLinesHold(@tagName(table.groupOf(action)), table.nameOf(action), aw.written());
             }
         }
+    }
+    // What setup and import print: the engine's acceptance, then the import's line, each a line
+    // of its own; a line that is neither does not hold.
+    inline for (.{ "setup", "import" }) |name| {
+        inline for (.{ api.Accepted, api.FilesImported }) |T| {
+            inline for (.{ false, true }) |alt| {
+                const v = try gpa.create(T);
+                defer gpa.destroy(v);
+                sample(T, v, alt);
+                var lines: std.Io.Writer.Allocating = .init(gpa);
+                defer lines.deinit();
+                try command.jsonl.line(&lines.writer, T, v);
+                try manifest.expectLinesHold("computers", name, lines.written());
+            }
+        }
+        const schema = (try manifest.action("computers", name)).get("output").?.object.get("line").?;
+        const odd = try std.json.parseFromSlice(Value, gpa, "{\"v\":" ++ form_v ++ ",\"computer\":1,\"op\":2,\"outcome\":{\"kind\":\"maybe\"}}", .{});
+        defer odd.deinit();
+        try testing.expect(violation(schema, odd.value) != null);
     }
     // The whole state: a fixture of the core's, as one line.
     const state = try gpa.create(engine.core.State);

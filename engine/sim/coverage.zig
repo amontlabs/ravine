@@ -111,6 +111,13 @@ pub const Stress = enum {
     checkpoint_after_restore,
     /// A fork's first checkpoint: its parent is the one the fork was made from.
     fork_first_checkpoint,
+    /// A setup's copy-in went on, through its start, to its import.
+    copy_in_imported,
+    /// A setup's copy-in ended failed before its import: its setup or its start failed, or the
+    /// start left the computer not running.
+    copy_in_failed,
+    /// A call on a computer an import holds was refused as under way.
+    refused_while_importing,
 };
 
 /// How a call ended.
@@ -190,13 +197,15 @@ pub const Coverage = struct {
                                     cov.met(.table_full);
                                     cov.fault(.table_full);
                                 },
+                                .operation_under_way => if (laws.speaksOf(.import_holds_its_computer, t) and laws.requestOf(t) != null) cov.met(.refused_while_importing),
                                 .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken => {},
                                 .content_differs, .source_full, .record_behind, .outcome_unknown, .not_allowed => {},
-                                .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way => {},
+                                .disk_too_small, .unknown_computer, .invalid_state => {},
                                 .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret => {},
                                 .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp => {},
                                 .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed => {},
                                 .unknown_panel, .panel_refused => {},
+                                .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => {},
                             }
                             break :blk .refused;
                         },
@@ -275,12 +284,26 @@ pub const Coverage = struct {
                                 }
                             },
                             .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
+                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
                         }
                     },
                     .session_registered, .call_refused, .computer_added, .computer_state, .network_mode => {},
                     .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
-                    .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started => {},
+                    .operation_started => |e| switch (e.kind) {
+                        .import_files => switch (t.input.*) {
+                            .driver => cov.met(.copy_in_imported),
+                            .register, .request, .observation, .clock, .extension_part => {},
+                        },
+                        else => {},
+                    },
+                    .files_imported => {
+                        const op = ended orelse continue;
+                        switch (op.work) {
+                            .setup, .control => cov.met(.copy_in_failed),
+                            else => {},
+                        }
+                    },
+                    .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed => {},
                     .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
                 }
             }

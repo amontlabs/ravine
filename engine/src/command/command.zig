@@ -1,6 +1,6 @@
 //! `ravine`, the command on your Mac (`ravine-command`): every MVP feature, through the same Zig
 //! client the Swift app links (`mvp-api-v2`, `engine-client`), as plain text for a person or,
-//! with `--json`, one JSON object per line, each with `"v":6`.
+//! with `--json`, one JSON object per line, each with `"v":7`.
 //!
 //! ```
 //! ravine <group> <action> [arguments] [flags]
@@ -144,6 +144,7 @@ fn writeMessage(w: *Writer, f: *const Failure) Writer.Error!void {
             try w.print(". {s}", .{failure.aboutCode(r.code)});
         },
         .manifest_unreadable, .digest_not_given => try w.writeAll(failure.about(f.*)),
+        .import_failed => |*line| try text.writeImportFailed(w, line),
     }
 }
 
@@ -174,7 +175,7 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
         .refused, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => {},
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => {},
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => {},
-        .manifest_refused, .manifest_unreadable, .digest_not_given => {},
+        .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed => {},
     }
     try w.flush();
 }

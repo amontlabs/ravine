@@ -222,6 +222,7 @@ pub fn shapeAbout(shape: table.Shape) []const u8 {
         .follow => "a state line, then an event line for each event; after a resync line, a state line again.",
         .export_text => "one line: kind text holds the export's bytes, or kind written holds the path the engine wrote. Without --json, the export's own bytes.",
         .panel_list => "one line for each panel, as the engine lists them.",
+        .imported => "one line, what the engine accepted; then, when there is an import, the import's line once it ended (files_imported): with --json as the engine told it, and for a person what your Mac sent and left behind, or why nothing was placed.",
         .panel => "one line: the panel as the engine folded it, its fields as the engine wrote them after v, the same bytes the app is handed. Without --json, its widgets as text.",
     };
 }

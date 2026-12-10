@@ -93,9 +93,14 @@ pub const Sink = struct {
     };
 
     pub fn complete(self: *Sink, row: *const EffectRow, outcome: core.effects.DriverOutcome) error{Full}!void {
+        return self.completeWith(row, outcome, null);
+    }
+
+    /// Takes in the result of `row`, with what an import sent and left behind when it is one.
+    pub fn completeWith(self: *Sink, row: *const EffectRow, outcome: core.effects.DriverOutcome, summary: ?api.ImportSummary) error{Full}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.results.push(.{ .seq = self.next_seq, .item = .{ .effect = row.id, .op = row.op, .outcome = outcome } });
+        try self.results.push(.{ .seq = self.next_seq, .item = .{ .effect = row.id, .op = row.op, .outcome = outcome, .summary = summary } });
         self.next_seq += 1;
         if (self.wake) |w| w.signal();
     }
@@ -312,6 +317,8 @@ pub fn reachOf(effect: *const core.Effect) Reach {
         .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => .helper,
         .create_checkpoint, .restore_checkpoint, .fork_computer => .helper,
         .open_link, .open_port, .close_port => .helper,
+        // An import copies into the computer, over its SSH.
+        .import_files => .helper,
     };
 }
 
@@ -362,8 +369,48 @@ pub const MockDriver = struct {
     forks_len: usize = 0,
     /// Effects it answered with a failure.
     failed: u64 = 0,
+    /// How it answers every import, when a test sets it; with `faults`, an import fails as the
+    /// seed says; otherwise it is done.
+    import_answer: ?core.effects.DriverOutcome = null,
 
     pub const Mode = enum { complete, hold };
+    /// What it says every import sent and left behind: a small folder with a repository in it.
+    pub const import_summary: api.ImportSummary = .{
+        .files = 42,
+        .dirs = 7,
+        .links = 1,
+        .bytes = 123_456,
+        .skipped_ignored = 3,
+        .skipped_env = 1,
+        .skipped_links_outside = 1,
+        .skipped_special = 0,
+        .skipped_unreadable = 0,
+        .ssh_remotes = 1,
+        .remotes_rewritten = 0,
+        .credentials_removed = 0,
+        .attempts = 1,
+    };
+    /// The failures an import can end with: each has its name in the protocol.
+    pub const import_failures = [_]core.effects.DriverFailure{ .failed, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import };
+
+    /// What an import that ended as `outcome` says it sent: nothing when the walk could not
+    /// start or found nothing to send, the fixed summary otherwise. Null for any other effect.
+    pub fn summaryOf(effect: *const core.Effect, outcome: core.effects.DriverOutcome) ?api.ImportSummary {
+        switch (effect.*) {
+            .import_files => {},
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => return null,
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask, .attach_secret, .detach_secret, .delete_secret => return null,
+            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => return null,
+        }
+        return switch (outcome) {
+            .ok, .gave_up => import_summary,
+            .failed => |f| switch (f) {
+                .source_unreadable, .import_too_large, .nothing_to_import => null,
+                .failed, .destination_exists, .source_changed, .guest_disk_full => import_summary,
+                .disk_too_small, .unknown_checkpoint, .port_busy => null,
+            },
+        };
+    }
     pub const made_max = 4096;
     pub const Made = struct { checkpoint: core.ids.CheckpointId, computer: core.ids.ComputerId };
     pub const Fork = struct { fork: core.ids.ComputerId, source: core.ids.ComputerId, checkpoint: core.ids.CheckpointId };
@@ -432,6 +479,7 @@ pub const MockDriver = struct {
                 .forward => return .{ .failed = .failed },
                 .oneshot_callback => {},
             },
+            .import_files => if (self.import_answer) |a| return a,
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
             .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .close_port => {},
@@ -455,6 +503,13 @@ pub const MockDriver = struct {
                 self.forks_len += 1;
                 return .ok;
             },
+            .import_files => {
+                if (random.uintLessThan(u8, 100) >= faults.percent) return .ok;
+                // One try in as many as there are failures gives up: the copy may be placed.
+                const pick = random.uintLessThan(usize, import_failures.len + 1);
+                if (pick == import_failures.len) return .gave_up;
+                return .{ .failed = import_failures[pick] };
+            },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
             .open_link, .open_port, .close_port => {},
@@ -476,7 +531,7 @@ pub const MockDriver = struct {
                     .ok => {},
                     .failed, .gave_up => self.failed += 1,
                 }
-                sink.complete(row, outcome) catch |err| switch (err) {
+                sink.completeWith(row, outcome, summaryOf(&row.effect, outcome)) catch |err| switch (err) {
                     error.Full => @panic("mock driver: sink full"),
                 };
             },
@@ -498,7 +553,7 @@ pub const MockDriver = struct {
         defer self.mutex.unlock();
         const sink = self.sink orelse return 0;
         const n = self.held_len;
-        for (self.held[0..n]) |*row| sink.complete(row, outcome) catch |err| switch (err) {
+        for (self.held[0..n]) |*row| sink.completeWith(row, outcome, summaryOf(&row.effect, outcome)) catch |err| switch (err) {
             error.Full => @panic("mock driver: sink full"),
         };
         self.held_len = 0;

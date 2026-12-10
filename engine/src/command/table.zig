@@ -28,6 +28,7 @@ pub const Action = enum {
     computers_resume,
     computers_drop,
     computers_ssh_info,
+    computers_import,
     network_set_mode,
     network_allow_host,
     network_revoke_host,
@@ -128,6 +129,7 @@ pub const TextRule = enum {
     env_var,
     label,
     host,
+    guest_path,
 
     pub fn valid(r: TextRule, t: []const u8) bool {
         return switch (r) {
@@ -137,6 +139,7 @@ pub const TextRule = enum {
             .env_var => input.validEnvVar(t),
             .label => input.validLabel(t),
             .host => input.validHost(t),
+            .guest_path => input.validGuestPath(t),
         };
     }
 
@@ -144,7 +147,7 @@ pub const TextRule = enum {
     /// public address, which none says whole.
     pub fn pattern(r: TextRule) ?[]const u8 {
         return switch (r) {
-            .any, .host => null,
+            .any, .host, .guest_path => null,
             .computer_name => computer_name_pattern,
             .secret_name => secret_name_pattern,
             .env_var => env_var_pattern,
@@ -157,7 +160,7 @@ pub const TextRule = enum {
     pub fn refusal(r: TextRule) api.ErrorCode {
         return switch (r) {
             .host => .invalid_host,
-            .any, .computer_name, .secret_name, .env_var, .label => .invalid_input,
+            .any, .computer_name, .secret_name, .env_var, .label, .guest_path => .invalid_input,
         };
     }
 
@@ -170,6 +173,7 @@ pub const TextRule = enum {
             .env_var => "Uppercase letters, digits and _, not starting with a digit.",
             .label => "Printable ASCII.",
             .host => "A lowercase host name, such as pypi.org: never this Mac, a bare IP address, a single-label name, or a local or internal name.",
+            .guest_path => "A path in the computer's home, such as app or code/app: no empty, . or .. name, none starting with -, and not under .ravine.",
         };
     }
 };
@@ -191,6 +195,8 @@ pub const Shape = enum {
     export_text,
     /// One line for each panel, as the engine lists them.
     panel_list,
+    /// What the engine accepted; then, when there is an import, its line once it ended.
+    imported,
     /// What a panel shows, as the engine folded it: its widgets as text; with `--json`, one line
     /// that holds the engine's JSON as it wrote it.
     panel,
@@ -295,6 +301,14 @@ const receipt_target = [_]Param{
 };
 const receipt_forms: []const []const []const u8 = &.{ &.{"receipt"}, &.{ "computer", "from", "to" } };
 
+/// How an import is made, for `computers import` and `computers setup --import`.
+const import_flags = [_]Param{
+    .{ .name = "to", .value = .{ .text = api.GuestPath.capacity }, .flag = true, .required = false, .rule = .guest_path, .about = "Where the copy lands, relative to the computer's home. Without it: the last name of the path, in the home." },
+    on("include_ignored", "Sends Git-ignored files too. Without it they stay on your Mac."),
+    on("include_env", "Sends env files too: .env, .env.* and .envrc. Without it they stay on your Mac."),
+    on("https_remotes", "Rewrites the copied repositories' SSH Git remotes to HTTPS, which the computer can reach without a key."),
+};
+
 fn host(about: []const u8) Param {
     return .{ .name = "host", .value = .{ .text = api.Host.capacity }, .flag = false, .required = true, .rule = .host, .about = about };
 }
@@ -340,13 +354,14 @@ pub const specs = [_]Spec{
     .{
         .action = .computers_setup,
         .kind = "granting",
-        .about = "Sets up a new computer with this name and network mode.",
-        .params = &.{
+        .about = "Sets up a new computer with this name and network mode. With --import, then starts it and copies a file or folder of your Mac into it once, waits for the copy, and prints what your Mac sent and left behind.",
+        .params = &([_]Param{
             textArg("name", name_max, .computer_name, "The computer's name: lowercase letters, digits and -, starting with a letter."),
             arg("network_mode", .{ .choice = words(api.NetworkMode) }, "What the computer's network reaches: every host, the hosts you allow, or none."),
-        },
-        .shape = .accepted,
-        .refusals = &.{ .invalid_input, .disk_too_small, .table_full },
+            flag("import", .path, "A file or folder of your Mac to copy into the computer once it runs. Nothing stays shared: later changes on either side stay there."),
+        } ++ import_flags),
+        .shape = .imported,
+        .refusals = &.{ .invalid_input, .disk_too_small, .table_full, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import },
     },
     .{ .action = .computers_list, .kind = "read", .about = "Lists the computers.", .shape = .rows, .empty = "No computer is set up." },
     .{ .action = .computers_get, .kind = "read", .about = "Prints one computer.", .params = &.{computer}, .shape = .one, .refusals = &.{.unknown_computer} },
@@ -356,6 +371,17 @@ pub const specs = [_]Spec{
     .{ .action = .computers_resume, .kind = "protective / control", .about = "Resumes a paused computer.", .params = &.{computer}, .shape = .accepted, .refusals = &.{ .unknown_computer, .invalid_state, .operation_under_way } },
     .{ .action = .computers_drop, .kind = "destructive", .about = "Drops a computer.", .params = &.{computer}, .shape = .accepted, .refusals = &.{ .unknown_computer, .computer_running } },
     .{ .action = .computers_ssh_info, .kind = "read", .about = "Prints how to reach a computer over SSH.", .params = &.{computer}, .shape = .one, .refusals = &.{.unknown_computer} },
+    .{
+        .action = .computers_import,
+        .kind = "granting",
+        .about = "Copies a file or folder of your Mac into a running computer, once, waits for the copy, and prints what your Mac sent and left behind. Nothing stays shared, and nothing in the computer is replaced.",
+        .params = &([_]Param{
+            computer,
+            arg("path", .path, "The file or folder on your Mac."),
+        } ++ import_flags),
+        .shape = .imported,
+        .refusals = &.{ .unknown_computer, .invalid_state, .operation_under_way, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import },
+    },
     // network
     .{
         .action = .network_set_mode,
@@ -753,9 +779,9 @@ const digest_flag = flag("digest", .{ .text = 64 }, "The digest the grants showe
 /// The flags every command takes.
 pub const global_params = [_]Param{
     flag("data", .path, "The engine's data directory. Without it: $RAVINE_DATA, else ~/Library/Application Support/Ravine on a Mac, and $XDG_DATA_HOME/ravine or ~/.local/share/ravine on Linux."),
-    on("json", "Prints one JSON object per line, each with \"v\":6. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
+    on("json", "Prints one JSON object per line, each with \"v\":7. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
     on("help", "Prints how to use ravine, a group or an action. -h is the same."),
-    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":6,\"program\":\"ravine\",\"version\":...,\"protocol\":6}."),
+    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":7,\"program\":\"ravine\",\"version\":...,\"protocol\":7}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
 };
@@ -832,7 +858,8 @@ pub fn Line(comptime action: Action) type {
         .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => api.Accepted,
         .panels_list => PanelRow,
         .panels_show => PanelLine,
-        .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => api.Accepted,
+        .computers_setup, .computers_import => ImportLine,
+        .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => api.Accepted,
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => api.Accepted,
         .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => api.Accepted,
         .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => api.Accepted,
@@ -880,6 +907,10 @@ pub const PanelRow = struct {
 
 /// A line of `panels show --json`: what the engine wrote of the panel, its fields as it wrote
 /// them after `v`. `widgets` follows them, each a summary, a table or a list.
+/// What `computers setup` and `computers import` print: the engine's acceptance, as any call's;
+/// then, when there is an import, its line once it ended (`files_imported`), done or failed.
+pub const ImportLine = struct { accepted: api.Accepted, imported: api.FilesImported };
+
 pub const PanelLine = struct {
     id: []const u8,
     title: []const u8,
@@ -1025,7 +1056,7 @@ comptime {
                 .text => {},
                 .id, .choice, .number, .time, .path, .fd, .on => switch (p.rule) {
                     .any => {},
-                    .computer_name, .secret_name, .env_var, .label, .host => @compileError("a rule on what is no text: " ++ p.name),
+                    .computer_name, .secret_name, .env_var, .label, .host, .guest_path => @compileError("a rule on what is no text: " ++ p.name),
                 },
             }
         }

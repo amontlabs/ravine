@@ -26,7 +26,10 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes. Version 6: a rule may match the tools a model
+/// The protocol version this definition describes. Version 7: a file or a folder of your Mac is
+/// copied into a computer once, at setup (`Setup.copy_in`) or later (`computers.import`), as an
+/// operation of its own that holds the computer, and each copy is told by one `files_imported`
+/// event. Version 6: a rule may match the tools a model
 /// call turns on that the provider runs (`Rule.tool`), and names the extension that brought it
 /// (`Rule.extension`); a rule's reason holds 200 bytes, an extension's question whole. Version 5:
 /// a computer has rules that allow,
@@ -37,9 +40,9 @@ pub const limits_profile = @import("build_options").limits_profile;
 /// of its own. Version 3 had none of them; it carried, as version 4 does, the nonce a `welcome`
 /// gives every later message, and the states, events and outcomes of a helper's generation and
 /// policy numbers, which version 2 had not.
-pub const version: u16 = 6;
+pub const version: u16 = 7;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{6};
+pub const versions_read = [_]u16{7};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -263,6 +266,21 @@ pub const ErrorCode = enum(u16) {
     unknown_panel = 43,
     /// The panel is there, and its spec is refused (`panels.spec.Error`), or its file is not held.
     panel_refused = 44,
+    /// The file or folder named on your Mac cannot be opened or read, or is neither a file nor a
+    /// folder.
+    source_unreadable = 46,
+    /// Something is already at the destination in the computer: nothing is ever replaced.
+    destination_exists = 47,
+    /// What would be copied passes a bound of an import: its files, its bytes, the length of a
+    /// path or the depth of a folder.
+    import_too_large = 48,
+    /// A file changed while it was copied: the import ends with nothing placed.
+    source_changed = 49,
+    /// The computer's disk has too little room for what is copied: nothing is placed.
+    guest_disk_full = 50,
+    /// What was named is left out by the import's filters itself, an env file or Git-ignored:
+    /// there is nothing to copy.
+    nothing_to_import = 51,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -298,6 +316,7 @@ pub const TextKind = enum {
     manifest_reason,
     manifest_field,
     panel_id,
+    guest_path,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -460,6 +479,10 @@ pub const ManifestField = Text(96, .manifest_field);
 /// The id of a panel of an extension: the `id` its spec gives, or the name of its file
 /// (`extensions.manifest.Panel.name`).
 pub const PanelId = Text(64, .panel_id);
+/// A path in a computer, relative to its user's home: one or more names separated by `/`, none
+/// empty, `.` or `..`, none starting with `-`, no control byte, and not under `.ravine`, the
+/// import's own working folder (`input.validGuestPath`).
+pub const GuestPath = Text(255, .guest_path);
 pub const secret_hosts_max = 8;
 pub const SecretHosts = List(Host, secret_hosts_max);
 
@@ -516,6 +539,8 @@ pub const OperationKind = enum(u8) {
     install_extension = 23,
     disable_extension = 24,
     enable_extension = 25,
+    /// A file or a folder of your Mac copied into a computer, asked for or a setup's copy-in.
+    import_files = 26,
 };
 
 pub const RuleAction = enum(u8) { allow = 1, hold = 2, deny = 3 };
@@ -721,7 +746,22 @@ pub const PortRef = struct { port: PortId };
 pub const SessionRef = struct { session: SessionId };
 
 pub const Follow = struct { history: HistoryId, after: EventSeq };
-pub const Setup = struct { name: ComputerName, network_mode: NetworkMode };
+/// What to copy from your Mac into a computer, once (`files-imported-from-your-mac`).
+pub const ImportSpec = struct {
+    /// The file or folder on your Mac: an absolute path.
+    source: Path,
+    /// Where it lands in the computer, relative to its user's home.
+    dest: GuestPath,
+    /// Send Git-ignored files too.
+    include_ignored: bool,
+    /// Send env files too: `.env`, `.env.*` and `.envrc`.
+    include_env: bool,
+    /// Rewrite SSH Git remotes to HTTPS in the copy.
+    https_remotes: bool,
+};
+/// `copy_in`, when set, is imported once the computer is set up and started.
+pub const Setup = struct { name: ComputerName, network_mode: NetworkMode, copy_in: ?ImportSpec = null };
+pub const ImportFiles = struct { computer: ComputerId, spec: ImportSpec };
 pub const SetMode = struct { computer: ComputerId, mode: NetworkMode };
 pub const HostChange = struct { computer: ComputerId, host: Host };
 /// `value` travels only on the host socket and never enters the core (`mvp-api`).
@@ -950,6 +990,7 @@ pub const ComputersMutation = union(enum(u8)) {
     pause: ComputerRef = 6,
     @"resume": ComputerRef = 7,
     drop: ComputerRef = 8,
+    import: ImportFiles = 10,
 };
 pub const ComputersRead = union(enum(u8)) { list: void = 2, get: ComputerRef = 3, ssh_info: ComputerRef = 9 };
 pub const NetworkMutation = union(enum(u8)) {
@@ -1280,6 +1321,40 @@ pub const OperationStarted = struct {
 };
 /// `computer` is the computer the operation was about, as `operation_started` told.
 pub const OperationFinished = struct { op: OperationId, outcome: OperationOutcome, computer: ?ComputerId };
+/// What an import sent from your Mac and what it left there, counted by the walk of the source:
+/// facts of the Mac. Carried on every end of an import whose walk ran: done, failed, or not known.
+pub const ImportSummary = struct {
+    files: u32,
+    dirs: u32,
+    links: u32,
+    bytes: u64,
+    skipped_ignored: u32,
+    skipped_env: u32,
+    /// Links whose target is outside what was copied: their text never leaves your Mac.
+    skipped_links_outside: u32,
+    /// Pipes, sockets, devices, and folders on another disk.
+    skipped_special: u32,
+    skipped_unreadable: u32,
+    /// Git remotes that use SSH, in the repositories copied.
+    ssh_remotes: u16,
+    /// Of those, the ones rewritten to HTTPS in the copy.
+    remotes_rewritten: u16,
+    /// Credentials taken out of the Git configs copied: a user and password in a remote's URL,
+    /// `http.*.extraheader` and `credential.*` entries.
+    credentials_removed: u16,
+    /// How many times the Mac started to send this import into the computer: more than one when
+    /// a try was cut, by a crash or a lost session, and the import sent again.
+    attempts: u8,
+};
+/// The record's line of one import: a fact written by the engine, outside the computer.
+pub const FilesImported = struct {
+    computer: ComputerId,
+    op: OperationId,
+    spec: ImportSpec,
+    outcome: OperationOutcome,
+    /// What your Mac sent and left behind; null when no walk ran.
+    summary: ?ImportSummary,
+};
 
 /// What happened. Every change of the state the clients see puts out one of these.
 pub const Event = union(enum(u8)) {
@@ -1318,6 +1393,8 @@ pub const Event = union(enum(u8)) {
     extension_row: ExtensionRow = 31,
     /// An extension's row on a computer removed: the extension was removed.
     extension_row_removed: ExtensionRowRef = 32,
+    /// An import ended: what was copied, or why nothing was.
+    files_imported: FilesImported = 33,
 };
 
 /// An event with its number. `ends_input` marks the last event of one input: a client applies
@@ -1800,9 +1877,9 @@ test "a header round-trips and its reserved bytes must be zero" {
     var bad = bytes;
 
     // Version 1, of before computers were peers, 2 and 3, of before the welcome's nonce and the
-    // hosts read, 4, of before rules and asks, 5, of before tool rules and extensions, and a
-    // later one.
-    for ([_]u16{ 1, 2, 3, 4, 5, 7 }) |other| {
+    // hosts read, 4, of before rules and asks, 5, of before tool rules and extensions, 6, of
+    // before files imported from your Mac, and a later one.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 8 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));

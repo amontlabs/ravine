@@ -137,6 +137,8 @@ const Ctx = struct {
     /// While an operation's end is carried out: the closes a run's end retires wait until that
     /// end is told (`retireCloses`).
     ending: bool = false,
+    /// What the driver's result for the operation ending said an import sent; null otherwise.
+    summary: ?api.ImportSummary = null,
 };
 
 fn count(value: u64) Error!u64 {
@@ -247,6 +249,7 @@ fn execute(ctx: *Ctx, call: *const input.Call) Error!api.Reply {
         .computers_pause => |a| control(ctx, a.computer, .pause),
         .computers_resume => |a| control(ctx, a.computer, .@"resume"),
         .computers_drop => |a| control(ctx, a.computer, .drop),
+        .computers_import => |*a| importFiles(ctx, a),
         .network_set_mode => |a| setMode(ctx, a),
         .network_allow_host => |*a| allowHost(ctx, a),
         .network_revoke_host => |*a| revokeHost(ctx, a),
@@ -372,7 +375,7 @@ fn policyEpoch(op: *const Operation, computer: ids.ComputerId) ?u64 {
         .attach_secret => |*w| .{ w.change.computer, w.epoch },
         .detach_secret => |w| .{ w.change.computer, w.epoch },
         .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => return null,
-        .open_link, .bind_callback, .open_port, .close_port => return null,
+        .open_link, .bind_callback, .open_port, .close_port, .import_files => return null,
     };
     return if (on == computer) epoch else null;
 }
@@ -390,7 +393,7 @@ fn dropHolders(state: *State, computer: ids.ComputerId) void {
     for (state.operations.slice()) |*op| switch (op.work) {
         .delete_secret => |*w| removeId(&w.holders, computer),
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => {},
-        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
 }
 
@@ -417,7 +420,7 @@ fn holdAttached(state: *State, computer: ids.ComputerId) void {
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .attach_secret => |*w| if (w.change.computer == computer) hold(state, w.change.secret, computer),
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .apply_extension => {},
-        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
 }
 
@@ -431,7 +434,7 @@ fn hold(state: *State, secret: ids.SecretId, computer: ids.ComputerId) void {
             w.holders.appendAssumeCapacity(computer);
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => {},
-        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
 }
 
@@ -573,7 +576,7 @@ fn pendingPolicyWidening(state: *const State, computer: ids.ComputerId) bool {
             .change_rules => |*w| if (w.narrowing) continue else w.change.computer,
             .apply_extension => |*w| if (w.narrowing) continue else w.change.computer,
             .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .answer_ask => continue,
-            .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+            .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
         };
         if (on == computer) return true;
     }
@@ -590,7 +593,7 @@ fn passedWidening(state: *State, work: *const Work) bool {
         .change_rules => |*w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
         .apply_extension => |*w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
         .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .answer_ask => return false,
-        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return false,
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => return false,
     };
     return markOf(state, computer).passed(epoch);
 }
@@ -709,6 +712,7 @@ fn setup(ctx: *Ctx, a: *const api.Setup) Error!api.Reply {
         .computer = id,
         .name = a.name,
         .network_mode = a.network_mode,
+        .copy_in = a.copy_in,
     } });
     return accept(.{ .computer = .{ .op = op, .computer = id } });
 }
@@ -735,6 +739,64 @@ fn addComputer(ctx: *Ctx, row: *const api.ComputerRow) Error!void {
     } });
 }
 
+/// What a start does before its driver is asked: each start launches the helper of the next
+/// generation, so what an older one says of the computer is no longer heard, and the helper
+/// launched is handed every secret attached to the computer.
+fn launching(ctx: *Ctx, id: ids.ComputerId) Error!void {
+    const state = ctx.state;
+    const c = rowOf(&state.computers, id);
+    c.helper_gen = markOf(state, id).nextHelperGen() catch |err| switch (err) {
+        error.Overflow => return error.CountersExhausted,
+    };
+    try emitEpochs(ctx, c);
+    holdAttached(state, id);
+}
+
+/// The start a setup's copy-in follows up, once the computer is set up: the same start a call
+/// asks for of a stopped computer, carrying the copy-in it leads to.
+fn startForCopyIn(ctx: *Ctx, id: ids.ComputerId, copy_in: api.ImportSpec) Error!Work {
+    // The table moves a stopped computer on a start: read when compiling, so it cannot refuse.
+    const moving = comptime moves.step(.start, .stopped).moves;
+    try setComputerState(ctx, id, moving.during);
+    try launching(ctx, id);
+    return .{ .control = .{
+        .control = .start,
+        .computer = id,
+        .before = .stopped,
+        .helper_gen = rowOf(&ctx.state.computers, id).helper_gen,
+        .policy_epoch = ctx.state.rowPolicyEpoch(id),
+        .save = null,
+        .copy_in = copy_in,
+    } };
+}
+
+/// `computers.import`: a file or a folder of your Mac copied into a running computer, once. The
+/// import holds the computer until it ends, like a checkpoint being taken.
+fn importFiles(ctx: *Ctx, a: *const api.ImportFiles) Error!api.Reply {
+    const state = ctx.state;
+    const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
+    const c = &state.computers.items[i];
+    if (moves.beingMadeOrDropped(c.state) or c.op != null) return refuse(.operation_under_way);
+    switch (c.state) {
+        .running => {},
+        .setting_up, .stopped, .starting, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => return refuse(.invalid_state),
+    }
+    if (!roomForOperation(ctx)) return refuse(.table_full);
+    const op = try startOperation(ctx, .{ .import_files = .{ .computer = a.computer, .spec = a.spec } });
+    return accept(.{ .op = op });
+}
+
+/// Whether an import holds `computer`.
+fn importHolds(state: *const State, computer: *const api.ComputerRow) bool {
+    const held = computer.op orelse return false;
+    const op = state.operations.items[state_mod.indexOf(&state.operations, held) orelse return false];
+    return switch (op.work) {
+        .import_files => true,
+        .setup, .fork, .control, .restore, .create_checkpoint, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => false,
+        .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .apply_extension => false,
+    };
+}
+
 fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, id) orelse return refuse(.unknown_computer);
@@ -756,16 +818,7 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
     try emit(ctx, .{ .computer_state = .{ .computer = id, .state = moving.during } });
     var save: ?state_mod.Save = null;
     switch (control_kind) {
-        // Each start launches the helper of the next generation: what an older one says of the
-        // computer is no longer heard.
-        .start => {
-            c.helper_gen = markOf(state, id).nextHelperGen() catch |err| switch (err) {
-                error.Overflow => return error.CountersExhausted,
-            };
-            try emitEpochs(ctx, c);
-            // The helper launched is handed every secret attached to the computer.
-            holdAttached(state, id);
-        },
+        .start => try launching(ctx, id),
         .stop => try endRun(ctx, id),
         // A drop takes a checkpoint first, so the computer's last stretch ends at one.
         .drop => save = .{ .checkpoint = try nextId(ids.CheckpointId, &state.next.checkpoint), .taken = false },
@@ -962,7 +1015,7 @@ fn pendingRules(state: *const State, computer: ids.ComputerId, edit: *const api.
                 continue;
             },
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => continue,
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
         };
         const widening_add = !w.narrowing and switch (w.change.edit) {
             .add => true,
@@ -1132,7 +1185,7 @@ fn carryAskWidenings(ctx: *Ctx, computer: ids.ComputerId) Error!void {
         },
         // An install or an enable under way waits no widening: none is under way beside it.
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask, .apply_extension => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
 }
 
@@ -1216,7 +1269,7 @@ fn answerUnderWay(state: *const State, computer: ids.ComputerId, line: u32) bool
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .answer_ask => |*w| if (w.computer == computer and w.line == line) return true,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
     return false;
 }
@@ -1235,7 +1288,7 @@ fn answerVersion(state: *const State, computer: ids.ComputerId, line: *const api
             .apply_extension => |w| .{ w.change.computer, w.epoch, w.narrowing },
             .revoke_host, .unread_host => |*w| .{ w.change.computer, w.epoch, true },
             .setup, .fork, .control, .restore, .allow_host, .read_host, .answer_ask => continue,
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
         };
         if (on == computer and narrowing) version = @max(version, epoch);
     }
@@ -1547,7 +1600,7 @@ fn stagingInUse(state: *const State) bool {
             .disable => {},
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
     return false;
 }
@@ -1559,7 +1612,7 @@ fn extensionChangeOn(state: *const State, computer: ids.ComputerId) bool {
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .apply_extension => |*w| if (w.change.computer == computer) return true,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
     return false;
 }
@@ -1850,7 +1903,7 @@ fn removeExtension(ctx: *Ctx, a: *const api.ExtensionRemove) Error!api.Reply {
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .apply_extension => |*w| if (w.change.id.eql(&a.id)) return refuse(.extension_enabled),
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
     for (state.extensions.constSlice()) |*row| {
         if (row.id.eql(&a.id) and row.enabled) return refuse(.extension_enabled);
@@ -2103,6 +2156,8 @@ fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
     // A fork reads its source: never one that is being made or dropped. A fork of a fork starts
     // only from one recorded made (`GrandchildIsolation`): a fork being made is `setting_up`.
     if (moves.beingMadeOrDropped(state.computers.items[i].state)) return refuse(.operation_under_way);
+    // Nor one an import is copying into: a fork waits for the copy to end.
+    if (importHolds(state, &state.computers.items[i])) return refuse(.operation_under_way);
     // Nor one whose disk is being swapped, nor one a helper the engine lost sight of may write.
     switch (state.computers.items[i].state) {
         .restoring => return refuse(.operation_under_way),
@@ -2218,7 +2273,7 @@ fn bindingOf(state: *const State, link: ids.LinkId) ?usize {
     for (state.operations.constSlice(), 0..) |*op, i| switch (op.work) {
         .bind_callback => |*w| if (w.link.link == link) return i,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => {},
-        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .import_files => {},
     };
     return null;
 }
@@ -2308,10 +2363,12 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
                 .done, .gave_up => {},
             },
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => {},
-            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .import_files => {},
         }
         // A widening a narrowing passed is not taken in, however its driver answered.
         if (passedWidening(state, &state.operations.items[i].work)) finished = .{ .failed = .operation_under_way };
+        ctx.summary = r.summary;
+        defer ctx.summary = null;
         try endOperation(ctx, i, ending, finished);
     } else {
         // A result for an effect no longer under way changes nothing: a driver may answer
@@ -2344,12 +2401,41 @@ fn endOperation(ctx: *Ctx, index: usize, outcome: moves.Outcome, finished: api.O
         if (op.holds()) |id| if (state_mod.indexOf(&state.computer_marks, id)) |m| {
             state.computer_marks.items[m].swap_exited = false;
         };
+        try importEnded(ctx, &op, finished, follow_up != null);
         try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = finished, .computer = op.computer() } });
         // Started once the operation before it is told finished, so a client never holds more
         // operations than the table does.
         if (follow_up) |work| _ = try startOperation(ctx, work);
         if (op.holds()) |id| if (state_mod.indexOf(&state.computers, id) != null) try retireCloses(ctx, id);
     }
+}
+
+/// Tells the end of an import, once and before the end of its operation: an import that ended,
+/// as its driver answered and with what it sent; or a copy-in whose setup or start ended without
+/// a next step, failed with that step's failure, or `invalid_state` when its computer does not
+/// run, with nothing sent.
+fn importEnded(ctx: *Ctx, op: *const Operation, finished: api.OperationOutcome, followed: bool) Error!void {
+    const told = importLine(op, finished, followed, ctx.summary);
+    if (told) |line| try emit(ctx, .{ .files_imported = line });
+}
+
+/// The line `importEnded` tells for `op`, when it tells one.
+fn importLine(op: *const Operation, finished: api.OperationOutcome, followed: bool, summary: ?api.ImportSummary) ?api.FilesImported {
+    const computer, const spec = switch (op.work) {
+        .import_files => |*w| return .{ .computer = w.computer, .op = op.id, .spec = w.spec, .outcome = finished, .summary = summary },
+        .setup => |*w| .{ w.computer, w.copy_in },
+        .control => |*w| .{ w.computer, w.copy_in },
+        .fork, .restore, .create_checkpoint, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => return null,
+        .answer_ask, .attach_secret, .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .apply_extension => return null,
+    };
+    const copy_in = spec orelse return null;
+    if (followed) return null;
+    // A step of a copy-in that ended done with no next step left its computer not running.
+    const outcome: api.OperationOutcome = switch (finished) {
+        .done => .{ .failed = .invalid_state },
+        .failed => finished,
+    };
+    return .{ .computer = computer, .op = op.id, .spec = copy_in, .outcome = outcome, .summary = null };
 }
 
 /// Ends at once every close of `computer`'s ports waiting to be asked again whose helper is no
@@ -2364,7 +2450,7 @@ fn retireCloses(ctx: *Ctx, computer: ids.ComputerId) Error!void {
         const gone = switch (op.work) {
             .close_port => |*w| w.computer == computer and op.waitingUntil() != null and !helperMayHold(state, computer, w.helper_gen),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => false,
-            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port => false,
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .import_files => false,
         };
         if (gone) {
             try endOperation(ctx, i, .failed, .{ .failed = .driver_failed });
@@ -2473,7 +2559,7 @@ fn retried(state: *const State, op: *const Operation, outcome: moves.Outcome) bo
             if (!bindStillWanted(state, w)) return false;
         },
         .setup, .fork, .control, .restore, .allow_host, .read_host, .attach_secret, .create_checkpoint => return false,
-        .open_link, .open_port => return false,
+        .open_link, .open_port, .import_files => return false,
     }
     return true;
 }
@@ -2498,7 +2584,7 @@ fn answerTaken(state: *State, work: *const Work) void {
     const w = switch (work.*) {
         .answer_ask => |*w| w,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension => return,
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return,
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => return,
     };
     if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
         if (state.ask_lines.items[at].line != w.line) return;
@@ -2559,7 +2645,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
                     .done, .failed => {},
                 },
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => {},
-                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
+                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .import_files => {},
             }
             const r = checked.present(op.retry());
             r.wait_until = checked.addClamped(state.awake_ns, backoff(r.tries));
@@ -2572,7 +2658,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
             return true;
         },
         .setup, .fork, .allow_host, .read_host, .attach_secret => return false,
-        .create_checkpoint, .open_link, .open_port => return false,
+        .create_checkpoint, .open_link, .open_port, .import_files => return false,
     }
     // The row's effect is replaced: the answer to the step before no longer finds it.
     op.effect = try nextId(ids.EffectId, &state.next.effect);
@@ -2662,7 +2748,12 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
     const state = ctx.state;
     switch (work.*) {
         .setup => |*w| switch (outcome) {
-            .done => try setComputerState(ctx, w.computer, .stopped),
+            .done => {
+                // A copy-in goes on with a start, then with its import once the computer runs:
+                // the computer set up goes from being made to starting.
+                if (w.copy_in) |copy_in| return try startForCopyIn(ctx, w.computer, copy_in);
+                try setComputerState(ctx, w.computer, .stopped);
+            },
             .failed, .gave_up => try removeComputer(ctx, w.computer),
         },
         .fork => |*w| switch (outcome) {
@@ -2694,6 +2785,14 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                         },
                         .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
                     }
+                    // A setup's copy-in is imported once its start left the computer running.
+                    if (w.copy_in) |copy_in| switch (s) {
+                        .running => switch (outcome) {
+                            .done => return .{ .import_files = .{ .computer = w.computer, .spec = copy_in } },
+                            .failed, .gave_up => {},
+                        },
+                        .setting_up, .stopped, .starting, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
+                    };
                 },
                 .removed => try removeComputer(ctx, w.computer),
             }
@@ -2900,6 +2999,13 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             }
         },
         .open_link => {},
+        // An import changes nothing the engine holds: what it placed is in the computer, and
+        // its line in the record (`importEnded`). A helper that exited meanwhile stops the
+        // computer now.
+        .import_files => |*w| {
+            if (ctx.exited and showsAHelper(rowOf(&state.computers, w.computer).state)) try setComputerState(ctx, w.computer, .stopped);
+            try endExited(ctx, w.computer);
+        },
         .bind_callback => |*w| {
             // The browser is sent to the link only once its port is bound, while the link waits,
             // its time has not passed, and the run that asked goes on, not closed. The bind's row
@@ -3100,7 +3206,7 @@ fn helperListening(ctx: *Ctx, l: *const input.HelperListening) Error!void {
             if (was.tries != w.retry.tries or was.wait_until != w.retry.wait_until) ctx.out.changed = true;
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
     for (state.ask_lines.constSlice(), 0..) |*line, at| {
         if (line.computer != l.computer) continue;
@@ -3133,7 +3239,7 @@ fn swapLaunches(state: *const State, computer: ids.ComputerId, gen: u32) bool {
             .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => return false,
         },
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .apply_extension => {},
-        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
     };
     return false;
 }
@@ -3160,7 +3266,7 @@ fn portFinished(state: *State, port: ids.PortId) ?*bool {
             .open_port => |*w| if (w.port.port == port) return &w.port_finished,
             .close_port => |*w| if (w.port == port) return &w.port_finished,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .apply_extension => {},
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .import_files => {},
         }
     }
     return null;
@@ -3210,7 +3316,7 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
             .bind_callback => |*w| if (bindStillWanted(state, w)) null else if (w.maybe_bound) .gave_up else .failed,
             .close_port => |*w| if (helperMayHold(state, w.computer, w.helper_gen)) null else .failed,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .apply_extension => null,
-            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port => null,
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .import_files => null,
         };
         if (unwanted) |outcome| {
             // At most `limits.waits_ended_per_tick` end per tick: the deadline asks for the clock

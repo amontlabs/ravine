@@ -172,7 +172,7 @@ pub const Catalog = struct {
             .fork_computer => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
-            .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
+            .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
         }
         return wanted;
     }
@@ -284,6 +284,9 @@ fn helperChanged(state: *const core.State, in: *const core.input.Body) ?HelperCh
 }
 
 /// Whether `effect` makes a checkpoint, restores one or forks one.
+/// What a driver that answers every effect at the end of a history says an import sent.
+const settle_summary: api.ImportSummary = .{ .files = 3, .dirs = 1, .links = 0, .bytes = 4096, .skipped_ignored = 1, .skipped_env = 1, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 };
+
 fn checkpointWork(effect: *const core.Effect) bool {
     return switch (effect.*) {
         .create_checkpoint, .restore_checkpoint, .fork_computer => true,
@@ -467,7 +470,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                 },
                 .driver => |a| if (w.asked.items.len > 0) {
                     const waiting = w.asked.items.len;
-                    try w.answer(if (a.pick == actions.asked_last) waiting - 1 else a.pick % waiting, a.outcome, a.around);
+                    try w.answerWith(if (a.pick == actions.asked_last) waiting - 1 else a.pick % waiting, a.outcome, a.around, a.summary);
                 },
                 .stale_result => |a| try w.doStale(a),
                 .observe => |*a| try w.doObserve(a),
@@ -1017,11 +1020,18 @@ pub fn World(comptime core_fault: core.Planted) type {
 
         /// A driver answers the effect at `index` of those it was asked.
         fn answer(w: *Self, index: usize, wanted: DriverOutcome, around: actions.Around) !void {
+            return w.answerWith(index, wanted, around, null);
+        }
+
+        /// A driver answers the effect at `index` of those it was asked, saying what an import
+        /// sent when it says something.
+        fn answerWith(w: *Self, index: usize, wanted: DriverOutcome, around: actions.Around, summary: ?api.ImportSummary) !void {
             const asked = w.asked.items[index];
             const result: DriverResult = .{
                 .effect = asked.row.id,
                 .op = asked.row.op,
                 .outcome = try w.catalog.answer(w.gpa, &asked.row.effect, wanted),
+                .summary = summary,
             };
             switch (try w.feed(&.{ .driver = result }, around)) {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "a driver's result was refused by validation"),
@@ -1158,10 +1168,15 @@ pub fn World(comptime core_fault: core.Planted) type {
                     .open_port => w.bindsAWantedLink(item.row.op),
                     else => false,
                 };
+                const is_import = switch (effect.*) {
+                    .import_files => true,
+                    else => false,
+                };
                 if (w.plants(.checkpoint_never_answered) and is_checkpoint) continue;
                 if (w.plants(.policy_never_answered) and is_policy) continue;
                 if (w.plants(.bind_never_answered) and is_bind) continue;
-                if (w.plants(.driver_never_answers) and !is_checkpoint and !is_policy and !is_bind and !stuck_generic) {
+                if (w.plants(.import_never_answered) and is_import) continue;
+                if (w.plants(.driver_never_answers) and !is_checkpoint and !is_policy and !is_bind and !is_import and !stuck_generic) {
                     stuck_generic = true;
                     continue;
                 }
@@ -1411,6 +1426,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => .invalid_input,
                         .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged => .invalid_input,
                         .log_damaged, .driver_failed, .unknown_panel, .panel_refused => .invalid_input,
+                        .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => .invalid_input,
                     };
                     // Planted: the input is refused, and one byte of the state changes all the
                     // same, with no number, no event and no slot of the log to tell.
@@ -1542,15 +1558,25 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .create_checkpoint, .restore, .fork => checkpoint_work = true,
                 else => {},
             };
+            // The imports and copy-ins under way, and the lines that come to tell them.
+            var imports = laws.importsUnderWay(w.state);
             var answers: usize = 0;
             while (answers < laws.bounds.drain_answers) : (answers += 1) {
                 if (w.nextToAnswer()) |index| {
                     const asked = w.asked.items[index].row;
                     const last = w.state.ring.last;
                     // Planted: a driver says it failed to make a checkpoint, a restore or a fork.
-                    const told: DriverOutcome = if (w.plants(.checkpoint_driver_fails) and checkpointWork(&asked.effect)) .{ .failed = .disk_too_small } else .ok;
-                    try w.answer(index, told, actions.calm);
+                    var told: DriverOutcome = if (w.plants(.checkpoint_driver_fails) and checkpointWork(&asked.effect)) .{ .failed = .disk_too_small } else .ok;
+                    // Planted: a driver says an import found its destination taken.
+                    switch (asked.effect) {
+                        .import_files => if (w.plants(.import_driver_fails)) {
+                            told = .{ .failed = .destination_exists };
+                        },
+                        else => {},
+                    }
+                    try w.answerWith(index, told, actions.calm, settle_summary);
                     if (w.violation != null) return;
+                    laws.watchImports(w.state, &imports, last);
                     if (w.succeeded(asked.op, &asked.effect, last)) |detail| return w.fail(.operations_succeed_without_faults, detail);
                 } else {
                     // An effect waiting to be asked again goes out once the clock passes its wait.
@@ -1579,6 +1605,12 @@ pub fn World(comptime core_fault: core.Planted) type {
             if (w.state.computers.len != 0) w.cov.checked(.policy_converges);
             if (laws.signInsCompleted(w.state, &wanted, ring_before)) |detail| return w.fail(.a_fault_free_sign_in_completes, detail);
             if (wanted.len != 0) w.cov.checked(.a_fault_free_sign_in_completes);
+            if (laws.importsEnded(w.state) orelse laws.importsTold(&imports)) |detail| return w.fail(.every_import_ends, detail);
+            if (imports.len != 0) w.cov.checked(.every_import_ends);
+            if (laws.importsDone(&imports)) |detail| return w.fail(.a_fault_free_import_is_done, detail);
+            for (imports.constSlice()) |*i| {
+                if (!i.exited) w.cov.checked(.a_fault_free_import_is_done);
+            }
             if (laws.operationsEnded(w.state)) |detail| return w.fail(.operations_end_once_drivers_answer, detail);
             if (under_way) w.cov.checked(.operations_end_once_drivers_answer);
 
