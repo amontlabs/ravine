@@ -3,5 +3,6 @@
   "answer": "Ravine builds each recipe with Nix, which pins every package to an exact version and checks its signature, so the same recipe makes the same computer again. A user does not write Nix: a recipe names packages and pieces, and Ravine turns it into Nix, as devbox and Flox do. Ravine builds a recipe inside an isolated, secret-free blank computer made for the build, never on the host, with Nix evaluated in pure mode and network access limited to the pinned sources. Whoever writes a new piece may use Nix inside it. What Nix cannot describe, Ravine does as steps of its own. If Nix cannot build a recipe, no computer is made, and Ravine shows the package that failed and why.",
   "needs": [
     "recipe-pieces"
-  ]
+  ],
+  "verdict": "take"
 }
