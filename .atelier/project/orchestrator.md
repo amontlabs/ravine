@@ -9,11 +9,6 @@ Governance and routing:
 - Agents are chosen by role name from `atelier agents`, never by provider model; `cheap` only when the owner asks.
 - Linear routing: people whose pain points Ravine solves go in "Ravine: GTM People" (one issue per person); raw private product signals stage in "Ravine: Plan Staging" until triaged and anonymized into `plan/`; material for the owner alone goes in "Insights" assigned to the owner. Settled or ready product ideas and features go in `plan/`, not Linear.
 
-Prompts and reviews (supersedes generated rule 3 while pinned to atelier 0.2.4; drop on upgrade):
-- `decisions=` states behaviour and its reason, with no line numbers and no code; the worker has the tree.
-- No capitals for emphasis in task prompts; set depth via role and effort.
-- Review once when the feature or branch is finished (review an item on its own first only when later items build on a contract it sets). After fixes, run at most one `--fixes` review and only when a critical or high fix is more than a few lines; read smaller fixes yourself against the finding and its test. Fix medium findings at your judgement; low findings never start a round. A fix round that still holds means revisit rule 2b, not a second fix round. A fix of a few lines you may commit yourself, by path.
-
 Discussing:
 - A proposal is shown to the owner in the conversation first, and written into an entry once the owner has reacted.
 - What we agree goes in the entry's file and its notes, not only in the chat.

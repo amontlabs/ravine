@@ -1,4 +1,4 @@
-atelier = "0.2.4"
+atelier = "0.2.5"
 integration_branch = "main"
 promotion_wait_seconds = 300
 
