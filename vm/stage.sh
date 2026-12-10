@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Stages Ravine's pinned VM runtime assets (`libkrun.dylib`, `gvproxy`, arm64 Linux `Image`,
-# kernel `config`, and `THIRD_PARTY_NOTICES.txt`) into `app/.vm-out/` (or `--out DIR`).
+# Stages Ravine's pinned VM runtime assets for one target into a directory (`--out DIR`):
+#
+#   darwin-arm64   `libkrun.dylib`, `gvproxy`, arm64 Linux `Image`     default `app/.vm-out/`
+#   linux-x86_64   `libkrun.so`, `gvproxy`, x86_64 Linux `vmlinux`     default `vm/.out/linux-x86_64/`
+#
+# each with the kernel's `config` and `THIRD_PARTY_NOTICES.txt`. `--target` picks the target;
+# without it, it is linux-x86_64 on x86_64 Linux and darwin-arm64 on every other machine.
 #
 # Usage:
 #   vm/stage.sh [--out DIR]                      Download & verify matching prebuilt release archive
 #   vm/stage.sh --check [--out DIR]              Verify staged directory matches current vm/ tree hash
-#   vm/stage.sh --from-source [--out DIR]        Build libkrun, gvproxy and arm64 Linux kernel locally
+#   vm/stage.sh --from-source [--out DIR]        Build libkrun, gvproxy and the Linux kernel locally
 #   vm/stage.sh --package STAGED_DIR OUT_DIR     Package a staged directory into a versioned release tarball
 #   vm/stage.sh --print-hash                     Print the deterministic 16-hex vm tree hash
+#
+# Every form but --print-hash takes --target darwin-arm64|linux-x86_64.
 #
 # Environment overrides:
 #   RAVINE_VM_RUNTIME_REPO       GitHub repo slug (default: amontlabs/ravine)
@@ -17,7 +24,6 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
-default_out="$repo/app/.vm-out"
 notices_src="$repo/app/Resources/THIRD_PARTY_NOTICES.txt"
 
 cleanup_paths=()
@@ -32,13 +38,53 @@ trap cleanup_all EXIT
 usage() {
   cat >&2 <<'EOF'
 usage:
-  vm/stage.sh [--out DIR]
-  vm/stage.sh --check [--out DIR]
-  vm/stage.sh --from-source [--out DIR]
-  vm/stage.sh --package STAGED_DIR OUT_DIR
+  vm/stage.sh [--target darwin-arm64|linux-x86_64] [--out DIR]
+  vm/stage.sh [--target darwin-arm64|linux-x86_64] --check [--out DIR]
+  vm/stage.sh [--target darwin-arm64|linux-x86_64] --from-source [--out DIR]
+  vm/stage.sh [--target darwin-arm64|linux-x86_64] --package STAGED_DIR OUT_DIR
   vm/stage.sh --print-hash
 EOF
   exit 64
+}
+
+# The target of the machine this runs on: the one whose runtime it can run.
+host_target() {
+  if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+    echo linux-x86_64
+  else
+    echo darwin-arm64
+  fi
+}
+
+# Sets what a target's runtime is made of: the name of its libkrun and of its kernel, the
+# start of its archive's name and where it is staged by default. darwin-arm64 was once the
+# only target, so its archive's name does not say it.
+set_target() {
+  target="$1"
+  case "$target" in
+    darwin-arm64)
+      lib_name=libkrun.dylib
+      kernel_name=Image
+      archive_stem=ravine-vm-runtime
+      default_out="$repo/app/.vm-out"
+      ;;
+    linux-x86_64)
+      lib_name=libkrun.so
+      kernel_name=vmlinux
+      archive_stem=ravine-vm-runtime-linux-x86_64
+      default_out="$repo/vm/.out/linux-x86_64"
+      ;;
+    *)
+      echo "vm/stage.sh: unknown target $target (darwin-arm64 or linux-x86_64)" >&2
+      exit 64
+      ;;
+  esac
+}
+
+# The files of a staged directory that SHA256SUMS lists, in the order it lists them.
+summed_files() {
+  printf '%s\n' "$lib_name" gvproxy "$kernel_name" config THIRD_PARTY_NOTICES.txt MANIFEST.json |
+    LC_ALL=C sort
 }
 
 sha256_file() {
@@ -63,6 +109,7 @@ file_size() {
 
 # Deterministic 16-hex hash over every build-relevant file in vm/kernel, vm/libkrun, vm/gvproxy,
 # and app/Resources/THIRD_PARTY_NOTICES.txt. Pure documentation edits (README.md) are excluded.
+# Every target's runtime is built from the same files, so they share the hash.
 compute_vm_hash() {
   (
     cd "$repo"
@@ -82,8 +129,9 @@ compute_vm_hash() {
 write_manifest_and_sums() {
   local dir="$1"
   local hash="$2"
+  local f
 
-  for f in libkrun.dylib gvproxy Image config; do
+  for f in "$lib_name" gvproxy "$kernel_name" config; do
     if [[ ! -s "$dir/$f" ]]; then
       echo "vm/stage.sh: missing or empty $dir/$f" >&2
       return 1
@@ -95,16 +143,16 @@ write_manifest_and_sums() {
     return 1
   fi
   cp "$notices_src" "$dir/THIRD_PARTY_NOTICES.txt"
-  chmod 0755 "$dir/gvproxy" "$dir/libkrun.dylib"
-  chmod 0644 "$dir/Image" "$dir/config" "$dir/THIRD_PARTY_NOTICES.txt"
+  chmod 0755 "$dir/gvproxy" "$dir/$lib_name"
+  chmod 0644 "$dir/$kernel_name" "$dir/config" "$dir/THIRD_PARTY_NOTICES.txt"
 
-  local h_libkrun s_libkrun h_gvproxy s_gvproxy h_image s_image h_config s_config h_notices s_notices
-  h_libkrun="$(sha256_file "$dir/libkrun.dylib")"
-  s_libkrun="$(file_size "$dir/libkrun.dylib")"
+  local h_libkrun s_libkrun h_gvproxy s_gvproxy h_kernel s_kernel h_config s_config h_notices s_notices
+  h_libkrun="$(sha256_file "$dir/$lib_name")"
+  s_libkrun="$(file_size "$dir/$lib_name")"
   h_gvproxy="$(sha256_file "$dir/gvproxy")"
   s_gvproxy="$(file_size "$dir/gvproxy")"
-  h_image="$(sha256_file "$dir/Image")"
-  s_image="$(file_size "$dir/Image")"
+  h_kernel="$(sha256_file "$dir/$kernel_name")"
+  s_kernel="$(file_size "$dir/$kernel_name")"
   h_config="$(sha256_file "$dir/config")"
   s_config="$(file_size "$dir/config")"
   h_notices="$(sha256_file "$dir/THIRD_PARTY_NOTICES.txt")"
@@ -114,11 +162,11 @@ write_manifest_and_sums() {
 {
   "schema": 1,
   "vm_tree_hash": "$hash",
-  "target": "darwin-arm64",
+  "target": "$target",
   "assets": {
-    "libkrun.dylib": { "sha256": "$h_libkrun", "bytes": $s_libkrun },
+    "$lib_name": { "sha256": "$h_libkrun", "bytes": $s_libkrun },
     "gvproxy": { "sha256": "$h_gvproxy", "bytes": $s_gvproxy },
-    "Image": { "sha256": "$h_image", "bytes": $s_image },
+    "$kernel_name": { "sha256": "$h_kernel", "bytes": $s_kernel },
     "config": { "sha256": "$h_config", "bytes": $s_config },
     "THIRD_PARTY_NOTICES.txt": { "sha256": "$h_notices", "bytes": $s_notices }
   }
@@ -126,27 +174,21 @@ write_manifest_and_sums() {
 EOF
   chmod 0644 "$dir/MANIFEST.json"
 
-  local h_manifest
-  h_manifest="$(sha256_file "$dir/MANIFEST.json")"
-  {
-    printf '%s  Image\n' "$h_image"
-    printf '%s  MANIFEST.json\n' "$h_manifest"
-    printf '%s  THIRD_PARTY_NOTICES.txt\n' "$h_notices"
-    printf '%s  config\n' "$h_config"
-    printf '%s  gvproxy\n' "$h_gvproxy"
-    printf '%s  libkrun.dylib\n' "$h_libkrun"
-  } > "$dir/SHA256SUMS"
+  summed_files | while IFS= read -r f; do
+    printf '%s  %s\n' "$(sha256_file "$dir/$f")" "$f"
+  done > "$dir/SHA256SUMS"
   chmod 0644 "$dir/SHA256SUMS"
 }
 
 verify_staged_dir() {
   local dir="$1"
   local want_hash="$2"
+  local f
 
   if [[ ! -d "$dir" ]]; then
     return 1
   fi
-  for f in libkrun.dylib gvproxy Image config THIRD_PARTY_NOTICES.txt MANIFEST.json SHA256SUMS; do
+  for f in "$lib_name" gvproxy "$kernel_name" config THIRD_PARTY_NOTICES.txt MANIFEST.json SHA256SUMS; do
     if [[ ! -s "$dir/$f" ]]; then
       return 1
     fi
@@ -155,13 +197,17 @@ verify_staged_dir() {
     return 1
   fi
 
-  local got_hash
+  local got_hash got_target
   got_hash="$(sed -n 's/^[[:space:]]*"vm_tree_hash":[[:space:]]*"\([0-9a-f]\{16\}\)".*/\1/p' "$dir/MANIFEST.json" | head -n 1)"
   if [[ "$got_hash" != "$want_hash" ]]; then
     return 1
   fi
+  got_target="$(sed -n 's/^[[:space:]]*"target":[[:space:]]*"\([a-z0-9_-]*\)".*/\1/p' "$dir/MANIFEST.json" | head -n 1)"
+  if [[ "$got_target" != "$target" ]]; then
+    return 1
+  fi
 
-  local line expected rel actual count=0
+  local line expected rel actual listed=""
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     expected="${line%%  *}"
@@ -176,10 +222,11 @@ verify_staged_dir() {
     if [[ "$actual" != "$expected" ]]; then
       return 1
     fi
-    count=$((count + 1))
+    listed+="$rel"$'\n'
   done < "$dir/SHA256SUMS"
 
-  [[ "$count" -eq 6 ]]
+  # SHA256SUMS lists this target's files, each once and nothing else.
+  [[ "$listed" == "$(summed_files)"$'\n' ]]
 }
 
 atomic_replace_dir() {
@@ -206,16 +253,17 @@ atomic_replace_dir() {
 do_package() {
   local staged_dir="$1"
   local out_dir="$2"
-  local hash archive tmp_stage archive_tmp sum
+  local hash archive tmp_stage archive_tmp sum f
+  local members=()
 
   hash="$(compute_vm_hash)"
-  archive="ravine-vm-runtime-$hash.tar.xz"
+  archive="$archive_stem-$hash.tar.xz"
   mkdir -p "$out_dir"
 
   tmp_stage="$(mktemp -d "${TMPDIR:-/tmp}/ravine-vm-pkg.XXXXXX")"
   cleanup_paths+=("$tmp_stage")
 
-  for f in libkrun.dylib gvproxy Image config; do
+  for f in "$lib_name" gvproxy "$kernel_name" config; do
     if [[ ! -s "$staged_dir/$f" ]]; then
       echo "vm/stage.sh: --package requires $staged_dir/$f" >&2
       exit 1
@@ -226,9 +274,11 @@ do_package() {
   write_manifest_and_sums "$tmp_stage" "$hash"
   verify_staged_dir "$tmp_stage" "$hash"
 
+  while IFS= read -r f; do
+    members+=("$f")
+  done < <({ summed_files; echo SHA256SUMS; } | LC_ALL=C sort)
   archive_tmp="$out_dir/$archive.tmp.$$"
-  COPYFILE_DISABLE=1 tar -C "$tmp_stage" -cJf "$archive_tmp" \
-    Image MANIFEST.json SHA256SUMS THIRD_PARTY_NOTICES.txt config gvproxy libkrun.dylib
+  COPYFILE_DISABLE=1 tar -C "$tmp_stage" -cJf "$archive_tmp" "${members[@]}"
   mv "$archive_tmp" "$out_dir/$archive"
 
   sum="$(sha256_file "$out_dir/$archive")"
@@ -237,7 +287,7 @@ do_package() {
   cp "$tmp_stage/SHA256SUMS" "$out_dir/SHA256SUMS"
   cp "$tmp_stage/THIRD_PARTY_NOTICES.txt" "$out_dir/THIRD_PARTY_NOTICES.txt"
 
-  echo "packaged $out_dir/$archive (sha256 $sum, vm hash $hash)"
+  echo "packaged $out_dir/$archive (sha256 $sum, vm hash $hash, target $target)"
 }
 
 do_download() {
@@ -251,7 +301,7 @@ do_download() {
     return 0
   fi
 
-  archive="ravine-vm-runtime-$hash.tar.xz"
+  archive="$archive_stem-$hash.tar.xz"
   sumfile="$archive.sha256"
   repo_slug="${RAVINE_VM_RUNTIME_REPO:-amontlabs/ravine}"
   base_url="${RAVINE_VM_RUNTIME_BASE_URL:-https://github.com/$repo_slug/releases/download/vm-runtime-$hash}"
@@ -277,7 +327,7 @@ do_download() {
 
   if ! curl -fsSL --retry 3 "$base_url/$sumfile" -o "$sum_tmp"; then
     echo "vm/stage.sh: failed to fetch $base_url/$sumfile" >&2
-    echo "vm/stage.sh: if this vm/ tree hash ($hash) has no published release yet, run vm/stage.sh --from-source" >&2
+    echo "vm/stage.sh: if this vm/ tree hash ($hash) has no published $target release yet, run vm/stage.sh --from-source" >&2
     exit 1
   fi
 
@@ -308,7 +358,9 @@ do_download() {
   stage_tmp="$(mktemp -d "$parent/.vm-out.stage.XXXXXX")"
   cleanup_paths+=("$stage_tmp")
   tar -C "$stage_tmp" -xJf "$cached"
-  chmod 0755 "$stage_tmp/gvproxy" "$stage_tmp/libkrun.dylib"
+  if [[ -f "$stage_tmp/gvproxy" && -f "$stage_tmp/$lib_name" ]]; then
+    chmod 0755 "$stage_tmp/gvproxy" "$stage_tmp/$lib_name"
+  fi
 
   if ! verify_staged_dir "$stage_tmp" "$hash"; then
     echo "vm/stage.sh: extracted archive failed manifest or SHA256SUMS verification" >&2
@@ -320,6 +372,34 @@ do_download() {
   echo "vm/stage.sh: staged $out_dir (hash $hash)"
 }
 
+# Builds the arm64 kernel `Image` into DIR: on arm64 Linux itself, elsewhere in a linux/arm64
+# container.
+build_arm64_kernel() {
+  local dir="$1" os="$2" arch="$3"
+
+  if [[ "$os" == "Linux" && ( "$arch" == "aarch64" || "$arch" == "arm64" ) ]]; then
+    echo "vm/stage.sh: building arm64 Linux kernel natively..."
+    "$repo/vm/kernel/build.sh" --arch arm64 "$dir"
+  elif command -v docker >/dev/null 2>&1; then
+    echo "vm/stage.sh: building arm64 Linux kernel in linux/arm64 container..."
+    docker run --rm --platform linux/arm64 \
+      -v "$repo/vm/kernel:/src:ro" \
+      -v "$dir:/out" \
+      ubuntu:24.04 \
+      bash -euo pipefail -c '
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends \
+          build-essential bc bison flex libssl-dev libelf-dev curl patch xz-utils ca-certificates
+        /src/build.sh --arch arm64 /out
+      '
+  else
+    echo "vm/stage.sh --from-source: building the arm64 Linux kernel on $os requires Docker/OrbStack (linux/arm64) or an arm64 Linux host" >&2
+    echo "vm/stage.sh: or run vm/stage.sh (without --from-source) to fetch the prebuilt CI release" >&2
+    exit 1
+  fi
+}
+
 do_from_source() {
   local out_dir="$1"
   local hash parent work stage_tmp os arch
@@ -327,6 +407,12 @@ do_from_source() {
   hash="$(compute_vm_hash)"
   os="$(uname -s)"
   arch="$(uname -m)"
+  # libkrun.so is built by the machine's own Rust toolchain and the x86_64 kernel by its own
+  # compiler: neither is cross-compiled.
+  if [[ "$target" == "linux-x86_64" && "$(host_target)" != "linux-x86_64" ]]; then
+    echo "vm/stage.sh --from-source: the linux-x86_64 runtime is built on x86_64 Linux, not on $os $arch" >&2
+    exit 1
+  fi
   parent="$(dirname "$out_dir")"
   mkdir -p "$parent"
 
@@ -334,7 +420,7 @@ do_from_source() {
   stage_tmp="$(mktemp -d "$parent/.vm-out.stage.XXXXXX")"
   cleanup_paths+=("$work" "$stage_tmp")
 
-  # 1. Build libkrun.dylib
+  # 1. Build libkrun
   if ! command -v cargo >/dev/null 2>&1; then
     echo "vm/stage.sh --from-source: cargo is required to build libkrun" >&2
     exit 1
@@ -342,9 +428,9 @@ do_from_source() {
   echo "vm/stage.sh: building libkrun..."
   "$repo/vm/libkrun/verify-patches.sh" --keep "$work/libkrun"
   (cd "$work/libkrun" && cargo build --release -p libkrun --features blk,net,ffi)
-  cp "$work/libkrun/target/release/libkrun.dylib" "$stage_tmp/libkrun.dylib"
-  chmod 0755 "$stage_tmp/libkrun.dylib"
-  if [[ "$os" == "Darwin" ]]; then
+  cp "$work/libkrun/target/release/$lib_name" "$stage_tmp/$lib_name"
+  chmod 0755 "$stage_tmp/$lib_name"
+  if [[ "$target" == "darwin-arm64" && "$os" == "Darwin" ]]; then
     install_name_tool -id @executable_path/../Frameworks/libkrun.dylib "$stage_tmp/libkrun.dylib"
     codesign --force --sign - "$stage_tmp/libkrun.dylib"
   fi
@@ -356,37 +442,27 @@ do_from_source() {
   fi
   echo "vm/stage.sh: building gvproxy..."
   "$repo/vm/gvproxy/verify-patches.sh" --keep "$work/gvproxy"
-  (cd "$work/gvproxy" && GOOS=darwin GOARCH=arm64 go build -o "$stage_tmp/gvproxy" ./cmd/gvproxy)
+  if [[ "$target" == "linux-x86_64" ]]; then
+    # Without cgo the binary is static: it runs whatever C library the machine has.
+    (cd "$work/gvproxy" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$stage_tmp/gvproxy" ./cmd/gvproxy)
+  else
+    (cd "$work/gvproxy" && GOOS=darwin GOARCH=arm64 go build -o "$stage_tmp/gvproxy" ./cmd/gvproxy)
+  fi
   chmod 0755 "$stage_tmp/gvproxy"
-  if [[ "$os" == "Darwin" ]]; then
+  if [[ "$target" == "darwin-arm64" && "$os" == "Darwin" ]]; then
     codesign --force --sign - "$stage_tmp/gvproxy"
   fi
 
-  # 3. Build arm64 Linux kernel Image
+  # 3. Build the Linux kernel
   mkdir -p "$work/kernel-out"
-  if [[ "$os" == "Linux" && ( "$arch" == "aarch64" || "$arch" == "arm64" ) ]]; then
-    echo "vm/stage.sh: building arm64 Linux kernel natively..."
-    "$repo/vm/kernel/build.sh" "$work/kernel-out"
-  elif command -v docker >/dev/null 2>&1; then
-    echo "vm/stage.sh: building arm64 Linux kernel in linux/arm64 container..."
-    docker run --rm --platform linux/arm64 \
-      -v "$repo/vm/kernel:/src:ro" \
-      -v "$work/kernel-out:/out" \
-      ubuntu:24.04 \
-      bash -euo pipefail -c '
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends \
-          build-essential bc bison flex libssl-dev libelf-dev curl patch xz-utils ca-certificates
-        /src/build.sh /out
-      '
+  if [[ "$target" == "linux-x86_64" ]]; then
+    echo "vm/stage.sh: building x86_64 Linux kernel natively..."
+    "$repo/vm/kernel/build.sh" --arch x86_64 "$work/kernel-out"
   else
-    echo "vm/stage.sh --from-source: building the arm64 Linux kernel on $os requires Docker/OrbStack (linux/arm64) or an arm64 Linux host" >&2
-    echo "vm/stage.sh: or run vm/stage.sh (without --from-source) to fetch the prebuilt CI release" >&2
-    exit 1
+    build_arm64_kernel "$work/kernel-out" "$os" "$arch"
   fi
 
-  cp "$work/kernel-out/Image" "$stage_tmp/Image"
+  cp "$work/kernel-out/$kernel_name" "$stage_tmp/$kernel_name"
   cp "$work/kernel-out/config" "$stage_tmp/config"
 
   write_manifest_and_sums "$stage_tmp" "$hash"
@@ -397,7 +473,8 @@ do_from_source() {
 }
 
 mode="download"
-out_dir="$default_out"
+target_arg=""
+out_dir=""
 pkg_staged=""
 pkg_out=""
 
@@ -427,6 +504,11 @@ while [[ $# -gt 0 ]]; do
       out_dir="$2"
       shift 2
       ;;
+    --target)
+      [[ $# -ge 2 ]] || usage
+      target_arg="$2"
+      shift 2
+      ;;
     -h | --help)
       usage
       ;;
@@ -435,6 +517,9 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+set_target "${target_arg:-$(host_target)}"
+out_dir="${out_dir:-$default_out}"
 
 case "$mode" in
   print-hash)
@@ -445,7 +530,7 @@ case "$mode" in
     if verify_staged_dir "$out_dir" "$hash"; then
       echo "vm/stage.sh: ok ($out_dir, hash $hash)"
     else
-      echo "vm/stage.sh: $out_dir does not match vm tree hash $hash (run vm/stage.sh)" >&2
+      echo "vm/stage.sh: $out_dir does not match vm tree hash $hash for $target (run vm/stage.sh)" >&2
       exit 1
     fi
     ;;

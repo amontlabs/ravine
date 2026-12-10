@@ -2,7 +2,8 @@
 
 Ravine ships three patched VM runtime components inside `Ravine.app`: the [arm64 kernel](kernel/README.md)
 (`Image`), [libkrun](libkrun/README.md) (`libkrun.dylib`) and [gvproxy](gvproxy/README.md)
-(`gvproxy`).
+(`gvproxy`). The same three are built for an x86_64 Linux host as `vmlinux`, `libkrun.so` and
+`gvproxy`.
 
 ## Staging the VM runtime
 
@@ -23,14 +24,21 @@ vm/stage.sh --from-source
 in `SHA256SUMS`. `app/Scripts/bundle-app.sh` copies those assets into `Ravine.app` (release builds
 require them).
 
+Each command takes `--target darwin-arm64` or `--target linux-x86_64`. Without it the target is
+linux-x86_64 on x86_64 Linux and darwin-arm64 on any other machine. The linux-x86_64 runtime is
+staged into `vm/.out/linux-x86_64/`, and its archive is named
+`ravine-vm-runtime-linux-x86_64-<hash>.tar.xz`. No archive of it is published yet: build it on
+x86_64 Linux with `vm/stage.sh --from-source`.
+
 ## Base Ubuntu image
 
 `Ravine.app` does not bundle a Linux disk image. On the first Linux computer creation,
-`ravine-engine` downloads the pinned Ubuntu 26.04 LTS arm64 cloud image into `<data>/base/`, checks
-its SHA-256, converts it from qcow2 to whole-disk ext4, and boots it once offline with
-`ravine-helper` to prepare `<data>/base/disk.raw` and its SSH keys.
+`ravine-engine` downloads the pinned Ubuntu 26.04 LTS cloud image of the host's architecture
+(arm64 on a Mac, amd64 on x86_64 Linux) into `<data>/base/`, checks its SHA-256, converts it from
+qcow2 to whole-disk ext4, and boots it once offline with `ravine-helper` to prepare
+`<data>/base/disk.raw` and its SSH keys.
 
-For manual image work outside `ravine-engine`, `image/fetch-image.sh IMGDIR` and
+For manual image work outside `ravine-engine`, `image/fetch-image.sh [--arch arm64|amd64] IMGDIR` and
 `KERNEL=/path/to/Image HELPER=/path/to/helper image/prep-base.sh IMGDIR OUT` remain available.
 The whole-disk ext4 layout on `/dev/vda` lets the kernel refuse raw writes to the mounted block
 device.

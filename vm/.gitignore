@@ -1,0 +1,2 @@
+# Where vm/stage.sh stages a runtime that is not the Mac app's (vm/.out/<target>/).
+.out/

@@ -130,7 +130,7 @@ jobs:
           VM_HASH: ${{ needs.meta.outputs.hash }}
         run: |
           mkdir -p "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/out"
-          vm/kernel/build.sh "$RUNNER_TEMP/kernel"
+          vm/kernel/build.sh --arch arm64 "$RUNNER_TEMP/kernel"
           cp "$RUNNER_TEMP/kernel/Image" "$RUNNER_TEMP/out/Image"
           cp "$RUNNER_TEMP/kernel/config" "$RUNNER_TEMP/out/config"
 
@@ -179,15 +179,16 @@ jobs:
         env:
           VM_HASH: ${{ needs.meta.outputs.hash }}
         run: |
+          # This runner is x86_64 Linux, whose own target is linux-x86_64: name the Mac's.
           chmod 0755 "$RUNNER_TEMP/staged/gvproxy" "$RUNNER_TEMP/staged/libkrun.dylib"
-          vm/stage.sh --package "$RUNNER_TEMP/staged" "$RUNNER_TEMP/release"
+          vm/stage.sh --target darwin-arm64 --package "$RUNNER_TEMP/staged" "$RUNNER_TEMP/release"
           cp "$RUNNER_TEMP/staged/ravine-linux-kernel-source-$VM_HASH.tar" "$RUNNER_TEMP/release/"
           cp "$RUNNER_TEMP/staged/ravine-linux-kernel-source-$VM_HASH.tar.sha256" "$RUNNER_TEMP/release/"
           # Smoke-test staging back from the packaged archive before publishing.
           RAVINE_VM_RUNTIME_BASE_URL="file://$RUNNER_TEMP/release" \
           RAVINE_VM_RUNTIME_CACHE="$RUNNER_TEMP/cache" \
-            vm/stage.sh --out "$RUNNER_TEMP/verify-out"
-          vm/stage.sh --check --out "$RUNNER_TEMP/verify-out"
+            vm/stage.sh --target darwin-arm64 --out "$RUNNER_TEMP/verify-out"
+          vm/stage.sh --target darwin-arm64 --check --out "$RUNNER_TEMP/verify-out"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
