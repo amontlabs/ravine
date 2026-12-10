@@ -42,5 +42,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Developers work from more than one machine, and reaching the same computer from each keeps one continuous place where the agents work."
-  }
+  },
+  "verdict": "take"
 }
