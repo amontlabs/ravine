@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- The picture a link to the site shows when shared: public/og.png is a 1200 x 630 capture of this page, opened from the dev server. -->
+<!-- The pictures a link to the site shows when shared: public/og.png is a 1200 x 630 capture of this page and public/og-workshop.png one of this page with ?card=workshop, both opened from the dev server. -->
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
@@ -105,5 +105,23 @@
     <h1>Computers for agents, built on <em>deterministic</em> primitives.</h1>
     <p class="pitch">Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top.</p>
     <p class="byline">by Amont Labs</p>
+    <script>
+      // The words of each card; the frame, brand and type above are shared.
+      const cards = {
+        workshop: {
+          address: 'ravine.sh/workshop',
+          headline: 'What is <em>built</em>, what is planned,<br />and what you can propose.',
+          size: '74px',
+          pitch: "Explore Ravine's features, what is built and planned, properties checked in code, and community feature proposals.",
+        },
+      };
+      const card = cards[new URLSearchParams(location.search).get('card')];
+      if (card) {
+        document.querySelector('.address').textContent = card.address;
+        document.querySelector('h1').innerHTML = card.headline;
+        document.querySelector('h1').style.fontSize = card.size;
+        document.querySelector('.pitch').textContent = card.pitch;
+      }
+    </script>
   </body>
 </html>
