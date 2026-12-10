@@ -34,6 +34,7 @@ public enum RavineEventKind: String, Codable, Sendable, CaseIterable {
     case askLineClosed = "ask_line_closed"
     case extensionRow = "extension_row"
     case extensionRowRemoved = "extension_row_removed"
+    case filesImported = "files_imported"
 }
 
 /// What happened: every change of the state a client sees is one of these.
@@ -83,6 +84,9 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     case extensionRow(ExtensionRow)
     /// An extension's row on a computer was removed: the extension was removed.
     case extensionRowRemoved(computer: UInt64, id: String)
+    /// An import ended: what your Mac sent and left behind, or why nothing was placed. Told just
+    /// before the import's `operation_finished`.
+    case filesImported(FilesImported)
 
     public struct CallRefused: Hashable, Sendable, Decodable {
         public let session: UInt64
@@ -184,6 +188,7 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .askLineClosed: .askLineClosed
         case .extensionRow: .extensionRow
         case .extensionRowRemoved: .extensionRowRemoved
+        case .filesImported: .filesImported
         }
     }
 
@@ -284,6 +289,7 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .extensionRowRemoved:
             let d = try data(ExtensionRowRef.self)
             self = .extensionRowRemoved(computer: d.computer, id: d.id)
+        case .filesImported: self = .filesImported(try data(FilesImported.self))
         }
     }
 }
@@ -344,7 +350,7 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":6,"events":[...]}`.
+    /// `{"v":7,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
         try RavineJSON.decode(Events.self, from: data).events
     }

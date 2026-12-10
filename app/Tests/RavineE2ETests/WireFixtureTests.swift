@@ -478,6 +478,73 @@ extension RavineE2ETests {
             try WireFixture.settle(answers)
         }
 
+        /// `ravine-e2e-engine`, whose mock driver completes every import with a fixed summary: a
+        /// computer set up with a copy-in, then one import more, each told by its
+        /// `files_imported` event; the setup's copy-in runs as a setup, a start and an import,
+        /// each the follow-up of the one before.
+        @MainActor @Test func importAnswersHaveTheFieldsOfTheFixtures() throws {
+            var answers = TakenAnswers()
+            try withBareEngine(.mock) { _, client in
+                let c = RawCalls(client: client)
+                _ = try c.read { ravine_engine_snapshot($0, $1) }
+                func imported(_ n: Int) -> ([EventRecord]) -> Bool {
+                    { $0.filter { if case .filesImported = $0.event { true } else { false } }.count >= n }
+                }
+                let copyIn = ImportSpec(source: "/Users/fixture/code/shop-api", dest: "shop-api", includeEnv: true)
+                let setUp = try withRavineStr("main") { name in
+                    try withImportSpec(copyIn) { spec in
+                        try c.mutate { ravine_computers_setup_with_copy_in($0, name, NetworkMode.limited.rawCode, spec, $1) }
+                    }
+                }
+                #expect(setUp.taken)
+                var batches = try c.follow(until: imported(1))
+                let snapshot = try RavineJSON.decode(RavineProjection.self, from: try c.read { ravine_engine_snapshot($0, $1) })
+                let main = try #require(snapshot.computers.first { $0.name == "main" })
+                #expect(main.state == .running)
+
+                // Through the client, as the app sends it.
+                let spec = ImportSpec(source: "/Users/fixture/notes/review.md", dest: "notes/review.md", httpsRemotes: true)
+                let accepted = try client.computersImport(computer: main.id, spec: spec)
+                #expect(accepted.op != nil)
+                batches += try c.follow(until: imported(1))
+                // A destination the engine refuses is refused before anything runs.
+                #expect(throws: RavineError.self) {
+                    try client.computersImport(computer: main.id, spec: ImportSpec(source: "/tmp/x", dest: "../x"))
+                }
+
+                var events: [EventRecord] = []
+                var kept: [Any] = []
+                for batch in batches {
+                    events += try FollowResult.decodeEvents(batch)
+                    let object = try JSONSerialization.jsonObject(with: batch) as? [String: Any]
+                    for event in object?["events"] as? [[String: Any]] ?? [] {
+                        let inner = event["event"] as? [String: Any]
+                        let kind = inner?["kind"] as? String ?? ""
+                        let opKind = (inner?["data"] as? [String: Any])?["kind"] as? String
+                        if kind == "files_imported" || (kind == "operation_started" && opKind == "import_files") { kept.append(event) }
+                    }
+                }
+                answers.keep("import_events.json", try JSONSerialization.data(
+                    withJSONObject: ["v": RavineJSON.version, "events": kept], options: [.sortedKeys]))
+
+                // The copy-in's steps, in order, and each import's end just before its operation's.
+                let started = events.compactMap { if case .operationStarted(let s) = $0.event { s.kind } else { nil } }
+                #expect(started == [.setup, .start, .importFiles, .importFiles])
+                let ends = events.compactMap { if case .filesImported(let e) = $0.event { e } else { nil } }
+                #expect(ends.map(\.spec) == [copyIn, spec])
+                #expect(ends.allSatisfy { $0.outcome == .done && $0.computer == main.id && $0.summary?.files == 42 })
+                for end in ends {
+                    let at = try #require(events.firstIndex { if case .filesImported(let e) = $0.event { e == end } else { false } })
+                    guard case .operationFinished(let op, .done, main.id) = events[at + 1].event else {
+                        Issue.record("files_imported is not just before its operation's end")
+                        continue
+                    }
+                    #expect(op == end.op)
+                }
+            }
+            try WireFixture.settle(answers)
+        }
+
         /// `ravine-e2e-engine`, whose mock driver completes every effect: a computer's record as
         /// its sources write it, read back through the client and shown as what Ravine knows.
         @MainActor @Test func liveRecordLinesDecodeAndAreShownAsWhatRavineKnows() throws {

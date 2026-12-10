@@ -51,6 +51,7 @@ pub const Call = union(enum(u8)) {
     extensions_disable: api.ExtensionOnComputer = 29,
     extensions_enable: api.SealedExtensionChange = 30,
     extensions_remove: api.ExtensionRemove = 31,
+    computers_import: api.ImportFiles = 32,
 };
 
 /// One thing an extension's install or enable adds to a computer that it lacks.
@@ -292,7 +293,7 @@ fn asCalled(call: *const Call) Call {
     var out = call.*;
     switch (out) {
         .extensions_install, .extensions_enable => |*c| c.total = 0,
-        .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
+        .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => {},
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => {},
         .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
         .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => {},
@@ -313,6 +314,7 @@ fn mutation(wire: *const api.SealedCall) Call {
             .pause => |a| .{ .computers_pause = a },
             .@"resume" => |a| .{ .computers_resume = a },
             .drop => |a| .{ .computers_drop = a },
+            .import => |a| .{ .computers_import = a },
         },
         .network => |c| switch (c) {
             .set_mode => |a| .{ .network_set_mode = a },
@@ -424,7 +426,11 @@ fn text(t: anytype) ValidationError![]const u8 {
 
 fn checkCall(call: *const Call) ValidationError!void {
     switch (call.*) {
-        .computers_setup => |*a| try checkName(try text(&a.name)),
+        .computers_setup => |*a| {
+            try checkName(try text(&a.name));
+            if (a.copy_in) |*spec| try checkImport(spec);
+        },
+        .computers_import => |*a| try checkImport(&a.spec),
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
         .network_set_mode, .network_ask_unlisted => {},
         .network_add_rule => |*a| try checkRule(&a.rule),
@@ -594,6 +600,39 @@ pub fn validUtf8(t: []const u8) bool {
             if ((b == 0xf0 and second < 0x90) or (b == 0xf4 and second > 0x8f)) return false;
         }
         i += n;
+    }
+    return true;
+}
+
+fn checkImport(spec: *const api.ImportSpec) ValidationError!void {
+    if (!validImportSource(try text(&spec.source))) return error.InvalidInput;
+    if (!validGuestPath(try text(&spec.dest))) return error.InvalidInput;
+}
+
+/// The file or folder an import copies from your Mac: an absolute path with no control byte.
+pub fn validImportSource(path: []const u8) bool {
+    if (path.len == 0 or path.len > api.Path.capacity or path[0] != '/') return false;
+    for (path) |c| {
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Where an import lands in a computer, relative to its user's home: names separated by `/`,
+/// none empty, `.` or `..`, none starting with `-` (never read as an option), no control byte,
+/// and a first name other than `.ravine`, where the import stages its copy. So it never leaves
+/// the home nor lands in an import's own files, and the guest's scripts read it only as a path.
+pub fn validGuestPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > api.GuestPath.capacity) return false;
+    const first = std.mem.indexOfScalar(u8, path, '/') orelse path.len;
+    if (std.mem.eql(u8, path[0..first], ".ravine")) return false;
+    var names = std.mem.splitScalar(u8, path, '/');
+    while (names.next()) |name| {
+        if (name.len == 0 or name[0] == '-') return false;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+        for (name) |c| {
+            if (c < 0x20 or c == 0x7f) return false;
+        }
     }
     return true;
 }
@@ -1014,4 +1053,19 @@ test "a control byte is refused in any parameter of the query, named redirect_ur
         };
     }
     try std.testing.expectEqual(@as(?u16, null), try callbackPort("https://auth.example.com/a?foo=bar%20baz"));
+}
+
+test "an import's destination stays in the home: no empty, dot or option-like name, no control byte" {
+    for ([_][]const u8{ "app", "code/app", "a b/c.d", "é/x", ".config/app", "x..y", "a/.ravine", ".ravine2" }) |ok| {
+        try std.testing.expect(validGuestPath(ok));
+    }
+    for ([_][]const u8{ "", "/app", "app/", "a//b", ".", "..", "a/../b", "./a", "-rf", "a/-x", "a\x00b", "a\nb", "a\x7fb", ".ravine", ".ravine/import/x" }) |bad| {
+        try std.testing.expect(!validGuestPath(bad));
+    }
+    const long: [256]u8 = @splat('a');
+    try std.testing.expect(!validGuestPath(&long));
+    try std.testing.expect(validImportSource("/Users/me/app"));
+    for ([_][]const u8{ "", "app", "~/app", "/a\x00b", "/a\tb" }) |bad| {
+        try std.testing.expect(!validImportSource(bad));
+    }
 }

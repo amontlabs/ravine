@@ -29,7 +29,9 @@ import Testing
 
     static func userActionSupport(_ kind: UserAction.Kind) -> EngineSupport {
         switch kind {
-        case .setUpComputer, .start, .stop, .pause, .resume, .drop,
+        // `files-imported-from-your-mac`: `computers.setup` with a copy-in and `computers.import`
+        // (protocol v7), carried out by the HelperDriver's import.
+        case .setUpComputer, .setUpComputerWithCopyIn, .importFiles, .start, .stop, .pause, .resume, .drop,
              .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret, .detachSecret, .deleteSecret,
              .createCheckpoint, .restoreCheckpoint, .fork,
@@ -57,7 +59,7 @@ import Testing
         }
         // Zero quarantined audit waivers remain (B2 + B13 closed).
         #expect(quarantined.isEmpty)
-        #expect(UserAction.Kind.allCases.count == 29)
+        #expect(UserAction.Kind.allCases.count == 31)
     }
 
     @Test func everyPortKindAndNetworkModeMatchesProtocolCodes() {

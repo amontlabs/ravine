@@ -3,6 +3,10 @@ import RavineClient
 /// Every change the person can ask for from the app: one mutating call of the engine each.
 public enum UserAction: Sendable {
     case setUpComputer(name: String, networkMode: NetworkMode)
+    /// Sets a computer up, then starts it and copies `copyIn` from the Mac into it, once.
+    case setUpComputerWithCopyIn(name: String, networkMode: NetworkMode, copyIn: ImportSpec)
+    /// Copies a file or folder of the Mac into a running computer, once.
+    case importFiles(computer: UInt64, spec: ImportSpec)
     case start(computer: UInt64)
     case stop(computer: UInt64)
     case pause(computer: UInt64)
@@ -47,7 +51,7 @@ public enum UserAction: Sendable {
 
     /// Which action it is, without any value it carries.
     public enum Kind: String, Hashable, Sendable, CaseIterable {
-        case setUpComputer, start, stop, pause, resume, drop
+        case setUpComputer, setUpComputerWithCopyIn, start, stop, pause, resume, drop, importFiles
         case setNetworkMode, allowHost, revokeHost, readHost, unreadHost
         case addSecret, attachSecret, detachSecret, deleteSecret
         case createCheckpoint, restoreCheckpoint, fork
@@ -59,6 +63,8 @@ public enum UserAction: Sendable {
     public var kind: Kind {
         switch self {
         case .setUpComputer: .setUpComputer
+        case .setUpComputerWithCopyIn: .setUpComputerWithCopyIn
+        case .importFiles: .importFiles
         case .start: .start
         case .stop: .stop
         case .pause: .pause
@@ -105,25 +111,26 @@ public enum UserAction: Sendable {
         case .detachSecret(let secret, _): .detachSecret(secretId: secret)
         case .addSecret(let name, let hosts, _): .addSecret(name: name, allowedHosts: hosts)
         case .deleteSecret(let secret): .deleteSecret(secretId: secret)
-        case .setUpComputer(let name, let mode): .setUpComputer(name: name, mode: mode)
+        case .setUpComputer(let name, let mode), .setUpComputerWithCopyIn(let name, let mode, _):
+            .setUpComputer(name: name, mode: mode)
         case .fork(let source, let checkpoint, let name):
             .forkComputer(sourceComputer: source, checkpoint: checkpoint, name: name)
         case .createCheckpoint(_, let name): .createCheckpoint(name: name)
         case .restoreCheckpoint(_, let checkpoint): .restoreCheckpoint(checkpoint: checkpoint)
         case .start, .stop, .pause, .resume, .drop: .lifecycle(kind)
         case .approveLink, .denyLink, .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension,
-             .disableExtension, .removeExtension: nil
+             .disableExtension, .removeExtension, .importFiles: nil
         }
     }
 
     /// What the action acts on: one action at a time per key.
     public var key: ActionKey {
         switch self {
-        case .start(let c), .stop(let c), .pause(let c), .resume(let c), .drop(let c):
+        case .start(let c), .stop(let c), .pause(let c), .resume(let c), .drop(let c), .importFiles(let c, _):
             .computer(c)
         case .createCheckpoint(let c, _), .restoreCheckpoint(let c, _):
             .computer(c)
-        case .setUpComputer(let name, _), .fork(_, _, let name):
+        case .setUpComputer(let name, _), .setUpComputerWithCopyIn(let name, _, _), .fork(_, _, let name):
             .newComputer(name: name)
         case .setNetworkMode(let c, _):
             .networkMode(computer: c)
@@ -157,6 +164,9 @@ public enum UserAction: Sendable {
     func call(on client: any RavineClientProtocol) throws(RavineError) -> RavineAcceptedResult {
         switch self {
         case .setUpComputer(let name, let mode): try client.computersSetup(name: name, networkMode: mode)
+        case .setUpComputerWithCopyIn(let name, let mode, let copyIn):
+            try client.computersSetup(name: name, networkMode: mode, copyIn: copyIn)
+        case .importFiles(let c, let spec): try client.computersImport(computer: c, spec: spec)
         case .start(let c): try client.computersStart(computer: c)
         case .stop(let c): try client.computersStop(computer: c)
         case .pause(let c): try client.computersPause(computer: c)
@@ -212,9 +222,9 @@ public enum UserAction: Sendable {
     /// classed when it is added.
     public var namesByNumber: Bool {
         switch self {
-        case .setUpComputer, .addSecret, .removeExtension:
+        case .setUpComputer, .setUpComputerWithCopyIn, .addSecret, .removeExtension:
             false
-        case .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
+        case .importFiles, .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .attachSecret, .detachSecret, .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort,
              .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension, .disableExtension:
             true
@@ -251,7 +261,7 @@ extension UserAction.Kind {
         switch self {
         case .stop, .restoreCheckpoint, .drop, .deleteSecret:
             true
-        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
+        case .setUpComputer, .setUpComputerWithCopyIn, .importFiles, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
              .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
              .installExtension, .enableExtension, .disableExtension, .removeExtension:
@@ -266,7 +276,7 @@ extension UserAction.Kind {
         case .stop: "Programs running in it end, and work held only in memory is lost."
         case .restoreCheckpoint: "Programs running in it end, and its disk goes back to the checkpoint."
         case .drop, .deleteSecret: "This cannot be undone."
-        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
+        case .setUpComputer, .setUpComputerWithCopyIn, .importFiles, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
              .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
              .installExtension, .enableExtension, .disableExtension, .removeExtension:
@@ -278,6 +288,8 @@ extension UserAction.Kind {
     public var title: String {
         switch self {
         case .setUpComputer: "Set up computer"
+        case .setUpComputerWithCopyIn: "Set up and copy in"
+        case .importFiles: "Import"
         case .start: "Start"
         case .stop: "Stop"
         case .pause: "Pause"
@@ -313,6 +325,8 @@ extension UserAction.Kind {
     public var progressText: String {
         switch self {
         case .setUpComputer: "Setting up computer"
+        case .setUpComputerWithCopyIn: "Setting up and copying in"
+        case .importFiles: "Copying from your Mac"
         case .start: "Starting"
         case .stop: "Stopping"
         case .pause: "Pausing"

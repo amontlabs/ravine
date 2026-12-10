@@ -161,6 +161,9 @@ public final class RavineStore {
     public static let sequenceCapacity = 64
     /// How each operation of this history ended, as `follow` said.
     public private(set) var completedOpsInHistory = CompletedOps()
+    /// Each computer's latest import of this history: under way, or how it ended, as the events
+    /// `follow` delivered told it (`files_imported`).
+    public private(set) var importsByComputer: [UInt64: ImportStatus] = [:]
     /// Live base-image acquisition progress read from `<dataDirectory>/base/status.json` while a
     /// computer setup is in flight; `nil` whenever idle or once the image is ready.
     public private(set) var baseImageStatus: BaseImageStatus?
@@ -634,7 +637,11 @@ public final class RavineStore {
             switch record.event {
             case .operationFinished(let op, let outcome, _):
                 completedOpsInHistory.record(op, outcome)
-            case .operationStarted, .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState,
+            case .operationStarted(let started):
+                if started.kind == .importFiles, let c = started.computer { importsByComputer[c] = .copying(op: started.op) }
+            case .filesImported(let e):
+                importsByComputer[e.computer] = .ended(e)
+            case .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState,
                  .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .hostRead, .hostUnread,
                  .secretAdded, .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .computerEpochs, .ruleAdded, .ruleRemoved, .askUnlisted, .askLine,
@@ -652,9 +659,33 @@ public final class RavineStore {
         let present = Set(p.computers.map(\.id))
         if case .computer(let id) = activeView, !present.contains(id) { activeView = .overview }
         pruneComputers(keeping: present)
+        syncImports(p)
         updateFleetSummary()
         rebuildHistory()
         syncBaseImagePolling()
+    }
+
+    /// Puts away the line of a computer's import that ended; one under way stays.
+    public func dismissImport(computer c: UInt64) {
+        switch importsByComputer[c] {
+        case .ended?, .unseen?: importsByComputer[c] = nil
+        default: break
+        }
+    }
+
+    /// Keeps each computer's import status to the state shown: an import the state shows under
+    /// way is copying, and one said to copy whose operation is gone with no end told (a resync
+    /// skipped its events) becomes unseen: its result is not known, and it is no longer shown
+    /// copying for ever.
+    private func syncImports(_ p: RavineProjection) {
+        let running = Set(p.operations.filter { $0.kind == .importFiles }.map(\.id))
+        for op in p.operations where op.kind == .importFiles {
+            guard let c = op.computer else { continue }
+            if importsByComputer[c] != .copying(op: op.id) { importsByComputer[c] = .copying(op: op.id) }
+        }
+        for (c, status) in importsByComputer {
+            if case .copying(let op) = status, !running.contains(op) { importsByComputer[c] = .unseen }
+        }
     }
 
     /// Drops what was read of computers that are gone, and every read of them under way. Their
@@ -681,6 +712,7 @@ public final class RavineStore {
         drop(&sshInfoByComputer) { !present.contains($0) }
         keep(&scopeByComputer)
         keep(&lensByComputer)
+        keep(&importsByComputer)
         drop(&receiptsByQuery) { !present.contains($0.computer) }
         drop(&extensionInspects) { key in key.computer.map { !present.contains($0) } ?? false }
         drop(&panelViews) { !present.contains($0.computer) }
@@ -761,6 +793,7 @@ public final class RavineStore {
         panelViews = [:]
         if extensionImport != .importing { extensionImport = .idle }
         completedOpsInHistory = CompletedOps()
+        importsByComputer = [:]
         observedComputerNames = [:]
         historyComputerNames = [:]
         historyEntries = []
@@ -1251,7 +1284,8 @@ public final class RavineStore {
                  .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
                  .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
                  .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
-                 .panelRefused, .ruleIdTaken:
+                 .panelRefused, .ruleIdTaken, .sourceUnreadable, .destinationExists, .importTooLarge, .sourceChanged,
+                 .guestDiskFull, .nothingToImport:
                 return false
             // The library refused the call before sending anything.
             case .handleClosed, .invalidArgument, .notInitialized, .alreadyInitialized, .leftOpen, .invalidBuffer,
@@ -1287,7 +1321,8 @@ public final class RavineStore {
                  .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
                  .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
                  .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
-                 .panelRefused, .ruleIdTaken, .invalidArgument, .outOfMemory, .notInitialized, .alreadyInitialized,
+                 .panelRefused, .ruleIdTaken, .sourceUnreadable, .destinationExists, .importTooLarge, .sourceChanged,
+                 .guestDiskFull, .nothingToImport, .invalidArgument, .outOfMemory, .notInitialized, .alreadyInitialized,
                  .leftOpen, .protocolViolation, .invalidBuffer, .unknown:
                 return false
             }
@@ -2022,7 +2057,7 @@ public final class RavineStore {
                 refreshInspects(computer: c)
             case .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs, .askUnlisted, .askLine,
-                 .askLineClosed:
+                 .askLineClosed, .filesImported:
                 // The state shown holds them; a computer's record is read again once the
                 // operation that wrote them ends.
                 break

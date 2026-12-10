@@ -107,6 +107,11 @@ pub const ExtensionChange = struct {
     action: ExtensionAction,
 };
 
+/// A copy of a file or a folder of your Mac into a running computer, once
+/// (`files-imported-from-your-mac`). The driver walks the source, sends what its filters keep and
+/// places it at the destination with nothing replaced; its result carries what it sent.
+pub const ImportFiles = struct { computer: ids.ComputerId, spec: api.ImportSpec };
+
 pub const Effect = union(enum(u8)) {
     setup_computer: SetupComputer = 1,
     start_computer: StartComputer = 2,
@@ -133,6 +138,7 @@ pub const Effect = union(enum(u8)) {
     change_rules: Policy(api.RulesChange) = 22,
     answer_ask: AnswerAsk = 23,
     apply_extension: Policy(ExtensionChange) = 24,
+    import_files: ImportFiles = 25,
 };
 
 /// An effect under way, and the operation it belongs to.
@@ -148,6 +154,13 @@ pub const DriverFailure = enum(u8) {
     disk_too_small = 2,
     unknown_checkpoint = 3,
     port_busy = 4,
+    /// The failures of an import, each told as its own code.
+    source_unreadable = 5,
+    destination_exists = 6,
+    import_too_large = 7,
+    source_changed = 8,
+    guest_disk_full = 9,
+    nothing_to_import = 10,
 
     pub fn code(f: DriverFailure) api.ErrorCode {
         return switch (f) {
@@ -155,6 +168,12 @@ pub const DriverFailure = enum(u8) {
             .disk_too_small => .disk_too_small,
             .unknown_checkpoint => .unknown_checkpoint,
             .port_busy => .port_busy,
+            .source_unreadable => .source_unreadable,
+            .destination_exists => .destination_exists,
+            .import_too_large => .import_too_large,
+            .source_changed => .source_changed,
+            .guest_disk_full => .guest_disk_full,
+            .nothing_to_import => .nothing_to_import,
         };
     }
 };
@@ -172,4 +191,7 @@ pub const DriverResult = struct {
     effect: ids.EffectId,
     op: ids.OperationId,
     outcome: DriverOutcome,
+    /// What an import sent and left behind, done or failed; null for every other effect, and
+    /// for an import whose walk did not run.
+    summary: ?api.ImportSummary = null,
 };

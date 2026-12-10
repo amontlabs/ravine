@@ -99,6 +99,9 @@ pub const Projection = struct {
     fn applyEvent(self: *Projection, event: *const api.Event) ApplyError!void {
         switch (event.*) {
             .session_registered, .session_evicted, .call_refused => {},
+            // An import's line is a fact of the record: the state a client shows holds nothing
+            // of it.
+            .files_imported => {},
             .computer_added => |*e| try append(&self.computers, .{
                 .id = e.computer,
                 .name = e.name,

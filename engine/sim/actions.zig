@@ -184,6 +184,9 @@ pub const Driver = struct {
     pick: u16,
     outcome: core.effects.DriverOutcome,
     around: Around,
+    /// What the driver says an import sent, whatever the effect: the core reads it only of an
+    /// import.
+    summary: ?api.ImportSummary = null,
 };
 
 pub const Stale = enum(u8) {

@@ -99,6 +99,8 @@ public enum OperationKind: String, Codable, Sendable, CaseIterable {
     case installExtension = "install_extension"
     case disableExtension = "disable_extension"
     case enableExtension = "enable_extension"
+    /// A file or a folder of your Mac copied into a computer, asked for or a setup's copy-in.
+    case importFiles = "import_files"
 }
 
 /// How an operation ended: `{"kind":"done"}`, or `{"kind":"failed","data":"<code>"}`.
@@ -646,7 +648,7 @@ public enum ExportOutput: Hashable, Sendable {
     case written(path: String)
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
-    /// text; with one it is `{"v":6,"kind":"written","data":"<path>"}`.
+    /// text; with one it is `{"v":7,"kind":"written","data":"<path>"}`.
     static func decode(_ data: Data, wroteToPath: Bool) throws(RavineError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {

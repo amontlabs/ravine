@@ -116,6 +116,8 @@ final class FakeEngine: @unchecked Sendable {
         var widening = false
         /// The line of the computer's ask an answer is for.
         var line: UInt32? = nil
+        /// The copy-in a setup or a start goes on to import: a failure of either ends it.
+        var copyIn: ImportSpec? = nil
         /// Changes the state and returns the events of the operation's end.
         let finish: (FakeEngine, OperationOutcome) -> [(RavineEventKind, [String: Any])]
     }
@@ -218,6 +220,13 @@ final class FakeEngine: @unchecked Sendable {
     var unpinned = false
     /// The outcome operations end with when `autoFinish` is on.
     var autoOutcome: OperationOutcome = .done
+    /// What every import says it sent and left behind, on every end of it but a refused walk.
+    var importSummary: ImportSummary? = ImportSummary(
+        files: 42, dirs: 7, links: 1, bytes: 123_456, skippedIgnored: 3, skippedEnv: 1, skippedLinksOutside: 1,
+        repositories: 1, sshRemotes: 1)
+    /// The operation the engine starts once an operation ends, as a setup's copy-in goes on to a
+    /// start and then to its import.
+    private var followUps: [UInt64: (FakeEngine, OperationOutcome) -> Void] = [:]
     /// Every read a client made, in order: which client, what it read, and, for a record, from
     /// when (nil: the whole record).
     private(set) var readLog: [ReadCall] = []
@@ -652,21 +661,108 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    /// Leaves `files_imported` out of what operations end with, as a follow resync that skipped it.
+    var dropsImportEnds = false
+
     var runningOps: [UInt64] { locked { running.keys.sorted() } }
 
     private func finishLocked(_ op: UInt64, outcome: OperationOutcome) {
         guard let r = running.removeValue(forKey: op) else { return }
         var events = r.finish(self, outcome)
+        if dropsImportEnds { events.removeAll { $0.0 == .filesImported } }
+        if let spec = r.copyIn, let c = r.computer, case .failed = outcome {
+            events.append(filesImported(c, op, spec, outcome, walked: false))
+        }
         state.operations.removeAll { $0.id == op }
         if let c = r.computer, let i = state.computers.firstIndex(where: { $0.id == c }), state.computers[i].op == op {
             state.computers[i].op = nil
         }
-        let outcomeJSON: [String: Any] = switch outcome {
+        events.append((.operationFinished, ["op": op, "outcome": Self.outcomeJSON(outcome), "computer": Wire.null(r.computer)]))
+        input(events)
+        if let next = followUps.removeValue(forKey: op) { next(self, outcome) }
+    }
+
+    /// Starts `next` as the follow-up of `op`, and ends it at once when operations do.
+    private func then(_ op: UInt64, _ next: @escaping (FakeEngine) -> UInt64?) {
+        followUps[op] = { e, outcome in
+            guard case .done = outcome, let started = next(e) else { return }
+            if e.autoFinish { e.finishLocked(started, outcome: e.autoOutcome) }
+        }
+    }
+
+    static func outcomeJSON(_ outcome: OperationOutcome) -> [String: Any] {
+        switch outcome {
         case .done: ["kind": "done"]
         case .failed(let code): ["kind": "failed", "data": code.engineName ?? ""]
         }
-        events.append((.operationFinished, ["op": op, "outcome": outcomeJSON, "computer": Wire.null(r.computer)]))
-        input(events)
+    }
+
+    static func specJSON(_ spec: ImportSpec) -> [String: Any] {
+        [
+            "source": spec.source, "dest": spec.dest, "include_ignored": spec.includeIgnored,
+            "include_env": spec.includeEnv, "https_remotes": spec.httpsRemotes,
+        ]
+    }
+
+    static func summaryJSON(_ s: ImportSummary?) -> Any {
+        guard let s else { return NSNull() }
+        return [
+            "files": s.files, "dirs": s.dirs, "links": s.links, "bytes": s.bytes,
+            "skipped_ignored": s.skippedIgnored, "skipped_env": s.skippedEnv,
+            "skipped_links_outside": s.skippedLinksOutside, "skipped_special": s.skippedSpecial,
+            "skipped_unreadable": s.skippedUnreadable, "repositories": s.repositories, "ssh_remotes": s.sshRemotes,
+            "remotes_rewritten": s.remotesRewritten, "credentials_removed": s.credentialsRemoved,
+            "attempts": s.attempts,
+        ] as [String: Any]
+    }
+
+    /// The `files_imported` event of an import, or of a copy-in that ended before its import.
+    func filesImported(_ c: UInt64, _ op: UInt64, _ spec: ImportSpec, _ outcome: OperationOutcome, walked: Bool) -> (RavineEventKind, [String: Any]) {
+        (.filesImported, [
+            "computer": c, "op": op, "spec": Self.specJSON(spec), "outcome": Self.outcomeJSON(outcome),
+            "summary": walked ? Self.summaryJSON(importSummary) : NSNull(),
+        ])
+    }
+
+    /// Copies `spec` into running computer `c`: an operation that holds it until it ends.
+    func importFiles(_ c: UInt64, _ spec: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
+        let row = try idle(c)
+        guard row.state == .running else { throw .failed(.invalidState, message: "") }
+        if ImportSpec.destProblem(spec.dest) != nil || !spec.source.hasPrefix("/") {
+            throw .failed(.invalidInput, message: "")
+        }
+        let op = startImport(c, spec)
+        return RavineAcceptedResult(op: op, computer: c)
+    }
+
+    private func startImport(_ c: UInt64, _ spec: ImportSpec) -> UInt64 {
+        var op: UInt64 = 0
+        op = start(.importFiles, computer: c, holds: true) { e, outcome in
+            let walked: Bool = switch outcome {
+            case .failed(.sourceUnreadable), .failed(.importTooLarge), .failed(.nothingToImport): false
+            default: true
+            }
+            return [e.filesImported(c, op, spec, outcome, walked: walked)]
+        }
+        return op
+    }
+
+    /// Sets a computer up, then starts it and imports `copyIn`, each operation the follow-up of
+    /// the one before. A setup or a start that fails ends the copy-in with its own event.
+    func setup(name: String, mode: NetworkMode, copyIn: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
+        if ImportSpec.destProblem(copyIn.dest) != nil || !copyIn.source.hasPrefix("/") {
+            throw .failed(.invalidInput, message: "")
+        }
+        let accepted = try setup(name: name, mode: mode)
+        guard let setupOp = accepted.op, let c = accepted.computer else { return accepted }
+        running[setupOp]?.copyIn = copyIn
+        then(setupOp) { e in
+            guard let started = try? e.lifecycle(c, .start), let startOp = started.op else { return nil }
+            e.running[startOp]?.copyIn = copyIn
+            e.then(startOp) { e in e.startImport(c, copyIn) }
+            return startOp
+        }
+        return accepted
     }
 
     /// Starts an operation: its row, and the computer it holds.
@@ -1316,7 +1412,7 @@ final class FakeEngine: @unchecked Sendable {
 
     func engineStatusRow() -> EngineStatus {
         Wire.decode(EngineStatus.self, [
-            "v": 6, "version": 4, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
+            "v": 7, "version": 4, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
             "recorder_state": "running", "computers_count": state.computers.count,
         ] as [String: Any])
     }
@@ -1423,6 +1519,12 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
 
     func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.setup(name: name, mode: networkMode) }
+    }
+    func computersSetup(name: String, networkMode: NetworkMode, copyIn: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.setup(name: name, mode: networkMode, copyIn: copyIn) }
+    }
+    func computersImport(computer: UInt64, spec: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.importFiles(computer, spec) }
     }
     func computersList() throws(RavineError) -> [ComputerSummary] { try notHere() }
     func computersGet(computer: UInt64) throws(RavineError) -> ComputerSummary { try notHere() }

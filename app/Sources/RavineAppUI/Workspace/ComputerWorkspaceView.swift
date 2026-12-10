@@ -139,6 +139,10 @@ struct ComputerWorkspaceView: View {
                 copyReceiptTrigger: copyReceiptTrigger,
                 exportReceiptTrigger: exportReceiptTrigger)
 
+            if let status = store.importsByComputer[computerId] {
+                ImportResultLine(status: status) { store.dismissImport(computer: computerId) }
+            }
+
             HStack(spacing: 0) {
                 // Full-height 3-column workbench layout (`listcol(lensbar + list) | 340pt insp | 360pt dock`):
                 // each lens renders its own full-height 340pt Inspector beside its top-padded list column,
@@ -2130,6 +2134,7 @@ extension OperationKind {
         case .installExtension: "Installing extension"
         case .disableExtension: "Disabling extension"
         case .enableExtension: "Enabling extension"
+        case .importFiles: DesignCopy.Progress.importFiles
         }
     }
 }

@@ -1167,6 +1167,7 @@ private enum SpineMorePage: Equatable {
     case menu
     case ssh
     case fork(checkpoint: UInt64, history: String?)
+    case importFiles(history: String?)
 }
 
 private struct SpineMorePopover: View {
@@ -1195,6 +1196,8 @@ private struct SpineMorePopover: View {
             SpineInlineForkPopover(
                 store: store, computer: computer, checkpoint: cp, history: pinnedHistory,
                 onForked: onForked, onClose: onClose)
+        case .importFiles(let pinnedHistory):
+            ImportPanel(store: store, computer: computer, history: pinnedHistory, onClose: onClose)
         }
     }
 
@@ -1218,6 +1221,14 @@ private struct SpineMorePopover: View {
             MachinedMenuRow(title: "SSH details…", symbol: "doc.text") {
                 page = .ssh
             }
+            MachinedMenuRow(
+                title: DesignCopy.Imports.open, symbol: "square.and.arrow.down",
+                isDisabled: offline || computer.state != .running || held
+            ) {
+                page = .importFiles(history: pinnedHistory)
+            }
+            .help(computer.state == .running ? DesignCopy.Imports.openWhy : DesignCopy.Imports.openNotRunning)
+            .accessibilityIdentifier(RavineAccessibilityID.panelImportOpen)
             verifyRow
 
             MachinedMenuSeparator()

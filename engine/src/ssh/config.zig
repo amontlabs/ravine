@@ -61,7 +61,7 @@ const header =
 /// `EnableEscapeCommandline` (before 9.2) read the block: the proxy then refuses what such an ssh
 /// does, since it has the command line on. Each is one an agent in the computer, or a command line, could
 /// otherwise use to reach back into the Mac or to sign in by another way than the key.
-const fixed_options = [_][]const u8{
+pub const fixed_options = [_][]const u8{
     "IgnoreUnknown EnableEscapeCommandline",
     "IdentitiesOnly yes",
     "StrictHostKeyChecking yes",

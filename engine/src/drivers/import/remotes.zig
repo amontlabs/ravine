@@ -1,0 +1,618 @@
+//! What an import changes in the Git configs it copies: the copy only, never the file on the
+//! Mac.
+//!
+//! - Credentials are always taken out, each one counted once:
+//!   - the userinfo of a URL of any scheme, in any value and in a section's name
+//!     (`[url "https://token@host/"]`): all of it, or in an SSH URL only its password, since
+//!     the user there names an account and is no secret;
+//!   - the userinfo of a proxy written with no scheme (`user:pass@proxy:port`) in `http.proxy`,
+//!     `https.proxy`, `http.<url>.proxy` and `remote.<name>.proxy`, which Git hands to curl as
+//!     an `http://` URL;
+//!   - every `http.*.extraheader` entry, every entry of a `credential` section, and the
+//!     passwords Git keeps in plain text for mail: `sendemail.*.smtpPass` and `imap.pass`.
+//! - SSH remotes are counted: a `url` or `pushurl` that is scp-like (`[user@]host:path`) or an
+//!   `ssh://` URL. The computer has no key for them. When asked, each is rewritten to HTTPS:
+//!   `git@host:owner/repo.git` to `https://host/owner/repo.git`, `ssh://[user@]host/path` to
+//!   `https://host/path`. One with a port, or a path a URL cannot carry, is left as it is and
+//!   still counted.
+//!
+//! The file is read as Git reads it (`config.c`): a UTF-8 byte order mark at its start skipped
+//! (and sent as it is), sections in brackets with an optional quoted subsection, `key = value` lines whose values may be quoted, escaped and continued over lines
+//! with a trailing `\`, and comments after `#` or `;`. A line that does not read is left as it is.
+
+const std = @import("std");
+
+pub const Options = struct { https_remotes: bool };
+
+pub const Scanned = struct {
+    /// The config as it is sent.
+    text: []u8,
+    ssh_remotes: u16 = 0,
+    remotes_rewritten: u16 = 0,
+    credentials_removed: u16 = 0,
+};
+
+/// One logical line of a config: where it starts and ends in the text, and what it holds.
+pub const Line = struct {
+    start: usize,
+    /// After its newline, or the end of the text.
+    end: usize,
+    kind: union(enum) {
+        /// Blank, a comment, or a line that does not read.
+        other,
+        section: Header,
+        /// A key, with the section in force, and its value decoded (null for a key alone).
+        entry: struct { header: Header, key: []const u8, key_start: usize, value: ?[]const u8 },
+    },
+};
+
+pub const Header = struct {
+    name: []const u8,
+    sub: ?[]const u8,
+    /// Where the subsection's quoted text sits in the line, to rewrite it.
+    sub_span: ?[2]usize = null,
+};
+
+/// Reads the logical lines of a config, one at a time. Decoded values live in `buf` until the
+/// next call.
+pub const Reader = struct {
+    text: []const u8,
+    /// Past the byte order mark, when the text starts with one.
+    pos: usize = 0,
+    header: Header = .{ .name = "", .sub = null },
+    value_buf: std.ArrayList(u8) = .empty,
+    sub_buf: std.ArrayList(u8) = .empty,
+    spare_buf: std.ArrayList(u8) = .empty,
+    gpa: std.mem.Allocator,
+
+    /// A reader of `text` from its first line, past a byte order mark as Git skips it.
+    pub fn init(gpa: std.mem.Allocator, text: []const u8) Reader {
+        return .{ .text = text, .gpa = gpa, .pos = if (std.mem.startsWith(u8, text, bom)) bom.len else 0 };
+    }
+
+    pub fn deinit(r: *Reader) void {
+        r.value_buf.deinit(r.gpa);
+        r.sub_buf.deinit(r.gpa);
+        r.spare_buf.deinit(r.gpa);
+    }
+
+    pub fn next(r: *Reader) error{OutOfMemory}!?Line {
+        if (r.pos >= r.text.len) return null;
+        const start = r.pos;
+        const t = r.text;
+        var i = start;
+        while (i < t.len and (t[i] == ' ' or t[i] == '\t')) i += 1;
+        if (i >= t.len or t[i] == '\n' or t[i] == '\r' or t[i] == '#' or t[i] == ';') return r.skipLine(start);
+        if (t[i] == '[') {
+            const parsed = try r.parseHeader(i) orelse return r.skipLine(start);
+            r.header = parsed.header;
+            // A key may follow the header on the same line.
+            var j = parsed.after;
+            while (j < t.len and (t[j] == ' ' or t[j] == '\t')) j += 1;
+            if (j < t.len and std.ascii.isAlphabetic(t[j])) {
+                r.pos = j;
+                if (try r.parseEntry(j)) |entry| {
+                    // The header and the key, as one line whose key starts after the header.
+                    return .{ .start = start, .end = entry.end, .kind = .{ .entry = .{ .header = r.header, .key = entry.key, .key_start = j, .value = entry.value } } };
+                }
+            }
+            const line = r.skipLine(start);
+            return .{ .start = line.start, .end = line.end, .kind = .{ .section = r.header } };
+        }
+        if (!std.ascii.isAlphabetic(t[i])) return r.skipLine(start);
+        const entry = try r.parseEntry(i) orelse return r.skipLine(start);
+        return .{ .start = start, .end = entry.end, .kind = .{ .entry = .{ .header = r.header, .key = entry.key, .key_start = i, .value = entry.value } } };
+    }
+
+    fn skipLine(r: *Reader, start: usize) Line {
+        const nl = std.mem.indexOfScalarPos(u8, r.text, start, '\n');
+        r.pos = if (nl) |n| n + 1 else r.text.len;
+        return .{ .start = start, .end = r.pos, .kind = .other };
+    }
+
+    const ParsedHeader = struct { header: Header, after: usize };
+
+    fn parseHeader(r: *Reader, open: usize) error{OutOfMemory}!?ParsedHeader {
+        const t = r.text;
+        var i = open + 1;
+        const name_start = i;
+        while (i < t.len and (std.ascii.isAlphanumeric(t[i]) or t[i] == '-' or t[i] == '.')) i += 1;
+        const name = t[name_start..i];
+        if (name.len == 0) return null;
+        if (i < t.len and t[i] == ']') return .{ .header = .{ .name = name, .sub = null }, .after = i + 1 };
+        if (i >= t.len or (t[i] != ' ' and t[i] != '\t')) return null;
+        while (i < t.len and (t[i] == ' ' or t[i] == '\t')) i += 1;
+        if (i >= t.len or t[i] != '"') return null;
+        const quote_start = i;
+        i += 1;
+        // Read into the spare buffer: the header in force points into the other one until this
+        // one reads whole.
+        r.spare_buf.clearRetainingCapacity();
+        while (true) {
+            if (i >= t.len or t[i] == '\n') return null;
+            if (t[i] == '"') break;
+            if (t[i] == '\\') {
+                i += 1;
+                if (i >= t.len or t[i] == '\n') return null;
+            }
+            try r.spare_buf.append(r.gpa, t[i]);
+            i += 1;
+        }
+        const quote_end = i + 1;
+        if (quote_end >= t.len or t[quote_end] != ']') return null;
+        std.mem.swap(std.ArrayList(u8), &r.sub_buf, &r.spare_buf);
+        return .{ .header = .{ .name = name, .sub = r.sub_buf.items, .sub_span = .{ quote_start, quote_end } }, .after = quote_end + 1 };
+    }
+
+    const ParsedEntry = struct { key: []const u8, value: ?[]const u8, end: usize };
+
+    fn parseEntry(r: *Reader, key_start: usize) error{OutOfMemory}!?ParsedEntry {
+        const t = r.text;
+        var i = key_start;
+        while (i < t.len and (std.ascii.isAlphanumeric(t[i]) or t[i] == '-')) i += 1;
+        const key = t[key_start..i];
+        while (i < t.len and (t[i] == ' ' or t[i] == '\t')) i += 1;
+        if (i >= t.len or t[i] == '\n' or (t[i] == '\r' and i + 1 < t.len and t[i + 1] == '\n')) {
+            r.pos = if (i >= t.len) t.len else if (t[i] == '\n') i + 1 else i + 2;
+            return .{ .key = key, .value = null, .end = r.pos };
+        }
+        if (t[i] == '#' or t[i] == ';') {
+            const line = r.skipLine(key_start);
+            return .{ .key = key, .value = null, .end = line.end };
+        }
+        if (t[i] != '=') return null;
+        i += 1;
+        // The value, as Git's `parse_value` reads it.
+        r.value_buf.clearRetainingCapacity();
+        var quote = false;
+        var comment = false;
+        var spaces: usize = 0;
+        while (true) {
+            if (i >= t.len) break;
+            var ch = t[i];
+            i += 1;
+            if (ch == '\r' and i < t.len and t[i] == '\n') {
+                ch = '\n';
+                i += 1;
+            }
+            if (ch == '\n') {
+                if (quote) return null;
+                break;
+            }
+            if (comment) continue;
+            if ((ch == ' ' or ch == '\t') and !quote) {
+                if (r.value_buf.items.len > 0) spaces += 1;
+                continue;
+            }
+            if (!quote and (ch == ';' or ch == '#')) {
+                comment = true;
+                continue;
+            }
+            while (spaces > 0) : (spaces -= 1) try r.value_buf.append(r.gpa, ' ');
+            if (ch == '\\') {
+                if (i >= t.len) return null;
+                var esc = t[i];
+                i += 1;
+                if (esc == '\r' and i < t.len and t[i] == '\n') {
+                    esc = '\n';
+                    i += 1;
+                }
+                switch (esc) {
+                    '\n' => continue,
+                    't' => try r.value_buf.append(r.gpa, '\t'),
+                    'b' => try r.value_buf.append(r.gpa, 8),
+                    'n' => try r.value_buf.append(r.gpa, '\n'),
+                    '\\', '"' => try r.value_buf.append(r.gpa, esc),
+                    else => return null,
+                }
+                continue;
+            }
+            if (ch == '"') {
+                quote = !quote;
+                continue;
+            }
+            try r.value_buf.append(r.gpa, ch);
+        }
+        if (quote) return null;
+        r.pos = i;
+        return .{ .key = key, .value = r.value_buf.items, .end = i };
+    }
+};
+
+/// The UTF-8 byte order mark, which Git skips at the start of a config.
+pub const bom = "\xEF\xBB\xBF";
+
+/// The value of `section.key` (no subsection) in `text`, the last one set; null when none is.
+pub fn find(gpa: std.mem.Allocator, text: []const u8, section: []const u8, key: []const u8) error{OutOfMemory}!?[]u8 {
+    var r: Reader = .init(gpa, text);
+    defer r.deinit();
+    var found: ?[]u8 = null;
+    errdefer if (found) |f| gpa.free(f);
+    while (try r.next()) |line| switch (line.kind) {
+        .other, .section => {},
+        .entry => |e| {
+            if (e.header.sub != null or !std.ascii.eqlIgnoreCase(e.header.name, section) or !std.ascii.eqlIgnoreCase(e.key, key)) continue;
+            const v = e.value orelse continue;
+            if (found) |f| gpa.free(f);
+            found = try gpa.dupe(u8, v);
+        },
+    };
+    return found;
+}
+
+/// The config `text` as it is sent, and what was found and changed in it.
+pub fn scan(gpa: std.mem.Allocator, text: []const u8, opts: Options) error{OutOfMemory}!Scanned {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var result: Scanned = .{ .text = &.{} };
+    var r: Reader = .init(gpa, text);
+    defer r.deinit();
+    try out.appendSlice(gpa, text[0..r.pos]);
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(gpa);
+    while (try r.next()) |line| {
+        const raw = text[line.start..line.end];
+        switch (line.kind) {
+            .other => try out.appendSlice(gpa, raw),
+            .section => |h| try writeHeaderLine(gpa, &out, text, line, h, &result, null),
+            .entry => |e| {
+                const value = e.value;
+                // The header, when the key shares its line.
+                const header_part = text[line.start..e.key_start];
+                const has_header = std.mem.indexOfScalar(u8, header_part, '[') != null;
+                if (has_header) try writeHeaderLine(gpa, &out, text, line, e.header, &result, e.key_start);
+                const section = e.header.name;
+                const lead = if (has_header) "" else header_part;
+                if (isCredentialEntry(section, e.key)) {
+                    result.credentials_removed +|= 1;
+                    if (has_header) try out.append(gpa, '\n');
+                    continue;
+                }
+                // The line as it is, its indentation kept; after a header, from its key.
+                const whole = text[if (has_header) e.key_start else line.start..line.end];
+                const v = value orelse {
+                    try out.appendSlice(gpa, whole);
+                    continue;
+                };
+                scratch.clearRetainingCapacity();
+                var changed = false;
+                const is_url = std.ascii.eqlIgnoreCase(e.key, "url") or std.ascii.eqlIgnoreCase(e.key, "pushurl");
+                var current: []const u8 = v;
+                if (is_url) {
+                    if (sshKind(current)) |_| {
+                        result.ssh_remotes +|= 1;
+                        if (opts.https_remotes) {
+                            if (try httpsOf(gpa, current)) |https| {
+                                defer gpa.free(https);
+                                try scratch.appendSlice(gpa, https);
+                                current = scratch.items;
+                                changed = true;
+                                result.remotes_rewritten +|= 1;
+                            }
+                        }
+                    }
+                }
+                if (userinfoSpan(current, isProxyEntry(section, e.key))) |span| {
+                    var stripped: std.ArrayList(u8) = .empty;
+                    defer stripped.deinit(gpa);
+                    try stripped.appendSlice(gpa, current[0..span[0]]);
+                    try stripped.appendSlice(gpa, current[span[1]..]);
+                    scratch.clearRetainingCapacity();
+                    try scratch.appendSlice(gpa, stripped.items);
+                    current = scratch.items;
+                    changed = true;
+                    result.credentials_removed +|= 1;
+                }
+                if (!changed) {
+                    try out.appendSlice(gpa, whole);
+                    continue;
+                }
+                try out.appendSlice(gpa, lead);
+                try out.appendSlice(gpa, e.key);
+                try out.appendSlice(gpa, " = ");
+                try encodeValue(gpa, &out, current);
+                try out.append(gpa, '\n');
+            },
+        }
+    }
+    result.text = try out.toOwnedSlice(gpa);
+    return result;
+}
+
+/// Writes a section's line, its subsection's credentials taken out; up to `until` when a key
+/// follows on the line.
+fn writeHeaderLine(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, line: Line, h: Header, result: *Scanned, until: ?usize) error{OutOfMemory}!void {
+    const end = until orelse line.end;
+    const sub = h.sub orelse return out.appendSlice(gpa, text[line.start..end]);
+    const span = userinfoSpan(sub, false) orelse return out.appendSlice(gpa, text[line.start..end]);
+    const q = h.sub_span.?;
+    result.credentials_removed +|= 1;
+    try out.appendSlice(gpa, text[line.start..q[0]]);
+    try out.append(gpa, '"');
+    for ([_][]const u8{ sub[0..span[0]], sub[span[1]..] }) |part| {
+        for (part) |ch| {
+            if (ch == '"' or ch == '\\') try out.append(gpa, '\\');
+            try out.append(gpa, ch);
+        }
+    }
+    try out.append(gpa, '"');
+    try out.appendSlice(gpa, text[q[1]..end]);
+}
+
+/// Writes `v` as a config value Git reads back as `v`: bare when it can be, else quoted.
+fn encodeValue(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: []const u8) error{OutOfMemory}!void {
+    var plain = v.len > 0 and v[0] != ' ' and v[v.len - 1] != ' ';
+    for (v) |ch| {
+        if (ch == '"' or ch == '\\' or ch == '#' or ch == ';' or ch == '\n' or ch == '\t' or ch == 8) plain = false;
+    }
+    if (plain) return out.appendSlice(gpa, v);
+    try out.append(gpa, '"');
+    for (v) |ch| switch (ch) {
+        '"' => try out.appendSlice(gpa, "\\\""),
+        '\\' => try out.appendSlice(gpa, "\\\\"),
+        '\n' => try out.appendSlice(gpa, "\\n"),
+        '\t' => try out.appendSlice(gpa, "\\t"),
+        8 => try out.appendSlice(gpa, "\\b"),
+        else => try out.append(gpa, ch),
+    };
+    try out.append(gpa, '"');
+}
+
+pub const SshKind = enum { scp_like, url };
+
+fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
+    return s.len >= prefix.len and std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix);
+}
+
+const ssh_schemes = [_][]const u8{ "ssh://", "git+ssh://", "ssh+git://" };
+
+/// Whether `url` reaches its host over SSH, and in which form.
+pub fn sshKind(url: []const u8) ?SshKind {
+    for (ssh_schemes) |s| {
+        if (startsWithIgnoreCase(url, s)) return .url;
+    }
+    if (std.mem.indexOf(u8, url, "://") != null) return null;
+    // scp-like, as Git tells it from a local path: a colon before any slash, after a host.
+    const colon = std.mem.indexOfScalar(u8, url, ':') orelse return null;
+    if (std.mem.indexOfScalar(u8, url[0..colon], '/') != null) return null;
+    const host_part = url[0..colon];
+    const host = if (std.mem.lastIndexOfScalar(u8, host_part, '@')) |a| host_part[a + 1 ..] else host_part;
+    if (host.len == 0) return null;
+    // `C:...` is a drive, not a host.
+    if (host_part.len == 1 and std.ascii.isAlphabetic(host_part[0])) return null;
+    return .scp_like;
+}
+
+/// The HTTPS form of an SSH remote, or null when it has none: a port, an IPv6 or empty host, a
+/// path from a home (`~`), or an empty path.
+pub fn httpsOf(gpa: std.mem.Allocator, url: []const u8) error{OutOfMemory}!?[]u8 {
+    const kind = sshKind(url) orelse return null;
+    var host: []const u8 = undefined;
+    var path: []const u8 = undefined;
+    switch (kind) {
+        .url => {
+            const rest = url[std.mem.indexOf(u8, url, "://").? + 3 ..];
+            const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+            const authority = rest[0..slash];
+            host = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |a| authority[a + 1 ..] else authority;
+            path = rest[slash + 1 ..];
+        },
+        .scp_like => {
+            const colon = std.mem.indexOfScalar(u8, url, ':').?;
+            const host_part = url[0..colon];
+            host = if (std.mem.lastIndexOfScalar(u8, host_part, '@')) |a| host_part[a + 1 ..] else host_part;
+            path = url[colon + 1 ..];
+            while (path.len > 0 and path[0] == '/') path = path[1..];
+        },
+    }
+    if (host.len == 0 or path.len == 0 or path[0] == '~') return null;
+    for (host) |ch| {
+        if (ch == ':' or ch == '[' or ch == ']' or ch == ' ' or ch == '/') return null;
+    }
+    return try std.fmt.allocPrint(gpa, "https://{s}/{s}", .{ host, path });
+}
+
+/// Whether the entry `key` of `section` is a credential as a whole: removed, never rewritten.
+fn isCredentialEntry(section: []const u8, key: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(section, "credential")) return true;
+    if (std.ascii.eqlIgnoreCase(section, "http")) return std.ascii.eqlIgnoreCase(key, "extraheader");
+    if (std.ascii.eqlIgnoreCase(section, "sendemail")) return std.ascii.eqlIgnoreCase(key, "smtppass");
+    if (std.ascii.eqlIgnoreCase(section, "imap")) return std.ascii.eqlIgnoreCase(key, "pass");
+    return false;
+}
+
+/// Whether the entry `key` of `section` names a proxy, which may be written with no scheme.
+fn isProxyEntry(section: []const u8, key: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(key, "proxy")) return false;
+    return std.ascii.eqlIgnoreCase(section, "http") or std.ascii.eqlIgnoreCase(section, "https") or std.ascii.eqlIgnoreCase(section, "remote");
+}
+
+/// Whether `s` is a URL scheme: a letter, then letters, digits, `+`, `-` and `.`.
+fn isScheme(s: []const u8) bool {
+    if (s.len == 0 or !std.ascii.isAlphabetic(s[0])) return false;
+    for (s) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '+' and ch != '-' and ch != '.') return false;
+    }
+    return true;
+}
+
+/// Where the credentials of a URL sit, to be cut out: `user:pass@` whole for any scheme, but in
+/// an SSH URL only `:pass`, its user kept. A value with no scheme is read as an authority, as
+/// curl reads a proxy, only when `schemeless` is set.
+pub fn userinfoSpan(url: []const u8, schemeless: bool) ?[2]usize {
+    var start: usize = 0;
+    var keep_user = false;
+    if (std.mem.indexOf(u8, url, "://")) |sep| {
+        const scheme = url[0..sep];
+        if (isScheme(scheme)) {
+            start = sep + 3;
+            for (ssh_schemes) |s| {
+                if (std.ascii.eqlIgnoreCase(scheme, s[0 .. s.len - 3])) keep_user = true;
+            }
+        } else if (!schemeless) return null;
+    } else if (!schemeless) return null;
+    const rest = url[start..];
+    var end = rest.len;
+    for (rest, 0..) |ch, i| {
+        if (ch == '/' or ch == '?' or ch == '#') {
+            end = i;
+            break;
+        }
+    }
+    const at = std.mem.lastIndexOfScalar(u8, rest[0..end], '@') orelse return null;
+    if (keep_user) {
+        const colon = std.mem.indexOfScalar(u8, rest[0..at], ':') orelse return null;
+        return .{ start + colon, start + at };
+    }
+    return .{ start, start + at + 1 };
+}
+
+const testing = std.testing;
+
+test "SSH remotes are told from HTTPS ones and local paths" {
+    try testing.expectEqual(@as(?SshKind, .scp_like), sshKind("git@github.com:owner/repo.git"));
+    try testing.expectEqual(@as(?SshKind, .scp_like), sshKind("host:path"));
+    try testing.expectEqual(@as(?SshKind, .url), sshKind("ssh://git@host/owner/repo"));
+    try testing.expectEqual(@as(?SshKind, .url), sshKind("SSH://host:2222/x"));
+    try testing.expectEqual(@as(?SshKind, null), sshKind("https://github.com/owner/repo.git"));
+    try testing.expectEqual(@as(?SshKind, null), sshKind("./local:dir"));
+    try testing.expectEqual(@as(?SshKind, null), sshKind("/abs/path"));
+    try testing.expectEqual(@as(?SshKind, null), sshKind("C:repo"));
+}
+
+test "rewrites: scp-like and ssh:// to HTTPS, a port left alone" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { in: []const u8, out: ?[]const u8 }{
+        .{ .in = "git@github.com:owner/repo.git", .out = "https://github.com/owner/repo.git" },
+        .{ .in = "git@host:/abs/repo.git", .out = "https://host/abs/repo.git" },
+        .{ .in = "ssh://git@host/owner/repo", .out = "https://host/owner/repo" },
+        .{ .in = "ssh://host/owner/repo", .out = "https://host/owner/repo" },
+        .{ .in = "ssh://git@host:2222/owner/repo", .out = null },
+        .{ .in = "git@host:~user/repo", .out = null },
+        .{ .in = "https://host/x", .out = null },
+    };
+    for (cases) |cs| {
+        const got = try httpsOf(gpa, cs.in);
+        defer if (got) |g| gpa.free(g);
+        if (cs.out) |want| try testing.expectEqualStrings(want, got.?) else try testing.expect(got == null);
+    }
+}
+
+test "a config: SSH remotes counted and rewritten, pushurl and comments kept, credentials taken out" {
+    const gpa = testing.allocator;
+    const text =
+        \\[core]
+        \\    bare = false
+        \\# a comment with git@host:x/y
+        \\[remote "origin"]
+        \\    url = git@github.com:owner/repo.git ; the main one
+        \\    pushurl = "ssh://git@github.com/owner/repo.git"
+        \\    fetch = +refs/heads/*:refs/remotes/origin/*
+        \\[remote "mirror"]
+        \\    url = ssh://git@host:2222/owner/repo
+        \\[remote "web"]
+        \\    url = https://user:tok3n@github.com/owner/repo.git
+        \\[http "https://github.com/"]
+        \\    extraheader = AUTHORIZATION: basic c2VjcmV0
+        \\[credential]
+        \\    helper = store
+        \\[url "https://tok@ghe.example/"]
+        \\    insteadOf = gh:
+        \\
+    ;
+    const plain = try scan(gpa, text, .{ .https_remotes = false });
+    defer gpa.free(plain.text);
+    try testing.expectEqual(@as(u16, 3), plain.ssh_remotes);
+    try testing.expectEqual(@as(u16, 0), plain.remotes_rewritten);
+    try testing.expectEqual(@as(u16, 4), plain.credentials_removed);
+    try testing.expect(std.mem.indexOf(u8, plain.text, "git@github.com:owner/repo.git ; the main one") != null);
+    for ([_][]const u8{ "tok3n", "c2VjcmV0", "helper", "tok@" }) |secret| {
+        try testing.expect(std.mem.indexOf(u8, plain.text, secret) == null);
+    }
+    try testing.expect(std.mem.indexOf(u8, plain.text, "url = https://github.com/owner/repo.git") != null);
+    try testing.expect(std.mem.indexOf(u8, plain.text, "[url \"https://ghe.example/\"]") != null);
+
+    const rewritten = try scan(gpa, text, .{ .https_remotes = true });
+    defer gpa.free(rewritten.text);
+    try testing.expectEqual(@as(u16, 3), rewritten.ssh_remotes);
+    try testing.expectEqual(@as(u16, 2), rewritten.remotes_rewritten);
+    try testing.expect(std.mem.indexOf(u8, rewritten.text, "url = https://github.com/owner/repo.git\n") != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten.text, "pushurl = https://github.com/owner/repo.git\n") != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten.text, "url = ssh://git@host:2222/owner/repo") != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten.text, "# a comment with git@host:x/y") != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten.text, "fetch = +refs/heads/*:refs/remotes/origin/*") != null);
+
+    // What is rewritten reads back as Git reads it.
+    const back = (try find(gpa, "[core]\n\texcludesFile = \"~/my ignore\" # x\n", "core", "excludesfile")).?;
+    defer gpa.free(back);
+    try testing.expectEqualStrings("~/my ignore", back);
+}
+
+test "credentials go from every URL scheme, schemeless proxies, mail passwords and a config led by a byte order mark" {
+    const gpa = testing.allocator;
+    const text = "\xEF\xBB\xBF[http]\n" ++
+        "\textraheader = AUTH-BOM\n" ++
+        "\tproxy = socks5://u:SOCKS5@p:1080\n" ++
+        "[remote \"a\"]\n" ++
+        "\turl = ssh://git:SSHPW@host/x\n" ++
+        "\tproxy = socks5h://u:SOCKSH@p:1080\n" ++
+        "[remote \"b\"]\n" ++
+        "\turl = git://u:GITPW@host/x\n" ++
+        "\tpushurl = ftp://u:FTPPW@host/x\n" ++
+        "\tproxy = u:REMOTEPROXY@proxy:3128\n" ++
+        "[https]\n" ++
+        "\tproxy = u:SCHEMELESS@proxy:3128\n" ++
+        "[http \"https://example.com/\"]\n" ++
+        "\tproxy = \"u:URLPROXY@proxy:3128\"\n" ++
+        "[url \"foo+bar://u:CUSTOM@h/\"]\n" ++
+        "\tinsteadOf = x:\n" ++
+        "[sendemail]\n" ++
+        "\tsmtpUser = keep-user\n" ++
+        "\tsmtpPass = SMTPPW\n" ++
+        "[sendemail \"work\"]\n" ++
+        "\tsmtppass = SMTPPW2\n" ++
+        "[imap]\n" ++
+        "\tuser = keep-imap\n" ++
+        "\tpass = IMAPPW\n" ++
+        "[remote \"kept\"]\n" ++
+        "\turl = ssh://git@host/keep-user-only\n" ++
+        "\tproxy = proxy:3128\n";
+    const s = try scan(gpa, text, .{ .https_remotes = false });
+    defer gpa.free(s.text);
+    const secrets = [_][]const u8{ "AUTH-BOM", "SOCKS5", "SSHPW", "SOCKSH", "GITPW", "FTPPW", "REMOTEPROXY", "SCHEMELESS", "URLPROXY", "CUSTOM", "SMTPPW", "IMAPPW" };
+    for (secrets) |secret| {
+        if (std.mem.indexOf(u8, s.text, secret) != null) std.debug.print("{s} kept\n", .{secret});
+        try testing.expect(std.mem.indexOf(u8, s.text, secret) == null);
+    }
+    try testing.expectEqual(@as(u16, 13), s.credentials_removed);
+    try testing.expect(std.mem.startsWith(u8, s.text, "\xEF\xBB\xBF[http]\n"));
+    for ([_][]const u8{
+        "proxy = socks5://p:1080\n",
+        "url = ssh://git@host/x\n",
+        "proxy = socks5h://p:1080\n",
+        "url = git://host/x\n",
+        "pushurl = ftp://host/x\n",
+        "proxy = proxy:3128\n",
+        "[url \"foo+bar://h/\"]",
+        "smtpUser = keep-user\n",
+        "user = keep-imap\n",
+        "url = ssh://git@host/keep-user-only\n",
+    }) |kept| {
+        if (std.mem.indexOf(u8, s.text, kept) == null) std.debug.print("{s} missing\n", .{kept});
+        try testing.expect(std.mem.indexOf(u8, s.text, kept) != null);
+    }
+    // A user alone is no credential in an SSH URL: the remote is sent as it is.
+    try testing.expectEqual(@as(u16, 2), s.ssh_remotes);
+    // Git reads a value past the mark as it reads one without it.
+    const found = (try find(gpa, "\xEF\xBB\xBF[core]\n\texcludesFile = /x\n", "core", "excludesfile")).?;
+    defer gpa.free(found);
+    try testing.expectEqualStrings("/x", found);
+}
+
+test "a config with nothing to change is sent byte for byte" {
+    const gpa = testing.allocator;
+    const text = "[core]\n\trepositoryformatversion = 0\n[remote \"o\"]\n\turl = https://github.com/a/b\n\tfetch = x\n[branch \"main\"] remote = o\n";
+    const s = try scan(gpa, text, .{ .https_remotes = true });
+    defer gpa.free(s.text);
+    try testing.expectEqualStrings(text, s.text);
+}

@@ -349,6 +349,13 @@ public enum HistoryBuilder {
             case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,
                  .operationStarted, .operationFinished, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved:
                 return nil
+            case .filesImported(let e):
+                let dest = "~/\(e.spec.dest)"
+                switch e.outcome {
+                case .done: return make(.lifecycle, e.computer, "Copied from your Mac into \(name(e.computer)) at \(dest)")
+                case .failed(.outcomeUnknown): return make(.lifecycle, e.computer, "Copy into \(name(e.computer)) at \(dest) not known to be in place")
+                case .failed: return make(.lifecycle, e.computer, "Copy into \(name(e.computer)) at \(dest) placed nothing")
+                }
             }
         }
     }

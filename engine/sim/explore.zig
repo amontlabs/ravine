@@ -41,6 +41,14 @@ const Follower = core.projection.Follower;
 const host = "pypi.org";
 const env_vars = [_][]const u8{ "TOKEN", "OTHER" };
 const guest_port: u16 = 3000;
+/// The one folder of your Mac the search imports, into the same place of every computer.
+const import_spec: api.ImportSpec = .{
+    .source = .{ .len = 13, .bytes = "/Users/me/app".* ++ @as([api.Path.capacity - 13]u8, @splat(0)) },
+    .dest = .{ .len = 3, .bytes = "app".* ++ @as([api.GuestPath.capacity - 3]u8, @splat(0)) },
+    .include_ignored = false,
+    .include_env = false,
+    .https_remotes = false,
+};
 /// The id of the one rule the search adds.
 const rule_id = "r1";
 /// The fingerprint of the one request the search holds.
@@ -180,7 +188,7 @@ const Canon = struct {
                 .restore => |w| c.name(w.checkpoint),
                 .create_checkpoint => |*w| c.name(w.checkpoint),
                 .setup, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-                .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
+                .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
             }
         }
         for (state.failed_checkpoints.constSlice()) |id| c.name(id);
@@ -279,13 +287,13 @@ const Canon = struct {
             .@"struct" => |s| if (comptime core.meta.isText(T)) {
                 switch (T.text_kind) {
                     // The search gives every new computer and secret a name no other has, and
-                    // one label and one URL to all: none tells two states apart.
-                    .computer_name, .secret_name, .label, .url => {},
+                    // one label, one URL and one import to all: none tells two states apart.
+                    .computer_name, .secret_name, .label, .url, .path, .guest_path => {},
                     .host, .env_var, .rule_id, .rule_method, .rule_path, .rule_reason, .tool_kind, .extension_id => {
                         c.place(v.len);
                         c.put(v.slice());
                     },
-                    .path, .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command => noReading(T),
+                    .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command => noReading(T),
                     .record_lines, .receipt_title, .fact, .chunk, .manifest, .manifest_reason, .manifest_field, .panel_id => noReading(T),
                 }
             } else if (comptime core.meta.isList(T)) {
@@ -519,6 +527,8 @@ pub const Race = enum {
     drop_takes_its_secrets,
     /// A drop was refused while a fork was being made from the computer.
     drop_refused_while_forked_from,
+    /// A drop was refused while an import held the computer.
+    drop_refused_while_importing,
     /// A port forwarded its response while it was being opened, and closed once opened.
     port_finished_before_it_opened,
     /// A port forwarded its response while it was being closed, and closed though closing failed.
@@ -571,7 +581,7 @@ pub fn raceIsMet(race: Race) bool {
             .prod => false,
         },
         .failed_setup_leaves_nothing, .failed_fork_leaves_nothing, .drop_takes_its_secrets => true,
-        .drop_refused_while_forked_from, .port_finished_before_it_opened, .port_finished_while_its_closing_failed => true,
+        .drop_refused_while_forked_from, .drop_refused_while_importing, .port_finished_before_it_opened, .port_finished_while_its_closing_failed => true,
         .failed_checkpoint_refused, .checkpoint_being_made_refused, .fork_first_checkpoint_names_its_origin => true,
         .restore_names_the_checkpoint_left, .failed_restore_changes_nothing, .deleted_secret_takes_its_attachments => true,
         .callback_port_busy, .register_pushed_a_session_out, .evicted_session_refused => true,
@@ -640,7 +650,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 }
             },
             .set_mode, .delete_secret, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .open_link => {},
-            .change_rules, .apply_extension => {},
+            .change_rules, .apply_extension, .import_files => {},
         }
     }
     if (laws.carriedOut(t)) |r| {
@@ -654,6 +664,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                     for (before.operations.constSlice()) |*op| {
                         switch (op.work) {
                             .fork => |*w| if (w.source == a.computer) met(races, .drop_refused_while_forked_from),
+                            .import_files => |*w| if (w.computer == a.computer) met(races, .drop_refused_while_importing),
                             .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
                             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => {},
                             .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
@@ -689,7 +700,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 }
                 break :blk null;
             },
-            .computers_start, .computers_stop, .computers_pause, .computers_resume => null,
+            .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_import => null,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => null,
             .network_answer_ask => blk: {
                 if (laws.refusedWith(reply, &.{.expired})) met(races, .answer_on_an_older_ask_refused);
@@ -706,7 +717,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                     switch (op.work) {
                         .create_checkpoint => |*w| if (w.checkpoint == checkpoint) met(races, .checkpoint_being_made_refused),
                         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
+                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
                     }
                 }
             }
@@ -1222,6 +1233,12 @@ const Moves = struct {
                 if (kind == .computers_start) try m.call(.host, .{ .computers_start = .{ .computer = m.nowhere() } });
                 for (state.computers.constSlice()) |*c| try m.call(.host, @unionInit(input.Call, @tagName(kind), .{ .computer = c.id }));
             },
+            // One import of the same folder into every computer, and into one the state does not
+            // hold.
+            .computers_import => {
+                try m.call(.host, .{ .computers_import = .{ .computer = m.nowhere(), .spec = import_spec } });
+                for (state.computers.constSlice()) |*c| try m.call(.host, .{ .computers_import = .{ .computer = c.id, .spec = import_spec } });
+            },
             .network_set_mode => for (state.computers.constSlice()) |*c| {
                 try m.call(.host, .{ .network_set_mode = .{ .computer = c.id, .mode = nextMode(c.network_mode) } });
             },
@@ -1448,7 +1465,7 @@ fn mayExist(state: *const State, checkpoint: u64) bool {
         switch (op.work) {
             .create_checkpoint => |*w| if (ids.raw(w.checkpoint) == checkpoint) return false,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
         }
     }
     return true;
@@ -1476,7 +1493,7 @@ fn checkpointsFor(state: *const State, computer: *const api.ComputerRow) api.Lis
         switch (op.work) {
             .create_checkpoint => |*w| refused = ids.raw(w.checkpoint),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
         }
     }
     if (state.failed_checkpoints.len > 0) refused = ids.raw(state.failed_checkpoints.items[0]);

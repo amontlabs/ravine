@@ -966,20 +966,21 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
-    // Format 5, with its checksum made: refused by name, never dropped as a tail.
+    // Format 6, with its checksum made: refused by name, never dropped as a tail.
     var newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 5, .little);
+    std.mem.writeInt(u16, newer[32..34], 6, .little);
     codec.resealSlot(newer[0..slot.len]);
     var body: input.Body = undefined;
     try testing.expectError(error.VersionUnsupported, codec.decodeSlot(newer[0..slot.len], &body));
     try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{newer[0..slot.len]}));
-    // Format 5 without its checksum: damage.
+    // Format 6 without its checksum: damage.
     newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 5, .little);
+    std.mem.writeInt(u16, newer[32..34], 6, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
-    // Formats 1 to 3, the layouts of before: refused by name, never read as damage. Format 3
-    // had no rules that name a tool or an extension, no held tool, and no extension parts.
-    for ([_]u16{ 1, 2, 3 }) |older| {
+    // Formats 1 to 4, the layouts of before: refused by name, never read as damage. Format 3
+    // had no rules that name a tool or an extension, no held tool, and no extension parts;
+    // format 4 no import and no copy-in.
+    for ([_]u16{ 1, 2, 3, 4 }) |older| {
         var old_slot = log.slots[0];
         std.mem.writeInt(u16, old_slot[32..34], older, .little);
         codec.resealSlot(old_slot[0..slot.len]);
@@ -999,25 +1000,26 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 9, and a slot as format 4: each has its own version.
-    try testing.expectEqual(@as(u16, 9), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 10, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 10, .little);
+    // A state is saved as format 10, and a slot as format 5: each has its own version.
+    try testing.expectEqual(@as(u16, 10), std.mem.readInt(u16, state_copy[8..10], .little));
+    try testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    // Format 11, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 11, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
     // Formats 1 to 8, the layouts of before: refused by name, never read as damage. Format 2
     // held a role on each computer, format 3 events that did not name their computer, and
     // format 4 no helper generation, policy number or secret digest, format 6 no read hosts,
-    // format 7 no rules or asks, and format 8 no extensions, panels or tool rules.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8 }) |older| {
+    // format 7 no rules or asks, format 8 no extensions, panels or tool rules, and format 9 no
+    // import or copy-in.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 9, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 10, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1132,7 +1134,7 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    for ([_]u16{ 1, 2, 3, 4, 5, 7 }) |other| {
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 8 }) |other| {
         raw.frame.header.version = other;
         try testing.expectError(error.VersionUnsupported, input.validate(&raw));
     }
@@ -3640,6 +3642,222 @@ test "an extension's install is refused while a revoke or an unread of a host it
         _ = try acceptedOf(try activate(&h, m.session, n, .install, m.base, 1));
         try h.driverOk();
         try testing.expectEqual(@as(usize, 1), h.state.extensions.len);
+        try h.follow();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files imported from your Mac
+// ---------------------------------------------------------------------------------------------
+
+fn importSpecOf(dest: []const u8) !api.ImportSpec {
+    return .{ .source = try api.Path.init("/Users/me/app"), .dest = try api.GuestPath.init(dest), .include_ignored = false, .include_env = true, .https_remotes = false };
+}
+
+const test_summary: api.ImportSummary = .{ .files = 9, .dirs = 2, .links = 1, .bytes = 2048, .skipped_ignored = 4, .skipped_env = 0, .skipped_links_outside = 1, .skipped_special = 0, .skipped_unreadable = 0, .repositories = 1, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 1, .attempts = 2 };
+
+/// The lines of imports the events after `after` tell, in order.
+fn importLinesSince(h: *const Harness, after: u64, out: []api.FilesImported) []api.FilesImported {
+    var n: usize = 0;
+    var seq = after + 1;
+    while (seq <= h.state.ring.last) : (seq += 1) {
+        const record = h.state.ring.get(seq) orelse continue;
+        switch (record.event) {
+            .files_imported => |e| {
+                out[n] = e;
+                n += 1;
+            },
+            else => {},
+        }
+    }
+    return out[0..n];
+}
+
+/// Whether the event just before the last of the input is the import's line, and the last the
+/// end of the operation it names.
+fn lineBeforeItsEnd(h: *const Harness) bool {
+    const range = h.out.events orelse return false;
+    if (range.last == range.first) return false;
+    const line = (h.state.ring.get(range.last - 1) orelse return false).event;
+    const end = (h.state.ring.get(range.last) orelse return false).event;
+    return switch (line) {
+        .files_imported => |l| switch (end) {
+            .operation_finished => |f| f.op == l.op,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn runningComputer(h: *Harness, session: ids.SessionId, number: *u64) !ids.ComputerId {
+    number.* += 1;
+    const made = try acceptedOf(try h.call(session, number.*, try setupCall("main")));
+    try h.driverOk();
+    number.* += 1;
+    _ = try acceptedOf(try h.call(session, number.*, .{ .computers = .{ .start = .{ .computer = made.computer.computer } } }));
+    try h.driverOk();
+    return made.computer.computer;
+}
+
+test "a setup's copy-in goes on to its start, then to its import once the computer runs, and is told by one line" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    const since = h.state.ring.last;
+    const spec = try importSpecOf("app");
+    const made = try acceptedOf(try h.call(s, 1, .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited, .copy_in = spec } } }));
+    const computer = made.computer.computer;
+    // Set up: the computer starts at once, held by the start the copy-in leads to.
+    try h.driverOk();
+    const start = h.lastEffect();
+    switch (start.effect) {
+        .start_computer => |e| try testing.expectEqual(computer, e.computer),
+        else => return error.TestUnexpectedResult,
+    }
+    const row = h.state.computers.items[0];
+    try testing.expectEqual(api.ComputerState.starting, row.state);
+    try testing.expect(row.op != null and row.op.? == start.op);
+    // Started: the import follows, and holds the computer, which runs.
+    try h.driverOk();
+    const copy = h.lastEffect();
+    switch (copy.effect) {
+        .import_files => |e| {
+            try testing.expectEqual(computer, e.computer);
+            try testing.expect(e.spec.dest.eql(&spec.dest));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(api.ComputerState.running, h.state.computers.items[0].state);
+    try testing.expect(h.state.computers.items[0].op.? == copy.op);
+    var buf: [4]api.FilesImported = undefined;
+    try testing.expectEqual(@as(usize, 0), importLinesSince(&h, since, &buf).len);
+    // Copied: one line, done, with what the driver said it sent, just before the end.
+    try h.run(.{ .driver = .{ .effect = copy.id, .op = copy.op, .outcome = .ok, .summary = test_summary } });
+    try testing.expect(lineBeforeItsEnd(&h));
+    const lines = importLinesSince(&h, since, &buf);
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqual(copy.op, lines[0].op);
+    try testing.expectEqual(api.OperationOutcome.done, lines[0].outcome);
+    try testing.expectEqualDeep(@as(?api.ImportSummary, test_summary), lines[0].summary);
+    try testing.expectEqual(api.ComputerState.running, h.state.computers.items[0].state);
+    try testing.expect(h.state.computers.items[0].op == null);
+    try h.follow();
+}
+
+test "a copy-in whose setup or start fails, gives up, or leaves its computer stopped, ends failed as placing nothing and is told once" {
+    const Case = struct { setup: core.effects.DriverOutcome, start: ?core.effects.DriverOutcome, exit: bool, told: api.ErrorCode };
+    const cases = [_]Case{
+        .{ .setup = .{ .failed = .disk_too_small }, .start = null, .exit = false, .told = .disk_too_small },
+        .{ .setup = .ok, .start = .{ .failed = .failed }, .exit = false, .told = .driver_failed },
+        // A setup or start whose outcome is not known issued no import: nothing was copied, so
+        // the copy-in is never told as one that may be in place.
+        .{ .setup = .gave_up, .start = null, .exit = false, .told = .invalid_state },
+        .{ .setup = .ok, .start = .gave_up, .exit = false, .told = .invalid_state },
+        // The helper the start launched exited before the start was told done.
+        .{ .setup = .ok, .start = .ok, .exit = true, .told = .invalid_state },
+    };
+    for (cases) |c| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const s = try h.register();
+        const since = h.state.ring.last;
+        _ = try acceptedOf(try h.call(s, 1, .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited, .copy_in = try importSpecOf("app") } } }));
+        const computer = h.state.computers.items[0].id;
+        try h.finish(h.lastEffect(), c.setup);
+        if (c.start) |outcome| {
+            const start = h.lastEffect();
+            if (c.exit) try h.run(.{ .observation = .{ .computer_exited = .{ .computer = computer, .helper_gen = 1 } } });
+            try h.finish(start, outcome);
+        }
+        try testing.expect(lineBeforeItsEnd(&h));
+        var buf: [4]api.FilesImported = undefined;
+        const lines = importLinesSince(&h, since, &buf);
+        try testing.expectEqual(@as(usize, 1), lines.len);
+        try testing.expectEqual(api.OperationOutcome{ .failed = c.told }, lines[0].outcome);
+        try testing.expect(lines[0].summary == null);
+        // Nothing is under way: no import ever started.
+        try testing.expectEqual(@as(usize, 0), h.state.operations.len);
+        try h.follow();
+    }
+}
+
+test "while an import holds a computer, every call that would stop, pause, swap, fork, copy or import again is refused as under way" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    var n: u64 = 0;
+    const computer = try runningComputer(&h, s, &n);
+    n += 1;
+    _ = try acceptedOf(try h.call(s, n, .{ .checkpoints = .{ .create = .{ .computer = computer, .label = null } } }));
+    try h.driverOk();
+    const checkpoint = h.state.computers.items[0].last_checkpoint.?;
+    n += 1;
+    const accepted = try acceptedOf(try h.call(s, n, .{ .computers = .{ .import = .{ .computer = computer, .spec = try importSpecOf("app") } } }));
+    const copy = h.lastEffect();
+    try testing.expectEqual(accepted.op, copy.op);
+    const ref: api.ComputerRef = .{ .computer = computer };
+    const held = [_]api.MutationCall{
+        .{ .computers = .{ .start = ref } },
+        .{ .computers = .{ .stop = ref } },
+        .{ .computers = .{ .pause = ref } },
+        .{ .computers = .{ .@"resume" = ref } },
+        .{ .computers = .{ .drop = ref } },
+        .{ .computers = .{ .import = .{ .computer = computer, .spec = try importSpecOf("other") } } },
+        .{ .checkpoints = .{ .create = .{ .computer = computer, .label = null } } },
+        .{ .checkpoints = .{ .restore = .{ .computer = computer, .checkpoint = checkpoint } } },
+        .{ .checkpoints = .{ .fork = .{ .computer = computer, .checkpoint = checkpoint, .name = try api.ComputerName.init("fork") } } },
+    };
+    for (held) |c| {
+        n += 1;
+        try testing.expectEqualDeep(refused(.operation_under_way), try h.call(s, n, c));
+    }
+    // What does not touch the computer's run goes on: a host allowed meanwhile.
+    n += 1;
+    _ = try acceptedOf(try h.call(s, n, try hostCall(.allow, computer, "pypi.org")));
+    try h.driverOk();
+    // Its helper exits meanwhile: kept, and the computer lands stopped once the import ends.
+    try h.run(.{ .observation = .{ .computer_exited = .{ .computer = computer, .helper_gen = 1 } } });
+    try testing.expectEqual(api.ComputerState.running, h.state.computers.items[0].state);
+    try h.finish(copy, .ok);
+    try testing.expectEqual(api.ComputerState.stopped, h.state.computers.items[0].state);
+    try testing.expect(h.state.computers.items[0].op == null);
+    // Once it ended, the computer takes calls again; a stopped one takes no import.
+    n += 1;
+    try testing.expectEqualDeep(refused(.invalid_state), try h.call(s, n, .{ .computers = .{ .import = .{ .computer = computer, .spec = try importSpecOf("app") } } }));
+    n += 1;
+    try testing.expectEqualDeep(refused(.unknown_computer), try h.call(s, n, .{ .computers = .{ .import = .{ .computer = ids.make(ids.ComputerId, 9), .spec = try importSpecOf("app") } } }));
+    try h.follow();
+}
+
+test "an import ends as its driver said, each failure by its name and a give-up as not known, each told by one line before its end" {
+    const outcomes = [_]core.effects.DriverOutcome{ .ok, .{ .failed = .source_unreadable }, .{ .failed = .destination_exists }, .{ .failed = .import_too_large }, .{ .failed = .source_changed }, .{ .failed = .guest_disk_full }, .{ .failed = .nothing_to_import }, .{ .failed = .failed }, .gave_up };
+    for (outcomes) |outcome| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const s = try h.register();
+        var n: u64 = 0;
+        const computer = try runningComputer(&h, s, &n);
+        const since = h.state.ring.last;
+        n += 1;
+        _ = try acceptedOf(try h.call(s, n, .{ .computers = .{ .import = .{ .computer = computer, .spec = try importSpecOf("app") } } }));
+        const copy = h.lastEffect();
+        try h.run(.{ .driver = .{ .effect = copy.id, .op = copy.op, .outcome = outcome, .summary = test_summary } });
+        try testing.expect(lineBeforeItsEnd(&h));
+        var buf: [4]api.FilesImported = undefined;
+        const lines = importLinesSince(&h, since, &buf);
+        try testing.expectEqual(@as(usize, 1), lines.len);
+        const want: api.OperationOutcome = switch (outcome) {
+            .ok => .done,
+            .failed => |f| .{ .failed = f.code() },
+            .gave_up => .{ .failed = .outcome_unknown },
+        };
+        try testing.expectEqual(want, lines[0].outcome);
+        try testing.expectEqualDeep(@as(?api.ImportSummary, test_summary), lines[0].summary);
+        try testing.expectEqual(api.ComputerState.running, h.state.computers.items[0].state);
+        // A result for the import that already ended changes nothing.
+        const after = h.digest();
+        try h.run(.{ .driver = .{ .effect = copy.id, .op = copy.op, .outcome = .ok, .summary = test_summary } });
+        try testing.expectEqualSlices(u8, &after, &h.digest());
         try h.follow();
     }
 }

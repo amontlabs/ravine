@@ -146,11 +146,15 @@ pub const events_worst = struct {
     pub const extension_changed = 4 + extension_items;
     /// An `extensions.remove`: the extension's row on each computer.
     pub const extension_removed = computers;
+    /// The end of an import, or of the start that leads a setup's copy-in to it, whose helper
+    /// exited meanwhile: the end of its run as `run_ended` has it, and the import's line
+    /// (`files_imported`).
+    pub const import_ended = run_ended + 1;
 };
 /// The most events one input can put out: the worst of `events_worst`.
 pub const events_per_input_max = @max(
     @max(@max(events_worst.tick, events_worst.secret_added), @max(events_worst.run_ended, events_worst.secret_deleted)),
-    @max(events_worst.extension_changed, events_worst.extension_removed),
+    @max(@max(events_worst.extension_changed, events_worst.extension_removed), events_worst.import_ended),
 );
 /// Checkpoints whose creation failed, kept so a restore or a fork of one is refused.
 pub const failed_checkpoints: comptime_int = sizes.failed_checkpoints;
@@ -194,7 +198,7 @@ comptime {
     if (events_per_input_max > api.events_per_message_max) @compileError("one input's events must fit in one message");
     if (events_per_input_max < 2 + api.secret_hosts_max) @compileError("a secret and its hosts must fit in one input");
     if (read_events_max < events_per_input_max) @compileError("a read must hold one whole input");
-    for (.{ events_worst.tick, events_worst.secret_added, events_worst.run_ended, events_worst.secret_deleted, events_worst.extension_changed, events_worst.extension_removed }) |worst| {
+    for (.{ events_worst.tick, events_worst.secret_added, events_worst.run_ended, events_worst.secret_deleted, events_worst.extension_changed, events_worst.extension_removed, events_worst.import_ended }) |worst| {
         if (events_per_input_max < worst) @compileError("an input's events at their worst must fit in one input");
     }
     if (links_per_computer > links or ports_per_computer > ports) @compileError("a computer cannot hold more than the table");

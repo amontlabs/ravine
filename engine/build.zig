@@ -233,7 +233,7 @@ pub fn build(b: *std.Build) void {
 
     // The simulator of the core, over a range of seeds, with the limits of the build or `tiny`.
     const seed = b.option(u64, "seed", "First seed of the simulator (default 1)") orelse 1;
-    const seeds = b.option(u64, "seeds", "Number of seeds the simulator runs (default 16)") orelse 16;
+    const seeds = b.option(u64, "seeds", "Number of seeds the simulator runs (default 48)") orelse 48;
     const steps = b.option(u64, "steps", "Steps of each simulated history (default 20000)") orelse 20000;
     const sim_args = [_][]const u8{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{seeds}), b.fmt("{d}", .{steps}) };
     const sim_exe = b.addExecutable(.{ .name = "sim", .root_module = moduleOf(made, "sim") });
@@ -274,8 +274,9 @@ pub fn build(b: *std.Build) void {
     // fault caught.
     const storage_sim_exe = b.addExecutable(.{ .name = "storage-sim", .root_module = moduleOf(made, "storage_sim") });
     const run_storage_sim = b.addRunArtifact(storage_sim_exe);
+    const storage_seeds = b.option(u64, "storage_seeds", "Seeds of the storage simulator (default 32)") orelse 32;
     const storage_steps = b.option(u64, "storage_steps", "Steps of each random history of the storage's simulator (default 300)") orelse 300;
-    run_storage_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@max(seeds, 32)}), b.fmt("{d}", .{storage_steps}) });
+    run_storage_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{storage_seeds}), b.fmt("{d}", .{storage_steps}) });
     b.step("storage-sim", "Run the storage's simulator: every call struck by every crash and a full volume, random histories, and every planted fault caught").dependOn(&run_storage_sim.step);
 
     // The helper world's simulator: random histories with faults, each settled within its

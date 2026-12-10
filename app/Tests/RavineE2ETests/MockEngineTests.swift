@@ -878,6 +878,12 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {
         try inner.computersSetup(name: name, networkMode: networkMode)
     }
+    func computersSetup(name: String, networkMode: NetworkMode, copyIn: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
+        try inner.computersSetup(name: name, networkMode: networkMode, copyIn: copyIn)
+    }
+    func computersImport(computer: UInt64, spec: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
+        try inner.computersImport(computer: computer, spec: spec)
+    }
     func computersList() throws(RavineError) -> [ComputerSummary] { try inner.computersList() }
     func computersGet(computer: UInt64) throws(RavineError) -> ComputerSummary { try inner.computersGet(computer: computer) }
     func computersStart(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { try inner.computersStart(computer: computer) }

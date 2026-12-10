@@ -30,21 +30,24 @@ const Planted = @import("planted.zig").Planted;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
-/// The format of the saved state this build writes, and the ones it reads. Version 9: the
+/// The format of the saved state this build writes, and the ones it reads. Version 10: an
+/// import under way and a setup's copy-in, the start that follows it, the failures of an import,
+/// and the `files_imported` events of the ring. Version 9: the
 /// installed extensions and the panels, rules that name a tool or an extension, and the tool a
 /// held request names. Version 8: the computers' rules and open asks, and a computer's asking on
 /// unlisted hosts. Version 7: a computer carries the hosts whose traffic is read. Version 6 had
 /// none.
-pub const state_format_version: u16 = 9;
-pub const state_formats_read = [_]u16{9};
+pub const state_format_version: u16 = 10;
+pub const state_formats_read = [_]u16{10};
 /// The format of a slot of the log this build writes, and the ones it reads.
-/// Version 4: calls on extensions and panels, rules that name a tool or an extension, the rule
+/// Version 5: `computers.import`, a setup's copy-in, the failures of an import and the summary
+/// a driver's result carries. Version 4: calls on extensions and panels, rules that name a tool or an extension, the rule
 /// and tool an observation of a held request names, and the parts of an extension. Version 3:
 /// calls on rules and asks, and the observations of held requests. Version 2: an observation
 /// names the generation of the helper that saw it, a driver may say it gave up, and a computer's
 /// exit is an observation. Version 1 had none of them.
-pub const slot_format_version: u16 = 4;
-pub const slot_formats_read = [_]u16{4};
+pub const slot_format_version: u16 = 5;
+pub const slot_formats_read = [_]u16{5};
 
 // ---------------------------------------------------------------------------------------------
 // The saved state

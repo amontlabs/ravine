@@ -127,8 +127,9 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .extensions_enable => extensionsActivate(s, p, .enable),
         .panels_list => panelsList(s, p),
         .panels_show => panelsShow(s, p),
+        .computers_setup => computersSetup(s, p),
+        .computers_import => computersImport(s, p),
         inline .engine_status,
-        .computers_setup,
         .computers_list,
         .computers_get,
         .computers_start,
@@ -342,7 +343,7 @@ fn derived(s: *Session, comptime action: Action, p: *const Parsed) RunError!?Fai
         .read => switch (comptime table.specOf(action).shape) {
             .one => readOne(s, action, &c),
             .rows => if (comptime @hasField(client_mod.PageOf(replyOf(action)), "next")) listPages(s, action, &payload) else listOne(s, action, &c),
-            .accepted, .record, .follow, .export_text, .panel_list, .panel => @compileError(@tagName(action) ++ " is no read printed by its shape"),
+            .accepted, .imported, .record, .follow, .export_text, .panel_list, .panel => @compileError(@tagName(action) ++ " is no read printed by its shape"),
         },
         .follow => @compileError("engine follow is no call"),
         .control => @compileError("engine stop is no call"),
@@ -1179,6 +1180,202 @@ fn destPath(buf: *sys.PathBuf, cwd: ?[]const u8, given: []const u8) Dest {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Files imported from your Mac
+// ---------------------------------------------------------------------------------------------
+
+/// What `computers import` and `computers setup --import` copy: `given` made absolute from the
+/// current directory and resolved through its links as `realpath` finds it, and the place in
+/// the computer's home, the last name of the path when `--to` is not given.
+fn importSpec(s: *Session, comptime action: Action, p: *const Parsed, given: []const u8) union(enum) { spec: api.ImportSpec, failure: Failure } {
+    var joined_buf: sys.PathBuf = undefined;
+    const joined = (if (given[0] == '/')
+        sys.pathZ(&joined_buf, "{s}", .{given})
+    else if (s.world.cwd) |cwd|
+        sys.pathZ(&joined_buf, "{s}/{s}", .{ cwd, given })
+    else
+        return .{ .failure = notTaken(action, .source_unreadable).? }) catch |err| switch (err) {
+        error.NameTooLong => return .{ .failure = .{ .usage = .{ .scope = .{ .group = table.groupOf(action), .action = action }, .problem = .path_too_long } } },
+    };
+    var real_buf: [sys.path_max]u8 = undefined;
+    const real = sys.realpath(joined, &real_buf) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return .{ .failure = notTaken(action, .source_unreadable).? },
+        error.NameTooLong => return .{ .failure = .{ .usage = .{ .scope = .{ .group = table.groupOf(action), .action = action }, .problem = .path_too_long } } },
+    };
+    const source = api.Path.init(real) catch |err| switch (err) {
+        error.TooLong => return .{ .failure = .{ .usage = .{ .scope = .{ .group = table.groupOf(action), .action = action }, .problem = .path_too_long } } },
+    };
+    // The root itself is a destination nobody can name: the last name of `/` is none.
+    const dest_text = p.optText(action, "to") orelse std.fs.path.basename(real);
+    const dest = api.GuestPath.init(dest_text) catch |err| switch (err) {
+        error.TooLong => return .{ .failure = notTaken(action, .invalid_input).? },
+    };
+    if (!engine.core.input.validGuestPath(dest.slice())) return .{ .failure = notTaken(action, .invalid_input).? };
+    return .{ .spec = .{
+        .source = source,
+        .dest = dest,
+        .include_ignored = p.isOn(action, "include_ignored"),
+        .include_env = p.isOn(action, "include_env"),
+        .https_remotes = p.isOn(action, "https_remotes"),
+    } };
+}
+
+/// The flags of an import given to `computers setup` without `--import`: they import nothing.
+fn importFlagWithoutImport(p: *const Parsed) ?*const Param {
+    const params = table.specOf(.computers_setup).params;
+    for (params) |*pm| {
+        const given = if (std.mem.eql(u8, pm.name, "to"))
+            p.optText(.computers_setup, "to") != null
+        else if (std.mem.eql(u8, pm.name, "include_ignored"))
+            p.isOn(.computers_setup, "include_ignored")
+        else if (std.mem.eql(u8, pm.name, "include_env"))
+            p.isOn(.computers_setup, "include_env")
+        else if (std.mem.eql(u8, pm.name, "https_remotes"))
+            p.isOn(.computers_setup, "https_remotes")
+        else
+            false;
+        if (given) return pm;
+    }
+    return null;
+}
+
+/// `computers setup`: with `--import`, the computer is set up, started, and the copy made, one
+/// after the other in the engine; the command waits for the copy's line and prints it.
+fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
+    const name = api.ComputerName.init(p.text(.computers_setup, "name")) catch |err| switch (err) {
+        error.TooLong => return notTaken(.computers_setup, .invalid_input),
+    };
+    const mode = p.choice(.computers_setup, "network_mode", api.NetworkMode);
+    const given = p.optText(.computers_setup, "import") orelse {
+        if (importFlagWithoutImport(p)) |pm| {
+            const import_param = for (table.specOf(.computers_setup).params) |*q| {
+                if (std.mem.eql(u8, q.name, "import")) break q;
+            } else pm;
+            return .{ .usage = .{ .scope = .{ .group = .computers, .action = .computers_setup }, .problem = .{ .missing = import_param } } };
+        }
+        const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = null } } };
+        return mutate(s, .computers_setup, &c);
+    };
+    const spec = switch (importSpec(s, .computers_setup, p, given)) {
+        .spec => |x| x,
+        .failure => |f| return f,
+    };
+    const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = spec } } };
+    return importAndWait(s, .computers_setup, &c);
+}
+
+/// `computers import`: the copy into a running computer, waited for.
+fn computersImport(s: *Session, p: *const Parsed) RunError!?Failure {
+    const computer: api.ComputerId = @fromBackingInt(p.number(.computers_import, "computer"));
+    const spec = switch (importSpec(s, .computers_import, p, p.text(.computers_import, "path"))) {
+        .spec => |x| x,
+        .failure => |f| return f,
+    };
+    const c: api.MutationCall = .{ .computers = .{ .import = .{ .computer = computer, .spec = spec } } };
+    return importAndWait(s, .computers_import, &c);
+}
+
+/// Asks for `c`, prints what was accepted, and waits for the line that tells the copy's end:
+/// the import's, or the copy-in's whose setup or start ended with no import. Prints it, or the
+/// failure it names. Ctrl-C stops the wait, never the copy.
+fn importAndWait(s: *Session, comptime action: Action, c: *const api.MutationCall) RunError!?Failure {
+    const world = s.world;
+    const cl = try s.calls();
+    if (cl.refusedBeforeSending(c)) |code| return notTaken(action, code);
+    // Opened before the call, so no event of the copy comes before it.
+    const f = try Follower.open(world.gpa, s.data, world.client);
+    defer f.close();
+    const reply = try cl.call(c);
+    // An import is waited for by its operation: a line of another import of the same computer,
+    // asked by another client before this one, is not this copy's end. A copy-in's line comes
+    // from its setup, its start or its import, each its own operation, so it is waited for by
+    // the computer its setup made, which no other copy holds meanwhile.
+    var op: ?api.OperationId = null;
+    const computer: api.ComputerId = switch (reply) {
+        .refused => |code| return .{ .refused = code },
+        .accepted => |*a| blk: {
+            if (s.json) try jsonl.line(world.out, api.Accepted, a) else try text.writeAccepted(world.out, a);
+            break :blk switch (a.*) {
+                .computer => |x| x.computer,
+                .op => |id| switch (c.*) {
+                    .computers => |*cc| switch (cc.*) {
+                        .import => |*i| inner: {
+                            op = id;
+                            break :inner i.computer;
+                        },
+                        .setup, .start, .stop, .pause, .@"resume", .drop => return error.ProtocolViolation,
+                    },
+                    .network, .secrets, .checkpoints, .links, .ports, .extensions => return error.ProtocolViolation,
+                },
+                .unchanged, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => return error.ProtocolViolation,
+            };
+        },
+    };
+    try world.out.flush();
+    if (world.following) |flag| flag.store(true, .release);
+    defer if (world.following) |flag| flag.store(false, .release);
+    defer if (world.follow_fd) |slot| slot.store(-1, .release);
+    var tries: u32 = 0;
+    while (true) {
+        if (world.stop) |stop| if (stop.load(.acquire)) {
+            try world.err.writeAll("Stopped waiting. The copy goes on in the engine: ravine engine follow tells when it ends.\n");
+            return null;
+        };
+        if (world.follow_fd) |slot| slot.store(f.waitFd() orelse -1, .release);
+        const update = f.poll(@intCast(look_ms)) catch |err| switch (err) {
+            // The engine went away: it is waited for, a while, as a restart takes.
+            error.EngineUnreachable => {
+                tries += 1;
+                if (tries > world.follow_retries) return .outcome_unknown;
+                sys.sleepMs(100);
+                continue;
+            },
+            error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
+        };
+        tries = 0;
+        switch (update) {
+            .none => {},
+            .events => for (f.applied.items) |*record| {
+                const line = importLineOf(&record.event) orelse continue;
+                if (!endsThisCopy(line, computer, op)) continue;
+                if (s.json) try jsonl.line(world.out, api.FilesImported, line);
+                switch (line.outcome) {
+                    .done => {
+                        if (!s.json) try text.writeImported(world.out, line);
+                        return null;
+                    },
+                    .failed => return .{ .import_failed = line.* },
+                }
+            },
+            // What happened meanwhile was not told: a copy no longer under way ended unseen.
+            .resynced => {
+                const row = computerRow(f.view(), computer) orelse return .outcome_unknown;
+                const under_way = row.op orelse return .outcome_unknown;
+                if (op) |id| if (under_way != id) return .outcome_unknown;
+            },
+        }
+    }
+}
+
+/// Whether `line` tells the end of the copy waited for: of `computer`, and of operation `op`
+/// when the copy is an import (a copy-in's line may come from any of its steps).
+fn endsThisCopy(line: *const api.FilesImported, computer: api.ComputerId, op: ?api.OperationId) bool {
+    if (line.computer != computer) return false;
+    const id = op orelse return true;
+    return line.op == id;
+}
+
+/// The line of an import `event` tells, when it tells one.
+fn importLineOf(event: *const api.Event) ?*const api.FilesImported {
+    return switch (event.*) {
+        .files_imported => |*e| e,
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => null,
+        .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
+        .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs => null,
+        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => null,
+    };
+}
+
+// ---------------------------------------------------------------------------------------------
 // Attaching a secret
 // ---------------------------------------------------------------------------------------------
 
@@ -1269,7 +1466,7 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
         .attach_secret => attaches += 1,
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => {},
-        .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension => {},
+        .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension, .import_files => {},
     };
     // Attachments under way count against the table, as the engine counts them.
     if (view.attachments.len + attaches >= engine.core.limits.secret_attachments) return false;
@@ -1279,7 +1476,7 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
         .delete_secret => return false,
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port, .change_rules, .answer_ask => {},
-        .install_extension, .disable_extension, .enable_extension => {},
+        .install_extension, .disable_extension, .enable_extension, .import_files => {},
     };
     for (view.attachments.constSlice()) |*row| {
         if (row.computer == a.computer and (row.secret == a.secret or row.env_var.eql(&a.env_var))) return false;
@@ -1345,7 +1542,7 @@ fn endOf(event: *const api.Event) ?api.OperationFinished {
         .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => null,
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .computer_epochs => null,
-        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => null,
+        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => null,
     };
 }
 
@@ -1457,6 +1654,23 @@ fn showState(s: *Session, view: *const Projection, when: enum { start, resync })
 
 const testing = std.testing;
 
+test "an import is waited for by its operation: another import's line of the same computer is not its end" {
+    const spec: api.ImportSpec = .{ .source = try api.Path.init("/Users/me/app"), .dest = try api.GuestPath.init("app"), .include_ignored = false, .include_env = false, .https_remotes = false };
+    const mine: api.OperationId = @fromBackingInt(7);
+    const box: api.ComputerId = @fromBackingInt(1);
+    const line = struct {
+        fn of(computer: api.ComputerId, op: api.OperationId, s: api.ImportSpec) api.FilesImported {
+            return .{ .computer = computer, .op = op, .spec = s, .outcome = .done, .summary = null };
+        }
+    };
+    try testing.expect(endsThisCopy(&line.of(box, mine, spec), box, mine));
+    // An import asked before this one, by another client, that ended after this one was asked.
+    try testing.expect(!endsThisCopy(&line.of(box, @as(api.OperationId, @fromBackingInt(6)), spec), box, mine));
+    try testing.expect(!endsThisCopy(&line.of(@as(api.ComputerId, @fromBackingInt(2)), mine, spec), box, mine));
+    // A copy-in's line may be its setup's, its start's or its import's: any of the computer's.
+    try testing.expect(endsThisCopy(&line.of(box, @as(api.OperationId, @fromBackingInt(9)), spec), box, null));
+}
+
 test "a destination is made absolute from the current directory, through links, with ./ ../ and /" {
     var buf: sys.PathBuf = undefined;
     var real_buf: [sys.path_max]u8 = undefined;
@@ -1488,7 +1702,7 @@ test "every read the command prints whole is answered by the reply named as its 
                 .extensions_list => {},
                 inline else => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == table.Line(action)),
             },
-            .accepted, .record, .follow, .export_text, .panel_list, .panel => {},
+            .accepted, .imported, .record, .follow, .export_text, .panel_list, .panel => {},
         }
     }
 }

@@ -293,6 +293,27 @@ pub const registry = [_]Artifact{
         .purpose = "Hand-off socket over which gvproxy passes outbound connections to the boundary",
     },
     .{
+        .pattern = "computers/<id>/imports/",
+        .kind = .internal_state,
+        .writer = "src/drivers/import/journal.zig (ensureDir) via src/drivers/import/import.zig",
+        .consumer = "src/drivers/import/import.zig (a retry of the import's effect)",
+        .purpose = "The Mac's journal of the imports into this computer, so a retry goes on where the try before stopped",
+    },
+    .{
+        .pattern = "computers/<id>/imports/<hex>.sending",
+        .kind = .internal_state,
+        .writer = "src/drivers/import/journal.zig (writeSending), before the first byte of each stream",
+        .consumer = "src/drivers/import/import.zig (attempts, and the nonce of the last stream)",
+        .purpose = "An import's digest, the nonce of the stream into the computer under way and how many streams were started",
+    },
+    .{
+        .pattern = "computers/<id>/imports/<hex>.staged",
+        .kind = .internal_state,
+        .writer = "src/drivers/import/journal.zig (writeStaged), before the commit is asked",
+        .consumer = "src/drivers/import/import.zig (a retry goes straight to the commit)",
+        .purpose = "An import whose stage the computer said is whole: its digest, its nonce and the summary of what was sent",
+    },
+    .{
         .pattern = "computers/<id>/answers.log",
         .kind = .internal_state,
         .writer = "src/helper/boundary/hold.zig (via src/helper/runner/managed_net.zig)",
@@ -692,7 +713,7 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
     const c = "computers/c-00000000c0ffee01/";
     // A computer missing its folder.
     try std.testing.expectError(error.MissingComputerFolder, verifyDataDir(gpa, dir.path(), id));
-    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", "ssh/config", "LAYOUT", "engine/state.a", "record/h1/c1/x" }) |rel| try plant(dir.path(), rel);
+    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", "ssh/config", "LAYOUT", "engine/state.a", "record/h1/c1/x" }) |rel| try plant(dir.path(), rel);
     // The control socket, a socket indeed.
     var hb: sys.PathBuf = undefined;
     try sys.mkdirPrivate(try sys.pathZ(&hb, "{s}/h", .{dir.path()}));
@@ -718,6 +739,9 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
         .{ .plant = "computers/c-fork/disk.raw", .remove = "computers/c-fork" },
         // The authority's key, which must never be written.
         .{ .plant = c ++ "authority.pem", .remove = c ++ "authority.pem" },
+        // An import's journal named by no effect, and a file the journal never writes.
+        .{ .plant = c ++ "imports/5e.staged", .remove = c ++ "imports/5e.staged" },
+        .{ .plant = c ++ "imports/000000000000005e.done", .remove = c ++ "imports/000000000000005e.done" },
     };
     for (faults) |f| {
         try plant(dir.path(), f.plant);

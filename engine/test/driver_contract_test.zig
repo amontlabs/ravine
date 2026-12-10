@@ -95,7 +95,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 mutation_count += 1;
             }
         }
-        if (mutation_count != 31) @compileError("expected 31 MutationCall variants; update contract matrix");
+        if (mutation_count != 32) @compileError("expected 32 MutationCall variants; update contract matrix");
 
         // Every ReadCall group + action is enumerated and classified.
         var read_count: usize = 0;
@@ -111,7 +111,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
-        if (e_info.field_names.len != 23) @compileError("expected 23 core.Effect variants; update contract matrix");
+        if (e_info.field_names.len != 24) @compileError("expected 24 core.Effect variants; update contract matrix");
 
         // Every PortKind and NetworkMode variant is accounted for.
         if (@typeInfo(api.PortKind).@"enum".field_names.len != 2) @compileError("PortKind changed; update contract matrix");
@@ -124,11 +124,11 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
     inline for (std.enums.values(EffectTag)) |tag| {
         switch (tag) {
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
-            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .answer_ask => helper_count += 1,
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .answer_ask, .import_files => helper_count += 1,
         }
     }
     try testing.expectEqual(@as(usize, 10), local_count);
-    try testing.expectEqual(@as(usize, 13), helper_count);
+    try testing.expectEqual(@as(usize, 14), helper_count);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -186,6 +186,16 @@ fn assertDriverParity(mock_out: Outcome, helper_out: Outcome, quarantined: bool)
     const same = outcomeClass(mock_out) == outcomeClass(helper_out);
     if (!quarantined and !same) return error.DriverContractDivergence;
     if (quarantined and same) return error.StaleQuarantineWaiver;
+}
+
+const ImportParityError = ParityError || error{ImportSummaryMissing};
+
+/// Compares two drivers' results of one import: their outcomes as `assertDriverParity` does,
+/// and what each says it sent. A driver whose result carries a summary where the other's does
+/// says what the Mac sent and left behind; one that drops it leaves the record without it.
+fn assertImportParity(mock_res: core.effects.DriverResult, helper_res: core.effects.DriverResult) ImportParityError!void {
+    try assertDriverParity(mock_res.outcome, helper_res.outcome, false);
+    if ((mock_res.summary == null) != (helper_res.summary == null)) return error.ImportSummaryMissing;
 }
 
 const Tmp = struct {
@@ -510,6 +520,94 @@ fn denyRule(id: []const u8, host: []const u8) !api.Rule {
     };
 }
 
+fn importSpec() !api.ImportSpec {
+    return importSpecOf("/Users/me/app");
+}
+
+fn importSpecOf(source: []const u8) !api.ImportSpec {
+    return .{
+        .source = try api.Path.init(source),
+        .dest = try api.GuestPath.init("app"),
+        .include_ignored = false,
+        .include_env = false,
+        .https_remotes = false,
+    };
+}
+
+/// The result a driver gives `effect`, whole: its outcome and what an import says it sent.
+fn runDriverResult(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effect) !core.effects.DriverResult {
+    id_counter.* += 1;
+    const row: EffectRow = .{
+        .id = @fromBackingInt(id_counter.*),
+        .op = @fromBackingInt(id_counter.*),
+        .effect = effect,
+    };
+    d.issue(&row, sink);
+    var waited: u32 = 0;
+    while (waited < 15_000) : (waited += 5) {
+        while (sink.take()) |p| switch (p) {
+            .driver => |res| if (res.effect == row.id) return res,
+            .observation => {},
+        };
+        sys.sleepMs(5);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "MockDriver answers an import with what it sent, and every failure an import can end with" {
+    const sink = try testing.allocator.create(Sink);
+    defer testing.allocator.destroy(sink);
+    sink.* = .{};
+    var mock: MockDriver = .{};
+    const d = mock.driver();
+    d.attach(sink);
+    defer d.attach(null);
+    var id: u64 = 0;
+    const effect: core.Effect = .{ .import_files = .{ .computer = @fromBackingInt(1), .spec = try importSpec() } };
+    // Done, with the summary the walk counted.
+    const done = try runDriverResult(d, sink, &id, effect);
+    try testing.expectEqual(Outcome.ok, done.outcome);
+    try testing.expectEqualDeep(@as(?api.ImportSummary, MockDriver.import_summary), done.summary);
+    // Every failure of an import, as a test asks for it: a walk that could not start sends
+    // nothing; one that ran says what it sent.
+    for (MockDriver.import_failures) |failure| {
+        mock.import_answer = .{ .failed = failure };
+        const r = try runDriverResult(d, sink, &id, effect);
+        try testing.expectEqual(Outcome{ .failed = failure }, r.outcome);
+        const walked = switch (failure) {
+            .source_unreadable, .import_too_large, .nothing_to_import => false,
+            else => true,
+        };
+        try testing.expectEqual(walked, r.summary != null);
+    }
+    // Given up: the copy may be in place, and the walk's summary comes with it.
+    mock.import_answer = .gave_up;
+    const unknown = try runDriverResult(d, sink, &id, effect);
+    try testing.expectEqual(Outcome.gave_up, unknown.outcome);
+    try testing.expect(unknown.summary != null);
+    // No other effect carries a summary.
+    mock.import_answer = null;
+    const start = try runDriverResult(d, sink, &id, .{ .start_computer = .{ .computer = @fromBackingInt(1), .helper_gen = 1, .policy_epoch = 0 } });
+    try testing.expectEqual(Outcome.ok, start.outcome);
+    try testing.expect(start.summary == null);
+    // With faults from a seed, an import ends with each of its failures and with a give-up.
+    var faulty: MockDriver = .{ .faults = .init(7, 100) };
+    const fd = faulty.driver();
+    fd.attach(sink);
+    defer fd.attach(null);
+    var seen: std.EnumSet(core.effects.DriverFailure) = .empty;
+    var gave_up = false;
+    for (0..400) |_| {
+        switch ((try runDriverResult(fd, sink, &id, effect)).outcome) {
+            .ok => {},
+            .failed => |f| seen.insert(f),
+            .gave_up => gave_up = true,
+        }
+    }
+    for (MockDriver.import_failures) |failure| try testing.expect(seen.contains(failure));
+    try testing.expect(gave_up);
+}
+
 fn runDriverOutcome(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effect) !Outcome {
     id_counter.* += 1;
     const row: EffectRow = .{
@@ -572,6 +670,12 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
     mock_drv.attach(mock_sink);
     defer mock_drv.attach(null);
 
+    // An import's scripts run on this Mac, in a guest home of the test's, with the real tar:
+    // no ssh in a unit test.
+    var guest_buf: sys.PathBuf = undefined;
+    const guest_home = try tmp.sub(&guest_buf, "guest");
+    try sys.mkdirPrivate(guest_home);
+
     var opener: StubOpener = .{};
     const hdrv = try HelperDriver.init(testing.allocator, .{
         .data_dir = tmp.path(),
@@ -582,6 +686,8 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .cmd_timeout_ms = 2_000,
         .poll_ms = 5,
         .workers = 2,
+        .import_guest = .{ .local = .{ .home = guest_home } },
+        .import_excludes_home = .none,
     });
     defer {
         hdrv.driver().setView(null);
@@ -756,6 +862,44 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         try testing.expectEqual(@as(usize, 0), disabled.policy.rules.slice().len);
     }
 
+    // 6. An import: both drivers copy, and each result says what the Mac sent. The HelperDriver
+    // runs the real walk, archive, journal and guest scripts, on an import thread.
+    {
+        var src_buf: sys.PathBuf = undefined;
+        const src = try tmp.sub(&src_buf, "src");
+        try sys.mkdirPrivate(src);
+        try sys.writeFileAtomic(src, "main.zig", "pub fn main() void {}\n");
+        try sys.writeFileAtomic(src, ".env", "TOKEN=never-sent\n");
+        const import_eff: core.Effect = .{ .import_files = .{ .computer = @fromBackingInt(1), .spec = try importSpecOf(src) } };
+        const m_res = try runDriverResult(mock_drv, mock_sink, &mock_id, import_eff);
+        const h_res = try runDriverResult(helper_drv, helper_sink, &helper_id, import_eff);
+        try assertImportParity(m_res, h_res);
+        // The summary is the walk's: one file sent, the env file left on the Mac.
+        const sent = h_res.summary.?;
+        try testing.expectEqual(@as(u32, 1), sent.files);
+        try testing.expectEqual(@as(u32, 1), sent.skipped_env);
+        try testing.expectEqual(@as(u8, 1), sent.attempts);
+        var landed_buf: sys.PathBuf = undefined;
+        const landed = try sys.pathZ(&landed_buf, "{s}/app/main.zig", .{guest_home});
+        const text = try sys.readFileAlloc(testing.allocator, landed, 1024);
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings("pub fn main() void {}\n", text);
+        var env_buf: sys.PathBuf = undefined;
+        try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&env_buf, "{s}/app/.env", .{guest_home})));
+        // The journal is in the computer's folder.
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, tmp.path(), 1);
+        var journal_buf: sys.PathBuf = undefined;
+        _ = try sys.stat(try sys.pathZ(&journal_buf, "{s}/imports", .{dir}));
+
+        // Planted fault: a second import onto the same destination. The MockDriver copies; the
+        // HelperDriver keeps what is there and fails, and the comparator catches the divergence.
+        const again_m = try runDriverResult(mock_drv, mock_sink, &mock_id, import_eff);
+        const again_h = try runDriverResult(helper_drv, helper_sink, &helper_id, import_eff);
+        try testing.expectEqual(Outcome{ .failed = .destination_exists }, again_h.outcome);
+        try testing.expectError(error.DriverContractDivergence, assertImportParity(again_m, again_h));
+    }
+
     // B13 fixed: link-driven `open_port(.oneshot_callback)` (via a `bind_callback` operation in
     // engine state) succeeds on BOTH MockDriver and HelperDriver.
     // `runDriverOutcome` increments `helper_id` before constructing the EffectRow, so the next op/effect id is `helper_id + 1`.
@@ -795,6 +939,20 @@ test "planted fault: driver parity comparator catches unquarantined divergence a
     try testing.expectError(
         error.StaleQuarantineWaiver,
         assertDriverParity(.ok, .ok, true),
+    );
+    // An import done on both, where one driver drops what it sent, must fail.
+    const effect: core.ids.EffectId = @fromBackingInt(1);
+    const op: core.ids.OperationId = @fromBackingInt(1);
+    try testing.expectError(
+        error.ImportSummaryMissing,
+        assertImportParity(
+            .{ .effect = effect, .op = op, .outcome = .ok, .summary = MockDriver.import_summary },
+            .{ .effect = effect, .op = op, .outcome = .ok, .summary = null },
+        ),
+    );
+    try assertImportParity(
+        .{ .effect = effect, .op = op, .outcome = .ok, .summary = MockDriver.import_summary },
+        .{ .effect = effect, .op = op, .outcome = .ok, .summary = .{ .files = 1, .dirs = 0, .links = 0, .bytes = 1, .skipped_ignored = 0, .skipped_env = 0, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .repositories = 1, .ssh_remotes = 0, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 } },
     );
 }
 

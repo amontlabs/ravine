@@ -55,7 +55,19 @@ pub const Failure = union(enum) {
     /// An install or an enable was asked with no `--digest`: the grants and their digest were
     /// printed, and nothing changed.
     digest_not_given,
+    /// An import, or a setup's copy-in, ended failed or not known to be in place: its line,
+    /// which names where and why.
+    import_failed: api.FilesImported,
 };
+
+/// The failure an import's line tells, when it tells one.
+pub fn importCode(line: *const api.FilesImported) api.ErrorCode {
+    return switch (line.outcome) {
+        .failed => |code| code,
+        // A line told done is no failure; one held as such is the engine's to explain.
+        .done => .driver_failed,
+    };
+}
 
 /// The failure of each way the client fails, by the protocol's name when it has one.
 pub fn fromClient(err: client_mod.Error) Failure {
@@ -81,6 +93,7 @@ pub fn nameOf(f: Failure) []const u8 {
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => @tagName(f),
         .manifest_refused => |r| @tagName(r.code),
         .manifest_unreadable, .digest_not_given => @tagName(f),
+        .import_failed => |*line| @tagName(importCode(line)),
     };
 }
 
@@ -98,6 +111,7 @@ pub fn exitOfCode(code: api.ErrorCode) Exit {
         .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported => .refused,
         .extension_installed, .extension_not_installed, .rule_id_taken => .refused,
         .unknown_panel, .panel_refused => .refused,
+        .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => .refused,
     };
 }
 
@@ -113,6 +127,7 @@ pub fn exitOf(f: Failure) Exit {
         .manifest_refused => |r| exitOfCode(r.code),
         .manifest_unreadable => .failed,
         .digest_not_given => .refused,
+        .import_failed => |*line| exitOfCode(importCode(line)),
     };
 }
 
@@ -162,6 +177,12 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .rule_id_taken => "A rule the extension brings has the id of a rule the computer already has.",
         .unknown_panel => "No panel has this id in this extension, or no extension has this id.",
         .panel_refused => "The panel's spec breaks a rule of panels, or names a file the engine does not hold.",
+        .source_unreadable => "The file or folder on your Mac cannot be read: nothing was copied.",
+        .destination_exists => "Something is already there in the computer: nothing was replaced.",
+        .import_too_large => "There is too much to copy: an import holds at most 200,000 items and 16 GiB, paths of 1,024 bytes and folders 64 deep.",
+        .source_changed => "A file changed on your Mac while it was copied: nothing was placed. Import again.",
+        .guest_disk_full => "The computer's disk has too little room for the copy: nothing was placed.",
+        .nothing_to_import => "What you named is left out by the import's filters itself, an env file or Git-ignored: there is nothing to copy.",
     };
 }
 
@@ -192,6 +213,7 @@ pub fn about(f: Failure) []const u8 {
         .manifest_refused => |r| aboutCode(r.code),
         .manifest_unreadable => "The manifest could not be read.",
         .digest_not_given => "Nothing changed: run it again with --digest and the digest printed above, to confirm the grants it shows.",
+        .import_failed => |*line| aboutCode(importCode(line)),
     };
 }
 

@@ -1,0 +1,362 @@
+//! The walk's tests of what Git keeps around a tree: where a repository's patterns are, which
+//! configs go without their credentials, which repositories are counted, links that pass through
+//! links, and a root reached through a link.
+
+const std = @import("std");
+const walk = @import("walk.zig");
+const fixture = @import("fixture_test.zig");
+
+const c = std.c;
+const testing = std.testing;
+const Writer = std.Io.Writer;
+
+const Walked = struct {
+    summary: walk.Summary,
+    archive: []u8,
+
+    fn deinit(w: *Walked) void {
+        testing.allocator.free(w.archive);
+    }
+
+    fn holds(w: *const Walked, needle: []const u8) bool {
+        return std.mem.indexOf(u8, w.archive, needle) != null;
+    }
+};
+
+/// The archive of `source` under `opts`, after its plan.
+fn walkTo(source: []const u8, opts: *const walk.Options) !Walked {
+    const gpa = testing.allocator;
+    var root = try walk.Root.open(gpa, source, opts);
+    defer root.close();
+    const p = try walk.plan(gpa, &root, opts);
+    var out: Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const summary = try walk.stream(gpa, &root, opts, &out.writer);
+    try testing.expectEqual(p.summary.repositories, summary.repositories);
+    return .{ .summary = summary, .archive = try out.toOwnedSlice() };
+}
+
+/// A folder laid out as Git lays out a Git directory: `HEAD`, `objects` and `refs`.
+fn makeGitDir(tmp: *fixture.Tmp, rel: []const u8) !void {
+    const a = tmp.arena.allocator();
+    _ = try tmp.mkdir(rel);
+    _ = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}/HEAD", .{rel}), "ref: refs/heads/main\n");
+    _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/objects", .{rel}));
+    _ = try tmp.mkdir(try std.fmt.allocPrint(a, "{s}/refs", .{rel}));
+}
+
+test "a linked worktree's and a submodule's info/exclude keep what they ignore on the Mac" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    // A linked worktree made by Git: its `.git` file names `.git/worktrees/wt` by an absolute
+    // path, and that folder's `commondir` names the repository's `.git`, where `info` is.
+    const repo = try tmp.mkdir("repo");
+    try fixture.expectRun(&.{ "git", "init", "-q", repo });
+    try fixture.expectRun(&.{ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init" });
+    const wt = try tmp.path("wt");
+    try fixture.expectRun(&.{ "git", "-C", repo, "worktree", "add", "-q", wt });
+    _ = try tmp.writeFile("repo/.git/info/exclude", "secret.txt\n");
+    _ = try tmp.writeFile("wt/secret.txt", "WT-SECRET");
+    _ = try tmp.writeFile("wt/keep.txt", "WT-KEEP");
+    _ = try tmp.mkdir("wt/sub");
+    _ = try tmp.writeFile("wt/sub/secret.txt", "WT-SUB-SECRET");
+    {
+        var walked = try walkTo(wt, &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("WT-SECRET"));
+        try testing.expect(!walked.holds("WT-SUB-SECRET"));
+        try testing.expect(walked.holds("WT-KEEP"));
+        try testing.expectEqual(@as(u32, 2), walked.summary.skipped_ignored);
+    }
+    {
+        // A root below the worktree's top finds the patterns above it.
+        var walked = try walkTo(try tmp.path("wt/sub"), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("WT-SUB-SECRET"));
+        try testing.expectEqual(@as(u32, 1), walked.summary.skipped_ignored);
+    }
+    {
+        var walked = try walkTo(wt, &.{ .include_ignored = true });
+        defer walked.deinit();
+        try testing.expect(walked.holds("WT-SECRET"));
+    }
+    // A submodule as Git lays it out: `lib/.git` names `../.git/modules/lib` by a relative path.
+    _ = try tmp.mkdir("super");
+    try makeGitDir(&tmp, "super/.git");
+    _ = try tmp.mkdir("super/.git/modules");
+    try makeGitDir(&tmp, "super/.git/modules/lib");
+    _ = try tmp.mkdir("super/.git/modules/lib/info");
+    _ = try tmp.writeFile("super/.git/modules/lib/info/exclude", "*.key\n");
+    _ = try tmp.mkdir("super/lib");
+    _ = try tmp.writeFile("super/lib/.git", "gitdir: ../.git/modules/lib\n");
+    _ = try tmp.writeFile("super/lib/a.key", "LIB-KEY");
+    _ = try tmp.writeFile("super/lib/a.c", "LIB-C");
+    for ([_][]const u8{ "super", "super/lib" }) |rel| {
+        var walked = try walkTo(try tmp.path(rel), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("LIB-KEY"));
+        try testing.expect(walked.holds("LIB-C"));
+        try testing.expectEqual(@as(u32, 1), walked.summary.skipped_ignored);
+    }
+}
+
+test "Git configs go without credentials wherever Git keeps them, and as a root of their own" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("repo");
+    try makeGitDir(&tmp, "repo/.git");
+    // A byte order mark before the first section, which Git skips.
+    _ = try tmp.writeFile("repo/.git/config", "\xEF\xBB\xBF[http]\n\textraheader = AUTH-BOM\n");
+    _ = try tmp.writeFile("repo/.git/config.worktree", "[http]\n\textraheader = AUTH-CW\n");
+    // A linked worktree's own folder: `HEAD` and `commondir`, no objects of its own.
+    _ = try tmp.mkdir("repo/.git/worktrees");
+    _ = try tmp.mkdir("repo/.git/worktrees/wt");
+    _ = try tmp.writeFile("repo/.git/worktrees/wt/HEAD", "ref: refs/heads/wt\n");
+    _ = try tmp.writeFile("repo/.git/worktrees/wt/commondir", "../..\n");
+    _ = try tmp.writeFile("repo/.git/worktrees/wt/config.worktree", "[remote \"o\"]\n\turl = https://u:WT-TOK@h/x\n");
+    _ = try tmp.mkdir("repo/.git/modules");
+    try makeGitDir(&tmp, "repo/.git/modules/a");
+    _ = try tmp.writeFile("repo/.git/modules/a/config", "[remote \"o\"]\n\turl = https://u:MOD-A@h/x\n");
+    // A bare repository in the tree.
+    try makeGitDir(&tmp, "repo/app.git");
+    _ = try tmp.writeFile("repo/app.git/config", "[remote \"o\"]\n\turl = https://u:BARE-TOK@h/x\n");
+    // A file named `config` in no Git directory is the user's own.
+    _ = try tmp.mkdir("repo/notes");
+    _ = try tmp.writeFile("repo/notes/config", "url = https://u:KEEP-ME@h/x\n");
+    const secrets = [_][]const u8{ "AUTH-BOM", "AUTH-CW", "WT-TOK", "MOD-A", "BARE-TOK" };
+    {
+        var walked = try walkTo(try tmp.path("repo"), &.{});
+        defer walked.deinit();
+        for (secrets) |s| {
+            if (walked.holds(s)) std.debug.print("{s} sent\n", .{s});
+            try testing.expect(!walked.holds(s));
+        }
+        try testing.expect(walked.holds("KEEP-ME"));
+        try testing.expectEqual(@as(u16, 5), walked.summary.credentials_removed);
+    }
+    // A root chosen inside `.git`, or a Git directory of its own.
+    const roots = [_]struct { rel: []const u8, removed: u16 }{
+        .{ .rel = "repo/.git", .removed = 4 },
+        .{ .rel = "repo/.git/modules", .removed = 1 },
+        .{ .rel = "repo/.git/modules/a", .removed = 1 },
+        .{ .rel = "repo/.git/worktrees", .removed = 1 },
+        .{ .rel = "repo/.git/worktrees/wt", .removed = 1 },
+        .{ .rel = "repo/app.git", .removed = 1 },
+        // A config chosen alone.
+        .{ .rel = "repo/.git/config", .removed = 1 },
+        .{ .rel = "repo/.git/config.worktree", .removed = 1 },
+        .{ .rel = "repo/.git/worktrees/wt/config.worktree", .removed = 1 },
+        .{ .rel = "repo/app.git/config", .removed = 1 },
+    };
+    for (roots) |r| {
+        var walked = try walkTo(try tmp.path(r.rel), &.{});
+        defer walked.deinit();
+        for (secrets) |s| {
+            if (walked.holds(s)) std.debug.print("{s}: {s} sent\n", .{ r.rel, s });
+            try testing.expect(!walked.holds(s));
+        }
+        try testing.expectEqual(r.removed, walked.summary.credentials_removed);
+    }
+    // The user's own Git configs, chosen alone.
+    _ = try tmp.mkdir("home");
+    _ = try tmp.writeFile("home/.gitconfig", "[credential]\n\thelper = HOME-HELPER\n[user]\n\tname = me\n");
+    _ = try tmp.mkdir("home/.config");
+    _ = try tmp.mkdir("home/.config/git");
+    _ = try tmp.writeFile("home/.config/git/config", "[http]\n\textraHeader = XDG-HEADER\n");
+    for ([_][]const u8{ "home/.gitconfig", "home/.config/git/config" }) |rel| {
+        var walked = try walkTo(try tmp.path(rel), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("HOME-HELPER"));
+        try testing.expect(!walked.holds("XDG-HEADER"));
+        try testing.expectEqual(@as(u16, 1), walked.summary.credentials_removed);
+    }
+    // A home, or a folder of dotfiles, copied whole: its Git configs go without credentials.
+    {
+        var walked = try walkTo(try tmp.path("home"), &.{});
+        defer walked.deinit();
+        try testing.expect(!walked.holds("HOME-HELPER"));
+        try testing.expect(!walked.holds("XDG-HEADER"));
+        try testing.expect(walked.holds("name = me"));
+        try testing.expectEqual(@as(u16, 2), walked.summary.credentials_removed);
+    }
+    // The same file under another name is the user's own, sent as it is.
+    {
+        var walked = try walkTo(try tmp.path("repo/notes/config"), &.{});
+        defer walked.deinit();
+        try testing.expect(walked.holds("KEEP-ME"));
+        try testing.expectEqual(@as(u16, 0), walked.summary.credentials_removed);
+    }
+}
+
+/// A folder with one file of each suffix, in a repository of its own.
+fn makeSuffixes(tmp: *fixture.Tmp) ![]const u8 {
+    _ = try tmp.mkdir("repo");
+    _ = try tmp.mkdir("repo/.git");
+    for ([_][]const u8{ "one", "two", "three", "four", "five", "six", "txt" }) |s| {
+        _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/a.{s}", .{s}), try std.fmt.allocPrint(tmp.arena.allocator(), "SUFFIX-{s}", .{s}));
+    }
+    return tmp.path("repo");
+}
+
+/// Which of the suffixes' files the walk left behind.
+fn leftBehind(repo: []const u8, opts: *const walk.Options, out: *[7]bool) !void {
+    var walked = try walkTo(repo, opts);
+    defer walked.deinit();
+    for ([_][]const u8{ "one", "two", "three", "four", "five", "six", "txt" }, 0..) |s, i| {
+        var buf: [32]u8 = undefined;
+        out[i] = !walked.holds(try std.fmt.bufPrint(&buf, "SUFFIX-{s}", .{s}));
+    }
+}
+
+test "the user's global excludes are found as Git finds them: the XDG config, includes, and the default file" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    const repo = try makeSuffixes(&tmp);
+    const a = tmp.arena.allocator();
+    var left: [7]bool = undefined;
+    const none = [7]bool{ false, false, false, false, false, false, false };
+    // `~/.config/git/config`, read when `$XDG_CONFIG_HOME` is not set.
+    {
+        const home = try tmp.mkdir("h1");
+        _ = try tmp.mkdir("h1/.config");
+        _ = try tmp.mkdir("h1/.config/git");
+        _ = try tmp.writeFile("h1/.config/git/config", "[core]\n\texcludesFile = ~/ig\n");
+        _ = try tmp.writeFile("h1/ig", "*.one\n");
+        try leftBehind(repo, &.{ .home = home }, &left);
+        try testing.expectEqual([7]bool{ true, false, false, false, false, false, false }, left);
+        // An empty `$XDG_CONFIG_HOME` is not set.
+        try leftBehind(repo, &.{ .home = home, .xdg_config_home = "" }, &left);
+        try testing.expectEqual([7]bool{ true, false, false, false, false, false, false }, left);
+    }
+    // `$XDG_CONFIG_HOME/git/config` in its place when it is set; `~/.gitconfig`, read after
+    // it, wins.
+    {
+        const home = try tmp.mkdir("h2");
+        const xdg = try tmp.mkdir("x2");
+        _ = try tmp.mkdir("x2/git");
+        _ = try tmp.writeFile("x2/git/config", "[core]\n\texcludesFile = ~/ig-two\n");
+        _ = try tmp.writeFile("h2/ig-two", "*.two\n");
+        try leftBehind(repo, &.{ .home = home, .xdg_config_home = xdg }, &left);
+        try testing.expectEqual([7]bool{ false, true, false, false, false, false, false }, left);
+        _ = try tmp.writeFile("h2/.gitconfig", "[core]\n\texcludesFile = ~/ig-six\n");
+        _ = try tmp.writeFile("h2/ig-six", "*.six\n");
+        try leftBehind(repo, &.{ .home = home, .xdg_config_home = xdg }, &left);
+        try testing.expectEqual([7]bool{ false, false, false, false, false, true, false }, left);
+    }
+    // `include.path`: relative to the including file's folder, or from `~/`; an include's own
+    // includes from its folder. `includeIf` is not read.
+    {
+        const home = try tmp.mkdir("h3");
+        _ = try tmp.mkdir("h3/cfg");
+        _ = try tmp.writeFile("h3/.gitconfig", "[includeIf \"gitdir:/\"]\n\tpath = cfg/cond\n[include]\n\tpath = cfg/inc1\n");
+        _ = try tmp.writeFile("h3/cfg/cond", "[core]\n\texcludesFile = ~/ig-two\n");
+        _ = try tmp.writeFile("h3/cfg/inc1", "[include]\n\tpath = inc2\n");
+        _ = try tmp.writeFile("h3/cfg/inc2", "[core]\n\texcludesFile = ~/ig-three\n");
+        _ = try tmp.writeFile("h3/ig-three", "*.three\n");
+        _ = try tmp.writeFile("h3/ig-two", "*.two\n");
+        try leftBehind(repo, &.{ .home = home }, &left);
+        try testing.expectEqual([7]bool{ false, false, true, false, false, false, false }, left);
+        // A value set after the include wins over the include's.
+        _ = try tmp.writeFile("h3/.gitconfig", "[include]\n\tpath = ~/cfg/inc1\n[core]\n\texcludesFile = ~/ig-six\n");
+        _ = try tmp.writeFile("h3/ig-six", "*.six\n");
+        try leftBehind(repo, &.{ .home = home }, &left);
+        try testing.expectEqual([7]bool{ false, false, false, false, false, true, false }, left);
+        // An include that is not there is passed over, as Git does.
+        _ = try tmp.writeFile("h3/.gitconfig", "[include]\n\tpath = cfg/missing\n\tpath = cfg/inc2\n");
+        try leftBehind(repo, &.{ .home = home }, &left);
+        try testing.expectEqual([7]bool{ false, false, true, false, false, false, false }, left);
+    }
+    // A cycle of includes, or a chain deeper than Git follows, fails the walk: Git refuses it.
+    {
+        const home = try tmp.mkdir("h4");
+        _ = try tmp.writeFile("h4/.gitconfig", "[include]\n\tpath = loop\n");
+        _ = try tmp.writeFile("h4/loop", "[include]\n\tpath = .gitconfig\n");
+        try testing.expectError(error.SourceUnreadable, walkTo(repo, &.{ .home = home }));
+        _ = try tmp.writeFile("h4/.gitconfig", "[include]\n\tpath = c1\n");
+        for (1..12) |i| _ = try tmp.writeFile(try std.fmt.allocPrint(a, "h4/c{d}", .{i}), try std.fmt.allocPrint(a, "[include]\n\tpath = c{d}\n", .{i + 1}));
+        _ = try tmp.writeFile("h4/c12", "[core]\n\texcludesFile = ~/ig\n");
+        _ = try tmp.writeFile("h4/ig", "*.one\n");
+        try testing.expectError(error.SourceUnreadable, walkTo(repo, &.{ .home = home }));
+        // Nine deep is within Git's bound.
+        _ = try tmp.writeFile("h4/c9", "[core]\n\texcludesFile = ~/ig\n");
+        try leftBehind(repo, &.{ .home = home }, &left);
+        try testing.expectEqual([7]bool{ true, false, false, false, false, false, false }, left);
+    }
+    // With no `core.excludesFile`, Git's default file: `$XDG_CONFIG_HOME/git/ignore`, else
+    // `~/.config/git/ignore`.
+    {
+        const home = try tmp.mkdir("h5");
+        const xdg = try tmp.mkdir("x5");
+        _ = try tmp.mkdir("x5/git");
+        _ = try tmp.writeFile("x5/git/ignore", "*.four\n");
+        _ = try tmp.mkdir("h5/.config");
+        _ = try tmp.mkdir("h5/.config/git");
+        _ = try tmp.writeFile("h5/.config/git/ignore", "*.five\n");
+        _ = try tmp.writeFile("h5/.gitconfig", "[core]\n\tautocrlf = false\n");
+        try leftBehind(repo, &.{ .home = home, .xdg_config_home = xdg }, &left);
+        try testing.expectEqual([7]bool{ false, false, false, true, false, false, false }, left);
+        try leftBehind(repo, &.{ .home = home }, &left);
+        try testing.expectEqual([7]bool{ false, false, false, false, true, false, false }, left);
+    }
+    try leftBehind(repo, &.{}, &left);
+    try testing.expectEqual(none, left);
+}
+
+test "a .git file whose history stays on the Mac is not counted as a repository sent" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("one");
+    try makeGitDir(&tmp, "one/.git");
+    _ = try tmp.mkdir("one/wt");
+    _ = try tmp.writeFile("one/wt/.git", "gitdir: ../.git/worktrees/wt\n");
+    _ = try tmp.mkdir("one/sub");
+    _ = try tmp.writeFile("one/sub/.git", "gitdir: ../.git/modules/sub\n");
+    {
+        var walked = try walkTo(try tmp.path("one"), &.{});
+        defer walked.deinit();
+        try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
+    }
+    {
+        var walked = try walkTo(try tmp.path("one/wt"), &.{});
+        defer walked.deinit();
+        try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
+    }
+}
+
+test "a link that climbs out through links inside the folder is left behind" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("root");
+    _ = try tmp.mkdir("root/sub");
+    _ = try tmp.writeFile("root/sub/f", "F");
+    try fixture.symlink(".", try tmp.path("root/s"));
+    // Read lexically, both stay inside; through `s`, which is the root itself, both climb out.
+    try fixture.symlink("s/s/s/../../..", try tmp.path("root/q"));
+    try fixture.symlink("../s/../x", try tmp.path("root/sub/r"));
+    // Through `s` and back down: inside.
+    try fixture.symlink("../s/sub/f", try tmp.path("root/sub/ok"));
+    // A link to a link that climbs out climbs out.
+    try fixture.symlink("q", try tmp.path("root/via"));
+    var walked = try walkTo(try tmp.path("root"), &.{});
+    defer walked.deinit();
+    try testing.expect(!walked.holds("s/s/s/../../.."));
+    try testing.expect(!walked.holds("../s/../x"));
+    try testing.expectEqual(@as(u32, 3), walked.summary.skipped_links_outside);
+    try testing.expectEqual(@as(u32, 2), walked.summary.links);
+}
+
+test "a root that is a link to an env file gives nothing to import" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("root");
+    _ = try tmp.writeFile("root/.env", "SECRET=ENV-LINKED");
+    _ = try tmp.mkdir("root/.env.d");
+    _ = try tmp.writeFile("root/.env.d/inner", "INNER");
+    try fixture.symlink(try tmp.path("root/.env"), try tmp.path("settings"));
+    try fixture.symlink("root/.env.d", try tmp.path("conf.d"));
+    try testing.expectError(error.NothingToImport, walkTo(try tmp.path("settings"), &.{}));
+    try testing.expectError(error.NothingToImport, walkTo(try tmp.path("conf.d"), &.{}));
+    var sent = try walkTo(try tmp.path("settings"), &.{ .include_env = true });
+    defer sent.deinit();
+    try testing.expect(sent.holds("ENV-LINKED"));
+}

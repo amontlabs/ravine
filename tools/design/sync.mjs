@@ -392,6 +392,8 @@ ${dictEnum('Presets', copy.presets)}
 
 ${dictEnum('Extensions', copy.extensions)}
 
+${dictEnum('Imports', copy.imports)}
+
 ${dictEnum('Panels', copy.panels)}
 
 ${dictEnum('PortKindLabel', copy.portKinds)}

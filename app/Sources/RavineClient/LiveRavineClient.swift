@@ -176,6 +176,18 @@ public final class LiveRavineClient: RavineClientProtocol {
         try mutate { h, out in withRavineStr(name) { ravine_computers_setup(h, $0, networkMode.rawCode, out) } }
     }
 
+    public func computersSetup(name: String, networkMode: NetworkMode, copyIn: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in
+            withRavineStr(name) { n in
+                withImportSpec(copyIn) { ravine_computers_setup_with_copy_in(h, n, networkMode.rawCode, $0, out) }
+            }
+        }
+    }
+
+    public func computersImport(computer: UInt64, spec: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withImportSpec(spec) { ravine_computers_import(h, computer, $0, out) } }
+    }
+
     public func computersList() throws(RavineError) -> [ComputerSummary] {
         try RavineJSON.rows(ComputerSummary.self, from: read { ravine_computers_list($0, $1) })
     }

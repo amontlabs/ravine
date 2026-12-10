@@ -212,9 +212,9 @@ fn printViolation(what: []const u8, seed: u64, v: world.Violation) void {
 }
 
 /// The seeds and steps of the fixed run: enough for every bucket the gate tracks under both
-/// `prod` and `tiny` limits. They are the sixteen histories `zig build sim` and `zig build
+/// `prod` and `tiny` limits. They are the forty-eight histories `zig build sim` and `zig build
 /// sim-tiny` run by default.
-const fixed_seeds = 16;
+const fixed_seeds = 48;
 const fixed_steps = 20000;
 
 test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
@@ -329,7 +329,7 @@ test "planted in the loop around the core: every fault is caught by its law" {
         try catches(.none, fault);
         planted += 1;
     }
-    try testing.expectEqual(@as(usize, 16), planted);
+    try testing.expectEqual(@as(usize, 18), planted);
 }
 
 /// The faults planted in the core itself, and the fault of the list each one is.
