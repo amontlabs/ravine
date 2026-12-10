@@ -13,6 +13,7 @@ const light = svg.replace(/@media \(prefers-color-scheme: dark\) \{[\s\S]*?\n   
 const dataUri = (viewBox) => `data:image/svg+xml;base64,${Buffer.from(light.replace('viewBox="0 0 64 64"', `viewBox="${viewBox}"`)).toString('base64')}`;
 
 const browser = await chromium.launch();
+/** @param {number} size @param {{ background?: string, mark: number, viewBox: string }} options */
 async function render(size, { background, mark, viewBox }) {
   const page = await browser.newPage({ viewport: { width: size, height: size } });
   const offset = (size - mark) / 2;
@@ -30,6 +31,7 @@ const touch = await render(180, { background: PAPER, mark: 112, viewBox: '8 8 48
 await browser.close();
 
 // ICO: a header, one directory entry per image, then the PNG images themselves.
+/** @type {[number, Buffer][]} */
 const images = [[16, small], [32, large]];
 const header = Buffer.alloc(6 + 16 * images.length);
 header.writeUInt16LE(1, 2);
