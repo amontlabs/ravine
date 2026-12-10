@@ -118,3 +118,41 @@ asked whether automatic opening is safe).
   4. **Unique per-computer address:** `<port>.<computer-id>.localhost` (with non-reused ids) lets
      several computers run port 3000 at once with zero collisions and no cookie sharing with the
      Mac's `localhost` or with other computers.
+
+## Protocol model
+
+An agent's part, 10 December 2026. All four triggers in [`guides/engineering.md`](../../../guides/engineering.md)
+apply: the engine, the helper and the guest's port agent exchange requests and reports and crash on
+their own; an open that gave up is closed by a second operation and a restarted engine asks every
+operation again; your open, close, grant, revoke, pause, stop and drop race reports, deadlines and
+the helper's exit on the same rows; and "a covered listener ends open" is liveness under fairness.
+
+- **Evidence:** [`research/2026-12-10-ports-reached-from-your-mac-tla/PortsReached.tla`](../../../research/2026-12-10-ports-reached-from-your-mac-tla/PortsReached.tla),
+  [`PortsReached.cfg`](../../../research/2026-12-10-ports-reached-from-your-mac-tla/PortsReached.cfg) and
+  [`README.md`](../../../research/2026-12-10-ports-reached-from-your-mac-tla/README.md). Run on an
+  Apple M4 Max Mac (arm64, macOS 27.2.1): 1,279,705 states generated, 227,265 distinct, depth 34,
+  deadlock checking on and no relaxation, all 35 actions fired. 10 invariants and 6 temporal
+  properties pass, among them `NoGrantFromReport`, `NoBindingWithoutRow`, `UniqueHostPort`,
+  `StoppedHoldsNothing`, `OpenCompletesIfNoFault` and `PreGrantRealisedIfNoFault`. Four planted
+  faults were caught: a report that opens an uncovered port, an open never sent, a host port given
+  twice, and a waiting close never ended once its helper is gone.
+- **Counterexamples that changed the protocol:**
+  1. A stop removed the rows of open ports, so a stop that failed or gave up left a helper holding
+     bindings with no row to close them. A stop now closes each open port by an operation of its
+     own.
+  2. An open asked of one helper was bound by the next one on the same socket. `open_forward`
+     carries the helper's generation, and a helper binds nothing for another.
+  3. A close read before its open released nothing and the open bound after it. A helper never
+     binds a port id it closed or refused.
+  4. A failed close put back `open` a port that was never confirmed, or whose pre-grant you
+     revoked. A close you did not ask for must hold and is asked again while the helper may hold
+     the port.
+  5. A listener first reported while an older row held its port was never opened. Pre-grants are
+     realised by level: on every report, grant, start that ends and row that goes. A mark on the
+     listener says which ones not to open again: one whose port you closed, or whose open failed
+     in this run.
+  6. A report read while the computer started was dropped. Reports of the current helper are kept
+     while the run may go on, and cleared when the computer is stopped.
+- **Mapping to Zig checks:** the table in the trial's `README.md` names, for each invariant,
+  property and fault, the check that enforces it: `core/invariants.zig`, the laws of `sim/`, the
+  loop simulator, `test/driver_contract_test.zig` and the helper's tests.
