@@ -62,7 +62,7 @@ pub const scenarios = [_]ScenarioSpec{
         },
     },
     .{
-        .name = scenario_import_name,
+        .name = "files imported: a folder copied in at setup lands whole with env and Git-ignored files left on the Mac",
         .kind = .use,
         .clauses = &.{
             "copy-in-lands-whole",
@@ -71,7 +71,7 @@ pub const scenarios = [_]ScenarioSpec{
         },
     },
     .{
-        .name = scenario_import_refused_name,
+        .name = "files imported: a link to outside the folder, env values and Git credentials never reach the computer, and an existing destination is kept",
         .kind = .failure,
         .clauses = &.{
             "outside-link-not-followed",
@@ -101,7 +101,7 @@ pub const scenarios = [_]ScenarioSpec{
         },
     },
     .{
-        .name = scenario_ports_use_name,
+        .name = "ports of a computer reached from your mac in one click and by a pre-grant",
         .kind = .use,
         .clauses = &.{
             "listener-reported-not-opened",
@@ -112,7 +112,7 @@ pub const scenarios = [_]ScenarioSpec{
         },
     },
     .{
-        .name = scenario_ports_failure_name,
+        .name = "ports of a computer a report alone never opens and another address never reaches",
         .kind = .failure,
         .clauses = &.{
             "uncovered-listener-stays-closed",
@@ -1175,7 +1175,7 @@ fn runServiceScenarios(
     // -----------------------------------------------------------------------------------------
     // host-service-channel (kind: use)
     // -----------------------------------------------------------------------------------------
-    var run3 = try harness.ScenarioRun.init(scenario_service_use_at, .use, scenarios[2].clauses);
+    var run3 = try harness.ScenarioRun.init(scenario_service_use_at, .use, scenarios[4].clauses);
 
     var chat = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-H 'Host: " ++ claimed_host ++ "' -H 'Origin: " ++ claimed_origin ++ "' -d '" ++ chat_allowed_body ++ "' " ++ service_url ++ "/api/chat");
     defer chat.deinit(gpa);
@@ -1266,7 +1266,7 @@ fn runServiceScenarios(
     // -----------------------------------------------------------------------------------------
     // host-service-channel (kind: failure)
     // -----------------------------------------------------------------------------------------
-    var run4 = try harness.ScenarioRun.init(scenario_service_refused_at, .failure, scenarios[3].clauses);
+    var run4 = try harness.ScenarioRun.init(scenario_service_refused_at, .failure, scenarios[5].clauses);
     const reached_before = fake.count();
 
     // Clause 4.1: admin-calls-refused-unforwarded
@@ -2087,8 +2087,8 @@ fn runPortsScenarios(
     ssh_config: []const u8,
     ssh_alias: []const u8,
 ) !void {
-    var use = try harness.ScenarioRun.init(scenario_ports_use_at, .use, scenarios[2].clauses);
-    var failure = try harness.ScenarioRun.init(scenario_ports_failure_at, .failure, scenarios[3].clauses);
+    var use = try harness.ScenarioRun.init(scenario_ports_use_at, .use, scenarios[6].clauses);
+    var failure = try harness.ScenarioRun.init(scenario_ports_failure_at, .failure, scenarios[7].clauses);
     var st: [16]u8 = undefined;
     var by: [16]u8 = undefined;
 
