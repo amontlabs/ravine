@@ -633,6 +633,47 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 .pnl .msg.bad{color:var(--carmine)}
 .ask .tool{font:600 11px/1 var(--mono);color:var(--amber);box-shadow:inset 0 0 0 1px currentColor;padding:3px 5px 2px;border-radius:4px;white-space:nowrap}
 .ask .rule{font:11.5px var(--mono);color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+/* files imported from your Mac: the copy-in row, the import panel, the result line */
+.imp{display:flex;flex-direction:column;gap:6px;min-width:0}
+.imp .row{display:flex;align-items:center;gap:6px;min-width:0}
+.imp .src{flex:1;min-width:0;height:26px;display:flex;align-items:center;padding:0 8px;border-radius:6px;background:var(--e0);box-shadow:var(--recess);font:12px var(--mono);color:var(--ink)}
+.imp .src.none{font:12.5px var(--sans);color:var(--ink3)}
+.imp .src .x{margin-left:auto;margin-right:-4px;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;border-radius:4px;color:var(--ink3);flex:none}
+.imp .src .x:hover{background:var(--e3);color:var(--ink)}
+.mid{display:flex;min-width:0;overflow:hidden;white-space:nowrap}
+.mid .a{overflow:hidden;text-overflow:ellipsis;min-width:12px;flex:0 1 auto}
+.mid .b{flex:none}
+.imp .dst{flex:1;min-width:0;height:26px;display:flex;align-items:center;padding:0 8px;border-radius:6px;background:var(--e0);box-shadow:var(--recess);font:12px var(--mono)}
+.imp .dst .home{color:var(--ink3);flex:none}
+.imp .dst input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--ink);font:inherit;padding:0}
+.imp .lb{width:34px;flex:none;font-size:12px;color:var(--ink3)}
+.imp .opts{display:flex;flex-wrap:wrap;gap:4px 14px}
+.imp .opt{display:inline-flex;align-items:center;gap:7px;height:24px;font-size:12px;color:var(--ink2);white-space:nowrap}
+.imp .opt[aria-checked="true"]{color:var(--ink)}
+.imp .opt .tg{pointer-events:none}
+.imp .err{font-size:12px;color:var(--bad);min-height:0}
+.menu .prog{display:flex;align-items:center;gap:8px;height:22px;font-size:12px;color:var(--ink2);white-space:nowrap;min-width:0}
+.menu .prog .st{display:flex;align-items:center;gap:6px}
+.menu .prog .n{font:11px var(--mono);color:var(--ink3)}
+.impline{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px 0 14px;border-bottom:1px solid var(--line);background:var(--e1);font-size:12.5px;color:var(--ink2);min-width:0;overflow:hidden;flex:none}
+.impline[hidden]{display:none}
+.impline .mk{flex:none;display:inline-flex;align-items:center}
+.impline .mk.ok{color:var(--emerald)}
+.impline .mk.bad{color:var(--bad)}
+.impline .mk.unk{color:var(--amber);font:600 12px var(--mono);width:14px;justify-content:center}
+.impline .p{font:12px var(--mono);color:var(--ink);white-space:nowrap;flex:none;max-width:280px}
+.impline .ip{color:var(--ink2);white-space:nowrap;text-decoration:underline dotted color-mix(in srgb,currentColor 45%,transparent);text-underline-offset:3px;flex:none}
+.impline .cnt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:40px;flex:0 1 auto;font-variant-numeric:tabular-nums}
+.impline .dot{width:3px;height:3px;border-radius:2px;background:var(--ink3);flex:none;opacity:.7}
+.impline .left{display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;flex:0 1 auto}
+.impline .left .lb{color:var(--ink3);white-space:nowrap;margin-right:2px}
+.impline .chip{height:20px;display:inline-flex;align-items:center;padding:0 7px;border-radius:5px;background:var(--e2);box-shadow:inset 0 0 0 1px var(--line);font-size:11.5px;color:var(--ink2);white-space:nowrap;flex:none;font-variant-numeric:tabular-nums}
+.impline .chip.warn{color:var(--amber);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--amber) 35%,transparent);background:var(--amber-wash)}
+.impline .msg{color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+.impline .msg code{font:12px var(--mono)}
+.impline .sp{flex:1 1 0;min-width:0}
+.impline .hide{width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;border-radius:5px;color:var(--ink3);flex:none}
+.impline .hide:hover{background:var(--e3);color:var(--ink)}
 </style>
 </head>
 <body>
@@ -648,7 +689,9 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <button class="b" data-sc="7"><span class="n">7</span>Hosts<span class="long"> &amp; Reading</span></button>
     <button class="b" data-sc="8"><span class="n">8</span>Asks<span class="long"> on unlisted hosts</span></button>
     <button class="b" data-sc="9"><span class="n">9</span>Extensions<span class="long"> &amp; presets</span></button>
+    <button class="b" data-sc="10"><span class="n">10</span>Import<span class="long"> from your Mac</span></button>
   </div>
+  <div class="g" id="hz-imp" hidden><span class="lb">Import</span></div>
   <div class="g" id="hz-ext" hidden><span class="lb">Extensions</span>
     <button class="b" data-xv="loading">Loading</button>
     <button class="b" data-xv="empty">Empty</button>
@@ -694,6 +737,7 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
           <div class="nowc" id="nowc"></div>
           <div class="rcap" id="rcap"></div>
         </div>
+        <div class="impline" id="impline" role="status" hidden></div>
         <div class="body">
           <div class="listcol">
             <div class="lensbar" id="lensbar"></div>
@@ -2964,7 +3008,7 @@ function layoutSides() {
   $('#ovdock').classList.toggle('closed', !(S.view === 'overview' && S.ovDock));
 }
 function renderComputer() {
-  renderLcap(); renderNow(); renderRcap(); renderLensbar(); layoutSides(); renderLens(); renderInspector(); renderDock();
+  renderLcap(); renderNow(); renderRcap(); renderImpLine(); renderLensbar(); layoutSides(); renderLens(); renderInspector(); renderDock();
   requestAnimationFrame(() => spDraw());
   spDraw();
 }
@@ -3128,6 +3172,7 @@ function menuHTML(m) {
       return `<div class="menu" role="menu" style="min-width:250px">
         <button class="mi" data-act="ssh-copy" ${c.state !== 'running' ? 'disabled class="mi dis"' : ''}>${ic('term')}Copy SSH command</button>
         <button class="mi" data-act="ssh-details">${ic('doc')}SSH details…</button>
+        <button class="mi${isOffline() || c.state !== 'running' ? ' dis' : ''}" data-act="imp-open" title="${c.state === 'running' ? IMP.openWhy : IMP.openNotRunning}">${ic('dl')}${IMP.open}</button>
         ${vrow}<div class="msep"></div>
         ${w.mode === 'receipt' ? `<button class="mi" data-act="boundary">${ic('gate')}Boundary<span class="k">B</span></button>` : (last ? `<button class="mi${isOffline() ? ' dis' : ''}" data-act="fork-latest">${ic('fork')}Fork from #${last.n}…</button>` : '')}
         ${c.state === 'stopped' ? `<button class="mi${isOffline() ? ' dis' : ''}" data-act="start">${ic('play')}Start</button>` : `<button class="mi${isOffline() || TRANSITIONAL.has(c.state) ? ' dis' : ''}" data-act="stop">${ic('stop')}Stop…</button>`}
@@ -3163,7 +3208,8 @@ function menuHTML(m) {
     }
     case 'tags': return `<div class="menu" role="listbox" style="min-width:220px">${m.items.map((t, i) => `<button class="mi${i === 0 ? ' act' : ''}" data-act="tag-add" data-i="${i}"><span class="m" style="width:62px">${t.k === 'cat' ? 'kind' : 'computer'}</span>${esc(t.v)}</button>`).join('')}</div>`;
     case 'fork': return `<div class="menu" role="dialog" aria-label="Fork ${esc(cid)} from #${m.cp}" style="min-width:280px;padding:12px"><div class="sh" style="margin-bottom:8px">Fork ${esc(cid)} from #${m.cp}</div><div class="addrow" style="margin:0"><label class="inp"><input id="forkName" value="${esc(cid + '-' + m.cp)}" autocomplete="off" spellcheck="false" aria-label="Name of the new computer"></label><button class="btn primary" data-act="fork-go" data-cp="${m.cp}" data-mut>${ic('fork')}Fork</button></div></div>`;
-    case 'newcomp': return `<div class="menu" role="dialog" aria-label="New computer" style="min-width:280px;padding:12px"><div class="sh" style="margin-bottom:8px">New computer</div><div class="addrow" style="margin:0"><label class="inp"><input id="newName" value="" placeholder="name" autocomplete="off" spellcheck="false" aria-label="Name"></label><button class="btn primary" data-act="newcomp-go" data-mut>Set up</button></div></div>`;
+    case 'newcomp': return newcompHTML();
+    case 'import': return importHTML(m.cid);
     case 'ssh': { const ssh = 'ssh ' + c.ssh; return `<div class="menu" role="dialog" style="min-width:300px;padding:12px"><div class="sh" style="margin-bottom:10px">SSH · ${esc(cid)}</div>${kvRows([['alias', esc(c.ssh)], ['user', 'agent'], ['config', 'installed in ~/.ssh/config'], ['command', esc(ssh)]])}</div>`; }
   }
   return '';
@@ -3197,7 +3243,7 @@ function pickValue(pk) {
   if (pk === 'x-computer') return S.ext.computer;
   return pk === 'b-secret' ? ws(S.cid).attPick : S.ui.secPick[pk.slice(2)] || null;
 }
-const SOFT_KEEP = new Set(['fork', 'newcomp', 'tags', 'ssh', 'pick']);
+const SOFT_KEEP = new Set(['fork', 'newcomp', 'tags', 'ssh', 'pick', 'import']);
 // Soft: a line arrived. The open menu keeps its place, its focus and its typed text, and does not
 // play its opening again; a menu with nothing new is left as it is.
 function renderMenu(opts = {}) {
@@ -3535,6 +3581,26 @@ function forkFrom(cid, cp, name) {
     renderAll();
   });
 }
+// A setup with a copy-in: the panel stays through the setup, the start and the copy, then the
+// new computer opens with the import's line.
+function setUpWithCopyIn(raw) {
+  if (!guard()) return;
+  const st = impState(), d = st.newc;
+  let name = (raw || 'computer').trim().replace(/[^a-z0-9-]/gi, '-').toLowerCase() || 'computer';
+  while (comp(name)) name += '-2';
+  st.newName = name; st.chain = { step: 'setUp', name }; renderMenu();
+  later(1400, () => { st.chain.step = 'start'; renderMenu(); });
+  later(2600, () => { st.chain.step = 'copy'; renderMenu(); });
+  later(4600, () => {
+    const spec = impSpecOf(d);
+    const c = { id: name, name, state: 'running', mode: 'limited', ssh: name, start: S.W.now + 500, end: null, parent: null, lines: [], cps: [], hosts: { allowed: [], read: [], first: {} }, ports: [], pending: {}, tamper: null };
+    S.W.comps.set(name, c); S.W.order.push(name);
+    appendLine(name, 'control', { action: 'set_up', by: 'you' }, 'fact', { dt: 500 });
+    st.lines[name] = { state: 'ended', outcome: 'done', spec, summary: IMP_SUMMARY };
+    st.chain = null; st.newc = impDraft(); st.newName = ''; closeMenu();
+    S.view = 'computer'; S.cid = name; renderAll();
+  });
+}
 function setUpComputer(name) {
   if (!guard()) return;
   name = (name || 'computer').trim().replace(/[^a-z0-9-]/gi, '-').toLowerCase() || 'computer';
@@ -3831,7 +3897,13 @@ const ACT = {
   'pal-close': () => closePalette(),
   secrets: () => { closeMenu(); openDock('secrets'); },
   'new-comp': a => { if (!guard()) return; if (S.edge.empty) { openMenu('newcomp', a); return; } openMenu('newcomp', a, { align: 'right' }); },
-  'newcomp-go': () => setUpComputer($('#newName')?.value || ''),
+  'newcomp-go': () => { const st = impState(); if (st.chain) return; if (st.newc.source) setUpWithCopyIn($('#newName')?.value || ''); else { st.newName = ''; setUpComputer($('#newName')?.value || ''); } },
+  'imp-choose': a => { const st = impState(), d = st[a.dataset.who]; if (a.dataset.who === 'newc') st.newName = $('#newName')?.value || st.newName; impChoose(d); renderMenu(); },
+  'imp-remove': a => { const st = impState(); if (a.dataset.who === 'newc') st.newName = $('#newName')?.value || st.newName; const d = st[a.dataset.who]; d.source = null; d.dest = ''; d.edited = false; renderMenu(); },
+  'imp-tg': a => { const st = impState(); if (a.dataset.who === 'newc') st.newName = $('#newName')?.value || st.newName; const d = st[a.dataset.who]; d[a.dataset.k] = !d[a.dataset.k]; renderMenu(); },
+  'imp-open': () => { if (!guard()) return; impState().imp = impDraft(); openMenu('import', $('#rcap [data-act="more"]'), { align: 'right', anchorSel: '#rcap [data-act="more"]', cid: S.cid }); },
+  'imp-go': a => { const d = impState().imp; if (!guard() || !d.source || destProblem(d.dest)) return; const spec = impSpecOf(d); closeMenu(); runImport(a.dataset.cid, spec); },
+  'imp-hide': () => { if (S.imp) delete S.imp.lines[S.cid]; renderImpLine(); },
   switcher: a => S.ui.menu && S.ui.menu.kind === 'switcher' ? closeMenu() : openMenu('switcher', a, { anchorSel: '#tb .sw' }),
   fleet: () => openMenu('switcher', $('#tb .sw'), { anchorSel: '#tb .sw' }),
   goto: a => openComputer(a.dataset.cid),
@@ -4435,12 +4507,163 @@ function renderAll() {
   renderMenu({ soft: true }); if (!S.ui.pal || !$('#layer .pal-host')) renderPalette(); if (!$('#layer .xp-host')) renderExt(); drawAllAps();
 }
 
+// ---------- files imported from your Mac ----------
+// Copy, the paths a choose button picks in the workbench (an NSOpenPanel in the app), and what
+// the engine's files_imported event carries: `design/copy.json` and the protocol's ImportSummary.
+const IMP = CP.imports;
+const IMP_PATHS = ['/Users/ana/code/shop-api', '/Users/ana/code/clients/northwind/infrastructure/terraform-modules', '/Users/ana/Documents/notes/2026-12-design-review.md'];
+const IMP_SUMMARY = { files: 1204, dirs: 186, links: 3, bytes: 38200000, skipped_ignored: 311, skipped_env: 2, skipped_links_outside: 1, skipped_special: 0, skipped_unreadable: 0, ssh_remotes: 1, remotes_rewritten: 0, credentials_removed: 1, attempts: 1 };
+const IMP_FILE = { files: 1, dirs: 0, links: 0, bytes: 18432, skipped_ignored: 0, skipped_env: 0, skipped_links_outside: 0, skipped_special: 0, skipped_unreadable: 0, ssh_remotes: 0, remotes_rewritten: 0, credentials_removed: 0, attempts: 1 };
+const IMP_OPTS = [['ignored', 'include_ignored'], ['env', 'include_env'], ['https', 'https_remotes']];
+const impDraft = () => ({ source: null, dest: '', edited: false, include_ignored: false, include_env: false, https_remotes: false });
+const impState = () => S.imp || (S.imp = { pick: 0, newc: impDraft(), imp: impDraft(), newName: '', chain: null, lines: {} });
+const baseName = p => p.replace(/\/+$/, '').split('/').pop();
+// The engine's GuestPath rule: names separated by /, none empty, . or .., none starting with -,
+// at most 255 bytes, not under .ravine.
+function destProblem(d) {
+  if (!d) return IMP.destEmpty;
+  if (new TextEncoder().encode(d).length > 255) return IMP.destTooLong;
+  if (d.startsWith('/')) return IMP.destAbsolute;
+  const names = d.split('/');
+  if (names.some(n => !n || n === '.' || n === '..' || n.startsWith('-')) || /[\x00-\x1f\x7f]/.test(d)) return IMP.destBadName;
+  if (names[0] === '.ravine') return IMP.destReserved;
+  return null;
+}
+function impChoose(d) { const st = impState(); d.source = IMP_PATHS[st.pick++ % IMP_PATHS.length]; if (!d.edited) d.dest = baseName(d.source); }
+// A path cut in its middle: the start gives way first, its last name always shows.
+function midPath(p) {
+  const i = p.lastIndexOf('/'), head = i > 0 ? p.slice(0, i + 1) : '', tail = i > 0 ? p.slice(i + 1) : p;
+  return `<span class="mid" title="${esc(p)}"><span class="a">${esc(head)}</span><span class="b">${esc(tail)}</span></span>`;
+}
+const impTildeSrc = p => p.replace(/^\/Users\/[^/]+/, '~');
+// The source field with its choose button, and the three switches, all off at first.
+function impFieldsHTML(d, who, busy) {
+  const src = d.source
+    ? `<span class="src">${midPath(impTildeSrc(d.source))}${busy ? '' : `<button class="x" data-act="imp-remove" data-who="${who}" title="${IMP.removeWhy}" aria-label="${IMP.remove}">${ic('x', 's12')}</button>`}</span>`
+    : `<span class="src none">${IMP.chooseWhy}</span>`;
+  const choose = `<button class="btn" data-act="imp-choose" data-who="${who}" title="${IMP.chooseWhy}"${busy ? ' disabled' : ''}>${d.source ? IMP.change : IMP.choose}</button>`;
+  const opts = IMP_OPTS.map(([k, f]) => `<button class="opt" role="switch" aria-checked="${d[f]}" data-act="imp-tg" data-who="${who}" data-k="${f}" title="${IMP[k + 'Why']}"${busy ? ' disabled' : ''}><span class="tg" aria-hidden="true" aria-checked="${d[f]}"></span>${IMP[k]}</button>`).join('');
+  return { src, choose, opts };
+}
+function newcompHTML() {
+  const st = impState(), d = st.newc, ch = st.chain, busy = !!ch;
+  const f = impFieldsHTML(d, 'newc', busy);
+  const steps = ch ? [['setUp', PROGRESS.setUp], ['start', PROGRESS.start], ['copy', PROGRESS.importFiles]] : [];
+  const at = ch ? steps.findIndex(s => s[0] === ch.step) : -1;
+  // One step at a time: the setup, the start, then the copy, each the follow-up of the one before.
+  const prog = ch ? `<div class="prog"><span class="st"><span class="spin"></span>${steps[at][1]}</span><span class="n">${at + 1}/${steps.length}</span></div>` : '';
+  return `<div class="menu" role="dialog" aria-label="New computer" style="width:360px;padding:12px">
+    <div class="sh" style="margin-bottom:8px">New computer</div>
+    <div class="addrow" style="margin:0"><label class="inp"><input id="newName" value="${esc(st.newName)}" placeholder="name" autocomplete="off" spellcheck="false" aria-label="Name"${busy ? ' disabled' : ''}></label></div>
+    <div class="sh" style="margin:12px 0 6px">${IMP.copyIn}</div>
+    <div class="imp"><div class="row">${f.src}${f.choose}</div>${d.source ? `<div class="opts">${f.opts}</div>` : ''}</div>
+    <div class="row" style="display:flex;align-items:center;gap:8px;margin-top:12px">${prog}<span style="flex:1"></span><button class="btn primary" data-act="newcomp-go" data-mut${busy ? ' disabled' : ''}>${busy ? '<span class="spin"></span>' : ''}Set up</button></div></div>`;
+}
+function importHTML(cid) {
+  const st = impState(), d = st.imp, f = impFieldsHTML(d, 'imp', false);
+  const problem = d.source ? destProblem(d.dest) : null;
+  return `<div class="menu" role="dialog" aria-label="${IMP.title}" style="width:380px;padding:12px">
+    <div class="sh" style="margin-bottom:10px">${IMP.title} · ${esc(cid)}</div>
+    <div class="imp">
+      <div class="row"><span class="lb">${IMP.from}</span>${f.src}${f.choose}</div>
+      <div class="row"><span class="lb">${IMP.to}</span><label class="dst"><span class="home">${IMP.home}</span><input id="impDest" value="${esc(d.dest)}" placeholder="${d.source ? '' : 'name'}" autocomplete="off" spellcheck="false" aria-label="${IMP.to}"${d.source ? '' : ' disabled'}></label></div>
+      <div class="err" id="impErr" role="status">${problem ? esc(problem) : ''}</div>
+      <div class="opts">${f.opts}</div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;margin-top:10px"><button class="btn primary" data-act="imp-go" data-cid="${esc(cid)}" data-mut${d.source && !problem ? '' : ' disabled'}>${IMP.submit}</button></div></div>`;
+}
+// One decimal past bytes, as the command line writes sizes: 38.2 MB.
+function impSize(b) {
+  if (b < 1000) return `${b} ${b === 1 ? 'byte' : 'bytes'}`;
+  const u = ['kB', 'MB', 'GB', 'TB']; let t = Math.floor(b / 100), i = 0;
+  while (t >= 10000 && i + 1 < u.length) { t = Math.floor(t / 1000); i++; }
+  return `${Math.floor(t / 10)}.${t % 10} ${u[i]}`;
+}
+const impCount = (n, one, many) => `${fmtN(n)} ${n === 1 ? one : many}`;
+const impN = (t, n) => t.replace('{n}', fmtN(n));
+// What the Mac sent, counted on the Mac: files, folders and links, none counted zero.
+function impSent(s) {
+  const parts = [[s.files, IMP.fileOne, IMP.fileMany], [s.dirs, IMP.folderOne, IMP.folderMany], [s.links, IMP.linkOne, IMP.linkMany]].filter(p => p[0] > 0).map(p => impCount(...p));
+  return `${parts.length ? parts.join(', ') : IMP.nothingSent} · ${impSize(s.bytes)}`;
+}
+function impLeft(s) {
+  return [[s.skipped_env, 'Env'], [s.skipped_ignored, 'Ignored'], [s.skipped_links_outside, 'Links'], [s.skipped_special, 'Special'], [s.skipped_unreadable, 'Unreadable']]
+    .filter(x => x[0] > 0).map(([n, k]) => `<span class="chip" title="${IMP['left' + k + 'Why']}">${impCount(n, IMP['left' + k + 'One'], IMP['left' + k + 'Many'])}</span>`);
+}
+const IMP_FAIL = { destination_exists: 'failDestinationExists', source_changed: 'failSourceChanged', source_unreadable: 'failSourceUnreadable', import_too_large: 'failTooLarge', guest_disk_full: 'failDiskFull', nothing_to_import: 'failNothingToImport', outcome_unknown: 'failUnknown', invalid_state: 'failNotRunning', driver_failed: 'failCopy' };
+function impFailText(code, spec) {
+  return (IMP[IMP_FAIL[code] || 'failSetup']).replace('{dest}', `<code>~/${esc(spec.dest)}</code>`).replace('{source}', `<code>${esc(impTildeSrc(spec.source))}</code>`);
+}
+function impLineHTML(L) {
+  const hide = `<button class="hide" data-act="imp-hide" title="${IMP.dismissWhy}" aria-label="${IMP.dismiss}">${ic('x', 's12')}</button>`;
+  if (L.state === 'copying') return `<span class="mk"><span class="spin"></span></span><span>${IMP.copying}</span><span class="p">${midPath(impTildeSrc(L.spec.source))}</span><span class="m">→</span><span class="p">~/${esc(L.spec.dest)}</span><span class="sp"></span>`;
+  if (L.outcome !== 'done') {
+    const unk = L.outcome === 'outcome_unknown';
+    return `${unk ? '<span class="mk unk" aria-hidden="true">?</span>' : `<span class="mk bad">${ic('x', 's12')}</span>`}<span class="msg">${impFailText(L.outcome, L.spec)}</span><span class="sp"></span>${hide}`;
+  }
+  const s = L.summary, left = impLeft(s), notes = [];
+  if (s.dirs > 0) notes.push(`<span class="chip" title="${IMP.gitWholeWhy}">${IMP.gitWhole}</span>`);
+  if (s.credentials_removed > 0) notes.push(`<span class="chip" title="${IMP.credentialsWhy}">${impN(s.credentials_removed === 1 ? IMP.credentialsOne : IMP.credentialsMany, s.credentials_removed)}</span>`);
+  if (s.remotes_rewritten > 0) notes.push(`<span class="chip" title="${IMP.rewrittenWhy}">${impN(s.remotes_rewritten === 1 ? IMP.rewrittenOne : IMP.rewrittenMany, s.remotes_rewritten)}</span>`);
+  const kept = s.ssh_remotes - s.remotes_rewritten;
+  if (kept > 0) notes.push(`<span class="chip warn" title="${IMP.sshKeptWhy}">${impN(kept === 1 ? IMP.sshKeptOne : IMP.sshKeptMany, kept)}</span>`);
+  if (s.attempts > 1) notes.push(`<span class="chip warn" title="${IMP.attemptsWhy}">${impN(IMP.attempts, s.attempts)}</span>`);
+  return `<span class="mk ok">${ic('check', 's12')}</span><span class="p">~/${esc(L.spec.dest)}</span><span class="ip" title="${IMP.inPlaceWhy}">${IMP.inPlace}</span><span class="dot"></span>
+    <span class="cnt" title="${IMP.sentWhy}">${impSent(s)}</span>
+    ${left.length ? `<span class="dot"></span><span class="left"><span class="lb">${IMP.leftOnMac}</span>${left.join('')}</span>` : ''}
+    ${notes.length ? `<span class="dot"></span><span class="left">${notes.join('')}</span>` : ''}<span class="sp"></span>${hide}`;
+}
+function renderImpLine() {
+  const el = $('#impline'), L = S.view === 'computer' && S.imp && S.imp.lines[S.cid];
+  el.hidden = !L; swapHTML(el, L ? impLineHTML(L) : '');
+}
+// An import: copying while the engine works, then the line of its files_imported event.
+function runImport(cid, spec, outcome = 'done', summary = IMP_SUMMARY) {
+  const st = impState(); st.lines[cid] = { state: 'copying', spec }; renderImpLine();
+  later(ENGINE_MS * 2, () => {
+    st.lines[cid] = { state: 'ended', outcome, spec, summary: outcome === 'done' ? summary : null };
+    appendLine(cid, 'control', { action: 'import_files', dest: spec.dest, by: 'you' }, 'fact', { dt: 400 });
+    renderAll();
+  });
+}
+function impSpecOf(d) { return { source: d.source, dest: d.dest, include_ignored: d.include_ignored, include_env: d.include_env, https_remotes: d.https_remotes }; }
+// The harness's import states, each a picture of one piece in one state.
+function impHarness(v) {
+  const st = impState(), cid = 'fix-auth', c = comp(cid);
+  S.view = 'computer'; S.cid = cid; c.state = v === 'not-running' ? 'stopped' : 'running';
+  st.lines = {}; st.chain = null; st.imp = impDraft(); st.newc = impDraft(); st.newName = ''; st.pick = 0; st.v = v; closeMenu();
+  const spec = { source: IMP_PATHS[0], dest: 'shop-api', include_ignored: false, include_env: false, https_remotes: false };
+  const more = () => $('#rcap [data-act="more"]');
+  renderAll();
+  if (v === 'empty') openMenu('import', more(), { align: 'right', anchorSel: '#rcap [data-act="more"]', cid });
+  if (v === 'chosen') { impChoose(st.imp); st.imp.include_env = true; openMenu('import', more(), { align: 'right', anchorSel: '#rcap [data-act="more"]', cid }); }
+  if (v === 'dest-bad') { impChoose(st.imp); st.imp.dest = '../shop-api'; st.imp.edited = true; openMenu('import', more(), { align: 'right', anchorSel: '#rcap [data-act="more"]', cid }); }
+  if (v === 'not-running') openMenu('more', more(), { align: 'right', anchorSel: '#rcap [data-act="more"]' });
+  if (v === 'copying') st.lines[cid] = { state: 'copying', spec };
+  if (v === 'done') st.lines[cid] = { state: 'ended', outcome: 'done', spec, summary: IMP_SUMMARY };
+  if (v === 'done-file') st.lines[cid] = { state: 'ended', outcome: 'done', spec: { ...spec, source: IMP_PATHS[2], dest: 'notes/review.md' }, summary: IMP_FILE };
+  if (v === 'done-retried') st.lines[cid] = { state: 'ended', outcome: 'done', spec: { ...spec, https_remotes: true }, summary: { ...IMP_SUMMARY, skipped_env: 0, skipped_ignored: 0, skipped_links_outside: 0, skipped_special: 4, skipped_unreadable: 1, remotes_rewritten: 1, attempts: 2 } };
+  if (IMP_FAIL[v] || v === 'setup-failed') st.lines[cid] = { state: 'ended', outcome: v === 'setup-failed' ? 'disk_too_small' : v, spec };
+  if (v === 'newcomp' || v === 'newcomp-chain') {
+    st.newName = 'shop'; impChoose(st.newc);
+    if (v === 'newcomp-chain') st.chain = { step: 'copy', name: 'shop' };
+    S.view = 'overview'; renderAll();
+    openMenu('newcomp', $('#tb [data-act="new-comp"]'), { align: 'right' });
+  }
+  renderAll();
+}
+const IMP_STATES = [['empty', 'Empty'], ['chosen', 'Chosen'], ['dest-bad', 'Bad destination'], ['not-running', 'Not running'], ['copying', 'Copying'], ['done', 'Done'], ['done-file', 'One file'], ['done-retried', 'Retried'],
+  ['destination_exists', 'Exists'], ['source_changed', 'Changed'], ['source_unreadable', 'Unreadable'], ['import_too_large', 'Too large'], ['guest_disk_full', 'Disk full'], ['nothing_to_import', 'Nothing'], ['outcome_unknown', 'Unknown'], ['invalid_state', 'Did not run'], ['setup-failed', 'Setup failed'],
+  ['newcomp', 'New · copy in'], ['newcomp-chain', 'New · copying']];
+
 // ---------- harness ----------
 function syncHarness() {
   $$('#hz [data-sc]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.sc === S.sc));
   $$('#hz [data-theme]').forEach(b => b.setAttribute('aria-pressed', b.dataset.theme === S.theme));
   $('#hz-edge').hidden = S.sc !== 6; $('#hz').classList.toggle('sc6', S.sc === 6);
   $('#hz-ext').hidden = S.sc !== 9;
+  $('#hz-imp').hidden = S.sc !== 10;
+  $$('#hz [data-iv]').forEach(b => b.setAttribute('aria-pressed', !!S.imp && S.imp.v === b.dataset.iv));
   $$('#hz [data-xv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.xv === 'refused' ? !!(S.ext.imp && S.ext.imp.state === 'refused') : S.ext.view === b.dataset.xv));
   $$('#hz [data-edge]').forEach(b => b.setAttribute('aria-pressed', !!S.edge[b.dataset.edge]));
   $('#hz [data-tel="tamper"]').setAttribute('aria-pressed', S.tamper);
@@ -4506,6 +4729,8 @@ function setScenario(n) {
       if (on.length) console.error('hosts-and-reading: closed', f.computer, 'shows reading on', on);
     }
   }
+  if (n === 10) { S.imp = null; syncHarness(); impHarness('done'); focusList(); return; }
+  S.imp = null;
   syncHarness(); renderAll(); focusList();
 }
 function applySize() {
@@ -4528,6 +4753,15 @@ function onWinResize() {
 // nar keeps the full controls down to 1120 wide; xnar and dnar as before
 function setBreakpoints(win, w) { win.classList.toggle('nar', w < 1120); win.classList.toggle('xnar', w < 1024); win.classList.toggle('dnar', w < 1360); }
 function initHarness() {
+  $('#hz-imp').insertAdjacentHTML('beforeend', IMP_STATES.map(([v, t]) => `<button class="b" data-iv="${v}">${t}</button>`).join(''));
+  document.addEventListener('input', e => {
+    if (e.target.id === 'newName' && S.imp) S.imp.newName = e.target.value;
+    if (e.target.id === 'impDest') {
+      const d = impState().imp; d.dest = e.target.value; d.edited = !!d.dest; if (!d.edited && d.source) d.dest = baseName(d.source);
+      const p = destProblem(d.dest), err = $('#impErr'), go = $('[data-act="imp-go"]');
+      if (err) err.textContent = p || ''; if (go) go.disabled = !d.source || !!p;
+    }
+  });
   $('#hz').addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.sc) setScenario(+b.dataset.sc);
@@ -4538,6 +4772,7 @@ function initHarness() {
     if (b.dataset.tel === 'gap') fireGap();
     if (b.dataset.tel === 'tamper') { S.tamper = !S.tamper; syncHarness(); }
     if (b.dataset.xv) { extHarness(b.dataset.xv); syncHarness(); }
+    if (b.dataset.iv) { impHarness(b.dataset.iv); syncHarness(); }
   });
   $('#hz-size').addEventListener('change', e => { S.size = e.target.value; applySize(); onWinResize(); });
   window.addEventListener('resize', () => { if (S.size !== 'fit') applySize(); });
@@ -4552,7 +4787,7 @@ function boot() {
   setBreakpoints(winEl(), winEl().offsetWidth);
   const sc = +(new URLSearchParams(location.search).get('sc') || 1), th = new URLSearchParams(location.search).get('theme');
   if (th === 'light' || th === 'dark') { S.theme = th; document.documentElement.dataset.theme = th; readTheme(); }
-  setScenario(sc >= 1 && sc <= 9 ? sc : 1);
+  setScenario(sc >= 1 && sc <= 10 ? sc : 1);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { SP.statKey = ''; OV.statKey = ''; if (S.view === 'computer') spDraw(); else drawOverview(); });
 }
 window.RAVINE = { S, setScenario, fireBurst, fireDeny, fireGap, escUnwind, comp, ws, REC, AP, SP, OV, openReceipt, openComputer, lineageMarks, get VL() { return VL; } };
