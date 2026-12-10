@@ -1326,7 +1326,11 @@ fn importSource(b: *Bench, buf: *sys.PathBuf) ![:0]const u8 {
 }
 
 fn importOf(source: []const u8) !core.Effect {
-    return .{ .import_files = .{ .computer = cid(1), .spec = .{
+    return importOn(1, source);
+}
+
+fn importOn(computer: u64, source: []const u8) !core.Effect {
+    return .{ .import_files = .{ .computer = cid(computer), .spec = .{
         .source = try api.Path.init(source),
         .dest = try api.GuestPath.init("app"),
         .include_ignored = false,
@@ -1486,6 +1490,114 @@ test "an import's result carries what the Mac sent: done, a commit whose session
     const unread = try resultOf(b.sink, &gone);
     try testing.expectEqual(Outcome{ .failed = .source_unreadable }, unread.outcome);
     try testing.expect(unread.summary == null);
+}
+
+test "imports of two computers run side by side: one under way never holds the other's back" {
+    var b: Bench = undefined;
+    try b.make(.{ .workers = 1 });
+    defer b.deinit();
+    try b.setUp(1, "one", .open);
+    try b.setUp(2, "two", .open);
+    b.computerRow(0).state = .running;
+    b.computerRow(1).state = .running;
+    var src_buf: sys.PathBuf = undefined;
+    const src = try importSource(&b, &src_buf);
+    const one = rowOf(try importOn(1, src));
+    const two = rowOf(try importOn(2, src));
+    // An ssh whose sshd answers at once. The stage of computer 2's import, named by its effect
+    // in the command, ends at once and leaves a mark; computer 1's says it started, then waits
+    // for that mark, at most 5 s.
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "paired-ssh");
+    var text_buf: [1024]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf,
+        \\#!/bin/sh
+        \\for last; do :; done
+        \\[ "$last" = "exit 0" ] && exit 0
+        \\case $last in *"'{1x:0>16}'"*) : > {0s}/two-ran; cat >/dev/null; exit 255;; esac
+        \\: > {0s}/one-started
+        \\i=0
+        \\while [ ! -e {0s}/two-ran ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+        \\[ -e {0s}/two-ran ] && : > {0s}/one-saw-two
+        \\cat >/dev/null
+        \\exit 255
+        \\
+    , .{ b.tmp.path(), @as(u64, @backingInt(two.id)) });
+    try sys.writeFileAtomic(b.tmp.path(), "paired-ssh", text);
+    try sys.chmod(script, 0o700);
+    var dir_buf: sys.PathBuf = undefined;
+    b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
+    b.driver.config.import_excludes_home = .none;
+
+    b.driver.driver().issue(&one, b.sink);
+    var mark_buf: sys.PathBuf = undefined;
+    const started = try b.tmp.sub(&mark_buf, "one-started");
+    var waited: u32 = 0;
+    while (!exists(started) and waited < 10_000) : (waited += 5) sys.sleepMs(5);
+    try testing.expect(exists(started));
+    // Computer 1's import is under way when computer 2's is issued.
+    b.driver.driver().issue(&two, b.sink);
+    // Both end, and computer 1's saw computer 2's run while it was itself under way.
+    var answered: [2]bool = .{ false, false };
+    waited = 0;
+    while (!(answered[0] and answered[1]) and waited < 20_000) : (waited += 5) {
+        while (b.sink.take()) |p| switch (p) {
+            .driver => |d| {
+                if (d.effect == one.id) answered[0] = true;
+                if (d.effect == two.id) answered[1] = true;
+            },
+            .observation => {},
+        };
+        sys.sleepMs(5);
+    }
+    try testing.expect(answered[0] and answered[1]);
+    var saw_buf: sys.PathBuf = undefined;
+    try testing.expect(exists(try b.tmp.sub(&saw_buf, "one-saw-two")));
+}
+
+test "an import the driver cannot take or place ends given up: an earlier issue of it may have placed it" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .running;
+    var src_buf: sys.PathBuf = undefined;
+    const src = try importSource(&b, &src_buf);
+    var home_buf: sys.PathBuf = undefined;
+    const home = try b.tmp.sub(&home_buf, "guest");
+    try sys.mkdirPrivate(home);
+    b.driver.config.import_guest = .{ .local = .{ .home = home } };
+    b.driver.config.import_excludes_home = .none;
+
+    // Issued while the driver is let go: no import thread takes it.
+    b.driver.driver().attach(null);
+    const untaken = rowOf(try importOf(src));
+    b.driver.driver().issue(&untaken, b.sink);
+    try testing.expectEqual(Outcome.gave_up, (try resultOf(b.sink, &untaken)).outcome);
+    // Any other effect not taken failed: it placed nothing.
+    const link = rowOf(.{ .open_link = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init("https://example.com/login") } });
+    b.driver.driver().issue(&link, b.sink);
+    try testing.expectEqual(failed, (try resultOf(b.sink, &link)).outcome);
+
+    // A computer whose folder the driver cannot name.
+    const data_dir = b.driver.config.data_dir;
+    defer b.driver.config.data_dir = data_dir;
+    const long = try testing.allocator.alloc(u8, 2048);
+    defer testing.allocator.free(long);
+    @memset(long, 'd');
+    long[0] = '/';
+    b.driver.config.data_dir = long;
+    b.driver.driver().attach(b.sink);
+    const unnamed = rowOf(try importOf(src));
+    b.driver.driver().issue(&unnamed, b.sink);
+    try testing.expectEqual(Outcome.gave_up, (try resultOf(b.sink, &unnamed)).outcome);
+    b.driver.driver().attach(null);
+    b.driver.config.data_dir = data_dir;
+    b.driver.driver().attach(b.sink);
+    // The contrast: the same import, with its folder, runs and ends done.
+    const placed = rowOf(try importOf(src));
+    b.driver.driver().issue(&placed, b.sink);
+    try testing.expectEqual(ok, (try resultOf(b.sink, &placed)).outcome);
 }
 
 test "on a Mac: a helper launched by the driver boots, a narrowing it fails ends gvproxy through the lifeline, and a restore launches the next generation" {

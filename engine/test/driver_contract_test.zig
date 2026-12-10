@@ -863,7 +863,7 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
     }
 
     // 6. An import: both drivers copy, and each result says what the Mac sent. The HelperDriver
-    // runs the real walk, archive, journal and guest scripts, on its import thread.
+    // runs the real walk, archive, journal and guest scripts, on an import thread.
     {
         var src_buf: sys.PathBuf = undefined;
         const src = try tmp.sub(&src_buf, "src");

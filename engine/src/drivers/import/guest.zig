@@ -9,18 +9,22 @@
 //!   holds the computer), checks the free space, and extracts the archive from its standard input
 //!   into `~/.ravine/import/<effect>.<nonce>.stage`. A cut archive leaves no stage: tar fails at
 //!   the end of its input and the script removes its own stage. It prints `staged` only once the
-//!   archive ended whole.
+//!   archive ended whole and the stage is flushed to the computer's disk.
 //! - The commit script (`<effect> <nonce> <dest>`) ignores a hang-up, says `done` when the
 //!   import's `done` marker is there, finishes a rename a hang-up cut short (`committing` with no
 //!   stage), and otherwise writes `committing`, renames the stage onto the destination without
-//!   replacing anything (GNU `mv -n -T`, which is `renameat2` with `RENAME_NOREPLACE`), and writes
-//!   `done`. A destination that something made meanwhile fails the rename and stays as it was.
+//!   replacing anything (GNU `mv -n -T`, which is `renameat2` with `RENAME_NOREPLACE`), flushes
+//!   the rename, and writes `done`, flushed too. A destination that something made meanwhile
+//!   fails the rename and stays as it was. What fails it before the rename, its item still in
+//!   the stage, answers 77: nothing was placed.
 //!
 //! Both hold `flock -w 30` on `~/.ravine/import/lock`, so that the scripts of a retry never run
 //! beside those of the try before, need GNU `mv`, and refuse a destination on another device
 //! than their folder: the commit must be one `rename(2)`. A computer without them answers 70.
 //! Only `RAVINE_IMPORT_PORTABLE=1`, which `LocalGuest` sets on a Mac and nothing else sets, lets
-//! them run without `flock`, with BSD `mv -n` checked after, and with BSD `stat`.
+//! them run without `flock`, with BSD `mv -n` checked after, and with BSD `stat`. Both run their
+//! programs with `LC_ALL=C`, so that what tar says reads the same in any language of the
+//! computer's.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -40,6 +44,9 @@ pub const exit_destination_exists = 73;
 pub const exit_extract_failed = 74;
 pub const exit_disk_full = 75;
 pub const exit_no_stage = 76;
+/// The commit refused before its rename, with the stage's item still in the stage: nothing was
+/// placed.
+pub const exit_not_placed = 77;
 pub const exit_ssh = 255;
 
 /// The name the scripts run under, `$0`.
@@ -48,6 +55,8 @@ pub const script_name = "ravine-import";
 const prelude =
     \\set -u
     \\umask 022
+    \\LC_ALL=C
+    \\export LC_ALL
     \\case $1 in ''|*[!0-9a-f]*) exit 70;; esac
     \\case $2 in ''|*[!0-9a-f]*) exit 70;; esac
     \\case $3 in ''|/*|-*) exit 70;; esac
@@ -71,6 +80,7 @@ const prelude =
     \\  while [ ! -d "$above" ]; do above=$(dirname "$above"); done
     \\  r=$(devof "$root") && a=$(devof "$above") && [ -n "$r" ] && [ "$r" = "$a" ]
     \\}
+    \\flush() { sync -f "$1" 2>/dev/null || sync; }
     \\dest="$HOME/$3"
     \\stage="$root/$1.$2.stage"
     \\
@@ -98,6 +108,7 @@ pub const stage_script = "[ $# -eq 4 ] || exit 70\n" ++ prelude ++
     \\  exit 74
     \\fi
     \\if [ ! -e "$stage/item" ] && [ ! -L "$stage/item" ]; then rm -rf "$stage"; exit 74; fi
+    \\flush "$stage"
     \\echo staged
     \\
 ;
@@ -106,7 +117,7 @@ pub const stage_script = "[ $# -eq 4 ] || exit 70\n" ++ prelude ++
 pub const commit_script = "[ $# -eq 3 ] || exit 70\ntrap '' HUP\n" ++ prelude ++
     \\marked="$root/$1.$2.done"
     \\committing="$root/$1.$2.committing"
-    \\finish() { : > "$marked" || exit 70; rm -f "$committing"; rm -rf "$stage"; echo done; exit 0; }
+    \\finish() { flush "$root"; : > "$marked" || exit 70; flush "$root"; rm -f "$committing"; rm -rf "$stage"; echo done; exit 0; }
     \\hasitem() { [ -e "$stage/item" ] || [ -L "$stage/item" ]; }
     \\if [ -e "$marked" ]; then echo done; exit 0; fi
     \\if [ -e "$committing" ] && ! hasitem; then finish; fi
@@ -116,9 +127,9 @@ pub const commit_script = "[ $# -eq 3 ] || exit 70\ntrap '' HUP\n" ++ prelude ++
     \\  exit 76
     \\fi
     \\if [ -e "$dest" ] || [ -L "$dest" ]; then exit 73; fi
-    \\mkdir -p "$(dirname "$dest")" || exit 70
-    \\samedevice || exit 70
-    \\: > "$committing" || exit 70
+    \\mkdir -p "$(dirname "$dest")" || exit 77
+    \\samedevice || exit 77
+    \\: > "$committing" || exit 77
     \\if [ "$portable" = 1 ]; then mv -n "$stage/item" "$dest"; else mv -n -T "$stage/item" "$dest"; fi
     \\if hasitem; then
     \\  rm -f "$committing"
@@ -367,14 +378,37 @@ fn forkExec(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8, env: [*:null
     return pid;
 }
 
-/// The engine's own clock on a session: each wait ends.
+/// The engine's own clock on a session: each wait ends. Only what the engine sees the child
+/// take, and the end of its input, move the clock on; what the child prints never does, so a
+/// computer cannot hold a session open by printing.
 pub const Deadlines = struct {
-    /// Until the child first takes input or prints: ssh's connection and sign-in.
+    /// Until the child first takes input after the engine waited on it: ssh's connection and
+    /// sign-in.
     first_ms: u32 = 30_000,
-    /// With nothing taken and nothing printed, once it has.
+    /// With nothing taken once it has, and from the end of its input to its end.
     stall_ms: u32 = 60_000,
-    /// The whole session, when it has a bound (the commit).
-    total_ms: ?u32 = null,
+    /// The whole session.
+    total_ms: u32 = 60_000,
+};
+
+/// The clock of a stage's session, whose whole bound grows with what the plan says it sends: a
+/// fixed base, the bytes at the slowest rate a computer that works takes them, and a time per
+/// entry for what tar does for each.
+pub const StageDeadlines = struct {
+    first_ms: u32 = 30_000,
+    stall_ms: u32 = 60_000,
+    base_ms: u32 = 10 * 60_000,
+    /// 1 MiB a second: a computer's disk and its ssh take the archive far faster.
+    bytes_per_s: u64 = 1 << 20,
+    ms_per_entry: u32 = 5,
+
+    /// The deadlines of a stage that sends `bytes` in `entries`. The whole bound saturates at
+    /// what a `u32` of milliseconds holds, some 49 days.
+    pub fn of(d: StageDeadlines, bytes: u64, entries: u64) Deadlines {
+        const for_bytes = (bytes *| std.time.ms_per_s) / @max(d.bytes_per_s, 1);
+        const total = @as(u64, d.base_ms) +| for_bytes +| (entries *| d.ms_per_entry);
+        return .{ .first_ms = d.first_ms, .stall_ms = d.stall_ms, .total_ms = @intCast(@min(total, std.math.maxInt(u32))) };
+    }
 };
 
 /// The most of a script's standard output kept: its one word.
@@ -395,7 +429,7 @@ pub const Session = struct {
     deadlines: Deadlines = .{},
     started_ns: u64 = 0,
     last_ns: u64 = 0,
-    /// Whether the child took input after the engine waited on it, or printed.
+    /// Whether the child took input after the engine waited on it.
     alive: bool = false,
     answer_buf: [answer_max]u8 = undefined,
     answer_len: usize = 0,
@@ -424,11 +458,13 @@ pub const Session = struct {
         // A clock that cannot be read ends the wait: nothing waits without a bound.
         const now = sys.tryAwakeNs() catch return true;
         const ms = std.time.ns_per_ms;
-        if (s.deadlines.total_ms) |t| if (now -| s.started_ns > @as(u64, t) * ms) return true;
+        if (now -| s.started_ns > @as(u64, s.deadlines.total_ms) * ms) return true;
         if (!s.alive) return now -| s.started_ns > @as(u64, s.deadlines.first_ms) * ms;
         return now -| s.last_ns > @as(u64, s.deadlines.stall_ms) * ms;
     }
 
+    /// The child took input: `alive` when it took it after the engine waited on it, which says
+    /// it reads, where bytes taken at once may only have filled the socket's buffer.
     fn progress(s: *Session, alive: bool) void {
         s.last_ns = sys.tryAwakeNs() catch s.last_ns;
         if (alive) s.alive = true;
@@ -491,20 +527,23 @@ pub const Session = struct {
                 s.output_done = true;
                 return;
             }
+            // Kept as the answer, and nothing else: printing moves no deadline on.
             const n: usize = @intCast(rc);
             const keep = @min(n, s.answer_buf.len - s.answer_len);
             @memcpy(s.answer_buf[s.answer_len..][0..keep], buf[0..keep]);
             s.answer_len += keep;
-            s.progress(true);
         }
     }
 
     pub const FinishError = error{ Stopping, TimedOut, WaitFailed };
 
     /// Ends the input, reads the output to its end and reaps the child, under the deadlines.
-    /// `stopping` set or a deadline passed meanwhile kills it and says so.
+    /// `stopping` set or a deadline passed meanwhile kills it and says so. The end of the input
+    /// starts the stall's wait again: what the child does with the end of its input (tar's last
+    /// entries, the flush of its disk) has `stall_ms` of its own, and the whole bound still holds.
     pub fn finish(s: *Session) FinishError!Ended {
         s.proc.closeInput();
+        s.last_ns = sys.tryAwakeNs() catch s.last_ns;
         while (true) {
             if (s.stopping.load(.acquire)) {
                 s.abort();
@@ -681,6 +720,8 @@ pub const LocalGuest = struct {
     lost_after: ?Step = null,
     /// A session lost before the script ran: ssh's 255, and its input read to its end.
     lost_before: ?Step = null,
+    /// A computer that takes the whole input, then prints a byte every 50 ms and never ends.
+    chatter: ?Step = null,
 
     fn start(g: *const LocalGuest, gpa: std.mem.Allocator, step: Step, args: []const []const u8) StartError!Process {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -689,7 +730,10 @@ pub const LocalGuest = struct {
         const line = try commandLine(arena, scriptOf(step), args);
         const lost_before = if (g.lost_before) |s| s == step else false;
         const lost_after = if (g.lost_after) |s| s == step else false;
-        const run = if (lost_before)
+        const chatter = if (g.chatter) |s| s == step else false;
+        const run = if (chatter)
+            "cat >/dev/null; while :; do printf x; sleep 0.05; done"
+        else if (lost_before)
             "cat >/dev/null; exit 255"
         else if (lost_after)
             try std.fmt.allocPrint(arena, "( {s} ) >/dev/null; exit 255", .{line})
@@ -772,6 +816,34 @@ test "quoted arguments reach the script byte for byte through /bin/sh" {
     try testing.expectEqualStrings("", it.next().?);
     try testing.expect(it.next() == null);
 }
+
+/// Sets `flag` once `ms` passed, unless the test ended first: the bound of a test whose wait
+/// would otherwise have none.
+pub const Watchdog = struct {
+    flag: *std.atomic.Value(bool),
+    ms: u32,
+    done: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    pub fn start(w: *Watchdog) !void {
+        w.thread = try std.Thread.spawn(.{}, watch, .{w});
+    }
+
+    pub fn stop(w: *Watchdog) void {
+        w.done.store(true, .release);
+        if (w.thread) |t| t.join();
+        w.thread = null;
+    }
+
+    fn watch(w: *Watchdog) void {
+        var waited: u32 = 0;
+        while (waited < w.ms) : (waited += 10) {
+            if (w.done.load(.acquire)) return;
+            sys.sleepMs(10);
+        }
+        w.flag.store(true, .release);
+    }
+};
 
 /// A small archive: `item/` with `item/f` holding `body`.
 pub fn smallArchive(gpa: std.mem.Allocator, body: []const u8) ![]u8 {
@@ -1041,4 +1113,184 @@ test "a session past its deadline is killed, its whole group with it" {
     var s3 = Session.begin(proc3, &stop, .{});
     stop.store(true, .release);
     try testing.expectError(error.Stopping, s3.finish());
+}
+
+test "a child that prints and never takes the stream is ended by its deadlines, whatever it prints" {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var dog: Watchdog = .{ .flag = &stop, .ms = 10_000 };
+    try dog.start();
+    defer dog.stop();
+    const chatter = "while :; do printf x; sleep 0.05; done";
+    // While the stream is written: what the child prints never moves the clock on.
+    const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", chatter }, &.{"PATH=/usr/bin:/bin"});
+    var s = Session.begin(proc, &stop, .{ .first_ms = 300, .stall_ms = 300 });
+    const big = try testing.allocator.alloc(u8, 4 << 20);
+    defer testing.allocator.free(big);
+    @memset(big, 0);
+    try testing.expectError(error.WriteFailed, s.writeAll(big));
+    try testing.expectEqual(Session.Failure.timed_out, s.failure.?);
+    s.abort();
+    // Once the input is closed, waiting for its end: the same.
+    const proc2 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "cat >/dev/null; " ++ chatter }, &.{"PATH=/usr/bin:/bin"});
+    var s2 = Session.begin(proc2, &stop, .{ .first_ms = 300, .stall_ms = 300 });
+    try testing.expectError(error.TimedOut, s2.finish());
+    try testing.expect(!stop.load(.acquire));
+}
+
+test "a stage's whole bound grows with what it sends, fits 16 GiB at the floor rate, and saturates" {
+    const d: StageDeadlines = .{};
+    try testing.expectEqual(d.base_ms, d.of(0, 0).total_ms);
+    const big = d.of(16 << 30, 200_000);
+    try testing.expect(big.total_ms >= d.base_ms + 16 * 1024 * 1000 + 200_000 * d.ms_per_entry);
+    try testing.expect(big.total_ms < std.math.maxInt(u32));
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), d.of(std.math.maxInt(u64), std.math.maxInt(u64)).total_ms);
+    try testing.expectEqual(d.stall_ms, big.stall_ms);
+}
+
+test "a child that takes the stream slowly but steadily is ended by the session's whole bound" {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var dog: Watchdog = .{ .flag = &stop, .ms = 10_000 };
+    try dog.start();
+    defer dog.stop();
+    const slow = "while :; do dd bs=4096 count=1 of=/dev/null 2>/dev/null; sleep 0.02; done";
+    const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", slow }, &.{"PATH=/usr/bin:/bin"});
+    var s = Session.begin(proc, &stop, .{ .first_ms = 2_000, .stall_ms = 2_000, .total_ms = 800 });
+    const big = try testing.allocator.alloc(u8, 16 << 20);
+    defer testing.allocator.free(big);
+    @memset(big, 0);
+    try testing.expectError(error.WriteFailed, s.writeAll(big));
+    try testing.expectEqual(Session.Failure.timed_out, s.failure.?);
+    s.abort();
+    try testing.expect(!stop.load(.acquire));
+}
+
+/// A guest home and a folder of programs that go first on the scripts' PATH, for a script run
+/// on this machine with an environment of the test's.
+const Bin = struct {
+    tmp: fixture.Tmp,
+    home: [:0]const u8,
+    bin: [:0]const u8,
+
+    fn make() !Bin {
+        var tmp = try fixture.Tmp.make();
+        errdefer tmp.remove();
+        const home = try tmp.mkdir("home");
+        const bin = try tmp.mkdir("bin");
+        return .{ .tmp = tmp, .home = home, .bin = bin };
+    }
+
+    fn deinit(b: *Bin) void {
+        b.tmp.remove();
+    }
+
+    /// Puts the program `name`, a shell script, in the folder.
+    fn program(b: *Bin, name: []const u8, text: []const u8) !void {
+        const p = try b.tmp.writeFile(try std.fmt.allocPrint(b.tmp.arena.allocator(), "bin/{s}", .{name}), text);
+        try sys.chmod(p, 0o755);
+    }
+
+    /// Runs the script of `step` with `args` and `input`, and `env` beside `HOME` and `PATH`.
+    fn run(b: *Bin, step: Step, args: []const []const u8, input: []const u8, env: []const []const u8) !fixture.Ran {
+        const a = b.tmp.arena.allocator();
+        var list: std.ArrayList([]const u8) = .empty;
+        try list.append(a, try std.fmt.allocPrint(a, "HOME={s}", .{b.home}));
+        try list.append(a, try std.fmt.allocPrint(a, "PATH={s}:/usr/bin:/bin", .{b.bin}));
+        if (sys.is_darwin) try list.append(a, "RAVINE_IMPORT_PORTABLE=1");
+        try list.appendSlice(a, env);
+        const line = try commandLine(a, scriptOf(step), args);
+        return fixture.runEnv(testing.allocator, "/bin/sh", &.{ "sh", "-c", line }, input, list.items);
+    }
+
+    fn exists(b: *Bin, rel: []const u8) !bool {
+        return fixture.lexists(try std.fmt.allocPrint(b.tmp.arena.allocator(), "{s}/{s}", .{ b.home, rel }));
+    }
+};
+
+test "a disk found full is told from tar's other failures whatever the computer's language" {
+    var b = try Bin.make();
+    defer b.deinit();
+    // A tar that fails as on a full disk, in the language its environment asks for.
+    try b.program("tar",
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\if [ "${LC_ALL:-}" = C ]; then echo 'tar: item/f: Cannot write: No space left on device' >&2
+        \\else echo 'tar: item/f: Ecriture impossible: plus de place sur le disque' >&2; fi
+        \\exit 2
+        \\
+    );
+    const archive = try smallArchive(testing.allocator, "x");
+    defer testing.allocator.free(archive);
+    const french = [_][]const u8{ "LANG=fr_FR.UTF-8", "LC_ALL=fr_FR.UTF-8", "LC_MESSAGES=fr_FR.UTF-8" };
+    const r = try b.run(.stage, &.{ "a1", "01", "app", "10" }, archive, &french);
+    defer testing.allocator.free(r.out);
+    try testing.expectEqual(@as(u8, exit_disk_full), r.code);
+    try testing.expect(!try b.exists(".ravine/import/a1.01.stage"));
+}
+
+test "the stage is flushed to the computer's disk before it says staged, and the rename and its mark before the commit says done" {
+    var b = try Bin.make();
+    defer b.deinit();
+    // A sync that records what was on the disk when it ran.
+    try b.program("sync",
+        \\#!/bin/sh
+        \\{ printf sync
+        \\  [ -e "$HOME/.ravine/import/a1.01.stage/item/f" ] && printf ' staged'
+        \\  [ -e "$HOME/app/f" ] && printf ' placed'
+        \\  [ -e "$HOME/.ravine/import/a1.01.done" ] && printf ' marked'
+        \\  echo; } >> "$HOME/synced"
+        \\
+    );
+    const archive = try smallArchive(testing.allocator, "x");
+    defer testing.allocator.free(archive);
+    const s = try b.run(.stage, &.{ "a1", "01", "app", "10" }, archive, &.{});
+    defer testing.allocator.free(s.out);
+    try testing.expectEqual(@as(u8, 0), s.code);
+    try testing.expectEqualStrings("staged\n", s.out);
+    const c1 = try b.run(.commit, &.{ "a1", "01", "app" }, "", &.{});
+    defer testing.allocator.free(c1.out);
+    try testing.expectEqual(@as(u8, 0), c1.code);
+    try testing.expectEqualStrings("done\n", c1.out);
+    const synced = try b.tmp.readFile(testing.allocator, "home", "synced");
+    defer testing.allocator.free(synced);
+    try testing.expectEqualStrings("sync staged\nsync placed\nsync placed marked\n", synced);
+    // Each flush comes before the word that says it is done.
+    const before = struct {
+        fn f(text: []const u8, first: []const u8, then: []const u8) bool {
+            const a = std.mem.indexOf(u8, text, first) orelse return false;
+            const z = std.mem.indexOf(u8, text, then) orelse return false;
+            return a < z;
+        }
+    }.f;
+    try testing.expect(before(stage_script, "flush \"$stage\"", "echo staged"));
+    try testing.expect(before(commit_script, "finish() { flush", ": > \"$marked\""));
+    try testing.expect(before(commit_script, ": > \"$marked\" || exit 70; flush", "echo done; exit 0; }"));
+}
+
+fn refusedBeforeRename(b: *fixture.GuestBox) !void {
+    const archive = try smallArchive(testing.allocator, "mine");
+    defer testing.allocator.free(archive);
+    const s = try b.step(.stage, &.{ "a1", "01", "blocked/app", "10" }, archive);
+    try testing.expectEqual(@as(u8, 0), s.code);
+    // A file where the destination's folder would be made.
+    try b.shOk("printf theirs > blocked");
+    const c1 = try b.step(.commit, &.{ "a1", "01", "blocked/app" }, "");
+    try testing.expectEqual(@as(u8, exit_not_placed), c1.code);
+    try b.shOk("[ \"$(cat blocked)\" = theirs ]");
+    try testing.expect(try b.exists(".ravine/import/a1.01.stage/item/f"));
+    try testing.expect(!try b.exists(".ravine/import/a1.01.committing"));
+    // A `committing` mark that cannot be written.
+    try b.shOk("rm blocked && mkdir .ravine/import/a1.01.committing");
+    const c2 = try b.step(.commit, &.{ "a1", "01", "blocked/app" }, "");
+    try testing.expectEqual(@as(u8, exit_not_placed), c2.code);
+    try testing.expect(try b.exists(".ravine/import/a1.01.stage/item/f"));
+    try testing.expect(!try b.exists("blocked/app"));
+    // The stage is still whole: once the way is clear, the commit places it.
+    try b.shOk("rmdir .ravine/import/a1.01.committing");
+    const c3 = try b.step(.commit, &.{ "a1", "01", "blocked/app" }, "");
+    try testing.expectEqual(@as(u8, 0), c3.code);
+    try testing.expect(try b.exists("blocked/app/f"));
+}
+
+test "files imported: a commit refused before its rename says so with its own code and leaves the stage whole" {
+    try fixture.eachGuest(refusedBeforeRename);
 }

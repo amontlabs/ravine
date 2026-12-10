@@ -25,14 +25,19 @@
 //!   the sink as `computer_exited`. A helper the driver stops itself is no longer watched first:
 //!   its end is the stop's result.
 //! - **An import has a thread of its own.** Copying a folder from the Mac into a computer can take
-//!   minutes: imports run one at a time on the import thread, never on the workers that carry
-//!   every computer's stops, revokes and detaches. An import takes no stripe lock: the core
-//!   holds its computer, so nothing else touches the computer's folder while it runs, and its
-//!   journal (`{computer}/imports/`) is its own.
-//! - **Teardown.** `attach(null)` stops and joins every worker, the import thread and the monitor
-//!   before it returns: no call into the sink can race the engine freeing it. An import under way
-//!   kills its ssh and ends without a result. Jobs still queued are dropped, their secrets wiped:
-//!   the engine issues them again when it starts.
+//!   minutes: imports run on the import threads, never on the workers that carry every
+//!   computer's stops, revokes and detaches. There is one import thread for each computer the
+//!   engine can hold, and the core runs one operation at a time on a computer, so the import of
+//!   one computer never waits for another's. An import takes no stripe lock: the core holds its
+//!   computer, so nothing else touches the computer's folder while it runs, and its journal
+//!   (`{computer}/imports/`) is its own.
+//! - **An import not run gives up.** An import may be one the engine issued again after it
+//!   started, whose earlier issue may have placed it: one the driver cannot hand to an import
+//!   thread, or whose computer's folder it cannot name, ends `gave_up`, never `failed`.
+//! - **Teardown.** `attach(null)` stops and joins every worker, the import threads and the
+//!   monitor before it returns: no call into the sink can race the engine freeing it. An import
+//!   under way kills its ssh and ends without a result. Jobs still queued are dropped, their
+//!   secrets wiped: the engine issues them again when it starts.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -133,6 +138,9 @@ pub const Config = struct {
 };
 
 pub const workers_max = 8;
+/// One import thread for each computer: the core runs one operation at a time on a computer,
+/// so no import waits for a thread while another computer's runs.
+pub const import_threads = core.limits.computers;
 /// Every operation under way has one effect: the queue holds all of them.
 const queue_capacity = core.limits.operations;
 
@@ -318,15 +326,15 @@ pub const HelperDriver = struct {
     mutex: sys.Mutex = .{},
     /// The workers' jobs: every effect but an import.
     queue: Lane = .{},
-    /// The imports, for the import thread.
+    /// The imports, for the import threads.
     imports: Lane = .{},
-    /// The effects queued or under way: one per operation, and the import thread's.
-    busy: [queue_capacity + workers_max + 1]?core.ids.EffectId = @splat(null),
+    /// The effects queued or under way: one per operation, and the import threads'.
+    busy: [queue_capacity + workers_max + import_threads]?core.ids.EffectId = @splat(null),
     sink: ?*Sink = null,
     stopping: std.atomic.Value(bool) = .init(false),
     workers: [workers_max]?std.Thread = @splat(null),
     clients: [workers_max]?*control.Client = @splat(null),
-    importer: ?std.Thread = null,
+    importers: [import_threads]?std.Thread = @splat(null),
     monitor: ?std.Thread = null,
 
     /// The engine's view, on the engine's thread, while it is attached.
@@ -476,10 +484,13 @@ pub const HelperDriver = struct {
                 },
             };
         }
-        // With no import thread, every import fails at once (`issue`), and nothing is placed.
-        self.importer = std.Thread.spawn(.{}, importerMain, .{self}) catch |err| switch (err) {
-            error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => null,
-        };
+        // With fewer import threads, imports wait for one; with none, every import gives up at
+        // once (`issue`).
+        for (&self.importers) |*t| {
+            t.* = std.Thread.spawn(.{}, importerMain, .{self}) catch |err| switch (err) {
+                error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => break,
+            };
+        }
         const mc = self.gpa.create(control.Client) catch |err| switch (err) {
             // With no client, the monitor does not run: a stale computer's lifelines are still
             // closed as they come, and its helper is stopped once a monitor runs again.
@@ -504,8 +515,10 @@ pub const HelperDriver = struct {
             t.* = null;
         };
         // An import under way sees `stopping`, kills its ssh and ends.
-        if (self.importer) |th| th.join();
-        self.importer = null;
+        for (&self.importers) |*t| if (t.*) |th| {
+            th.join();
+            t.* = null;
+        };
         if (self.monitor) |th| th.join();
         self.monitor = null;
         if (self.monitor_client) |mc| self.gpa.destroy(mc);
@@ -579,14 +592,8 @@ pub const HelperDriver = struct {
         const self = of(ctx);
         self.mutex.lock();
         const known = self.isBusy(row.id);
-        const is_import = switch (row.effect) {
-            .import_files => true,
-            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => false,
-            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask => false,
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork_computer => false,
-            .open_link, .open_port, .close_port => false,
-        };
-        const thread = if (is_import) self.importer != null else self.workers[0] != null;
+        const is_import = isImport(&row.effect);
+        const thread = if (is_import) self.importers[0] != null else self.workers[0] != null;
         const running = self.sink != null and !self.stopping.load(.acquire) and thread;
         self.mutex.unlock();
         if (known) return;
@@ -702,11 +709,25 @@ pub const HelperDriver = struct {
         return false;
     }
 
-    /// An effect that could not be handed to a worker fails at once. A narrowing among them
-    /// reached neither the lease nor the helper: its computer is marked stale.
+    /// An effect that could not be handed to a thread ends at once. A narrowing among them
+    /// reached neither the lease nor the helper: its computer is marked stale. Any effect but an
+    /// import fails: this issue did nothing. An import gives up: it may be one issued again after
+    /// the engine started, whose earlier issue may have placed it.
     fn notIssued(self: *HelperDriver, sink: *Sink, row: *const EffectRow) void {
         if (narrowingOf(&row.effect)) |n| self.markStale(n);
-        self.completeNow(sink, row, .{ .failed = .failed });
+        const outcome: Outcome = if (isImport(&row.effect)) .gave_up else .{ .failed = .failed };
+        self.completeNow(sink, row, outcome);
+    }
+
+    /// Whether `effect` is an import, which runs on the import threads.
+    fn isImport(effect: *const core.Effect) bool {
+        return switch (effect.*) {
+            .import_files => true,
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => false,
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask => false,
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork_computer => false,
+            .open_link, .open_port, .close_port => false,
+        };
     }
 
     fn completeNow(self: *HelperDriver, sink: *Sink, row: *const EffectRow, outcome: Outcome) void {
@@ -849,7 +870,7 @@ pub const HelperDriver = struct {
         while (self.next(&self.queue)) |job| self.serve(client, job);
     }
 
-    /// The import thread: one import at a time, so that a long copy never holds a worker.
+    /// An import thread: one import at a time, so that a long copy never holds a worker.
     fn importerMain(self: *HelperDriver) void {
         // An import asks no helper anything: this client is never connected.
         var client: control.Client = .{ .fd = -1 };
@@ -923,7 +944,7 @@ pub const HelperDriver = struct {
             .open_link => |*e| self.openLink(e),
             .open_port => |*e| self.openPort(client, job, e),
             .close_port => |e| self.closePort(client, job, @backingInt(e.port)),
-            // On the import thread: `issue` hands no import to a worker.
+            // On an import thread: `issue` hands no import to a worker.
             .import_files => |*e| self.importFiles(job, e),
         };
     }
@@ -970,11 +991,12 @@ pub const HelperDriver = struct {
     /// history, so an effect issued again after a restart finds its own journal.
     fn importFiles(self: *HelperDriver, job: *Job, e: *const core.effects.ImportFiles) Stopping!Outcome {
         const id: u64 = @backingInt(e.computer);
+        // With no journal to read, whether an earlier issue of this import placed it is unknown.
         var dir_buf: sys.PathBuf = undefined;
-        const dir = self.computerDir(&dir_buf, id) orelse return .{ .failed = .failed };
+        const dir = self.computerDir(&dir_buf, id) orelse return .gave_up;
         var journal_buf: sys.PathBuf = undefined;
         const journal_dir = sys.pathZ(&journal_buf, "{s}/imports", .{dir}) catch |err| switch (err) {
-            error.NameTooLong => return .{ .failed = .failed },
+            error.NameTooLong => return .gave_up,
         };
         // The session the managed SSH entry would open (`writeSsh`), every option given.
         const guest: import.Guest = self.config.import_guest orelse .{ .ssh = .{

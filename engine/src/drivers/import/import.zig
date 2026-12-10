@@ -9,9 +9,12 @@
 //! 4. The journal: the stage's nonce and the summary of what was sent, flushed.
 //! 5. The commit: the commit script renames the stage onto the destination, never replacing.
 //!
-//! What ends it: a stage session lost ends it `failed` (nothing was placed); a commit session
+//! What ends it: a journal that does not read ends it `unknown` (an earlier issue of it may have
+//! asked the commit); a stage session lost or past its deadlines ends it `failed` (nothing was
+//! placed); a commit the computer refused before its rename ends it `failed`; a commit session
 //! lost ends it `unknown` (the rename may have run); the teardown's `stopping` ends it
-//! `stopping`, and the engine issues it again. Nothing of the source is ever run on the Mac.
+//! `stopping`, and the engine issues it again. Every session has a whole bound, the stage's by
+//! what the plan sends. Nothing of the source is ever run on the Mac.
 
 const std = @import("std");
 const io = @import("io");
@@ -61,13 +64,21 @@ pub const Context = struct {
     stopping: *const std.atomic.Value(bool),
     limits: Limits = .{},
     excludes_home: ExcludesHome = .process,
-    /// The stage's session: until ssh first takes the stream, and with no progress.
-    stage_deadlines: guest.Deadlines = .{},
-    /// The commit's session, bounded in all.
-    commit_deadlines: guest.Deadlines = .{ .total_ms = 60_000 },
+    /// The stage's session: until ssh first takes the stream, with nothing taken, and in all by
+    /// what the plan says it sends.
+    stage_deadlines: guest.StageDeadlines = .{},
+    /// The commit's session: it takes no input, so the first wait lasts the whole of it, which
+    /// holds the wait for the lock (30 s) and the flushes.
+    commit_deadlines: guest.Deadlines = .{ .first_ms = 60_000, .total_ms = 60_000 },
     /// Points where a test acts on the tree while the walk runs.
     hooks: walk.Hooks = .{},
 };
+
+comptime {
+    // The largest import the walk's bounds let through has a stage whose whole bound holds it.
+    const largest = (guest.StageDeadlines{}).of((Limits{}).bytes, (Limits{}).entries);
+    if (largest.total_ms == std.math.maxInt(u32)) @compileError("the largest import has no stage bound of its own");
+}
 
 fn failed(why: Failure, summary: ?Summary) Result {
     return .{ .failed = .{ .why = why, .summary = summary } };
@@ -92,12 +103,16 @@ pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
     const spec = ctx.spec;
     const effect = ctx.key.effect;
     const d = journal.digest(ctx.key, .{ .source = spec.source, .dest = spec.dest, .include_ignored = spec.include_ignored, .include_env = spec.include_env, .https_remotes = spec.https_remotes });
-    journal.ensureDir(ctx.journal_dir) catch return failed(.failed, null);
+    // Until the journal said whether this import's stage is whole, the import may be one issued
+    // again whose earlier issue asked the commit: what ends it here is unknown.
+    journal.ensureDir(ctx.journal_dir) catch return failed(.unknown, null);
 
     // 1. A stage this import made whole goes straight to the commit.
-    journal.removeOthers(gpa, ctx.journal_dir, effect) catch return failed(.failed, null);
-    const staged = journal.readStaged(gpa, ctx.journal_dir, effect, d) catch return failed(.failed, null);
+    journal.removeOthers(gpa, ctx.journal_dir, effect) catch return failed(.unknown, null);
+    const staged = journal.readStaged(gpa, ctx.journal_dir, effect, d) catch return failed(.unknown, null);
     if (staged) |s| return commit(gpa, ctx, s.nonce, s.summary);
+    // The journal read and holds no whole stage of this import: no commit of it was ever asked,
+    // since the journal says so, flushed, before one is. What fails from here placed nothing.
 
     // 2. The plan.
     var opts: walk.Options = .{
@@ -138,7 +153,7 @@ pub fn run(gpa: std.mem.Allocator, ctx: *const Context) Result {
         std.fmt.bufPrint(&bytes_text, "{d}", .{planned.bytes}) catch return failed(.failed, null),
     };
     const proc = ctx.guest.start(gpa, .stage, &args) catch return failed(.failed, null);
-    var session = guest.Session.begin(proc, ctx.stopping, ctx.stage_deadlines);
+    var session = guest.Session.begin(proc, ctx.stopping, ctx.stage_deadlines.of(planned.bytes, planned.entries));
     const summary = switch (stream(gpa, &root, &opts, &session, attempts)) {
         .staged => |s| s,
         .ended => |r| return r,
@@ -254,7 +269,10 @@ fn commit(gpa: std.mem.Allocator, ctx: *const Context, nonce: u64, summary: Summ
     return switch (ended.exit) {
         .code => |code| switch (code) {
             guest.exit_destination_exists => failed(.destination_exists, summary),
-            guest.exit_no_stage => failed(.failed, summary),
+            // Refused with the item still in the stage: nothing was placed.
+            guest.exit_no_stage, guest.exit_not_placed => failed(.failed, summary),
+            // 70 after the rename was tried, or before the script held the lock, when the
+            // commit of an earlier try may still run: the rename may have run.
             else => failed(.unknown, summary),
         },
         .signal => failed(.unknown, summary),
@@ -526,4 +544,72 @@ test "a lost stage session ends failed, a lost commit session unknown, and the g
     const got = try box.read(testing.allocator, "one.txt");
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("one\n", got);
+}
+
+test "a computer that prints without end once it took the archive ends the import failed at the stage's deadlines" {
+    var box = try fixture.GuestBox.local(.{});
+    defer box.deinit();
+    var m = try Mac.make();
+    defer m.deinit();
+    try m.dir("app");
+    try m.file("app/f", "one\n");
+    var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .chatter = .stage } });
+    ctx.stage_deadlines.first_ms = 300;
+    ctx.stage_deadlines.stall_ms = 300;
+    // Past this bound the test would end the import itself, as `stopping`.
+    var dog: guest.Watchdog = .{ .flag = &m.stopping, .ms = 10_000 };
+    try dog.start();
+    defer dog.stop();
+    _ = try expectFailed(run(testing.allocator, &ctx), .failed);
+    try testing.expect(!try box.exists("app"));
+}
+
+test "a commit refused before its rename ends failed, not unknown" {
+    var box = try fixture.GuestBox.local(.{});
+    defer box.deinit();
+    var m = try Mac.make();
+    defer m.deinit();
+    try m.dir("app");
+    try m.file("app/f", "one\n");
+    // A file where the destination's folder would be made.
+    try box.shOk("printf theirs > blocked");
+    const ctx = try m.context("app", "blocked/app", box.guest);
+    const s = (try expectFailed(run(testing.allocator, &ctx), .failed)).?;
+    try testing.expectEqual(@as(u32, 1), s.files);
+    try box.shOk("[ \"$(cat blocked)\" = theirs ]");
+}
+
+test "a journal that does not read ends the import unknown: an earlier issue of it may have placed it" {
+    var box = try fixture.GuestBox.local(.{});
+    defer box.deinit();
+    var m = try Mac.make();
+    defer m.deinit();
+    try m.dir("app");
+    try m.file("app/f", "one\n");
+    // The computer's folder is gone: the journal's folder cannot be made.
+    var ctx = try m.context("app", "app", box.guest);
+    ctx.journal_dir = try m.tmp.path("gone/imports");
+    try testing.expectEqual(@as(?Summary, null), try expectFailed(run(testing.allocator, &ctx), .unknown));
+    // This import's `staged` file does not read.
+    ctx = try m.context("app", "app", box.guest);
+    _ = try m.tmp.mkdir("computer/imports");
+    _ = try m.tmp.mkdir("computer/imports/000000000000005e.staged");
+    _ = try expectFailed(run(testing.allocator, &ctx), .unknown);
+    try testing.expect(!try box.exists("app"));
+    // The journal's folder cannot be listed, unless the tests run as a user no mode stops.
+    ctx.key.effect = 0x70;
+    try sys.chmod(ctx.journal_dir, 0);
+    const listed = if (sys.listDir(testing.allocator, ctx.journal_dir)) |names| blk: {
+        sys.freeNames(testing.allocator, names);
+        break :blk true;
+    } else |_| false;
+    if (!listed) _ = try expectFailed(run(testing.allocator, &ctx), .unknown);
+    try sys.chmod(ctx.journal_dir, 0o700);
+    // Once the journal read and held no stage of this import, no commit was ever asked: what
+    // fails after that placed nothing.
+    ctx.key.effect = 0x71;
+    try testing.expectEqual(@as(c_int, 0), std.c.rmdir(try m.tmp.path("computer/imports/000000000000005e.staged")));
+    _ = try m.tmp.mkdir("computer/imports/0000000000000071.sending");
+    _ = try expectFailed(run(testing.allocator, &ctx), .failed);
+    try testing.expect(!try box.exists("app"));
 }
