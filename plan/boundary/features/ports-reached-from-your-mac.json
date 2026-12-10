@@ -79,5 +79,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Detecting dev servers and opening a collision-free per-computer address in one click is needed every day for web and local service work."
-  }
+  },
+  "verdict": "take"
 }
