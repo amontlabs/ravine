@@ -946,8 +946,10 @@ pub const SimStorageIo = struct {
     }
 
     /// The page cache writes one change of a file out on its own (`WbLive` for `disk.raw`,
-    /// `WbEnt` for a delta's data or index): the first pending write to `name`, if any, picked
-    /// by the seed.
+    /// `WbEnt` for a delta's data or index): a pending write to `name`, if any, picked by the
+    /// seed. The pages it writes hold its bytes, newer than those of any older pending write
+    /// they overlap: those older writes take its bytes where they overlap, so no later flush or
+    /// crash puts the older bytes back over what the drive now holds.
     pub fn writeback(self: *SimStorageIo, name: []const u8) void {
         const i = find(self.entries.items, name) orelse return;
         const f = self.entries.items[i].file;
@@ -961,6 +963,10 @@ pub const SimStorageIo = struct {
         for (self.pending.items, 0..) |ch, at| switch (ch) {
             .write => |w| if (w.file == f) {
                 if (pick == 0) {
+                    for (self.pending.items[0..at]) |older| switch (older) {
+                        .write => |o| if (o.file == f) overlay(o.bytes, o.off, w.bytes, w.off),
+                        .entry => {},
+                    };
                     self.applyDurable(ch, w.bytes.len);
                     self.gpa.free(w.bytes);
                     _ = self.pending.orderedRemove(at);
@@ -970,6 +976,16 @@ pub const SimStorageIo = struct {
             },
             .entry => {},
         };
+    }
+
+    /// Copies into `dst`, a write at `dst_off`, the bytes of `src`, a write at `src_off`, where
+    /// the two overlap.
+    fn overlay(dst: []u8, dst_off: u64, src: []const u8, src_off: u64) void {
+        const start = @max(dst_off, src_off);
+        const end = @min(dst_off + dst.len, src_off + src.len);
+        if (start >= end) return;
+        const n: usize = @intCast(end - start);
+        @memcpy(dst[@intCast(start - dst_off)..][0..n], src[@intCast(start - src_off)..][0..n]);
     }
 
     /// A file at `name` with `bytes`, already on the drive, as a disk made long ago. Not counted.
@@ -1046,6 +1062,42 @@ test "every crash mode keeps the drive's bytes" {
         const got = sim.contents("a").?;
         try std.testing.expect(got.len >= 4);
     }
+}
+
+test "a write the page cache put on the drive is never written over by an older one" {
+    const gpa = std.testing.allocator;
+    // Two writes overlap in one file and the page cache writes one of them out. Whichever it
+    // picks, a later flush leaves the drive as reads see the file, and a crash never puts the
+    // older write's bytes over the newer one's once the newer is on the drive.
+    var newer_first: usize = 0;
+    for (1..33) |seed| {
+        for ([_]?Crash{ null, .lose_all, .keep_first, .zero_fill, .out_of_order }) |how| {
+            var sim = SimStorageIo.init(gpa, seed);
+            defer sim.deinit();
+            const s = sim.storage();
+            const h = try s.create("a", true);
+            try s.syncDir();
+            try s.pwrite(h, "AAAAAAAA", 0);
+            try s.pwrite(h, "BBBB", 2);
+            sim.writeback("a");
+            // The older write still pending means the page cache wrote the newer one out.
+            const newer_out = sim.pending.items[0].write.off == 0;
+            newer_first += @intFromBool(newer_out);
+            if (how) |crash| {
+                sim.crashAs(crash);
+                sim.restart();
+                const got = sim.contents("a").?;
+                if (newer_out) try std.testing.expectEqualStrings("BBBB", got[2..6]);
+            } else {
+                try s.fullsync(h);
+                sim.crashAs(.lose_all);
+                sim.restart();
+                try std.testing.expectEqualStrings("AABBBBAA", sim.contents("a").?);
+            }
+        }
+    }
+    // Both orders were tried.
+    try std.testing.expect(newer_first != 0 and newer_first != 32 * 5);
 }
 
 test "the Mac's calls in a folder" {
