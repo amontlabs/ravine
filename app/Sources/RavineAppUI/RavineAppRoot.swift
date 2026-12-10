@@ -36,7 +36,10 @@ enum AppearanceChoice: String, CaseIterable, Identifiable {
 @MainActor
 public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     private let engineLauncher: EngineLauncher
+    /// This Mac's store: its engine is the one the app starts and stops.
     let store: RavineStore
+    /// This Mac and every remote host of `{data}/hosts.json` (`multi-host-fleet`).
+    let fleet: FleetStore
     let shell = ShellState()
     /// Drawn once for the life of the app, not each time the scenes are read.
     let menuBarIcon = RavineIconRenderer.menuBarTemplateImage(side: 18)
@@ -59,6 +62,10 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         self.store = RavineStore(
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try launcher.open() },
             defaults: .standard, tracer: AppTracer.shared, dataDirectory: launcher.config.dataDirectory)
+        let data = launcher.config.dataDirectory
+        self.fleet = FleetStore(
+            local: store, registry: HostRegistry(dataDirectory: data),
+            transportFactory: FleetStore.sshTransports(dataDirectory: data))
         super.init()
     }
 
@@ -85,7 +92,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.applicationIconImage = RavineIconRenderer.appIconImage()
         NSApp.activate()
-        store.start()
+        fleet.start()
     }
 
     /// The menu bar item keeps Ravine in reach after its window closes.
@@ -220,12 +227,15 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let store = store
+        let fleet = fleet
         let launcher = engineLauncher
         // Prevent any reconnect loop in the store from respawning `ravine-engine` once it exits.
         launcher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
             let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
             await store.stop()
+            // Remote engines are their hosts' own: only the connections and relays end.
+            await fleet.stopRemoteHosts()
             if stopError == nil {
                 _ = await launcher.waitForEngineExit(timeout: Self.engineExitLimit)
             }
@@ -240,9 +250,11 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
 
     private func finishQuittingAppOnly() {
         let store = store
+        let fleet = fleet
         engineLauncher.suppressAutoStart()
         quitTask = Task { @MainActor [weak self] in
             await store.stop()
+            await fleet.stopRemoteHosts()
             self?.replyOnce()
         }
         quitTimeoutTask?.cancel()
@@ -345,16 +357,13 @@ public struct RavineAppScenes: Scene {
 
     public var body: some Scene {
         let store = appDelegate.store
+        let fleet = appDelegate.fleet
         let shell = appDelegate.shell
 
         // One window: the panels it shows are the app's, and a second window would show them twice.
         Window("Ravine", id: RavineMainWindow.sceneID) {
-            RootShellView(store: store, shell: shell) { onOpenNewComputer in
-                OverviewContainerView(store: store, onOpenNewComputer: onOpenNewComputer)
-            } workspace: { computerId, onOpenSecrets in
-                ComputerWorkspaceView(store: store, computerId: computerId, onOpenSecrets: onOpenSecrets)
-            }
-            .frame(minWidth: 960, minHeight: 620)
+            FleetWindowContent(fleet: fleet, shell: shell)
+                .frame(minWidth: 960, minHeight: 620)
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
@@ -364,7 +373,7 @@ public struct RavineAppScenes: Scene {
         .commands {
             RavineCommands(
                 appDelegate: appDelegate,
-                store: store,
+                fleet: fleet,
                 shell: shell,
                 appearance: appearanceBinding,
                 quitBehavior: quitBehavior
@@ -425,8 +434,10 @@ private struct PreviewKeep: Equatable {
 /// closed.
 private struct RavineCommands: Commands {
     let appDelegate: RavineAppDelegate
-    let store: RavineStore
+    let fleet: FleetStore
     let shell: ShellState
+    /// The store of the host the window shows.
+    private var store: RavineStore { fleet.selectedStore }
     @Binding var appearance: AppearanceChoice
     let quitBehavior: QuitBehavior
 
@@ -456,6 +467,7 @@ private struct RavineCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Computer…") { show(.newComputer) }
                 .keyboardShortcut("n", modifiers: .command)
+            Button("Hosts…") { show(.hosts) }
         }
 
         CommandGroup(after: .toolbar) {

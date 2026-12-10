@@ -9,8 +9,28 @@ import SwiftUI
 /// while setup is under way, and with a copy-in through the start and the copy that follow it.
 /// Once done, it closes and opens the new computer, whose screen shows the copy's result.
 struct NewComputerPanel: View {
-    let store: RavineStore
+    /// The store of the host the window shows.
+    let shownStore: RavineStore
+    /// Every host, when remote hosts are registered: the computer is set up on the one picked.
+    let fleet: FleetStore?
     let onClose: @MainActor () -> Void
+
+    init(store: RavineStore, fleet: FleetStore? = nil, onClose: @escaping @MainActor () -> Void) {
+        shownStore = store
+        self.fleet = fleet
+        self.onClose = onClose
+        _pickedHost = State(initialValue: fleet?.selectedHost ?? .local)
+    }
+
+    /// The host the computer is set up on.
+    @State private var pickedHost: HostID
+
+    /// The store of the host picked: the setup is sent to its engine, and its state is shown.
+    private var store: RavineStore {
+        fleet?.store(for: pickedHost) ?? shownStore
+    }
+
+    private var hostChoices: [HostID] { fleet?.newComputerHosts ?? [] }
 
     @State private var name = ""
     @State private var choice = NetworkMode.limited
@@ -101,10 +121,19 @@ struct NewComputerPanel: View {
         .onChange(of: name) { if !sendingOwn { mine = nil } }
         .onChange(of: choice) { if !sendingOwn { mine = nil } }
         .onChange(of: copyIn) { if !sendingOwn { mine = nil } }
+        .onChange(of: pickedHost) { if !sendingOwn { mine = nil } }
     }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if hostChoices.count > 1 {
+                VStack(alignment: .leading, spacing: 6) {
+                    SectionHeader("Host")
+                    SegmentedGhostControl(options: hostChoices, active: pickedHost, title: \.displayName) { pickedHost = $0 }
+                        .disabled(busy)
+                        .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerHostPicker)
+                }
+            }
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader("Name")
                 FieldShell(isFocused: nameFocused) {
@@ -300,14 +329,23 @@ struct NewComputerPanel: View {
             return
         }
         close()
-        if let made { store.openComputer(made) }
+        if let made { openOnPickedHost(made) }
+    }
+
+    /// Shows the computer made, on the host it was set up on.
+    private func openOnPickedHost(_ computer: UInt64) {
+        if let fleet {
+            fleet.open(FleetComputerRef(host: pickedHost, computer: computer))
+        } else {
+            store.openComputer(computer)
+        }
     }
 
     /// The copy-in ended, placed or not: the computer opens, and its screen shows the result.
     private func openChainComputer() {
         guard let made = chainComputer else { return }
         close()
-        if store.projection?.computer(made) != nil { store.openComputer(made) }
+        if store.projection?.computer(made) != nil { openOnPickedHost(made) }
     }
 }
 

@@ -52,6 +52,18 @@ enum RavineAccessibilityID {
     static let panelJumpTo = "ravine.panel.jumpTo"
     static let panelJumpToField = "ravine.panel.jumpTo.field"
     static let panelExtensions = "ravine.panel.extensions"
+    static let panelHosts = "ravine.panel.hosts"
+    static let panelHostsClose = "ravine.panel.hosts.close"
+    static let panelHostsNameField = "ravine.panel.hosts.nameField"
+    static let panelHostsTargetField = "ravine.panel.hosts.targetField"
+    static let panelHostsDataDirField = "ravine.panel.hosts.dataDirField"
+    static let panelHostsAdd = "ravine.panel.hosts.add"
+    static let panelHostsRemove = "ravine.panel.hosts.remove"
+    static let panelHostsGrowStore = "ravine.panel.hosts.growStore"
+    static let hostSidebar = "ravine.hosts.sidebar"
+    static let hostSidebarManage = "ravine.hosts.sidebar.manage"
+    static let panelNewComputerHostPicker = "ravine.panel.newComputer.hostPicker"
+    static let secretsRootDisclosure = "ravine.dock.secrets.rootDisclosure"
     static let panelExtensionsClose = "ravine.panel.extensions.close"
     static let panelExtensionsImport = "ravine.panel.extensions.import"
     static let panelExtensionsSignInWarning = "ravine.panel.extensions.signInWarning"
@@ -87,6 +99,9 @@ enum RavineAccessibilityID {
         panelImport, panelImportOpen, panelImportChoose, panelImportRemove, panelImportDestField, panelImportIgnored,
         panelImportEnv, panelImportHttps, panelImportSubmit, importLine, importLineHide,
         panelJumpTo, panelJumpToField,
+        panelHosts, panelHostsClose, panelHostsNameField, panelHostsTargetField, panelHostsDataDirField, panelHostsAdd,
+        panelHostsRemove, panelHostsGrowStore, hostSidebar, hostSidebarManage, panelNewComputerHostPicker,
+        secretsRootDisclosure,
         boundaryServicePort, boundaryServiceName, boundaryServiceAdd, boundaryServiceConfirm, boundaryServiceGrant,
         boundaryPortsGrantField, previewWindow,
         switcherList, toastOverlay, menuBarDeck, settingsWindow,

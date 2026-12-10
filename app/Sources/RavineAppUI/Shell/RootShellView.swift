@@ -68,6 +68,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     @State private var leadingChromeInset = TopBar.defaultLeadingInset
     @State private var windowWidth: CGFloat = 1260
     @Environment(\.palette) private var palette
+    @Environment(\.fleet) private var fleet
 
     init(
         store: RavineStore,
@@ -103,10 +104,15 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
             ShellWaitingAsksStrip(store: store, narrow: isNarrow)
                 .zIndex(0)
 
-            stage
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .zIndex(0)
+            HStack(spacing: 0) {
+                if let fleet, !fleet.remoteHosts.isEmpty {
+                    FleetHostSidebar(fleet: fleet, shell: shell)
+                }
+                stage
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+            }
+            .zIndex(0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.e1)
@@ -217,7 +223,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     private var panelLayer: some View {
         switch shell.panel {
         case .newComputer:
-            NewComputerPanel(store: store) { shell.close(.newComputer) }
+            NewComputerPanel(store: store, fleet: fleet) { shell.close(.newComputer) }
                 .transition(PanelFade())
         case .jumpTo:
             JumpToPalette(store: store, shell: shell)
@@ -225,6 +231,11 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         case .extensions:
             ExtensionsPanel(store: store, computer: store.activeComputerId) { shell.close(.extensions) }
                 .transition(PanelFade())
+        case .hosts:
+            if let fleet {
+                HostsPanel(fleet: fleet) { shell.close(.hosts) }
+                    .transition(PanelFade())
+            }
         case nil:
             EmptyView()
         }
@@ -419,6 +430,7 @@ private struct TopBar: View {
     @State private var sshCopied = false
     @State private var sshCopyToken: UInt64 = 0
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     nonisolated static var defaultLeadingInset: CGFloat {
         if #available(macOS 26, *) { return 76 }
@@ -514,7 +526,8 @@ private struct TopBar: View {
     }
 
     private func sshCopyButton(computer: FleetComputerSummary, alias: String) -> some View {
-        let command = "ssh \(alias)"
+        // `ssh api` on this Mac, `ssh api.devbox` for a computer of host `devbox`.
+        let command = "ssh \(fleetHost.host.qualifiedName(alias))"
         let disabled = computer.state != .running
         return WidthLockedCopyButton(
             copied: sshCopied,

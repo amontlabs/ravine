@@ -61,6 +61,7 @@ struct SecretsDockContent: View {
             header
                 .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
             ScrollView {
+                FleetSecretsDisclosure()
                 if mode.isAdding {
                     addForm
                     Hairline()

@@ -1002,6 +1002,7 @@ extension ShellPanel {
         case .newComputer: "newComputer"
         case .jumpTo: "jumpTo"
         case .extensions: "extensions"
+        case .hosts: "hosts"
         }
     }
 
@@ -1011,6 +1012,7 @@ extension ShellPanel {
         case .newComputer: RavineAccessibilityID.panelNewComputer
         case .jumpTo: RavineAccessibilityID.panelJumpTo
         case .extensions: RavineAccessibilityID.panelExtensions
+        case .hosts: RavineAccessibilityID.panelHosts
         }
     }
 }

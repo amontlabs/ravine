@@ -1,0 +1,205 @@
+import Foundation
+import RavineClient
+
+/// Which host's engine something belongs to: this Mac's, or a registered remote host's by name
+/// (`multi-host-fleet`).
+public enum HostID: Hashable, Sendable, Comparable {
+    case local
+    case remote(String)
+
+    /// What the app calls the host.
+    public var displayName: String {
+        switch self {
+        case .local: "This Mac"
+        case .remote(let name): name
+        }
+    }
+
+    public var isRemote: Bool {
+        if case .remote = self { return true }
+        return false
+    }
+
+    /// How a computer of this host is named in `ravine` and in SSH: bare on this Mac, `name.host`
+    /// on a remote host, so two hosts' computers of one name never collide.
+    public func qualifiedName(_ computer: String) -> String {
+        switch self {
+        case .local: computer
+        case .remote(let host): "\(computer).\(host)"
+        }
+    }
+
+    /// This Mac first, then remote hosts by name.
+    public static func < (a: HostID, b: HostID) -> Bool {
+        switch (a, b) {
+        case (.local, .local): false
+        case (.local, .remote): true
+        case (.remote, .local): false
+        case (.remote(let x), .remote(let y)): x < y
+        }
+    }
+}
+
+/// One remote host as `{data}/hosts.json` holds it, shared with `ravine`.
+public struct HostEntry: Hashable, Sendable, Codable {
+    public var name: String
+    public var sshTarget: String
+    public var remoteDataDir: String?
+    public var addedAtNs: Int64?
+    public var lastSeenNs: Int64?
+
+    public init(
+        name: String, sshTarget: String, remoteDataDir: String? = nil, addedAtNs: Int64? = nil, lastSeenNs: Int64? = nil
+    ) {
+        self.name = name
+        self.sshTarget = sshTarget
+        self.remoteDataDir = remoteDataDir
+        self.addedAtNs = addedAtNs
+        self.lastSeenNs = lastSeenNs
+    }
+
+    public var id: HostID { .remote(name) }
+    public var endpoint: SSHEndpoint { SSHEndpoint(sshTarget: sshTarget, remoteDataDir: remoteDataDir) }
+}
+
+/// Why a host cannot be registered.
+public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
+    case invalidName(String)
+    case reservedName(String)
+    case invalidSSHTarget(String)
+    case invalidRemoteDataDir(String)
+    case duplicate(String)
+    case unknown(String)
+    case unreadable(String)
+    case writeFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidName: "A host name is lowercase letters, digits and -, starting with a letter."
+        case .reservedName(let n): "\(n) names this Mac."
+        case .invalidSSHTarget: "Not an SSH destination."
+        case .invalidRemoteDataDir: "Not an absolute path."
+        case .duplicate(let n): "\(n) is already added."
+        case .unknown(let n): "No host \(n)."
+        case .unreadable(let why): "hosts.json is unreadable: \(why)"
+        case .writeFailed(let why): "hosts.json was not written: \(why)"
+        }
+    }
+}
+
+/// The remote hosts the app and `ravine` share, in `{data}/hosts.json`:
+/// `{"version":1,"hosts":[{"name":…,"sshTarget":…,"remoteDataDir":…,"addedAtNs":…,"lastSeenNs":…}]}`.
+/// Every write replaces the file whole (`rename`), mode 0600, so a reader never sees half of it.
+public struct HostRegistry: Sendable {
+    public let fileURL: URL
+
+    public init(dataDirectory: String) {
+        fileURL = URL(fileURLWithPath: dataDirectory).appendingPathComponent("hosts.json")
+    }
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    /// The longest host name, in bytes: as a computer's alias (`engine/src/ssh/names.zig`).
+    public static let nameMax = 32
+
+    /// A host name as `validAlias` takes an alias: 1 to 32 bytes of lowercase letters, digits and
+    /// `-`, starting with a letter, so `name.host` holds exactly one dot and no wildcard. Never
+    /// `local` or `localhost`, which name this Mac.
+    public static func validName(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        guard !bytes.isEmpty, bytes.count <= nameMax, bytes[0] >= 0x61, bytes[0] <= 0x7A else { return false }
+        return bytes.allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == UInt8(ascii: "-") }
+    }
+
+    public static let reservedNames: Set<String> = ["local", "localhost"]
+
+    /// The entry as given when it may be registered.
+    public static func validate(_ entry: HostEntry) throws(HostRegistryError) {
+        if reservedNames.contains(entry.name) { throw .reservedName(entry.name) }
+        guard validName(entry.name) else { throw .invalidName(entry.name) }
+        guard SSHEndpoint.validTarget(entry.sshTarget) else { throw .invalidSSHTarget(entry.sshTarget) }
+        if let dir = entry.remoteDataDir, !SSHEndpoint.validRemoteDataDir(dir) { throw .invalidRemoteDataDir(dir) }
+    }
+
+    private struct File: Codable {
+        var version: Int
+        var hosts: [HostEntry]
+    }
+
+    /// Every host, by name. No file is no host; an entry that is not valid is left out.
+    public func load() throws(HostRegistryError) -> [HostEntry] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        } catch {
+            throw .unreadable(error.localizedDescription)
+        }
+        let file: File
+        do {
+            file = try JSONDecoder().decode(File.self, from: data)
+        } catch {
+            throw .unreadable("not hosts.json")
+        }
+        guard file.version == 1 else { throw .unreadable("version \(file.version)") }
+        var seen = Set<String>()
+        return file.hosts
+            .filter { (try? Self.validate($0)) != nil && seen.insert($0.name).inserted }
+            .sorted { $0.name < $1.name }
+    }
+
+    public func save(_ hosts: [HostEntry]) throws(HostRegistryError) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data: Data
+        do {
+            data = try encoder.encode(File(version: 1, hosts: hosts.sorted { $0.name < $1.name }))
+        } catch {
+            throw .writeFailed("encode")
+        }
+        let dir = fileURL.deletingLastPathComponent()
+        let temp = dir.appendingPathComponent(".hosts.json.\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600])
+            else { throw CocoaError(.fileWriteUnknown) }
+            guard rename(temp.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw .writeFailed(error.localizedDescription)
+        }
+    }
+
+    /// Registers `entry`, stamped `addedAtNs` when it has none.
+    @discardableResult
+    public func add(_ entry: HostEntry, nowNs: Int64) throws(HostRegistryError) -> [HostEntry] {
+        try Self.validate(entry)
+        var hosts = try load()
+        if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+        var stamped = entry
+        if stamped.addedAtNs == nil { stamped.addedAtNs = nowNs }
+        hosts.append(stamped)
+        try save(hosts)
+        return try load()
+    }
+
+    @discardableResult
+    public func remove(name: String) throws(HostRegistryError) -> [HostEntry] {
+        var hosts = try load()
+        guard let index = hosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
+        hosts.remove(at: index)
+        try save(hosts)
+        return hosts
+    }
+
+    /// Records that `name` was reached at `nowNs`. An unknown host is left alone.
+    public func noteSeen(name: String, nowNs: Int64) throws(HostRegistryError) {
+        var hosts = try load()
+        guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+        hosts[index].lastSeenNs = nowNs
+        try save(hosts)
+    }
+}

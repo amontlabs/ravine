@@ -1,0 +1,422 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+// `multi-host-fleet`: this Mac and registered remote hosts side by side, one independent store
+// and engine each. Checked on the real `FleetStore` and `RavineStore` against two `FakeEngine`s,
+// the remote one reached through a transport of the test's own in place of the SSH relay.
+
+/// A remote host's transport: connects to a fake engine and counts its shutdowns.
+final class FakeRemoteTransport: RemoteHostTransport, @unchecked Sendable {
+    let endpoint: SSHEndpoint
+    let engine: FakeEngine
+    let remotePlatform: RemotePlatform?
+    private let lock = NSLock()
+    private var shutDowns = 0
+
+    init(endpoint: SSHEndpoint, engine: FakeEngine, platform: RemotePlatform?) {
+        self.endpoint = endpoint
+        self.engine = engine
+        remotePlatform = platform
+    }
+
+    var shutDownCount: Int { lock.withLock { shutDowns } }
+
+    func open() throws(RavineError) -> any RavineClientProtocol { try engine.connect() }
+    func shutDown() { lock.withLock { shutDowns += 1 } }
+}
+
+/// This Mac's engine and one engine per remote host, followed by one `FleetStore` whose
+/// `hosts.json` is in a folder of its own.
+@MainActor
+final class FleetHarness {
+    let localEngine = FakeEngine()
+    let remoteEngines: [String: FakeEngine]
+    let folder: URL
+    let registry: HostRegistry
+    let fleet: FleetStore
+    private let transports: TransportBox
+
+    final class TransportBox: @unchecked Sendable {
+        let lock = NSLock()
+        var made: [String: FakeRemoteTransport] = [:]
+    }
+
+    static let backoff = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20))
+
+    init(remotes: [String: RemotePlatform?] = ["devbox": .linux], registered: [String]? = nil) throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-fleet-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        registry = HostRegistry(dataDirectory: folder.path)
+        for name in (registered ?? remotes.keys.sorted()) {
+            try registry.add(HostEntry(name: name, sshTarget: "me@\(name)"), nowNs: 1)
+        }
+        var engines: [String: FakeEngine] = [:]
+        for name in remotes.keys { engines[name] = FakeEngine() }
+        remoteEngines = engines
+        let byName = engines
+        let box = TransportBox()
+        transports = box
+        let local = localEngine
+        let localStore = RavineStore(
+            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try local.connect() },
+            followTimeoutMs: 25, reconnectBackoff: Self.backoff)
+        let platforms = remotes
+        fleet = FleetStore(
+            local: localStore, registry: registry,
+            transportFactory: { entry in
+                let t = FakeRemoteTransport(
+                    endpoint: entry.endpoint, engine: byName[entry.name] ?? FakeEngine(),
+                    platform: platforms[entry.name] ?? nil)
+                box.lock.withLock { box.made[entry.name] = t }
+                return t
+            },
+            storeFactory: { _, transport in
+                RavineStore(
+                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
+                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+            },
+            nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
+    }
+
+    func transport(_ name: String) -> FakeRemoteTransport? { transports.lock.withLock { transports.made[name] } }
+
+    func remote(_ name: String = "devbox") -> FakeEngine { remoteEngines[name]! }
+
+    func store(_ host: HostID) -> RavineStore { fleet.store(for: host)! }
+
+    func cleanUp() async {
+        await fleet.stopRemoteHosts()
+        await fleet.local.stop()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    func eventually(_ what: String, timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while !condition() {
+            if clock.now > deadline { throw TimedOut(description: what) }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    /// Waits until `host`'s store shows its engine's state and has nothing under way.
+    func settle(_ host: HostID, _ engine: FakeEngine, _ what: String) async throws {
+        let store = store(host)
+        try await eventually(what) {
+            store.connectionState == .live && store.projection == engine.currentProjection && store.actions.underWay.isEmpty
+        }
+    }
+
+    /// Sends `action` to `host`, lets its engine finish it, and waits for the store to show it.
+    func run(_ action: UserAction, on host: HostID, _ engine: FakeEngine) async throws {
+        let sent = fleet.submit(action, on: host)
+        guard case .submitted(host, .started) = sent else {
+            Issue.record("\(action.kind) on \(host): \(sent)")
+            return
+        }
+        try await eventually("\(action.kind) reaches \(host)") { !engine.runningOps.isEmpty }
+        engine.finishAll()
+        try await settle(host, engine, "\(action.kind) shown on \(host)")
+    }
+}
+
+@Suite @MainActor struct MultiHostFleetTests {
+    let devbox = HostID.remote("devbox")
+
+    // -----------------------------------------------------------------------------------------
+    // hosts.json
+    // -----------------------------------------------------------------------------------------
+
+    @Test func theRegistryKeepsHostsAcrossReadsAndWritesWholeFiles() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ravine-hosts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        #expect(try registry.load() == [])
+
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 10)
+        try registry.add(HostEntry(name: "mini", sshTarget: "mini.tail", remoteDataDir: "/srv/ravine"), nowNs: 20)
+        try registry.noteSeen(name: "devbox", nowNs: 30)
+
+        let again = HostRegistry(dataDirectory: folder.path)
+        #expect(try again.load() == [
+            HostEntry(name: "devbox", sshTarget: "me@devbox", addedAtNs: 10, lastSeenNs: 30),
+            HostEntry(name: "mini", sshTarget: "mini.tail", remoteDataDir: "/srv/ravine", addedAtNs: 20),
+        ])
+        // The keys `ravine` reads, and nothing left of a write.
+        let text = try String(contentsOf: registry.fileURL, encoding: .utf8)
+        for key in ["\"version\"", "\"hosts\"", "\"name\"", "\"sshTarget\"", "\"remoteDataDir\"", "\"addedAtNs\"", "\"lastSeenNs\""] {
+            #expect(text.contains(key), "\(key)")
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["hosts.json"])
+        let mode = try FileManager.default.attributesOfItem(atPath: registry.fileURL.path)[.posixPermissions] as? Int
+        #expect(mode == 0o600)
+
+        #expect(throws: HostRegistryError.duplicate("devbox")) {
+            try registry.add(HostEntry(name: "devbox", sshTarget: "other"), nowNs: 40)
+        }
+        try registry.remove(name: "devbox")
+        #expect(try registry.load().map(\.name) == ["mini"])
+        #expect(throws: HostRegistryError.unknown("devbox")) { try registry.remove(name: "devbox") }
+
+        try Data("not json".utf8).write(to: registry.fileURL)
+        #expect(throws: HostRegistryError.self) { try registry.load() }
+    }
+
+    @Test func aHostNameIsAnAliasThatNeverNamesThisMac() {
+        for ok in ["devbox", "a", "box-2", "x-", String(repeating: "a", count: 32)] {
+            #expect(HostRegistry.validName(ok), "\(ok)")
+            #expect((try? HostRegistry.validate(HostEntry(name: ok, sshTarget: "devbox"))) != nil, "\(ok)")
+        }
+        for bad in ["", "dev.box", "dev box", "*", "dev*", "a?", "!a", "-x", "1box", "Devbox", "dévbox", "a/b", "a:b",
+                    String(repeating: "a", count: 33)] {
+            #expect(!HostRegistry.validName(bad), "\(bad)")
+            #expect(throws: HostRegistryError.invalidName(bad)) {
+                try HostRegistry.validate(HostEntry(name: bad, sshTarget: "devbox"))
+            }
+        }
+        for reserved in ["local", "localhost"] {
+            #expect(throws: HostRegistryError.reservedName(reserved)) {
+                try HostRegistry.validate(HostEntry(name: reserved, sshTarget: "devbox"))
+            }
+        }
+        #expect(throws: HostRegistryError.invalidSSHTarget("-oProxyCommand=x")) {
+            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "-oProxyCommand=x"))
+        }
+        #expect(throws: HostRegistryError.invalidSSHTarget("me@dev box")) {
+            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "me@dev box"))
+        }
+        #expect(throws: HostRegistryError.invalidRemoteDataDir("srv/ravine")) {
+            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "srv/ravine"))
+        }
+        #expect(throws: HostRegistryError.invalidRemoteDataDir("/srv/a:b")) {
+            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/srv/a:b"))
+        }
+    }
+
+    @Test func computersAreBareHereAndNameDotHostOnAHost() {
+        #expect(HostID.local.displayName == "This Mac")
+        #expect(devbox.displayName == "devbox")
+        #expect(HostID.local.qualifiedName("api") == "api")
+        #expect(devbox.qualifiedName("api") == "api.devbox")
+        #expect([HostID.remote("zeta"), devbox, .local].sorted() == [.local, devbox, .remote("zeta")])
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The SSH relay
+    // -----------------------------------------------------------------------------------------
+
+    @Test func theRelayForwardsOneSocketAndSshReadsTheTargetAsOneWord() {
+        let args = SSHRelayCommand.relayArguments(
+            target: "me@devbox", localSocket: "/d/r/devbox/run/engine.sock",
+            remoteSocket: "/home/me/.local/share/ravine/run/engine.sock")
+        #expect(Array(args.suffix(2)) == ["--", "me@devbox"])
+        #expect(args.contains("BatchMode=yes"))
+        #expect(args.contains("ExitOnForwardFailure=yes"))
+        #expect(args.contains("-N"))
+        let forward = args.firstIndex(of: "-L").map { args[$0 + 1] }
+        #expect(forward == "/d/r/devbox/run/engine.sock:/home/me/.local/share/ravine/run/engine.sock")
+        // No port is forwarded: only the engine's Unix socket (`reaching-a-host`).
+        #expect(!args.contains("-R") && !args.contains("-D"))
+
+        let probe = SSHRelayCommand.probeArguments(target: "devbox")
+        #expect(probe[probe.count - 3] == "--" && probe[probe.count - 2] == "devbox")
+
+        #expect(SSHRelayCommand.parseProbe("Linux\n/home/me/.local/share/ravine\n")! == (.linux, "/home/me/.local/share/ravine"))
+        #expect(SSHRelayCommand.parseProbe("Darwin\n/Users/me/Library/Application Support/Ravine\n")?.platform == .mac)
+        #expect(SSHRelayCommand.parseProbe("Linux\n~/x\n") == nil)
+        #expect(SSHRelayCommand.parseProbe("Linux\n") == nil)
+    }
+
+    @Test func aRelayRefusesATargetSshWouldReadAsAnOption() {
+        let transport = SSHRelayTransport(
+            endpoint: SSHEndpoint(sshTarget: "-oProxyCommand=touch /tmp/x"), relayDirectory: "/nonexistent/r/x",
+            sshPath: "/usr/bin/false")
+        #expect(throws: RavineError.failed(.invalidArgument, message: "ssh target")) { _ = try transport.open() }
+        #expect(SSHEndpoint.validTarget("user@devbox.tail1234.ts.net"))
+        #expect(SSHEndpoint.validTarget("fe80::1"))
+        #expect(!SSHEndpoint.validTarget("a b") && !SSHEndpoint.validTarget("") && !SSHEndpoint.validTarget("a\nb"))
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // fleet-multiplexes-local-and-remote-hosts-by-name-dot-host
+    // -----------------------------------------------------------------------------------------
+
+    @Test func eachActionGoesToTheEngineOfItsHost() async throws {
+        let h = try FleetHarness()
+        let remote = h.remote()
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.settle(devbox, remote, "devbox live")
+
+        // One computer `api` on each host: the same name, and, from two engines, the same number.
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
+        let localId = try #require(h.localEngine.currentState.computers.first?.id)
+        let remoteId = try #require(remote.currentState.computers.first?.id)
+        #expect(localId == remoteId, "the host, not the number, tells the computers apart")
+
+        let groups = h.fleet.groups
+        #expect(groups.map(\.host) == [.local, devbox])
+        #expect(groups.map(\.displayName) == ["This Mac", "devbox"])
+        #expect(groups[0].computers.map(\.name) == ["api"] && groups[1].computers.map(\.name) == ["api"])
+        #expect(groups[0].computers.map(\.qualifiedName) == ["api"])
+        #expect(groups[1].computers.map(\.qualifiedName) == ["api.devbox"])
+        #expect(h.fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == "ssh api")
+        #expect(h.fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
+
+        // Start, checkpoint, fork and stop on devbox: devbox's engine changes, this Mac's does not.
+        try await h.run(.start(computer: remoteId), on: devbox, remote)
+        try await h.run(.createCheckpoint(computer: remoteId), on: devbox, remote)
+        let checkpoint = try #require(remote.currentState.computers.first { $0.id == remoteId }?.lastCheckpoint)
+        try await h.run(.fork(computer: remoteId, checkpoint: checkpoint, name: "api-two"), on: devbox, remote)
+        try await h.run(.stop(computer: remoteId), on: devbox, remote)
+
+        #expect(remote.currentState.computers.map(\.name).sorted() == ["api", "api-two"])
+        #expect(h.localEngine.currentState.computers.map(\.name) == ["api"])
+        let localApi = try #require(h.localEngine.currentState.computers.first)
+        #expect(localApi.state == .stopped && localApi.lastCheckpoint == nil)
+        #expect(h.fleet.groups[1].computers.map(\.qualifiedName).sorted() == ["api-two.devbox", "api.devbox"])
+
+        // Selecting a computer of devbox shows devbox's store, whose screens act on devbox.
+        h.fleet.open(FleetComputerRef(host: devbox, computer: remoteId))
+        #expect(h.fleet.selectedHost == devbox)
+        #expect(h.fleet.selectedStore === h.store(devbox))
+        #expect(h.store(devbox).activeComputerId == remoteId)
+        #expect(h.store(.local).activeComputerId == nil)
+
+        // A new computer may be set up on either host, and its secrets are worded by host.
+        #expect(h.fleet.newComputerHosts == [.local, devbox])
+        #expect(!h.fleet.secretsReadableByHostRoot(.local))
+        #expect(h.fleet.secretsReadableByHostRoot(devbox))
+        #expect(h.fleet.storeGrowCommand(for: devbox) == "ssh -t me@devbox ravine store grow")
+        #expect(h.fleet.storeGrowCommand(for: .local) == nil)
+        await h.cleanUp()
+    }
+
+    @Test func oneQueueHoldsTheAsksOfEveryReachedHostTaggedWithItsHost() async throws {
+        let h = try FleetHarness()
+        let remote = h.remote()
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.settle(devbox, remote, "devbox live")
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
+        let localId = try #require(h.localEngine.currentState.computers.first?.id)
+        let remoteId = try #require(remote.currentState.computers.first?.id)
+
+        _ = h.localEngine.holdRequest(localId, host: "api.github.com")
+        _ = remote.holdRequest(remoteId, host: "registry.npmjs.org", path: "/left-pad")
+        try await h.eventually("asks of both hosts") { h.fleet.pendingAsks.count == 2 }
+        let asks = h.fleet.pendingAsks
+        #expect(asks.map(\.host) == [.local, devbox])
+        #expect(asks.map(\.qualifiedComputerName) == ["api", "api.devbox"])
+        #expect(asks.map(\.line.host) == ["api.github.com", "registry.npmjs.org"])
+        #expect(h.fleet.groups.map { $0.computers.first?.waitingAsks } == [1, 1])
+
+        // A host not reached has no ask answerable: its lines leave the queue.
+        remote.crash()
+        try await h.eventually("devbox offline") { !h.fleet.reachability(of: devbox).isLive }
+        #expect(h.fleet.pendingAsks.map(\.host) == [.local])
+        await h.cleanUp()
+    }
+
+    @Test func addingAndRemovingAHostChangesHostsJsonAndEndsItsRelay() async throws {
+        let h = try FleetHarness(remotes: ["devbox": .linux, "mini": .mac], registered: ["devbox"])
+        h.fleet.start()
+        #expect(h.fleet.hosts == [.local, devbox])
+
+        try h.fleet.addHost(HostEntry(name: "mini", sshTarget: "me@mini"))
+        #expect(h.fleet.hosts == [.local, devbox, .remote("mini")])
+        #expect(try h.registry.load().map(\.name) == ["devbox", "mini"])
+        try await h.settle(.remote("mini"), h.remote("mini"), "mini live once added")
+        #expect(!h.fleet.secretsReadableByHostRoot(.remote("mini")), "a remote Mac keeps secrets in its Keychain")
+        #expect(throws: HostRegistryError.duplicate("mini")) { try h.fleet.addHost(HostEntry(name: "mini", sshTarget: "x")) }
+        #expect(throws: HostRegistryError.reservedName("local")) { try h.fleet.addHost(HostEntry(name: "local", sshTarget: "x")) }
+
+        h.fleet.select(host: .remote("mini"))
+        try await h.fleet.removeHost("mini")
+        #expect(h.fleet.hosts == [.local, devbox])
+        #expect(h.fleet.selectedHost == .local)
+        #expect(try h.registry.load().map(\.name) == ["devbox"])
+        #expect(h.transport("mini")?.shutDownCount == 1)
+        await h.cleanUp()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // fleet-reports-unreachable-host-without-failing-local-host
+    // -----------------------------------------------------------------------------------------
+
+    @Test func anUnreachableHostIsListedOfflineWithActionsOffWhileThisMacWorks() async throws {
+        let h = try FleetHarness()
+        let remote = h.remote()
+        remote.crash()
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.eventually("devbox offline") {
+            if case .offline = h.fleet.reachability(of: devbox) { return true }
+            return false
+        }
+
+        // Listed, named, offline, never seen, nothing to act on.
+        let offline = try #require(h.fleet.groups.first { $0.host == devbox })
+        #expect(offline.reachability == .offline(lastSeenNs: nil))
+        #expect(offline.reachability.badge() == "Offline")
+        #expect(!offline.actionsEnabled)
+        #expect(!h.fleet.canAct(on: devbox))
+        #expect(h.fleet.submit(.setUpComputer(name: "api", networkMode: .limited), on: devbox) == .hostUnreachable(devbox))
+        #expect(remote.currentState.computers.isEmpty)
+
+        // This Mac is fully usable meanwhile.
+        #expect(h.fleet.canAct(on: .local))
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: .local, h.localEngine)
+        #expect(h.fleet.groups[0].computers.map(\.actionsEnabled) == [true])
+
+        // Contrast: devbox comes back, and its computers are live and actionable beside this Mac's.
+        remote.restart()
+        try await h.settle(devbox, remote, "devbox back")
+        #expect(h.fleet.reachability(of: devbox) == .live)
+        #expect(h.fleet.canAct(on: devbox))
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
+        let back = try #require(h.fleet.groups.first { $0.host == devbox })
+        #expect(back.computers.map(\.qualifiedName) == ["api.devbox"])
+        #expect(back.computers.map(\.actionsEnabled) == [true])
+        let seen = try #require(h.fleet.lastSeenNs[devbox])
+        #expect(try h.registry.load().first?.lastSeenNs == seen, "kept in hosts.json for ravine")
+
+        // Gone again after it was seen: still listed with the computers last seen, actions off,
+        // and when it was last seen.
+        remote.crash()
+        try await h.eventually("devbox offline again") {
+            if case .offline = h.fleet.reachability(of: devbox) { return true }
+            return false
+        }
+        let gone = try #require(h.fleet.groups.first { $0.host == devbox })
+        guard case .offline(let lastSeen?) = gone.reachability else {
+            Issue.record("no last seen: \(gone.reachability)")
+            await h.cleanUp()
+            return
+        }
+        #expect(lastSeen >= seen)
+        #expect(gone.reachability.badge().hasPrefix("Offline · last seen "))
+        #expect(gone.computers.map(\.qualifiedName) == ["api.devbox"])
+        #expect(gone.computers.map(\.actionsEnabled) == [false])
+        let remoteId = try #require(remote.currentState.computers.first?.id)
+        #expect(h.fleet.submit(.start(computer: remoteId), on: devbox) == .hostUnreachable(devbox))
+        #expect(h.fleet.canAct(on: .local))
+        await h.cleanUp()
+    }
+
+    @Test func theOfflineBadgeSaysWhenTheHostWasLastSeen() {
+        // 2026-12-10 14:32:05 UTC.
+        let ns: Int64 = 1_796_913_125 * 1_000_000_000
+        let utc = TimeZone(identifier: "UTC")!
+        #expect(HostReachability.offline(lastSeenNs: ns).badge(timeZone: utc) == "Offline · last seen 14:32")
+        #expect(HostReachability.offline(lastSeenNs: nil).badge() == "Offline")
+        #expect(HostReachability.live.badge() == "Live")
+        #expect(HostReachability.connecting.badge() == "Connecting")
+    }
+}

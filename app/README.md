@@ -293,6 +293,14 @@ LCU finds the app's controls by their accessibility identifiers:
 | `ravine.panel.newComputer.cancel` | The new computer panel's cancel button |
 | `ravine.panel.newComputer.create` | The new computer panel's create button |
 | `ravine.panel.newComputer.progress` | The new computer panel's base Linux image setup progress |
+| `ravine.panel.newComputer.hostPicker` | The new computer panel's host choice, shown once a remote host is added |
+| `ravine.panel.hosts` | The hosts panel (File, Hosts…): add and remove remote hosts |
+| `ravine.panel.hosts.nameField` | The new host's name field |
+| `ravine.panel.hosts.targetField` | The new host's SSH destination field |
+| `ravine.panel.hosts.add` | The button that adds the host |
+| `ravine.panel.hosts.growStore` | The button that copies `ssh -t <host> ravine store grow` |
+| `ravine.hosts.sidebar` | The list of hosts and their computers beside the stage, once a remote host is added |
+| `ravine.dock.secrets.rootDisclosure` | The line above a remote host's secrets saying its root can read them |
 | `ravine.panel.jumpTo` | The jump to panel |
 | `ravine.panel.jumpTo.field` | The jump to panel's search field |
 | `ravine.switcher.list` | The list of the computer switcher |

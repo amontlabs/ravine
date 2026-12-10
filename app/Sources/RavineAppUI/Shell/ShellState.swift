@@ -8,6 +8,8 @@ enum ShellPanel: Hashable, Sendable {
     case jumpTo
     /// Every extension the engine holds: inspect, import, install, disable, enable, remove.
     case extensions
+    /// The remote hosts the app follows: add, remove, and grow a host's store.
+    case hosts
 }
 
 /// What floats over the stage: nothing, the list of every computer, or one panel. One value
