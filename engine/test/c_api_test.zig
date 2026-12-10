@@ -34,6 +34,7 @@ const ravine = @import("ravine_client");
 const client_mod = @import("client");
 const h = @import("ravine_client_h");
 const support = @import("support");
+const ravine_bin = @import("ravine_bin");
 
 const api = engine.api;
 const sys = io.sys;
@@ -2290,7 +2291,7 @@ const exported = [_][]const u8{
     "ravine_extensions_inspect",       "ravine_extensions_import",            "ravine_extensions_install",      "ravine_extensions_enable",
     "ravine_extensions_disable",       "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",
     "ravine_computers_import",         "ravine_computers_setup_with_copy_in", "ravine_network_grant_service",   "ravine_network_revoke_service",
-    "ravine_network_add_service_rule", "ravine_ports_grant",                  "ravine_ports_revoke",
+    "ravine_network_add_service_rule", "ravine_ports_grant",                  "ravine_ports_revoke",            "ravine_client_open_ssh",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2315,7 +2316,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 75), exported.len);
+    try testing.expectEqual(@as(usize, 76), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2572,6 +2573,42 @@ fn everyFunction() !void {
         // App-managed-only stop is refused on this unmanaged engine, proving the call works
         // on both the main stack and a 512 KiB app thread stack without stopping the test engine.
         try expectCode(@backingInt(api.ErrorCode.not_allowed), lib("ravine_engine_stop")(a, false, true));
+    }
+
+    // The same engine through `ravine engine relay`, run by a stand-in for ssh that runs the
+    // command's words on this machine: the handle answers as the one on the socket does.
+    {
+        var ssh_dir = try support.TmpDir.make("c-ssh");
+        defer ssh_dir.remove();
+        var ssh_buf: sys.PathBuf = undefined;
+        var body: [sys.path_max + 64]u8 = undefined;
+        const fake = try io.remote.writeFakeSsh(ssh_dir.path(), "ssh", try std.fmt.bufPrint(&body, "[ \"$RAVINE_TARGET\" = down ] && exit 255\nshift\nexec '{s}' \"$@\"", .{ravine_bin.path}), &ssh_buf);
+        ravine.useSsh(fake);
+        defer ravine.useSsh(null);
+        var over_ssh: ravine.RavineClient = 0;
+        try expectOk(lib("ravine_client_open_ssh")(str("me@devbox"), str(data), &over_ssh));
+        const through = try takeText(ravine.ravine_engine_status(over_ssh, &out), &out);
+        defer gpa.free(through);
+        const direct = try takeText(ravine.ravine_engine_status(a, &out), &out);
+        defer gpa.free(direct);
+        try testing.expectEqualStrings(direct, through);
+        try expectOk(ravine.ravine_client_close(over_ssh));
+        // A host that does not answer is the engine not reached, and hands out no handle.
+        var none_open: ravine.RavineClient = 7;
+        try expectCode(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_client_open_ssh(str("down"), str(""), &none_open));
+        try testing.expectEqual(@as(ravine.RavineClient, 0), none_open);
+        // A target or a directory ssh or a shell would read as more than a word runs nothing.
+        for ([_][2][]const u8{
+            .{ "-oProxyCommand=evil", "" },
+            .{ "", "" },
+            .{ "host name", "" },
+            .{ "devbox", "relative" },
+            .{ "devbox", "/srv/ravine; id" },
+        }) |bad| {
+            try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh(str(bad[0]), str(bad[1]), &none_open));
+            try testing.expectEqual(@as(ravine.RavineClient, 0), none_open);
+        }
+        try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh(str("devbox"), str(""), null));
     }
 
     // computers

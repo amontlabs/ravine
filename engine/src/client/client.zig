@@ -11,6 +11,11 @@
 //! so it never holds a state the engine never had (`numbered-events`): it is the core's own
 //! follower, the one the simulator holds to that, fed from the socket. The root of the `client`
 //! module.
+//!
+//! The engine is on this machine, behind the socket of its data directory, or on another one the
+//! user reaches over ssh (`reaching-a-host`): then each connection is an ssh session that runs
+//! `ravine engine relay` there, one end of a socket pair as its standard input and output, and
+//! the same frames go over the other end. No port is opened and no socket file is forwarded.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -21,6 +26,8 @@ const core = engine.core;
 const input = core.input;
 const sys = io.sys;
 const socket = io.socket;
+const remote = io.remote;
+const host_words = io.hosts;
 
 pub const Projection = core.projection.Projection;
 
@@ -72,6 +79,66 @@ pub const Options = struct {
     io_timeout_ms: u32 = 30_000,
     /// The user the engine must run as; this client's own when null.
     expected_uid: ?sys.Uid = null,
+    /// The ssh that reaches an engine on another machine.
+    ssh_path: [:0]const u8 = remote.ssh_default,
+    /// How long that ssh may take to connect to the other machine, in seconds.
+    ssh_connect_timeout_s: u16 = 10,
+};
+
+/// Where an engine is.
+pub const Target = union(enum) {
+    /// On this machine: its data directory, whose socket the client connects to.
+    local: []const u8,
+    /// On another machine, reached by `ravine engine relay` run there over ssh.
+    ssh: Ssh,
+
+    pub const Ssh = struct {
+        /// What ssh is given to reach the machine: `host` or `user@host` (`io.hosts.validSshTarget`).
+        target: []const u8,
+        /// The engine's data directory there (`io.hosts.validRemoteData`); null for the default one.
+        remote_data: ?[]const u8 = null,
+    };
+};
+
+/// A target as a client holds it, past the texts it was opened with.
+const Route = union(enum) {
+    local: struct { buf: sys.PathBuf, len: usize },
+    ssh: struct {
+        target: [host_words.target_max]u8,
+        target_len: usize,
+        data: [host_words.remote_data_max]u8,
+        /// 0 for the default data directory of the other machine.
+        data_len: usize,
+    },
+
+    /// Holds `target`. A target or a data directory that ssh or the other machine's shell would
+    /// read as more than one word reaches no engine: `EngineUnreachable`, with nothing run.
+    fn init(self: *Route, target: Target) Error!void {
+        switch (target) {
+            .local => |data| {
+                self.* = .{ .local = .{ .buf = undefined, .len = 0 } };
+                self.local.len = (try dataSocketPath(&self.local.buf, data)).len;
+            },
+            .ssh => |s| {
+                if (!host_words.validSshTarget(s.target)) return error.EngineUnreachable;
+                self.* = .{ .ssh = .{ .target = undefined, .target_len = s.target.len, .data = undefined, .data_len = 0 } };
+                @memcpy(self.ssh.target[0..s.target.len], s.target);
+                if (s.remote_data) |d| {
+                    if (!host_words.validRemoteData(d)) return error.EngineUnreachable;
+                    @memcpy(self.ssh.data[0..d.len], d);
+                    self.ssh.data_len = d.len;
+                }
+            },
+        }
+    }
+
+    /// The engine's socket on this machine; empty for an engine on another.
+    fn path(self: *const Route) []const u8 {
+        return switch (self.*) {
+            .local => |*l| l.buf[0..l.len],
+            .ssh => "",
+        };
+    }
 };
 
 /// One connection to the engine, after its handshake.
@@ -82,15 +149,25 @@ const Conn = struct {
     last_event: api.EventSeq = @fromBackingInt(0),
     /// The nonce the engine's welcome gave: every message after it echoes it.
     nonce: [api.nonce_size]u8 = @splat(0),
-    /// Guards `fd` against `cancel` from another thread, and `cancelled`.
+    /// The ssh session the connection goes through, for an engine on another machine.
+    session: ?remote.Pid = null,
+    /// Guards `fd` and `session` against `cancel` from another thread, and `cancelled`.
     fd_mutex: sys.Mutex = .{},
     cancelled: bool = false,
 
+    /// Closes the connection. Its ssh session, if it has one, is ended and its exit taken, so
+    /// that none is left behind, running or as a zombie.
     fn close(c: *Conn) void {
-        c.fd_mutex.lock();
-        defer c.fd_mutex.unlock();
-        if (c.fd >= 0) sys.close(c.fd);
-        c.fd = -1;
+        const session = blk: {
+            c.fd_mutex.lock();
+            defer c.fd_mutex.unlock();
+            if (c.fd >= 0) sys.close(c.fd);
+            c.fd = -1;
+            const pid = c.session;
+            c.session = null;
+            break :blk pid;
+        };
+        if (session) |pid| remote.reap(pid);
     }
 
     fn isCancelled(c: *Conn) bool {
@@ -119,27 +196,57 @@ const Conn = struct {
         if (c.fd >= 0) _ = std.c.shutdown(c.fd, std.c.SHUT.RDWR);
     }
 
-    fn open(c: *Conn, path: []const u8, opts: Options) Error!void {
+    /// The words `ravine engine relay` is run with on the other machine.
+    fn relayCommand(buf: *[5][]const u8, data: []const u8) []const []const u8 {
+        buf[0..3].* = .{ "ravine", "engine", "relay" };
+        if (data.len == 0) return buf[0..3];
+        buf[3] = "--data";
+        buf[4] = data;
+        return buf[0..5];
+    }
+
+    fn open(c: *Conn, route: *const Route, opts: Options) Error!void {
         c.close();
         // A cancelled connection never reaches the engine again, not even to connect. A cancel
         // that comes during the connect is seen below, under the lock.
         if (c.isCancelled()) return error.EngineUnreachable;
-        const fd = socket.connect(path) catch |err| switch (err) {
-            error.SocketPathTooLong => return error.SocketPathTooLong,
-            error.EngineUnreachable => return error.EngineUnreachable,
+        var session: ?remote.Pid = null;
+        const fd = switch (route.*) {
+            .local => |*l| socket.connect(l.buf[0..l.len]) catch |err| switch (err) {
+                error.SocketPathTooLong => return error.SocketPathTooLong,
+                error.EngineUnreachable => return error.EngineUnreachable,
+            },
+            .ssh => |*s| blk: {
+                var words: [5][]const u8 = undefined;
+                const started = remote.spawn(opts.ssh_path, s.target[0..s.target_len], relayCommand(&words, s.data[0..s.data_len]), opts.ssh_connect_timeout_s) catch |err| switch (err) {
+                    error.BadWord, error.SpawnFailed => return error.EngineUnreachable,
+                };
+                session = started.pid;
+                break :blk started.fd;
+            },
         };
-        {
+        const taken = blk: {
             c.fd_mutex.lock();
             defer c.fd_mutex.unlock();
-            if (c.cancelled) {
-                sys.close(fd);
-                return error.EngineUnreachable;
-            }
+            if (c.cancelled) break :blk false;
             c.fd = fd;
+            c.session = session;
+            break :blk true;
+        };
+        if (!taken) {
+            sys.close(fd);
+            if (session) |pid| remote.reap(pid);
+            return error.EngineUnreachable;
         }
         errdefer c.close();
-        // The engine is checked, from the kernel, before one byte is sent to it.
-        if (!socket.peerIs(c.fd, opts.expected_uid orelse sys.geteuid())) return error.Unauthenticated;
+        switch (route.*) {
+            // The engine is checked, from the kernel, before one byte is sent to it.
+            .local => if (!socket.peerIs(c.fd, opts.expected_uid orelse sys.geteuid())) return error.Unauthenticated,
+            // The other end is this client's own ssh. Who the engine is, ssh settled: it signed
+            // in to the other machine with the user's key, and the relay there checks the engine
+            // it connects to as a client on that machine does.
+            .ssh => {},
+        }
         const timeout_ms = opts.io_timeout_ms;
         socket.setTimeouts(c.fd, timeout_ms);
         var hello: api.Hello = .{ .versions = .{}, .role = opts.role };
@@ -190,8 +297,7 @@ fn dataSocketPath(buf: *sys.PathBuf, data: []const u8) Error![]const u8 {
 pub const ReadClient = struct {
     gpa: std.mem.Allocator,
     opts: Options,
-    path_buf: sys.PathBuf,
-    path_len: usize,
+    route: Route,
     conn: Conn,
     /// The history the client opened on: the only one it ever reads in, and the one a `Client`'s
     /// sessions belong to. Set by `connect`, never changed.
@@ -202,9 +308,20 @@ pub const ReadClient = struct {
 
     /// Connects to the engine whose data is at `data`, and opens no session.
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*ReadClient {
+        return openAt(gpa, .{ .local = data }, opts);
+    }
+
+    /// Connects to the engine of another machine through `ravine engine relay` run there over
+    /// ssh, and opens no session.
+    pub fn connectSsh(gpa: std.mem.Allocator, ssh_target: []const u8, remote_data_dir: ?[]const u8, opts: Options) Error!*ReadClient {
+        return openAt(gpa, .{ .ssh = .{ .target = ssh_target, .remote_data = remote_data_dir } }, opts);
+    }
+
+    /// Connects to the engine at `target`, and opens no session.
+    pub fn openAt(gpa: std.mem.Allocator, target: Target, opts: Options) Error!*ReadClient {
         const self = try gpa.create(ReadClient);
         errdefer gpa.destroy(self);
-        try self.init(gpa, data, opts);
+        try self.init(gpa, target, opts);
         errdefer self.deinit();
         try self.connect();
         return self;
@@ -217,18 +334,18 @@ pub const ReadClient = struct {
     }
 
     /// Sets the client up and holds its connection's buffer, without connecting.
-    fn init(self: *ReadClient, gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!void {
+    fn init(self: *ReadClient, gpa: std.mem.Allocator, target: Target, opts: Options) Error!void {
         self.gpa = gpa;
         self.opts = opts;
         self.history_changed = false;
         self.pinned = @fromBackingInt(0);
-        self.path_len = (try dataSocketPath(&self.path_buf, data)).len;
+        try self.route.init(target);
         self.conn = .{ .buf = try gpa.create(socket.FrameBuf) };
     }
 
     /// Connects, and pins the client to the history the engine welcomes it with.
     fn connect(self: *ReadClient) Error!void {
-        try self.conn.open(self.path(), self.opts);
+        try self.conn.open(&self.route, self.opts);
         self.pinned = self.conn.history;
     }
 
@@ -244,8 +361,9 @@ pub const ReadClient = struct {
         self.conn.cancel();
     }
 
+    /// The engine's socket on this machine; empty for an engine reached over ssh.
     pub fn path(self: *const ReadClient) []const u8 {
-        return self.path_buf[0..self.path_len];
+        return self.route.path();
     }
 
     /// The history the client opened on: the only one it ever works in.
@@ -267,7 +385,7 @@ pub const ReadClient = struct {
     fn reconnect(self: *ReadClient) Error!void {
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
-            if (self.conn.open(self.path(), self.opts)) |_| break else |err| switch (err) {
+            if (self.conn.open(&self.route, self.opts)) |_| break else |err| switch (err) {
                 // A client cancelled by a close never connects again: it stops trying at once.
                 error.EngineUnreachable => if (attempt >= self.opts.retries or self.conn.isCancelled()) return error.EngineUnreachable,
                 error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
@@ -388,9 +506,23 @@ pub const Client = struct {
 
     /// Connects to the engine whose data is at `data`, and opens a session.
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Client {
+        return openAt(gpa, .{ .local = data }, opts);
+    }
+
+    /// Connects to the engine of another machine, and opens a session: ssh runs `ravine engine
+    /// relay` on `ssh_target`, for the data directory `remote_data_dir` or the default one
+    /// there, and the protocol goes through it as it does on the engine's own socket. Every
+    /// connection the client makes again is a session of its own, and each is ended, its exit
+    /// taken, when it drops and when the client is closed.
+    pub fn connectSsh(gpa: std.mem.Allocator, ssh_target: []const u8, remote_data_dir: ?[]const u8, opts: Options) Error!*Client {
+        return openAt(gpa, .{ .ssh = .{ .target = ssh_target, .remote_data = remote_data_dir } }, opts);
+    }
+
+    /// Connects to the engine at `target`, and opens a session.
+    pub fn openAt(gpa: std.mem.Allocator, target: Target, opts: Options) Error!*Client {
         const self = try gpa.create(Client);
         errdefer gpa.destroy(self);
-        try self.reads.init(gpa, data, opts);
+        try self.reads.init(gpa, target, opts);
         errdefer self.reads.deinit();
         self.scratch = try gpa.create([api.body_size_max]u8);
         errdefer gpa.destroy(self.scratch);
@@ -1285,8 +1417,7 @@ pub const Update = union(enum) {
 pub const Follower = struct {
     gpa: std.mem.Allocator,
     opts: Options,
-    path_buf: sys.PathBuf,
-    path_len: usize,
+    route: Route,
     conn: Conn,
     /// The state shown, and the events of an input not yet whole. It holds at most the events
     /// of one input: one that never ends is refused.
@@ -1303,7 +1434,12 @@ pub const Follower = struct {
     pub const applied_max = 4 * per_message_max;
 
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Follower {
-        const self = try create(gpa, data, opts);
+        return openAt(gpa, .{ .local = data }, opts);
+    }
+
+    /// Follows the engine at `target`.
+    pub fn openAt(gpa: std.mem.Allocator, target: Target, opts: Options) Error!*Follower {
+        const self = try createAt(gpa, target, opts);
         errdefer self.close();
         try self.connect();
         return self;
@@ -1312,19 +1448,23 @@ pub const Follower = struct {
     /// A follower that has not connected yet. `cancel` reaches it from here on: a cancel before
     /// or during `connect` ends it at once.
     pub fn create(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Follower {
+        return createAt(gpa, .{ .local = data }, opts);
+    }
+
+    /// As `create`, for the engine at `target`.
+    pub fn createAt(gpa: std.mem.Allocator, target: Target, opts: Options) Error!*Follower {
         const self = try gpa.create(Follower);
         errdefer gpa.destroy(self);
         self.* = .{
             .gpa = gpa,
             .opts = opts,
-            .path_buf = undefined,
-            .path_len = 0,
+            .route = undefined,
             .conn = .{ .buf = try gpa.create(socket.FrameBuf) },
             .following = undefined,
             .events = undefined,
         };
         errdefer gpa.destroy(self.conn.buf);
-        self.path_len = (try dataSocketPath(&self.path_buf, data)).len;
+        try self.route.init(target);
         self.following = try gpa.create(core.projection.Follower);
         errdefer gpa.destroy(self.following);
         self.events = try gpa.create(api.Events);
@@ -1335,7 +1475,7 @@ pub const Follower = struct {
 
     /// Connects, reads the whole state, and follows from its number.
     pub fn connect(self: *Follower) Error!void {
-        try self.conn.open(self.path(), self.opts);
+        try self.conn.open(&self.route, self.opts);
         errdefer self.conn.close();
         try self.resync();
     }
@@ -1362,10 +1502,6 @@ pub const Follower = struct {
     /// The state the follower shows: the engine's, at one event number.
     pub fn view(self: *const Follower) *const Projection {
         return self.following.view();
-    }
-
-    fn path(self: *const Follower) []const u8 {
-        return self.path_buf[0..self.path_len];
     }
 
     /// Takes the whole state again, then follows from its number. A failure drops the
@@ -1396,7 +1532,7 @@ pub const Follower = struct {
     pub fn poll(self: *Follower, timeout_ms: u31) Error!Update {
         self.applied.clearRetainingCapacity();
         if (self.conn.fd < 0) {
-            try self.conn.open(self.path(), self.opts);
+            try self.conn.open(&self.route, self.opts);
             try self.resync();
             return .resynced;
         }
@@ -2803,4 +2939,72 @@ test "a cancelled client never connects again" {
     // Long enough for the engine to accept a connection the client made.
     sys.sleepMs(100);
     try testing.expectEqual(before, fake.countsNow().accepted);
+}
+
+/// A private directory for the stand-in ssh of a test.
+fn sshTestDir(buf: *sys.PathBuf) ![:0]const u8 {
+    var rnd: [4]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const dir = try sys.pathZ(buf, "{s}/ravine-client-ssh-{x}", .{ testTmpBase(), std.mem.readInt(u32, &rnd, .little) });
+    try sys.mkdirPrivate(dir);
+    return dir;
+}
+
+/// What the system answers when asked for a child of this process that ended: `CHILD` when it
+/// has none left, running or waiting for its exit to be taken.
+fn askForChild() std.c.E {
+    var status: c_int = 0;
+    return std.c.errno(std.c.waitpid(-1, &status, std.c.W.NOHANG));
+}
+
+test "a host that does not answer over ssh is an engine that is not reached, and no ssh is left behind" {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sshTestDir(&dir_buf);
+    var ssh_buf: sys.PathBuf = undefined;
+    // What ssh does for a host it cannot reach: it ends with 255 and carries nothing.
+    const down = try remote.writeFakeSsh(dir, "ssh", "exit 255", &ssh_buf);
+    defer {
+        _ = std.c.unlink(down.ptr);
+        _ = std.c.rmdir(dir.ptr);
+    }
+    const opts: Options = .{ .retries = 0, .io_timeout_ms = 5000, .ssh_path = down };
+    try testing.expectError(error.EngineUnreachable, Client.connectSsh(testing.allocator, "me@devbox", null, opts));
+    try testing.expectError(error.EngineUnreachable, ReadClient.connectSsh(testing.allocator, "me@devbox", "/srv/ravine", opts));
+    try testing.expectError(error.EngineUnreachable, Follower.openAt(testing.allocator, .{ .ssh = .{ .target = "me@devbox" } }, opts));
+    // Each session's exit was taken when its connection closed.
+    try testing.expectEqual(std.c.E.CHILD, askForChild());
+}
+
+test "a target or a data directory ssh or a shell would read as more than a word runs no ssh" {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sshTestDir(&dir_buf);
+    var ran_buf: sys.PathBuf = undefined;
+    const ran = try sys.pathZ(&ran_buf, "{s}/ran", .{dir});
+    var body: [sys.path_max + 32]u8 = undefined;
+    var ssh_buf: sys.PathBuf = undefined;
+    const marks = try remote.writeFakeSsh(dir, "ssh", try std.fmt.bufPrint(&body, "touch '{s}'\nexit 255", .{ran}), &ssh_buf);
+    defer {
+        _ = std.c.unlink(ran.ptr);
+        _ = std.c.unlink(marks.ptr);
+        _ = std.c.rmdir(dir.ptr);
+    }
+    const opts: Options = .{ .retries = 0, .io_timeout_ms = 5000, .ssh_path = marks };
+    const hostile = [_]Target.Ssh{
+        .{ .target = "-oProxyCommand=touch /tmp/owned" },
+        .{ .target = "devbox; id" },
+        .{ .target = "" },
+        .{ .target = "devbox", .remote_data = "/srv/ravine; id" },
+        .{ .target = "devbox", .remote_data = "$(id)" },
+        .{ .target = "devbox", .remote_data = "--help" },
+    };
+    for (hostile) |t| {
+        try testing.expectError(error.EngineUnreachable, Client.connectSsh(testing.allocator, t.target, t.remote_data, opts));
+        try testing.expectError(error.EngineUnreachable, ReadClient.openAt(testing.allocator, .{ .ssh = t }, opts));
+        try testing.expectError(error.EngineUnreachable, Follower.createAt(testing.allocator, .{ .ssh = t }, opts));
+    }
+    try testing.expectError(error.NotFound, sys.stat(ran));
+    // The stand-in itself runs when the words are ones a session takes: the test tells the two apart.
+    try testing.expectError(error.EngineUnreachable, Client.connectSsh(testing.allocator, "devbox", "/srv/ravine", opts));
+    _ = try sys.stat(ran);
+    try testing.expectEqual(std.c.E.CHILD, askForChild());
 }

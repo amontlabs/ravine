@@ -31,7 +31,7 @@ const Mod = struct {
 const modules = [_]Mod{
     // The core and the protocol: no libc, no system.
     .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false },
-    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false },
+    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false, .step = "test-io", .about = "The reach outside the process: system calls, the socket and its frames, JSON, the hosts a client reaches and the ssh session to one" },
     // How a Mac reaches a computer over SSH: the managed entries, the include line, and the check `ravine proxy` makes.
     .{ .name = "ssh", .root = "src/ssh/ssh.zig", .imports = &.{"io"}, .tiny = false, .step = "test-ssh", .about = "SSH access: the entries file, the include line, the proxy's check of ssh -G, descriptor passing and the relay" },
     // The sign-in's helper side (`sign-in-from-a-computer`): link reading, the one-shot callback port on the Mac, the opener and the guest's `BROWSER` command. It reaches the system and imports no other module.
@@ -57,7 +57,7 @@ const modules = [_]Mod{
     // helper's adapters read the model hosts from it; it never touches the core's limits.
     .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{ "decoders", "panels" }, .tiny = false, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest and its reading maps and panels, imports that change nothing, refusals, limits, the manifest parity corpus and the manifest's fuzz target" },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts", "extensions", "panels" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
-    .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
+    .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" }, .step = "test-client", .about = "The client: sessions, reads and followers pinned to a history, on the engine's socket or through an ssh relay" },
     .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
     // `ravine`, the command, on the client.
@@ -87,7 +87,7 @@ const modules = [_]Mod{
     .{ .name = "test_auth", .root = "test/auth_hostile.zig", .imports = &suite_imports, .header = true, .step = "test-auth", .about = "Every call is authenticated: hostile peers, frames and secrets" },
     .{ .name = "test_record_version", .root = "test/record_version_test.zig", .imports = &suite_imports, .header = true, .step = "test-record-version", .about = "Old records stay readable" },
     .{ .name = "test_record_reads", .root = "test/record_reads_test.zig", .imports = &suite_imports, .step = "test-record-reads", .about = "Reads of a record, its checkpoints and receipts, against a reading of the whole record" },
-    .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .step = "test-c-api", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
+    .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .ravine_bin = true, .step = "test-c-api", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
     .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
     .{ .name = "test_oom", .root = "test/oom_test.zig", .imports = &suite_imports, .step = "test-oom", .about = "Every allocation of every entry point that allocates, failed" },
     .{ .name = "test_server_oom", .root = "test/server_oom_test.zig", .imports = &suite_imports, .step = "test-server-oom", .about = "The server on its socket: every allocation of every step it takes, failed" },

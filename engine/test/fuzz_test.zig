@@ -1391,9 +1391,41 @@ fn checkCommandLine(comptime parseFn: fn ([]const []const u8) command.parse.Requ
                 if (chosen != null and std.mem.eql(u8, chosen.?, n.word) and !needed_given) return error.NeedsMissing;
             }
         },
-        .version, .llms, .schema, .ssh_install => {},
-        // `ravine proxy`: the id is a computer's, never zero.
-        .proxy => |p| if (p.computer == 0) return error.RequiredMissing,
+        .version, .llms, .schema, .ssh_install, .relay, .host => {},
+        // `ravine proxy`: the id is a computer's, never zero, and its host one a host is
+        // registered under, which ssh reads as one word.
+        .proxy => |p| {
+            if (p.computer == 0) return error.RequiredMissing;
+            if (p.host) |host| if (!io.hosts.validName(host)) return error.HostMisnamed;
+        },
+        .proxy_vm => |computer| if (computer == 0) return error.RequiredMissing,
+        // `ravine store`: a size a store has, on this machine or a host by its name.
+        .store => |st| {
+            switch (st.what) {
+                .status => {},
+                .grow => |gib| if (gib == 0 or gib > command.parse.store_gib_max) return error.SizeMisread,
+            }
+            if (st.host) |host| if (!io.hosts.validName(host)) return error.HostMisnamed;
+        },
+    }
+    // The host an action is carried out on is `local`, this machine, or a name a host is
+    // registered under: never a word ssh or a shell would read as more than a name.
+    if (req.host) |host| {
+        if (!std.mem.eql(u8, host, io.hosts.local_name) and !io.hosts.validName(host)) return error.HostMisnamed;
+        switch (req.what) {
+            .run => {},
+            else => return error.HostWithoutAction,
+        }
+    }
+    // A computer named, not numbered, is named as the engine names computers.
+    switch (req.what) {
+        .run => |p| for (command.table.specOf(p.action).params, 0..) |_, i| {
+            for (p.slots[i].values[0..p.slots[i].len]) |given| switch (given) {
+                .name => |name| if (!engine.core.input.validComputerName(name)) return error.NameMisread,
+                else => {},
+            };
+        },
+        else => {},
     }
 }
 

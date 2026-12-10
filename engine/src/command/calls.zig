@@ -9,6 +9,12 @@
 //! page's cursor `after` starts at null. A field and its parameter that do not agree, or a
 //! parameter that fills no field, does not compile. The actions whose call is more than its
 //! parameters are written by hand.
+//!
+//! The engine is this machine's, or the one of a registered host the command line names
+//! (`multi-host-fleet`): then every connection goes through `ravine engine relay` run there
+//! over ssh, and the action is carried out there as it would be here. A computer named, not
+//! numbered, is looked up in the list of the engine the action goes to. `computers list` with
+//! no host named reads every engine, this machine's and each host's.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -23,6 +29,7 @@ const failure = @import("failure.zig");
 
 const api = engine.api;
 const sys = io.sys;
+const fleet = io.hosts;
 const Action = table.Action;
 const Param = table.Param;
 const Parsed = parse.Parsed;
@@ -42,6 +49,12 @@ pub const World = struct {
     darwin: bool = sys.is_darwin,
     /// Where `--value-stdin` reads, and where a secret's value is typed.
     stdin: sys.Fd = 0,
+    /// Standard output as a descriptor, for the commands that carry a connection on it and
+    /// print nothing: `engine relay`, `proxy-vm` and `proxy`.
+    stdout: sys.Fd = 1,
+    /// The program that shows and grows this machine's store, for `ravine store`; null for
+    /// `ravine-store` beside this program.
+    store_helper: ?[:0]const u8 = null,
     /// The current directory, which a relative `--dest-path` is taken from.
     cwd: ?[]const u8 = null,
     /// Set when the process is asked to stop: `engine follow` ends at its next look.
@@ -66,23 +79,39 @@ const RunError = client_mod.Error || Writer.Error || error{ Interrupted, Quit };
 /// a client with a session for a mutating call.
 const Session = struct {
     world: *const World,
+    /// This machine's data directory, which holds the list of hosts.
     data: []const u8,
+    /// Where the engine the action goes to is.
+    target: client_mod.Target,
+    /// The registered host that engine is on; null for this machine's.
+    host: ?[]const u8 = null,
+    /// Whether the command line named no host at all: `computers list` then reads every one.
+    every_host: bool = false,
     json: bool,
     reader: ?*ReadClient = null,
     caller: ?*Client = null,
 
+    /// How the session's clients connect.
+    fn options(self: *const Session) client_mod.Options {
+        return optionsFor(self.world, self.host != null);
+    }
+
     fn reads(self: *Session) client_mod.Error!*ReadClient {
         if (self.reader) |r| return r;
-        const r = try ReadClient.open(self.world.gpa, self.data, self.world.client);
+        const r = try ReadClient.openAt(self.world.gpa, self.target, self.options());
         self.reader = r;
         return r;
     }
 
     fn calls(self: *Session) client_mod.Error!*Client {
         if (self.caller) |c| return c;
-        const c = try Client.open(self.world.gpa, self.data, self.world.client);
+        const c = try Client.openAt(self.world.gpa, self.target, self.options());
         self.caller = c;
         return c;
+    }
+
+    fn follows(self: *const Session) client_mod.Error!*Follower {
+        return Follower.openAt(self.world.gpa, self.target, self.options());
     }
 
     fn deinit(self: *Session) void {
@@ -91,22 +120,106 @@ const Session = struct {
     }
 };
 
-/// Carries out the action `parsed` asks for on the engine whose data is at `data`. Null when it
-/// was done; else the failure, which the caller reports.
-pub fn run(world: *const World, data: []const u8, parsed: *const Parsed, json: bool) error{ OutOfMemory, Interrupted, Quit }!?Failure {
-    var s: Session = .{ .world = world, .data = data, .json = json };
+/// How many times a connection to another machine is made again after it drops: each try is an
+/// ssh session, which takes as long as the machine takes to answer or not to.
+const remote_retries = 2;
+
+/// How a client of this run connects: as the world says, and for an engine of another machine
+/// with fewer tries.
+pub fn optionsFor(world: *const World, remote: bool) client_mod.Options {
+    var opts = world.client;
+    if (remote) opts.retries = @min(opts.retries, remote_retries);
+    return opts;
+}
+
+/// The list of hosts of the data directory `data`, or the failure that it does not read.
+pub fn loadHosts(gpa: std.mem.Allocator, data: []const u8) error{OutOfMemory}!union(enum) { ok: fleet.Registry, failed: Failure } {
+    const reg = fleet.Registry.load(gpa, data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Damaged, error.ReadFailed, error.NameTooLong => return .{ .failed = .hosts_unreadable },
+    };
+    return .{ .ok = reg };
+}
+
+/// Where the engine of the registered host `h` is.
+pub fn targetOf(h: *const fleet.Host) client_mod.Target {
+    return .{ .ssh = .{ .target = h.ssh_target, .remote_data = h.remote_data_dir } };
+}
+
+/// Carries out the action `parsed` asks for: on the engine whose data is at `data`, when `host`
+/// is null or `local`, or on the engine of the registered host `host`, which the list of hosts
+/// in `data` says how to reach. Null when it was done; else the failure, which the caller
+/// reports.
+pub fn run(world: *const World, data: []const u8, host: ?[]const u8, parsed: *const Parsed, json: bool) error{ OutOfMemory, Interrupted, Quit }!?Failure {
+    var registry: ?fleet.Registry = null;
+    defer if (registry) |*r| r.deinit();
+    var s: Session = .{ .world = world, .data = data, .target = .{ .local = data }, .json = json, .every_host = host == null };
     defer s.deinit();
-    return act(&s, parsed) catch |err| switch (err) {
+    const remote_host: ?[]const u8 = if (host) |name| (if (std.mem.eql(u8, name, fleet.local_name)) null else name) else null;
+    if (remote_host) |name| {
+        registry = switch (try loadHosts(world.gpa, data)) {
+            .ok => |reg| reg,
+            .failed => |f| return f,
+        };
+        const h = registry.?.find(name) orelse return .unknown_host;
+        s.target = targetOf(h);
+        s.host = h.name;
+    }
+    // The names the command line gave are put in their ids here: its own copy.
+    var resolved = parsed.*;
+    return actNamed(&s, &resolved) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Interrupted => return error.Interrupted,
         error.Quit => return error.Quit,
         error.WriteFailed => return .output_failed,
-        error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return failure.fromClient(e),
+        // No engine answered: this machine's, or the host's, which is said by its own name.
+        error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return if (s.host == null) failure.fromClient(e) else fromHost(e),
     };
+}
+
+fn actNamed(s: *Session, p: *Parsed) RunError!?Failure {
+    if (try resolveNames(s, p)) |failed| return failed;
+    return act(s, p);
+}
+
+/// Puts each computer the command line named in its id: the one computer of that name in the
+/// list of the engine the action goes to, which gives no two computers one name. None of that
+/// name is `unknown_computer`, as an id no computer has.
+fn resolveNames(s: *Session, p: *Parsed) RunError!?Failure {
+    var rows_reply: ?*api.ReadReply = null;
+    defer if (rows_reply) |r| s.world.gpa.destroy(r);
+    for (0..table.specOf(p.action).params.len) |i| {
+        const slot = &p.slots[i];
+        if (slot.len == 0) continue;
+        const name = switch (slot.values[0]) {
+            .name => |n| n,
+            .text, .number, .time, .word, .on => continue,
+        };
+        if (rows_reply == null) {
+            const rc = try s.reads();
+            rows_reply = try rc.readReply(&.{ .computers = .list });
+        }
+        const list = switch (client_mod.replyAs(.computers_list, rows_reply.?)) {
+            .answer => |v| v,
+            .refused => |code| return .{ .refused = code },
+            .other => return error.ProtocolViolation,
+        };
+        var found: ?api.ComputerId = null;
+        for (list.rows.constSlice()) |*row| {
+            if (!std.mem.eql(u8, row.name.slice(), name)) continue;
+            // An engine holds no two computers of one name.
+            if (found != null) return error.ProtocolViolation;
+            found = row.id;
+        }
+        const id = found orelse return .{ .refused = .unknown_computer };
+        slot.values[0] = .{ .number = @backingInt(id) };
+    }
+    return null;
 }
 
 fn act(s: *Session, p: *const Parsed) RunError!?Failure {
     return switch (p.action) {
+        .computers_list => computersList(s),
         .engine_snapshot => snapshot(s),
         .engine_follow => follow(s, p),
         .engine_stop => stopEngine(s, p),
@@ -134,7 +247,6 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .ports_grant => portsGrant(s, p),
         .ports_revoke => portsRevoke(s, p),
         inline .engine_status,
-        .computers_list,
         .computers_get,
         .computers_start,
         .computers_stop,
@@ -390,6 +502,111 @@ fn showOne(s: *Session, comptime action: Action, v: *const table.Line(action)) R
     const T = table.Line(action);
     if (s.json) return jsonl.line(s.world.out, T, v);
     try text.writeFields(s.world.gpa, s.world.out, T, v);
+}
+
+/// `computers list`: the computers of the engine the command line names, or with no host named
+/// those of every engine, this machine's and each registered host's, each line with its host. A
+/// host that does not answer is said by name on standard error, and takes nothing from the
+/// others: its computers are neither listed nor counted as none.
+fn computersList(s: *Session) RunError!?Failure {
+    const world = s.world;
+    var t: text.Table(table.ComputerLine) = .init(world.gpa);
+    defer t.deinit();
+    // With no host named, the list of hosts is read before anything is printed: one that does
+    // not read is the command's failure, not a list of no hosts.
+    var registry: ?fleet.Registry = null;
+    defer if (registry) |*reg| reg.deinit();
+    if (s.every_host) {
+        registry = switch (try loadHosts(world.gpa, s.data)) {
+            .ok => |reg| reg,
+            .failed => |f| return f,
+        };
+    }
+    // The engine the command line names; for none named, this machine's first, and a failure
+    // of it is the command's, as it always was.
+    if (try listComputers(s, &t, s.host orelse fleet.local_name, try s.reads())) |refused| return .{ .refused = refused };
+    var unreachable_hosts: usize = 0;
+    if (registry) |*reg| {
+        for (reg.hosts.items) |*h| {
+            const rc = ReadClient.openAt(world.gpa, targetOf(h), optionsFor(world, true)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| {
+                    unreachable_hosts += 1;
+                    try hostNotListed(s, h.name, fromHost(e));
+                    continue;
+                },
+            };
+            defer rc.close();
+            const refused = listComputers(s, &t, h.name, rc) catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed, error.Interrupted, error.Quit => |e| return e,
+                error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| {
+                    unreachable_hosts += 1;
+                    try hostNotListed(s, h.name, fromHost(e));
+                    continue;
+                },
+            };
+            if (refused) |code| {
+                unreachable_hosts += 1;
+                try hostNotListed(s, h.name, .{ .refused = code });
+            }
+        }
+    }
+    if (!s.json) {
+        // With a host that did not answer, no row is not the same as no computer.
+        const empty = if (unreachable_hosts == 0) table.specOf(.computers_list).empty else "No computer is listed: a host did not answer.";
+        try t.print(world.out, empty);
+    }
+    return null;
+}
+
+/// Reads the computers of the engine `rc` reaches, the host `host`'s, and prints each or adds it
+/// to `t`. The engine's refusal, if it refuses.
+fn listComputers(s: *Session, t: *text.Table(table.ComputerLine), host: []const u8, rc: *ReadClient) RunError!?api.ErrorCode {
+    const r = try rc.readReply(&.{ .computers = .list });
+    defer s.world.gpa.destroy(r);
+    const list = switch (client_mod.replyAs(.computers_list, r)) {
+        .answer => |v| v,
+        .refused => |code| return code,
+        .other => return error.ProtocolViolation,
+    };
+    for (list.rows.constSlice()) |*row| {
+        var alias_buf: AliasBuf = undefined;
+        const line: table.ComputerLine = .of(host, aliasFrom(&alias_buf, row.ssh_alias.slice(), host), row);
+        if (s.json) try jsonl.line(s.world.out, table.ComputerLine, &line) else try t.add(&line);
+    }
+    return null;
+}
+
+/// The failure of a client of a registered host's engine: an engine not reached there is the
+/// host not answering, said by its own name.
+fn fromHost(err: client_mod.Error) Failure {
+    return switch (err) {
+        error.EngineUnreachable => .host_unreachable,
+        error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged, error.OutOfMemory => failure.fromClient(err),
+    };
+}
+
+const AliasBuf = [api.SshAlias.capacity + 1 + fleet.name_max]u8;
+
+/// What ssh is given from this machine to reach a computer its engine names `alias`: the alias
+/// itself for a computer of this machine, and `alias.host` for one of the registered host
+/// `host`, as this machine's entries name it. A computer with no alias there has none here.
+fn aliasFrom(buf: *AliasBuf, alias: []const u8, host: []const u8) []const u8 {
+    if (alias.len == 0 or std.mem.eql(u8, host, fleet.local_name)) return alias;
+    return std.fmt.bufPrint(buf, "{s}.{s}", .{ alias, host }) catch |err| switch (err) {
+        // The buffer holds the longest alias and the longest host's name.
+        error.NoSpaceLeft => alias,
+    };
+}
+
+/// Says on standard error that the host `host` did not answer, and why: its computers are not
+/// in the list.
+fn hostNotListed(s: *Session, host: []const u8, why: Failure) RunError!void {
+    const reason = failure.about(why);
+    if (!s.json) return s.world.err.print("ravine: host {s} did not answer, and its computers are not listed: {s}\n", .{ host, reason });
+    const message = try std.fmt.allocPrint(s.world.gpa, "Host {s} did not answer, and its computers are not listed: {s}", .{ host, reason });
+    defer s.world.gpa.free(message);
+    try jsonl.hostWarningLine(s.world.err, "host_unreachable", host, message);
 }
 
 /// A read answered with one list, printed a row at a time.
@@ -1117,6 +1334,8 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
     const format = p.choice(.receipts_export, "format", api.ExportFormat);
     var path_buf: sys.PathBuf = undefined;
     const dest: ?api.Path = if (p.optText(.receipts_export, "dest_path")) |given| blk: {
+        // The engine writes the path on the machine it runs on.
+        if (s.host != null) return .path_on_another_host;
         const problem: parse.Problem = switch (destPath(&path_buf, s.world.cwd, given)) {
             .ok => |path| if (api.Path.init(path)) |taken| break :blk taken else |err| switch (err) {
                 error.TooLong => .path_too_long,
@@ -1376,6 +1595,8 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
         const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = null } } };
         return mutate(s, .computers_setup, &c);
     };
+    // The path is one of the machine the engine runs on.
+    if (s.host != null) return .path_on_another_host;
     const spec = switch (importSpec(s, .computers_setup, p, given)) {
         .spec => |x| x,
         .failure => |f| return f,
@@ -1387,6 +1608,8 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
 /// `computers import`: the copy into a running computer, waited for.
 fn computersImport(s: *Session, p: *const Parsed) RunError!?Failure {
     const computer: api.ComputerId = @fromBackingInt(p.number(.computers_import, "computer"));
+    // The path is one of the machine the engine runs on.
+    if (s.host != null) return .path_on_another_host;
     const spec = switch (importSpec(s, .computers_import, p, p.text(.computers_import, "path"))) {
         .spec => |x| x,
         .failure => |f| return f,
@@ -1403,7 +1626,7 @@ fn importAndWait(s: *Session, comptime action: Action, c: *const api.MutationCal
     const cl = try s.calls();
     if (cl.refusedBeforeSending(c)) |code| return notTaken(action, code);
     // Opened before the call, so no event of the copy comes before it.
-    const f = try Follower.open(world.gpa, s.data, world.client);
+    const f = try s.follows();
     defer f.close();
     const reply = try cl.call(c);
     // An import is waited for by its operation: a line of another import of the same computer,
@@ -1511,7 +1734,6 @@ const in_force_ms: u64 = 30_000;
 /// engine would refuse: it is sent alone, and refused by its name. What the secret's hosts still
 /// need is said on standard error, as one JSON line each with `--json`.
 fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
-    const world = s.world;
     const secret: api.SecretId = @fromBackingInt(p.number(.secrets_attach, "secret"));
     const computer: api.ComputerId = @fromBackingInt(p.number(.secrets_attach, "computer"));
     const env_var = api.EnvVar.init(p.text(.secrets_attach, "env_var")) catch |err| switch (err) {
@@ -1519,7 +1741,7 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     const attach: api.MutationCall = .{ .secrets = .{ .attach = .{ .secret = secret, .computer = computer, .env_var = env_var } } };
     if ((try s.calls()).refusedBeforeSending(&attach)) |code| return notTaken(.secrets_attach, code);
-    const f = try Follower.open(world.gpa, s.data, world.client);
+    const f = try s.follows();
     defer f.close();
     const allow = p.isOn(.secrets_attach, "allow");
     const read = p.isOn(.secrets_attach, "read");
@@ -1704,7 +1926,7 @@ fn follow(s: *Session, p: *const Parsed) RunError!?Failure {
         error.ClockFailed => return .clock_failed,
     };
     const limit_ns: ?u64 = if (p.optNumber(.engine_follow, "timeout_ms")) |ms| ms * std.time.ns_per_ms else null;
-    const f = try Follower.open(world.gpa, s.data, world.client);
+    const f = try s.follows();
     defer f.close();
     if (world.following) |flag| flag.store(true, .release);
     defer if (world.following) |flag| flag.store(false, .release);
@@ -1826,6 +2048,8 @@ test "every read the command prints whole is answered by the reply named as its 
                 // ports, whose three lists the command prints one after the other.
                 .extensions_list => {},
                 .ports_list => try testing.expect(client_mod.PageOf(replyOf(action)) == api.PortList),
+                // The computers, whose rows the command prints each with its host.
+                .computers_list => try testing.expect(client_mod.PageOf(replyOf(action)) == api.ComputerList),
                 inline else => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == table.Line(action)),
             },
             .accepted, .imported, .record, .follow, .export_text, .panel_list, .panel => {},
@@ -1878,8 +2102,20 @@ fn ruleOfLine(args: []const []const u8) !api.Rule {
     const req = parse.parse(args);
     return switch (req.what) {
         .run => |*p| try ruleOf(p),
-        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install => error.TestUnexpectedResult,
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => error.TestUnexpectedResult,
     };
+}
+
+test "a computer of this machine is reached by its alias, and one of a host by alias.host" {
+    var buf: AliasBuf = undefined;
+    try testing.expectEqualStrings("api", aliasFrom(&buf, "api", fleet.local_name));
+    try testing.expectEqualStrings("api.devbox", aliasFrom(&buf, "api", "devbox"));
+    try testing.expectEqualStrings("", aliasFrom(&buf, "", "devbox"));
+    // The longest alias and the longest host's name fit, whole.
+    const long_alias: [api.SshAlias.capacity]u8 = @splat('a');
+    const long_host: [fleet.name_max]u8 = @splat('h');
+    const longest = aliasFrom(&buf, &long_alias, &long_host);
+    try testing.expectEqual(@as(usize, buf.len), longest.len);
 }
 
 test "a rule on a service names its port, and its field with one kind of match and each value" {

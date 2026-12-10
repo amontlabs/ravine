@@ -12,6 +12,11 @@
 //!    its standard input and output and the connection until either side ends.
 //!
 //! It keeps no state: one check for each connection.
+//!
+//! For a computer of another machine the user registered (`main-on-several-devices`), step 2 is
+//! an ssh session to that machine, which runs `ravine proxy-vm <computer>` there (`RemoteHop`).
+//! The order holds: the check is made here, on this Mac, of the ssh that started the proxy, and
+//! a connection it refuses starts no session, so nothing of it ever reaches the other machine.
 
 const std = @import("std");
 const io = @import("io");
@@ -25,6 +30,7 @@ const testconf = @import("testconf.zig");
 const c = std.c;
 const sys = io.sys;
 const socket = io.socket;
+const remote = io.remote;
 const Writer = std.Io.Writer;
 
 pub const Fd = sys.Fd;
@@ -54,6 +60,8 @@ pub const Failure = union(enum) {
     refused: Held,
     /// No helper answers for the computer.
     unreachable_computer,
+    /// The session to the machine the computer is on could not be started.
+    unreachable_host,
     /// The helper answered with no connection.
     refused_by_helper,
     /// The connection could not be handed to ssh.
@@ -107,6 +115,7 @@ pub fn describe(w: *Writer, f: Failure) Writer.Error!void {
             try guard.describe(w, h.refusal());
         },
         .unreachable_computer => try w.writeAll("no computer answers: it is not running, or its helper is gone."),
+        .unreachable_host => try w.writeAll("the ssh session to the host the computer is on could not be started."),
         .refused_by_helper => try w.writeAll("the computer's helper gave no connection to its SSH server."),
         .handoff_failed => try w.writeAll("the connection could not be handed to ssh."),
         .relay_failed => try w.writeAll("the connection to the computer broke."),
@@ -236,6 +245,12 @@ pub fn serve(gpa: std.mem.Allocator, parent: Parent, computer: u64, reach: Reach
         error.Refused => return .refused_by_helper,
     };
     defer sys.close(conn);
+    return handOver(facts, conn, streams);
+}
+
+/// Gives ssh the connection `conn`: passed as a descriptor when ssh asked for that, else relayed
+/// to its end.
+fn handOver(facts: guard.Facts, conn: Fd, streams: Streams) ?Failure {
     if (facts.fdpass) {
         fdpass.send(streams.stdout, conn) catch |err| switch (err) {
             error.Failed, error.NoDescriptor => return .handoff_failed,
@@ -247,6 +262,71 @@ pub fn serve(gpa: std.mem.Allocator, parent: Parent, computer: u64, reach: Reach
         error.RelayFailed => return .relay_failed,
     };
     return null;
+}
+
+/// The way to a computer of another machine: an ssh session to the machine, which runs `ravine
+/// proxy-vm <computer>` there and carries the computer's SSH connection on its standard streams.
+/// The session forwards no agent and no port, whatever the user's settings say for the machine
+/// (`remote.fixed_options`), and signs in to it with the user's own key: the key the computer is
+/// signed in to with stays on this Mac, and goes through the session as SSH inside it.
+pub const RemoteHop = struct {
+    /// The name the machine is registered under, which the entry's proxy command names.
+    host: []const u8,
+    /// What ssh is given to reach the machine.
+    target: []const u8,
+    /// The engine's data directory there; null for the default one.
+    remote_data: ?[]const u8 = null,
+    ssh_path: [:0]const u8 = remote.ssh_default,
+    connect_timeout_s: u16 = 10,
+    /// The session, while one runs.
+    session: ?remote.Pid = null,
+    /// Whether a session to the machine was ever asked for: false for a connection the check
+    /// refused, of which nothing reached the machine.
+    asked: bool = false,
+
+    /// Starts the session, and returns this end of it.
+    fn open(self: *RemoteHop, computer: u64) remote.SpawnError!Fd {
+        self.asked = true;
+        var id_buf: [24]u8 = undefined;
+        const id = std.fmt.bufPrint(&id_buf, "{d}", .{computer}) catch |err| switch (err) {
+            error.NoSpaceLeft => return error.BadWord,
+        };
+        var words: [5][]const u8 = .{ "ravine", "proxy-vm", id, "--data", "" };
+        const command: []const []const u8 = if (self.remote_data) |d| blk: {
+            words[4] = d;
+            break :blk &words;
+        } else words[0..3];
+        const started = try remote.spawn(self.ssh_path, self.target, command, self.connect_timeout_s);
+        self.session = started.pid;
+        return started.fd;
+    }
+
+    /// Ends the session and takes its exit.
+    fn end(self: *RemoteHop) void {
+        if (self.session) |pid| remote.reap(pid);
+        self.session = null;
+    }
+};
+
+/// As `serve`, for the computer `computer` of the machine `hop` reaches. The check comes first,
+/// here: only a connection it allows starts the session to the other machine.
+pub fn serveRemote(gpa: std.mem.Allocator, parent: Parent, computer: u64, hop: *RemoteHop, streams: Streams, policy: guard.Policy) ?Failure {
+    var asked = policy;
+    asked.computer = computer;
+    asked.host = hop.host;
+    const facts = switch (check(gpa, parent, asked)) {
+        .allowed => |f| f,
+        .failed => |f| return f,
+    };
+    const conn = hop.open(computer) catch |err| switch (err) {
+        error.BadWord, error.SpawnFailed => return .unreachable_host,
+    };
+    const failed = handOver(facts, conn, streams);
+    sys.close(conn);
+    // A session whose connection was passed to ssh carries it, and ends with it. One this proxy
+    // relayed through, or could not hand over, is ended here.
+    if (!facts.fdpass or failed != null) hop.end();
+    return failed;
 }
 
 /// The short options of ssh that take an argument.
@@ -549,12 +629,198 @@ test "a computer that stops reading still has what it sent written to ssh" {
 
 /// The ssh that is its own parent in these tests: arguments for `-G` against a file.
 fn parentOf(cfg: []const u8, args: []const []const u8, storage: *[32][]const u8) Parent {
+    return parentFor(cfg, args, "main", storage);
+}
+
+/// As `parentOf`, for the entry `alias`.
+fn parentFor(cfg: []const u8, args: []const []const u8, alias: []const u8, storage: *[32][]const u8) Parent {
     storage[0] = "ssh";
     storage[1] = "-F";
     storage[2] = cfg;
     for (args, 0..) |a, i| storage[3 + i] = a;
-    storage[3 + args.len] = "main";
+    storage[3 + args.len] = alias;
     return .{ .exe_path = "/usr/bin/ssh", .args = storage[0 .. 4 + args.len] };
+}
+
+/// The settings and the stand-in ssh of a connection to `main.devbox`, computer 7 of the host
+/// `devbox`. The stand-in notes that it ran, and with what, in a file, then carries bytes as a
+/// relay does: it sends back what it is sent.
+const RemoteSetup = struct {
+    td: testdir.TestDir,
+    cfg: [:0]const u8,
+    cfg_buf: sys.PathBuf,
+    fake: [:0]const u8,
+    fake_buf: sys.PathBuf,
+    ran_buf: sys.PathBuf,
+    ran: [:0]const u8,
+
+    fn make(self: *RemoteSetup) !void {
+        self.td = try testdir.make();
+        errdefer self.td.remove();
+        self.cfg = try testconf.writeEntries(&self.td, &self.cfg_buf, &.{ testconf.entry(7), testconf.remoteEntry(7) }, "");
+        self.ran = try sys.pathZ(&self.ran_buf, "{s}/ran", .{self.td.path()});
+        var body: [sys.path_max + 64]u8 = undefined;
+        self.fake = try remote.writeFakeSsh(self.td.path(), "fake-ssh", try std.fmt.bufPrint(&body, "echo \"$RAVINE_TARGET $*\" > '{s}'\nexec cat", .{self.ran}), &self.fake_buf);
+    }
+
+    fn hop(self: *const RemoteSetup) RemoteHop {
+        return .{ .host = "devbox", .target = "me@devbox.example", .ssh_path = self.fake };
+    }
+
+    /// What the stand-in was run with, or null when it never ran.
+    fn ranWith(self: *const RemoteSetup) !?[]u8 {
+        return sys.readFileAlloc(testing.allocator, self.ran, 4096) catch |err| switch (err) {
+            error.NotFound => null,
+            else => |e| e,
+        };
+    }
+};
+
+test "remote-ssh-hop-refuses-forbidden-forwarding-locally: a connection that forwards the agent or a port is refused here, before any session to the host" {
+    var setup: RemoteSetup = undefined;
+    try setup.make();
+    defer setup.td.remove();
+    const cases = [_]struct { args: []const []const u8, reason: guard.Reason }{
+        .{ .args = &.{"-A"}, .reason = .forward_agent },
+        .{ .args = &.{ "-o", "ForwardAgent=yes" }, .reason = .forward_agent },
+        .{ .args = &.{ "-R", "1080" }, .reason = .remote_forward },
+        .{ .args = &.{ "-R", "8080:127.0.0.1:80" }, .reason = .remote_forward },
+        .{ .args = &.{"-X"}, .reason = .forward_x11 },
+        .{ .args = &.{ "-o", "ControlMaster=yes", "-S", "/tmp/m" }, .reason = .control_master },
+        .{ .args = &.{ "-o", "SendEnv=AWS_*" }, .reason = .send_env },
+        .{ .args = &.{ "-o", "StrictHostKeyChecking=no" }, .reason = .host_key_checking },
+    };
+    for (cases) |case| {
+        var storage: [32][]const u8 = undefined;
+        const parent = parentFor(setup.cfg, case.args, "main.devbox", &storage);
+        var hop = setup.hop();
+        const in = try pipeFds();
+        const out = try pipeFds();
+        const failure = serveRemote(testing.allocator, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
+        switch (failure) {
+            .refused => |*h| {
+                try testing.expectEqual(case.reason, h.reason);
+                try testing.expect(!h.outer);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        // No session was asked for: the stand-in ssh never ran, and nothing was written to ssh.
+        try testing.expect(!hop.asked);
+        try testing.expect(hop.session == null);
+        try testing.expect((try setup.ranWith()) == null);
+        sys.close(out[1]);
+        var one: [1]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try sys.readFull(out[0], &one));
+        for ([_]Fd{ in[0], in[1], out[0] }) |fd| sys.close(fd);
+    }
+}
+
+const RemoteRun = struct {
+    parent: Parent,
+    hop: *RemoteHop,
+    streams: Streams,
+    failure: ?Failure = null,
+
+    fn go(self: *RemoteRun) void {
+        self.failure = serveRemote(testing.allocator, self.parent, 7, self.hop, self.streams, .{});
+    }
+};
+
+test "remote-computer-reached-over-ssh-relay-with-local-guard: a plain connection passes the check here, then goes through a session to the host" {
+    var setup: RemoteSetup = undefined;
+    try setup.make();
+    defer setup.td.remove();
+    var storage: [32][]const u8 = undefined;
+    // A local forward carries nothing of the Mac into the computer: an editor needs it.
+    const parent = parentFor(setup.cfg, &.{ "-L", "25555:127.0.0.1:22722" }, "main.devbox", &storage);
+    var hop = setup.hop();
+    const in = try pipeFds();
+    const out = try pipeFds();
+    var run: RemoteRun = .{ .parent = parent, .hop = &hop, .streams = .{ .stdin = in[0], .stdout = out[1] } };
+    const t = try std.Thread.spawn(.{}, RemoteRun.go, .{&run});
+    try sys.writeAll(in[1], "SSH-2.0-mac\r\n");
+    var buf: [13]u8 = undefined;
+    try testing.expectEqual(@as(usize, 13), try sys.readFull(out[0], &buf));
+    try testing.expectEqualStrings("SSH-2.0-mac\r\n", &buf);
+    // The session ran `ravine proxy-vm` of that computer on the host's target, and nothing else.
+    const ran = (try setup.ranWith()) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(ran);
+    try testing.expectEqualStrings("me@devbox.example ravine proxy-vm 7\n", ran);
+    try testing.expect(hop.asked);
+    const session = hop.session orelse return error.TestUnexpectedResult;
+    // ssh's input ends: the session ends with it, and the proxy takes its exit.
+    sys.close(in[1]);
+    t.join();
+    try testing.expect(run.failure == null);
+    try testing.expect(hop.session == null);
+    var status: c_int = 0;
+    try testing.expectEqual(@as(c_int, -1), c.waitpid(session, &status, c.W.NOHANG));
+    try testing.expectEqual(c.E.CHILD, c.errno(@as(c_int, -1)));
+    for ([_]Fd{ in[0], out[0], out[1] }) |fd| sys.close(fd);
+}
+
+test "a connection to a computer of another host is checked against that host's entry, and its data directory is given to the host" {
+    var setup: RemoteSetup = undefined;
+    try setup.make();
+    defer setup.td.remove();
+    // The entry of this machine's computer 7 is no entry of devbox's: no session is started.
+    {
+        var storage: [32][]const u8 = undefined;
+        const parent = parentFor(setup.cfg, &.{}, "main", &storage);
+        var hop = setup.hop();
+        const out = try pipeFds();
+        const failure = serveRemote(testing.allocator, parent, 7, &hop, .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
+        switch (failure) {
+            .refused => |*h| try testing.expectEqual(guard.Reason.other_computer, h.reason),
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expect(!hop.asked);
+        try testing.expect((try setup.ranWith()) == null);
+        sys.close(out[0]);
+        sys.close(out[1]);
+    }
+    // Nor is devbox's entry one of this machine: its helper is never asked.
+    {
+        var storage: [32][]const u8 = undefined;
+        const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+        const computer = try pair();
+        var fixed: FixedReach = .{ .fd = computer[0] };
+        const out = try pipeFds();
+        const failure = serve(testing.allocator, parent, 7, fixed.reach(), .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
+        switch (failure) {
+            .refused => |*h| try testing.expectEqual(guard.Reason.other_computer, h.reason),
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(u64, 0), fixed.asked);
+        for ([_]Fd{ out[0], out[1], computer[0], computer[1] }) |fd| sys.close(fd);
+    }
+    // A host registered with a data directory of its own is given it.
+    {
+        var storage: [32][]const u8 = undefined;
+        const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+        var hop = setup.hop();
+        hop.remote_data = "/srv/ravine";
+        const in = try pipeFds();
+        const out = try pipeFds();
+        sys.close(in[1]);
+        try testing.expect(serveRemote(testing.allocator, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) == null);
+        const ran = (try setup.ranWith()) orelse return error.TestUnexpectedResult;
+        defer testing.allocator.free(ran);
+        try testing.expectEqualStrings("me@devbox.example ravine proxy-vm 7 --data /srv/ravine\n", ran);
+        for ([_]Fd{ in[0], out[0], out[1] }) |fd| sys.close(fd);
+    }
+    // A target ssh would read as an option starts nothing.
+    {
+        var storage: [32][]const u8 = undefined;
+        const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+        var hop = setup.hop();
+        hop.target = "-oProxyCommand=evil";
+        const out = try pipeFds();
+        const failure = serveRemote(testing.allocator, parent, 7, &hop, .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
+        try testing.expect(failure == .unreachable_host);
+        sys.close(out[0]);
+        sys.close(out[1]);
+    }
 }
 
 const Setup = struct {

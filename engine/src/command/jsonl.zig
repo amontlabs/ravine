@@ -205,6 +205,23 @@ pub fn errorLine(w: *Writer, name: []const u8, exit: table.Exit, message: []cons
     try w.writeAll("\n");
 }
 
+/// A line `computers list --json` prints on standard error for a registered host that did not
+/// answer: its computers are not among the lines.
+pub fn hostWarningLine(w: *Writer, warning: []const u8, host: []const u8, message: []const u8) Error!void {
+    var jw: json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("warning");
+    try writeString(&jw, warning);
+    try jw.objectField("host");
+    try writeString(&jw, host);
+    try jw.objectField("message");
+    try writeString(&jw, message);
+    try jw.endObject();
+    try w.writeAll("\n");
+}
+
 /// A line `secrets attach --json` prints on standard error: what a secret's host still needs.
 /// `host` is null for what is said of the whole computer.
 pub fn warningLine(w: *Writer, warning: []const u8, computer: u64, host: ?[]const u8, message: []const u8) Error!void {

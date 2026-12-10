@@ -88,7 +88,7 @@ const Entry = struct {
     /// Lets one `ravine_engine_follow` at a time use the follower: wait on its connection, connect
     /// it again and apply what came, all without `follow_mutex`.
     wait_mutex: sys.Mutex = .{},
-    data: []u8,
+    where: Where,
     client: *Client,
     follower: ?*Follower = null,
     /// What `ravine_engine_snapshot` hands out: the state the follower showed when the last follow
@@ -100,6 +100,32 @@ const Entry = struct {
     /// The followers calls are making for this entry and have not set as `follower` yet, so
     /// that a close wakes them while they connect. Guarded by `g.mutex`.
     connecting: ?*Connecting = null,
+};
+
+/// Where a handle's engine is, in texts the handle owns: its follower is opened there too.
+const Where = union(enum) {
+    /// The data directory of an engine on this machine.
+    local: []u8,
+    /// The ssh target of another machine, and the engine's data directory there, if not the
+    /// default one.
+    ssh: struct { target: []u8, remote_data: ?[]u8 },
+
+    fn target(self: *const Where) client_mod.Target {
+        return switch (self.*) {
+            .local => |data| .{ .local = data },
+            .ssh => |s| .{ .ssh = .{ .target = s.target, .remote_data = s.remote_data } },
+        };
+    }
+
+    fn free(self: *const Where, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .local => |data| gpa.free(data),
+            .ssh => |s| {
+                gpa.free(s.target);
+                if (s.remote_data) |d| gpa.free(d);
+            },
+        }
+    }
 };
 
 /// A follower a call is making, listed in its entry while it connects.
@@ -127,6 +153,8 @@ const Global = struct {
 
 var g: Global = .{};
 var allocator_override: ?std.mem.Allocator = null;
+/// The ssh `ravine_client_open_ssh` runs, when a test names one.
+var ssh_override: ?[:0]const u8 = null;
 
 /// The buffers of the calls that need no `ravine_client_init` (`ravine_extension_manifest_read`),
 /// apart from `g.buffers`: `ravine_client_deinit` neither frees nor counts them, so a stop on
@@ -147,6 +175,23 @@ var loose: Loose = .{};
 /// Makes the next `ravine_client_init` use `a`, for tests that check every byte is freed.
 pub fn useAllocator(a: ?std.mem.Allocator) void {
     allocator_override = a;
+}
+
+/// Makes `ravine_client_open_ssh` run `path` in place of the system's ssh, for tests.
+pub fn useSsh(path: ?[:0]const u8) void {
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    ssh_override = path;
+}
+
+/// How the handles' clients and followers connect: as the app, through the system's ssh unless
+/// a test named another.
+fn clientOptions() client_mod.Options {
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    var opts: client_mod.Options = .{ .role = .app };
+    if (ssh_override) |path| opts.ssh_path = path;
+    return opts;
 }
 
 /// How many calls hold the handle `h` now, for tests: 0 for a handle the table does not hold.
@@ -383,7 +428,7 @@ fn destroyEntry(e: *Entry) void {
     if (e.follower) |f| f.close();
     if (e.shown) |p| g.gpa.destroy(p);
     e.client.close();
-    g.gpa.free(e.data);
+    e.where.free(g.gpa);
     g.gpa.destroy(e);
 }
 
@@ -495,19 +540,53 @@ pub export fn ravine_client_open(data_dir: RavineStr, out: ?*RavineClient) Ravin
     const data_copy = gpa.dupe(u8, data) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
     };
+    return openAt(gpa, epoch, .{ .local = data_copy }, o);
+}
+
+pub export fn ravine_client_open_ssh(ssh_target: RavineStr, remote_data_dir: RavineStr, out: ?*RavineClient) RavineStatus {
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = 0;
+    const target = strOf(ssh_target) orelse return invalidArg("ssh_target");
+    // Held to the words ssh and the other machine's shell read as one word each, before
+    // anything is run: nothing is quoted.
+    if (!io.hosts.validSshTarget(target)) return invalidArg("ssh_target is not host or user@host");
+    const remote_data = strOf(remote_data_dir) orelse return invalidArg("remote_data_dir");
+    if (remote_data.len != 0 and !io.hosts.validRemoteData(remote_data)) return invalidArg("remote_data_dir is not a plain absolute path");
+    g.mutex.lock();
+    const usable = g.initialized and !g.shutting_down;
+    const gpa = g.gpa;
+    const epoch = g.epoch;
+    g.mutex.unlock();
+    if (!usable) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+
+    const target_copy = gpa.dupe(u8, target) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    const data_copy: ?[]u8 = if (remote_data.len == 0) null else gpa.dupe(u8, remote_data) catch |err| switch (err) {
+        error.OutOfMemory => {
+            gpa.free(target_copy);
+            return noMemory();
+        },
+    };
+    return openAt(gpa, epoch, .{ .ssh = .{ .target = target_copy, .remote_data = data_copy } }, o);
+}
+
+/// Connects to the engine at `where`, whose texts it takes, and hands out its handle in `o`. A
+/// handle whose library was stopped, or stopped and started, since `epoch` is not handed out.
+fn openAt(gpa: std.mem.Allocator, epoch: u64, where: Where, o: *RavineClient) RavineStatus {
     // The C interface is how the app links the client: its calls carry the app's role.
-    const client = Client.open(gpa, data_copy, .{ .role = .app }) catch |err| {
-        gpa.free(data_copy);
+    const client = Client.openAt(gpa, where.target(), clientOptions()) catch |err| {
+        where.free(gpa);
         return fromError(err);
     };
     const e = gpa.create(Entry) catch |err| switch (err) {
         error.OutOfMemory => {
             client.close();
-            gpa.free(data_copy);
+            where.free(gpa);
             return noMemory();
         },
     };
-    e.* = .{ .data = data_copy, .client = client };
+    e.* = .{ .where = where, .client = client };
     g.mutex.lock();
     defer g.mutex.unlock();
     // A stop, or a stop and a start, that came while the client connected gets no handle from
@@ -790,7 +869,7 @@ fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *
         if (e.follower) |f| return .{ .f = f, .made = false };
     }
     if (@atomicLoad(bool, &e.closed, .acquire)) return error.HandleClosed;
-    const f = try Follower.create(g.gpa, e.data, .{ .role = .app });
+    const f = try Follower.createAt(g.gpa, e.where.target(), clientOptions());
     // Listed in the entry before it connects, and until it connected: a close from here on
     // cancels it, and the connection ends at once.
     var node: Connecting = .{ .f = f };

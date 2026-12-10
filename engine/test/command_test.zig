@@ -62,6 +62,8 @@ const Ran = struct {
 };
 
 const InOpts = struct {
+    /// The program run in place of ssh, to reach a registered host.
+    ssh: ?[:0]const u8 = null,
     stdin: sys.Fd = -1,
     stop: ?*const std.atomic.Value(bool) = null,
     out: ?*std.Io.Writer = null,
@@ -76,7 +78,7 @@ fn runArgs(args: []const []const u8, opts: InOpts) !Ran {
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
     const env: io.default_data.TestEnv = .{ .pairs = &.{} };
-    const world: command.World = .{
+    var world: command.World = .{
         .gpa = gpa,
         .out = opts.out orelse &out.writer,
         .err = opts.err orelse &err.writer,
@@ -86,6 +88,7 @@ fn runArgs(args: []const []const u8, opts: InOpts) !Ran {
         .stop = opts.stop,
         .follow_retries = 200,
     };
+    if (opts.ssh) |path| world.client.ssh_path = path;
     const code = command.run(&world, args);
     const o = try out.toOwnedSlice();
     errdefer gpa.free(o);
@@ -1333,7 +1336,10 @@ test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
         &.{},
         &.{"computers"},
         &.{ "computers", "get" },
-        &.{ "computers", "get", "one" },
+        // Neither an id nor a computer's name.
+        &.{ "computers", "get", "One" },
+        &.{ "computers", "list", "--host", "Dev" },
+        &.{ "computers", "start", "api.devbox", "--host", "mini" },
         &.{ "computers", "list", "--verbose" },
         &.{ "--data", tmp.path(), "receipts", "export", "2", "--format", "bundle" },
     }) |args| {
@@ -2025,7 +2031,7 @@ test "a command line made from each action's schema reads, and one without a req
             try commandLineOf(a, action, form, &words);
             switch (command.parse.parse(words.items).what) {
                 .run => |p| try testing.expectEqual(action, p.action),
-                .help, .version, .llms, .schema, .usage, .proxy, .ssh_install => {
+                .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => {
                     for (words.items) |w| std.debug.print("{s} ", .{w});
                     std.debug.print("does not read\n", .{});
                     return error.TestUnexpectedResult;
@@ -2038,7 +2044,7 @@ test "a command line made from each action's schema reads, and one without a req
                 try fewer.appendSlice(a, words.items[drop + 1 ..]);
                 switch (command.parse.parse(fewer.items).what) {
                     .usage => {},
-                    .run, .help, .version, .llms, .schema, .proxy, .ssh_install => {
+                    .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => {
                         for (fewer.items) |w| std.debug.print("{s} ", .{w});
                         std.debug.print("still reads\n", .{});
                         return error.TestUnexpectedResult;
@@ -2071,7 +2077,7 @@ test "a command line made from each action's schema reads, and one without a req
         }
         const reads = switch (command.parse.parse(case.args).what) {
             .run => true,
-            .usage, .help, .version, .llms, .schema, .proxy, .ssh_install => false,
+            .usage, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => false,
         };
         try testing.expectEqual(case.holds, reads);
     }
@@ -3588,4 +3594,526 @@ test "writeChildStdin ignores BrokenPipe when the program exits before reading s
     sys.close(fds[0]);
     defer sys.close(fds[1]);
     try writeChildStdin(testing.io, .{ .handle = fds[1], .flags = .{ .nonblocking = false } }, "ignored\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hosts beside this machine (`reaching-a-host`, `main-on-several-devices`, `multi-host-fleet`)
+// ---------------------------------------------------------------------------------------------
+
+/// A stand-in for ssh. It runs the command's words on this machine with the `ravine` this build
+/// made, so `ravine engine relay --data <dir>` reaches the engine of that directory as it would
+/// on the host, over the same standard streams. A host marked down is not reached: it ends with
+/// 255 and carries nothing, as ssh does. `uname` says a Linux host, and any other command is not
+/// found.
+const FakeSsh = struct {
+    dir: support.TmpDir,
+    path_buf: sys.PathBuf = undefined,
+    path: [:0]const u8 = undefined,
+
+    fn make(self: *FakeSsh) !void {
+        self.dir = try support.TmpDir.make("ssh");
+        errdefer self.dir.remove();
+        var body: [2 * sys.path_max + 128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&body, "[ -e '{s}/down-'\"$RAVINE_TARGET\" ] && exit 255\nif [ \"$1\" = uname ]; then echo 'Linux x86_64'; exit 0; fi\n[ \"$1\" = ravine ] || exit 127\nshift\nexec '{s}' \"$@\"", .{ self.dir.path(), ravine_bin.path });
+        self.path = try io.remote.writeFakeSsh(self.dir.path(), "ssh", text, &self.path_buf);
+    }
+
+    /// Marks the host reached as `target` down, or up again.
+    fn setDown(self: *const FakeSsh, target: []const u8, down: bool) !void {
+        var name_buf: [96]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "down-{s}", .{target});
+        var path_buf: sys.PathBuf = undefined;
+        const path = try self.dir.sub(&path_buf, name);
+        if (down) {
+            sys.close(try sys.open(path, .write_create));
+        } else try sys.unlink(path);
+    }
+
+    fn remove(self: *const FakeSsh) void {
+        self.dir.remove();
+    }
+};
+
+/// What the system answers when asked for a child of this process that ended: `CHILD` when it
+/// has none left, running or waiting for its exit to be taken.
+fn askForChild() std.c.E {
+    var status: c_int = 0;
+    return std.c.errno(std.c.waitpid(-1, &status, std.c.W.NOHANG));
+}
+
+/// Runs the command on this machine's data `data`, with `ssh` in place of ssh, and expects `code`.
+fn ranWith(data: []const u8, ssh: [:0]const u8, args: []const []const u8, code: u8) !Ran {
+    // The data directory comes last: `host` and `store` are read only as the first word.
+    var full: std.ArrayList([]const u8) = .empty;
+    defer full.deinit(gpa);
+    try full.appendSlice(gpa, args);
+    try full.appendSlice(gpa, &.{ "--data", data });
+    const ran = try runArgs(full.items, .{ .ssh = ssh });
+    errdefer ran.deinit();
+    try ran.expectCode(code);
+    return ran;
+}
+
+/// The JSON lines `args... --json` prints, which must exit 0 and say nothing on standard error.
+fn hostLines(arena: std.mem.Allocator, data: []const u8, ssh: [:0]const u8, args: []const []const u8) ![]ObjectMap {
+    var full: std.ArrayList([]const u8) = .empty;
+    defer full.deinit(gpa);
+    try full.appendSlice(gpa, args);
+    try full.append(gpa, "--json");
+    const ran = try ranWith(data, ssh, full.items, 0);
+    defer ran.deinit();
+    try testing.expectEqualStrings("", ran.err);
+    return jsonLines(arena, try arena.dupe(u8, ran.out));
+}
+
+test "engine-relay-connects-over-ssh: a client carries real calls to a host's engine through ravine engine relay, and leaves no ssh behind" {
+    var tmp = try support.TmpDir.make("relay");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var fake: FakeSsh = .{ .dir = undefined };
+    try fake.make();
+    defer fake.remove();
+    const opts: client_mod.Options = .{ .role = .command, .ssh_path = fake.path, .io_timeout_ms = 10_000 };
+
+    // A session, a mutating call and a read, each a frame of the protocol through the relay.
+    {
+        const c = try client_mod.Client.connectSsh(gpa, "me@devbox", tmp.path(), opts);
+        defer c.close();
+        const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("api"), .network_mode = .limited, .copy_in = null } } };
+        switch (try c.call(&setup)) {
+            .accepted => |a| try testing.expect(a == .computer),
+            .refused => return error.TestUnexpectedResult,
+        }
+        const listed = try c.readReply(&.{ .computers = .list });
+        defer gpa.destroy(listed);
+        try testing.expectEqual(@as(usize, 1), listed.computers_list.rows.len);
+        try testing.expectEqualStrings("api", listed.computers_list.rows.constSlice()[0].name.slice());
+        // A call the engine refuses is refused through the relay by the engine's own name.
+        const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(99) } } };
+        switch (try c.call(&start)) {
+            .refused => |code| try testing.expectEqual(api.ErrorCode.unknown_computer, code),
+            .accepted => return error.TestUnexpectedResult,
+        }
+    }
+    try support.waitIdle(tmp.path());
+    // It was this engine: a client on its own socket reads the computer, in the same history.
+    const local = try client_mod.ReadClient.open(gpa, tmp.path(), .{ .role = .command });
+    defer local.close();
+    {
+        const listed = try local.readReply(&.{ .computers = .list });
+        defer gpa.destroy(listed);
+        try testing.expectEqualStrings("api", listed.computers_list.rows.constSlice()[0].name.slice());
+    }
+    {
+        const reader = try client_mod.ReadClient.connectSsh(gpa, "me@devbox", tmp.path(), opts);
+        defer reader.close();
+        try testing.expectEqual(local.history(), reader.history());
+        // A follower through the relay holds the engine's state, and follows it.
+        const f = try client_mod.Follower.openAt(gpa, .{ .ssh = .{ .target = "me@devbox", .remote_data = tmp.path() } }, opts);
+        defer f.close();
+        try testing.expectEqual(@as(usize, 1), f.view().computers.len);
+        const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } };
+        const caller = try client_mod.Client.open(gpa, tmp.path(), .{ .role = .command });
+        defer caller.close();
+        switch (try caller.call(&start)) {
+            .accepted => {},
+            .refused => return error.TestUnexpectedResult,
+        }
+        var events: usize = 0;
+        var tries: u32 = 0;
+        while (events == 0 and tries < 200) : (tries += 1) {
+            switch (try f.poll(50)) {
+                .events => |n| events += n,
+                .none, .resynced => {},
+            }
+        }
+        try testing.expect(events > 0);
+    }
+
+    // The C interface, as the app links it: the same answers through the relay as on the socket.
+    {
+        ravine.useAllocator(gpa);
+        ravine.useSsh(fake.path);
+        try testing.expectEqual(@as(i32, 0), ravine.ravine_client_init().code);
+        defer {
+            _ = ravine.ravine_client_deinit();
+            ravine.useSsh(null);
+            ravine.useAllocator(null);
+        }
+        var over_ssh: ravine.RavineClient = 0;
+        try testing.expectEqual(@as(i32, 0), ravine.ravine_client_open_ssh(cStr("me@devbox"), cStr(tmp.path()), &over_ssh).code);
+        defer _ = ravine.ravine_client_close(over_ssh);
+        var here: ravine.RavineClient = 0;
+        try testing.expectEqual(@as(i32, 0), ravine.ravine_client_open(cStr(tmp.path()), &here).code);
+        defer _ = ravine.ravine_client_close(here);
+        try support.waitIdle(tmp.path());
+        var a: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        var b: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try testing.expectEqual(@as(i32, 0), ravine.ravine_computers_list(over_ssh, &a).code);
+        defer _ = ravine.ravine_buf_free(&a);
+        try testing.expectEqual(@as(i32, 0), ravine.ravine_computers_list(here, &b).code);
+        defer _ = ravine.ravine_buf_free(&b);
+        try testing.expectEqualStrings(b.ptr.?[0..b.len], a.ptr.?[0..a.len]);
+        try expectHolds(a.ptr.?[0..a.len], "\"name\":\"api\"");
+        // A mutating call and the follower of the handle go through the relay too.
+        var accepted: ravine.RavineAccepted = undefined;
+        try testing.expectEqual(@as(i32, 0), ravine.ravine_computers_stop(over_ssh, 1, &accepted).code);
+        var follow: ravine.RavineFollow = undefined;
+        try testing.expectEqual(@as(i32, 0), ravine.ravine_engine_follow(over_ssh, 0, &follow).code);
+        try testing.expectEqual(ravine.follow_resync, follow.kind);
+        _ = ravine.ravine_buf_free(&follow.events_json);
+        // A host that does not answer is the engine not reached, by the engine's own name.
+        try fake.setDown("me@devbox", true);
+        var none: ravine.RavineClient = 0;
+        const st = ravine.ravine_client_open_ssh(cStr("me@devbox"), cStr(tmp.path()), &none);
+        try testing.expectEqual(@as(i32, @intCast(@backingInt(api.ErrorCode.engine_unreachable))), st.code);
+        var message = st.message;
+        _ = ravine.ravine_buf_free(&message);
+        try testing.expectEqual(@as(ravine.RavineClient, 0), none);
+        try fake.setDown("me@devbox", false);
+    }
+    try support.waitIdle(tmp.path());
+    stopped = true;
+    try r.stop(gpa);
+    // Every session's exit was taken when its connection closed.
+    try testing.expectEqual(std.c.E.CHILD, askForChild());
+}
+
+/// Two engines, each with its own data: this machine's, and a host's, reached through `ssh`.
+const Fleet = struct {
+    local: support.TmpDir,
+    remote: support.TmpDir,
+    local_mock: drivers.MockDriver = .{},
+    remote_mock: drivers.MockDriver = .{},
+    local_engine: *support.Running = undefined,
+    remote_engine: *support.Running = undefined,
+    fake: FakeSsh = .{ .dir = undefined },
+
+    /// Starts both engines, and registers the host's as `devbox`.
+    fn start(self: *Fleet) !void {
+        self.local = try support.TmpDir.make("fleet-a");
+        errdefer self.local.remove();
+        self.remote = try support.TmpDir.make("fleet-b");
+        errdefer self.remote.remove();
+        self.local_engine = try support.Running.start(gpa, .{ .data = self.local.path(), .driver = self.local_mock.driver(), .clock_interval_ms = 3_600_000 });
+        errdefer self.local_engine.stop(gpa) catch {};
+        self.remote_engine = try support.Running.start(gpa, .{ .data = self.remote.path(), .driver = self.remote_mock.driver(), .clock_interval_ms = 3_600_000 });
+        errdefer self.remote_engine.stop(gpa) catch {};
+        try self.fake.make();
+        errdefer self.fake.remove();
+        const added = try ranWith(self.local.path(), self.fake.path, &.{ "host", "add", "devbox", "devbox", "--remote-data", self.remote.path() }, 0);
+        added.deinit();
+    }
+
+    fn stop(self: *Fleet) !void {
+        try self.local_engine.stop(gpa);
+        try self.remote_engine.stop(gpa);
+        self.fake.remove();
+        self.local.remove();
+        self.remote.remove();
+    }
+
+    /// Runs the command on this machine, which must exit with `code`.
+    fn ran(self: *const Fleet, args: []const []const u8, code: u8) !Ran {
+        return ranWith(self.local.path(), self.fake.path, args, code);
+    }
+
+    fn lines(self: *const Fleet, arena: std.mem.Allocator, args: []const []const u8) ![]ObjectMap {
+        return hostLines(arena, self.local.path(), self.fake.path, args);
+    }
+};
+
+test "fleet-reports-unreachable-host-without-failing-local-host: computers list names a host that does not answer and still lists the others, and lists it once it is back" {
+    var fleet: Fleet = .{ .local = undefined, .remote = undefined };
+    try fleet.start();
+    var stopped = false;
+    errdefer if (!stopped) fleet.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A computer on this machine, one on the host, and a second host that does not answer.
+    (try fleet.ran(&.{ "computers", "setup", "main", "limited" }, 0)).deinit();
+    (try fleet.ran(&.{ "computers", "setup", "api.devbox", "open" }, 0)).deinit();
+    try support.waitIdle(fleet.local.path());
+    try support.waitIdle(fleet.remote.path());
+    (try fleet.ran(&.{ "host", "add", "mini", "mini", "--remote-data", fleet.remote.path() }, 0)).deinit();
+    try fleet.fake.setDown("mini", true);
+
+    // As text: the reachable computers, each with its host, and the host that is not, by name.
+    {
+        const ran = try fleet.ran(&.{ "computers", "list" }, 0);
+        defer ran.deinit();
+        try expectHolds(ran.out, "host    id  name  state    network_mode  ssh_alias");
+        try expectHolds(ran.out, "\nlocal   1   main  stopped  limited  ");
+        try expectHolds(ran.out, "\ndevbox  1   api   stopped  open  ");
+        try expectLacks(ran.out, "mini");
+        try testing.expectEqualStrings("ravine: host mini did not answer, and its computers are not listed: The host does not answer over ssh, or no engine runs there. ravine host status says which hosts answer.\n", ran.err);
+    }
+    // As JSON lines: the same rows, and the host that did not answer as one line on standard error.
+    {
+        const ran = try fleet.ran(&.{ "computers", "list", "--json" }, 0);
+        defer ran.deinit();
+        const rows = try jsonLines(arena, try arena.dupe(u8, ran.out));
+        try testing.expectEqual(@as(usize, 2), rows.len);
+        try testing.expectEqualStrings("local", str(rows[0], "host"));
+        try testing.expectEqualStrings("main", str(rows[0], "name"));
+        try testing.expectEqualStrings("devbox", str(rows[1], "host"));
+        try testing.expectEqualStrings("api", str(rows[1], "name"));
+        const said = try jsonLines(arena, try arena.dupe(u8, ran.err));
+        try testing.expectEqual(@as(usize, 1), said.len);
+        try testing.expectEqualStrings("host_unreachable", str(said[0], "warning"));
+        try testing.expectEqualStrings("mini", str(said[0], "host"));
+    }
+    // This machine's computers stay usable while the host is away.
+    (try fleet.ran(&.{ "computers", "start", "main" }, 0)).deinit();
+    try support.waitIdle(fleet.local.path());
+    // Asked alone, a host that does not answer is the failure, by its own name: no empty list.
+    {
+        const ran = try fleet.ran(&.{ "computers", "list", "--host", "mini", "--json" }, 3);
+        defer ran.deinit();
+        try testing.expectEqualStrings("", ran.out);
+        try expectHolds(ran.err, "\"error\":\"host_unreachable\",\"exit\":3");
+        const acted = try fleet.ran(&.{ "computers", "start", "api.mini" }, 3);
+        defer acted.deinit();
+        try expectHolds(acted.err, "ravine: The host does not answer over ssh");
+    }
+    // Every host that does not answer, and no computer anywhere: no row is not "no computer".
+    {
+        var only: Fleet = .{ .local = undefined, .remote = undefined };
+        try only.start();
+        var only_stopped = false;
+        errdefer if (!only_stopped) only.stop() catch {};
+        try only.fake.setDown("devbox", true);
+        const ran = try only.ran(&.{ "computers", "list" }, 0);
+        defer ran.deinit();
+        try testing.expectEqualStrings("No computer is listed: a host did not answer.\n", ran.out);
+        try expectHolds(ran.err, "ravine: host devbox did not answer");
+        try only.fake.setDown("devbox", false);
+        const back = try only.ran(&.{ "computers", "list" }, 0);
+        defer back.deinit();
+        try testing.expectEqualStrings("No computer is set up.\n", back.out);
+        try testing.expectEqualStrings("", back.err);
+        only_stopped = true;
+        try only.stop();
+    }
+
+    // The host is back: its computers are listed beside the others, with nothing said, and act.
+    try fleet.fake.setDown("mini", false);
+    {
+        const rows = try fleet.lines(arena, &.{ "computers", "list" });
+        try testing.expectEqual(@as(usize, 3), rows.len);
+        try testing.expectEqualStrings("mini", str(rows[2], "host"));
+        try testing.expectEqualStrings("api", str(rows[2], "name"));
+        (try fleet.ran(&.{ "computers", "start", "api.mini" }, 0)).deinit();
+        try support.waitIdle(fleet.remote.path());
+        try testing.expectEqualStrings("running", str((try fleet.lines(arena, &.{ "computers", "get", "api.mini" }))[0], "state"));
+    }
+    // One host asked for by name: only its computers, and `local` is this machine.
+    {
+        const of_host = try fleet.lines(arena, &.{ "computers", "list", "--host", "devbox" });
+        try testing.expectEqual(@as(usize, 1), of_host.len);
+        try testing.expectEqualStrings("devbox", str(of_host[0], "host"));
+        const of_local = try fleet.lines(arena, &.{ "computers", "list", "--host", "local" });
+        try testing.expectEqual(@as(usize, 1), of_local.len);
+        try testing.expectEqualStrings("local", str(of_local[0], "host"));
+        try testing.expectEqualStrings("main", str(of_local[0], "name"));
+    }
+    try support.waitIdle(fleet.local.path());
+    try support.waitIdle(fleet.remote.path());
+    stopped = true;
+    try fleet.stop();
+    try testing.expectEqual(std.c.E.CHILD, askForChild());
+}
+
+test "fleet-multiplexes-local-and-remote-hosts-by-name-dot-host: a bare name is this machine's, name.host the host's, and every action goes to that host's engine" {
+    var fleet: Fleet = .{ .local = undefined, .remote = undefined };
+    try fleet.start();
+    var stopped = false;
+    errdefer if (!stopped) fleet.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const here = fleet.local.path();
+    const there = fleet.remote.path();
+    var b1: [24]u8 = undefined;
+
+    // Made on the host, by its name: this machine's engine never hears of it.
+    const made = (try fleet.lines(arena, &.{ "computers", "setup", "api.devbox", "open" }))[0];
+    try testing.expectEqualStrings("computer", str(made, "kind"));
+    try support.waitIdle(there);
+    try testing.expectEqual(@as(usize, 0), (try fleet.lines(arena, &.{ "computers", "list", "--host", "local" })).len);
+    {
+        // Read on the host itself, with no host named: its own computer, a local one there.
+        const on_host = try runIn(there, &.{ "computers", "list", "--json" }, .{});
+        defer on_host.deinit();
+        try on_host.expectCode(0);
+        const rows = try jsonLines(arena, try arena.dupe(u8, on_host.out));
+        try testing.expectEqual(@as(usize, 1), rows.len);
+        try testing.expectEqualStrings("api", str(rows[0], "name"));
+        try testing.expectEqualStrings("local", str(rows[0], "host"));
+    }
+    // A bare name never reaches a host: there is no `api` here yet.
+    {
+        const ran = try fleet.ran(&.{ "computers", "start", "api", "--json" }, 1);
+        defer ran.deinit();
+        try expectHolds(ran.err, "\"error\":\"unknown_computer\",\"exit\":1");
+    }
+    // The same name on this machine: two computers, two names, neither taking the other's place.
+    (try fleet.ran(&.{ "computers", "setup", "api", "limited" }, 0)).deinit();
+    try support.waitIdle(here);
+    try testing.expectEqualStrings("limited", str((try fleet.lines(arena, &.{ "computers", "get", "api" }))[0], "network_mode"));
+    try testing.expectEqualStrings("open", str((try fleet.lines(arena, &.{ "computers", "get", "api.devbox" }))[0], "network_mode"));
+
+    // Start, stop, checkpoint and fork, each on the host's engine alone.
+    for ([_][2][]const u8{ .{ "start", "running" }, .{ "stop", "stopped" } }) |step| {
+        try testing.expectEqualStrings("op", str((try fleet.lines(arena, &.{ "computers", step[0], "api.devbox" }))[0], "kind"));
+        try support.waitIdle(there);
+        try testing.expectEqualStrings(step[1], str((try fleet.lines(arena, &.{ "computers", "get", "api.devbox" }))[0], "state"));
+        try testing.expectEqualStrings("stopped", str((try fleet.lines(arena, &.{ "computers", "get", "api" }))[0], "state"));
+    }
+    const taken = (try fleet.lines(arena, &.{ "checkpoints", "create", "api.devbox", "--label", "before" }))[0];
+    const checkpoint = num(&b1, int(dataOf(taken), "checkpoint"));
+    try support.waitIdle(there);
+    try testing.expectEqual(@as(usize, 1), (try fleet.lines(arena, &.{ "checkpoints", "list", "api.devbox" })).len);
+    try testing.expectEqual(@as(usize, 0), (try fleet.lines(arena, &.{ "checkpoints", "list", "api" })).len);
+    const forked = (try fleet.lines(arena, &.{ "checkpoints", "fork", "api.devbox", checkpoint, "api-two" }))[0];
+    try testing.expectEqualStrings("computer", str(forked, "kind"));
+    try support.waitIdle(there);
+    {
+        const rows = try fleet.lines(arena, &.{ "computers", "list" });
+        try testing.expectEqual(@as(usize, 3), rows.len);
+        try testing.expectEqualStrings("local", str(rows[0], "host"));
+        try testing.expectEqualStrings("api", str(rows[0], "name"));
+        try testing.expectEqualStrings("devbox", str(rows[1], "host"));
+        try testing.expectEqualStrings("api", str(rows[1], "name"));
+        try testing.expectEqualStrings("devbox", str(rows[2], "host"));
+        try testing.expectEqualStrings("api-two", str(rows[2], "name"));
+    }
+    // An id of the host, a rule and a secret there: `--host`, or the id written with its host.
+    try testing.expectEqualStrings("api", str((try fleet.lines(arena, &.{ "computers", "get", "1.devbox" }))[0], "name"));
+    try testing.expectEqualStrings("api", str((try fleet.lines(arena, &.{ "computers", "get", "1", "--host", "devbox" }))[0], "name"));
+    _ = try fleet.lines(arena, &.{ "network", "allow_host", "api-two.devbox", "pypi.org" });
+    try support.waitIdle(there);
+    {
+        var fds: [2]sys.Fd = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+        try sys.writeAll(fds[1], "ghp_fleet_secret_value\n");
+        sys.close(fds[1]);
+        defer sys.close(fds[0]);
+        var fd_buf: [24]u8 = undefined;
+        const added = try fleet.ran(&.{ "--host", "devbox", "secrets", "add", "github", "--host", "api.github.com", "--value-fd", num(&fd_buf, fds[0]), "--json" }, 0);
+        defer added.deinit();
+        try expectLacks(added.out, "ghp_fleet_secret_value");
+    }
+    try testing.expectEqual(@as(usize, 1), (try fleet.lines(arena, &.{ "secrets", "list", "--host", "devbox" })).len);
+    // Each host keeps its own secrets: none was stored on this machine.
+    try testing.expectEqual(@as(usize, 0), (try fleet.lines(arena, &.{ "secrets", "list" })).len);
+
+    // What the command line cannot mean is refused, each by its name, and nothing is carried out.
+    const refused = [_]struct { args: []const []const u8, code: u8, name: []const u8 }{
+        .{ .args = &.{ "computers", "list", "--host", "nowhere" }, .code = 1, .name = "unknown_host" },
+        .{ .args = &.{ "computers", "start", "api.nowhere" }, .code = 1, .name = "unknown_host" },
+        .{ .args = &.{ "computers", "start", "ghost.devbox" }, .code = 1, .name = "unknown_computer" },
+        // A path is one of the machine the engine runs on.
+        .{ .args = &.{ "computers", "import", "api.devbox", "/tmp" }, .code = 1, .name = "path_on_another_host" },
+        .{ .args = &.{ "computers", "setup", "new.devbox", "open", "--import", "/tmp" }, .code = 1, .name = "path_on_another_host" },
+        .{ .args = &.{ "computers", "start", "api.devbox", "--host", "local" }, .code = 2, .name = "usage" },
+    };
+    for (refused) |case| {
+        var full: std.ArrayList([]const u8) = .empty;
+        defer full.deinit(gpa);
+        try full.appendSlice(gpa, case.args);
+        try full.append(gpa, "--json");
+        const ran = try fleet.ran(full.items, case.code);
+        defer ran.deinit();
+        try testing.expectEqualStrings("", ran.out);
+        var want: [96]u8 = undefined;
+        try expectHolds(ran.err, try std.fmt.bufPrint(&want, "\"error\":\"{s}\",\"exit\":{d}", .{ case.name, case.code }));
+    }
+    try testing.expectEqual(@as(usize, 2), (try fleet.lines(arena, &.{ "computers", "list", "--host", "devbox" })).len);
+    // The host's engine refuses by its own names: it holds no two computers of one name, and
+    // that name is free on this machine.
+    {
+        const ran = try fleet.ran(&.{ "computers", "setup", "api-two.devbox", "open", "--json" }, 1);
+        defer ran.deinit();
+        try expectHolds(ran.err, "\"error\":\"invalid_input\",\"exit\":1");
+        (try fleet.ran(&.{ "computers", "setup", "api-two", "open" }, 0)).deinit();
+        try support.waitIdle(here);
+    }
+
+    // `ravine host status` says the host answers, with what it is and the protocol its engine
+    // speaks, and keeps what it said.
+    {
+        const ran = try fleet.ran(&.{ "host", "status" }, 0);
+        defer ran.deinit();
+        var want: [128]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "devbox: ssh answers (linux x86_64). Its engine answers: protocol {d}, 2 computers.\n", .{api.version}), ran.out);
+        const listed = try fleet.ran(&.{ "host", "list" }, 0);
+        defer listed.deinit();
+        try expectHolds(listed.out, "  linux  x86_64  20");
+        try expectLacks(listed.out, "never");
+    }
+    // A host that stops answering is said so, by name, with the exit of an engine not reached.
+    {
+        try fleet.fake.setDown("devbox", true);
+        const ran = try fleet.ran(&.{ "host", "status", "devbox" }, 3);
+        defer ran.deinit();
+        try testing.expectEqualStrings("devbox: unreachable. ssh devbox did not answer, or refused your key.\n", ran.out);
+        try fleet.fake.setDown("devbox", false);
+    }
+    try support.waitIdle(here);
+    try support.waitIdle(there);
+    stopped = true;
+    try fleet.stop();
+    try testing.expectEqual(std.c.E.CHILD, askForChild());
+}
+
+test "a list of hosts that does not read fails a command that needs it before anything is printed, and one that names this machine is carried out" {
+    var tmp = try support.TmpDir.make("hosts-bad");
+    defer tmp.remove();
+    // The list is this machine's own file, beside the engine's: the engine starts with it there.
+    try sys.writeFileAtomic(tmp.path(), io.hosts.file_name, "not a list of hosts");
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    {
+        const made = try runIn(tmp.path(), &.{ "computers", "setup", "main", "open" }, .{});
+        defer made.deinit();
+        try made.expectCode(0);
+    }
+    try support.waitIdle(tmp.path());
+    for ([_][]const []const u8{
+        &.{ "computers", "list", "--json" },
+        &.{ "computers", "start", "main.devbox", "--json" },
+        &.{ "secrets", "list", "--host", "devbox", "--json" },
+    }) |args| {
+        const ran = try runIn(tmp.path(), args, .{});
+        defer ran.deinit();
+        try ran.expectCode(2);
+        try testing.expectEqualStrings("", ran.out);
+        try expectHolds(ran.err, "\"error\":\"hosts_unreadable\",\"exit\":2");
+    }
+    // Named outright, this machine needs no list of hosts.
+    for ([_][]const []const u8{
+        &.{ "computers", "list", "--host", "local", "--json" },
+        &.{ "computers", "get", "main", "--json" },
+    }) |args| {
+        const ran = try runIn(tmp.path(), args, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try expectHolds(ran.out, "\"name\":\"main\"");
+        try testing.expectEqualStrings("", ran.err);
+    }
+    // The file is left as it was.
+    var file_buf: sys.PathBuf = undefined;
+    const kept = try sys.readFileAlloc(gpa, try tmp.sub(&file_buf, io.hosts.file_name), 4096);
+    defer gpa.free(kept);
+    try testing.expectEqualStrings("not a list of hosts", kept);
+    stopped = true;
+    try r.stop(gpa);
 }

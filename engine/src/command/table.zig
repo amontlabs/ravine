@@ -834,7 +834,25 @@ pub const global_params = [_]Param{
     on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":9,\"program\":\"ravine\",\"version\":...,\"protocol\":9}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
+    flag("host", .{ .text = host_name_max }, "The registered host the action is carried out on, as ravine host list names it; local is this machine. Without it: this machine, or the host a computer is named with, as api.devbox. For secrets add, whose own --host names where a secret is sent, it comes before the action."),
 };
+
+/// The longest name of a registered host.
+const host_name_max = @import("io").hosts.name_max;
+
+/// The actions with a flag of their own named as a flag of every command: `secrets add --host`
+/// names the hosts a secret is sent to, and was there before `--host` named the host a command
+/// runs on. After such an action the word is its own (`parse.zig`).
+const own_global_names = [_]struct { action: Action, name: []const u8 }{
+    .{ .action = .secrets_add, .name = "host" },
+};
+
+fn ownsGlobalName(action: Action, name: []const u8) bool {
+    for (own_global_names) |own| {
+        if (std.mem.eql(u8, @tagName(own.action), @tagName(action)) and std.mem.eql(u8, own.name, name)) return true;
+    }
+    return false;
+}
 
 /// The group of each action, and its name in the group, as the protocol names them.
 const groups_and_names = blk: {
@@ -886,7 +904,8 @@ pub fn Line(comptime action: Action) type {
         .engine_snapshot => Projection,
         .engine_follow => FollowLine,
         .engine_stop => EngineStopLine,
-        .computers_list, .computers_get => api.ComputerSummary,
+        .computers_list => ComputerLine,
+        .computers_get => api.ComputerSummary,
         .computers_ssh_info => api.SshInfo,
         .network_list_hosts => api.HostLists,
         .network_list_rules => api.RuleList,
@@ -917,6 +936,44 @@ pub fn Line(comptime action: Action) type {
         .checkpoints_create, .checkpoints_restore, .checkpoints_fork => api.Accepted,
         .links_approve, .links_deny, .ports_open, .ports_close, .ports_grant, .ports_revoke => api.Accepted,
     };
+}
+
+/// A line of `computers list`: the host the computer is on, `local` for this machine, then what
+/// its engine says of it (`multi-host-fleet`). `ssh_alias` is what `ssh` is given from this
+/// machine: the computer's name, and `name.host` for a computer of another.
+pub const ComputerLine = struct {
+    host: []const u8,
+    id: api.ComputerId,
+    name: api.ComputerName,
+    state: api.ComputerState,
+    network_mode: api.NetworkMode,
+    ssh_alias: []const u8,
+    last_checkpoint: ?api.CheckpointId,
+    parent_computer: ?api.ComputerId,
+    parent_checkpoint: ?api.CheckpointId,
+    op: ?api.OperationId,
+    services: api.List(api.ServiceGrant, api.services_max),
+
+    /// The line of `row`, a computer of `on_host`, reached from this machine as `ssh_alias`.
+    pub fn of(on_host: []const u8, ssh_alias: []const u8, row: *const api.ComputerSummary) ComputerLine {
+        var out: ComputerLine = undefined;
+        out.host = on_host;
+        out.ssh_alias = ssh_alias;
+        inline for (comptime std.meta.fieldNames(api.ComputerSummary)) |field| {
+            if (comptime !std.mem.eql(u8, field, "ssh_alias")) @field(out, field) = @field(row.*, field);
+        }
+        return out;
+    }
+};
+
+comptime {
+    // Every field of the engine's row is in the line, under its name, after the host.
+    const row = std.meta.fieldNames(api.ComputerSummary);
+    const line = std.meta.fieldNames(ComputerLine);
+    if (line.len != row.len + 1) @compileError("a line of computers list is the host and every field of the engine's row");
+    for (row, line[1..]) |a, b| {
+        if (!std.mem.eql(u8, a, b)) @compileError("a line of computers list holds the engine's fields in their order: " ++ a);
+    }
 }
 
 /// What `ports open` opens: a forward to a port of the computer, or its preview.
@@ -1112,7 +1169,11 @@ comptime {
                 if (std.mem.eql(u8, p.name, q.name)) @compileError("two parameters named " ++ p.name ++ " in " ++ @tagName(s.action));
             }
             for (global_params) |q| {
-                if (std.mem.eql(u8, p.name, q.name)) @compileError("a parameter named as a flag of every command: " ++ p.name);
+                if (!std.mem.eql(u8, p.name, q.name)) continue;
+                // An argument in its place is never read as `--host`. A flag of that name would
+                // be, but after the one action that owns it.
+                if (std.mem.eql(u8, q.name, "host") and (!p.flag or ownsGlobalName(s.action, p.name))) continue;
+                @compileError("a parameter named as a flag of every command: " ++ p.name);
             }
             switch (p.value) {
                 .text => {},

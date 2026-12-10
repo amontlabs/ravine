@@ -1,0 +1,435 @@
+//! The hosts a client reaches beside this machine (`multi-host-fleet`, `reaching-a-host`): a
+//! list the `ravine` command and the app keep in `{data}/hosts.json`, each a name, the word `ssh`
+//! is given to reach it, and the data directory of the engine there when it is not the default.
+//! Nothing of it reaches an engine: every host runs its own engine, with its own secrets and
+//! record, and the list only says where each one is.
+//!
+//! The target and the remote data directory become words of an `ssh` command line, and the
+//! directory a word the remote shell reads. Each is held to a small set of characters here,
+//! when it is added and again when the file is read: nothing is quoted or escaped.
+
+const std = @import("std");
+const sys = @import("sys.zig");
+
+/// The file of the list, in the data directory.
+pub const file_name = "hosts.json";
+/// The name this machine has in a list of hosts. No host is registered under it.
+pub const local_name = "local";
+
+pub const name_max = 32;
+pub const target_max = 255;
+pub const remote_data_max = 512;
+pub const meta_max = 32;
+/// The most hosts the list holds.
+pub const hosts_max = 64;
+/// The largest file read.
+const file_max = 256 * 1024;
+/// The form of the file.
+const form: u32 = 1;
+
+/// A host's name: 1 to 32 bytes of lowercase letters, digits and `-`, beginning with a letter,
+/// as a computer's name, so that `name.host` is a word ssh takes as a host. Never `local` or
+/// `localhost`, which name this machine.
+pub fn validName(s: []const u8) bool {
+    if (s.len == 0 or s.len > name_max) return false;
+    if (!std.ascii.isLower(s[0])) return false;
+    for (s) |ch| {
+        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
+    }
+    return !std.mem.eql(u8, s, local_name) and !std.mem.eql(u8, s, "localhost");
+}
+
+fn targetChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == '_';
+}
+
+/// What `ssh` is given to reach a host: `host` or `user@host`, each part letters, digits, `.`,
+/// `_` and `-`, neither beginning with `-`, so that it is never read as an option of ssh, and
+/// holds no space, quote, wildcard or `%`.
+pub fn validSshTarget(s: []const u8) bool {
+    if (s.len == 0 or s.len > target_max) return false;
+    var parts = std.mem.splitScalar(u8, s, '@');
+    const first = parts.next() orelse return false;
+    const second = parts.next();
+    if (parts.next() != null) return false;
+    for ([_]?[]const u8{ first, second }) |maybe| {
+        const part = maybe orelse continue;
+        if (part.len == 0 or part[0] == '-' or part[0] == '.') return false;
+        for (part) |ch| {
+            if (!targetChar(ch)) return false;
+        }
+    }
+    return true;
+}
+
+/// The data directory of the engine on a host: an absolute path of letters, digits, `.`, `_`,
+/// `-` and `/`, with no empty, `.` or `..` part and no part beginning with `-`. The remote shell
+/// reads it as one word, and `ravine` there never as a flag.
+pub fn validRemoteData(s: []const u8) bool {
+    if (s.len < 2 or s.len > remote_data_max or s[0] != '/') return false;
+    if (s[s.len - 1] == '/') return false;
+    var it = std.mem.splitScalar(u8, s[1..], '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or part[0] == '-') return false;
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        for (part) |ch| {
+            if (!targetChar(ch)) return false;
+        }
+    }
+    return true;
+}
+
+/// What a host said of itself, kept to show it: a word such as `linux` or `x86_64`.
+pub fn validMeta(s: []const u8) bool {
+    if (s.len == 0 or s.len > meta_max) return false;
+    for (s) |ch| {
+        if (!targetChar(ch)) return false;
+    }
+    return true;
+}
+
+pub const Host = struct {
+    name: []const u8,
+    ssh_target: []const u8,
+    /// The engine's data directory on the host; null for the default one there.
+    remote_data_dir: ?[]const u8 = null,
+    added_at_ns: i64,
+    /// When the host's engine last answered; null when it never did.
+    last_seen_ns: ?i64 = null,
+    /// What the host last said it is, kept to show while it does not answer.
+    arch: ?[]const u8 = null,
+    os: ?[]const u8 = null,
+
+    pub fn valid(h: *const Host) bool {
+        if (!validName(h.name) or !validSshTarget(h.ssh_target)) return false;
+        if (h.remote_data_dir) |d| if (!validRemoteData(d)) return false;
+        if (h.arch) |a| if (!validMeta(a)) return false;
+        if (h.os) |o| if (!validMeta(o)) return false;
+        return true;
+    }
+};
+
+/// A computer as the command line and ssh name it: `api` on this machine, `api.devbox` on the
+/// host `devbox`.
+pub const Address = struct {
+    name: []const u8,
+    /// The host after the dot; null for a word with no dot, which is always this machine.
+    host: ?[]const u8,
+};
+
+/// Reads `api` or `api.devbox`. Null for a word with more than one dot, an empty half, or a
+/// host half that is no host's name. The computer's half is the caller's to check.
+pub fn splitAddress(word: []const u8) ?Address {
+    const dot = std.mem.indexOfScalar(u8, word, '.') orelse return .{ .name = word, .host = null };
+    const name = word[0..dot];
+    const host = word[dot + 1 ..];
+    if (name.len == 0 or !validName(host)) return null;
+    return .{ .name = name, .host = host };
+}
+
+pub const LoadError = error{
+    /// The file is there and is not a list this version reads: it is left as it is.
+    Damaged,
+    ReadFailed,
+    NameTooLong,
+    OutOfMemory,
+};
+
+pub const AddError = error{ Invalid, Duplicate, Full, OutOfMemory };
+
+pub const SaveError = error{ WriteFailed, NameTooLong, OutOfMemory };
+
+/// The file as it is written.
+const File = struct {
+    v: u32,
+    hosts: []const Host,
+};
+
+/// The list, read whole and written whole.
+pub const Registry = struct {
+    arena: std.heap.ArenaAllocator,
+    hosts: std.ArrayList(Host) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) Registry {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Registry) void {
+        self.arena.deinit();
+    }
+
+    /// The list of the data directory `data`: empty when no file is there yet.
+    pub fn load(gpa: std.mem.Allocator, data: []const u8) LoadError!Registry {
+        var self: Registry = .init(gpa);
+        errdefer self.deinit();
+        const a = self.arena.allocator();
+        var path_buf: sys.PathBuf = undefined;
+        const path = try sys.pathZ(&path_buf, "{s}/{s}", .{ std.mem.trimEnd(u8, data, "/"), file_name });
+        const text = sys.readFileAlloc(a, path, file_max) catch |err| switch (err) {
+            error.NotFound => return self,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NameTooLong => return error.NameTooLong,
+            error.TooLarge => return error.Damaged,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.ReadFailed => return error.ReadFailed,
+        };
+        const file = std.json.parseFromSliceLeaky(File, a, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.Damaged,
+            error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return error.Damaged,
+            error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return error.Damaged,
+        };
+        if (file.v != form or file.hosts.len > hosts_max) return error.Damaged;
+        for (file.hosts, 0..) |*h, i| {
+            // A host the file names twice, or by a word ssh would read as more than a host, is
+            // none this list holds: nothing of the file is used.
+            if (!h.valid()) return error.Damaged;
+            for (file.hosts[0..i]) |*earlier| {
+                if (std.mem.eql(u8, earlier.name, h.name)) return error.Damaged;
+            }
+        }
+        try self.hosts.appendSlice(a, file.hosts);
+        return self;
+    }
+
+    pub fn find(self: *const Registry, name: []const u8) ?*Host {
+        for (self.hosts.items) |*h| {
+            if (std.mem.eql(u8, h.name, name)) return h;
+        }
+        return null;
+    }
+
+    /// Adds `host`, whose texts are copied.
+    pub fn add(self: *Registry, host: Host) AddError!void {
+        if (!host.valid()) return error.Invalid;
+        if (self.find(host.name) != null) return error.Duplicate;
+        if (self.hosts.items.len == hosts_max) return error.Full;
+        const a = self.arena.allocator();
+        var copy = host;
+        copy.name = try a.dupe(u8, host.name);
+        copy.ssh_target = try a.dupe(u8, host.ssh_target);
+        if (host.remote_data_dir) |d| copy.remote_data_dir = try a.dupe(u8, d);
+        if (host.arch) |t| copy.arch = try a.dupe(u8, t);
+        if (host.os) |t| copy.os = try a.dupe(u8, t);
+        try self.hosts.append(a, copy);
+    }
+
+    /// Takes the host `name` out of the list; false when it holds none.
+    pub fn remove(self: *Registry, name: []const u8) bool {
+        for (self.hosts.items, 0..) |*h, i| {
+            if (!std.mem.eql(u8, h.name, name)) continue;
+            _ = self.hosts.orderedRemove(i);
+            return true;
+        }
+        return false;
+    }
+
+    /// Notes that the host `name` answered at `now_ns`, and what it said it is. A word that is
+    /// none `validMeta` takes is not kept.
+    pub fn seen(self: *Registry, name: []const u8, now_ns: i64, os: ?[]const u8, arch: ?[]const u8) error{OutOfMemory}!void {
+        const h = self.find(name) orelse return;
+        const a = self.arena.allocator();
+        h.last_seen_ns = now_ns;
+        if (os) |t| if (validMeta(t)) {
+            h.os = try a.dupe(u8, t);
+        };
+        if (arch) |t| if (validMeta(t)) {
+            h.arch = try a.dupe(u8, t);
+        };
+    }
+
+    /// Writes the list as `hosts.json` of `data`, in place of any older one: a new file beside
+    /// it, private to the user, flushed, then renamed over it. The directory is made, private to
+    /// the user, when it is not there; its parent must be.
+    pub fn save(self: *const Registry, gpa: std.mem.Allocator, data: []const u8) SaveError!void {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try sys.pathZ(&dir_buf, "{s}", .{std.mem.trimEnd(u8, data, "/")});
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var jw: std.json.Stringify = .{ .writer = &aw.writer, .options = .{ .whitespace = .indent_2 } };
+        const file: File = .{ .v = form, .hosts = self.hosts.items };
+        jw.write(file) catch |err| switch (err) {
+            // The writer writes into memory: it fails only when there is none.
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        aw.writer.writeAll("\n") catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        try sys.mkdirPrivate(dir);
+        try sys.writeFileAtomic(dir, file_name, aw.written());
+    }
+};
+
+const testing = std.testing;
+
+fn testDir(buf: *sys.PathBuf) ![:0]const u8 {
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const p = try sys.pathZ(buf, "/tmp/ravine-hosts-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(p);
+    return p;
+}
+
+fn removeDir(dir: [:0]const u8) void {
+    const found = sys.listDir(testing.allocator, dir) catch return;
+    defer sys.freeNames(testing.allocator, found);
+    for (found) |name| {
+        var buf: sys.PathBuf = undefined;
+        const child = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch continue;
+        sys.unlink(child) catch continue;
+    }
+    sys.rmdir(dir) catch return;
+}
+
+test "a host's name is a computer's name, and never this machine's" {
+    for ([_][]const u8{ "devbox", "a", "mac-mini", "h2", "x-" }) |ok| try testing.expect(validName(ok));
+    const bad = [_][]const u8{
+        "",       "local",                             "localhost", "Devbox", "1box",  "-x",    "dev.box", "dev box", "dev_box",
+        "dev*",   "dev?",                              "!dev",      "dev\n",  "dev/x", "dev@x",
+        "é",
+        "a\x00b", &@as([name_max + 1]u8, @splat('a')),
+    };
+    for (bad) |s| try testing.expect(!validName(s));
+}
+
+test "an ssh target is a host or user@host, and never an option, a pattern or two words" {
+    for ([_][]const u8{ "devbox", "me@devbox", "me@10.0.0.7", "dev-box.tail1234.ts.net", "_svc@h", "a.b@c.d" }) |ok| try testing.expect(validSshTarget(ok));
+    const bad = [_][]const u8{
+        "",                                    "-oProxyCommand=x", "me@-oProxyCommand=x", "-l@host", "me@", "@host",   "a@b@c",
+        "host name",                           "host\nx",          "host;id",             "host$x",  "h*",  "h?",      "h%h",
+        "ssh://me@host:22",                    "host:22",          "[::1]",               "h'x",     "h\"", ".hidden", "me@.h",
+        "h\x00",
+        "é",
+        &@as([target_max + 1]u8, @splat('a')),
+    };
+    for (bad) |s| try testing.expect(!validSshTarget(s));
+}
+
+test "a remote data directory is one absolute word the remote shell reads as it is" {
+    for ([_][]const u8{ "/srv/ravine", "/home/me/.local/share/ravine", "/a", "/a-b/c_d/e.f" }) |ok| try testing.expect(validRemoteData(ok));
+    const bad = [_][]const u8{
+        "",      "/",      "relative", "~/ravine", "/a/",    "/a//b",  "/a/../b", "/a/./b",  "/a b",
+        "/a;id", "/a$(x)", "/a`x`",    "/a'b",     "/a\"b",  "/a\\b",  "/a|b",    "/a&b",    "/a>b",
+        "/a*",   "/a?",    "/a\nb",    "/a\tb",    "/-data", "/a/-rf", "/a#b",    "/a\x00b",
+        "/é",
+        "/a%b",  "/a=b",   "/a:b",     "/a@b",     "/a+b",   "/a,b",   "/a!b",    "/a(b)",   &(.{'/'} ++ @as([remote_data_max]u8, @splat('a'))),
+    };
+    for (bad) |s| try testing.expect(!validRemoteData(s));
+}
+
+test "a word with no dot is a computer of this machine, and name.host one of a host" {
+    const bare = splitAddress("api").?;
+    try testing.expectEqualStrings("api", bare.name);
+    try testing.expect(bare.host == null);
+    const remote = splitAddress("api.devbox").?;
+    try testing.expectEqualStrings("api", remote.name);
+    try testing.expectEqualStrings("devbox", remote.host.?);
+    // An id is addressed the same way.
+    try testing.expectEqualStrings("12", splitAddress("12.devbox").?.name);
+    // This machine is never named after a dot, and a host's half is held to a host's name.
+    for ([_][]const u8{ "api.local", "api.localhost", "api.", ".devbox", ".", "a.b.c", "api.Dev", "api.dev box", "api.-x", "api.*" }) |bad| {
+        try testing.expect(splitAddress(bad) == null);
+    }
+}
+
+test "the list is written whole, private, and read back as it was" {
+    var buf: sys.PathBuf = undefined;
+    const dir = try testDir(&buf);
+    defer removeDir(dir);
+    {
+        // No file yet: an empty list, and none is written by reading.
+        var none = try Registry.load(testing.allocator, dir);
+        defer none.deinit();
+        try testing.expectEqual(@as(usize, 0), none.hosts.items.len);
+        const left = try sys.listDir(testing.allocator, dir);
+        defer sys.freeNames(testing.allocator, left);
+        try testing.expectEqual(@as(usize, 0), left.len);
+    }
+    var reg: Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .name = "devbox", .ssh_target = "me@devbox.ts.net", .remote_data_dir = "/srv/ravine", .added_at_ns = 1_765_000_000_000_000_001 });
+    try reg.add(.{ .name = "mini", .ssh_target = "mini", .added_at_ns = 7 });
+    try reg.seen("devbox", 1_765_000_000_000_000_500, "linux", "x86_64");
+    try reg.save(testing.allocator, dir);
+
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}/{s}", .{ dir, file_name });
+    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(file)).mode & 0o777);
+    // One file: the new one took the old one's place by a rename.
+    const left = try sys.listDir(testing.allocator, dir);
+    defer sys.freeNames(testing.allocator, left);
+    try testing.expectEqual(@as(usize, 1), left.len);
+
+    var back = try Registry.load(testing.allocator, dir);
+    defer back.deinit();
+    try testing.expectEqual(@as(usize, 2), back.hosts.items.len);
+    const devbox = back.find("devbox").?;
+    try testing.expectEqualStrings("me@devbox.ts.net", devbox.ssh_target);
+    try testing.expectEqualStrings("/srv/ravine", devbox.remote_data_dir.?);
+    try testing.expectEqual(@as(i64, 1_765_000_000_000_000_001), devbox.added_at_ns);
+    try testing.expectEqual(@as(?i64, 1_765_000_000_000_000_500), devbox.last_seen_ns);
+    try testing.expectEqualStrings("linux", devbox.os.?);
+    try testing.expectEqualStrings("x86_64", devbox.arch.?);
+    const mini = back.find("mini").?;
+    try testing.expect(mini.remote_data_dir == null);
+    try testing.expectEqual(@as(?i64, null), mini.last_seen_ns);
+
+    // Removed, written and read again.
+    try testing.expect(back.remove("devbox"));
+    try testing.expect(!back.remove("devbox"));
+    try back.save(testing.allocator, dir);
+    var after = try Registry.load(testing.allocator, dir);
+    defer after.deinit();
+    try testing.expectEqual(@as(usize, 1), after.hosts.items.len);
+    try testing.expect(after.find("devbox") == null);
+}
+
+test "a host is added once, by a name and a target the list takes, and the list has a bound" {
+    var reg: Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .name = "devbox", .ssh_target = "devbox", .added_at_ns = 1 });
+    try testing.expectError(error.Duplicate, reg.add(.{ .name = "devbox", .ssh_target = "other", .added_at_ns = 2 }));
+    try testing.expectError(error.Invalid, reg.add(.{ .name = "local", .ssh_target = "h", .added_at_ns = 2 }));
+    try testing.expectError(error.Invalid, reg.add(.{ .name = "ok", .ssh_target = "-oProxyCommand=x", .added_at_ns = 2 }));
+    try testing.expectError(error.Invalid, reg.add(.{ .name = "ok", .ssh_target = "h", .remote_data_dir = "/a; rm -rf /", .added_at_ns = 2 }));
+    try testing.expectError(error.Invalid, reg.add(.{ .name = "ok", .ssh_target = "h", .os = "li nux", .added_at_ns = 2 }));
+    var name_buf: [8]u8 = undefined;
+    for (1..hosts_max) |i| {
+        try reg.add(.{ .name = try std.fmt.bufPrint(&name_buf, "h{d}", .{i}), .ssh_target = "h", .added_at_ns = 3 });
+    }
+    try testing.expectError(error.Full, reg.add(.{ .name = "last", .ssh_target = "h", .added_at_ns = 4 }));
+    // What a host says of itself is kept only as a plain word.
+    try reg.seen("devbox", 9, "linux; id", null);
+    try testing.expect(reg.find("devbox").?.os == null);
+    try testing.expectEqual(@as(?i64, 9), reg.find("devbox").?.last_seen_ns);
+}
+
+test "a file that is no list, or names a host ssh would misread, is refused whole and left as it is" {
+    var buf: sys.PathBuf = undefined;
+    const dir = try testDir(&buf);
+    defer removeDir(dir);
+    const damaged = [_][]const u8{
+        "",
+        "not json",
+        "[]",
+        "{\"v\":1}",
+        "{\"v\":2,\"hosts\":[]}",
+        "{\"v\":1,\"hosts\":[{\"name\":\"devbox\"}]}",
+        "{\"v\":1,\"hosts\":[{\"name\":\"local\",\"ssh_target\":\"h\",\"added_at_ns\":1}]}",
+        "{\"v\":1,\"hosts\":[{\"name\":\"devbox\",\"ssh_target\":\"-oProxyCommand=x\",\"added_at_ns\":1}]}",
+        "{\"v\":1,\"hosts\":[{\"name\":\"devbox\",\"ssh_target\":\"h\",\"remote_data_dir\":\"/a b\",\"added_at_ns\":1}]}",
+        "{\"v\":1,\"hosts\":[{\"name\":\"a\",\"ssh_target\":\"h\",\"added_at_ns\":1},{\"name\":\"a\",\"ssh_target\":\"i\",\"added_at_ns\":2}]}",
+    };
+    for (damaged) |text| {
+        try sys.writeFileAtomic(dir, file_name, text);
+        try testing.expectError(error.Damaged, Registry.load(testing.allocator, dir));
+        var file_buf: sys.PathBuf = undefined;
+        const kept = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&file_buf, "{s}/{s}", .{ dir, file_name }), file_max);
+        defer testing.allocator.free(kept);
+        try testing.expectEqualStrings(text, kept);
+    }
+    // A field this version does not know is passed over: a later version's file still reads.
+    try sys.writeFileAtomic(dir, file_name, "{\"v\":1,\"later\":true,\"hosts\":[{\"name\":\"devbox\",\"ssh_target\":\"h\",\"added_at_ns\":1,\"color\":\"red\"}]}");
+    var reg = try Registry.load(testing.allocator, dir);
+    defer reg.deinit();
+    try testing.expectEqualStrings("h", reg.find("devbox").?.ssh_target);
+}

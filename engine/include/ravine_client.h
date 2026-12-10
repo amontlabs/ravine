@@ -307,6 +307,14 @@ RavineStatus ravine_buf_free(RavineBuf *buf);
 
 /* Connects to the engine whose data directory is data_dir, and opens a session. */
 RavineStatus ravine_client_open(RavineStr data_dir, RavineClient *out);
+/* Connects to the engine of another machine, and opens a session: ssh, signed in with your own
+ * key, runs `ravine engine relay` there, and every call of the handle goes through it as on the
+ * engine's own socket. No port is opened and no socket file is forwarded. ssh_target is what ssh
+ * is given, host or user@host: letters, digits, '.', '_' and '-'. remote_data_dir is the engine's
+ * data directory there, a plain absolute path, or { NULL, 0 } for the default one. Anything else
+ * is RAVINE_INVALID_ARGUMENT, and nothing is run. A machine that does not answer, or has no
+ * engine, is engine_unreachable. The handle is used and closed as any other. */
+RavineStatus ravine_client_open_ssh(RavineStr ssh_target, RavineStr remote_data_dir, RavineClient *out);
 RavineStatus ravine_client_close(RavineClient client);
 
 /* engine */

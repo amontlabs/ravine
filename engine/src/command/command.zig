@@ -13,6 +13,13 @@
 //! its input whatever its state, or a check failed; 2 on wrong arguments or another failure; 3
 //! when no engine answers; 4 when `engine follow`, stopped by a signal, may end inside a line it
 //! was printing. The root of the `command` module, and of the program `ravine`.
+//!
+//! An action is carried out by this machine's engine, or by the engine of a host the user
+//! registered (`multi-host-fleet`): `--host <name>`, or a computer written `name.host`, sends it
+//! there through `ravine engine relay` run on the host over ssh (`reaching-a-host`). Beside the
+//! actions of the API, `ravine` has the commands of this machine's own setup, each in its file:
+//! `proxy` and `ssh-install` for SSH, `host` for the hosts it reaches, `store` for a host's
+//! store, and `engine relay` and `proxy-vm`, which ssh runs on a host for another machine.
 
 const std = @import("std");
 const io = @import("io");
@@ -29,6 +36,9 @@ pub const secret_input = @import("secret_input.zig");
 pub const calls = @import("calls.zig");
 pub const proxy = @import("proxy.zig");
 pub const ssh_install = @import("ssh_install.zig");
+pub const relay = @import("relay.zig");
+pub const host = @import("host.zig");
+pub const store = @import("store.zig");
 
 const sys = io.sys;
 const default_data = io.default_data;
@@ -43,10 +53,15 @@ pub const World = calls.World;
 pub fn run(world: *const World, args: []const []const u8) u8 {
     const req = parse.parse(args);
     // `ravine proxy` is ssh's ProxyCommand: it speaks to ssh on standard output, and says its
-    // failures as plain text for the terminal ssh was run in.
+    // failures as plain text for the terminal ssh was run in. So do the relays ssh runs on a
+    // host, and the commands of this machine's hosts and store print plain text too.
     switch (req.what) {
         .proxy => |given| return proxy.run(world, req.data, given),
         .ssh_install => |given| return ssh_install.run(world, req.data, given),
+        .relay => return relay.runEngine(world, req.data),
+        .proxy_vm => |computer| return relay.runComputer(world, req.data, computer),
+        .host => |given| return host.run(world, req.data, given),
+        .store => |given| return store.run(world, req.data, given),
         .run, .help, .version, .llms, .schema, .usage => {},
     }
     var failed = executeRaw(world, &req) catch |err| switch (err) {
@@ -91,13 +106,17 @@ fn executeRaw(world: *const World, req: *const parse.Request) error{ OutOfMemory
         // `run` carries it out before this is reached; a call of `execute` gets the usage.
         .proxy => return .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } },
         .ssh_install => return .{ .usage = .{ .scope = .{}, .problem = .ssh_install_usage } },
+        .relay => return .{ .usage = .{ .scope = .{}, .problem = .relay_usage } },
+        .proxy_vm => return .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } },
+        .host => return .{ .usage = .{ .scope = .{}, .problem = .host_usage } },
+        .store => return .{ .usage = .{ .scope = .{}, .problem = .store_usage } },
         .run => |*parsed| {
             var buf: sys.PathBuf = undefined;
             const found = req.data orelse default_data.defaultData(&buf, world.env, world.darwin) catch |err| switch (err) {
                 error.NameTooLong => return .data_dir_too_long,
             };
             const data = found orelse return .no_data_dir;
-            return calls.run(world, data, parsed, req.json);
+            return calls.run(world, data, req.host, parsed, req.json);
         },
     }
     return null;
@@ -145,6 +164,7 @@ fn writeMessage(w: *Writer, f: *const Failure) Writer.Error!void {
         },
         .manifest_unreadable, .digest_not_given => try w.writeAll(failure.about(f.*)),
         .import_failed => |*line| try text.writeImportFailed(w, line),
+        .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => try w.writeAll(failure.about(f.*)),
     }
 }
 
@@ -176,6 +196,7 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => {},
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => {},
         .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed => {},
+        .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => {},
     }
     try w.flush();
 }
@@ -423,4 +444,7 @@ test {
     _ = calls;
     _ = proxy;
     _ = ssh_install;
+    _ = relay;
+    _ = host;
+    _ = store;
 }

@@ -20,16 +20,33 @@ pub fn entry(computer: u64) config.Entry {
     };
 }
 
+/// One entry, `main.devbox`, of computer `computer` of the registered host `devbox`.
+pub fn remoteEntry(computer: u64) config.Entry {
+    return .{
+        .alias = "main.devbox",
+        .host = "devbox",
+        .user = "ravine",
+        .identity_file = "/Users/me/Library/Application Support/Ravine/base/id_ed25519",
+        .known_hosts_file = "/Users/me/Library/Application Support/Ravine/hosts/devbox/computers/1/known_hosts",
+        .computer = computer,
+    };
+}
+
 /// Writes the user's settings in `td`: the include of the managed file with the entry of
 /// `computer`, then `after`. Returns the path of the settings file, in `buf`.
 pub fn write(td: *testdir.TestDir, buf: *sys.PathBuf, computer: u64, after: []const u8) ![:0]const u8 {
+    return writeEntries(td, buf, &.{entry(computer)}, after);
+}
+
+/// As `write`, with `entries` as the managed file's.
+pub fn writeEntries(td: *testdir.TestDir, buf: *sys.PathBuf, entries: []const config.Entry, after: []const u8) ![:0]const u8 {
     var managed_buf: sys.PathBuf = undefined;
     const managed = try sys.pathZ(&managed_buf, "{s}/managed.conf", .{td.path()});
     var text: [8192]u8 = undefined;
     {
         const fd = try sys.open(managed, .write_create);
         defer sys.close(fd);
-        try sys.writeAll(fd, try config.render(&text, .{ .ravine = "/usr/local/bin/ravine" }, &.{entry(computer)}));
+        try sys.writeAll(fd, try config.render(&text, .{ .ravine = "/usr/local/bin/ravine" }, entries));
     }
     const cfg = try sys.pathZ(buf, "{s}/config", .{td.path()});
     const fd = try sys.open(cfg, .write_create);

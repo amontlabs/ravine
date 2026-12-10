@@ -8,6 +8,12 @@
 //! A block is not written with `ClearAllForwardings yes`: a local forward (`-L`), which an editor
 //! or T3 Code needs, carries nothing of the Mac into the computer, and no option clears only
 //! the forwards that do. `ravine proxy` refuses those instead.
+//!
+//! A computer of another machine the user registered (`multi-host-fleet`) has a block too, under
+//! `<computer>.<host>`. Its proxy is the same `ravine proxy`, run on this Mac with `--host`: it
+//! checks the connection here, before anything reaches the other machine, and only then opens
+//! the hop to it. The key it names is this Mac's own, which never leaves it, and the host key the
+//! one pinned for that computer.
 
 const std = @import("std");
 const io = @import("io");
@@ -19,16 +25,29 @@ const Writer = std.Io.Writer;
 
 /// What one computer's block is written from. Each text is checked by `render`.
 pub const Entry = struct {
-    /// What `ssh` is given to reach the computer: `main`.
+    /// What `ssh` is given to reach the computer: `main`, or `api.devbox` for a computer of the
+    /// host `devbox`.
     alias: []const u8,
+    /// The registered host the computer is on, the second half of its alias; null for a
+    /// computer of this machine.
+    host: ?[]const u8 = null,
     /// The user in the computer.
     user: []const u8,
-    /// The private key of this computer's key pair.
+    /// The private key ssh signs in with: this computer's own, or for a computer of another
+    /// machine this Mac's (`{data}/base/id_ed25519`), which never leaves it.
     identity_file: []const u8,
-    /// The computer's own `known_hosts` file.
+    /// The computer's own `known_hosts` file, which pins its host key.
     known_hosts_file: []const u8,
-    /// The computer's id, which `ravine proxy` is given.
+    /// The computer's id on its machine, which `ravine proxy` is given.
     computer: u64,
+
+    /// Whether the alias is one of this entry's machine: a bare name for this one, and
+    /// `<computer>.<host>` with that very host for another.
+    fn aliasValid(e: *const Entry) bool {
+        const host = e.host orelse return names.validAlias(e.alias);
+        const parts = names.remoteParts(e.alias) orelse return false;
+        return std.mem.eql(u8, parts.host, host);
+    }
 };
 
 /// The most blocks one file holds.
@@ -98,7 +117,7 @@ pub fn render(out: []u8, opts: Options, entries: []const Entry) RenderError![]co
     if (opts.data_dir) |d| if (!names.validPath(d)) return error.BadPath;
     if (entries.len > entries_max) return error.TooManyEntries;
     for (entries, 0..) |e, i| {
-        if (!names.validAlias(e.alias)) return error.BadAlias;
+        if (!e.aliasValid()) return error.BadAlias;
         if (!names.validUser(e.user)) return error.BadUser;
         if (!names.validPath(e.identity_file) or !names.validPath(e.known_hosts_file)) return error.BadPath;
         if (e.computer == 0) return error.BadComputer;
@@ -123,8 +142,11 @@ fn write(w: *Writer, opts: Options, entries: []const Entry) Writer.Error!void {
         try w.print("  UserKnownHostsFile \"{s}\"\n", .{e.known_hosts_file});
         for (fixed_options) |line| try w.print("  {s}\n", .{line});
         try w.print("  ProxyCommand \"{s}\" proxy {d}", .{ opts.ravine, e.computer });
+        if (e.host) |h| try w.print(" --host {s}", .{h});
         if (opts.data_dir) |d| try w.print(" --data \"{s}\"", .{d});
-        try w.writeAll("\n  ProxyUseFdpass yes\n");
+        // The proxy of a computer of another machine stays for the whole connection: it holds
+        // the hop to that machine, relays through it, and ends it.
+        try w.print("\n  ProxyUseFdpass {s}\n", .{if (e.host == null) "yes" else "no"});
         try w.writeAll("  ServerAliveInterval 30\n  ServerAliveCountMax 3\n");
     }
 }
@@ -197,6 +219,73 @@ test "a block holds every option of the defence, the proxy and its descriptor pa
     while (lines.next()) |l| {
         try testing.expect(l.len == 0 or l[0] == '#' or l[0] == ' ' or std.mem.startsWith(u8, l, "Host "));
     }
+}
+
+fn remoteSample(alias: []const u8, host: []const u8, id: u64) Entry {
+    return .{
+        .alias = alias,
+        .host = host,
+        .user = "ravine",
+        .identity_file = "/Users/me/Library/Application Support/Ravine/base/id_ed25519",
+        .known_hosts_file = "/Users/me/Library/Application Support/Ravine/hosts/devbox/computers/3/known_hosts",
+        .computer = id,
+    };
+}
+
+test "a computer of another machine has a block whose proxy runs on this Mac, with the same defence" {
+    var buf: [8192]u8 = undefined;
+    const text = try render(&buf, .{ .ravine = "/usr/local/bin/ravine", .data_dir = "/Users/me/Library/Application Support/Ravine" }, &.{ sample("api", 3), remoteSample("api.devbox", "devbox", 3) });
+    const local = std.mem.indexOf(u8, text, "\nHost api\n").?;
+    const remote = std.mem.indexOf(u8, text, "\nHost api.devbox\n").?;
+    try testing.expect(local < remote);
+    const block = text[remote..];
+    // Every option of the defence, as for a computer of this machine.
+    for (fixed_options) |line| {
+        var want: [96]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, block, try std.fmt.bufPrint(&want, "  {s}\n", .{line})) != null);
+    }
+    for ([_][]const u8{
+        "  StrictHostKeyChecking yes\n",
+        "  ForwardAgent no\n",
+        // The proxy is this Mac's own program, told which host: no command of the other machine.
+        "  ProxyCommand \"/usr/local/bin/ravine\" proxy 3 --host devbox --data \"/Users/me/Library/Application Support/Ravine\"\n",
+        "  ProxyUseFdpass no\n",
+        // This Mac's key, and the host key pinned for that computer.
+        "  IdentityFile \"/Users/me/Library/Application Support/Ravine/base/id_ed25519\"\n",
+        "  UserKnownHostsFile \"/Users/me/Library/Application Support/Ravine/hosts/devbox/computers/3/known_hosts\"\n",
+    }) |line| try testing.expect(std.mem.indexOf(u8, block, line) != null);
+    // The block of this machine's `api` names no host, and hands its descriptor over.
+    const here = text[local..remote];
+    try testing.expect(std.mem.indexOf(u8, here, "--host") == null);
+    try testing.expect(std.mem.indexOf(u8, here, "  ProxyUseFdpass yes\n") != null);
+    // Nothing of the block names the other machine's address or a command run there.
+    try testing.expect(std.mem.indexOf(u8, block, "HostName") == null);
+    try testing.expect(std.mem.indexOf(u8, block, "proxy-vm") == null);
+}
+
+test "a remote alias is the computer and its own host, and a hostile one never reaches the file" {
+    var buf: [4096]u8 = undefined;
+    // The same computer name on this machine and on two hosts: three aliases, none colliding.
+    _ = try render(&buf, sample_ravine, &.{ sample("api", 1), remoteSample("api.devbox", "devbox", 1), remoteSample("api.mini", "mini", 1) });
+    try testing.expectError(error.DuplicateAlias, render(&buf, sample_ravine, &.{ remoteSample("api.devbox", "devbox", 1), remoteSample("api.devbox", "devbox", 2) }));
+    const bad = [_]Entry{
+        // The alias names another host than the entry's.
+        remoteSample("api.mini", "devbox", 1),
+        // A bare name is this machine's, never a host's.
+        remoteSample("api", "devbox", 1),
+        // A dotted name is a host's, never this machine's.
+        sample("api.devbox", 1),
+        remoteSample("api.devbox.x", "devbox", 1),
+        remoteSample("api.local", "local", 1),
+        remoteSample("api.localhost", "localhost", 1),
+        remoteSample("*.devbox", "devbox", 1),
+        remoteSample("api.*", "*", 1),
+        remoteSample("api.dev box", "dev box", 1),
+        remoteSample("api.devbox\n  ProxyCommand evil", "devbox\n  ProxyCommand evil", 1),
+        remoteSample("api.-oProxyCommand=x", "-oProxyCommand=x", 1),
+        remoteSample("api.devbox --data /evil", "devbox --data /evil", 1),
+    };
+    for (bad) |e| try testing.expectError(error.BadAlias, render(&buf, sample_ravine, &.{e}));
 }
 
 test "several blocks are written in order, and an empty list writes only the header" {

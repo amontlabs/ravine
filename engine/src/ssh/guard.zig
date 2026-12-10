@@ -35,6 +35,10 @@ pub const Policy = struct {
     /// The computer `ravine proxy` was given: the connection must run the proxy of that computer.
     /// Null for an ssh that only jumped through one, which runs no proxy of Ravine's.
     computer: ?u64 = null,
+    /// The registered host the computer is on, for a computer of another machine: the
+    /// connection must run the proxy of that computer on that host. Null for a computer of this
+    /// machine, whose proxy names no host.
+    host: ?[]const u8 = null,
 };
 
 /// Why a connection was refused.
@@ -155,15 +159,26 @@ fn setName(word: []const u8) ?[]const u8 {
     return w[0..eq];
 }
 
-/// Whether the proxy command `value` runs `proxy <computer>`: a word `proxy` and the id after it.
-fn runsProxyOf(value: []const u8, computer: u64) bool {
+/// Whether the proxy command `value` runs `proxy <computer>` for the machine `host`: a word
+/// `proxy`, the id after it, and then `--host <host>` for a computer of another machine, or no
+/// `--host` at all for one of this machine. The same id names another computer on each machine.
+fn runsProxyOf(value: []const u8, computer: u64, host: ?[]const u8) bool {
     var id_buf: [24]u8 = undefined;
     const id = std.fmt.bufPrint(&id_buf, "{d}", .{computer}) catch return false;
     var it = words(value);
     while (it.next()) |word| {
         if (!std.mem.eql(u8, word, "proxy")) continue;
         const given = it.next() orelse return false;
-        return std.mem.eql(u8, given, id);
+        if (!std.mem.eql(u8, given, id)) return false;
+        var named: ?[]const u8 = null;
+        while (it.next()) |rest| {
+            if (std.mem.startsWith(u8, rest, "--host=")) return false;
+            if (!std.mem.eql(u8, rest, "--host")) continue;
+            if (named != null) return false;
+            named = it.next() orelse return false;
+        }
+        const wanted = host orelse return named == null;
+        return std.mem.eql(u8, named orelse return false, wanted);
     }
     return false;
 }
@@ -294,7 +309,7 @@ pub fn judge(output: []const u8, policy: Policy) Verdict {
     }
     if (policy.computer) |computer| {
         const command = proxy_command orelse return refuse(.other_computer, "proxycommand", "");
-        if (!runsProxyOf(command, computer)) return refuse(.other_computer, "proxycommand", command);
+        if (!runsProxyOf(command, computer, policy.host)) return refuse(.other_computer, "proxycommand", command);
     }
     return .{ .allowed = .{ .fdpass = fdpass, .local_forwards = local, .dynamic_forwards = dynamic } };
 }
@@ -882,6 +897,44 @@ test "the proxy command must run the proxy of the computer asked for" {
     switch (judge(swap("proxy 1", "proxy 1 --data \"/Users/me/Library/Application Support/Ravine\" --allow-env AWS_REGION"), one)) {
         .allowed => {},
         .refused => return error.TestUnexpectedResult,
+    }
+}
+
+test "the proxy command must run the proxy of the machine the computer is on" {
+    const line = "proxycommand \"/usr/local/bin/ravine\" proxy 1";
+    const on_devbox: Policy = .{ .computer = 1, .host = "devbox" };
+    const here: Policy = .{ .computer = 1 };
+    // The entry of computer 1 of the host `devbox`, with or without its other flags.
+    for ([_][]const u8{
+        "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host devbox",
+        "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host devbox --data \"/Users/me/Library/Application Support/Ravine\"",
+        "proxycommand \"/usr/local/bin/ravine\" proxy 1 --allow-env AWS_REGION --host devbox",
+    }) |remote_line| {
+        switch (judge(swap(line, remote_line), on_devbox)) {
+            .allowed => {},
+            .refused => return error.TestUnexpectedResult,
+        }
+        // It is no entry of computer 1 of this machine, nor of another host's.
+        for ([_]Policy{ here, .{ .computer = 1, .host = "mini" }, .{ .computer = 2, .host = "devbox" } }) |other| {
+            switch (judge(swap(line, remote_line), other)) {
+                .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
+                .allowed => return error.TestUnexpectedResult,
+            }
+        }
+    }
+    // An entry of this machine, or one that names its host any other way, is none of the host's.
+    for ([_][]const u8{
+        line,
+        "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host",
+        "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host=devbox",
+        "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host mini --host devbox",
+        "proxycommand \"/usr/local/bin/ravine\" proxy 1 --host \"devbox\"",
+        "proxycommand \"/usr/local/bin/ravine\" --host devbox proxy 1",
+    }) |other_line| {
+        switch (judge(swap(line, other_line), on_devbox)) {
+            .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
+            .allowed => return error.TestUnexpectedResult,
+        }
     }
 }
 

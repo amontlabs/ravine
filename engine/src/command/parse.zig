@@ -6,6 +6,10 @@
 //! choice are written with `_` as the protocol names them, and `-` is read as `_`: `ssh-info` is
 //! `ssh_info`, `--value-stdin` is `--value_stdin`. After `--`, every word is an argument.
 //!
+//! A computer is named by its id or by its name, and a command is carried out on this machine
+//! unless it names a registered host (`multi-host-fleet`): with `--host <name>`, or by a
+//! computer written `name.host`, as `api.devbox`. A name with no dot is always this machine's.
+//!
 //! A secret's value is never read from the command line, where other programs and the shell's
 //! history can read it: a flag that would carry one is refused, its text and the word after it
 //! are never repeated, and no word given to `secrets add` is repeated in an error.
@@ -15,8 +19,10 @@ const engine = @import("engine");
 const table = @import("table.zig");
 const time = @import("time.zig");
 const ssh = @import("ssh");
+const fleet = @import("io").hosts;
 
 const api = engine.api;
+const input = engine.core.input;
 const Action = table.Action;
 const Param = table.Param;
 const Spec = table.Spec;
@@ -45,6 +51,9 @@ pub const Given = union(enum) {
     /// The place of the word among the choice's words.
     word: u8,
     on,
+    /// A computer named, not numbered: the engine's list gives its id before the call is built
+    /// (`calls.resolveNames`), and no reader of a number is given one.
+    name: []const u8,
 };
 
 /// The values given to one parameter, in their order.
@@ -268,6 +277,19 @@ pub const Problem = union(enum) {
     proxy_usage,
     /// `ravine ssh-install` is given an unknown flag or extra arguments.
     ssh_install_usage,
+    /// `--host` is given a word that is no host's name.
+    bad_host: []const u8,
+    /// The command line names two hosts: `--host` and a computer of another, or two computers
+    /// of different hosts.
+    host_conflict,
+    /// `ravine engine relay` is given anything but `--data`.
+    relay_usage,
+    /// `ravine proxy-vm` is given anything but one computer id, with or without `--data`.
+    proxy_vm_usage,
+    /// `ravine host` is given no action it has, or the wrong words for it.
+    host_usage,
+    /// `ravine store` is given no action it has, or the wrong words for it.
+    store_usage,
 };
 
 pub const Usage = struct {
@@ -283,6 +305,7 @@ pub const Usage = struct {
             .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value => null,
             .missing, .extra_argument, .no_value, .takes_no_value, .bad_value, .too_many, .exclusive, .form => null,
             .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long, .proxy_usage, .ssh_install_usage => null,
+            .bad_host, .host_conflict, .relay_usage, .proxy_vm_usage, .host_usage, .store_usage => null,
         };
     }
 };
@@ -298,6 +321,36 @@ pub const What = union(enum) {
     proxy: ProxyArgs,
     /// `ravine ssh-install`, adds or removes Ravine's `Include` in the user's SSH config.
     ssh_install: SshInstallArgs,
+    /// `ravine engine relay`, the engine's socket on standard input and output for an ssh
+    /// session from another machine: not an action of the API.
+    relay,
+    /// `ravine proxy-vm <computer>`, a computer's SSH server on standard input and output for
+    /// the `ravine proxy` of another machine.
+    proxy_vm: u64,
+    /// `ravine host ...`, the hosts this machine reaches beside itself.
+    host: HostArgs,
+    /// `ravine store ...`, the store a Linux host keeps its computers' disks in.
+    store: StoreArgs,
+};
+
+/// What `ravine host` is given.
+pub const HostArgs = union(enum) {
+    add: struct { name: []const u8, ssh_target: []const u8, remote_data: ?[]const u8 },
+    list,
+    remove: []const u8,
+    /// One host, or every one when none is named.
+    status: ?[]const u8,
+};
+
+/// What `ravine store` is given.
+pub const StoreArgs = struct {
+    what: union(enum) {
+        status,
+        /// The size to grow the store to, in GiB.
+        grow: u64,
+    },
+    /// The registered host whose store it is; null for this machine's.
+    host: ?[]const u8 = null,
 };
 
 /// What `ravine ssh-install` is given.
@@ -312,6 +365,8 @@ pub const allow_env_max = 8;
 /// What `ravine proxy` is given.
 pub const ProxyArgs = struct {
     computer: u64,
+    /// The registered host the computer is on; null for a computer of this machine.
+    host: ?[]const u8 = null,
     allow_env: [allow_env_max][]const u8 = undefined,
     allow_env_len: u8 = 0,
 
@@ -327,6 +382,10 @@ pub const Request = struct {
     json: bool,
     /// The data directory `--data` gives.
     data: ?[]const u8,
+    /// The host an action is carried out on, when the command line names one: the registered
+    /// host `--host` names or a computer is named with (`api.devbox`), or `local`, this machine
+    /// said outright. Null when none is named: this machine, and for `computers list` every host.
+    host: ?[]const u8 = null,
     what: What,
 };
 
@@ -342,6 +401,58 @@ pub fn sameName(given: []const u8, name: []const u8) bool {
 }
 
 const Global = enum { data, json, help, version, llms, schema };
+
+/// Whether the parameter names a computer: one there is, by its id or its name, or a new one,
+/// by its name. Such a word may name its host after a dot.
+fn addressesComputer(p: *const Param) bool {
+    return switch (p.value) {
+        .id => |kind| switch (kind) {
+            .computer => true,
+            .secret, .checkpoint, .link, .port, .receipt => false,
+        },
+        .text => switch (p.rule) {
+            .computer_name => true,
+            .any, .secret_name, .env_var, .label, .host, .guest_path => false,
+        },
+        .choice, .number, .time, .path, .fd, .on => false,
+    };
+}
+
+/// The hosts a command line names, as it is read.
+const Hosts = struct {
+    /// What `--host` gave: a host's name, or `local`.
+    flag: ?[]const u8 = null,
+    /// The host a computer was named with.
+    word: ?[]const u8 = null,
+
+    /// Takes the host a computer is named with; false when another was named before it.
+    fn takeWord(self: *Hosts, host: []const u8) bool {
+        if (self.word) |w| return std.mem.eql(u8, w, host);
+        self.word = host;
+        return true;
+    }
+
+    /// The one host the command line names, `local` for this machine said outright, null when
+    /// it names none; or the conflict.
+    fn settle(self: *const Hosts) error{Conflict}!?[]const u8 {
+        const f = self.flag orelse return self.word;
+        const w = self.word orelse return f;
+        if (!std.mem.eql(u8, f, w)) return error.Conflict;
+        return w;
+    }
+};
+
+/// The value of the flag `name` when `args[i.*]` is it, written `--name value` or
+/// `--name=value`, and `i` moved past its value: null when the word is another, and empty when
+/// the value is missing.
+fn flagValue(args: []const []const u8, i: *usize, comptime name: []const u8) ?[]const u8 {
+    const a = args[i.*];
+    if (std.mem.startsWith(u8, a, name ++ "=")) return a[name.len + 1 ..];
+    if (!std.mem.eql(u8, a, name)) return null;
+    if (i.* + 1 == args.len) return "";
+    i.* += 1;
+    return args[i.*];
+}
 
 fn isFlag(a: []const u8) bool {
     return a.len >= 2 and a[0] == '-';
@@ -426,9 +537,13 @@ fn refusedText(p: *const Param, raw: []const u8) bool {
 /// `raw` as the parameter `p` takes it, or null when it is not a value of it.
 pub fn convert(p: *const Param, raw: []const u8) ?Given {
     switch (p.value) {
-        .id => {
-            const n = wholeNumber(raw) orelse return null;
-            return if (n >= 1) .{ .number = n } else null;
+        .id => |kind| {
+            if (wholeNumber(raw)) |n| return if (n >= 1) .{ .number = n } else null;
+            return switch (kind) {
+                // A computer is also named by its name, which begins with a letter: never a number.
+                .computer => if (raw.len <= api.ComputerName.capacity and input.validComputerName(raw)) .{ .name = raw } else null,
+                .secret, .checkpoint, .link, .port, .receipt => null,
+            };
         },
         .text => |max| return if (raw.len >= 1 and raw.len <= max and p.rule.valid(raw)) .{ .text = raw } else null,
         .choice => |ws| {
@@ -485,6 +600,10 @@ fn parseProxy(args: []const []const u8) Request {
             if (value.len == 0 or req.data != null) bad = true else req.data = value;
             continue;
         }
+        if (flagValue(args, &i, "--host")) |value| {
+            if (!fleet.validName(value) or given.host != null) bad = true else given.host = value;
+            continue;
+        }
         const n = wholeNumber(a) orelse {
             bad = true;
             continue;
@@ -495,6 +614,157 @@ fn parseProxy(args: []const []const u8) Request {
     if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } });
     given.computer = id;
     return withWhat(req, .{ .proxy = given });
+}
+
+/// `ravine engine relay [--data <dir>]`, the arguments after `engine relay`.
+fn parseRelay(args: []const []const u8) Request {
+    var req: Request = .{ .json = false, .data = null, .what = .version };
+    var bad = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) return withWhat(req, .{ .help = .{} });
+        if (flagValue(args, &i, "--data")) |value| {
+            if (value.len == 0 or req.data != null) bad = true else req.data = value;
+            continue;
+        }
+        bad = true;
+    }
+    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .relay_usage } });
+    return withWhat(req, .relay);
+}
+
+/// `ravine proxy-vm <computer> [--data <dir>]`, the arguments after `proxy-vm`.
+fn parseProxyVm(args: []const []const u8) Request {
+    var req: Request = .{ .json = false, .data = null, .what = .version };
+    var computer: ?u64 = null;
+    var bad = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) return withWhat(req, .{ .help = .{} });
+        if (flagValue(args, &i, "--data")) |value| {
+            if (value.len == 0 or req.data != null) bad = true else req.data = value;
+            continue;
+        }
+        const n = wholeNumber(args[i]) orelse {
+            bad = true;
+            continue;
+        };
+        if (n < 1 or computer != null) bad = true else computer = n;
+    }
+    const id = computer orelse return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } });
+    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } });
+    return withWhat(req, .{ .proxy_vm = id });
+}
+
+/// The words of a host command that are no flag, at most three, and its flags.
+const HostWords = struct {
+    words: [3][]const u8 = undefined,
+    len: usize = 0,
+    remote_data: ?[]const u8 = null,
+    host: ?[]const u8 = null,
+    help: bool = false,
+    bad: bool = false,
+};
+
+/// Reads the words and the flags `--data`, `--remote-data` and `--host` of `ravine host` and
+/// `ravine store`, each taken only where `takes` says.
+fn hostWords(args: []const []const u8, req: *Request, comptime takes: struct { remote_data: bool = false, host: bool = false }) HostWords {
+    var out: HostWords = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            out.help = true;
+            continue;
+        }
+        if (flagValue(args, &i, "--data")) |value| {
+            if (value.len == 0 or req.data != null) out.bad = true else req.data = value;
+            continue;
+        }
+        if (takes.remote_data) {
+            if (flagValue(args, &i, "--remote-data")) |value| {
+                if (value.len == 0 or out.remote_data != null) out.bad = true else out.remote_data = value;
+                continue;
+            }
+        }
+        if (takes.host) {
+            if (flagValue(args, &i, "--host")) |value| {
+                if (value.len == 0 or out.host != null) out.bad = true else out.host = value;
+                continue;
+            }
+        }
+        if (isFlag(a) or out.len == out.words.len) {
+            out.bad = true;
+            continue;
+        }
+        out.words[out.len] = a;
+        out.len += 1;
+    }
+    return out;
+}
+
+/// `ravine host add <name> <ssh_target> [--remote-data <dir>]`, `ravine host list`, `ravine host
+/// remove <name>` and `ravine host status [<name>]`, each with or without `--data`: the
+/// arguments after `host`. A name or a target that is none a host takes is said by the command,
+/// which says what one is.
+fn parseHost(args: []const []const u8) Request {
+    var req: Request = .{ .json = false, .data = null, .what = .version };
+    const usage: What = .{ .usage = .{ .scope = .{}, .problem = .host_usage } };
+    const got = hostWords(args, &req, .{ .remote_data = true });
+    if (got.help) return withWhat(req, .{ .help = .{} });
+    if (got.bad or got.len == 0) return withWhat(req, usage);
+    const action = got.words[0];
+    const rest = got.words[1..got.len];
+    if (std.mem.eql(u8, action, "add")) {
+        if (rest.len != 2) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .add = .{ .name = rest[0], .ssh_target = rest[1], .remote_data = got.remote_data } } });
+    }
+    // Only `add` takes the host's data directory.
+    if (got.remote_data != null) return withWhat(req, usage);
+    if (std.mem.eql(u8, action, "list")) {
+        if (rest.len != 0) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .list });
+    }
+    if (std.mem.eql(u8, action, "remove")) {
+        if (rest.len != 1) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .remove = rest[0] } });
+    }
+    if (std.mem.eql(u8, action, "status")) {
+        if (rest.len > 1) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .status = if (rest.len == 1) rest[0] else null } });
+    }
+    return withWhat(req, usage);
+}
+
+/// The largest store `ravine store grow` asks for, in GiB.
+pub const store_gib_max = 1 << 20;
+
+/// `ravine store status [--host <name>]` and `ravine store grow <size-gib> [--host <name>]`,
+/// each with or without `--data`: the arguments after `store`.
+fn parseStore(args: []const []const u8) Request {
+    var req: Request = .{ .json = false, .data = null, .what = .version };
+    const usage: What = .{ .usage = .{ .scope = .{}, .problem = .store_usage } };
+    const got = hostWords(args, &req, .{ .host = true });
+    if (got.help) return withWhat(req, .{ .help = .{} });
+    if (got.bad or got.len == 0) return withWhat(req, usage);
+    // `local` names this machine, as it does in a list of hosts.
+    const host: ?[]const u8 = if (got.host) |h| blk: {
+        if (std.mem.eql(u8, h, fleet.local_name)) break :blk null;
+        if (!fleet.validName(h)) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .{ .bad_host = h } } });
+        break :blk h;
+    } else null;
+    const action = got.words[0];
+    if (std.mem.eql(u8, action, "status")) {
+        if (got.len != 1) return withWhat(req, usage);
+        return withWhat(req, .{ .store = .{ .what = .status, .host = host } });
+    }
+    if (std.mem.eql(u8, action, "grow")) {
+        if (got.len != 2) return withWhat(req, usage);
+        const gib = wholeNumber(got.words[1]) orelse return withWhat(req, usage);
+        if (gib < 1 or gib > store_gib_max) return withWhat(req, usage);
+        return withWhat(req, .{ .store = .{ .what = .{ .grow = gib }, .host = host } });
+    }
+    return withWhat(req, usage);
 }
 
 /// `ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]`.
@@ -541,7 +811,12 @@ fn parseSshInstall(args: []const []const u8) Request {
 pub fn parse(args: []const []const u8) Request {
     if (args.len > 0 and std.mem.eql(u8, args[0], "proxy")) return parseProxy(args[1..]);
     if (args.len > 0 and sameName(args[0], "ssh_install")) return parseSshInstall(args[1..]);
+    if (args.len > 0 and sameName(args[0], "proxy_vm")) return parseProxyVm(args[1..]);
+    if (args.len > 0 and std.mem.eql(u8, args[0], "host")) return parseHost(args[1..]);
+    if (args.len > 0 and std.mem.eql(u8, args[0], "store")) return parseStore(args[1..]);
+    if (args.len > 1 and std.mem.eql(u8, args[0], "engine") and std.mem.eql(u8, args[1], "relay")) return parseRelay(args[2..]);
     var req: Request = .{ .json = false, .data = null, .what = .version };
+    var named: Hosts = .{};
     var help = false;
     var llms = false;
     var version = false;
@@ -592,6 +867,26 @@ pub fn parse(args: []const []const u8) Request {
                 }
                 continue;
             }
+            // The host a command is carried out on, a flag of every command; but after an
+            // action that has a flag of that name, `secrets add`, the word is the action's own.
+            const own_host = if (spec) |action_spec| flagNamed(action_spec, name) != null else false;
+            if (sameName(name, "host") and !own_host) {
+                const value = inline_value orelse blk: {
+                    if (i + 1 == args.len) break :blk null;
+                    i += 1;
+                    break :blk args[i];
+                };
+                const v = value orelse {
+                    problem = problem orelse .{ .global_value = "host" };
+                    continue;
+                };
+                if (!std.mem.eql(u8, v, fleet.local_name) and !fleet.validName(v)) {
+                    problem = problem orelse .{ .bad_host = v };
+                } else if (named.flag) |earlier| {
+                    if (!std.mem.eql(u8, earlier, v)) problem = problem orelse .host_conflict;
+                } else named.flag = v;
+                continue;
+            }
             // After the first problem, only the flags of every command are read.
             if (problem != null) continue;
             if (sameName(name, "value")) {
@@ -617,13 +912,20 @@ pub fn parse(args: []const []const u8) Request {
                     continue;
                 } else .on,
                 .id, .text, .choice, .number, .time, .path, .fd => blk: {
-                    const raw = inline_value orelse raw: {
+                    const written_value = inline_value orelse raw: {
                         if (i + 1 == args.len) {
                             problem = .{ .no_value = p };
                             break :blk .on;
                         }
                         i += 1;
                         break :raw args[i];
+                    };
+                    const raw = switch (withoutHost(p, written_value, &named)) {
+                        .word => |w| w,
+                        .problem => |pr| {
+                            problem = pr;
+                            continue;
+                        },
                     };
                     if (refusedText(p, raw)) {
                         refusal = refusal orelse .{ .refused_value = .{ .param = p, .given = raw, .code = p.rule.refusal() } };
@@ -683,10 +985,17 @@ pub fn parse(args: []const []const u8) Request {
         };
         arguments += 1;
         const p = &s.params[at];
-        const value: Given = if (refusedText(p, a)) blk: {
+        const word = switch (withoutHost(p, a, &named)) {
+            .word => |w| w,
+            .problem => |pr| {
+                problem = pr;
+                continue;
+            },
+        };
+        const value: Given = if (refusedText(p, word)) blk: {
             refusal = refusal orelse .{ .refused_value = .{ .param = p, .given = a, .code = p.rule.refusal() } };
-            break :blk .{ .text = a };
-        } else convert(p, a) orelse {
+            break :blk .{ .text = word };
+        } else convert(p, word) orelse {
             problem = .{ .bad_value = .{ .param = p, .given = a } };
             continue;
         };
@@ -702,7 +1011,21 @@ pub fn parse(args: []const []const u8) Request {
     const s = spec orelse return withWhat(req, .{ .usage = .{ .scope = scope, .problem = if (scope.group == null) .no_group else .no_action } });
     if (check(s, &parsed)) |p| return withWhat(req, .{ .usage = .{ .scope = scope, .problem = p } });
     if (refusal) |p| return withWhat(req, .{ .usage = .{ .scope = scope, .problem = p } });
+    req.host = named.settle() catch |err| switch (err) {
+        error.Conflict => return withWhat(req, .{ .usage = .{ .scope = scope, .problem = .host_conflict } }),
+    };
     return withWhat(req, .{ .run = parsed });
+}
+
+/// A word given to the parameter `p`, without the host it names: for a parameter that names a
+/// computer, `api.devbox` is `api` of the host `devbox`, which `named` takes. Any other word,
+/// and every word of another parameter, is itself.
+fn withoutHost(p: *const Param, raw: []const u8, named: *Hosts) union(enum) { word: []const u8, problem: Problem } {
+    if (!addressesComputer(p) or std.mem.indexOfScalar(u8, raw, '.') == null) return .{ .word = raw };
+    const address = fleet.splitAddress(raw) orelse return .{ .problem = .{ .bad_value = .{ .param = p, .given = raw } } };
+    const host = address.host orelse return .{ .word = raw };
+    if (!named.takeWord(host)) return .{ .problem = .host_conflict };
+    return .{ .word = address.name };
 }
 
 fn withWhat(req: Request, what: What) Request {
@@ -786,14 +1109,14 @@ fn run(args: []const []const u8) !Parsed {
     const req = parse(args);
     return switch (req.what) {
         .run => |p| p,
-        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install => error.TestUnexpectedResult,
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => error.TestUnexpectedResult,
     };
 }
 
 fn problemOf(args: []const []const u8) !Problem {
     return switch (parse(args).what) {
         .usage => |u| u.problem,
-        .run, .help, .version, .llms, .schema, .proxy, .ssh_install => error.TestUnexpectedResult,
+        .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => error.TestUnexpectedResult,
     };
 }
 
@@ -859,7 +1182,9 @@ test "wrong command lines are refused, each by what is wrong" {
         .{ .args = &.{ "computers", "get" }, .want = .missing },
         .{ .args = &.{ "computers", "get", "1", "2" }, .want = .extra_argument },
         .{ .args = &.{ "computers", "get", "0" }, .want = .bad_value },
-        .{ .args = &.{ "computers", "get", "x1" }, .want = .bad_value },
+        // Neither an id nor a computer's name.
+        .{ .args = &.{ "computers", "get", "X1" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "get", "1x" }, .want = .bad_value },
         .{ .args = &.{ "computers", "get", "18446744073709551616" }, .want = .bad_value },
         .{ .args = &.{ "computers", "setup", "main", "wide" }, .want = .bad_value },
         .{ .args = &.{ "computers", "setup", "a-name-longer-than-thirty-two-bytes", "open" }, .want = .refused_value },
@@ -893,7 +1218,7 @@ test "wrong command lines are refused, each by what is wrong" {
         .{ .args = &.{ "secrets", "add", "gh", "--host", "10.0.0.1", "--value-stdin" }, .want = .refused_value },
         .{ .args = &.{ "checkpoints", "create", "1", "--label=" }, .want = .refused_value },
         .{ .args = &.{ "network", "allow_host", "1", "127.0.0.1", "--bogus" }, .want = .unknown_flag },
-        .{ .args = &.{ "network", "allow_host", "x", "127.0.0.1" }, .want = .bad_value },
+        .{ .args = &.{ "network", "allow_host", "X", "127.0.0.1" }, .want = .bad_value },
         .{ .args = &.{ "secrets", "add", "bad name", "--value-stdin" }, .want = .missing },
         // What is required is said first, before the forms.
         .{ .args = &.{ "secrets", "add", "gh", "--value-stdin" }, .want = .missing },
@@ -943,7 +1268,7 @@ test "a secret's value is never taken from the command line, and the word after 
     }) |args| {
         const u = switch (parse(args).what) {
             .usage => |u| u,
-            .run, .help, .version, .llms, .schema, .proxy, .ssh_install => return error.TestUnexpectedResult,
+            .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => return error.TestUnexpectedResult,
         };
         try testing.expect(std.meta.activeTag(u.problem) == .secret_value_flag);
     }
@@ -1084,4 +1409,250 @@ test "a service is granted by port with a label given as --name, and the label i
     try testing.expectEqual(std.meta.Tag(Problem).extra_argument, std.meta.activeTag(try problemOf(&.{ "network", "grant-service", "1", "11434", "ollama" })));
     const r = try run(&.{ "network", "revoke-service", "1", "11434" });
     try testing.expectEqual(@as(u64, 11434), r.number(.network_revoke_service, "port"));
+}
+
+/// The computer a command line names, as the parser read it: a number or a name.
+fn computerOf(comptime action: Action, req: *const Request) Given {
+    return req.what.run.slots[Parsed.indexOf(action, "computer")].values[0];
+}
+
+test "a computer is named by its id or its name, on this machine unless the command line names a host" {
+    // A name or an id with no dot is this machine's, whatever hosts are registered.
+    const bare = parse(&.{ "computers", "start", "api" });
+    try testing.expect(bare.host == null);
+    try testing.expectEqualStrings("api", computerOf(.computers_start, &bare).name);
+    const by_id = parse(&.{ "computers", "start", "3" });
+    try testing.expect(by_id.host == null);
+    try testing.expectEqual(@as(u64, 3), by_id.what.run.number(.computers_start, "computer"));
+
+    // `name.host`, and an id written the same way, is the host's.
+    const remote = parse(&.{ "computers", "start", "api.devbox" });
+    try testing.expectEqualStrings("devbox", remote.host.?);
+    try testing.expectEqualStrings("api", computerOf(.computers_start, &remote).name);
+    const remote_id = parse(&.{ "computers", "stop", "3.devbox" });
+    try testing.expectEqualStrings("devbox", remote_id.host.?);
+    try testing.expectEqual(@as(u64, 3), remote_id.what.run.number(.computers_stop, "computer"));
+
+    // `--host`, before or after the action, with a bare name, an id, or no computer at all.
+    for ([_][]const []const u8{
+        &.{ "--host", "devbox", "computers", "list" },
+        &.{ "computers", "list", "--host=devbox" },
+        &.{ "computers", "--host", "devbox", "list" },
+        &.{ "computers", "start", "api", "--host", "devbox" },
+        &.{ "computers", "start", "api.devbox", "--host", "devbox" },
+        &.{ "checkpoints", "create", "api.devbox", "--label", "before" },
+        &.{ "checkpoints", "fork", "api.devbox", "2", "api2" },
+        &.{ "checkpoints", "fork", "api.devbox", "2", "api2.devbox" },
+        &.{ "checkpoints", "fork", "7", "2", "api2.devbox" },
+        &.{ "receipts", "get", "--computer", "api.devbox", "--from", "1", "--to", "2" },
+        &.{ "network", "add-rule", "api.devbox", "x", "deny", "pypi.org" },
+        &.{ "secrets", "list", "--host", "devbox" },
+        &.{ "secrets", "attach", "1", "api.devbox", "GH_TOKEN" },
+        &.{ "engine", "status", "--host", "devbox" },
+    }) |args| {
+        const req = parse(args);
+        switch (req.what) {
+            .run => {},
+            .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => {
+                for (args) |a| std.debug.print("{s} ", .{a});
+                std.debug.print(": not read\n", .{});
+                return error.TestUnexpectedResult;
+            },
+        }
+        try testing.expectEqualStrings("devbox", req.host.?);
+    }
+    // A new computer is named with its host the same way: its name is the half before the dot.
+    const setup = parse(&.{ "computers", "setup", "api.devbox", "open" });
+    try testing.expectEqualStrings("devbox", setup.host.?);
+    try testing.expectEqualStrings("api", setup.what.run.text(.computers_setup, "name"));
+    const fork = parse(&.{ "checkpoints", "fork", "api.devbox", "2", "api2.devbox" });
+    try testing.expectEqualStrings("api2", fork.what.run.text(.checkpoints_fork, "name"));
+
+    // `local` is this machine, said outright: not the same as naming no host, which for a list
+    // is every host.
+    try testing.expectEqualStrings("local", parse(&.{ "computers", "list", "--host", "local" }).host.?);
+    try testing.expectEqualStrings("local", parse(&.{ "computers", "start", "api", "--host", "local" }).host.?);
+    try testing.expect(parse(&.{ "computers", "list" }).host == null);
+
+    // A dotted word of a parameter that names no computer is itself: a host a rule is on.
+    const allow = parse(&.{ "network", "allow_host", "1", "pypi.org" });
+    try testing.expect(allow.host == null);
+    try testing.expectEqualStrings("pypi.org", allow.what.run.text(.network_allow_host, "host"));
+}
+
+test "a command line names one host: two are refused, and so is a word that is no host or no computer of one" {
+    const cases = [_]struct { args: []const []const u8, want: std.meta.Tag(Problem) }{
+        .{ .args = &.{ "computers", "start", "api.mini", "--host", "devbox" }, .want = .host_conflict },
+        .{ .args = &.{ "--host", "devbox", "computers", "start", "api.mini" }, .want = .host_conflict },
+        .{ .args = &.{ "computers", "start", "api.devbox", "--host", "local" }, .want = .host_conflict },
+        .{ .args = &.{ "computers", "list", "--host", "devbox", "--host", "mini" }, .want = .host_conflict },
+        // No fork from one host to another.
+        .{ .args = &.{ "checkpoints", "fork", "api.devbox", "2", "api2.mini" }, .want = .host_conflict },
+        .{ .args = &.{ "secrets", "attach", "1", "api.devbox", "GH_TOKEN", "--host", "mini" }, .want = .host_conflict },
+        .{ .args = &.{ "computers", "list", "--host", "Dev" }, .want = .bad_host },
+        .{ .args = &.{ "computers", "list", "--host", "dev.box" }, .want = .bad_host },
+        .{ .args = &.{ "computers", "list", "--host", "localhost" }, .want = .bad_host },
+        .{ .args = &.{ "computers", "list", "--host", "-x" }, .want = .bad_host },
+        .{ .args = &.{ "computers", "list", "--host=" }, .want = .bad_host },
+        .{ .args = &.{ "computers", "list", "--host" }, .want = .global_value },
+        // This machine is never named after a dot, and a computer has one host.
+        .{ .args = &.{ "computers", "start", "api.local" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "start", "api.localhost" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "start", "api.devbox.mini" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "start", ".devbox" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "start", "api." }, .want = .bad_value },
+        .{ .args = &.{ "computers", "start", "api.Dev" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "start", "Api.devbox" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "start", "0.devbox" }, .want = .bad_value },
+        .{ .args = &.{ "computers", "setup", "api.devbox.mini", "open" }, .want = .bad_value },
+        // Only a computer is named with its host: another id is a number.
+        .{ .args = &.{ "secrets", "delete", "1.devbox" }, .want = .bad_value },
+        .{ .args = &.{ "secrets", "delete", "gh" }, .want = .bad_value },
+        .{ .args = &.{ "checkpoints", "restore", "api.devbox", "2.devbox" }, .want = .bad_value },
+    };
+    for (cases) |case| {
+        const got = try problemOf(case.args);
+        if (std.meta.activeTag(got) != case.want) {
+            for (case.args) |a| std.debug.print("{s} ", .{a});
+            std.debug.print(": {s}, not {s}\n", .{ @tagName(std.meta.activeTag(got)), @tagName(case.want) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // A wrong command line names no refusal of the engine's.
+    try testing.expectEqual(@as(?api.ErrorCode, null), parse(&.{ "computers", "list", "--host", "Dev" }).what.usage.refusal());
+}
+
+test "after secrets add, --host is the secret's own: where it is sent, never the host it is stored on" {
+    var sent: [most_max][]const u8 = undefined;
+    // The hosts a secret is sent to, as before: no host of the fleet is named.
+    const local = parse(&.{ "secrets", "add", "gh", "--host", "api.github.com", "--host", "uploads.github.com", "--value-stdin" });
+    try testing.expect(local.host == null);
+    try testing.expectEqual(@as(usize, 2), local.what.run.texts(.secrets_add, "host", &sent).len);
+    // The host it is stored on comes before the action.
+    for ([_][]const []const u8{
+        &.{ "--host", "devbox", "secrets", "add", "gh", "--host", "api.github.com", "--value-stdin" },
+        &.{ "secrets", "--host=devbox", "add", "gh", "--host", "api.github.com", "--value-stdin" },
+    }) |args| {
+        const req = parse(args);
+        try testing.expectEqualStrings("devbox", req.host.?);
+        const to = req.what.run.texts(.secrets_add, "host", &sent);
+        try testing.expectEqual(@as(usize, 1), to.len);
+        try testing.expectEqualStrings("api.github.com", to[0]);
+    }
+    // A registered host's name after the action is no host a secret is sent to: it is refused by
+    // the engine's name, and the secret is stored nowhere.
+    const misplaced = parse(&.{ "secrets", "add", "gh", "--host", "devbox", "--value-stdin" });
+    try testing.expectEqual(@as(?api.ErrorCode, .invalid_host), misplaced.what.usage.refusal());
+}
+
+test "ravine engine relay and proxy-vm take the data directory, and proxy-vm one computer id" {
+    switch (parse(&.{ "engine", "relay" }).what) {
+        .relay => {},
+        else => return error.TestUnexpectedResult,
+    }
+    const with_data = parse(&.{ "engine", "relay", "--data", "/srv/ravine" });
+    try testing.expectEqualStrings("/srv/ravine", with_data.data.?);
+    try testing.expect(with_data.what == .relay);
+    try testing.expectEqualStrings("/d", parse(&.{ "engine", "relay", "--data=/d" }).data.?);
+    for ([_][]const []const u8{
+        &.{ "engine", "relay", "3" },
+        &.{ "engine", "relay", "--json" },
+        &.{ "engine", "relay", "--data" },
+        &.{ "engine", "relay", "--data", "/a", "--data", "/b" },
+        &.{ "engine", "relay", "--host", "devbox" },
+    }) |args| try testing.expectEqual(Problem.relay_usage, try problemOf(args));
+    // The engine's own actions are read as before.
+    try testing.expectEqual(Action.engine_status, (try run(&.{ "engine", "status" })).action);
+    try testing.expectEqualStrings("relay", (try problemOf(&.{ "--json", "engine", "relay" })).unknown_action);
+
+    switch (parse(&.{ "proxy-vm", "12" }).what) {
+        .proxy_vm => |computer| try testing.expectEqual(@as(u64, 12), computer),
+        else => return error.TestUnexpectedResult,
+    }
+    const vm = parse(&.{ "proxy_vm", "--data", "/srv/ravine", "4" });
+    try testing.expectEqualStrings("/srv/ravine", vm.data.?);
+    try testing.expectEqual(@as(u64, 4), vm.what.proxy_vm);
+    for ([_][]const []const u8{
+        &.{"proxy-vm"},
+        &.{ "proxy-vm", "0" },
+        &.{ "proxy-vm", "api" },
+        &.{ "proxy-vm", "1", "2" },
+        &.{ "proxy-vm", "1", "--host", "devbox" },
+        &.{ "proxy-vm", "1", "--allow-env", "X" },
+        &.{ "proxy-vm", "1", "-A" },
+    }) |args| try testing.expectEqual(Problem.proxy_vm_usage, try problemOf(args));
+}
+
+test "ravine proxy takes the host of a computer of another machine" {
+    switch (parse(&.{ "proxy", "7", "--host", "devbox", "--data", "/d" }).what) {
+        .proxy => |p| {
+            try testing.expectEqual(@as(u64, 7), p.computer);
+            try testing.expectEqualStrings("devbox", p.host.?);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(parse(&.{ "proxy", "7" }).what.proxy.host == null);
+    for ([_][]const []const u8{
+        &.{ "proxy", "7", "--host" },
+        &.{ "proxy", "7", "--host=" },
+        &.{ "proxy", "7", "--host", "local" },
+        &.{ "proxy", "7", "--host", "Dev" },
+        &.{ "proxy", "7", "--host", "a.b" },
+        &.{ "proxy", "7", "--host", "-oProxyCommand=x" },
+        &.{ "proxy", "7", "--host", "devbox", "--host", "mini" },
+    }) |args| try testing.expectEqual(Problem.proxy_usage, try problemOf(args));
+}
+
+test "ravine host and ravine store take their actions and words, and nothing else" {
+    switch (parse(&.{ "host", "add", "devbox", "me@devbox.ts.net", "--remote-data", "/srv/ravine", "--data", "/d" }).what) {
+        .host => |h| {
+            try testing.expectEqualStrings("devbox", h.add.name);
+            try testing.expectEqualStrings("me@devbox.ts.net", h.add.ssh_target);
+            try testing.expectEqualStrings("/srv/ravine", h.add.remote_data.?);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(parse(&.{ "host", "add", "devbox", "devbox" }).what.host.add.remote_data == null);
+    try testing.expect(parse(&.{ "host", "list" }).what.host == .list);
+    try testing.expectEqualStrings("devbox", parse(&.{ "host", "remove", "devbox" }).what.host.remove);
+    try testing.expect(parse(&.{ "host", "status" }).what.host.status == null);
+    try testing.expectEqualStrings("devbox", parse(&.{ "host", "status", "devbox" }).what.host.status.?);
+    try testing.expectEqualStrings("/d", parse(&.{ "host", "list", "--data=/d" }).data.?);
+    for ([_][]const []const u8{
+        &.{"host"},
+        &.{ "host", "explode" },
+        &.{ "host", "add" },
+        &.{ "host", "add", "devbox" },
+        &.{ "host", "add", "devbox", "h", "extra" },
+        &.{ "host", "add", "devbox", "h", "--remote-data" },
+        &.{ "host", "add", "devbox", "-oProxyCommand=x" },
+        &.{ "host", "list", "devbox" },
+        &.{ "host", "list", "--remote-data", "/d" },
+        &.{ "host", "list", "--json" },
+        &.{ "host", "remove" },
+        &.{ "host", "remove", "a", "b" },
+        &.{ "host", "status", "a", "b" },
+        &.{ "host", "status", "--host", "devbox" },
+    }) |args| try testing.expectEqual(Problem.host_usage, try problemOf(args));
+
+    const status = parse(&.{ "store", "status" }).what.store;
+    try testing.expect(status.what == .status and status.host == null);
+    const grow = parse(&.{ "store", "grow", "80", "--host", "devbox" }).what.store;
+    try testing.expectEqual(@as(u64, 80), grow.what.grow);
+    try testing.expectEqualStrings("devbox", grow.host.?);
+    try testing.expect(parse(&.{ "store", "status", "--host=local" }).what.store.host == null);
+    for ([_][]const []const u8{
+        &.{"store"},
+        &.{ "store", "shrink", "1" },
+        &.{ "store", "status", "1" },
+        &.{ "store", "grow" },
+        &.{ "store", "grow", "0" },
+        &.{ "store", "grow", "ten" },
+        &.{ "store", "grow", "-1" },
+        &.{ "store", "grow", "1", "2" },
+        &.{ "store", "grow", "9999999999" },
+        &.{ "store", "status", "--host" },
+        &.{ "store", "status", "--json" },
+    }) |args| try testing.expectEqual(Problem.store_usage, try problemOf(args));
+    try testing.expectEqualStrings("Dev", (try problemOf(&.{ "store", "status", "--host", "Dev" })).bad_host);
 }

@@ -6,6 +6,7 @@
 //! written, and every other character is refused: nothing is escaped.
 
 const std = @import("std");
+const hosts = @import("io").hosts;
 
 /// The longest alias, user and path, in bytes.
 pub const alias_max = 32;
@@ -28,6 +29,24 @@ pub fn validAlias(s: []const u8) bool {
         if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
     }
     return !std.mem.eql(u8, s, "localhost");
+}
+
+/// A computer of another machine, as `ssh` is given it: `<computer>.<host>`, such as
+/// `api.devbox` (`multi-host-fleet`). The computer's half is an alias as on this machine and
+/// the host's half the name the host is registered under, itself an alias and never `local`, so
+/// the whole holds one dot and still no wildcard, negation, space, quote or option. A name of
+/// this machine has no dot, and one of another always has: the two never collide.
+pub fn validRemoteAlias(s: []const u8) bool {
+    return remoteParts(s) != null;
+}
+
+/// The two halves of a remote alias, or null when it is none.
+pub fn remoteParts(s: []const u8) ?struct { computer: []const u8, host: []const u8 } {
+    const dot = std.mem.indexOfScalar(u8, s, '.') orelse return null;
+    const computer = s[0..dot];
+    const host = s[dot + 1 ..];
+    if (!validAlias(computer) or !validAlias(host) or !hosts.validName(host)) return null;
+    return .{ .computer = computer, .host = host };
 }
 
 /// A user name on the computer: it begins with a letter or `_`, and holds letters, digits, `_`,
@@ -116,6 +135,53 @@ test "an alias is a computer's name, lowercase, and never an option, a pattern o
         &@as([too_long]u8, @splat('a')),
     };
     for (bad) |s| try testing.expect(!validAlias(s));
+}
+
+test "a remote alias is a computer and a host, one dot between, each half an alias" {
+    for ([_][]const u8{ "api.devbox", "a.b", "try-bun.mac-mini", "c1.h2" }) |ok| {
+        try testing.expect(validRemoteAlias(ok));
+        // It is never a name of this machine, and a name of this machine is never one of another.
+        try testing.expect(!validAlias(ok));
+    }
+    const parts = remoteParts("api.devbox").?;
+    try testing.expectEqualStrings("api", parts.computer);
+    try testing.expectEqualStrings("devbox", parts.host);
+    const bad = [_][]const u8{
+        "",
+        "api",
+        "api.",
+        ".devbox",
+        ".",
+        "api.devbox.extra",
+        "api..devbox",
+        "Api.devbox",
+        "api.Devbox",
+        "api.local",
+        "api.localhost",
+        "localhost.devbox",
+        "1api.devbox",
+        "api.1box",
+        "-oProxyCommand=x.devbox",
+        "api.-oProxyCommand=x",
+        "*.devbox",
+        "api.*",
+        "a?i.devbox",
+        "!api.devbox",
+        "api .devbox",
+        "api. devbox",
+        "api.dev box",
+        "api.devbox\nHost *",
+        "api\".devbox",
+        "api.dev'box",
+        "api.dev%hbox",
+        "api.dev/box",
+        "api@devbox",
+        "api.dev_box",
+        &(@as([too_long]u8, @splat('a')) ++ ".devbox".*),
+        &("api.".* ++ @as([too_long]u8, @splat('a'))),
+    };
+    for (bad) |s| try testing.expect(!validRemoteAlias(s));
+    for ([_][]const u8{ "main", "try-bun" }) |local| try testing.expect(!validRemoteAlias(local));
 }
 
 test "a user is a login name" {

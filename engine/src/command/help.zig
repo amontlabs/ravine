@@ -39,7 +39,10 @@ fn placeholder(p: *const Param) []const u8 {
 /// What a parameter takes, as one or two sentences.
 pub fn writeTakes(w: *Writer, p: *const Param) Error!void {
     switch (p.value) {
-        .id => try w.writeAll("An id: a whole number from 1."),
+        .id => |kind| switch (kind) {
+            .computer => try w.writeAll("A computer: its id, a whole number from 1, or its name, as api; and api.devbox for a computer of the registered host devbox."),
+            .secret, .checkpoint, .link, .port, .receipt => try w.writeAll("An id: a whole number from 1."),
+        },
         .text => |max| {
             try w.print("Text of 1 to {d} bytes.", .{max});
             if (p.rule.about()) |about| try w.print(" {s}", .{about});
@@ -141,6 +144,17 @@ fn writeRavineHelp(w: *Writer) Error!void {
         try w.print("{s}\n", .{table.groupAbout(g)});
     }
     try w.writeAll("\nravine proxy <computer> is no group: ssh runs it as the ProxyCommand of the entries Ravine writes\nfor your SSH settings, and it checks each connection before it hands it over. Beside LANG, LC_* and\nGIT_PROTOCOL, it sends no variable of your Mac unless it is given --allow-env <pattern>.\n");
+    try w.writeAll(
+        \\
+        \\ravine host add <name> <ssh-target>, list, remove <name> and status [<name>] keep the hosts this
+        \\machine reaches beside itself, each over ssh on a network of your own: no port is opened and
+        \\nothing passes through anyone else. A computer of a host is named api.devbox, in ravine and in
+        \\ssh; a name with no dot is always this machine's. Each host keeps its own secrets and record.
+        \\ravine store status and ravine store grow <size-gib> show and grow the store a Linux host
+        \\keeps its computers' disks in. ravine engine relay and ravine proxy-vm <computer> are run by
+        \\ssh on a host, for a ravine on another machine: they are not run by hand.
+        \\
+    );
     try w.writeAll("\nFlags of every command:\n");
     for (&table.global_params) |*p| try writeParamLine(w, p);
     try writeExitCodes(w);
@@ -309,6 +323,7 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
         .secret_value_flag => try w.writeAll("A secret's value is never given as an argument, where other programs and the shell's history can read it. Type it at the prompt ravine secrets add shows, or give --value-stdin or --value-fd."),
         .global_value => |name| {
             if (std.mem.eql(u8, name, "data")) return w.writeAll("--data needs a directory.");
+            if (std.mem.eql(u8, name, "host")) return w.writeAll("--host needs the name of a registered host.");
             try w.print("--{s} takes no value.", .{name});
         },
         .missing => |p| {
@@ -398,6 +413,16 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
         .path_too_long => try w.print("--dest-path, made absolute, is longer than {d} bytes.", .{api.Path.capacity}),
         .proxy_usage => try w.writeAll("ravine proxy takes one computer id: ravine proxy <computer> [--data <dir>] [--allow-env <pattern>]... ssh runs it as the ProxyCommand of a Ravine entry."),
         .ssh_install_usage => try w.writeAll("ravine ssh-install takes optional flags: ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]."),
+        .bad_host => |given| {
+            try w.writeAll("--host ");
+            try writeWord(w, scope, given);
+            try w.writeAll(" names no host: a host's name is lowercase letters, digits and -, starting with a letter, and local is this machine. ravine host list shows the hosts.");
+        },
+        .host_conflict => try w.writeAll("The command line names two hosts. An action is carried out on one: the host --host names, or the one its computers are named with, as api.devbox."),
+        .relay_usage => try w.writeAll("ravine engine relay takes only the data directory: ravine engine relay [--data <dir>]. ssh runs it on a host, for a ravine on another machine."),
+        .proxy_vm_usage => try w.writeAll("ravine proxy-vm takes one computer id: ravine proxy-vm <computer> [--data <dir>]. ssh runs it on a host, for the ravine proxy of another machine."),
+        .host_usage => try w.writeAll("ravine host takes one of: ravine host add <name> <ssh-target> [--remote-data <dir>], ravine host list, ravine host remove <name>, ravine host status [<name>]; each with or without --data <dir>."),
+        .store_usage => try w.writeAll("ravine store takes one of: ravine store status [--host <name>], ravine store grow <size-gib> [--host <name>]; each with or without --data <dir>."),
     }
 }
 
@@ -438,7 +463,18 @@ test "every problem is said in a sentence, and a word given to secrets add is ne
         &.{ "computers", "explode" },
         &.{ "computers", "get" },
         &.{ "computers", "get", "1", "2" },
-        &.{ "computers", "get", "x" },
+        &.{ "computers", "get", "X" },
+        &.{ "computers", "get", "api.local" },
+        &.{ "computers", "list", "--host", "Dev" },
+        &.{ "computers", "list", "--host" },
+        &.{ "computers", "start", "api.devbox", "--host", "mini" },
+        &.{ "engine", "relay", "extra" },
+        &.{"proxy-vm"},
+        &.{ "proxy", "1", "--host", "Dev" },
+        &.{"host"},
+        &.{ "host", "add", "devbox" },
+        &.{ "store", "grow" },
+        &.{ "store", "status", "--host", "Dev" },
         &.{ "--label", "x", "checkpoints", "create", "1" },
         &.{ "checkpoints", "create", "1", "--label" },
         &.{ "receipts", "export", "2", "--include-record=1" },
