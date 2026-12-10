@@ -452,6 +452,13 @@ const import_clean_marker = "ravine-acceptance-clean-readme-2a61";
 /// `.gitignore` leaving `build/` and `*.log` out, an env file and an env override, a link inside
 /// the folder, a link to a file outside it, and a `.git/config` with an SSH remote and a remote
 /// whose URL carries a token.
+/// The first line of `text` that holds `needle`.
+fn lineWith(text: []const u8, needle: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (std.mem.indexOf(u8, line, needle) != null) return line;
+    return null;
+}
+
 fn buildImportFixture(gpa: std.mem.Allocator, tio: std.Io, root: []const u8) !void {
     var script: std.ArrayList(u8) = .empty;
     defer script.deinit(gpa);
@@ -505,16 +512,17 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
     // -----------------------------------------------------------------------------------------
     var run3 = try harness.ScenarioRun.init(scenario_import_at, .use, scenarios[2].clauses);
     std.debug.print("acceptance: setting up computer `imp` with a copy-in of {s}\n", .{app_dir});
-    {
-        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "computers", "setup", "imp", "limited", "--import", app_dir, "--json" }, null);
-        r.deinit(gpa);
-    }
+    // Stopped however the scenario ends: a copy-in that fails leaves its computer running.
     defer {
         if (runRavine(gpa, tio, ravine_bin, data_dir, &.{ "computers", "stop", "2", "--json" }, null)) |*r| {
             var res = r.*;
             res.deinit(gpa);
             waitForComputerState(gpa, tio, ravine_bin, data_dir, "2", "stopped", 30_000) catch {};
         } else |_| {}
+    }
+    {
+        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "computers", "setup", "imp", "limited", "--import", app_dir, "--json" }, null);
+        r.deinit(gpa);
     }
     try waitForComputerState(gpa, tio, ravine_bin, data_dir, "2", "running", 180_000);
 
@@ -526,15 +534,19 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
     const ssh_config = try sys.pathZ(&cfg_buf, "{s}/ssh/config", .{data_dir});
 
     // The copy-in is the follow-up of the start: it is in place once the record holds its line.
+    // The line is among what Ravine itself did (`control`), past the guest's own facts of its
+    // boot; it says the copy is done, and no line of the record holds a value left on the Mac.
     var record_line_ok = false;
     var waited: u32 = 0;
     while (waited < 120_000) : (waited += 1000) {
-        var rq = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", "2", "--limit", "500", "--json" }, null);
+        var rq = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", "2", "--kind", "control", "--json" }, null);
         defer rq.deinit(gpa);
-        if (std.mem.indexOf(u8, rq.stdout, "files_imported") != null) {
-            record_line_ok = std.mem.indexOf(u8, rq.stdout, "\"done\"") != null and
-                std.mem.indexOf(u8, rq.stdout, import_env_marker) == null and
-                std.mem.indexOf(u8, rq.stdout, import_token_marker) == null;
+        if (lineWith(rq.stdout, "\"kind\":\"files_imported\"")) |line| {
+            var all = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", "2", "--json" }, null);
+            defer all.deinit(gpa);
+            record_line_ok = std.mem.indexOf(u8, line, "\"outcome\":{\"kind\":\"done\"}") != null and
+                std.mem.indexOf(u8, all.stdout, import_env_marker) == null and
+                std.mem.indexOf(u8, all.stdout, import_token_marker) == null;
             break;
         }
         sys.sleepMs(1000);
