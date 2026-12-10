@@ -1,0 +1,671 @@
+//! The store a Linux host keeps its computers' disks in (`fork-shares-disk-blocks-v3`): what file
+//! system the data directory is on, how much room it has, and how a store made from a file
+//! grows.
+//!
+//! A fork shares its source's blocks, which XFS and Btrfs do and ext4 does not. On a host whose
+//! drive is ext4, the data directory is an XFS file system kept in one file of that drive, of a
+//! size the user chose, mounted through a loop device:
+//!
+//! ```
+//! ~/.local/share/ravine.xfs   the store's file, allocated whole
+//!   -> /dev/loop7             the loop device the kernel reads it through
+//!   -> ~/.local/share/ravine  the data directory, an XFS file system
+//! ```
+//!
+//! `engine/scripts/linux-setup-xfs-store.sh init` makes it once, as root. `status` says what a
+//! directory is on, and needs no privilege. `growStore` makes the store larger while computers
+//! run: the file is extended (`fallocate`), the loop device is told its new size (`losetup -c`)
+//! and the file system grown to it (`xfs_growfs`). The last two are root's alone, so `growStore`
+//! refuses with `NeedsRoot`, having changed nothing, when it is not run as root. A store only
+//! grows: to make one smaller, a new one is made and the computers moved.
+//!
+//! Whether a directory does share blocks is not read from its file system's name: an XFS made
+//! without reflink shares none. The engine asks the file system itself (`probeReflink`, in the
+//! helper's storage).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const sys = @import("sys.zig");
+
+const c = std.c;
+const is_linux = builtin.os.tag == .linux;
+
+/// The file systems Ravine tells apart.
+pub const Filesystem = enum {
+    xfs,
+    btrfs,
+    apfs,
+    /// ext2, ext3 or ext4, which the kernel gives one number: no block sharing.
+    ext4,
+    tmpfs,
+    other,
+
+    /// Whether the kind of file system can share blocks between a file and its clone. For XFS it
+    /// depends on how it was made: asked of the file system itself, never assumed.
+    pub fn sharing(fs: Filesystem) enum { always, when_made_so, never, unknown } {
+        return switch (fs) {
+            .btrfs, .apfs => .always,
+            .xfs => .when_made_so,
+            .ext4, .tmpfs => .never,
+            .other => .unknown,
+        };
+    }
+};
+
+pub const text_max = sys.path_max;
+
+/// A path or a name the system gave, kept without allocating.
+pub const Text = struct {
+    buf: [text_max]u8 = undefined,
+    len: usize = 0,
+
+    pub fn slice(t: *const Text) []const u8 {
+        return t.buf[0..t.len];
+    }
+
+    fn of(bytes: []const u8) ?Text {
+        if (bytes.len > text_max) return null;
+        var t: Text = .{};
+        @memcpy(t.buf[0..bytes.len], bytes);
+        t.len = bytes.len;
+        return t;
+    }
+};
+
+/// What a directory is stored on.
+pub const Status = struct {
+    filesystem: Filesystem,
+    /// The file system's size, and what of it a user who is not root may still write.
+    total_bytes: u64,
+    free_bytes: u64,
+    /// On Linux: where the file system is mounted, what it is mounted from, and its type as the
+    /// kernel names it (`xfs`, `ext4`). Empty where the system does not say.
+    mount_point: Text = .{},
+    source: Text = .{},
+    type_name: Text = .{},
+    /// The file behind the loop device the file system is mounted from: a store made from a
+    /// file. Null for a file system on a drive of its own.
+    backing_file: ?Text = null,
+
+    /// Whether this is a store `growStore` grows: XFS, on a loop device, over a file.
+    pub fn growable(s: *const Status) bool {
+        return switch (s.filesystem) {
+            .xfs => s.backing_file != null,
+            .btrfs, .apfs, .ext4, .tmpfs, .other => false,
+        };
+    }
+};
+
+pub const StatusError = error{
+    /// The directory is not there.
+    NotFound,
+    /// The system did not say, or this system is neither Linux nor a Mac.
+    Unavailable,
+};
+
+/// What the directory at `path` is stored on.
+pub fn status(path: [:0]const u8) StatusError!Status {
+    if (is_linux) return linuxStatus(path);
+    if (sys.is_darwin) return darwinStatus(path);
+    return error.Unavailable;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Linux
+// ---------------------------------------------------------------------------------------------
+
+/// `struct statfs` of a 64-bit Linux, where every field but the id is a `long`.
+const LinuxStatfs = extern struct {
+    type: c_long,
+    bsize: c_long,
+    blocks: c_ulong,
+    bfree: c_ulong,
+    bavail: c_ulong,
+    files: c_ulong,
+    ffree: c_ulong,
+    fsid: [2]c_int,
+    namelen: c_long,
+    frsize: c_long,
+    flags: c_long,
+    spare: [4]c_long,
+};
+
+comptime {
+    if (is_linux) switch (builtin.cpu.arch) {
+        .x86_64, .aarch64 => std.debug.assert(@sizeOf(LinuxStatfs) == 120),
+        else => @compileError("struct statfs is declared here for a 64-bit Linux on x86_64 or aarch64 only"),
+    };
+}
+
+/// The numbers the kernel gives file systems (`<linux/magic.h>`).
+const xfs_magic = 0x58465342;
+const btrfs_magic = 0x9123683E;
+const ext_magic = 0xEF53;
+const tmpfs_magic = 0x01021994;
+
+fn linuxKind(magic: u64) Filesystem {
+    return switch (magic) {
+        xfs_magic => .xfs,
+        btrfs_magic => .btrfs,
+        ext_magic => .ext4,
+        tmpfs_magic => .tmpfs,
+        else => .other,
+    };
+}
+
+fn linuxStatus(path: [:0]const u8) StatusError!Status {
+    const statfs = @extern(*const fn ([*:0]const u8, *LinuxStatfs) callconv(.c) c_int, .{ .name = "statfs" });
+    var st: LinuxStatfs = undefined;
+    if (statfs(path.ptr, &st) != 0) return switch (c.errno(@as(c_int, -1))) {
+        .NOENT, .NOTDIR => error.NotFound,
+        else => error.Unavailable,
+    };
+    // Blocks are counted in fragments, which most file systems make as large as a block.
+    const unit: u64 = @intCast(if (st.frsize > 0) st.frsize else st.bsize);
+    var out: Status = .{
+        .filesystem = linuxKind(@as(u64, @bitCast(@as(i64, st.type))) & 0xffff_ffff),
+        .total_bytes = std.math.mul(u64, st.blocks, unit) catch return error.Unavailable,
+        .free_bytes = std.math.mul(u64, st.bavail, unit) catch return error.Unavailable,
+    };
+    // Where it is mounted, by the path with every link resolved: the mount whose point is the
+    // longest start of it.
+    var real_buf: [sys.path_max]u8 = undefined;
+    const real = sys.realpath(path, &real_buf) catch |err| switch (err) {
+        error.NotFound => return error.NotFound,
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.Unavailable,
+    };
+    var table_buf: [256 * 1024]u8 = undefined;
+    const table = readSmall("/proc/self/mountinfo", &table_buf) orelse return error.Unavailable;
+    const mount = mountOf(table, real) orelse return error.Unavailable;
+    out.mount_point = mount.point;
+    out.source = Text.of(mount.source) orelse return error.Unavailable;
+    out.type_name = Text.of(mount.type_name) orelse return error.Unavailable;
+    if (loopName(mount.source)) |loop| {
+        var sys_buf: sys.PathBuf = undefined;
+        const backing_path = sys.pathZ(&sys_buf, "/sys/block/{s}/loop/backing_file", .{loop}) catch return error.Unavailable;
+        var file_buf: [text_max + 1]u8 = undefined;
+        if (readSmall(backing_path, &file_buf)) |text| {
+            out.backing_file = Text.of(std.mem.trimEnd(u8, text, "\n")) orelse return error.Unavailable;
+        }
+    }
+    return out;
+}
+
+/// The whole of a small file of `/proc` or `/sys`; null when it does not read or does not fit.
+fn readSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const fd = c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (fd < 0) return null;
+    defer sys.close(fd);
+    const n = sys.readFull(fd, buf) catch return null;
+    // Full to the last byte: there may be more than was read.
+    if (n == buf.len) return null;
+    return buf[0..n];
+}
+
+/// A mount, as a line of `/proc/self/mountinfo` says it.
+pub const Mount = struct {
+    point: Text,
+    type_name: []const u8,
+    source: []const u8,
+};
+
+/// The mount that holds `path`, which has every link resolved, among the lines of
+/// `/proc/self/mountinfo`: the one whose mount point is the longest start of the path, and of
+/// two on one point the later, which covers the earlier. A line reads
+/// `id parent major:minor root point options [tags...] - type source options`.
+pub fn mountOf(table: []const u8, path: []const u8) ?Mount {
+    var best: ?Mount = null;
+    var lines = std.mem.splitScalar(u8, table, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        var point_text: []const u8 = "";
+        for (0..5) |i| {
+            const field = fields.next() orelse break;
+            if (i == 4) point_text = field;
+        }
+        if (point_text.len == 0) continue;
+        // Past the tags, whose number varies, to the dash that ends them.
+        while (fields.next()) |field| {
+            if (std.mem.eql(u8, field, "-")) break;
+        } else continue;
+        const type_name = fields.next() orelse continue;
+        const source = fields.next() orelse continue;
+        const point = unescape(point_text) orelse continue;
+        if (!holds(point.slice(), path)) continue;
+        if (best) |b| {
+            if (point.len < b.point.len) continue;
+        }
+        best = .{ .point = point, .type_name = type_name, .source = source };
+    }
+    return best;
+}
+
+/// Whether the directory `point` is `path` or holds it.
+fn holds(point: []const u8, path: []const u8) bool {
+    if (std.mem.eql(u8, point, "/")) return std.mem.startsWith(u8, path, "/");
+    if (!std.mem.startsWith(u8, path, point)) return false;
+    return path.len == point.len or path[point.len] == '/';
+}
+
+/// A path of `mountinfo` as it is: a space, a tab, a newline and a backslash are written there
+/// as a backslash and three octal digits.
+fn unescape(text: []const u8) ?Text {
+    var out: Text = .{};
+    var i: usize = 0;
+    while (i < text.len) {
+        if (out.len == text_max) return null;
+        if (text[i] == '\\') {
+            if (text.len - i < 4) return null;
+            out.buf[out.len] = std.fmt.parseInt(u8, text[i + 1 .. i + 4], 8) catch return null;
+            i += 4;
+        } else {
+            out.buf[out.len] = text[i];
+            i += 1;
+        }
+        out.len += 1;
+    }
+    return out;
+}
+
+/// `loop7` for `/dev/loop7`: the name of a loop device, or null for any other source.
+pub fn loopName(source: []const u8) ?[]const u8 {
+    const prefix = "/dev/";
+    if (!std.mem.startsWith(u8, source, prefix ++ "loop")) return null;
+    const name = source[prefix.len..];
+    if (name.len == "loop".len) return null;
+    for (name["loop".len..]) |ch| {
+        if (!std.ascii.isDigit(ch)) return null;
+    }
+    return name;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A Mac
+// ---------------------------------------------------------------------------------------------
+
+/// `struct statfs` of macOS, with 64-bit inodes.
+const DarwinStatfs = extern struct {
+    bsize: u32,
+    iosize: i32,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [2]i32,
+    owner: u32,
+    type: u32,
+    flags: u32,
+    fssubtype: u32,
+    fstypename: [16]u8,
+    mntonname: [1024]u8,
+    mntfromname: [1024]u8,
+    flags_ext: u32,
+    reserved: [7]u32,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(DarwinStatfs) == 2168);
+}
+
+fn darwinStatus(path: [:0]const u8) StatusError!Status {
+    // An Intel Mac keeps the older layout under the plain name.
+    const name = if (builtin.cpu.arch == .x86_64) "statfs$INODE64" else "statfs";
+    const statfs = @extern(*const fn ([*:0]const u8, *DarwinStatfs) callconv(.c) c_int, .{ .name = name });
+    var st: DarwinStatfs = undefined;
+    if (statfs(path.ptr, &st) != 0) return switch (c.errno(@as(c_int, -1))) {
+        .NOENT, .NOTDIR => error.NotFound,
+        else => error.Unavailable,
+    };
+    const type_name = std.mem.sliceTo(&st.fstypename, 0);
+    return .{
+        .filesystem = if (std.mem.eql(u8, type_name, "apfs")) .apfs else .other,
+        .total_bytes = std.math.mul(u64, st.blocks, st.bsize) catch return error.Unavailable,
+        .free_bytes = std.math.mul(u64, st.bavail, st.bsize) catch return error.Unavailable,
+        .mount_point = Text.of(std.mem.sliceTo(&st.mntonname, 0)) orelse return error.Unavailable,
+        .source = Text.of(std.mem.sliceTo(&st.mntfromname, 0)) orelse return error.Unavailable,
+        .type_name = Text.of(type_name) orelse return error.Unavailable,
+    };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Growing a store
+// ---------------------------------------------------------------------------------------------
+
+/// A size as a person writes it: a whole number of bytes, or one followed by `K`, `M`, `G` or
+/// `T`, each 1024 of the one before. Null for anything else, and for a size no `u64` holds.
+pub fn parseSize(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    const unit: u64 = switch (text[text.len - 1]) {
+        'K', 'k' => 1 << 10,
+        'M', 'm' => 1 << 20,
+        'G', 'g' => 1 << 30,
+        'T', 't' => 1 << 40,
+        else => 1,
+    };
+    const digits = if (unit == 1) text else text[0 .. text.len - 1];
+    if (digits.len == 0) return null;
+    for (digits) |ch| {
+        if (!std.ascii.isDigit(ch)) return null;
+    }
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return std.math.mul(u64, n, unit) catch null;
+}
+
+/// How much larger a store is asked to be.
+pub const Growth = union(enum) {
+    /// The store's new size.
+    to: u64,
+    /// What is added to the size it has.
+    by: u64,
+};
+
+/// The smallest step a store grows by, and what its size is a multiple of: one megabyte.
+pub const grow_unit: u64 = 1 << 20;
+
+pub const GrowError = error{
+    /// The directory is not there.
+    NotFound,
+    /// The directory is not on a store made from a file: there is no file of Ravine's to grow.
+    NotAStoreFile,
+    /// The size asked is not larger than the store's, by at least `grow_unit`.
+    NotLarger,
+    /// Growing a store is root's alone: nothing was changed.
+    NeedsRoot,
+    /// The drive that holds the store's file has no room for it at that size: nothing was
+    /// changed.
+    NoSpace,
+    /// `losetup` or `xfs_growfs` is not installed (`util-linux`, `xfsprogs`).
+    ToolMissing,
+    /// A step failed. The store is as large as it was, or larger, and never smaller: growing it
+    /// again takes up where this stopped.
+    Failed,
+    /// This system has no such store.
+    Unsupported,
+};
+
+/// The size a store of `current` bytes has once grown as `growth` asks: a multiple of
+/// `grow_unit`, rounded up. `NotLarger` unless it is at least one unit more.
+pub fn grownSize(current: u64, growth: Growth) error{NotLarger}!u64 {
+    const asked = switch (growth) {
+        .to => |size| size,
+        .by => |more| std.math.add(u64, current, more) catch return error.NotLarger,
+    };
+    const rounded = std.mem.alignBackward(u64, std.math.add(u64, asked, grow_unit - 1) catch return error.NotLarger, grow_unit);
+    const floor = std.math.add(u64, std.mem.alignBackward(u64, current, grow_unit), grow_unit) catch return error.NotLarger;
+    if (rounded < floor) return error.NotLarger;
+    return rounded;
+}
+
+/// What a growth did, in exact bytes.
+pub const Grown = struct {
+    /// The store's file, before and after.
+    file_before: u64,
+    file_after: u64,
+    /// The file system, before and after.
+    total_before: u64,
+    total_after: u64,
+};
+
+/// A program a growth runs, and how: its exit code, or why it did not run.
+pub const Tool = *const fn (argv: [*:null]const ?[*:0]const u8) error{ ToolMissing, Failed }!u8;
+
+/// Grows the store that holds the directory at `path`, while it is mounted and in use. Root
+/// alone can: anyone else is refused before anything changes.
+pub fn growStore(path: [:0]const u8, growth: Growth) GrowError!Grown {
+    return growStoreWith(path, growth, sys.geteuid() == 0, runTool);
+}
+
+/// `growStore`, told whether it runs as root and what runs its tools.
+pub fn growStoreWith(path: [:0]const u8, growth: Growth, root: bool, tool: Tool) GrowError!Grown {
+    if (!is_linux) return error.Unsupported;
+    const before = status(path) catch |err| switch (err) {
+        error.NotFound => return error.NotFound,
+        error.Unavailable => return error.Failed,
+    };
+    if (!before.growable()) return error.NotAStoreFile;
+    const backing = before.backing_file orelse return error.NotAStoreFile;
+    var file_buf: sys.PathBuf = undefined;
+    const file = sys.pathZ(&file_buf, "{s}", .{backing.slice()}) catch return error.Failed;
+    const file_before = (sys.stat(file) catch return error.Failed).size;
+    // A growth cut short left a file larger than its file system: the same request finishes
+    // it, so the size to pass is the file system's, not the file's.
+    const target = try grownSize(@min(file_before, before.total_bytes), growth);
+    if (!root) return error.NeedsRoot;
+
+    if (file_before < target) try extendFile(file, file_before, target);
+    var source_buf: sys.PathBuf = undefined;
+    const source = sys.pathZ(&source_buf, "{s}", .{before.source.slice()}) catch return error.Failed;
+    var point_buf: sys.PathBuf = undefined;
+    const point = sys.pathZ(&point_buf, "{s}", .{before.mount_point.slice()}) catch return error.Failed;
+    // The loop device reads its file's new size, then XFS takes all of the device.
+    if (try tool(&[_:null]?[*:0]const u8{ "losetup", "-c", source.ptr }) != 0) return error.Failed;
+    if (try tool(&[_:null]?[*:0]const u8{ "xfs_growfs", point.ptr }) != 0) return error.Failed;
+    const after = status(path) catch return error.Failed;
+    if (after.total_bytes <= before.total_bytes) return error.Failed;
+    return .{
+        .file_before = file_before,
+        .file_after = (sys.stat(file) catch return error.Failed).size,
+        .total_before = before.total_bytes,
+        .total_after = after.total_bytes,
+    };
+}
+
+/// Makes the file at `path`, of `from` bytes, `to` bytes long, every block of the growth
+/// allocated: a store never runs out of room its size promised. A drive that allocates nothing
+/// ahead grows the file all the same, with holes.
+fn extendFile(path: [:0]const u8, from: u64, to: u64) GrowError!void {
+    const fd = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c.mode_t, 0));
+    if (fd < 0) return switch (c.errno(fd)) {
+        .ACCES, .PERM => error.NeedsRoot,
+        else => error.Failed,
+    };
+    defer sys.close(fd);
+    const at = std.math.cast(c.off_t, from) orelse return error.Failed;
+    const more = std.math.cast(c.off_t, to - from) orelse return error.Failed;
+    while (true) {
+        const rc = fallocate(fd, 0, at, more);
+        if (rc == 0) break;
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            .NOSPC, .DQUOT => return error.NoSpace,
+            .OPNOTSUPP => {
+                sys.truncate(fd, to) catch return error.Failed;
+                break;
+            },
+            else => return error.Failed,
+        }
+    }
+    sys.flush(fd) catch return error.Failed;
+}
+
+extern "c" fn fallocate(fd: c.fd_t, mode: c_int, offset: c.off_t, len: c.off_t) c_int;
+
+/// Where the system keeps the tools a growth runs. No `PATH` of whoever called is searched: the
+/// tools run as root.
+const tool_dirs = [_][]const u8{ "/usr/sbin", "/sbin", "/usr/bin", "/bin" };
+
+/// Runs `argv[0]`, found in `tool_dirs`, with a fixed environment and no input, and waits for
+/// it: its exit code.
+fn runTool(argv: [*:null]const ?[*:0]const u8) error{ ToolMissing, Failed }!u8 {
+    const name = std.mem.span(argv[0] orelse return error.Failed);
+    var path_buf: sys.PathBuf = undefined;
+    const path = for (tool_dirs) |dir| {
+        const candidate = sys.pathZ(&path_buf, "{s}/{s}", .{ dir, name }) catch return error.Failed;
+        if (c.access(candidate.ptr, c.X_OK) == 0) break candidate;
+    } else return error.ToolMissing;
+    const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C" };
+    const pid = c.fork();
+    if (pid < 0) return error.Failed;
+    if (pid == 0) {
+        // Between the fork and the program, system calls alone.
+        const null_fd = c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+        if (null_fd < 0) c._exit(126);
+        if (c.dup2(null_fd, c.STDIN_FILENO) < 0) c._exit(126);
+        _ = c.execve(path.ptr, argv, &env);
+        c._exit(127);
+    }
+    var raw: c_int = 0;
+    while (true) {
+        const rc = c.waitpid(pid, &raw, 0);
+        if (rc == pid) break;
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            else => return error.Failed,
+        }
+    }
+    const ended: u32 = @bitCast(raw);
+    if (!c.W.IFEXITED(ended)) return error.Failed;
+    return c.W.EXITSTATUS(ended);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "a size is a number of bytes, or one with a unit of 1024s, and nothing else" {
+    try testing.expectEqual(@as(?u64, 4096), parseSize("4096"));
+    try testing.expectEqual(@as(?u64, 1 << 10), parseSize("1K"));
+    try testing.expectEqual(@as(?u64, 64 << 20), parseSize("64m"));
+    try testing.expectEqual(@as(?u64, 200 << 30), parseSize("200G"));
+    try testing.expectEqual(@as(?u64, 2 << 40), parseSize("2T"));
+    try testing.expectEqual(@as(?u64, 0), parseSize("0"));
+    for ([_][]const u8{ "", "G", "-1", "+5G", "1.5G", "1 G", "10GB", "0x10", "99999999999999999999", "18014398509481984K" }) |bad| {
+        try testing.expectEqual(@as(?u64, null), parseSize(bad));
+    }
+}
+
+test "a store grows to a size or by one, in whole megabytes, and never to less than one more" {
+    const gib: u64 = 1 << 30;
+    try testing.expectEqual(64 * gib, try grownSize(32 * gib, .{ .to = 64 * gib }));
+    try testing.expectEqual(40 * gib, try grownSize(32 * gib, .{ .by = 8 * gib }));
+    // Rounded up to a megabyte.
+    try testing.expectEqual(32 * gib + grow_unit, try grownSize(32 * gib, .{ .by = 1 }));
+    try testing.expectEqual(32 * gib + 2 * grow_unit, try grownSize(32 * gib, .{ .to = 32 * gib + grow_unit + 1 }));
+    // A store whose size is not a whole megabyte still grows by one at least.
+    try testing.expectEqual(2 * grow_unit, try grownSize(grow_unit + 5, .{ .by = 1 }));
+    // The same size, a smaller one, nothing, and sizes no number holds.
+    try testing.expectError(error.NotLarger, grownSize(32 * gib, .{ .to = 32 * gib }));
+    try testing.expectError(error.NotLarger, grownSize(32 * gib, .{ .to = 16 * gib }));
+    try testing.expectError(error.NotLarger, grownSize(32 * gib, .{ .to = 0 }));
+    try testing.expectError(error.NotLarger, grownSize(32 * gib, .{ .by = 0 }));
+    try testing.expectError(error.NotLarger, grownSize(32 * gib, .{ .by = std.math.maxInt(u64) }));
+    try testing.expectError(error.NotLarger, grownSize(32 * gib, .{ .to = std.math.maxInt(u64) }));
+}
+
+test "the mount that holds a path is the deepest one, the later of two on one point, with its spaces read back" {
+    const table =
+        "25 30 0:23 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n" ++
+        "30 1 8:6 / / rw,relatime shared:1 - ext4 /dev/sda6 rw\n" ++
+        "41 30 0:36 / /tmp rw,nosuid,nodev shared:19 - tmpfs tmpfs rw,size=7949404k\n" ++
+        "98 30 7:7 / /home/u/.local/share/ravine rw,noatime shared:55 - xfs /dev/loop7 rw,attr2,inode64\n" ++
+        "99 30 0:50 / /mnt/my\\040disk rw - btrfs /dev/sdb1 rw\n" ++
+        "101 30 0:60 / /mnt/over rw - ext4 /dev/sdc1 rw\n" ++
+        "102 101 0:61 / /mnt/over rw master:3 shared:9 - xfs /dev/sdd1 rw\n" ++
+        "a line that is no mount\n";
+    const store = mountOf(table, "/home/u/.local/share/ravine/computers/c-1").?;
+    try testing.expectEqualStrings("/home/u/.local/share/ravine", store.point.slice());
+    try testing.expectEqualStrings("xfs", store.type_name);
+    try testing.expectEqualStrings("/dev/loop7", store.source);
+    try testing.expectEqualStrings("loop7", loopName(store.source).?);
+    // The directory itself, and one whose name only starts alike.
+    try testing.expectEqualStrings("xfs", mountOf(table, "/home/u/.local/share/ravine").?.type_name);
+    try testing.expectEqualStrings("ext4", mountOf(table, "/home/u/.local/share/ravine-old").?.type_name);
+    try testing.expectEqualStrings("/", mountOf(table, "/home/u").?.point.slice());
+    try testing.expectEqualStrings("tmpfs", mountOf(table, "/tmp/x").?.type_name);
+    try testing.expectEqualStrings("/mnt/my disk", mountOf(table, "/mnt/my disk/data").?.point.slice());
+    try testing.expectEqualStrings("/dev/sdd1", mountOf(table, "/mnt/over/a").?.source);
+    try testing.expect(mountOf("", "/home") == null);
+    try testing.expect(mountOf(table, "relative") == null);
+    for ([_][]const u8{ "/dev/sda6", "/dev/loop", "/dev/loop7p1", "/dev/looper", "loop7", "tmpfs" }) |source| {
+        try testing.expect(loopName(source) == null);
+    }
+}
+
+test "a kind of file system says whether it can share blocks, and a store that grows is XFS over a file" {
+    try testing.expectEqual(Filesystem.xfs, linuxKind(xfs_magic));
+    try testing.expectEqual(Filesystem.btrfs, linuxKind(btrfs_magic));
+    try testing.expectEqual(Filesystem.ext4, linuxKind(ext_magic));
+    try testing.expectEqual(Filesystem.tmpfs, linuxKind(tmpfs_magic));
+    try testing.expectEqual(Filesystem.other, linuxKind(0x6969));
+    try testing.expect(Filesystem.ext4.sharing() == .never);
+    try testing.expect(Filesystem.xfs.sharing() == .when_made_so);
+    try testing.expect(Filesystem.btrfs.sharing() == .always);
+    var s: Status = .{ .filesystem = .xfs, .total_bytes = 1, .free_bytes = 1 };
+    try testing.expect(!s.growable());
+    s.backing_file = Text.of("/home/u/.local/share/ravine.xfs");
+    try testing.expect(s.growable());
+    s.filesystem = .ext4;
+    try testing.expect(!s.growable());
+}
+
+test "a directory's status names its file system, its room and where it is mounted" {
+    if (!is_linux and !sys.is_darwin) return;
+    const s = try status("/tmp");
+    try testing.expect(s.total_bytes > 0);
+    try testing.expect(s.free_bytes <= s.total_bytes);
+    try testing.expect(s.mount_point.len > 0);
+    try testing.expect(s.type_name.len > 0);
+    if (sys.is_darwin) try testing.expectEqual(Filesystem.apfs, s.filesystem);
+    // The root of everything is mounted at itself.
+    try testing.expectEqualStrings("/", (try status("/")).mount_point.slice());
+    try testing.expectError(error.NotFound, status("/nowhere-at-all/ravine"));
+}
+
+/// A tool that must not run.
+fn noTool(_: [*:null]const ?[*:0]const u8) error{ ToolMissing, Failed }!u8 {
+    return error.Failed;
+}
+
+test "a directory that is not on a store made from a file is not grown, whoever asks" {
+    if (!is_linux) {
+        try testing.expectError(error.Unsupported, growStoreWith("/tmp", .{ .by = grow_unit }, true, noTool));
+        return;
+    }
+    // The system's own temporary files are on no XFS file of Ravine's.
+    try testing.expectError(error.NotAStoreFile, growStoreWith("/proc", .{ .by = grow_unit }, true, noTool));
+    try testing.expectError(error.NotFound, growStoreWith("/nowhere-at-all/ravine", .{ .by = grow_unit }, true, noTool));
+}
+
+/// The tools of a growth, counted: for a store this test was given.
+const CountedTools = struct {
+    var runs: usize = 0;
+
+    fn run(argv: [*:null]const ?[*:0]const u8) error{ ToolMissing, Failed }!u8 {
+        runs += 1;
+        return runTool(argv);
+    }
+};
+
+test "a store named by RAVINE_TEST_XFS_STORE refuses whoever is not root and a size not larger, changing nothing, and grows for root" {
+    if (!is_linux) return;
+    // A real store is root's to make (`engine/scripts/linux-setup-xfs-store.sh init`): the test
+    // runs on the one it is given, and on none says nothing.
+    const dir = sys.getenv("RAVINE_TEST_XFS_STORE") orelse return;
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}", .{dir});
+    const before = try status(path);
+    try testing.expectEqual(Filesystem.xfs, before.filesystem);
+    try testing.expect(before.growable());
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}", .{before.backing_file.?.slice()});
+    const file_before = (try sys.stat(file)).size;
+
+    try testing.expectError(error.NotLarger, growStoreWith(path, .{ .to = before.total_bytes }, true, noTool));
+    try testing.expectError(error.NotLarger, growStoreWith(path, .{ .by = 0 }, true, noTool));
+    try testing.expectError(error.NeedsRoot, growStoreWith(path, .{ .by = 64 * grow_unit }, false, noTool));
+    try testing.expectEqual(file_before, (try sys.stat(file)).size);
+    try testing.expectEqual(before.total_bytes, (try status(path)).total_bytes);
+    if (sys.geteuid() != 0) return;
+
+    CountedTools.runs = 0;
+    const grown = try growStoreWith(path, .{ .by = 64 * grow_unit }, true, CountedTools.run);
+    try testing.expectEqual(@as(usize, 2), CountedTools.runs);
+    try testing.expectEqual(file_before, grown.file_before);
+    try testing.expectEqual(file_before + 64 * grow_unit, grown.file_after);
+    try testing.expectEqual(before.total_bytes, grown.total_before);
+    try testing.expect(grown.total_after > grown.total_before);
+    try testing.expectEqual(grown.total_after, (try status(path)).total_bytes);
+}

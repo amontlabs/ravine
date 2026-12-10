@@ -1319,13 +1319,15 @@ const ProbeDir = struct {
         return d.path_buf[0..d.len];
     }
 
+    /// What is left when a removal fails is a test's files among the machine's temporary ones:
+    /// nothing reads them.
     fn remove(d: *ProbeDir) void {
         var posix = PosixStorageIo.init(d.path()) catch return;
+        defer posix.deinit();
         var names: Names = .{};
         const s = posix.storage();
-        s.list(&names) catch {};
-        for (names.slice()) |n| s.unlink(n.slice()) catch {};
-        posix.deinit();
+        s.list(&names) catch return;
+        for (names.slice()) |n| s.unlink(n.slice()) catch continue;
         _ = c.rmdir(&d.path_buf);
     }
 };

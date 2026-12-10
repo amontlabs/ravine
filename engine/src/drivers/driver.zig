@@ -333,6 +333,8 @@ pub const ssh_keygen = @import("ssh_keygen.zig");
 pub const seed_iso = @import("seed_iso.zig");
 pub const download = @import("download.zig");
 pub const base_image = @import("base_image.zig");
+/// What a Linux host must have before the helper driver runs a computer on it.
+pub const linux_host = @import("linux_host.zig");
 
 test {
     _ = helper;
@@ -340,6 +342,7 @@ test {
     _ = seed_iso;
     _ = download;
     _ = base_image;
+    _ = linux_host;
 }
 
 /// What a driver can do with an effect today.

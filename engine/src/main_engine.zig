@@ -7,9 +7,10 @@
 //!             [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]
 //! ```
 //!
-//! The values of secrets are kept in the Mac's Keychain. `--keychain-in-memory` keeps them in the
-//! engine's memory alone, lost when it stops: for tests, which never reach the Keychain of the
-//! Mac they run on.
+//! The values of secrets are kept in the Mac's Keychain, and on a Linux host, which has none,
+//! in an encrypted file of the data directory (`io.keychain.File`). `--keychain-in-memory` keeps
+//! them in the engine's memory alone, lost when it stops: for tests, which never reach the
+//! Keychain of the Mac they run on.
 //!
 //! `--driver` names what carries effects out: `local`, when it is not given, completes the
 //! effects that change only the engine's own metadata and fails the others; `helper` runs every
@@ -18,6 +19,11 @@
 //! Helpers are started by the engine itself unless `--launchd` makes each a launchd job. The
 //! helper flags are refused with the local driver. Every flag that takes a value refuses another
 //! flag in its place.
+//!
+//! On Linux the helper driver runs computers with KVM and forks their disks by sharing blocks:
+//! an engine whose user cannot open `/dev/kvm`, or whose data directory is on a file system that
+//! shares none, as ext4, says which and what puts it right, and does not start
+//! (`drivers.linux_host`).
 //!
 //! The data directory is `--data`, else `$RAVINE_DATA`, else `~/Library/Application Support/Ravine`
 //! on a Mac and `$XDG_DATA_HOME/ravine` or `~/.local/share/ravine` on Linux; a variable set to nothing
@@ -40,7 +46,8 @@ fn onSignal(_: std.posix.SIG) callconv(.c) void {
 }
 
 fn say(comptime fmt: []const u8, args: anytype) void {
-    var buf: [512]u8 = undefined;
+    // Room for a path of the longest kind and the words around it.
+    var buf: [sys.path_max + 1024]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch |err| switch (err) {
         error.NoSpaceLeft => return,
     };
@@ -207,6 +214,32 @@ fn selfPath(buf: *sys.PathBuf) ?[]const u8 {
     return sys.realpath(raw[0..given.len :0], buf) catch null;
 }
 
+/// Whether this Linux host lacks what the helper driver needs to run computers from `dir`
+/// (`drivers.linux_host`): said on standard error, by its name and with what puts it right.
+fn refusedHost(dir: []const u8) bool {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir_z = sys.pathZ(&dir_buf, "{s}", .{dir}) catch |err| switch (err) {
+        // The engine names a path too long when it starts.
+        error.NameTooLong => return false,
+    };
+    const problem = drivers.linux_host.check(dir_z, .{}) orelse return false;
+    switch (problem) {
+        .kvm_unavailable => say("ravine-engine: {s}: /dev/kvm is not there", .{problem.name()}),
+        .kvm_not_permitted => say("ravine-engine: {s}: /dev/kvm is there, and this user cannot open it", .{problem.name()}),
+        .store_shares_no_blocks => {
+            // What the directory is on, when the system says.
+            const on: io.xfs_store.Text = if (io.xfs_store.status(dir_z)) |s| s.type_name else |err| switch (err) {
+                error.NotFound, error.Unavailable => .{},
+            };
+            const fs = if (on.len == 0) "a file system" else on.slice();
+            say("ravine-engine: {s}: the data directory {s} is on {s}, which shares no blocks between a computer's disk and its forks", .{ problem.name(), dir, fs });
+        },
+        .store_not_checked => say("ravine-engine: {s}: the data directory {s} could not be asked whether it shares blocks", .{ problem.name(), dir }),
+    }
+    say("ravine-engine: {s}", .{problem.remedy()});
+    return true;
+}
+
 /// Makes the process safe before it opens a file or holds a secret. Descriptors 0, 1 and 2 are
 /// open, so no file of the engine takes one of their numbers and receives what it says on
 /// standard error. It can write no core file.
@@ -268,6 +301,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     };
 
+    if (builtin.os.tag == .linux and run.driver == .helper) {
+        if (refusedHost(dir)) return 1;
+    }
+
     var local: drivers.LocalDriver = .{};
     const gpa = std.heap.c_allocator;
     var ravine_buf: sys.PathBuf = undefined;
@@ -301,10 +338,27 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // The helper driver is freed after the engine, which lets it go first.
     defer if (helper) |h| h.deinit();
     const chosen = if (helper) |h| h.driver() else local.driver();
+    // On a Linux host, an encrypted file of the data directory stands in for the Keychain.
+    var vault: ?io.keychain.File = if (builtin.os.tag == .linux and !run.keychain_in_memory)
+        io.keychain.File.init(gpa, dir, default_data.Env.process) catch |err| switch (err) {
+            error.NameTooLong => {
+                say("ravine-engine: name_too_long", .{});
+                return 1;
+            },
+        }
+    else
+        null;
+    defer if (vault) |*v| v.deinit();
+    const vault_keychain: ?io.keychain.Keychain = if (vault) |*v| v.keychain() else null;
     // In memory: null, the engine's own Keychain in its memory.
-    const kc: ?*const io.keychain.Keychain = if (run.keychain_in_memory) null else &io.keychain.system;
+    const kc: ?*const io.keychain.Keychain = if (run.keychain_in_memory) null else if (vault_keychain) |*k| k else &io.keychain.system;
     const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = chosen, .keychain = kc, .managed_by_app = run.managed_by_app }) catch |err| {
         say("ravine-engine: {s}", .{failureName(err)});
+        // The vault says why it did not hand the values back.
+        if (vault) |*v| switch (v.problem) {
+            .none => {},
+            else => |problem| say("ravine-engine: {s} ({s})", .{ problem.text(), v.keyPath() }),
+        };
         return 1;
     };
     running = engine;

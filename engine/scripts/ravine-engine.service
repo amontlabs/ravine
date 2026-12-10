@@ -1,0 +1,58 @@
+# Ravine's engine on a Linux host, as a service of the user who owns the computers
+# (linux-server-host).
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp ravine-engine.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ravine-engine
+#   sudo loginctl enable-linger "$USER"     # so it runs when you are not logged in
+#
+# Before the first start:
+#
+# - the user opens /dev/kvm: sudo usermod -aG kvm "$USER", then log in again;
+# - the data directory, ~/.local/share/ravine, is on a file system that shares blocks between a
+#   computer's disk and its forks: XFS or Btrfs, or on an ext4 drive the store that
+#   linux-setup-xfs-store.sh init makes.
+#
+# An engine that lacks either says which on its standard error and exits:
+# journalctl --user -u ravine-engine shows it.
+#
+# The paths below are where this unit expects Ravine's programs. Change them to where yours are.
+
+[Unit]
+Description=Ravine engine
+
+[Service]
+Type=exec
+# gvproxy is looked for beside ravine-helper, and libkrun.so beside it, in ../lib, or where the
+# system keeps libraries.
+ExecStart=%h/.local/lib/ravine/bin/ravine-engine \
+    --driver helper \
+    --helper %h/.local/lib/ravine/bin/ravine-helper \
+    --kernel %h/.local/lib/ravine/share/kernel \
+    --base-disk %h/.local/share/ravine/base/disk.raw
+
+# The engine starts each computer's helper itself, and a helper its network stack. Stopping the
+# service stops them all: SIGTERM to the engine, which stops its computers, then the rest of
+# the service's processes.
+KillMode=mixed
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=5
+
+# The values of secrets are kept in secrets.vault in the data directory, encrypted with a key
+# of 32 random bytes. By default the key is secrets.key beside it. To keep the key sealed by
+# this machine instead (systemd 256 or later), make it once:
+#
+#   head -c 32 /dev/urandom | systemd-creds --user encrypt --name=ravine-vault-key - ~/.config/ravine/vault-key.cred
+#
+# and take the comment off the next line. Whoever is root on the host can read the key either
+# way.
+#LoadCredentialEncrypted=ravine-vault-key:%h/.config/ravine/vault-key.cred
+
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

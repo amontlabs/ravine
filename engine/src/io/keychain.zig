@@ -920,14 +920,19 @@ const VaultDir = struct {
         return sys.readFileAlloc(testing.allocator, try d.file(&buf, name), File.vault_max);
     }
 
+    /// What is left when a removal fails is a test's files under `/tmp`: nothing reads them.
     fn remove(d: *const VaultDir) void {
         const names = sys.listDir(testing.allocator, d.path()) catch return;
         defer sys.freeNames(testing.allocator, names);
         for (names) |name| {
             var buf: sys.PathBuf = undefined;
-            sys.unlink(d.file(&buf, name) catch continue) catch {};
+            sys.unlink(d.file(&buf, name) catch continue) catch |err| switch (err) {
+                error.WriteFailed => continue,
+            };
         }
-        sys.rmdir(d.path()) catch {};
+        sys.rmdir(d.path()) catch |err| switch (err) {
+            error.WriteFailed => return,
+        };
     }
 };
 
