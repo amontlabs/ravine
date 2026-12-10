@@ -28,6 +28,10 @@ pub const scenario_hostile_name = "mvp hostile guest and secret boundary failure
 
 pub const scenario_workflow_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_workflow_name;
 pub const scenario_hostile_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_hostile_name;
+pub const scenario_import_name = "files imported: a folder copied in at setup lands whole with env and Git-ignored files left on the Mac";
+pub const scenario_import_refused_name = "files imported: a link to outside the folder, env values and Git credentials never reach the computer, and an existing destination is kept";
+pub const scenario_import_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_import_name;
+pub const scenario_import_refused_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_import_refused_name;
 
 /// Registered real-VM stage acceptance scenarios matching `plan/scenarios.json`.
 pub const scenarios = [_]ScenarioSpec{
@@ -46,6 +50,25 @@ pub const scenarios = [_]ScenarioSpec{
         .clauses = &.{
             "disallowed-and-private-refused",
             "secret-never-sent-to-other-host",
+        },
+    },
+    .{
+        .name = scenario_import_name,
+        .kind = .use,
+        .clauses = &.{
+            "copy-in-lands-whole",
+            "env-and-ignored-left-on-mac",
+            "import-recorded-outside",
+        },
+    },
+    .{
+        .name = scenario_import_refused_name,
+        .kind = .failure,
+        .clauses = &.{
+            "outside-link-not-followed",
+            "env-value-never-inside",
+            "git-credentials-stripped",
+            "existing-destination-kept",
         },
     },
 };
@@ -414,6 +437,185 @@ fn checkBinary(buf: *sys.PathBuf, bin_dir: []const u8, name: []const u8) ![:0]co
         return error.MissingBinary;
     };
     return p;
+}
+
+/// Markers written into the source folder on the Mac. None of them may ever be read inside the
+/// computer: the env file's value, the target of a link to outside the folder, a Git-ignored
+/// file's content, and a token in a copied Git remote.
+const import_env_marker = "ravine-acceptance-env-value-7f3a";
+const import_outside_marker = "ravine-acceptance-outside-target-91c2";
+const import_ignored_marker = "ravine-acceptance-ignored-build-5d0e";
+const import_token_marker = "ravine-acceptance-git-token-c4b8";
+const import_clean_marker = "ravine-acceptance-clean-readme-2a61";
+
+/// Builds the folder a person imports: a small repository with a README and a source file, a
+/// `.gitignore` leaving `build/` and `*.log` out, an env file and an env override, a link inside
+/// the folder, a link to a file outside it, and a `.git/config` with an SSH remote and a remote
+/// whose URL carries a token.
+fn buildImportFixture(gpa: std.mem.Allocator, tio: std.Io, root: []const u8) !void {
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(gpa);
+    try script.print(gpa,
+        \\set -eu
+        \\cd '{0s}'
+        \\printf '%s\n' '{1s}' > outside.txt
+        \\mkdir -p app/src app/build app/.git
+        \\cd app
+        \\printf '# app\n%s\n' '{2s}' > README.md
+        \\printf 'fn main() {{}}\n' > src/main.rs
+        \\printf 'build/\n*.log\n' > .gitignore
+        \\printf '%s\n' '{3s}' > build/out.bin
+        \\printf '%s\n' '{3s}' > debug.log
+        \\printf 'API_KEY=%s\n' '{4s}' > .env
+        \\printf 'API_KEY=%s\n' '{4s}' > .env.local
+        \\ln -s README.md readme-link
+        \\ln -s '{0s}/outside.txt' outside-link
+        \\ln -s ../outside.txt outside-relative
+        \\printf '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = git@github.com:acme/app.git\n[remote "mirror"]\n\turl = https://bot:%s@git.example.com/acme/app.git\n' '{5s}' > .git/config
+        \\printf 'ref: refs/heads/main\n' > .git/HEAD
+    , .{ root, import_outside_marker, import_clean_marker, import_ignored_marker, import_env_marker, import_token_marker });
+    var r = try runCmd(gpa, tio, &.{ "/bin/sh", "-c", script.items }, null);
+    defer r.deinit(gpa);
+    if (r.code != 0) {
+        std.debug.print("acceptance: import fixture failed: {s}\n", .{r.stderr});
+        return error.FixtureFailed;
+    }
+}
+
+/// The real-VM scenarios of `files-imported-from-your-mac`: a second computer is set up with a
+/// copy-in of the fixture folder, and what lands inside is read over SSH.
+fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: [:0]const u8) !void {
+    var rnd: [4]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var src_buf: sys.PathBuf = undefined;
+    const src_root = try sys.pathZ(&src_buf, "/private/tmp/rvi-{x:0>8}", .{std.mem.readInt(u32, &rnd, .little)});
+    try sys.mkdirPrivate(src_root);
+    defer {
+        if (runCmd(gpa, tio, &.{ "/bin/rm", "-rf", src_root }, null)) |*r| {
+            var rm_res = r.*;
+            rm_res.deinit(gpa);
+        } else |_| {}
+    }
+    try buildImportFixture(gpa, tio, src_root);
+    var app_buf: sys.PathBuf = undefined;
+    const app_dir = try sys.pathZ(&app_buf, "{s}/app", .{src_root});
+
+    // -----------------------------------------------------------------------------------------
+    // Scenario: files imported, use (copy-in at setup)
+    // -----------------------------------------------------------------------------------------
+    var run3 = try harness.ScenarioRun.init(scenario_import_at, .use, scenarios[2].clauses);
+    std.debug.print("acceptance: setting up computer `imp` with a copy-in of {s}\n", .{app_dir});
+    {
+        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "computers", "setup", "imp", "limited", "--import", app_dir, "--json" }, null);
+        r.deinit(gpa);
+    }
+    defer {
+        if (runRavine(gpa, tio, ravine_bin, data_dir, &.{ "computers", "stop", "2", "--json" }, null)) |*r| {
+            var res = r.*;
+            res.deinit(gpa);
+            waitForComputerState(gpa, tio, ravine_bin, data_dir, "2", "stopped", 30_000) catch {};
+        } else |_| {}
+    }
+    try waitForComputerState(gpa, tio, ravine_bin, data_dir, "2", "running", 180_000);
+
+    var ssh_info = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "computers", "ssh-info", "2", "--json" }, null);
+    defer ssh_info.deinit(gpa);
+    const alias = try extractJsonStringField(gpa, ssh_info.stdout, "ssh_alias");
+    defer gpa.free(alias);
+    var cfg_buf: sys.PathBuf = undefined;
+    const ssh_config = try sys.pathZ(&cfg_buf, "{s}/ssh/config", .{data_dir});
+
+    // The copy-in is the follow-up of the start: it is in place once the record holds its line.
+    var record_line_ok = false;
+    var waited: u32 = 0;
+    while (waited < 120_000) : (waited += 1000) {
+        var rq = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "record", "query", "2", "--limit", "500", "--json" }, null);
+        defer rq.deinit(gpa);
+        if (std.mem.indexOf(u8, rq.stdout, "files_imported") != null) {
+            record_line_ok = std.mem.indexOf(u8, rq.stdout, "\"done\"") != null and
+                std.mem.indexOf(u8, rq.stdout, import_env_marker) == null and
+                std.mem.indexOf(u8, rq.stdout, import_token_marker) == null;
+            break;
+        }
+        sys.sleepMs(1000);
+    }
+
+    var listing = try runSsh(gpa, tio, ssh_config, alias, "cd ~/app && find . -print | LC_ALL=C sort && cat README.md && readlink readme-link");
+    defer listing.deinit(gpa);
+    const lands_whole = listing.code == 0 and
+        std.mem.indexOf(u8, listing.stdout, "./README.md\n") != null and
+        std.mem.indexOf(u8, listing.stdout, "./src/main.rs\n") != null and
+        std.mem.indexOf(u8, listing.stdout, "./.gitignore\n") != null and
+        std.mem.indexOf(u8, listing.stdout, "./.git/HEAD\n") != null and
+        std.mem.indexOf(u8, listing.stdout, "./readme-link\n") != null and
+        std.mem.indexOf(u8, listing.stdout, import_clean_marker) != null;
+    try run3.recordClause("copy-in-lands-whole", lands_whole);
+    const left_behind = listing.code == 0 and
+        std.mem.indexOf(u8, listing.stdout, "./.env\n") == null and
+        std.mem.indexOf(u8, listing.stdout, "./.env.local\n") == null and
+        std.mem.indexOf(u8, listing.stdout, "./build") == null and
+        std.mem.indexOf(u8, listing.stdout, "./debug.log\n") == null;
+    try run3.recordClause("env-and-ignored-left-on-mac", left_behind);
+    try run3.recordClause("import-recorded-outside", record_line_ok);
+    if (!(lands_whole and left_behind and record_line_ok)) {
+        std.debug.print("acceptance: import listing (exit {d}):\n{s}\n{s}\n", .{ listing.code, listing.stdout, listing.stderr });
+        return error.ImportScenarioFailed;
+    }
+    try run3.verify();
+    try run3.appendToEnvManifest();
+    std.debug.print("acceptance: PASS {s}\n", .{scenario_import_name});
+
+    // -----------------------------------------------------------------------------------------
+    // Scenario: files imported, failure (nothing beyond the chosen files crosses; no replace)
+    // -----------------------------------------------------------------------------------------
+    var run4 = try harness.ScenarioRun.init(scenario_import_refused_at, .failure, scenarios[3].clauses);
+    var grep_all = try runSsh(gpa, tio, ssh_config, alias, "grep -rIl -e " ++ import_outside_marker ++ " -e " ++ import_env_marker ++ " -e " ++ import_ignored_marker ++ " -e " ++ import_token_marker ++ " ~ 2>/dev/null; ls -la ~/app; cat ~/app/.git/config; echo END");
+    defer grep_all.deinit(gpa);
+    const outside_absent = std.mem.indexOf(u8, grep_all.stdout, "END") != null and
+        std.mem.indexOf(u8, grep_all.stdout, import_outside_marker) == null and
+        std.mem.indexOf(u8, grep_all.stdout, "outside-link") == null and
+        std.mem.indexOf(u8, grep_all.stdout, "outside-relative") == null;
+    try run4.recordClause("outside-link-not-followed", outside_absent);
+    const env_absent = std.mem.indexOf(u8, grep_all.stdout, "END") != null and
+        std.mem.indexOf(u8, grep_all.stdout, import_env_marker) == null and
+        std.mem.indexOf(u8, grep_all.stdout, import_ignored_marker) == null;
+    try run4.recordClause("env-value-never-inside", env_absent);
+    const creds_stripped = std.mem.indexOf(u8, grep_all.stdout, import_token_marker) == null and
+        std.mem.indexOf(u8, grep_all.stdout, "git@github.com:acme/app.git") != null;
+    try run4.recordClause("git-credentials-stripped", creds_stripped);
+
+    // A file an agent made inside the destination stays: a second import to the same
+    // destination is refused, and nothing in it changes.
+    var mark = try runSsh(gpa, tio, ssh_config, alias, "echo agent-work > ~/app/AGENT_NOTE && echo ok");
+    mark.deinit(gpa);
+    var again = try runRavine(gpa, tio, ravine_bin, data_dir, &.{ "computers", "import", "2", app_dir, "--to", "app", "--json" }, null);
+    defer again.deinit(gpa);
+    var after = try runSsh(gpa, tio, ssh_config, alias, "cat ~/app/AGENT_NOTE && ls ~/app | wc -l");
+    defer after.deinit(gpa);
+    const kept = again.code != 0 and
+        (std.mem.indexOf(u8, again.stdout, "destination_exists") != null or std.mem.indexOf(u8, again.stderr, "destination_exists") != null or
+        std.mem.indexOf(u8, again.stderr, "already exists") != null or std.mem.indexOf(u8, again.stdout, "already exists") != null) and
+        std.mem.indexOf(u8, after.stdout, "agent-work") != null;
+    try run4.recordClause("existing-destination-kept", kept);
+
+    // Contrast: the same folder imported to a fresh destination lands, its clean files whole.
+    var fresh = try runRavine(gpa, tio, ravine_bin, data_dir, &.{ "computers", "import", "2", app_dir, "--to", "work/app2", "--json" }, null);
+    defer fresh.deinit(gpa);
+    var fresh_list = try runSsh(gpa, tio, ssh_config, alias, "cat ~/work/app2/README.md && test ! -e ~/work/app2/.env && echo FRESH_OK");
+    defer fresh_list.deinit(gpa);
+    const contrast_ok = fresh.code == 0 and
+        std.mem.indexOf(u8, fresh_list.stdout, import_clean_marker) != null and
+        std.mem.indexOf(u8, fresh_list.stdout, "FRESH_OK") != null;
+    run4.recordContrast(contrast_ok);
+    if (!(outside_absent and env_absent and creds_stripped and kept and contrast_ok)) {
+        std.debug.print("acceptance: import failure scenario: outside={} env={} creds={} kept={} contrast={}\n{s}\n{s}\n{s}\n{s}\n", .{ outside_absent, env_absent, creds_stripped, kept, contrast_ok, grep_all.stdout, again.stdout, again.stderr, fresh.stderr });
+        return error.ImportScenarioFailed;
+    }
+    try run4.verify();
+    try run4.appendToEnvManifest();
+    std.debug.print("acceptance: PASS {s}\n", .{scenario_import_refused_name});
+
+    try expectRegistered(gpa, data_dir, 2, "running after imports");
 }
 
 fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
@@ -878,6 +1080,8 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     try run2.verify();
     try run2.appendToEnvManifest();
     std.debug.print("acceptance: PASS {s}\n", .{scenario_hostile_name});
+
+    try runImportScenarios(gpa, tio, ravine_bin, data_dir);
 
     // What the real helper and its driver wrote is what the artifact registry names, while the
     // computer runs with its sockets open and once it is stopped (`feature-contracts-and-scenarios`).
