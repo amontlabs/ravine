@@ -222,7 +222,8 @@ pub const Runtime = struct {
         rt.refreshGate();
         try rt.recording.catchUp(rt.store.state, rt.store.last_wall_ns);
         switch (rt.keychain.store()) {
-            .login => rt.recording.recordKeychainStore(try ops.wallNs(), .login) catch |err| switch (err) {
+            // Anywhere but where a signed build on a Mac keeps them: said in the record.
+            .login, .linux_file => |where| rt.recording.recordKeychainStore(try ops.wallNs(), where) catch |err| switch (err) {
                 error.WriteFailed => return error.WriteFailed,
                 error.OutOfMemory => return error.OutOfMemory,
             },
@@ -1339,6 +1340,22 @@ test "an engine whose secrets' values are in the login Keychain says so in its r
     c.kc.said_store = .login;
     try restartAfterCrash(c);
     try testing.expectEqual(@as(usize, 1), try countEngineLines(c, "\"kind\":\"keychain_store\",\"store\":\"login\""));
+}
+
+test "an engine whose secrets' values are in an encrypted file on a Linux host says so in its record, at every start" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    c.kc.said_store = .linux_file;
+    try restartAfterCrash(c);
+    try testing.expectEqual(@as(usize, 1), try countEngineLines(c, "\"kind\":\"keychain_store\",\"store\":\"linux_file\""));
+    // The line says who can read the values, and names no Keychain as where they are.
+    try testing.expectEqual(@as(usize, 1), try countEngineLines(c, "whoever is root on it can read"));
+    try testing.expectEqual(@as(usize, 0), try countEngineLines(c, "\"store\":\"login\""));
+    try testing.expectEqual(@as(usize, 0), try countEngineLines(c, "\"store\":\"data_protection\""));
+    try restartAfterCrash(c);
+    try testing.expectEqual(@as(usize, 2), try countEngineLines(c, "\"store\":\"linux_file\""));
 }
 
 fn countEngineLines(c: *Caller, needle: []const u8) !usize {

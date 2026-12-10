@@ -3123,7 +3123,8 @@ pub fn removeTree(gpa: std.mem.Allocator, path: [:0]const u8, depth: u8) error{F
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
 /// A copy of `from` at `to`, which must not exist: a block-sharing clone where the volume makes
-/// one, else a copy of every byte, flushed. A full volume is `NoSpace`.
+/// one (`clonefile` on a Mac, a reflink on Linux), else a copy of every byte, flushed. A full
+/// volume is `NoSpace`.
 fn cloneFile(from: [:0]const u8, to: [:0]const u8) error{ NoSpace, Failed }!void {
     sys.unlink(to) catch return error.Failed;
     if (sys.is_darwin) {
@@ -3137,6 +3138,14 @@ fn cloneFile(from: [:0]const u8, to: [:0]const u8) error{ NoSpace, Failed }!void
             .XDEV, .OPNOTSUPP => {},
             else => return error.Failed,
         }
+    } else if (storage.io.sharePath(from.ptr, to.ptr)) |_| {
+        return;
+    } else |err| switch (err) {
+        error.NoSpace => return error.NoSpace,
+        // A base disk on another volume than the data directory's: copied byte by byte. The
+        // data directory itself shares blocks, or the engine did not start (`linux_host`).
+        error.Unsupported => {},
+        error.NotFound, error.AlreadyExists, error.Failed => return error.Failed,
     }
     const src = sys.open(from, .read) catch return error.Failed;
     defer sys.close(src);

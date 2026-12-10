@@ -1,7 +1,8 @@
 //! Where the engine keeps the values of secrets across restarts (`secret-values-v2`): items of
 //! the macOS Keychain, each named by an account the caller makes unique and holding bytes the
 //! caller encodes. `Keychain` is the interface; `system` is the Mac's data protection Keychain,
-//! and `Memory` holds items in the engine's memory, for tests and the loop's simulator, with the
+//! `File` is an encrypted file of the data directory on a Linux host, which has no Keychain, and
+//! `Memory` holds items in the engine's memory, for tests and the loop's simulator, with the
 //! Keychain's failures planted on demand. No test reaches `system`: only `ravine-engine` names it.
 //!
 //! Every item is a generic password of the service `service`, made in the data protection
@@ -19,6 +20,7 @@
 
 const std = @import("std");
 const sys = @import("sys.zig");
+const default_data = @import("default_data.zig");
 
 /// The service of every item of Ravine's.
 pub const service = "com.amontlabs.ravine.engine.secret";
@@ -36,6 +38,9 @@ pub const Store = enum {
     data_protection,
     /// The login Keychain, for a development build the data protection Keychain refused.
     login,
+    /// On a Linux host: a file of the engine's data directory, encrypted with a key kept on the
+    /// host (`File`). Whoever is root on the host can read the key.
+    linux_file,
 };
 pub const ListError = Error || error{OutOfMemory};
 
@@ -202,6 +207,430 @@ pub const Memory = struct {
     }
 
     const memory_vtable: Keychain.VTable = .{ .put = put, .remove = remove, .list = list, .store = storeOf };
+};
+
+// ---------------------------------------------------------------------------------------------
+// A file on a Linux host
+// ---------------------------------------------------------------------------------------------
+
+/// The values of secrets on a Linux host, which has no Keychain (`linux-server-host`): one file
+/// of the engine's data directory, `secrets.vault`, that holds every item encrypted with a key of
+/// 32 random bytes (XChaCha20-Poly1305, a new nonce at each write, the file's head authenticated
+/// with the items).
+///
+/// The key is, in this order: the file `$RAVINE_VAULT_KEY_FILE` names; the credential
+/// `ravine-vault-key` systemd hands the engine's service in `$CREDENTIALS_DIRECTORY`, which it
+/// can keep sealed by the machine's TPM; else `secrets.key` in the data directory, made at the
+/// first start. The engine never makes or changes a key of the first two kinds.
+///
+/// A copy of the vault without its key reads as nothing. With `secrets.key` beside it, a copy of
+/// the whole data directory holds both; and whoever is root on the host reads the key wherever
+/// it is, and the engine's memory besides. The engine records where the values are kept
+/// (`Store.linux_file`) and claims no more.
+///
+/// Every change reads the file, opens it with the key, makes the change and writes the whole
+/// file anew beside the old one, flushed, then renamed over it (`sys.writeFileAtomic`): a reader
+/// or a crash finds the old items or the new, never a part. A file that does not open with the
+/// key is `Unavailable` and is never written over, so a wrong key loses no item. The files are
+/// the engine's user's alone (0600): one anybody else may read is refused. No item stays in
+/// memory between two calls, and every buffer an item passed through is wiped.
+pub const File = struct {
+    gpa: std.mem.Allocator,
+    mutex: sys.Mutex = .{},
+    dir_buf: sys.PathBuf = undefined,
+    dir_len: usize = 0,
+    key_path_buf: sys.PathBuf = undefined,
+    key_path_len: usize = 0,
+    key_source: KeySource = .data_dir,
+    key: [key_len]u8 = @splat(0),
+    key_loaded: bool = false,
+    /// Why the last call that failed did, for whoever tells a person.
+    problem: Problem = .none,
+
+    pub const vault_name = "secrets.vault";
+    pub const key_name = "secrets.key";
+    /// The name of the key among the credentials systemd hands a service.
+    pub const credential_name = "ravine-vault-key";
+    pub const key_len = 32;
+    /// The most items a vault holds: every secret of the largest state, with the tombstones and
+    /// the values set aside that a long history leaves.
+    pub const items_max = 4096;
+
+    const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+    const magic = "RVNVAULT";
+    const version: u32 = 1;
+    /// The file's head: `magic`, then `version`, little-endian. Authenticated, not encrypted.
+    const head_len = magic.len + 4;
+    const item_bytes_max = 2 + account_max + 2 + data_max;
+    const plain_max = 4 + items_max * item_bytes_max;
+    const vault_min = head_len + Aead.nonce_length + 4 + Aead.tag_length;
+    const vault_max = head_len + Aead.nonce_length + plain_max + Aead.tag_length;
+
+    /// Where the key comes from.
+    pub const KeySource = enum {
+        /// `secrets.key` in the data directory, which the engine makes.
+        data_dir,
+        /// The file `$RAVINE_VAULT_KEY_FILE` names.
+        key_file,
+        /// The credential `ravine-vault-key` of the engine's systemd service.
+        credential,
+    };
+
+    /// Why a call failed.
+    pub const Problem = enum {
+        none,
+        key_missing,
+        key_not_private,
+        key_wrong_size,
+        key_unreadable,
+        key_not_made,
+        vault_not_private,
+        vault_unreadable,
+        vault_not_a_vault,
+        vault_newer,
+        vault_wrong_key,
+        vault_full,
+        vault_not_written,
+        no_random_bytes,
+        out_of_memory,
+
+        /// The problem in words, for the person who started the engine.
+        pub fn text(p: Problem) []const u8 {
+            return switch (p) {
+                .none => "no problem",
+                .key_missing => "the vault's key file is not there, and the engine makes no key but secrets.key in its data directory",
+                .key_not_private => "the vault's key file must belong to the engine's user, with no access for anyone else (chmod 600)",
+                .key_wrong_size => "the vault's key file must hold exactly 32 bytes",
+                .key_unreadable => "the vault's key file could not be read",
+                .key_not_made => "secrets.key could not be made in the data directory",
+                .vault_not_private => "secrets.vault must belong to the engine's user, with no access for anyone else (chmod 600)",
+                .vault_unreadable => "secrets.vault could not be read",
+                .vault_not_a_vault => "secrets.vault is not a vault the engine wrote, or was cut short",
+                .vault_newer => "secrets.vault was written by a newer engine",
+                .vault_wrong_key => "secrets.vault does not open with this key: it was written with another key, or changed since",
+                .vault_full => "secrets.vault holds as many items as it can",
+                .vault_not_written => "secrets.vault could not be written",
+                .no_random_bytes => "the system gave no random bytes",
+                .out_of_memory => "out of memory",
+            };
+        }
+    };
+
+    /// A vault in `data_dir`, its key found as `env` says. Nothing is read or made yet: the data
+    /// directory may not exist before the engine opens it.
+    pub fn init(gpa: std.mem.Allocator, data_dir: []const u8, env: default_data.Env) error{NameTooLong}!File {
+        var f: File = .{ .gpa = gpa };
+        f.dir_len = (try sys.pathZ(&f.dir_buf, "{s}", .{std.mem.trimEnd(u8, data_dir, "/")})).len;
+        if (env.get("RAVINE_VAULT_KEY_FILE")) |path| {
+            f.key_source = .key_file;
+            f.key_path_len = (try sys.pathZ(&f.key_path_buf, "{s}", .{path})).len;
+            return f;
+        }
+        if (env.get("CREDENTIALS_DIRECTORY")) |creds| {
+            const path = try sys.pathZ(&f.key_path_buf, "{s}/{s}", .{ creds, credential_name });
+            // A service given other credentials and not this one keeps its key in the data
+            // directory.
+            const given = if (sys.stat(path)) |_| true else |err| switch (err) {
+                error.NotFound => false,
+                // A credential that is there and cannot be looked at is not passed over.
+                error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => true,
+            };
+            if (given) {
+                f.key_source = .credential;
+                f.key_path_len = path.len;
+                return f;
+            }
+        }
+        f.key_path_len = (try sys.pathZ(&f.key_path_buf, "{s}/{s}", .{ f.dir(), key_name })).len;
+        return f;
+    }
+
+    /// Wipes the key.
+    pub fn deinit(f: *File) void {
+        std.crypto.secureZero(u8, &f.key);
+        f.key_loaded = false;
+    }
+
+    pub fn keychain(f: *File) Keychain {
+        return .{ .ctx = f, .vtable = &file_vtable };
+    }
+
+    fn dir(f: *const File) [:0]const u8 {
+        return f.dir_buf[0..f.dir_len :0];
+    }
+
+    /// The path of the key file.
+    pub fn keyPath(f: *const File) [:0]const u8 {
+        return f.key_path_buf[0..f.key_path_len :0];
+    }
+
+    fn fail(f: *File, problem: Problem) Error {
+        f.problem = problem;
+        return error.Unavailable;
+    }
+
+    fn release(f: *File, bytes: []u8) void {
+        std.crypto.secureZero(u8, bytes);
+        f.gpa.free(bytes);
+    }
+
+    /// Whether a file of the vault is the engine's user's alone.
+    fn private(info: sys.Info) bool {
+        return info.uid == sys.geteuid() and !info.sharedWithOthers();
+    }
+
+    /// The key, read once: from its file, which the engine makes when it is `secrets.key` and
+    /// not there yet.
+    fn loadKey(f: *File) Error!void {
+        if (f.key_loaded) return;
+        const found = try f.readKey();
+        if (!found) {
+            switch (f.key_source) {
+                .key_file, .credential => return f.fail(.key_missing),
+                .data_dir => {},
+            }
+            var made: [key_len]u8 = undefined;
+            defer std.crypto.secureZero(u8, &made);
+            sys.randomBytes(&made) catch |err| switch (err) {
+                error.EntropyFailed => return f.fail(.no_random_bytes),
+            };
+            // Never over a key another start made meanwhile: the one found there is read back.
+            _ = sys.writeFileNew(f.dir(), key_name, &made) catch |err| switch (err) {
+                error.WriteFailed, error.NameTooLong => return f.fail(.key_not_made),
+            };
+            if (!try f.readKey()) return f.fail(.key_not_made);
+        }
+        f.key_loaded = true;
+    }
+
+    /// Reads the key file into `f.key`; false when there is none.
+    fn readKey(f: *File) Error!bool {
+        const fd = sys.open(f.keyPath(), .read) catch |err| switch (err) {
+            error.NotFound => return false,
+            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return f.fail(.key_unreadable),
+        };
+        defer sys.close(fd);
+        const info = sys.fstat(fd) catch |err| switch (err) {
+            error.ReadFailed => return f.fail(.key_unreadable),
+        };
+        switch (f.key_source) {
+            .data_dir, .key_file => if (!private(info)) return f.fail(.key_not_private),
+            // systemd keeps a service's credentials where only the service reads them, and may
+            // grant that with an access list, which shows as a group's access.
+            .credential => {},
+        }
+        if (info.size != key_len) return f.fail(.key_wrong_size);
+        errdefer std.crypto.secureZero(u8, &f.key);
+        const n = sys.readFull(fd, &f.key) catch |err| switch (err) {
+            error.ReadFailed => return f.fail(.key_unreadable),
+        };
+        if (n != key_len) return f.fail(.key_unreadable);
+        return true;
+    }
+
+    /// The items of the vault in the clear, as the file holds them: their count, then each
+    /// item's account and bytes, each after its length. Null when there is no vault yet. The
+    /// caller hands the buffer to `release`.
+    fn readPlain(f: *File) Error!?[]u8 {
+        var path_buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&path_buf, "{s}/{s}", .{ f.dir(), vault_name }) catch |err| switch (err) {
+            error.NameTooLong => return f.fail(.vault_unreadable),
+        };
+        const fd = sys.open(path, .read) catch |err| switch (err) {
+            error.NotFound => return null,
+            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return f.fail(.vault_unreadable),
+        };
+        defer sys.close(fd);
+        const info = sys.fstat(fd) catch |err| switch (err) {
+            error.ReadFailed => return f.fail(.vault_unreadable),
+        };
+        if (!private(info)) return f.fail(.vault_not_private);
+        if (info.size < vault_min or info.size > vault_max) return f.fail(.vault_not_a_vault);
+        const size: usize = @intCast(info.size);
+        const sealed = f.gpa.alloc(u8, size) catch |err| switch (err) {
+            error.OutOfMemory => return f.fail(.out_of_memory),
+        };
+        defer f.gpa.free(sealed);
+        const n = sys.readFull(fd, sealed) catch |err| switch (err) {
+            error.ReadFailed => return f.fail(.vault_unreadable),
+        };
+        if (n != size) return f.fail(.vault_unreadable);
+        if (!std.mem.eql(u8, sealed[0..magic.len], magic)) return f.fail(.vault_not_a_vault);
+        const said = std.mem.readInt(u32, sealed[magic.len..head_len], .little);
+        if (said > version) return f.fail(.vault_newer);
+        if (said != version) return f.fail(.vault_not_a_vault);
+        const nonce = sealed[head_len..][0..Aead.nonce_length].*;
+        const body = sealed[head_len + Aead.nonce_length .. size - Aead.tag_length];
+        const tag = sealed[size - Aead.tag_length ..][0..Aead.tag_length].*;
+        const plain = f.gpa.alloc(u8, body.len) catch |err| switch (err) {
+            error.OutOfMemory => return f.fail(.out_of_memory),
+        };
+        errdefer f.release(plain);
+        Aead.decrypt(plain, body, tag, sealed[0..head_len], nonce, f.key) catch |err| switch (err) {
+            error.AuthenticationFailed => return f.fail(.vault_wrong_key),
+        };
+        if (!wellFormed(plain)) return f.fail(.vault_not_a_vault);
+        return plain;
+    }
+
+    /// Writes the vault anew with the items of `plain`, under a nonce of its own.
+    fn writePlain(f: *File, plain: []const u8) Error!void {
+        const sealed = f.gpa.alloc(u8, head_len + Aead.nonce_length + plain.len + Aead.tag_length) catch |err| switch (err) {
+            error.OutOfMemory => return f.fail(.out_of_memory),
+        };
+        defer f.gpa.free(sealed);
+        @memcpy(sealed[0..magic.len], magic);
+        std.mem.writeInt(u32, sealed[magic.len..head_len], version, .little);
+        const nonce = sealed[head_len..][0..Aead.nonce_length];
+        sys.randomBytes(nonce) catch |err| switch (err) {
+            error.EntropyFailed => return f.fail(.no_random_bytes),
+        };
+        const tag = sealed[sealed.len - Aead.tag_length ..][0..Aead.tag_length];
+        Aead.encrypt(sealed[head_len + Aead.nonce_length ..][0..plain.len], tag, plain, sealed[0..head_len], nonce.*, f.key);
+        sys.writeFileAtomic(f.dir(), vault_name, sealed) catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return f.fail(.vault_not_written),
+        };
+    }
+
+    /// One item of a vault in the clear.
+    const Entry = struct { account: []const u8, data: []const u8 };
+
+    /// The items of `plain`, which `wellFormed` checked, one after the other.
+    const Entries = struct {
+        plain: []const u8,
+        at: usize = 4,
+        left: u32,
+
+        fn of(plain: []const u8) Entries {
+            return .{ .plain = plain, .left = std.mem.readInt(u32, plain[0..4], .little) };
+        }
+
+        fn next(it: *Entries) ?Entry {
+            if (it.left == 0) return null;
+            it.left -= 1;
+            const account = it.field();
+            return .{ .account = account, .data = it.field() };
+        }
+
+        fn field(it: *Entries) []const u8 {
+            const len = std.mem.readInt(u16, it.plain[it.at..][0..2], .little);
+            defer it.at += 2 + len;
+            return it.plain[it.at + 2 ..][0..len];
+        }
+    };
+
+    /// Whether `plain` is a count and that many items, each within the limits of an item, with
+    /// nothing after the last.
+    fn wellFormed(plain: []const u8) bool {
+        if (plain.len < 4) return false;
+        const count = std.mem.readInt(u32, plain[0..4], .little);
+        if (count > items_max) return false;
+        var at: usize = 4;
+        for (0..count) |_| {
+            for ([_]struct { min: usize, max: usize }{ .{ .min = 1, .max = account_max }, .{ .min = 0, .max = data_max } }) |bounds| {
+                if (plain.len - at < 2) return false;
+                const len = std.mem.readInt(u16, plain[at..][0..2], .little);
+                if (len < bounds.min or len > bounds.max or plain.len - at - 2 < len) return false;
+                at += 2 + len;
+            }
+        }
+        return at == plain.len;
+    }
+
+    fn appendField(plain: []u8, at: *usize, bytes: []const u8) void {
+        std.mem.writeInt(u16, plain[at.*..][0..2], @intCast(bytes.len), .little);
+        @memcpy(plain[at.* + 2 ..][0..bytes.len], bytes);
+        at.* += 2 + bytes.len;
+    }
+
+    /// Writes the vault with the items of `old` but the one named `account`, and with `added`
+    /// after them when it is given.
+    fn rewrite(f: *File, old: ?[]const u8, account: []const u8, added: ?[]const u8) Error!void {
+        var count: u32 = 0;
+        var size: usize = 4;
+        if (old) |plain| {
+            var it = Entries.of(plain);
+            while (it.next()) |e| {
+                if (std.mem.eql(u8, e.account, account)) continue;
+                count += 1;
+                size += 4 + e.account.len + e.data.len;
+            }
+        }
+        if (added) |data| {
+            if (count == items_max) return f.fail(.vault_full);
+            count += 1;
+            size += 4 + account.len + data.len;
+        }
+        const plain = f.gpa.alloc(u8, size) catch |err| switch (err) {
+            error.OutOfMemory => return f.fail(.out_of_memory),
+        };
+        defer f.release(plain);
+        std.mem.writeInt(u32, plain[0..4], count, .little);
+        var at: usize = 4;
+        if (old) |before| {
+            var it = Entries.of(before);
+            while (it.next()) |e| {
+                if (std.mem.eql(u8, e.account, account)) continue;
+                appendField(plain, &at, e.account);
+                appendField(plain, &at, e.data);
+            }
+        }
+        if (added) |data| {
+            appendField(plain, &at, account);
+            appendField(plain, &at, data);
+        }
+        std.debug.assert(at == plain.len);
+        try f.writePlain(plain);
+    }
+
+    fn put(ctx: *anyopaque, account: []const u8, data: []const u8) Error!void {
+        const f: *File = @ptrCast(@alignCast(ctx));
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        try f.loadKey();
+        const old = try f.readPlain();
+        defer if (old) |plain| f.release(plain);
+        try f.rewrite(old, account, data);
+    }
+
+    fn remove(ctx: *anyopaque, account: []const u8) Error!void {
+        const f: *File = @ptrCast(@alignCast(ctx));
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        try f.loadKey();
+        const old = try f.readPlain() orelse return;
+        defer f.release(old);
+        var it = Entries.of(old);
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.account, account)) return f.rewrite(old, account, null);
+        }
+    }
+
+    fn list(ctx: *anyopaque, gpa: std.mem.Allocator) ListError![]Item {
+        const f: *File = @ptrCast(@alignCast(ctx));
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        try f.loadKey();
+        const plain = try f.readPlain() orelse return gpa.alloc(Item, 0);
+        defer f.release(plain);
+        const out = try gpa.alloc(Item, std.mem.readInt(u32, plain[0..4], .little));
+        var made: usize = 0;
+        errdefer freeItems(gpa, out[0..made]);
+        var it = Entries.of(plain);
+        while (it.next()) |e| {
+            const account = try gpa.dupe(u8, e.account);
+            errdefer gpa.free(account);
+            out[made] = .{ .account = account, .data = try gpa.dupe(u8, e.data) };
+            made += 1;
+        }
+        return out;
+    }
+
+    fn storeOf(_: *anyopaque) Store {
+        return .linux_file;
+    }
+
+    const file_vtable: Keychain.VTable = .{ .put = put, .remove = remove, .list = list, .store = storeOf };
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -455,6 +884,357 @@ test "the account and data limits hold for every Keychain" {
     try testing.expectError(error.Unavailable, k.put(&long, "x"));
     const big: [data_max + 1]u8 = @splat(0);
     try testing.expectError(error.Unavailable, k.put("a", &big));
+}
+
+/// A data directory of a test's own, removed with the files of a vault in it.
+const VaultDir = struct {
+    buf: sys.PathBuf = undefined,
+    len: usize = 0,
+
+    fn make() !VaultDir {
+        var d: VaultDir = .{};
+        var rnd: [8]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        d.len = (try sys.pathZ(&d.buf, "/tmp/ravine-vault-{x}", .{std.mem.readInt(u64, &rnd, .little)})).len;
+        try sys.mkdirExclusive(d.path());
+        return d;
+    }
+
+    fn path(d: *const VaultDir) [:0]const u8 {
+        return d.buf[0..d.len :0];
+    }
+
+    fn file(d: *const VaultDir, buf: *sys.PathBuf, name: []const u8) ![:0]const u8 {
+        return sys.pathZ(buf, "{s}/{s}", .{ d.path(), name });
+    }
+
+    fn write(d: *const VaultDir, name: []const u8, bytes: []const u8) !void {
+        var buf: sys.PathBuf = undefined;
+        const fd = try sys.open(try d.file(&buf, name), .write_create);
+        defer sys.close(fd);
+        try sys.writeAll(fd, bytes);
+    }
+
+    fn read(d: *const VaultDir, name: []const u8) ![]u8 {
+        var buf: sys.PathBuf = undefined;
+        return sys.readFileAlloc(testing.allocator, try d.file(&buf, name), File.vault_max);
+    }
+
+    fn remove(d: *const VaultDir) void {
+        const names = sys.listDir(testing.allocator, d.path()) catch return;
+        defer sys.freeNames(testing.allocator, names);
+        for (names) |name| {
+            var buf: sys.PathBuf = undefined;
+            sys.unlink(d.file(&buf, name) catch continue) catch {};
+        }
+        sys.rmdir(d.path()) catch {};
+    }
+};
+
+/// The environment of a test: at most the two variables a vault reads.
+const VaultEnv = struct {
+    key_file: ?[]const u8 = null,
+    credentials: ?[]const u8 = null,
+
+    fn env(e: *const VaultEnv) default_data.Env {
+        return .{ .ctx = e, .get_fn = get };
+    }
+
+    fn get(ctx: ?*const anyopaque, name: [:0]const u8) ?[]const u8 {
+        const e: *const VaultEnv = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, name, "RAVINE_VAULT_KEY_FILE")) return e.key_file;
+        if (std.mem.eql(u8, name, "CREDENTIALS_DIRECTORY")) return e.credentials;
+        return null;
+    }
+};
+
+test "a vault file keeps, replaces, removes and lists items across restarts, under a key it makes once" {
+    const dir = try VaultDir.make();
+    defer dir.remove();
+    const none: VaultEnv = .{};
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        const k = f.keychain();
+        try testing.expectEqual(Store.linux_file, k.store());
+        // Nothing yet: no item, and no failure.
+        const empty = try k.list(testing.allocator);
+        defer freeItems(testing.allocator, empty);
+        try testing.expectEqual(@as(usize, 0), empty.len);
+        try k.remove("nothing");
+        try k.put("a", "one");
+        try k.put("b", "two");
+        try k.put("a", "three");
+        try k.remove("b");
+        try k.remove("b");
+        const long: [account_max]u8 = @splat('n');
+        const big: [data_max]u8 = @splat(0xEE);
+        try k.put(&long, &big);
+        try k.put("empty", "");
+    }
+    // The key and the vault are the user's alone, and the key is 32 bytes.
+    var buf: sys.PathBuf = undefined;
+    const key_info = try sys.stat(try dir.file(&buf, File.key_name));
+    try testing.expectEqual(@as(u64, File.key_len), key_info.size);
+    try testing.expectEqual(@as(u32, 0o600), key_info.mode);
+    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(try dir.file(&buf, File.vault_name))).mode);
+    const key_before = try dir.read(File.key_name);
+    defer testing.allocator.free(key_before);
+
+    // Another engine, later: the same items, under the same key.
+    var f = try File.init(testing.allocator, dir.path(), none.env());
+    defer f.deinit();
+    const k = f.keychain();
+    const items = try k.list(testing.allocator);
+    defer freeItems(testing.allocator, items);
+    try testing.expectEqual(@as(usize, 3), items.len);
+    var seen: usize = 0;
+    for (items) |it| {
+        if (std.mem.eql(u8, it.account, "a")) {
+            try testing.expectEqualStrings("three", it.data);
+            seen += 1;
+        } else if (std.mem.eql(u8, it.account, "empty")) {
+            try testing.expectEqual(@as(usize, 0), it.data.len);
+            seen += 1;
+        } else {
+            try testing.expectEqual(@as(usize, account_max), it.account.len);
+            try testing.expect(std.mem.allEqual(u8, it.data, 0xEE));
+            try testing.expectEqual(@as(usize, data_max), it.data.len);
+            seen += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), seen);
+    const key_after = try dir.read(File.key_name);
+    defer testing.allocator.free(key_after);
+    try testing.expectEqualSlices(u8, key_before, key_after);
+    // No new file is left beside the vault.
+    const names = try sys.listDir(testing.allocator, dir.path());
+    defer sys.freeNames(testing.allocator, names);
+    try testing.expectEqual(@as(usize, 2), names.len);
+}
+
+test "a vault file holds no account and no value in the clear, and is written anew under a new nonce" {
+    const dir = try VaultDir.make();
+    defer dir.remove();
+    const none: VaultEnv = .{};
+    var f = try File.init(testing.allocator, dir.path(), none.env());
+    defer f.deinit();
+    const k = f.keychain();
+    try k.put("history-7/secret-12", "sk-live-0123456789abcdef");
+    const first = try dir.read(File.vault_name);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "sk-live-0123456789abcdef") == null);
+    try testing.expect(std.mem.indexOf(u8, first, "history-7/secret-12") == null);
+    try testing.expectEqualStrings("RVNVAULT", first[0..8]);
+    // The same item again: every byte after the head differs.
+    try k.put("history-7/secret-12", "sk-live-0123456789abcdef");
+    const second = try dir.read(File.vault_name);
+    defer testing.allocator.free(second);
+    try testing.expectEqual(first.len, second.len);
+    try testing.expect(!std.mem.eql(u8, first[12..36], second[12..36]));
+    try testing.expect(!std.mem.eql(u8, first[36..], second[36..]));
+}
+
+test "a vault that does not open with the key is refused and never written over" {
+    const dir = try VaultDir.make();
+    defer dir.remove();
+    const none: VaultEnv = .{};
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try f.keychain().put("a", "kept-value");
+    }
+    const sealed = try dir.read(File.vault_name);
+    defer testing.allocator.free(sealed);
+
+    // Another key in the key's place.
+    const good_key = try dir.read(File.key_name);
+    defer testing.allocator.free(good_key);
+    const other_key: [File.key_len]u8 = @splat(7);
+    try dir.write(File.key_name, &other_key);
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        const k = f.keychain();
+        try testing.expectError(error.Unavailable, k.list(testing.allocator));
+        try testing.expectEqual(File.Problem.vault_wrong_key, f.problem);
+        try testing.expectError(error.Unavailable, k.put("b", "new"));
+        try testing.expectError(error.Unavailable, k.remove("a"));
+        const after = try dir.read(File.vault_name);
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, sealed, after);
+    }
+    try dir.write(File.key_name, good_key);
+
+    // One bit changed anywhere, the file cut short, or another file under its name.
+    const cases = [_]struct { at: usize, problem: File.Problem }{
+        .{ .at = 0, .problem = .vault_not_a_vault },
+        .{ .at = 8, .problem = .vault_newer },
+        .{ .at = 12, .problem = .vault_wrong_key },
+        .{ .at = 40, .problem = .vault_wrong_key },
+        .{ .at = sealed.len - 1, .problem = .vault_wrong_key },
+    };
+    for (cases) |case| {
+        const changed = try testing.allocator.dupe(u8, sealed);
+        defer testing.allocator.free(changed);
+        changed[case.at] ^= 0x10;
+        try dir.write(File.vault_name, changed);
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try testing.expectError(error.Unavailable, f.keychain().list(testing.allocator));
+        try testing.expectEqual(case.problem, f.problem);
+    }
+    for ([_][]const u8{ sealed[0 .. sealed.len - 1], sealed[0..20], "" }) |cut| {
+        try dir.write(File.vault_name, cut);
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try testing.expectError(error.Unavailable, f.keychain().put("b", "new"));
+        const after = try dir.read(File.vault_name);
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, cut, after);
+    }
+    // Put back whole, it opens again.
+    try dir.write(File.vault_name, sealed);
+    var f = try File.init(testing.allocator, dir.path(), none.env());
+    defer f.deinit();
+    const items = try f.keychain().list(testing.allocator);
+    defer freeItems(testing.allocator, items);
+    try testing.expectEqualStrings("kept-value", items[0].data);
+}
+
+test "a vault or a key anyone else may read is refused" {
+    const dir = try VaultDir.make();
+    defer dir.remove();
+    const none: VaultEnv = .{};
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try f.keychain().put("a", "one");
+    }
+    var buf: sys.PathBuf = undefined;
+    for ([_]struct { name: []const u8, problem: File.Problem }{
+        .{ .name = File.vault_name, .problem = .vault_not_private },
+        .{ .name = File.key_name, .problem = .key_not_private },
+    }) |case| {
+        try sys.chmod(try dir.file(&buf, case.name), 0o640);
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try testing.expectError(error.Unavailable, f.keychain().list(testing.allocator));
+        try testing.expectEqual(case.problem, f.problem);
+        try sys.chmod(try dir.file(&buf, case.name), 0o600);
+    }
+    // A key that is not 32 bytes is no key.
+    try dir.write(File.key_name, "too short");
+    var f = try File.init(testing.allocator, dir.path(), none.env());
+    defer f.deinit();
+    try testing.expectError(error.Unavailable, f.keychain().put("b", "two"));
+    try testing.expectEqual(File.Problem.key_wrong_size, f.problem);
+    try testing.expect(f.problem.text().len > 0);
+}
+
+test "a vault's key is the file the environment names, then systemd's credential, and the engine makes neither" {
+    const dir = try VaultDir.make();
+    defer dir.remove();
+    const keys = try VaultDir.make();
+    defer keys.remove();
+    var key_buf: sys.PathBuf = undefined;
+    const key_path = try keys.file(&key_buf, "host.key");
+
+    // A key file that is not there is never made, and neither is `secrets.key`.
+    const named: VaultEnv = .{ .key_file = key_path };
+    {
+        var f = try File.init(testing.allocator, dir.path(), named.env());
+        defer f.deinit();
+        try testing.expectEqual(File.KeySource.key_file, f.key_source);
+        try testing.expectError(error.Unavailable, f.keychain().put("a", "one"));
+        try testing.expectEqual(File.Problem.key_missing, f.problem);
+        var buf: sys.PathBuf = undefined;
+        try testing.expectError(error.NotFound, sys.stat(key_path));
+        try testing.expectError(error.NotFound, sys.stat(try dir.file(&buf, File.key_name)));
+        try testing.expectError(error.NotFound, sys.stat(try dir.file(&buf, File.vault_name)));
+    }
+    const host_key: [File.key_len]u8 = @splat(0x42);
+    try keys.write("host.key", &host_key);
+    {
+        var f = try File.init(testing.allocator, dir.path(), named.env());
+        defer f.deinit();
+        try f.keychain().put("a", "one");
+        var buf: sys.PathBuf = undefined;
+        try testing.expectError(error.NotFound, sys.stat(try dir.file(&buf, File.key_name)));
+    }
+    // The credential of that name, when systemd gave one: the same key opens the vault, though
+    // an access list shows on it as a group's access.
+    try keys.write(File.credential_name, &host_key);
+    var cred_buf: sys.PathBuf = undefined;
+    try sys.chmod(try keys.file(&cred_buf, File.credential_name), 0o440);
+    const creds: VaultEnv = .{ .credentials = keys.path() };
+    {
+        var f = try File.init(testing.allocator, dir.path(), creds.env());
+        defer f.deinit();
+        try testing.expectEqual(File.KeySource.credential, f.key_source);
+        const items = try f.keychain().list(testing.allocator);
+        defer freeItems(testing.allocator, items);
+        try testing.expectEqualStrings("one", items[0].data);
+    }
+    // The file the environment names comes before the credential.
+    const both: VaultEnv = .{ .key_file = key_path, .credentials = keys.path() };
+    var first = try File.init(testing.allocator, dir.path(), both.env());
+    defer first.deinit();
+    try testing.expectEqual(File.KeySource.key_file, first.key_source);
+    // Credentials without this one: the key is `secrets.key` in the data directory.
+    const other: VaultEnv = .{ .credentials = dir.path() };
+    var own = try File.init(testing.allocator, dir.path(), other.env());
+    defer own.deinit();
+    try testing.expectEqual(File.KeySource.data_dir, own.key_source);
+    var want_buf: sys.PathBuf = undefined;
+    try testing.expectEqualStrings(try dir.file(&want_buf, File.key_name), own.keyPath());
+}
+
+test "a vault that fails an allocation fails its call and loses no item" {
+    const dir = try VaultDir.make();
+    defer dir.remove();
+    const none: VaultEnv = .{};
+    {
+        var f = try File.init(testing.allocator, dir.path(), none.env());
+        defer f.deinit();
+        try f.keychain().put("a", "one");
+    }
+    // A put and a remove of another item, with each allocation of the two failed in turn, and
+    // every one after it.
+    var failed: usize = 0;
+    for (0..12) |fail_at| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        var f = try File.init(failing.allocator(), dir.path(), none.env());
+        defer f.deinit();
+        const k = f.keychain();
+        for ([_]Error!void{ k.put("b", "two"), k.remove("b") }) |result| {
+            result catch |err| switch (err) {
+                error.Unavailable => {
+                    try testing.expectEqual(File.Problem.out_of_memory, f.problem);
+                    failed += 1;
+                },
+                error.Locked => return error.TestUnexpectedResult,
+            };
+        }
+        // Whatever failed, the item written before is there, whole, and no other is.
+        var check = try File.init(testing.allocator, dir.path(), none.env());
+        defer check.deinit();
+        const items = try check.keychain().list(testing.allocator);
+        defer freeItems(testing.allocator, items);
+        for (items) |it| {
+            if (std.mem.eql(u8, it.account, "a")) try testing.expectEqualStrings("one", it.data) else try testing.expectEqualStrings("two", it.data);
+        }
+        try testing.expect(items.len == 1 or items.len == 2);
+        try check.keychain().remove("b");
+    }
+    // Some of the allocations did fail, and the last runs had room for all of them.
+    try testing.expect(failed > 0);
+    var f = try File.init(testing.allocator, dir.path(), none.env());
+    defer f.deinit();
+    const items = try f.keychain().list(testing.allocator);
+    defer freeItems(testing.allocator, items);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqualStrings("one", items[0].data);
 }
 
 test "only a build signed ad hoc keeps its items in the login Keychain, and a Keychain in memory says where it keeps them" {

@@ -520,9 +520,10 @@ pub const Recording = struct {
         };
     }
 
-    /// Writes, in the engine's record, that the values of secrets are kept in the login
-    /// Keychain, not the data protection Keychain, which refused this development build: a
-    /// fact of where they are, for whoever reads the record.
+    /// Writes, in the engine's record, where the values of secrets are kept when it is not the
+    /// Mac's data protection Keychain: the login Keychain, for a development build the data
+    /// protection Keychain refused, or an encrypted file on a Linux host. A fact of where they
+    /// are, for whoever reads the record.
     pub fn recordKeychainStore(self: *Recording, wall_ns: i64, store: io.keychain.Store) WriteError!void {
         const Fields = struct {
             store: io.keychain.Store,
@@ -531,7 +532,12 @@ pub const Recording = struct {
                 try jw.objectField("store");
                 try jw.write(@tagName(f.store));
                 try jw.objectField("why");
-                try jw.write("the data protection Keychain refused this build, signed ad hoc, for want of an entitlement");
+                try jw.write(switch (f.store) {
+                    .login => "the data protection Keychain refused this build, signed ad hoc, for want of an entitlement",
+                    .linux_file => "a Linux host has no Keychain: the values are in secrets.vault in the data directory, encrypted with a key kept on this host, which whoever is root on it can read",
+                    .data_protection => "the Mac's data protection Keychain",
+                    .memory => "the engine's memory alone, lost when it stops",
+                });
             }
         };
         const scope = &self.engine_scope;

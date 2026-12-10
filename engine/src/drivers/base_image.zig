@@ -674,6 +674,13 @@ fn cloneOrCopyFile(from: [:0]const u8, to: [:0]const u8) Error!void {
             .XDEV, .OPNOTSUPP => {},
             else => return error.IoFailed,
         }
+    } else if (storage.io.sharePath(from.ptr, to.ptr)) |_| {
+        return;
+    } else |err| switch (err) {
+        error.NoSpace => return error.NoSpace,
+        // Two volumes, or one that shares no blocks: copied byte by byte.
+        error.Unsupported => {},
+        error.NotFound, error.AlreadyExists, error.Failed => return error.IoFailed,
     }
     const src = sys.open(from, .read) catch return error.IoFailed;
     defer sys.close(src);
