@@ -6,6 +6,12 @@
 //! A flush is `F_FULLFSYNC` on macOS: plain `fsync` leaves the bytes in the drive's cache, out of
 //! order. A flush that fails is a write that failed: on APFS a write over a block shared with a
 //! clone is accepted, then fails at the flush with `ENOSPC`, while reads already see it.
+//!
+//! A clone shares every block of its source (`fork-shares-disk-blocks-v3`): `clonefile` on APFS,
+//! and `FICLONE` on Linux, which XFS and Btrfs take and ext4 refuses. A fork is never a copy of
+//! the whole disk: where the file system shares no blocks the clone fails, and the engine does
+//! not start on such a folder (`probeReflink`). Only a test, which runs wherever its machine
+//! keeps temporary files, copies instead.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -157,11 +163,157 @@ pub const StorageIo = struct {
 };
 
 // ---------------------------------------------------------------------------------------------
-// The Mac, and Linux for the tests: libc in one folder.
+// The Mac and Linux: libc in one folder.
 
 const c = std.c;
+const linux = std.os.linux;
 const is_darwin = builtin.os.tag.isDarwin();
+const is_linux = switch (builtin.os.tag) {
+    .linux => true,
+    else => false,
+};
 const path_max = 1024;
+
+/// The most times a call cut short by a signal is made again.
+const intr_max = 1000;
+
+extern "c" fn clonefileat(src_dirfd: c.fd_t, src: [*:0]const u8, dst_dirfd: c.fd_t, dst: [*:0]const u8, flags: u32) c_int;
+
+/// Why a block-sharing clone was not made.
+pub const ShareError = error{
+    /// The file system makes no block-sharing clone of these two files: it shares no blocks at
+    /// all, as ext4 and tmpfs, or the files are on two volumes.
+    Unsupported,
+    NoSpace,
+    NotFound,
+    AlreadyExists,
+    Failed,
+};
+
+/// `FICLONE` of `<linux/fs.h>`, `_IOW(0x94, 9, int)`: the file it is called on comes to share
+/// every block of the file whose descriptor it is given.
+const ficlone: u32 = linux.IOCTL.IOW(0x94, 9, c_int);
+
+comptime {
+    switch (builtin.cpu.arch) {
+        .x86_64, .aarch64 => std.debug.assert(ficlone == 0x40049409),
+        else => {},
+    }
+}
+
+/// A block-sharing clone of `from` at `to`, which must not exist, both named under `dir`. A
+/// link at the end of either name is refused, never followed.
+fn shareAt(dir: c.fd_t, from: [*:0]const u8, to: [*:0]const u8) ShareError!void {
+    if (is_darwin) return clonefileAt(dir, from, to);
+    if (is_linux) return reflinkAt(dir, from, to);
+    return error.Unsupported;
+}
+
+fn clonefileAt(dir: c.fd_t, from: [*:0]const u8, to: [*:0]const u8) ShareError!void {
+    for (0..intr_max) |_| {
+        // CLONE_NOFOLLOW.
+        const rc = clonefileat(dir, from, dir, to, 1);
+        if (rc == 0) return;
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            .NOSPC, .DQUOT => return error.NoSpace,
+            .NOENT => return error.NotFound,
+            .EXIST => return error.AlreadyExists,
+            .OPNOTSUPP, .XDEV => return error.Unsupported,
+            else => return error.Failed,
+        }
+    }
+    return error.Failed;
+}
+
+/// `shareAt` on Linux: `to` is made, alone and empty, then given the blocks of `from`. When the
+/// file system gives it none, the empty file is removed: no name is left for a fork not made.
+fn reflinkAt(dir: c.fd_t, from: [*:0]const u8, to: [*:0]const u8) ShareError!void {
+    const src = try openAgain(dir, from, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true });
+    defer _ = c.close(src);
+    const dst = try openAgain(dir, to, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true });
+    defer _ = c.close(dst);
+    errdefer _ = c.unlinkat(dir, to, 0);
+    for (0..intr_max) |_| {
+        switch (linux.errno(linux.ioctl(dst, ficlone, @intCast(src)))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .NOSPC, .DQUOT => return error.NoSpace,
+            // The file system has no reflink, or the two files are on two of them.
+            .OPNOTSUPP, .XDEV, .NOSYS, .NOTTY, .INVAL => return error.Unsupported,
+            else => return error.Failed,
+        }
+    }
+    return error.Failed;
+}
+
+fn openAgain(dir: c.fd_t, name: [*:0]const u8, flags: c.O) ShareError!c.fd_t {
+    for (0..intr_max) |_| {
+        const fd = c.openat(dir, name, flags, @as(c.mode_t, 0o600));
+        if (fd >= 0) return fd;
+        switch (c.errno(fd)) {
+            .INTR => continue,
+            .NOSPC, .DQUOT => return error.NoSpace,
+            .NOENT => return error.NotFound,
+            .EXIST => return error.AlreadyExists,
+            else => return error.Failed,
+        }
+    }
+    return error.Failed;
+}
+
+/// A block-sharing clone of the file at `from` at the path `to`, which must not exist: what the
+/// driver sets a computer's disk up with. `Unsupported` when the two are on two volumes, or on
+/// one that shares no blocks.
+pub fn sharePath(from: [*:0]const u8, to: [*:0]const u8) ShareError!void {
+    return shareAt(c.AT.FDCWD, from, to);
+}
+
+pub const ProbeError = error{
+    /// The folder's file system shares no blocks between files.
+    Unsupported,
+    /// The probe could not run: the folder is not there, or cannot be written.
+    Failed,
+};
+
+const probe_names = [2][*:0]const u8{ ".ravine-reflink-probe.src", ".ravine-reflink-probe.dst" };
+
+/// Whether the folder at `dir_path` shares blocks between a file and its clone, asked of the
+/// file system itself: a file of one block is made there and cloned the way a fork is, and both
+/// are removed. The two names are fixed, so what a probe cut short left is removed by the next.
+pub fn probeReflink(dir_path: []const u8) ProbeError!void {
+    if (dir_path.len == 0 or dir_path.len >= path_max) return error.Failed;
+    var z: [path_max:0]u8 = @splat(0);
+    @memcpy(z[0..dir_path.len], dir_path);
+    const dir = c.open(&z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true }, @as(c.mode_t, 0));
+    if (dir < 0) return error.Failed;
+    defer _ = c.close(dir);
+    for (probe_names) |name| _ = c.unlinkat(dir, name, 0);
+    defer for (probe_names) |name| {
+        _ = c.unlinkat(dir, name, 0);
+    };
+    {
+        const src = openAgain(dir, probe_names[0], .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true }) catch return error.Failed;
+        defer _ = c.close(src);
+        // One whole block: a file system that keeps a few bytes inside the inode has no block
+        // of them to share.
+        const block: [4096]u8 = @splat(0x5A);
+        var done: usize = 0;
+        while (done < block.len) {
+            const rc = c.write(src, block[done..].ptr, block.len - done);
+            if (rc < 0) switch (c.errno(rc)) {
+                .INTR => continue,
+                else => return error.Failed,
+            };
+            if (rc == 0) return error.Failed;
+            done += @intCast(rc);
+        }
+    }
+    shareAt(dir, probe_names[0], probe_names[1]) catch |err| switch (err) {
+        error.Unsupported => return error.Unsupported,
+        error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return error.Failed,
+    };
+}
 
 pub const PosixStorageIo = struct {
     dir: [path_max:0]u8 = @splat(0),
@@ -334,9 +486,6 @@ pub const PosixStorageIo = struct {
         return again(fallocate, .{ fdOf(h), linux_keep_size | linux_punch_hole, at, n });
     }
 
-    /// The most times a call cut short by a signal is made again.
-    const intr_max = 1000;
-
     /// Calls `f` with `args`, again while a signal cuts it short.
     fn again(comptime f: anytype, args: anytype) Error!void {
         for (0..intr_max) |_| {
@@ -353,7 +502,6 @@ pub const PosixStorageIo = struct {
     extern "c" fn fdopendir(fd: c.fd_t) ?*c.DIR;
     extern "c" fn rewinddir(d: *c.DIR) void;
     extern "c" fn fallocate(fd: c.fd_t, mode: c_int, offset: c.off_t, len: c.off_t) c_int;
-    extern "c" fn clonefileat(src_dirfd: c.fd_t, src: [*:0]const u8, dst_dirfd: c.fd_t, dst: [*:0]const u8, flags: u32) c_int;
 
     fn syncDir(p: *anyopaque) Error!void {
         const self = of(p);
@@ -390,7 +538,20 @@ pub const PosixStorageIo = struct {
             // CLONE_NOFOLLOW.
             return again(clonefileat, .{ self.dir_fd, za, self.dir_fd, zb, @as(u32, 1) });
         }
-        // Elsewhere, a copy: the tests' machines only.
+        shareAt(self.dir_fd, za, zb) catch |err| switch (err) {
+            error.NoSpace => return error.NoSpace,
+            error.NotFound => return error.NotFound,
+            error.AlreadyExists => return error.AlreadyExists,
+            error.Failed => return error.Failed,
+            // The engine does not start on a folder that shares no blocks, so this is a folder
+            // that stopped sharing them, and the fork fails. A test copies: it runs wherever
+            // its machine keeps temporary files.
+            error.Unsupported => return if (builtin.is_test) copyWhole(p, from, to) else error.Failed,
+        };
+    }
+
+    /// A copy of every byte of `from` at `to`, which must not exist: for the tests alone.
+    fn copyWhole(p: *anyopaque, from: []const u8, to: []const u8) Error!void {
         const src = try open(p, from);
         defer close(p, src);
         const dst = try create(p, to, true);
@@ -1138,6 +1299,114 @@ test "the Mac's calls in a folder" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try s.unlink("fork2.raw");
     try std.testing.expectError(error.NotFound, s.unlink("fork2.raw"));
+}
+
+/// A folder of this test's own under the machine's temporary files, removed with what it holds.
+const ProbeDir = struct {
+    path_buf: [path_max:0]u8 = @splat(0),
+    len: usize = 0,
+
+    fn make(tag: []const u8) !ProbeDir {
+        var d: ProbeDir = .{};
+        const base = std.mem.sliceTo(c.getenv("TMPDIR") orelse "/tmp", 0);
+        const text = try std.fmt.bufPrint(&d.path_buf, "{s}/ravine-storage-{s}-{d}", .{ std.mem.trimEnd(u8, base, "/"), tag, c.getpid() });
+        d.len = text.len;
+        _ = c.mkdir(&d.path_buf, 0o700);
+        return d;
+    }
+
+    fn path(d: *const ProbeDir) []const u8 {
+        return d.path_buf[0..d.len];
+    }
+
+    fn remove(d: *ProbeDir) void {
+        var posix = PosixStorageIo.init(d.path()) catch return;
+        var names: Names = .{};
+        const s = posix.storage();
+        s.list(&names) catch {};
+        for (names.slice()) |n| s.unlink(n.slice()) catch {};
+        posix.deinit();
+        _ = c.rmdir(&d.path_buf);
+    }
+};
+
+test "a folder is asked whether it shares blocks, and nothing of the question is left in it" {
+    var dir = try ProbeDir.make("probe");
+    defer dir.remove();
+    var posix = try PosixStorageIo.init(dir.path());
+    defer posix.deinit();
+    const s = posix.storage();
+    // What an earlier probe, cut short, left under its names is no obstacle.
+    s.close(try s.create(std.mem.span(probe_names[0]), true));
+    s.close(try s.create(std.mem.span(probe_names[1]), true));
+    const shares = if (probeReflink(dir.path())) |_| true else |err| switch (err) {
+        error.Unsupported => false,
+        error.Failed => return err,
+    };
+    // A Mac keeps its temporary files on APFS, which shares blocks.
+    if (is_darwin) try std.testing.expect(shares);
+    var names: Names = .{};
+    try s.list(&names);
+    try std.testing.expectEqual(@as(usize, 0), names.len);
+    // A folder that is not there cannot be asked: that is not an answer of no.
+    var gone_buf: [path_max]u8 = undefined;
+    const gone = try std.fmt.bufPrint(&gone_buf, "{s}/nowhere", .{dir.path()});
+    try std.testing.expectError(error.Failed, probeReflink(gone));
+    try std.testing.expectError(error.Failed, probeReflink(""));
+}
+
+test "a clone shares its source's blocks or is not made: no copy, and no file left under its name" {
+    var dir = try ProbeDir.make("share");
+    defer dir.remove();
+    var posix = try PosixStorageIo.init(dir.path());
+    defer posix.deinit();
+    const s = posix.storage();
+    const h = try s.create("disk.raw", true);
+    var block: [8192]u8 = @splat(0xC3);
+    try s.pwrite(h, &block, 0);
+    try s.fullsync(h);
+    s.close(h);
+    const shares = if (probeReflink(dir.path())) |_| true else |err| switch (err) {
+        error.Unsupported => false,
+        error.Failed => return err,
+    };
+    if (shares) {
+        // What the helper runs: the clone holds its source's bytes, and a name taken is refused.
+        try shareAt(posix.dir_fd, "disk.raw", "fork.raw");
+        const f = try s.open("fork.raw");
+        defer s.close(f);
+        var back: [8192]u8 = undefined;
+        try s.preadExact(f, &back, 0);
+        try std.testing.expectEqualSlices(u8, &block, &back);
+        try std.testing.expectError(error.AlreadyExists, shareAt(posix.dir_fd, "disk.raw", "fork.raw"));
+        // A write to the clone leaves its source as it was.
+        try s.pwrite(f, "changed", 0);
+        const src = try s.open("disk.raw");
+        defer s.close(src);
+        try s.preadExact(src, back[0..7], 0);
+        try std.testing.expectEqualSlices(u8, block[0..7], back[0..7]);
+    } else {
+        // A file system with no block sharing, as ext4: refused, with nothing at the name.
+        try std.testing.expectError(error.Unsupported, shareAt(posix.dir_fd, "disk.raw", "fork.raw"));
+        try std.testing.expect(!try s.exists("fork.raw"));
+    }
+    try std.testing.expectError(error.NotFound, shareAt(posix.dir_fd, "missing.raw", "fork2.raw"));
+    try std.testing.expect(!try s.exists("fork2.raw"));
+    // By its path, as the driver clones a base disk.
+    var from_buf: [path_max]u8 = undefined;
+    var to_buf: [path_max]u8 = undefined;
+    const from = try std.fmt.bufPrintSentinel(&from_buf, "{s}/disk.raw", .{dir.path()}, 0);
+    const to = try std.fmt.bufPrintSentinel(&to_buf, "{s}/by-path.raw", .{dir.path()}, 0);
+    if (sharePath(from, to)) |_| {
+        try std.testing.expect(shares);
+        try std.testing.expect(try s.exists("by-path.raw"));
+    } else |err| switch (err) {
+        error.Unsupported => {
+            try std.testing.expect(!shares);
+            try std.testing.expect(!try s.exists("by-path.raw"));
+        },
+        error.NoSpace, error.NotFound, error.AlreadyExists, error.Failed => return err,
+    }
 }
 
 test "a dropping flush loses the dirty pages for good, and a short write keeps a part" {

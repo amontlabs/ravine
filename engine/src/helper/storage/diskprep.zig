@@ -94,9 +94,34 @@ fn pwriteAll(fd: c.fd_t, bytes: []const u8, offset: u64) Error!void {
 }
 
 fn fileSize(fd: c.fd_t) Error!u64 {
-    const end = c.lseek(fd, 0, c.SEEK.END);
-    if (end < 0) return error.IoFailed;
-    return @intCast(end);
+    switch (@import("builtin").os.tag) {
+        // `std.c` declares no `fstat` on Linux, where `struct stat` differs by architecture:
+        // `statx` is the same on all of them.
+        .linux => {
+            const linux = std.os.linux;
+            var stx: linux.Statx = undefined;
+            switch (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stx))) {
+                .SUCCESS => {},
+                else => return error.IoFailed,
+            }
+            // A file system may leave out a field it was asked for: one left out is not 0.
+            if (!stx.mask.SIZE) return error.IoFailed;
+            return stx.size;
+        },
+        else => {},
+    }
+    var st: c.Stat = undefined;
+    while (true) {
+        const rc = c.fstat(fd, &st);
+        if (rc == 0) {
+            if (st.size < 0) return error.Refused;
+            return @intCast(st.size);
+        }
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            else => return error.IoFailed,
+        }
+    }
 }
 
 fn setFileSize(fd: c.fd_t, size: u64) Error!void {

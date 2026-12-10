@@ -437,8 +437,8 @@ pub const UnixListenError = error{ PathTooLong, InUse, NotASocket, ListenFailed 
 /// A Unix socket listening at a path, and which file at that path it is.
 pub const UnixListener = struct {
     fd: Fd,
-    dev: c.dev_t,
-    ino: c.ino_t,
+    dev: u64,
+    ino: u64,
 
     /// Removes its path if the file there is still this socket, then closes it: one a newer
     /// server put in its place stays. Removed while it still listens, so no other server takes
@@ -454,14 +454,40 @@ pub const UnixListener = struct {
         @memcpy(z[0..path.len], path);
         z[path.len] = 0;
         const pz: [*:0]const u8 = @ptrCast(&z);
-        var st: c.Stat = undefined;
-        if (c.stat(pz, &st) != 0) return;
+        const st = fileIdOf(pz) orelse return;
         if (st.dev != l.dev or st.ino != l.ino) return;
         _ = c.unlink(pz);
     }
 };
 
 const net_close = close;
+
+/// The device and the inode of a file, which together name it whatever path reaches it.
+const FileId = struct { dev: u64, ino: u64 };
+
+/// Which file `path` names, links followed; null when it names none or cannot be asked.
+fn fileIdOf(path: [*:0]const u8) ?FileId {
+    switch (builtin.os.tag) {
+        // `std.c` declares no `stat` on Linux, where `struct stat` differs by architecture:
+        // `statx` is the same on all of them.
+        .linux => {
+            const linux = std.os.linux;
+            var stx: linux.Statx = undefined;
+            switch (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &stx))) {
+                .SUCCESS => {},
+                else => return null,
+            }
+            // A file system may leave out a field it was asked for: one left out is not 0.
+            if (!stx.mask.INO) return null;
+            return .{ .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor, .ino = stx.ino };
+        },
+        else => {
+            var st: c.Stat = undefined;
+            if (c.stat(path, &st) != 0) return null;
+            return .{ .dev = @intCast(@as(i128, st.dev) & 0xffff_ffff_ffff_ffff), .ino = @intCast(st.ino) };
+        },
+    }
+}
 
 extern "c" fn flock(fd: Fd, operation: c_int) c_int;
 const lock_ex = 2;
@@ -531,8 +557,7 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
     errdefer _ = c.unlink(temp_z);
     if (c.chmod(temp_z, 0o600) != 0) return error.ListenFailed;
     if (c.listen(fd, 512) != 0) return error.ListenFailed;
-    var st: c.Stat = undefined;
-    if (c.stat(temp_z, &st) != 0) return error.ListenFailed;
+    const st = fileIdOf(temp_z) orelse return error.ListenFailed;
     {
         const lock = lockDirOf(path);
         if (lock < 0) return error.ListenFailed;
