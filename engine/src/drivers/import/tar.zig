@@ -3,16 +3,14 @@
 //! ASCII, whose size is 8 GiB or more, or whose time ustar cannot hold. Owners are 0 and unnamed:
 //! the computer extracts with `--no-same-owner`. Modes are permission bits only, no setuid,
 //! setgid or sticky bit, and the owner can always read and write a file and enter a directory.
-//! The archive ends with two zero blocks and is padded to a whole record of 10240 bytes, as tar
-//! writes one.
+//! The archive ends with two zero blocks and nothing after them: a reader that stops at its end
+//! has taken every byte written to it.
 
 const std = @import("std");
 
 const Writer = std.Io.Writer;
 
 pub const block = 512;
-/// What tar reads and writes at once: 20 blocks.
-pub const record = 20 * block;
 
 pub const Kind = enum { file, directory, symlink };
 
@@ -131,14 +129,11 @@ pub fn pad(w: *Writer, size: u64) Writer.Error!void {
     try w.writeAll(zeros[0 .. block - rest]);
 }
 
-/// Writes the end of the archive: two zero blocks, then zeros to a whole record, given the
-/// `written` bytes before it.
-pub fn finish(w: *Writer, written: u64) Writer.Error!void {
+/// Writes the end of the archive: two zero blocks.
+pub fn finish(w: *Writer) Writer.Error!void {
     const zeros: [block]u8 = @splat(0);
     try w.writeAll(&zeros);
     try w.writeAll(&zeros);
-    var at = written + 2 * block;
-    while (at % record != 0) : (at += block) try w.writeAll(&zeros);
 }
 
 /// How many bytes `writeHeader` writes for `e`.
@@ -289,8 +284,8 @@ test "archives round-trip through the system tar: long paths, non-ASCII names, l
     try pad(w, 3);
     try writeHeader(w, .{ .path = "item/link", .kind = .symlink, .mode = 0o777, .mtime = 1_600_000_000, .link = link_text });
     try writeHeader(w, .{ .path = "item/short-link", .kind = .symlink, .mode = 0o777, .mtime = 1_600_000_000, .link = "a.txt" });
-    try finish(w, out.written().len);
-    try testing.expectEqual(@as(usize, 0), out.written().len % record);
+    try finish(w);
+    try testing.expectEqual(@as(usize, 0), out.written().len % block);
 
     const archive = try tmp.writeFile("a.tar", out.written());
     const into = try tmp.mkdir("out");

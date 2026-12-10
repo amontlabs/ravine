@@ -712,8 +712,8 @@ const Walker = struct {
     out: ?*Writer,
     summary: Summary = .{},
     entries: u64 = 0,
-    /// The archive's bytes so far, for the padding at its end.
-    written: u64 = 0,
+    /// Where the stream says how far it went.
+    progress: ?*Progress = null,
     /// `item/...`: the path in the archive.
     path: std.ArrayList(u8) = .empty,
     /// The root's prefix then the path below the root: the path from the outermost top.
@@ -751,19 +751,16 @@ const Walker = struct {
     fn header(w: *Walker, e: tar.Entry) Error!void {
         const out = w.out orelse return;
         tar.writeHeader(out, e) catch return error.WriteFailed;
-        w.written += tar.headerSize(e);
     }
 
     fn data(w: *Walker, bytes: []const u8) Error!void {
         const out = w.out orelse return;
         out.writeAll(bytes) catch return error.WriteFailed;
-        w.written += bytes.len;
     }
 
     fn pad(w: *Walker, size: u64) Error!void {
         const out = w.out orelse return;
         tar.pad(out, size) catch return error.WriteFailed;
-        w.written += (tar.block - size % tar.block) % tar.block;
     }
 
     fn mtimeOf(m: Meta) i64 {
@@ -790,7 +787,11 @@ const Walker = struct {
             .file => try w.sendFile(root.fd, root.meta, null, "item", .none),
             .symlink, .other => return error.SourceUnreadable,
         }
-        if (w.out) |out| tar.finish(out, w.written) catch return error.WriteFailed;
+        if (w.progress) |p| {
+            p.summary = w.summary;
+            p.ended = true;
+        }
+        if (w.out) |out| tar.finish(out) catch return error.WriteFailed;
     }
 
     fn walkDir(w: *Walker, fd: Fd, depth: u32, git: Git) Error!void {
@@ -1012,9 +1013,21 @@ pub fn plan(gpa: std.mem.Allocator, root: *const Root, opts: *const Options) Err
     return .{ .entries = w.entries, .bytes = w.summary.bytes, .summary = w.summary };
 }
 
+/// How far a stream went: whether every entry was written, and what they were.
+pub const Progress = struct {
+    /// Every entry is written; the end of the archive follows.
+    ended: bool = false,
+    summary: Summary = .{},
+};
+
 /// Writes the archive of the root to `out`, each file checked again as it is read.
 pub fn stream(gpa: std.mem.Allocator, root: *const Root, opts: *const Options, out: *Writer) Error!Summary {
-    var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .stream, .out = out, .set = ignore.Set.init(gpa) };
+    return streamTracked(gpa, root, opts, out, null);
+}
+
+/// `stream`, saying in `progress` how far it went even when it fails.
+pub fn streamTracked(gpa: std.mem.Allocator, root: *const Root, opts: *const Options, out: *Writer, progress: ?*Progress) Error!Summary {
+    var w: Walker = .{ .gpa = gpa, .opts = opts, .root = root, .mode = .stream, .out = out, .set = ignore.Set.init(gpa), .progress = progress };
     defer w.deinit();
     try w.run();
     out.flush() catch return error.WriteFailed;

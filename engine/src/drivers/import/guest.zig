@@ -771,7 +771,7 @@ pub fn smallArchive(gpa: std.mem.Allocator, body: []const u8) ![]u8 {
     try tar.writeHeader(w, .{ .path = "item/f", .kind = .file, .mode = 0o644, .mtime = 1_700_000_000, .size = body.len });
     try w.writeAll(body);
     try tar.pad(w, body.len);
-    try tar.finish(w, out.written().len);
+    try tar.finish(w);
     return out.toOwnedSlice();
 }
 
@@ -874,13 +874,11 @@ fn cutArchive(b: *fixture.GuestBox) !void {
     try testing.expectEqual(@as(u8, exit_no_stage), c1.code);
     try testing.expect(!try b.exists("app"));
     // An archive with no `item` in it is no stage either.
-    const zeros: [tar_record]u8 = @splat(0);
+    const zeros: [20 * 512]u8 = @splat(0);
     const s2 = try b.step(.stage, &.{ "a1", "02", "app", "10" }, &zeros);
     try testing.expectEqual(@as(u8, exit_extract_failed), s2.code);
     try testing.expect(!try b.exists(".ravine/import/a1.02.stage"));
 }
-
-const tar_record = @import("tar.zig").record;
 
 test "files imported: a cut archive leaves no stage and no destination" {
     try fixture.eachGuest(cutArchive);
