@@ -4,5 +4,6 @@
   "replaces": [
     "fork-shares-disk-blocks"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "fork-shares-disk-blocks-v3"
 }
