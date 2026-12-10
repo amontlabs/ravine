@@ -454,7 +454,7 @@ pub const UnixListener = struct {
         @memcpy(z[0..path.len], path);
         z[path.len] = 0;
         const pz: [*:0]const u8 = @ptrCast(&z);
-        const st = fileIdOf(pz) orelse return;
+        const st = statOf(pz) orelse return;
         if (st.dev != l.dev or st.ino != l.ino) return;
         _ = c.unlink(pz);
     }
@@ -462,29 +462,35 @@ pub const UnixListener = struct {
 
 const net_close = close;
 
-/// The device and the inode of a file, which together name it whatever path reaches it.
-const FileId = struct { dev: u64, ino: u64 };
+/// What the boundary asks of a file: its device and inode, which together name it whatever
+/// path reaches it, its permission bits and its size.
+pub const FileStat = struct { dev: u64, ino: u64, mode: u32, size: u64 };
 
-/// Which file `path` names, links followed; null when it names none or cannot be asked.
-fn fileIdOf(path: [*:0]const u8) ?FileId {
+/// The file `path` names, links followed; null when it names none or cannot be asked.
+pub fn statOf(path: [*:0]const u8) ?FileStat {
     switch (builtin.os.tag) {
         // `std.c` declares no `stat` on Linux, where `struct stat` differs by architecture:
         // `statx` is the same on all of them.
         .linux => {
             const linux = std.os.linux;
             var stx: linux.Statx = undefined;
-            switch (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &stx))) {
+            switch (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true, .MODE = true, .SIZE = true }, &stx))) {
                 .SUCCESS => {},
                 else => return null,
             }
             // A file system may leave out a field it was asked for: one left out is not 0.
-            if (!stx.mask.INO) return null;
-            return .{ .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor, .ino = stx.ino };
+            if (!stx.mask.INO or !stx.mask.MODE or !stx.mask.SIZE) return null;
+            return .{ .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor, .ino = stx.ino, .mode = stx.mode & 0o7777, .size = stx.size };
         },
         else => {
             var st: c.Stat = undefined;
             if (c.stat(path, &st) != 0) return null;
-            return .{ .dev = @intCast(@as(i128, st.dev) & 0xffff_ffff_ffff_ffff), .ino = @intCast(st.ino) };
+            return .{
+                .dev = @intCast(@as(i128, st.dev) & 0xffff_ffff_ffff_ffff),
+                .ino = @intCast(st.ino),
+                .mode = @as(u32, @intCast(st.mode)) & 0o7777,
+                .size = std.math.cast(u64, st.size) orelse return null,
+            };
         },
     }
 }
@@ -557,7 +563,7 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
     errdefer _ = c.unlink(temp_z);
     if (c.chmod(temp_z, 0o600) != 0) return error.ListenFailed;
     if (c.listen(fd, 512) != 0) return error.ListenFailed;
-    const st = fileIdOf(temp_z) orelse return error.ListenFailed;
+    const st = statOf(temp_z) orelse return error.ListenFailed;
     {
         const lock = lockDirOf(path);
         if (lock < 0) return error.ListenFailed;

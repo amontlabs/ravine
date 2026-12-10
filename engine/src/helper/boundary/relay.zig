@@ -5479,12 +5479,11 @@ test "a connection handed over on the Unix socket reaches the host the computer 
     defer l.stop();
 
     // Only this user may connect.
-    var st: c.Stat = undefined;
     var path_z: [129]u8 = undefined;
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
-    try testing.expectEqual(@as(c_int, 0), c.stat(@ptrCast(&path_z), &st));
-    try testing.expectEqual(@as(c.mode_t, 0o600), st.mode & 0o777);
+    const st = net.statOf(@ptrCast(&path_z)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
 
     // The hello and the request pass unread to the host, and its answer comes back.
     var buf: [4096]u8 = undefined;
@@ -5548,7 +5547,6 @@ test "the Unix socket's path is bounded, a live socket and a file are left alone
     path_z[path.len] = 0;
     const pz: [*:0]const u8 = @ptrCast(&path_z);
     defer _ = c.unlink(pz);
-    var st: c.Stat = undefined;
     // A live socket: refused.
     const first = try net.listenUnix(path);
     try testing.expectError(error.InUse, net.listenUnix(path));
@@ -5556,15 +5554,15 @@ test "the Unix socket's path is bounded, a live socket and a file are left alone
     net.close(first.fd);
     const second = try net.listenUnix(path);
     second.close(path);
-    try testing.expect(c.stat(pz, &st) != 0);
+    try testing.expect(net.statOf(pz) == null);
     // A file that is no socket: left as it is.
     const f = c.open(pz, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(c.mode_t, 0o644));
     try testing.expect(f >= 0);
     _ = c.write(f, "keep", 4);
     net.close(f);
     try testing.expectError(error.NotASocket, net.listenUnix(path));
-    try testing.expectEqual(@as(c_int, 0), c.stat(pz, &st));
-    try testing.expectEqual(@as(i64, 4), @as(i64, @intCast(st.size)));
+    const st = net.statOf(pz) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 4), st.size);
 }
 
 test "stopping the listener removes its own socket only, never one put in its place" {
@@ -5587,14 +5585,13 @@ test "stopping the listener removes its own socket only, never one put in its pl
     try testing.expect(f >= 0);
     net.close(f);
     l.stop();
-    var st: c.Stat = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.stat(pz, &st));
+    try testing.expect(net.statOf(pz) != null);
     // And a listener stopped while its own socket is still there removes it.
     try testing.expectEqual(@as(c_int, 0), c.unlink(pz));
     var l2: HandoffListener = undefined;
     try l2.start(h.shared, path, .{});
     l2.stop();
-    try testing.expect(c.stat(pz, &st) != 0);
+    try testing.expect(net.statOf(pz) == null);
 }
 
 /// The PROXY v2 header of a handoff to `dst`.
@@ -5694,9 +5691,8 @@ test "past the listener's limit a connection is closed at once, and those served
 
 /// Roots for a test's real TLS client: this system's bundle.
 fn testRoots() ?[:0]const u8 {
-    var st: c.Stat = undefined;
     for ([_][:0]const u8{ "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt" }) |p| {
-        if (c.stat(p.ptr, &st) == 0) return p;
+        if (net.statOf(p.ptr) != null) return p;
     }
     return null;
 }
@@ -5770,8 +5766,7 @@ test "listeners started together on one path: one wins, and no other takes its p
         }
         for (threads) |t| t.join();
         var winners: usize = 0;
-        var st: c.Stat = undefined;
-        try testing.expectEqual(@as(c_int, 0), c.stat(pz, &st));
+        const st = net.statOf(pz) orelse return error.TestUnexpectedResult;
         for (racers) |r| {
             const l = r.got orelse continue;
             winners += 1;
@@ -5780,7 +5775,7 @@ test "listeners started together on one path: one wins, and no other takes its p
         }
         try testing.expectEqual(@as(usize, 1), winners);
         for (racers) |r| if (r.got) |l| l.close(path);
-        try testing.expect(c.stat(pz, &st) != 0);
+        try testing.expect(net.statOf(pz) == null);
     }
 }
 
