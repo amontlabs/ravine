@@ -11,6 +11,8 @@
 //! <data>/record/h<history>/c<id>/   the record of one computer, in one history
 //! <data>/run/engine.sock   the socket the app and the command call
 //! <data>/run/record.sock   the socket the helpers send their computers' lines to
+//! <data>/secrets.vault     on a Linux host, the values of secrets, encrypted (`io.keychain.File`)
+//! <data>/secrets.key       on a Linux host, the vault's key, unless the host hands one in
 //! ```
 //!
 //! Directories are 0700 and files 0600. A directory owned by another user, or open to the group
