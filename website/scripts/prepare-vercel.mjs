@@ -9,7 +9,8 @@ import { planDir as defaultPlanDir, planEntries } from './plan-entries.mjs';
 // Packages the built site and the Workshop API with Vercel's Build Output API v3:
 // static files in static/, one Node.js function served at every
 // /api/workshop/<endpoint> path (the other paths are symlinks to it), and the
-// routes that serve the Workshop page at /workshop and /workshop/, and each film's page at /films/<id>/.
+// routes that serve the Workshop page at /workshop and /workshop/, and each film's page at /films/<id>/, and
+// the 404 page (404.html) for a path with no file.
 //
 // The function holds the files it loads at the paths they have in the
 // repository: website/api/ and website/server/ at any depth, and
@@ -89,6 +90,9 @@ export const FILM_FRAME_HEADERS = { 'Content-Security-Policy': "frame-ancestors 
 export const KEPT_FILES = '^/(assets/.*|fonts/.*\\.woff2)$';
 export const KEPT_HEADERS = { 'Cache-Control': 'public, max-age=31536000, immutable' };
 
+// Every path but the API's: /api/workshop/* answers its own errors in JSON.
+export const NOT_FOUND_SRC = '^(?!/api/).*$';
+
 // `planDir` is the plan whose entries the server knows: plan/, or the one WORKSHOP_PLAN names.
 export async function prepareVercel({ siteDir = website, distDir = join(siteDir, 'dist'), outputDir = DEFAULT_OUTPUT, planDir = defaultPlanDir() } = {}) {
   outputDir = resolve(outputDir);
@@ -138,6 +142,9 @@ export async function prepareVercel({ siteDir = website, distDir = join(siteDir,
       { handle: 'filesystem' },
       { handle: 'hit' },
       { src: KEPT_FILES, headers: KEPT_HEADERS, continue: true },
+      // A path with no file answers with the site's own page and the status 404. The API keeps its JSON errors.
+      { handle: 'error' },
+      { src: NOT_FOUND_SRC, status: 404, dest: '/404.html' },
     ],
   };
   await writeFile(join(outputDir, 'config.json'), JSON.stringify(config, null, 2) + '\n');

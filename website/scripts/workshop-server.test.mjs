@@ -787,7 +787,16 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
       { handle: 'filesystem' },
       { handle: 'hit' },
       { src: '^/(assets/.*|fonts/.*\\.woff2)$', headers: { 'Cache-Control': 'public, max-age=31536000, immutable' }, continue: true },
+      { handle: 'error' },
+      { src: '^(?!/api/).*$', status: 404, dest: '/404.html' },
     ] });
+    // A path with no file gets the 404 page, with the status 404, and never the API's JSON errors, the redirect or the rewrites.
+    const errorRoutes = config.routes.slice(config.routes.findIndex((r) => r.handle === 'error') + 1);
+    assert.equal(errorRoutes.length, 1);
+    assert.equal(errorRoutes[0].status, 404);
+    const notFound = new RegExp(errorRoutes[0].src, 'i');
+    for (const path of ['/nope', '/nope/', '/films/missing/x', '/workshop/x', '/apikey']) assert.match(path, notFound);
+    for (const path of ['/api/workshop/state', '/api/workshop/nothing', '/api/']) assert.doesNotMatch(path, notFound);
     // The headers each path gets on the canonical host, as Vercel applies the non-redirect routes before `filesystem`
     // in order: a route's src matches without regard to case unless caseSensitive is set, and a later route's header
     // replaces an earlier one's.
@@ -806,6 +815,7 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
     assert.deepEqual(siteRoutes.map((route) => [route.src ?? route.handle, route.caseSensitive === true]), [
       ['^/(?!films/).*$', true], ['^/films/.*$', true], ['^/workshop/?$', false], ['^/films/([a-z0-9][a-z0-9-]*)/?$', true],
       ['filesystem', false], ['hit', false], ['^/(assets/.*|fonts/.*\\.woff2)$', false],
+      ['error', false], ['^(?!/api/).*$', false],
     ]);
     // No page may be framed but a film's, and that one only by a page of the site.
     for (const path of ['/', '/workshop', '/assets/x.js', '/api/workshop/state', '/films', '/x/films/a/']) assert.match(path, new RegExp(siteRoutes[0].src));
@@ -921,6 +931,16 @@ test('workshop-dev --fake serves the site and the API on one port, with sign-in 
     assert.equal(loadEntries(join(site, 'plan')).length, 4, 'seeded from the plan directory');
     assert.equal((await fetch(dev.origin + '/')).status, 200);
     assert.equal((await fetch(dev.origin + '/%2e%2e/package.json')).status, 404);
+    assert.equal(await (await fetch(dev.origin + '/nope')).text(), 'Not found', 'plain text while the build has no 404 page');
+    await writeFile(join(site, 'dist', '404.html'), '<!doctype html><title>Gone</title>');
+    for (const path of ['/nope', '/nope/deeper']) {
+      const missing = await fetch(dev.origin + path);
+      assert.equal(missing.status, 404);
+      assert.match(missing.headers.get('content-type'), /^text\/html/);
+      assert.equal(await missing.text(), '<!doctype html><title>Gone</title>');
+      assert.equal(missing.headers.get('x-frame-options'), 'DENY');
+    }
+    assert.equal((await fetch(dev.origin + '/api/workshop/nothing')).headers.get('content-type'), 'application/json; charset=utf-8');
     const state = await (await fetch(dev.origin + '/api/workshop/state')).json();
     const entries = Object.values(state.issues).filter((i) => i.kind === 'entry');
     // Only the first few entries have an issue; the others have no thread yet, so rows without one can be tried.
