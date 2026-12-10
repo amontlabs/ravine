@@ -219,6 +219,14 @@ describe('the home page', () => {
     expect([ico.readUInt16LE(2), ico.readUInt16LE(4), ico[6], ico[22]]).toEqual([1, 2, 16, 32]);
   });
 
+  it('robots.txt names the sitemap and keeps crawlers off the API; the sitemap lists the home page and the Workshop only', () => {
+    expect(read('public/robots.txt').split('\n').filter(Boolean)).toEqual([
+      'User-agent: *', 'Allow: /', 'Disallow: /api/', 'Sitemap: https://ravine.sh/sitemap.xml',
+    ]);
+    const sitemap = parse(read('public/sitemap.xml').replace(/<\?xml[^>]*\?>/, ''));
+    expect([...sitemap.querySelectorAll('loc')].map((loc) => loc.textContent)).toEqual(['https://ravine.sh/', 'https://ravine.sh/workshop']);
+  });
+
   it('keeps the theme picker consistent with the Workshop page', () => {
     expect(theme).not.toMatch(/iframe|postMessage|data-dark-source/);
     expect(html).toContain('data-theme-picker');
