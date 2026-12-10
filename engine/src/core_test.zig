@@ -3654,7 +3654,7 @@ fn importSpecOf(dest: []const u8) !api.ImportSpec {
     return .{ .source = try api.Path.init("/Users/me/app"), .dest = try api.GuestPath.init(dest), .include_ignored = false, .include_env = true, .https_remotes = false };
 }
 
-const test_summary: api.ImportSummary = .{ .files = 9, .dirs = 2, .links = 1, .bytes = 2048, .skipped_ignored = 4, .skipped_env = 0, .skipped_links_outside = 1, .skipped_special = 0, .skipped_unreadable = 0, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 1, .attempts = 2 };
+const test_summary: api.ImportSummary = .{ .files = 9, .dirs = 2, .links = 1, .bytes = 2048, .skipped_ignored = 4, .skipped_env = 0, .skipped_links_outside = 1, .skipped_special = 0, .skipped_unreadable = 0, .repositories = 1, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 1, .attempts = 2 };
 
 /// The lines of imports the events after `after` tell, in order.
 fn importLinesSince(h: *const Harness, after: u64, out: []api.FilesImported) []api.FilesImported {

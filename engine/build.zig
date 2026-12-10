@@ -233,7 +233,7 @@ pub fn build(b: *std.Build) void {
 
     // The simulator of the core, over a range of seeds, with the limits of the build or `tiny`.
     const seed = b.option(u64, "seed", "First seed of the simulator (default 1)") orelse 1;
-    const seeds = b.option(u64, "seeds", "Number of seeds the simulator runs (default 16)") orelse 16;
+    const seeds = b.option(u64, "seeds", "Number of seeds the simulator runs (default 48)") orelse 48;
     const steps = b.option(u64, "steps", "Steps of each simulated history (default 20000)") orelse 20000;
     const sim_args = [_][]const u8{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{seeds}), b.fmt("{d}", .{steps}) };
     const sim_exe = b.addExecutable(.{ .name = "sim", .root_module = moduleOf(made, "sim") });

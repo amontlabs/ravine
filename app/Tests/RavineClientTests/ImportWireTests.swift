@@ -22,7 +22,7 @@ import Testing
             outcome: .done,
             summary: ImportSummary(
                 files: 42, dirs: 7, links: 1, bytes: 123_456, skippedIgnored: 3, skippedEnv: 1, skippedLinksOutside: 1,
-                sshRemotes: 1)))
+                repositories: 1, sshRemotes: 1)))
         #expect(ends[1].spec == ImportSpec(source: "/Users/fixture/notes/review.md", dest: "notes/review.md", httpsRemotes: true))
         #expect(ends[1].op == started[1].op)
     }
@@ -33,18 +33,18 @@ import Testing
         func event(_ outcome: String, _ summary: String) -> String {
             #"{"kind":"files_imported","data":{"computer":3,"op":12,"spec":{"source":"/Users/ana/app","dest":"app","include_ignored":true,"include_env":false,"https_remotes":true},"outcome":\#(outcome),"summary":\#(summary)}}"#
         }
-        let summary = #"{"files":1,"dirs":0,"links":0,"bytes":5,"skipped_ignored":0,"skipped_env":0,"skipped_links_outside":0,"skipped_special":2,"skipped_unreadable":1,"ssh_remotes":0,"remotes_rewritten":0,"credentials_removed":3,"attempts":2}"#
+        let summary = #"{"files":1,"dirs":0,"links":0,"bytes":5,"skipped_ignored":0,"skipped_env":0,"skipped_links_outside":0,"skipped_special":2,"skipped_unreadable":1,"repositories":2,"ssh_remotes":0,"remotes_rewritten":0,"credentials_removed":3,"attempts":2}"#
         let spec = ImportSpec(source: "/Users/ana/app", dest: "app", includeIgnored: true, httpsRemotes: true)
         let cases: [(String, String, OperationOutcome, ImportSummary?)] = [
             (#"{"kind":"failed","data":"source_changed"}"#, summary, .failed(.sourceChanged),
-             ImportSummary(files: 1, dirs: 0, links: 0, bytes: 5, skippedSpecial: 2, skippedUnreadable: 1, credentialsRemoved: 3, attempts: 2)),
+             ImportSummary(files: 1, dirs: 0, links: 0, bytes: 5, skippedSpecial: 2, skippedUnreadable: 1, repositories: 2, credentialsRemoved: 3, attempts: 2)),
             (#"{"kind":"failed","data":"source_unreadable"}"#, "null", .failed(.sourceUnreadable), nil),
             (#"{"kind":"failed","data":"import_too_large"}"#, "null", .failed(.importTooLarge), nil),
             (#"{"kind":"failed","data":"guest_disk_full"}"#, "null", .failed(.guestDiskFull), nil),
             (#"{"kind":"failed","data":"nothing_to_import"}"#, "null", .failed(.nothingToImport), nil),
             (#"{"kind":"failed","data":"destination_exists"}"#, "null", .failed(.destinationExists), nil),
             (#"{"kind":"failed","data":"outcome_unknown"}"#, summary, .failed(.outcomeUnknown),
-             ImportSummary(files: 1, dirs: 0, links: 0, bytes: 5, skippedSpecial: 2, skippedUnreadable: 1, credentialsRemoved: 3, attempts: 2)),
+             ImportSummary(files: 1, dirs: 0, links: 0, bytes: 5, skippedSpecial: 2, skippedUnreadable: 1, repositories: 2, credentialsRemoved: 3, attempts: 2)),
         ]
         for (outcome, s, want, wantSummary) in cases {
             let decoded = try RavineJSON.decoder().decode(RavineEvent.self, from: json(event(outcome, s)))

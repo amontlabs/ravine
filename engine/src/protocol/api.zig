@@ -1335,6 +1335,9 @@ pub const ImportSummary = struct {
     /// Pipes, sockets, devices, and folders on another disk.
     skipped_special: u32,
     skipped_unreadable: u32,
+    /// Git repositories sent: `.git` folders, and `.git` files of worktrees and submodules. Each
+    /// comes with its whole history.
+    repositories: u16,
     /// Git remotes that use SSH, in the repositories copied.
     ssh_remotes: u16,
     /// Of those, the ones rewritten to HTTPS in the copy.

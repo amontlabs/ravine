@@ -159,8 +159,8 @@ public struct ImportReport: Hashable, Sendable {
         return all.filter { $0.1 > 0 }.map { (kind: $0.0, count: $0.1) }
     }
 
-    /// Whether a folder was sent, so a repository in it came with its whole Git history.
-    public var sentFolder: Bool { (summary?.dirs ?? 0) > 0 }
+    /// Git repositories sent: each came with its whole history.
+    public var repositories: UInt16 { summary?.repositories ?? 0 }
 
     /// SSH remotes the copy kept as SSH: the computer holds no key for them.
     public var sshRemotesKept: UInt16 {

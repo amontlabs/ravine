@@ -11,7 +11,7 @@ import Testing
 @Suite @MainActor struct ImportFlowTests {
     static let summary = ImportSummary(
         files: 1204, dirs: 186, links: 3, bytes: 38_200_000, skippedIgnored: 311, skippedEnv: 2, skippedLinksOutside: 1,
-        sshRemotes: 1, credentialsRemoved: 1)
+        repositories: 1, sshRemotes: 1, credentialsRemoved: 1)
 
     static func ended(_ outcome: OperationOutcome, summary: ImportSummary? = summary, dest: String = "shop-api") -> FilesImported {
         FilesImported(
@@ -225,29 +225,37 @@ import Testing
             DesignCopy.Imports.leftEnvWhy, DesignCopy.Imports.leftIgnoredWhy, DesignCopy.Imports.leftLinksWhy,
         ])
         let notes = ImportWording.notes(report)
-        #expect(notes.map(\.text) == ["Git history copied whole", "1 credential removed", "1 SSH remote"])
+        #expect(notes.map(\.text) == ["1 Git repository", "1 credential removed", "1 SSH remote"])
         #expect(notes.map(\.warn) == [false, false, true])
         #expect(ImportWording.failure(report.outcome, spec: report.spec) == nil)
     }
 
     /// Never a claim that secrets were filtered: the words name env files and Git-ignored files,
-    /// and Git history is said to be copied whole when a folder was sent.
+    /// and Git history is said to be copied whole only when a repository was sent.
     @Test func theWordsNameWhatWasLeftNotWhatWasSafe() {
         let all = [
-            DesignCopy.Imports.leftEnvOne, DesignCopy.Imports.leftIgnoredOne, DesignCopy.Imports.gitWhole,
-            DesignCopy.Imports.gitWholeWhy, DesignCopy.Imports.inPlaceWhy, DesignCopy.Imports.sentWhy,
+            DesignCopy.Imports.leftEnvOne, DesignCopy.Imports.leftIgnoredOne, DesignCopy.Imports.gitOne,
+            DesignCopy.Imports.gitMany, DesignCopy.Imports.gitWhy, DesignCopy.Imports.inPlaceWhy, DesignCopy.Imports.sentWhy,
         ].joined(separator: " ").lowercased()
         for word in ["secret", "safe", "secure", "filtered", "sandbox"] { #expect(!all.contains(word), "\(word)") }
-        #expect(DesignCopy.Imports.gitWholeWhy == "Git history (.git) is copied whole")
+        #expect(DesignCopy.Imports.gitWhy == "Its history (.git) is copied whole")
         let file = ImportReport(Self.ended(.done, summary: ImportSummary(files: 1, dirs: 0, links: 0, bytes: 18_432)))
-        #expect(!ImportWording.notes(file).contains { $0.text == DesignCopy.Imports.gitWhole }, "no folder, no repository")
+        #expect(ImportWording.notes(file).isEmpty, "no folder, no repository")
+        // A folder with no repository says nothing of Git history; one with two says how many.
+        func gitNotes(_ repositories: UInt16) -> [String] {
+            let s = ImportSummary(files: 3, dirs: 2, links: 0, bytes: 10, repositories: repositories)
+            return ImportWording.notes(ImportReport(Self.ended(.done, summary: s))).map(\.text)
+        }
+        #expect(gitNotes(0) == [], "a folder without a repository")
+        #expect(gitNotes(1) == ["1 Git repository"])
+        #expect(gitNotes(2) == ["2 Git repositories"])
         #expect(ImportWording.sent(file.summary!) == "1 file · 18.4 kB")
         // Every tooltip is six words or fewer.
         let helps = ImportWording.left(ImportReport(Self.ended(.done, summary: ImportSummary(
             files: 1, dirs: 1, links: 0, bytes: 1, skippedIgnored: 1, skippedEnv: 1, skippedLinksOutside: 1, skippedSpecial: 1,
-            skippedUnreadable: 1, sshRemotes: 2, remotesRewritten: 1, credentialsRemoved: 2, attempts: 3)))).map(\.help)
+            skippedUnreadable: 1, repositories: 1, sshRemotes: 2, remotesRewritten: 1, credentialsRemoved: 2, attempts: 3)))).map(\.help)
             + [DesignCopy.Imports.chooseWhy, DesignCopy.Imports.ignoredWhy, DesignCopy.Imports.envWhy, DesignCopy.Imports.httpsWhy,
-               DesignCopy.Imports.openWhy, DesignCopy.Imports.inPlaceWhy, DesignCopy.Imports.sentWhy, DesignCopy.Imports.gitWholeWhy,
+               DesignCopy.Imports.openWhy, DesignCopy.Imports.inPlaceWhy, DesignCopy.Imports.sentWhy, DesignCopy.Imports.gitWhy,
                DesignCopy.Imports.credentialsWhy, DesignCopy.Imports.sshKeptWhy, DesignCopy.Imports.rewrittenWhy,
                DesignCopy.Imports.attemptsWhy, DesignCopy.Imports.removeWhy, DesignCopy.Imports.dismissWhy]
         for help in helps { #expect(help.split(separator: " ").count <= 6, "\(help)") }
@@ -255,13 +263,13 @@ import Testing
 
     @Test func aRetriedImportSaysSoAndCountsWhatWasRewritten() {
         let s = ImportSummary(
-            files: 5, dirs: 2, links: 0, bytes: 999, skippedSpecial: 4, skippedUnreadable: 1, sshRemotes: 3, remotesRewritten: 3,
-            credentialsRemoved: 2, attempts: 2)
+            files: 5, dirs: 2, links: 0, bytes: 999, skippedSpecial: 4, skippedUnreadable: 1, repositories: 2, sshRemotes: 3,
+            remotesRewritten: 3, credentialsRemoved: 2, attempts: 2)
         let report = ImportReport(Self.ended(.done, summary: s))
         #expect(ImportWording.sent(s) == "5 files, 2 folders · 999 bytes")
         #expect(ImportWording.left(report).map(\.text) == ["4 special files", "1 unreadable"])
         #expect(ImportWording.notes(report).map(\.text) == [
-            "Git history copied whole", "2 credentials removed", "3 remotes to HTTPS", "sent 2 times",
+            "2 Git repositories", "2 credentials removed", "3 remotes to HTTPS", "sent 2 times",
         ])
         #expect(report.sshRemotesKept == 0)
     }

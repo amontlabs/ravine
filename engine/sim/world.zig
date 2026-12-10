@@ -285,7 +285,7 @@ fn helperChanged(state: *const core.State, in: *const core.input.Body) ?HelperCh
 
 /// Whether `effect` makes a checkpoint, restores one or forks one.
 /// What a driver that answers every effect at the end of a history says an import sent.
-const settle_summary: api.ImportSummary = .{ .files = 3, .dirs = 1, .links = 0, .bytes = 4096, .skipped_ignored = 1, .skipped_env = 1, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 };
+const settle_summary: api.ImportSummary = .{ .files = 3, .dirs = 1, .links = 0, .bytes = 4096, .skipped_ignored = 1, .skipped_env = 1, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .repositories = 0, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 };
 
 fn checkpointWork(effect: *const core.Effect) bool {
     return switch (effect.*) {

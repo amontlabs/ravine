@@ -70,6 +70,9 @@ public struct ImportSummary: Hashable, Sendable, Decodable {
     /// Pipes, sockets, devices, and folders on another disk.
     public let skippedSpecial: UInt32
     public let skippedUnreadable: UInt32
+    /// Git repositories sent: `.git` folders, and `.git` files of worktrees and submodules. Each
+    /// comes with its whole history.
+    public let repositories: UInt16
     /// Git remotes that use SSH, in the repositories copied.
     public let sshRemotes: UInt16
     /// Of those, the ones rewritten to HTTPS in the copy.
@@ -82,7 +85,7 @@ public struct ImportSummary: Hashable, Sendable, Decodable {
     public init(
         files: UInt32, dirs: UInt32, links: UInt32, bytes: UInt64,
         skippedIgnored: UInt32 = 0, skippedEnv: UInt32 = 0, skippedLinksOutside: UInt32 = 0,
-        skippedSpecial: UInt32 = 0, skippedUnreadable: UInt32 = 0,
+        skippedSpecial: UInt32 = 0, skippedUnreadable: UInt32 = 0, repositories: UInt16 = 0,
         sshRemotes: UInt16 = 0, remotesRewritten: UInt16 = 0, credentialsRemoved: UInt16 = 0, attempts: UInt8 = 1
     ) {
         self.files = files
@@ -94,6 +97,7 @@ public struct ImportSummary: Hashable, Sendable, Decodable {
         self.skippedLinksOutside = skippedLinksOutside
         self.skippedSpecial = skippedSpecial
         self.skippedUnreadable = skippedUnreadable
+        self.repositories = repositories
         self.sshRemotes = sshRemotes
         self.remotesRewritten = remotesRewritten
         self.credentialsRemoved = credentialsRemoved

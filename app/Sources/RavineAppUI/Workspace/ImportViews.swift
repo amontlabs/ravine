@@ -68,13 +68,15 @@ enum ImportWording {
         }
     }
 
-    /// What else the reader must not miss: Git history copied whole with a folder, credentials
+    /// What else the reader must not miss: Git repositories sent with their whole history, credentials
     /// taken out of copied Git configs, SSH remotes rewritten or kept, and a try that was cut.
     static func notes(_ report: ImportReport) -> [Chip] {
         typealias C = DesignCopy.Imports
         guard let s = report.summary else { return [] }
         var notes: [Chip] = []
-        if report.sentFolder { notes.append(Chip(text: C.gitWhole, help: C.gitWholeWhy)) }
+        if s.repositories > 0 {
+            notes.append(Chip(text: filled(s.repositories == 1 ? C.gitOne : C.gitMany, s.repositories), help: C.gitWhy))
+        }
         if s.credentialsRemoved > 0 {
             let text = s.credentialsRemoved == 1 ? C.credentialsOne : C.credentialsMany
             notes.append(Chip(text: filled(text, s.credentialsRemoved), help: C.credentialsWhy))

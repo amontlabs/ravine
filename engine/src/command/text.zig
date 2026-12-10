@@ -676,8 +676,11 @@ pub fn writeImported(w: *Writer, line: *const api.FilesImported) Error!void {
         said = try writeList(w, &kept, ", ");
         try w.writeAll(".\n");
     }
-    // A folder may hold a repository, whose history comes with it.
-    if (sum.dirs > 0) try w.writeAll("Git history (.git), where there is one, is copied whole.\n");
+    // A repository sent comes with its whole history.
+    if (sum.repositories > 0) {
+        try writeCounted(w, sum.repositories, "Git repository", "Git repositories");
+        try w.print(": {s} history (.git) is copied whole.\n", .{if (sum.repositories == 1) "its" else "their"});
+    }
     if (sum.credentials_removed > 0) {
         try writeCounted(w, sum.credentials_removed, "credential was", "credentials were");
         try w.writeAll(" taken out of the copied Git config.\n");
@@ -1256,4 +1259,30 @@ test "a line's mark reads its source: an event's name from outside the engine is
         \\{"v":1,"seq":4,"prev":"00","time":"t","computer":"c1","source":{"engine_event":18446744073709551615},"is":"fact","kind":"computer_checkpoint"}
     ;
     try testing.expectEqual(Mark.fact, try writeLineContent(arena, &aw.writer, big));
+}
+
+test "an import's text says Git history comes whole only when a repository was sent" {
+    const gpa = testing.allocator;
+    var line: api.FilesImported = .{
+        .computer = @fromBackingInt(1),
+        .op = @fromBackingInt(3),
+        .spec = .{ .source = try api.Path.init("/Users/me/app"), .dest = try api.GuestPath.init("app"), .include_ignored = false, .include_env = false, .https_remotes = false },
+        .outcome = .done,
+        .summary = .{ .files = 5, .dirs = 2, .links = 0, .bytes = 100, .skipped_ignored = 0, .skipped_env = 0, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .repositories = 0, .ssh_remotes = 0, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 },
+    };
+    const wants = [_]struct { repositories: u16, text: ?[]const u8 }{
+        .{ .repositories = 0, .text = null },
+        .{ .repositories = 1, .text = "1 Git repository: its history (.git) is copied whole.\n" },
+        .{ .repositories = 3, .text = "3 Git repositories: their history (.git) is copied whole.\n" },
+    };
+    for (wants) |want| {
+        line.summary.?.repositories = want.repositories;
+        var aw: Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try writeImported(&aw.writer, &line);
+        // A folder was sent in every case: only a repository earns the note.
+        try testing.expect(std.mem.indexOf(u8, aw.written(), "Your Mac sent 5 files and 2 folders") != null);
+        try testing.expectEqual(want.text != null, std.mem.indexOf(u8, aw.written(), "history (.git)") != null);
+        if (want.text) |t| try testing.expect(std.mem.indexOf(u8, aw.written(), t) != null);
+    }
 }

@@ -65,6 +65,9 @@ pub const Summary = struct {
     skipped_links_outside: u32 = 0,
     skipped_special: u32 = 0,
     skipped_unreadable: u32 = 0,
+    /// `.git` folders, and `.git` files of worktrees and submodules, sent: each is a repository
+    /// whose history goes whole.
+    repositories: u16 = 0,
     ssh_remotes: u16 = 0,
     remotes_rewritten: u16 = 0,
     credentials_removed: u16 = 0,
@@ -813,7 +816,9 @@ const Walker = struct {
                 try w.count(0);
                 w.summary.dirs += 1;
                 try w.header(.{ .path = "item", .kind = .directory, .mode = root.meta.mode, .mtime = mtimeOf(root.meta) });
-                const git: Git = if (sameName(root.name, ".git", root.fold)) .top else .none;
+                const is_git = sameName(root.name, ".git", root.fold);
+                const git: Git = if (is_git) .top else .none;
+                if (is_git) w.summary.repositories +|= 1;
                 try w.walkDir(root.fd, 0, git);
             },
             .file => try w.sendFile(root.fd, root.meta, null, "item", .none),
@@ -922,6 +927,7 @@ const Walker = struct {
                 if (!now.sameFile(meta)) return error.SourceChanged;
                 try w.count(0);
                 w.summary.dirs += 1;
+                if (git.outside() and sameName(name, ".git", fold)) w.summary.repositories +|= 1;
                 try w.header(.{ .path = w.path.items, .kind = .directory, .mode = now.mode, .mtime = mtimeOf(now) });
                 try w.walkDir(sub, depth + 1, git.child(name, fold));
             },
@@ -959,6 +965,7 @@ const Walker = struct {
             .plan => {
                 try w.count(meta.size);
                 w.summary.files += 1;
+                if (z != null and git.outside() and sameName(name, ".git", w.root.fold)) w.summary.repositories +|= 1;
                 return;
             },
             .stream => {},
@@ -1011,6 +1018,7 @@ const Walker = struct {
         }
         try w.count(before.size);
         w.summary.files += 1;
+        if (z != null and git.outside() and sameName(name, ".git", w.root.fold)) w.summary.repositories +|= 1;
         try w.header(.{ .path = w.path.items, .kind = .file, .mode = before.mode, .mtime = mtimeOf(before), .size = before.size });
         var buf: [64 * 1024]u8 = undefined;
         var off: u64 = 0;
@@ -1097,6 +1105,7 @@ fn walkTo(source: []const u8, opts: *const Options) (Error || error{TestUnexpect
     const summary = try stream(gpa, &root, opts, &out.writer);
     // The plan counts by `fstatat` alone: what the stream sends is never more.
     try testing.expect(summary.files + summary.dirs + summary.links <= p.entries);
+    try testing.expect(summary.repositories == p.summary.repositories);
     return .{ .summary = summary, .archive = out.toOwnedSlice() catch return error.OutOfMemory };
 }
 
@@ -1521,6 +1530,55 @@ test "a Git config inside .git is sent without its credentials, and with HTTPS r
     var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
     try extract(&tmp, walked.archive, "out", &got);
     try testing.expect(std.mem.indexOf(u8, got.get(".git/config").?.data, "url = https://h/x") != null);
+}
+
+test "the walk counts the Git repositories it sends: a folder, a nested one, a worktree's file, none in a plain folder" {
+    var tmp = try fixture.Tmp.make();
+    defer tmp.remove();
+    _ = try tmp.mkdir("plain");
+    _ = try tmp.writeFile("plain/a.txt", "a");
+    _ = try tmp.mkdir("plain/sub");
+    {
+        var walked = try walkTo(try tmp.path("plain"), &.{});
+        defer walked.deinit();
+        try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
+    }
+    _ = try tmp.mkdir("one");
+    _ = try tmp.mkdir("one/.git");
+    _ = try tmp.writeFile("one/.git/HEAD", "ref: refs/heads/main\n");
+    _ = try tmp.writeFile("one/a.txt", "a");
+    {
+        var walked = try walkTo(try tmp.path("one"), &.{});
+        defer walked.deinit();
+        try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
+    }
+    // A repository inside one, and a `.git` file of a worktree or a submodule, each count.
+    _ = try tmp.mkdir("one/vendor");
+    _ = try tmp.mkdir("one/vendor/lib");
+    _ = try tmp.mkdir("one/vendor/lib/.git");
+    _ = try tmp.mkdir("one/wt");
+    _ = try tmp.writeFile("one/wt/.git", "gitdir: ../.git/worktrees/wt\n");
+    {
+        var walked = try walkTo(try tmp.path("one"), &.{});
+        defer walked.deinit();
+        try testing.expectEqual(@as(u16, 3), walked.summary.repositories);
+    }
+    // A name that only contains `.git` is not one, and neither is a file inside `.git`.
+    _ = try tmp.mkdir("near");
+    _ = try tmp.mkdir("near/.github");
+    _ = try tmp.writeFile("near/.gitignore", "x\n");
+    _ = try tmp.writeFile("near/.gitmodules", "");
+    {
+        var walked = try walkTo(try tmp.path("near"), &.{});
+        defer walked.deinit();
+        try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
+    }
+    // The `.git` folder chosen as the root is one repository.
+    {
+        var walked = try walkTo(try tmp.path("one/.git"), &.{});
+        defer walked.deinit();
+        try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
+    }
 }
 
 test "AppleDouble files are left behind, an unreadable entry is counted, and the bounds hold" {

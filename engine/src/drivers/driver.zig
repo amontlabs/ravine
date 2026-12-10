@@ -385,6 +385,7 @@ pub const MockDriver = struct {
         .skipped_links_outside = 1,
         .skipped_special = 0,
         .skipped_unreadable = 0,
+        .repositories = 1,
         .ssh_remotes = 1,
         .remotes_rewritten = 0,
         .credentials_removed = 0,

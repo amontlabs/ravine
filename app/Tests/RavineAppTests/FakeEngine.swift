@@ -223,7 +223,7 @@ final class FakeEngine: @unchecked Sendable {
     /// What every import says it sent and left behind, on every end of it but a refused walk.
     var importSummary: ImportSummary? = ImportSummary(
         files: 42, dirs: 7, links: 1, bytes: 123_456, skippedIgnored: 3, skippedEnv: 1, skippedLinksOutside: 1,
-        sshRemotes: 1)
+        repositories: 1, sshRemotes: 1)
     /// The operation the engine starts once an operation ends, as a setup's copy-in goes on to a
     /// start and then to its import.
     private var followUps: [UInt64: (FakeEngine, OperationOutcome) -> Void] = [:]
@@ -706,7 +706,7 @@ final class FakeEngine: @unchecked Sendable {
             "files": s.files, "dirs": s.dirs, "links": s.links, "bytes": s.bytes,
             "skipped_ignored": s.skippedIgnored, "skipped_env": s.skippedEnv,
             "skipped_links_outside": s.skippedLinksOutside, "skipped_special": s.skippedSpecial,
-            "skipped_unreadable": s.skippedUnreadable, "ssh_remotes": s.sshRemotes,
+            "skipped_unreadable": s.skippedUnreadable, "repositories": s.repositories, "ssh_remotes": s.sshRemotes,
             "remotes_rewritten": s.remotesRewritten, "credentials_removed": s.credentialsRemoved,
             "attempts": s.attempts,
         ] as [String: Any]

@@ -4512,8 +4512,8 @@ function renderAll() {
 // the engine's files_imported event carries: `design/copy.json` and the protocol's ImportSummary.
 const IMP = CP.imports;
 const IMP_PATHS = ['/Users/ana/code/shop-api', '/Users/ana/code/clients/northwind/infrastructure/terraform-modules', '/Users/ana/Documents/notes/2026-12-design-review.md'];
-const IMP_SUMMARY = { files: 1204, dirs: 186, links: 3, bytes: 38200000, skipped_ignored: 311, skipped_env: 2, skipped_links_outside: 1, skipped_special: 0, skipped_unreadable: 0, ssh_remotes: 1, remotes_rewritten: 0, credentials_removed: 1, attempts: 1 };
-const IMP_FILE = { files: 1, dirs: 0, links: 0, bytes: 18432, skipped_ignored: 0, skipped_env: 0, skipped_links_outside: 0, skipped_special: 0, skipped_unreadable: 0, ssh_remotes: 0, remotes_rewritten: 0, credentials_removed: 0, attempts: 1 };
+const IMP_SUMMARY = { files: 1204, dirs: 186, links: 3, bytes: 38200000, skipped_ignored: 311, skipped_env: 2, skipped_links_outside: 1, skipped_special: 0, skipped_unreadable: 0, repositories: 1, ssh_remotes: 1, remotes_rewritten: 0, credentials_removed: 1, attempts: 1 };
+const IMP_FILE = { files: 1, dirs: 0, links: 0, bytes: 18432, skipped_ignored: 0, skipped_env: 0, skipped_links_outside: 0, skipped_special: 0, skipped_unreadable: 0, repositories: 0, ssh_remotes: 0, remotes_rewritten: 0, credentials_removed: 0, attempts: 1 };
 const IMP_OPTS = [['ignored', 'include_ignored'], ['env', 'include_env'], ['https', 'https_remotes']];
 const impDraft = () => ({ source: null, dest: '', edited: false, include_ignored: false, include_env: false, https_remotes: false });
 const impState = () => S.imp || (S.imp = { pick: 0, newc: impDraft(), imp: impDraft(), newName: '', chain: null, lines: {} });
@@ -4602,7 +4602,7 @@ function impLineHTML(L) {
     return `${unk ? '<span class="mk unk" aria-hidden="true">?</span>' : `<span class="mk bad">${ic('x', 's12')}</span>`}<span class="msg">${impFailText(L.outcome, L.spec)}</span><span class="sp"></span>${hide}`;
   }
   const s = L.summary, left = impLeft(s), notes = [];
-  if (s.dirs > 0) notes.push(`<span class="chip" title="${IMP.gitWholeWhy}">${IMP.gitWhole}</span>`);
+  if (s.repositories > 0) notes.push(`<span class="chip" title="${IMP.gitWhy}">${impN(s.repositories === 1 ? IMP.gitOne : IMP.gitMany, s.repositories)}</span>`);
   if (s.credentials_removed > 0) notes.push(`<span class="chip" title="${IMP.credentialsWhy}">${impN(s.credentials_removed === 1 ? IMP.credentialsOne : IMP.credentialsMany, s.credentials_removed)}</span>`);
   if (s.remotes_rewritten > 0) notes.push(`<span class="chip" title="${IMP.rewrittenWhy}">${impN(s.remotes_rewritten === 1 ? IMP.rewrittenOne : IMP.rewrittenMany, s.remotes_rewritten)}</span>`);
   const kept = s.ssh_remotes - s.remotes_rewritten;

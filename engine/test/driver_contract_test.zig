@@ -952,7 +952,7 @@ test "planted fault: driver parity comparator catches unquarantined divergence a
     );
     try assertImportParity(
         .{ .effect = effect, .op = op, .outcome = .ok, .summary = MockDriver.import_summary },
-        .{ .effect = effect, .op = op, .outcome = .ok, .summary = .{ .files = 1, .dirs = 0, .links = 0, .bytes = 1, .skipped_ignored = 0, .skipped_env = 0, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .ssh_remotes = 0, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 } },
+        .{ .effect = effect, .op = op, .outcome = .ok, .summary = .{ .files = 1, .dirs = 0, .links = 0, .bytes = 1, .skipped_ignored = 0, .skipped_env = 0, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .repositories = 1, .ssh_remotes = 0, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 } },
     );
 }
 

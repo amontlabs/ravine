@@ -122,7 +122,7 @@ pub fn writeSending(dir: [:0]const u8, effect: u64, d: Digest, s: Sending) Error
 /// A stage the computer said is whole: its nonce and what was sent into it.
 pub const Staged = struct { nonce: u64, summary: Summary };
 
-const summary_fields = [_][]const u8{ "files", "dirs", "links", "bytes", "skipped_ignored", "skipped_env", "skipped_links_outside", "skipped_special", "skipped_unreadable", "ssh_remotes", "remotes_rewritten", "credentials_removed", "attempts" };
+const summary_fields = [_][]const u8{ "files", "dirs", "links", "bytes", "skipped_ignored", "skipped_env", "skipped_links_outside", "skipped_special", "skipped_unreadable", "repositories", "ssh_remotes", "remotes_rewritten", "credentials_removed", "attempts" };
 
 comptime {
     // Every field of the summary is written and read back.
@@ -194,7 +194,7 @@ test "a journal reads back what was written, and only for its own key and spec" 
     try testing.expectEqual(@as(?Staged, null), try readStaged(testing.allocator, dir, key.effect, d));
     try writeSending(dir, key.effect, d, .{ .nonce = 0xfeed, .attempts = 1 });
     try testing.expectEqual(Sending{ .nonce = 0xfeed, .attempts = 1 }, (try readSending(testing.allocator, dir, key.effect, d)).?);
-    const summary: Summary = .{ .files = 12, .dirs = 3, .links = 1, .bytes = 1 << 33, .skipped_env = 2, .ssh_remotes = 1, .credentials_removed = 4, .attempts = 1 };
+    const summary: Summary = .{ .files = 12, .dirs = 3, .links = 1, .bytes = 1 << 33, .skipped_env = 2, .repositories = 2, .ssh_remotes = 1, .credentials_removed = 4, .attempts = 1 };
     try writeStaged(dir, key.effect, d, .{ .nonce = 0xfeed, .summary = summary });
     const back = (try readStaged(testing.allocator, dir, key.effect, d)).?;
     try testing.expectEqual(@as(u64, 0xfeed), back.nonce);

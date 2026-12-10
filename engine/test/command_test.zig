@@ -985,7 +985,7 @@ test "computers import and setup --import wait for the copy, and print what your
     const said = try live.text("computers", "import", &.{ m, d, "--to", "docs/copy" });
     try expectHolds(said, "Your Mac sent 42 files, 7 folders and 1 link (123.4 kB). The computer reports them in place at ~/docs/copy.\n");
     try expectHolds(said, "Left on your Mac: 1 env file, 3 Git-ignored, 1 link to outside the folder.\n");
-    try expectHolds(said, "Git history (.git), where there is one, is copied whole.\n");
+    try expectHolds(said, "1 Git repository: its history (.git) is copied whole.\n");
     try expectHolds(said, "1 Git remote uses SSH; the computer has no key for it. Import again with --https-remotes, or run git remote set-url inside.\n");
     try support.waitIdle(d);
 

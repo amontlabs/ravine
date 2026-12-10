@@ -1835,7 +1835,7 @@ fn extensionChange(comptime which: enum { install, enable }, computer: api.Compu
 }
 
 /// What the driver says every import sent.
-const import_summary: api.ImportSummary = .{ .files = 12, .dirs = 3, .links = 0, .bytes = 40_960, .skipped_ignored = 2, .skipped_env = 1, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 };
+const import_summary: api.ImportSummary = .{ .files = 12, .dirs = 3, .links = 0, .bytes = 40_960, .skipped_ignored = 2, .skipped_env = 1, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .repositories = 0, .ssh_remotes = 1, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 };
 
 fn importSpec(source: []const u8, dest: []const u8) api.ImportSpec {
     return .{ .source = text(api.Path, source), .dest = text(api.GuestPath, dest), .include_ignored = false, .include_env = false, .https_remotes = false };
