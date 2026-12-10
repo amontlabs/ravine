@@ -14,6 +14,8 @@ struct EngineLauncherTests {
         func follow(timeoutMs: Int32) throws(RavineError) -> FollowResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func engineStop(force: Bool, appManagedOnly: Bool) throws(RavineError) { throw .failed(.notSupportedInMvp, message: "stub") }
         func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func computersSetup(name: String, networkMode: NetworkMode, copyIn: ImportSpec) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func computersImport(computer: UInt64, spec: ImportSpec) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func computersList() throws(RavineError) -> [ComputerSummary] { [] }
         func computersGet(computer: UInt64) throws(RavineError) -> ComputerSummary { throw .failed(.notSupportedInMvp, message: "stub") }
         func computersStart(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }

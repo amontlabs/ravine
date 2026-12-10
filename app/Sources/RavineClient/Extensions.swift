@@ -5,7 +5,7 @@ import Foundation
 // `ravine_panels_show` hand them out. Lists, inspections and panels are JSON text the engine writes
 // in a form of its own, with no `"v"` (`engine/src/loop/server.zig`,
 // `engine/src/loop/panels_read.zig`, `engine/src/panels/eval.zig`); an import's answer is the
-// protocol's own form, `{"v":6,"id":...,"digest":...}`.
+// protocol's own form, `{"v":7,"id":...,"digest":...}`.
 
 // ---------------------------------------------------------------------------------------------
 // Extensions
@@ -269,7 +269,7 @@ public struct ExtensionImportRefusal: Hashable, Sendable {
     }
 }
 
-/// An import's answer: `{"v":6,"id":...,"digest":...}`.
+/// An import's answer: `{"v":7,"id":...,"digest":...}`.
 struct ExtensionImported: Decodable {
     let id: String
     let digest: String

@@ -1,1 +1,1 @@
-{"v":6,"events":[{"seq":9,"ends_input":false,"event":{"kind":"secret_added","data":{"secret":1,"name":"github"}}},{"seq":10,"ends_input":true,"event":{"kind":"secret_host","data":{"secret":1,"host":"api.github.com"}}}]}
+{"v":7,"events":[{"seq":9,"ends_input":false,"event":{"kind":"secret_added","data":{"secret":1,"name":"github"}}},{"seq":10,"ends_input":true,"event":{"kind":"secret_host","data":{"secret":1,"host":"api.github.com"}}}]}

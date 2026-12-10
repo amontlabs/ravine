@@ -180,3 +180,13 @@ func withRavineStrs<R>(_ texts: [String], _ body: (UnsafeBufferPointer<RavineStr
         return try strs.withUnsafeBufferPointer { try body($0) }
     }
 }
+
+/// Calls `body` with `spec` as a borrowed `RavineImportSpec`, its paths valid during the call only.
+func withImportSpec<R>(_ spec: ImportSpec, _ body: (UnsafePointer<RavineImportSpec>) throws -> R) rethrows -> R {
+    try withRavineStrs([spec.source, spec.dest]) { s in
+        var c = RavineImportSpec(
+            source: s[0], dest: s[1],
+            include_ignored: spec.includeIgnored, include_env: spec.includeEnv, https_remotes: spec.httpsRemotes)
+        return try withUnsafePointer(to: &c) { try body($0) }
+    }
+}

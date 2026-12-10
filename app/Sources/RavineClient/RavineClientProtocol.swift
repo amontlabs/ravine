@@ -20,6 +20,13 @@ public protocol RavineClientProtocol: Sendable {
 
     // computers
     func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult
+    /// Sets a computer up, then starts it and copies `copyIn` from your Mac into it once it runs:
+    /// three operations, each the follow-up of the one before (kinds `setup`, `start`,
+    /// `import_files`). The copy's end is told by one `files_imported` event.
+    func computersSetup(name: String, networkMode: NetworkMode, copyIn: ImportSpec) throws(RavineError) -> RavineAcceptedResult
+    /// Copies a file or a folder of your Mac into a running computer, once: an operation of kind
+    /// `import_files` that holds the computer until it ends, told by one `files_imported` event.
+    func computersImport(computer: UInt64, spec: ImportSpec) throws(RavineError) -> RavineAcceptedResult
     func computersList() throws(RavineError) -> [ComputerSummary]
     func computersGet(computer: UInt64) throws(RavineError) -> ComputerSummary
     func computersStart(computer: UInt64) throws(RavineError) -> RavineAcceptedResult

@@ -1,6 +1,6 @@
 import Foundation
 
-/// A named failure of `ravine_client.h`: 1 to 45 are the engine's own, 1001 to 1011 the client's.
+/// A named failure of `ravine_client.h`: 1 to 51 are the engine's own, 1001 to 1011 the client's.
 /// 13 and 18 name nothing since protocol v2, so no number ever names two failures.
 public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
     case engineUnreachable
@@ -46,6 +46,12 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
     case unknownPanel
     case panelRefused
     case ruleIdTaken
+    case sourceUnreadable
+    case destinationExists
+    case importTooLarge
+    case sourceChanged
+    case guestDiskFull
+    case nothingToImport
 
     case invalidHandle
     case handleClosed
@@ -122,6 +128,12 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         (.unknownPanel, 43, "unknown_panel"),
         (.panelRefused, 44, "panel_refused"),
         (.ruleIdTaken, 45, "rule_id_taken"),
+        (.sourceUnreadable, 46, "source_unreadable"),
+        (.destinationExists, 47, "destination_exists"),
+        (.importTooLarge, 48, "import_too_large"),
+        (.sourceChanged, 49, "source_changed"),
+        (.guestDiskFull, 50, "guest_disk_full"),
+        (.nothingToImport, 51, "nothing_to_import"),
         (.invalidHandle, 1001, "invalid_handle"),
         (.handleClosed, 1002, "handle_closed"),
         (.invalidArgument, 1003, "invalid_argument"),
@@ -162,9 +174,9 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         Self.table.first { $0.code == self }?.name
     }
 
-    /// Whether the engine or the transport named it (1 to 45), rather than the client library.
+    /// Whether the engine or the transport named it (1 to 51), rather than the client library.
     public var isEngineCode: Bool {
-        (1...45).contains(rawCode)
+        (1...51).contains(rawCode)
     }
 
     /// What the person reads: what happened, and what to do next.
@@ -213,6 +225,12 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         case .unknownPanel: "No panel of this extension has this ID."
         case .panelRefused: "Ravine cannot show this panel: its layout is refused."
         case .ruleIdTaken: "A rule this extension brings has the ID of a rule the computer already has. Remove that rule first."
+        case .sourceUnreadable: "The file or folder on your Mac cannot be read. Nothing was copied."
+        case .destinationExists: "Something is already at that place in the computer. Nothing was replaced: choose another destination."
+        case .importTooLarge: "There is too much to copy. An import takes at most 200,000 files and 16 GB."
+        case .sourceChanged: "A file changed on your Mac while it was copied. Nothing was placed: import again."
+        case .guestDiskFull: "The computer's disk has too little room for the copy. Nothing was placed."
+        case .nothingToImport: "What you chose is itself an env file or Git-ignored. Turn on Env files or Git-ignored files to send it."
         case .invalidHandle: "This connection to Ravine's engine is not valid. Reconnect, then try again."
         case .handleClosed: "This connection to Ravine's engine is closed. Reconnect, then try again."
         case .invalidArgument: "The app passed a value Ravine cannot use. This is a bug in the app."
