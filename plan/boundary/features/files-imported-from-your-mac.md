@@ -45,3 +45,29 @@ behind unless explicitly ticked) gives developers the ergonomics people seek fro
 mounts while keeping `nothing-shared-from-your-device` intact, avoiding `.git/hooks` host execution
 and `virtio-fs` escape paths, and pairing cleanly with named SSH editor access and local Git fetch
 over SSH (`what-a-fork-is-given`).
+
+## Protocol model
+
+An agent's part, 10 December 2026. All four triggers in [`guides/engineering.md`](../../../guides/engineering.md)
+apply: the engine, ssh and the scripts in the computer cross a VM boundary; stage, journal, commit
+and mark are durable steps finished after a crash; an agent inside races the destination and a
+stop races the import; and every import ends, done when nothing failed.
+
+- **Evidence:** [`research/2026-12-10-files-imported-from-your-mac-tla/FilesImported.tla`](../../../research/2026-12-10-files-imported-from-your-mac-tla/FilesImported.tla),
+  [`FilesImported.cfg`](../../../research/2026-12-10-files-imported-from-your-mac-tla/FilesImported.cfg) and
+  [`README.md`](../../../research/2026-12-10-files-imported-from-your-mac-tla/README.md), run on an Apple
+  Silicon Mac: 174,437 states generated, 72,823 distinct, depth 45, deadlock checking on, zero
+  relaxations, all 36 actions fired, 6 of 6 planted faults caught.
+- **The protocol:** the import holds its computer (stop, pause, drop, restore, checkpoint and fork
+  are refused until it ends); a copy-in is a chain in the core, setup then start then import; the
+  driver walks the source pinned to the chosen root and streams only what the filter keeps into a
+  stage named by the import and a fresh nonce; it flushes a Mac journal once the stage is whole,
+  then asks the computer to commit with a `committing` marker, a rename that never replaces, and a
+  `done` marker. A retry after an engine crash commits a journaled stage and stages again
+  otherwise.
+- **Counterexample found:** a commit script hung up by sshd between its rename and its `done`
+  marker. The retry reads `committing` with no stage as a rename that ran, and ends done.
+- **Checks:** `NothingSharedBeyondChosen`, `DestinationWhole`, `DoneIsFactAndPlaced`,
+  `FailedPlacedNothing`, `ImportHoldsComputer`, `ImportOnlyAsked`, `DestinationNeverReplaced`,
+  `RecordedOnce`, `EveryImportEnds` and `NoFaultProgress`. The trial's `README.md` maps each, and
+  each fault, to the Zig check that enforces it.
