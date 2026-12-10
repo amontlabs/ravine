@@ -520,11 +520,13 @@ test "every shipped rule applies to the kind its reading map gives the provider'
         }
         try testing.expectEqualStrings(c.want, got.items);
     }
-    // Every rule a shipped extension brings applies to a tool of some request.
+    // Every rule a shipped extension brings on a host applies to a tool of some request. A rule on
+    // a service applies to no tool: it is read by the request it matches (see the Local Model's).
     for (registry.shipped) |s| {
         var m = try manifest.parseAndValidate(gpa, s.bytes, null);
         defer m.deinit();
         for (m.rules) |*rule| {
+            if (rule.service != 0) continue;
             testing.expect(used.contains(rule.id)) catch |err| {
                 std.debug.print("no request turns on a tool rule {s} applies to\n", .{rule.id});
                 return err;

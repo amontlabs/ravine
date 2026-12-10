@@ -5,6 +5,8 @@
 //!   prepares the base disk;
 //! - `managed`: a computer's helper as the engine starts it, `ravine-helper run`: its lock and lease,
 //!   its storage and the matcher, its boundary and gvproxy, its machine and its control socket;
+//! - `managed_net`: the managed helper's boundary and gvproxy, and the boundary's configuration
+//!   made from the computer's lease;
 //! - `managed_record`: the computer's lines sent to the engine's recorder, and the matcher's
 //!   opinions kept apart from them;
 //! - `serve`: the control socket served to every connection at once;
@@ -19,6 +21,7 @@ pub const process = @import("runner/process.zig");
 pub const serve = @import("runner/serve.zig");
 pub const prep = @import("runner/prep.zig");
 pub const managed = @import("runner/managed.zig");
+pub const managed_net = @import("runner/managed_net.zig");
 pub const managed_record = @import("runner/managed_record.zig");
 pub const artifacts = @import("runner/artifacts.zig");
 pub const contract_probe = @import("runner/contract_probe.zig");

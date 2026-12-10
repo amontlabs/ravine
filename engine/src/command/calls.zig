@@ -145,6 +145,8 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .network_unread_host,
         .network_list_hosts,
         .network_remove_rule,
+        .network_grant_service,
+        .network_revoke_service,
         .network_list_rules,
         .network_list_asks,
         .secrets_list,
@@ -718,19 +720,34 @@ fn extensionsActivate(s: *Session, p: *const Parsed, comptime activation: enum {
 fn networkAddRule(s: *Session, p: *const Parsed) RunError!?Failure {
     const action: Action = .network_add_rule;
     const rule = ruleOf(p) catch |err| switch (err) {
-        error.TooLong, error.KindWithoutTool => return notTaken(action, .invalid_input),
+        error.TooLong, error.KindWithoutTool, error.FieldIncomplete => return notTaken(action, .invalid_input),
     };
     const c: api.MutationCall = .{ .network = .{ .add_rule = .{ .computer = @fromBackingInt(p.number(action, "computer")), .rule = rule } } };
-    return mutate(s, action, &c);
+    if (try mutate(s, action, &c)) |bad| return bad;
+    if (allowsAllCalls(&rule)) try warn(s, .all_calls, p.number(action, "computer"), null, all_calls_warning, .{rule.service});
+    return null;
 }
 
-fn ruleOf(p: *const Parsed) error{ TooLong, KindWithoutTool }!api.Rule {
+/// Whether the rule allows a service's every call: it names the port and no method, path or
+/// field. A rule that holds or denies, or on a host, does not.
+fn allowsAllCalls(rule: *const api.Rule) bool {
+    const allows = switch (rule.action) {
+        .allow => true,
+        .hold, .deny => false,
+    };
+    return rule.service != 0 and allows and rule.method.len == 0 and rule.path.len == 0 and rule.field == null;
+}
+
+/// What an allow rule that names only a service's port says on standard error.
+const all_calls_warning = "This rule lets every call to port {d} through: the computer can ask the service to do anything it supports, including sending your data on, for example through a model that runs in the cloud.";
+
+fn ruleOf(p: *const Parsed) error{ TooLong, KindWithoutTool, FieldIncomplete }!api.Rule {
     const action: Action = .network_add_rule;
     const kind = p.optText(action, "tool_kind");
     return .{
         .id = try api.RuleId.init(p.text(action, "id")),
         .action = p.choice(action, "action", api.RuleAction),
-        .host = try api.Host.init(p.text(action, "host")),
+        .host = try api.Host.init(p.optText(action, "host") orelse ""),
         .method = try api.RuleMethod.init(p.optText(action, "method") orelse ""),
         .path = try api.RulePath.init(p.optText(action, "path") orelse ""),
         .reason = try api.RuleReason.init(p.optText(action, "reason") orelse ""),
@@ -741,7 +758,28 @@ fn ruleOf(p: *const Parsed) error{ TooLong, KindWithoutTool }!api.Rule {
             .equals => .{ .equals = try api.ToolKind.init(kind orelse "") },
             .versioned_prefix => .{ .versioned_prefix = try api.ToolKind.init(kind orelse "") },
         },
+        .service = if (p.optNumber(action, "service")) |port| @intCast(port) else 0,
+        .field = try fieldOf(p),
     };
+}
+
+/// The field match the command line names: a key with the values of one of --equals, --prefix
+/// and --suffix (the parser holds at most one of them to be given). A key with no value, or
+/// values with no key, are no match.
+fn fieldOf(p: *const Parsed) error{ TooLong, FieldIncomplete }!?api.FieldMatch {
+    const action: Action = .network_add_rule;
+    const key = p.optText(action, "field");
+    var buf: [parse.most_max][]const u8 = undefined;
+    inline for (.{ .{ "equals", api.FieldOp.equals }, .{ "prefix", api.FieldOp.prefix }, .{ "suffix", api.FieldOp.suffix } }) |named| {
+        const values = p.texts(action, named[0], &buf);
+        if (values.len > 0) {
+            var m: api.FieldMatch = .{ .key = try api.FieldKey.init(key orelse return error.FieldIncomplete), .op = named[1], .values = .{} };
+            for (values) |v| m.values.append(try api.FieldValue.init(v)) catch return error.TooLong;
+            return m;
+        }
+    }
+    if (key != null) return error.FieldIncomplete;
+    return null;
 }
 
 /// Asking on unlisted hosts, turned on or off by a word.
@@ -1371,7 +1409,7 @@ fn importLineOf(event: *const api.Event) ?*const api.FilesImported {
         .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => null,
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs => null,
-        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => null,
+        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => null,
     };
 }
 
@@ -1443,7 +1481,7 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
 }
 
 /// What a secret's hosts still need once it is attached, said on standard error.
-const Warning = enum { network_closed, allow_not_limited, host_not_allowed, host_not_read };
+const Warning = enum { network_closed, allow_not_limited, host_not_allowed, host_not_read, all_calls };
 
 fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Host, comptime fmt: []const u8, args: anytype) RunError!void {
     if (!s.json) return s.world.err.print(fmt ++ "\n", args);
@@ -1466,7 +1504,7 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
         .attach_secret => attaches += 1,
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => {},
-        .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension, .import_files => {},
+        .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension, .import_files, .grant_service, .revoke_service => {},
     };
     // Attachments under way count against the table, as the engine counts them.
     if (view.attachments.len + attaches >= engine.core.limits.secret_attachments) return false;
@@ -1476,7 +1514,7 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
         .delete_secret => return false,
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port, .change_rules, .answer_ask => {},
-        .install_extension, .disable_extension, .enable_extension, .import_files => {},
+        .install_extension, .disable_extension, .enable_extension, .import_files, .grant_service, .revoke_service => {},
     };
     for (view.attachments.constSlice()) |*row| {
         if (row.computer == a.computer and (row.secret == a.secret or row.env_var.eql(&a.env_var))) return false;
@@ -1543,6 +1581,7 @@ fn endOf(event: *const api.Event) ?api.OperationFinished {
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .computer_epochs => null,
         .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => null,
+        .service_granted, .service_revoked => null,
     };
 }
 
@@ -1746,4 +1785,51 @@ test "an attach the engine would refuse for want of room is never taken: no host
     view.attachments.len = 0;
     while (!view.operations.isFull()) view.operations.appendAssumeCapacity(.{ .id = @fromBackingInt(view.operations.len + 1), .computer = @fromBackingInt(2), .kind = .create_checkpoint });
     try testing.expect(!attachTaken(view, &a));
+}
+
+fn ruleOfLine(args: []const []const u8) !api.Rule {
+    const req = parse.parse(args);
+    return switch (req.what) {
+        .run => |*p| try ruleOf(p),
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install => error.TestUnexpectedResult,
+    };
+}
+
+test "a rule on a service names its port, and its field with one kind of match and each value" {
+    const r = try ruleOfLine(&.{ "network", "add-rule", "1", "models", "allow", "--service", "11434", "--method", "POST", "--path", "/api/chat", "--field", "model", "--prefix", "llama3:", "--prefix", "qwen3:" });
+    try testing.expectEqual(@as(u16, 11434), r.service);
+    try testing.expectEqualStrings("", r.host.slice());
+    const f = r.field.?;
+    try testing.expectEqualStrings("model", f.key.slice());
+    try testing.expectEqual(api.FieldOp.prefix, f.op);
+    try testing.expectEqual(@as(usize, 2), f.values.len);
+    try testing.expectEqualStrings("qwen3:", f.values.constSlice()[1].slice());
+    // A rule on a host has no service and no field.
+    const h = try ruleOfLine(&.{ "network", "add-rule", "1", "pypi", "allow", "pypi.org" });
+    try testing.expectEqual(@as(u16, 0), h.service);
+    try testing.expect(h.field == null);
+    // A key with no value to match, and a value with no key, are refused whole.
+    try testing.expectError(error.FieldIncomplete, ruleOfLine(&.{ "network", "add-rule", "1", "x", "deny", "--service", "11434", "--field", "model" }));
+    try testing.expectError(error.FieldIncomplete, ruleOfLine(&.{ "network", "add-rule", "1", "x", "deny", "--service", "11434", "--equals", "a" }));
+}
+
+test "only an allow rule on a service's port alone lets every call through, and says so" {
+    const all = try ruleOfLine(&.{ "network", "add-rule", "1", "all", "allow", "--service", "11434" });
+    try testing.expect(allowsAllCalls(&all));
+    for ([_][]const []const u8{
+        &.{ "network", "add-rule", "1", "x", "allow", "--service", "11434", "--method", "GET" },
+        &.{ "network", "add-rule", "1", "x", "allow", "--service", "11434", "--path", "/api/tags" },
+        &.{ "network", "add-rule", "1", "x", "allow", "--service", "11434", "--field", "model", "--equals", "llama3" },
+        &.{ "network", "add-rule", "1", "x", "deny", "--service", "11434" },
+        &.{ "network", "add-rule", "1", "x", "hold", "--service", "11434" },
+        &.{ "network", "add-rule", "1", "x", "allow", "pypi.org" },
+    }) |args| {
+        const r = try ruleOfLine(args);
+        try testing.expect(!allowsAllCalls(&r));
+    }
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "This rule lets every call to port 11434 through: the computer can ask the service to do anything it supports, including sending your data on, for example through a model that runs in the cloud.",
+        try std.fmt.bufPrint(&buf, all_calls_warning, .{all.service}),
+    );
 }

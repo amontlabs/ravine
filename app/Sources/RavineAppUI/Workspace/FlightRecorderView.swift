@@ -73,11 +73,13 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
         case .event(let e):
             switch e {
             case .networkMode, .hostAllowed, .hostRevoked, .hostRead, .hostUnread, .secretHost, .linkRequested, .linkResolved,
-                 .portOpening, .portState, .portClosed:
+                 .portOpening, .portState, .portClosed, .serviceGranted, .serviceRevoked:
                 return .network
             default:
                 return .control
             }
+        case .service, .serviceCall, .headerSet, .headerRemoved:
+            return .network
         case .control, .gap, .diskGap, .silence, .report, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
@@ -127,7 +129,7 @@ enum WorkspaceRecordText {
         case .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network:
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             parts.append(line.kind.rawValue)
         default: break
         }
@@ -235,11 +237,12 @@ enum WorkbenchRecordFormatter {
         case .control, .event, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network: return DesignCopy.KindLabel.control
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved: return DesignCopy.KindLabel.control
         }
     }
 
     static func controlText(_ line: RecordLine) -> String {
+        if let service = ServiceRecordText.text(of: line) { return service }
         let f = line.fields
         if let action = f["action"]?.stringValue {
             switch action {
@@ -421,7 +424,7 @@ enum WorkbenchRecordFormatter {
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network:
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             return controlText(line)
         case .report:
             return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)) + " unverified report"
@@ -553,9 +556,11 @@ enum WorkbenchRecordFormatter {
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
              .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-             .held, .holdEnded, .yesSpent, .hostReconnected, .network:
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved:
             append(controlText(line), font: sans, color: ink)
-            if let by = f["by"]?.stringValue {
+            if line.kind == .serviceCall, f["by"]?.stringValue == "you" {
+                // The call's own words already end with "by you".
+            } else if let by = f["by"]?.stringValue {
                 append(" · \(by == "you" ? "by you" : "by Ravine")", font: sans, color: ink3)
             } else if case .engineEvent = line.source {
                 append(" · by Ravine", font: sans, color: ink3)

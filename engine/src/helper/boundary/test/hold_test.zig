@@ -1174,3 +1174,71 @@ test "a late yes's line keeps the tools of its model call, so that the tool rule
         try testing.expectEqualStrings("brand_new_2030", seen.kinds[2][0..seen.lens[2]]);
     }
 }
+
+/// What the rules were asked of a late yes's call to a service.
+const ServiceSeen = struct {
+    service: u16 = 0,
+    host_len: usize = 99,
+    fields: usize = 99,
+    asked: usize = 0,
+
+    fn hooks(s: *ServiceSeen) hold.Hooks {
+        return .{ .ctx = s, .held = held, .spent = spent, .decide = decide };
+    }
+    fn held(_: *anyopaque, _: *const Fingerprint, _: u16) void {}
+    fn spent(_: *anyopaque, _: hold.Key, _: u32) void {}
+    fn decide(ctx: *anyopaque, fp: *const Fingerprint) ?hold.Action {
+        const s: *ServiceSeen = @ptrCast(@alignCast(ctx));
+        s.service = fp.service;
+        s.host_len = fp.host().len;
+        s.fields = fp.fields_len;
+        s.asked += 1;
+        return .hold;
+    }
+};
+
+test "a held call to a service is named by its port, grant, method, target and body, and its late yes's line keeps the port across a restart" {
+    const rules = @import("../rules.zig");
+    var b = Fingerprint.Begun.ofService(11434, 7, "POST", "/api/chat");
+    var fp = b.finish(hold.bodyHash("{\"model\":\"llama3\"}"));
+    fp.keepFields(&.{.{ .key = "model", .read = .{ .one = "llama3" } }});
+    try testing.expectEqual(@as(u16, 11434), fp.service);
+    try testing.expectEqualStrings("", fp.host());
+    var kept: [hold.fields_kept]rules.FieldFact = undefined;
+    const got = fp.keptFields(&kept);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("llama3", got[0].read.one);
+    // Another port, another grant of the same port, another body, or the same request on the
+    // network: another fingerprint.
+    var other_port = Fingerprint.Begun.ofService(11435, 7, "POST", "/api/chat");
+    try testing.expect(!std.mem.eql(u8, &fp.key, &other_port.finish(hold.bodyHash("{\"model\":\"llama3\"}")).key));
+    var other_grant = Fingerprint.Begun.ofService(11434, 8, "POST", "/api/chat");
+    try testing.expect(!std.mem.eql(u8, &fp.key, &other_grant.finish(hold.bodyHash("{\"model\":\"llama3\"}")).key));
+    var other_body = Fingerprint.Begun.ofService(11434, 7, "POST", "/api/chat");
+    try testing.expect(!std.mem.eql(u8, &fp.key, &other_body.finish(hold.bodyHash("{\"model\":\"qwen\"}")).key));
+    try testing.expect(!std.mem.eql(u8, &fp.key, &Fingerprint.ofRequest("", "POST", "/api/chat", hold.bodyHash("{\"model\":\"llama3\"}")).key));
+
+    var dir: TmpDir = .{};
+    try dir.make("late-service");
+    defer dir.remove();
+    var seen: ServiceSeen = .{};
+    {
+        var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+        defer t.deinit();
+        var w: Waiter = .{ .fp = fp };
+        _ = try t.admit(&w, .hold);
+        _ = t.wait(&w, 0, {}, never, 1);
+        _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+        try testing.expect(t.findLate(fp.key, 1) != null);
+    }
+    seen = .{};
+    var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+    defer t.deinit();
+    try t.applyVersion(2);
+    try testing.expect(t.findLate(fp.key, 1) != null);
+    try testing.expect(seen.asked > 0);
+    // Decided again as a call to its service, with no host, and every field unclear.
+    try testing.expectEqual(@as(u16, 11434), seen.service);
+    try testing.expectEqual(@as(usize, 0), seen.host_len);
+    try testing.expectEqual(@as(usize, 0), seen.fields);
+}

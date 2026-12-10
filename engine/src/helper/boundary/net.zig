@@ -315,11 +315,23 @@ pub fn connectTcp(address: Address, timeout_ms: i32) DialError!Fd {
 
 pub fn connectTcpWith(address: Address, timeout_ms: i32, dial: Dial) DialError!Fd {
     if (dial.checked() and egress.isDeniedIp(address)) return error.Denied;
+    return openTcp(address, timeout_ms, dial, dial.checked());
+}
+
+/// Opens a TCP connection to `127.0.0.1:port`, a service of your Mac granted to a computer
+/// (`host-service-channel`): the literal loopback address, never a name looked up. It is held to
+/// neither the deny list nor the default route: those are the network's, which never reaches
+/// this Mac, and a service's channel is not the network.
+pub fn connectLoopback(port: u16, timeout_ms: i32, cancel: Fd) DialError!Fd {
+    return openTcp(Address.loopback(port), timeout_ms, .{ .cancel = cancel }, false);
+}
+
+fn openTcp(address: Address, timeout_ms: i32, dial: Dial, bind_default: bool) DialError!Fd {
     var sa = address.sockaddr();
     const fd = c.socket(sa.family, c.SOCK.STREAM, 0);
     if (fd < 0) return error.Closed;
     errdefer close(fd);
-    if (dial.checked()) egress.bindToDefault(fd, address.ip6 != null) catch |err| return switch (err) {
+    if (bind_default) egress.bindToDefault(fd, address.ip6 != null) catch |err| return switch (err) {
         error.TunnelDefault => error.TunnelDefault,
         error.NoRoute, error.BindFailed => error.NoRoute,
     };

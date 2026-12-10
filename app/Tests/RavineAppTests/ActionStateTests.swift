@@ -26,6 +26,9 @@ import Testing
         .disableExtension(computer: 1, id: "anthropic"), .removeExtension(id: "acme"),
         .setUpComputerWithCopyIn(name: "dev", networkMode: .limited, copyIn: ImportSpec(source: "/Users/ana/app", dest: "app")),
         .importFiles(computer: 1, spec: ImportSpec(source: "/Users/ana/app", dest: "app")),
+        .grantService(computer: 1, port: 11434, name: "ollama"), .revokeService(computer: 1, port: 11434),
+        .addServiceRule(computer: 1, rule: ServiceRuleText.allCallsRule(port: 11434)),
+        .removeServiceRule(computer: 1, id: "service-11434-all"),
     ]
 
     @Test func everyKindHasOneActionAndItsKey() {
@@ -49,7 +52,10 @@ import Testing
         // Installing, enabling and disabling share the key of the extension on the computer.
         #expect(keys[.extensionOn(computer: 1, id: "anthropic")] == [.installExtension, .enableExtension, .disableExtension])
         #expect(keys[.extension(id: "acme")] == [.removeExtension])
-        #expect(keys.count == 14)
+        // A grant and a revoke of a port share its key; a rule is its own.
+        #expect(keys[.service(computer: 1, port: 11434)] == [.grantService, .revokeService])
+        #expect(keys[.serviceRule(computer: 1, id: "service-11434-all")] == [.addServiceRule, .removeServiceRule])
+        #expect(keys.count == 16)
         // Each key is of what it names: another computer, host or name is another key.
         #expect(UserAction.start(computer: 1).key != UserAction.start(computer: 2).key)
         #expect(UserAction.allowHost(computer: 1, host: "a.example").key != UserAction.allowHost(computer: 1, host: "b.example").key)

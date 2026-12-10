@@ -434,6 +434,20 @@ pub const Request = struct {
     /// Reads a request head, `head`, which ends with its empty line. `host` and `port` are those
     /// of the connection: the name the program gave in the TLS handshake.
     pub fn parse(r: *Request, head: []const u8, host: []const u8, port: u16) Refusal!void {
+        try r.parseHead(head);
+        const host_span = r.fields.host orelse return error.NoHost;
+        try checkHost(host_span.of(head), host, port);
+    }
+
+    /// `parse`, for a connection whose Host the reader sets itself: one Host line, of any name
+    /// and port, written as a name or a bracketed IPv6 address, and an optional port.
+    pub fn parseAnyHost(r: *Request, head: []const u8) Refusal!void {
+        try r.parseHead(head);
+        const host_span = r.fields.host orelse return error.NoHost;
+        try wellFormedHost(host_span.of(head));
+    }
+
+    fn parseHead(r: *Request, head: []const u8) Refusal!void {
         const line_end = try firstLine(head);
         const line = head[0..line_end];
         // The method ends at the first space and the version starts after the last: a target with
@@ -470,12 +484,46 @@ pub const Request = struct {
         }
         r.fields = .{};
         try r.fields.parse(head, line_end + 2);
-
-        const host_span = r.fields.host orelse return error.NoHost;
-        try checkHost(host_span.of(head), host, port);
         r.body = if (r.fields.chunked) .chunked else if (r.fields.content_length) |n| (if (n == 0) .none else .{ .length = n }) else .none;
     }
 };
+
+/// A Host of any value, written well: a name, or an IPv6 address in brackets, and a port of at
+/// most 65535 after a colon when it gives one.
+fn wellFormedHost(value: []const u8) Refusal!void {
+    var name = value;
+    if (value.len > 0 and value[0] == '[') {
+        const close = std.mem.findScalar(u8, value, ']') orelse return error.BadHost;
+        for (value[1..close]) |c| switch (c) {
+            '0'...'9', 'a'...'f', 'A'...'F', ':', '.' => {},
+            else => return error.BadHost,
+        };
+        if (close == 1) return error.BadHost;
+        const rest = value[close + 1 ..];
+        if (rest.len == 0) return;
+        if (rest[0] != ':') return error.BadHost;
+        return portOf(rest[1..]);
+    }
+    if (std.mem.findScalarLast(u8, value, ':')) |colon| {
+        try portOf(value[colon + 1 ..]);
+        name = value[0..colon];
+    }
+    if (name.len == 0) return error.BadHost;
+    for (name) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '.' => {},
+        else => return error.BadHost,
+    };
+}
+
+fn portOf(digits: []const u8) Refusal!void {
+    if (digits.len == 0 or digits.len > 5) return error.BadHost;
+    var n: u32 = 0;
+    for (digits) |c| {
+        if (c < '0' or c > '9') return error.BadHost;
+        n = n * 10 + (c - '0');
+    }
+    if (n > 65535) return error.BadHost;
+}
 
 /// The Host header names the connection's host, and its port when it gives one.
 fn checkHost(value: []const u8, host: []const u8, port: u16) Refusal!void {

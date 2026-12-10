@@ -101,6 +101,8 @@ public enum OperationKind: String, Codable, Sendable, CaseIterable {
     case enableExtension = "enable_extension"
     /// A file or a folder of your Mac copied into a computer, asked for or a setup's copy-in.
     case importFiles = "import_files"
+    case grantService = "grant_service"
+    case revokeService = "revoke_service"
 }
 
 /// How an operation ended: `{"kind":"done"}`, or `{"kind":"failed","data":"<code>"}`.
@@ -150,10 +152,32 @@ public struct ComputerRow: Hashable, Sendable, Decodable {
     /// The number of its open ask as it is now: each line raised or changed takes the next, and
     /// an answer is given on the number it was read at.
     public let askRevision: UInt64
+    /// The ports of your Mac this computer is granted a channel to, in every network mode
+    /// (`host-service-channel`). A grant is here once its helper applied it, and gone from your
+    /// revoke on. A fork starts with none.
+    public let services: [ServiceGrant]
+}
+
+/// A channel you granted a computer to `127.0.0.1:port` of your Mac. `name` is the name you gave
+/// it, a claim: the port is the fact. `grant` is the grant's id, the number of the policy that
+/// made it, so a revoke then a new grant of the same port is a grant of its own.
+public struct ServiceGrant: Hashable, Sendable, Decodable {
+    public let port: UInt16
+    public let name: String
+    public let grant: UInt64
+
+    public init(port: UInt16, name: String, grant: UInt64) {
+        self.port = port
+        self.name = name
+        self.grant = grant
+    }
+
+    /// Where the service is on your Mac, as the boundary dials it.
+    public var address: String { "127.0.0.1:\(port)" }
 }
 
 extension ComputerRow {
-    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts, readHosts, askUnlisted, askRevision }
+    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts, readHosts, askUnlisted, askRevision, services }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -170,6 +194,7 @@ extension ComputerRow {
         readHosts = try c.decode([String].self, forKey: .readHosts)
         askUnlisted = try c.decode(Bool.self, forKey: .askUnlisted)
         askRevision = try c.decode(UInt64.self, forKey: .askRevision)
+        services = try c.decode([ServiceGrant].self, forKey: .services)
     }
 }
 
@@ -335,10 +360,53 @@ public enum ToolMatch: Hashable, Sendable, Decodable {
     }
 }
 
+/// How a field match compares the value a body's field holds with each value the rule names.
+public enum FieldOp: String, Codable, Sendable, CaseIterable {
+    case equals
+    case prefix
+    case suffix
+
+    /// Its number in `ravine_client.h`.
+    var rawCode: Int32 {
+        switch self {
+        case .equals: 1
+        case .prefix: 2
+        case .suffix: 3
+        }
+    }
+
+    /// The words a person reads for it.
+    public var phrase: String {
+        switch self {
+        case .equals: "is"
+        case .prefix: "starts with"
+        case .suffix: "ends with"
+        }
+    }
+}
+
+/// A top-level field of a call's JSON body that a service rule matches (`operation-of-a-request`):
+/// the field named `key`, compared by `op` with each of `values` (1 to 8).
+public struct FieldMatch: Hashable, Sendable, Decodable {
+    public let key: String
+    public let op: FieldOp
+    public let values: [String]
+
+    public init(key: String, op: FieldOp, values: [String]) {
+        self.key = key
+        self.op = op
+        self.values = values
+    }
+
+    /// `model is llama3 or mistral`.
+    public var phrase: String { "\(key) \(op.phrase) \(values.joined(separator: " or "))" }
+}
+
 /// A rule of a computer: what it does, the host it names, and, when set, the method and the
 /// start of the path it names on that host, or the tools of a model call to that host it
-/// matches. `reason` is the plain words a refusal by it says; `extension` names the extension
-/// that brought it, empty for a rule you added.
+/// matches. A rule of a service names a port of your Mac in place of a host, and may name a
+/// field of the call's JSON body too. `reason` is the plain words a refusal by it says;
+/// `extension` names the extension that brought it, empty for a rule you added.
 public struct Rule: Hashable, Sendable, Decodable {
     public let id: String
     public let action: RuleAction
@@ -348,10 +416,13 @@ public struct Rule: Hashable, Sendable, Decodable {
     public let reason: String
     public let tool: ToolMatch
     public let `extension`: String
+    /// The port of your Mac this rule decides calls to; 0 for a rule on the network.
+    public let service: UInt16
+    public let field: FieldMatch?
 
     public init(
         id: String, action: RuleAction, host: String, method: String = "", path: String = "", reason: String = "",
-        tool: ToolMatch = .none, extension: String = ""
+        tool: ToolMatch = .none, extension: String = "", service: UInt16 = 0, field: FieldMatch? = nil
     ) {
         self.id = id
         self.action = action
@@ -361,10 +432,21 @@ public struct Rule: Hashable, Sendable, Decodable {
         self.reason = reason
         self.tool = tool
         self.extension = `extension`
+        self.service = service
+        self.field = field
     }
 
     /// Whether it matches the tools of a model call rather than requests.
     public var isToolRule: Bool { tool != .none }
+
+    /// Whether it decides calls to a service on your Mac, and no request on the network.
+    public var isServiceRule: Bool { service != 0 }
+
+    /// Whether it lets every call to its service through: an allow rule that names the port and
+    /// nothing else. The one rule that needs a warning.
+    public var isAllCalls: Bool {
+        isServiceRule && action == .allow && method.isEmpty && path.isEmpty && field == nil
+    }
 }
 
 public struct RuleRow: Hashable, Sendable, Decodable {
@@ -425,6 +507,12 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     /// The kind of the tool a tool rule holds the model call for; empty when a rule on the
     /// request holds it, or the tool's kind could not be read.
     public let tool: String
+    /// The port of the service on your Mac a held call goes to; 0 for a request on the network.
+    /// A line of a service has no host, and is answered only Allow once or Deny.
+    public let service: UInt16
+
+    /// Whether the line holds a call to a service on your Mac.
+    public var isServiceCall: Bool { service != 0 }
 
     /// Whether you may answer it now: it waits for you, or ended unanswered and waits for the
     /// same request sent again.
@@ -495,10 +583,12 @@ public struct ComputerSummary: Hashable, Sendable, Decodable {
     public let parentComputer: UInt64?
     public let parentCheckpoint: UInt64?
     public let op: UInt64?
+    /// The ports of your Mac the computer is granted (`host-service-channel`).
+    public let services: [ServiceGrant]
 }
 
 extension ComputerSummary {
-    private enum Keys: String, CodingKey { case id, name, state, networkMode, sshAlias, lastCheckpoint, op }
+    private enum Keys: String, CodingKey { case id, name, state, networkMode, sshAlias, lastCheckpoint, op, services }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -512,6 +602,7 @@ extension ComputerSummary {
         parentComputer = parent.computer
         parentCheckpoint = parent.checkpoint
         op = try c.decodeIfPresent(UInt64.self, forKey: .op)
+        services = try c.decodeIfPresent([ServiceGrant].self, forKey: .services) ?? []
     }
 }
 
@@ -528,6 +619,22 @@ public struct HostLists: Hashable, Sendable, Decodable {
     public let read: [String]
     public let seen: [String]
     public let denied: [String]
+    /// The ports of your Mac the computer is granted, each with its label and grant id.
+    public var services: [ServiceGrant] = []
+}
+
+extension HostLists {
+    private enum Keys: String, CodingKey { case allowed, read, seen, denied, services }
+
+    /// A list from an engine that sends no `services` has none.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        allowed = try c.decode([String].self, forKey: .allowed)
+        read = try c.decode([String].self, forKey: .read)
+        seen = try c.decode([String].self, forKey: .seen)
+        denied = try c.decode([String].self, forKey: .denied)
+        services = try c.decodeIfPresent([ServiceGrant].self, forKey: .services) ?? []
+    }
 }
 
 public struct SecretSummary: Hashable, Sendable, Decodable {
@@ -648,7 +755,7 @@ public enum ExportOutput: Hashable, Sendable {
     case written(path: String)
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
-    /// text; with one it is `{"v":7,"kind":"written","data":"<path>"}`.
+    /// text; with one it is `{"v":8,"kind":"written","data":"<path>"}`.
     static func decode(_ data: Data, wroteToPath: Bool) throws(RavineError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {

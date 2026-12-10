@@ -109,6 +109,7 @@ fn summaryOf(row: *const api.ComputerRow) api.ComputerSummary {
         .parent_computer = row.parent_computer,
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
+        .services = row.services,
     };
 }
 

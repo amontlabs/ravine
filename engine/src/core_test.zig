@@ -554,6 +554,39 @@ test "a callback port is held by one computer of your Mac at a time" {
     try testing.expectEqual(refused(.port_busy), try h.call(m.session, 7, .{ .links = .{ .approve = .{ .link = h.state.links.items[1].id } } }));
 }
 
+test "a sign-in's callback port is refused on a port a computer is granted as a service, while its grant or revoke is under way and once it is granted, and is taken once the revoke is done" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    var n = m.next;
+    _ = try acceptedOf(try h.call(s, n, try grantCall(m.base, 11434, "ollama")));
+    n += 1;
+    const granting = h.lastEffect();
+    try h.run(try asked(m.base, "https://auth.example.com/a?redirect_uri=http://127.0.0.1:11434/cb"));
+    const link = h.state.links.items[0].id;
+    // The grant is under way.
+    try testing.expectEqual(refused(.port_busy), try h.call(s, n, .{ .links = .{ .approve = .{ .link = link } } }));
+    n += 1;
+    try h.finish(granting, .ok);
+    // The grant is in the row.
+    try testing.expectEqual(refused(.port_busy), try h.call(s, n, .{ .links = .{ .approve = .{ .link = link } } }));
+    n += 1;
+    try testing.expectEqual(@as(usize, 1), h.state.links.len);
+    try testing.expectEqual(@as(usize, 0), h.state.ports.len);
+    // The revoke is out of the row at once, and still under way until the helper cut the calls.
+    _ = try acceptedOf(try h.call(s, n, revokeCall(m.base, 11434)));
+    n += 1;
+    const revoking = h.lastEffect();
+    try testing.expectEqual(@as(u16, 0), h.state.computers.items[state_index(&h, m.base)].services.len);
+    try testing.expectEqual(refused(.port_busy), try h.call(s, n, .{ .links = .{ .approve = .{ .link = link } } }));
+    n += 1;
+    try h.finish(revoking, .ok);
+    _ = try acceptedOf(try h.call(s, n, .{ .links = .{ .approve = .{ .link = link } } }));
+    try testing.expectEqual(@as(usize, 1), h.state.ports.len);
+    try testing.expectEqual(@as(u16, 11434), h.state.ports.items[0].host_port);
+}
+
 test "a one-shot port that finishes before its opening is answered closes" {
     var h = try Harness.init();
     defer h.deinit();
@@ -966,21 +999,22 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
-    // Format 6, with its checksum made: refused by name, never dropped as a tail.
+    // Format 7, with its checksum made: refused by name, never dropped as a tail.
     var newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 6, .little);
+    std.mem.writeInt(u16, newer[32..34], 7, .little);
     codec.resealSlot(newer[0..slot.len]);
     var body: input.Body = undefined;
     try testing.expectError(error.VersionUnsupported, codec.decodeSlot(newer[0..slot.len], &body));
     try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{newer[0..slot.len]}));
-    // Format 6 without its checksum: damage.
+    // Format 7 without its checksum: damage.
     newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 6, .little);
+    std.mem.writeInt(u16, newer[32..34], 7, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
-    // Formats 1 to 4, the layouts of before: refused by name, never read as damage. Format 3
+    // Formats 1 to 5, the layouts of before: refused by name, never read as damage. Format 3
     // had no rules that name a tool or an extension, no held tool, and no extension parts;
-    // format 4 no import and no copy-in.
-    for ([_]u16{ 1, 2, 3, 4 }) |older| {
+    // format 4 no import and no copy-in; format 5 no calls on services, no service or field
+    // rules and no held service.
+    for ([_]u16{ 1, 2, 3, 4, 5 }) |older| {
         var old_slot = log.slots[0];
         std.mem.writeInt(u16, old_slot[32..34], older, .little);
         codec.resealSlot(old_slot[0..slot.len]);
@@ -1000,26 +1034,26 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 10, and a slot as format 5: each has its own version.
-    try testing.expectEqual(@as(u16, 10), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 11, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 11, .little);
+    // A state is saved as format 11, and a slot as format 6: each has its own version.
+    try testing.expectEqual(@as(u16, 11), std.mem.readInt(u16, state_copy[8..10], .little));
+    try testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    // Format 12, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 12, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    // Formats 1 to 8, the layouts of before: refused by name, never read as damage. Format 2
+    // Formats 1 to 10, the layouts of before: refused by name, never read as damage. Format 2
     // held a role on each computer, format 3 events that did not name their computer, and
     // format 4 no helper generation, policy number or secret digest, format 6 no read hosts,
-    // format 7 no rules or asks, format 8 no extensions, panels or tool rules, and format 9 no
-    // import or copy-in.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }) |older| {
+    // format 7 no rules or asks, format 8 no extensions, panels or tool rules, format 9 no
+    // import or copy-in, and format 10 no services.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 10, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 11, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1134,7 +1168,7 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 8 }) |other| {
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 9 }) |other| {
         raw.frame.header.version = other;
         try testing.expectError(error.VersionUnsupported, input.validate(&raw));
     }
@@ -3860,4 +3894,263 @@ test "an import ends as its driver said, each failure by its name and a give-up 
         try testing.expectEqualSlices(u8, &after, &h.digest());
         try h.follow();
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Services of your Mac (`host-service-channel`)
+// ---------------------------------------------------------------------------------------------
+
+fn grantCall(computer: ids.ComputerId, port: u16, name: []const u8) !api.MutationCall {
+    return .{ .network = .{ .grant_service = .{ .computer = computer, .port = port, .name = try api.ServiceName.init(name) } } };
+}
+
+fn revokeCall(computer: ids.ComputerId, port: u16) api.MutationCall {
+    return .{ .network = .{ .revoke_service = .{ .computer = computer, .port = port } } };
+}
+
+fn grantIn(h: *const Harness, computer: ids.ComputerId, port: u16) ?api.ServiceGrant {
+    for (h.state.computers.items[state_index(h, computer)].services.constSlice()) |g| {
+        if (g.port == port) return g;
+    }
+    return null;
+}
+
+test "a fork of a computer granted a service starts with none, even one under way, and its own grant has an id of its own" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const s = m.session;
+    // The source's policy moves first, so its grants' ids are not the fork's.
+    _ = try acceptedOf(try h.call(s, 2, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } }));
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(s, 3, try grantCall(m.base, 11434, "ollama")));
+    try h.driverOk();
+    const granted = grantIn(&h, m.base, 11434) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 2), granted.grant);
+    const cp = (try acceptedOf(try h.call(s, 4, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }))).checkpoint.checkpoint;
+    try h.driverOk();
+    // A grant of another port under way while the fork is made.
+    _ = try acceptedOf(try h.call(s, 5, try grantCall(m.base, 5000, "web")));
+    const under_way = h.lastEffect();
+    const fork = (try acceptedOf(try h.call(s, 6, .{ .checkpoints = .{ .fork = .{ .computer = m.base, .checkpoint = cp, .name = try api.ComputerName.init("fork") } } }))).computer.computer;
+    const making = h.lastEffect();
+    try testing.expectEqual(@as(u16, 0), h.state.computers.items[state_index(&h, fork)].services.len);
+    try h.finish(under_way, .ok);
+    try h.finish(making, .ok);
+    try testing.expectEqual(@as(u16, 2), h.state.computers.items[state_index(&h, m.base)].services.len);
+    try testing.expectEqual(@as(u16, 0), h.state.computers.items[state_index(&h, fork)].services.len);
+    try testing.expectEqual(api.NetworkMode.closed, h.state.computers.items[state_index(&h, fork)].network_mode);
+    // Granted by its own name, the fork holds a grant of its own policy's number.
+    _ = try acceptedOf(try h.call(s, 7, try grantCall(fork, 11434, "ollama")));
+    try h.driverOk();
+    const own = grantIn(&h, fork, 11434) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(h.state.computers.items[state_index(&h, fork)].policy_epoch, own.grant);
+    try testing.expect(own.grant != granted.grant);
+    try testing.expectEqual(granted.grant, (grantIn(&h, m.base, 11434) orelse return error.TestUnexpectedResult).grant);
+    try h.follow();
+}
+
+test "a grant is refused below 1024, of a port granted, of a port of your Mac a computer holds, past eight; a revoke of a port not granted is refused" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    var n = m.next;
+    // A sign-in's callback port holds 8085 on your Mac.
+    try h.run(try asked(m.base, "https://auth.example.com/a?redirect_uri=http://127.0.0.1:8085/cb"));
+    _ = try acceptedOf(try h.call(s, n, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+    n += 1;
+    try h.driverOk();
+    for ([_]u16{ 0, 80, 1023 }) |port| {
+        try testing.expectEqual(refused(.invalid_port), try h.call(s, n, try grantCall(m.base, port, "ollama")));
+        n += 1;
+    }
+    try testing.expectEqual(refused(.port_busy), try h.call(s, n, try grantCall(m.base, 8085, "signin")));
+    n += 1;
+    _ = try acceptedOf(try h.call(s, n, try grantCall(m.base, 11434, "ollama")));
+    n += 1;
+    const granting = h.lastEffect();
+    // The same port again while its grant is under way, then once it is granted.
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, try grantCall(m.base, 11434, "ollama")));
+    n += 1;
+    try h.finish(granting, .ok);
+    try testing.expectEqual(refused(.service_granted), try h.call(s, n, try grantCall(m.base, 11434, "other")));
+    n += 1;
+    for (0..api.services_max - 1) |i| {
+        _ = try acceptedOf(try h.call(s, n, try grantCall(m.base, @intCast(5000 + i), "web")));
+        n += 1;
+        try h.driverOk();
+    }
+    try testing.expectEqual(@as(u16, api.services_max), h.state.computers.items[state_index(&h, m.base)].services.len);
+    try testing.expectEqual(refused(.table_full), try h.call(s, n, try grantCall(m.base, 6000, "web")));
+    n += 1;
+    try testing.expectEqual(refused(.unknown_service), try h.call(s, n, revokeCall(m.base, 6000)));
+    n += 1;
+    // A label is validated before the core: capitals are refused.
+    const bad: api.Request = .{ .history = h.state.history, .call = try grantCall(m.base, 6000, "Ollama") };
+    const body = try api.encodeToBuffer(api.Request, &bad, &h.buf);
+    const head = header(.request, ids.raw(s), n, body);
+    const scratch = try testing.allocator.create(api.Request);
+    defer testing.allocator.destroy(scratch);
+    const sealed = try api.seal(&secret_key, head, body, &h.sealed_buf, scratch, 0);
+    try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = head, .sealed = sealed.body } }));
+    try h.follow();
+}
+
+test "a revoke is out of the row at once and in force only once its helper applied it; a grant again of the port has another id" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    _ = try acceptedOf(try h.call(s, 3, try grantCall(m.base, 11434, "ollama")));
+    // A widening is in the row only once applied.
+    try testing.expect(grantIn(&h, m.base, 11434) == null);
+    try h.driverOk();
+    const first = grantIn(&h, m.base, 11434) orelse return error.TestUnexpectedResult;
+    _ = try acceptedOf(try h.call(s, 4, revokeCall(m.base, 11434)));
+    const c = &h.state.computers.items[state_index(&h, m.base)];
+    try testing.expect(grantIn(&h, m.base, 11434) == null);
+    try testing.expect(c.acked_epoch < c.policy_epoch);
+    // The helper fails to apply it: it is asked again, and not counted in force.
+    try h.finish(h.lastEffect(), .{ .failed = .failed });
+    try testing.expect(grantIn(&h, m.base, 11434) == null);
+    try testing.expect(h.state.computers.items[state_index(&h, m.base)].acked_epoch < h.state.computers.items[state_index(&h, m.base)].policy_epoch);
+    try tickToDeadline(&h);
+    try h.driverOk();
+    try testing.expectEqual(h.state.computers.items[state_index(&h, m.base)].policy_epoch, h.state.computers.items[state_index(&h, m.base)].acked_epoch);
+    _ = try acceptedOf(try h.call(s, 5, try grantCall(m.base, 11434, "ollama")));
+    try h.driverOk();
+    const again = grantIn(&h, m.base, 11434) orelse return error.TestUnexpectedResult;
+    try testing.expect(again.grant != first.grant);
+    try testing.expectEqual(h.state.computers.items[state_index(&h, m.base)].policy_epoch, again.grant);
+    try h.follow();
+}
+
+test "a revoke asked while a start is under way is never counted in force by that start" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const s = m.session;
+    // No helper runs: the driver answers the grant for the lease the next helper reads.
+    _ = try acceptedOf(try h.call(s, 2, try grantCall(m.base, 11434, "ollama")));
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(s, 3, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    const start = h.lastEffect();
+    const launched_with = start.effect.start_computer.policy_epoch;
+    _ = try acceptedOf(try h.call(s, 4, revokeCall(m.base, 11434)));
+    const revoke = h.lastEffect();
+    const revoke_epoch = revoke.effect.revoke_service.epoch;
+    try testing.expect(revoke_epoch > launched_with);
+    // The start's helper read the policy it was launched with, which holds the grant: the revoke
+    // is not in force until a helper applied it.
+    try h.finish(start, .ok);
+    try testing.expectEqual(launched_with, h.state.computers.items[state_index(&h, m.base)].acked_epoch);
+    try h.finish(revoke, .ok);
+    try testing.expectEqual(revoke_epoch, h.state.computers.items[state_index(&h, m.base)].acked_epoch);
+    try testing.expect(grantIn(&h, m.base, 11434) == null);
+    try h.follow();
+}
+
+test "a held call to a service is answered Allow once or Deny: Allow & add and Always deny are refused once_only" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, try grantCall(m.base, 11434, "ollama")));
+    try h.driverOk();
+    const version = h.state.computers.items[state_index(&h, m.base)].policy_epoch;
+    try h.run(.{ .observation = .{ .held = .{
+        .computer = m.base,
+        .helper_gen = genOf(&h, m.base),
+        .fingerprint = @splat(3),
+        .host = .{},
+        .port = 0,
+        .method = try api.RuleMethod.init("POST"),
+        .path = try api.RulePath.init("/api/chat"),
+        .body_sha256 = @splat(1),
+        .rule_version = version,
+        .rule = try api.RuleId.init("hold-chat"),
+        .service = 11434,
+    } } });
+    const line = lineAt(&h, m.base, 3) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 11434), line.service);
+    try testing.expectEqual(@as(u16, 0), line.host.len);
+    const rules = h.state.rules.len;
+    try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next + 1, m.base, 3, .allow_and_add));
+    try testing.expectEqual(refused(.once_only), try answerLine(&h, m.session, m.next + 2, m.base, 3, .always_deny));
+    try testing.expectEqual(rules, h.state.rules.len);
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next + 3, m.base, 3, .allow_once));
+    try testing.expectEqual(rules, h.state.rules.len);
+    try h.follow();
+}
+
+test "a rule names a host or a service, never both; a field is a service rule's, and a tool never is" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    var values: api.List(api.FieldValue, api.field_values_max) = .{};
+    try values.append(try api.FieldValue.init("llama3:"));
+    const field: api.FieldMatch = .{ .key = try api.FieldKey.init("model"), .op = .prefix, .values = values };
+    const service_rule: api.Rule = .{
+        .id = try api.RuleId.init("chat"),
+        .action = .allow,
+        .host = .{},
+        .method = try api.RuleMethod.init("POST"),
+        .path = try api.RulePath.init("/api/chat"),
+        .reason = .{},
+        .service = 11434,
+        .field = field,
+    };
+    const Case = struct { rule: api.Rule, err: ?anyerror };
+    var with_host = service_rule;
+    with_host.host = try api.Host.init("api.example.com");
+    var low = service_rule;
+    low.service = 80;
+    var tool = service_rule;
+    tool.method = .{};
+    tool.path = .{};
+    tool.field = null;
+    tool.tool = .any;
+    var field_on_host = service_rule;
+    field_on_host.service = 0;
+    field_on_host.host = try api.Host.init("api.example.com");
+    var no_value = service_rule;
+    no_value.field.?.values = .{};
+    var bad_value = service_rule;
+    bad_value.field.?.values.items[0] = try api.FieldValue.init("a b");
+    var no_target = service_rule;
+    no_target.service = 0;
+    const cases = [_]Case{
+        .{ .rule = with_host, .err = error.InvalidInput },
+        .{ .rule = low, .err = error.InvalidInput },
+        .{ .rule = tool, .err = error.InvalidInput },
+        .{ .rule = field_on_host, .err = error.InvalidInput },
+        .{ .rule = no_value, .err = error.InvalidInput },
+        .{ .rule = bad_value, .err = error.InvalidInput },
+        .{ .rule = no_target, .err = error.InvalidHost },
+    };
+    const scratch = try testing.allocator.create(api.Request);
+    defer testing.allocator.destroy(scratch);
+    for (cases) |case| {
+        const req: api.Request = .{ .history = h.state.history, .call = .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = case.rule } } } };
+        const body = try api.encodeToBuffer(api.Request, &req, &h.buf);
+        const head = header(.request, ids.raw(m.session), m.next, body);
+        const sealed = try api.seal(&secret_key, head, body, &h.sealed_buf, scratch, 0);
+        try testing.expectError(case.err.?, input.validate(&.{ .frame = .{ .origin = .host, .header = head, .sealed = sealed.body } }));
+    }
+    // A service rule that allows is a widening, in force once applied; one that denies is in
+    // force from the call on.
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = service_rule } } }));
+    try testing.expectEqual(@as(u16, 0), h.state.rules.len);
+    try h.driverOk();
+    try testing.expectEqual(@as(u16, 1), h.state.rules.len);
+    try testing.expect(h.state.rules.items[0].rule.eql(&service_rule));
+    var deny = service_rule;
+    deny.id = try api.RuleId.init("no-pull");
+    deny.action = .deny;
+    deny.path = try api.RulePath.init("/api/pull");
+    deny.field = null;
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = deny } } }));
+    try testing.expectEqual(@as(u16, 2), h.state.rules.len);
+    try h.follow();
 }

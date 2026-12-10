@@ -480,6 +480,7 @@ private struct HistoryRevertControl: View {
             case .unreadHost: "Turn reading off"
             case .setNetworkMode(_, let mode): "Set back to \(mode.rawValue)"
             case .detachSecret: "Detach"
+            case .revokeService: "Revoke"
             }
 
             Button {

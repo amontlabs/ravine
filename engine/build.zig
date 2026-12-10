@@ -95,6 +95,7 @@ const modules = [_]Mod{
     .{ .name = "test_command", .root = "test/command_test.zig", .imports = &suite_imports, .ravine_bin = true, .step = "test-command", .about = "The ravine command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
     .{ .name = "test_persistence", .root = "test/persistence_test.zig", .imports = &suite_imports, .step = "test-persistence", .about = "Secrets, the record and the data directory in the cases the simulators do not generate" },
     .{ .name = "test_record_stream", .root = "test/record_stream_test.zig", .imports = &(suite_imports ++ [_][]const u8{ "helper_runner", "helper_daemon", "storage", "matcher" }), .step = "test-record-stream", .about = "A helper's lines sent over record.sock to a live engine, and read back through its reads" },
+    .{ .name = "test_extension_rules", .root = "test/extension_rules_test.zig", .imports = &.{ "engine", "io", "drivers", "client", "support", "extensions", "helper_daemon", "helper_runner", "boundary", "storage" }, .step = "test-extension-rules", .about = "The shipped model extensions' rules installed together on one computer through a live engine, in its lease, and decided by the boundary" },
     .{ .name = "test_driver_contract", .root = "test/driver_contract_test.zig", .imports = &.{ "engine", "io", "drivers", "helper_daemon", "storage", "signin", "helper_runner" }, .step = "test-driver-contract", .about = "Parametric contract matrix over every API call, effect, and MockDriver vs HelperDriver parity" },
     .{ .name = "acceptance_harness", .root = "test/acceptance/harness.zig", .imports = &.{"io"}, .tiny = false, .step = "test-acceptance-harness", .about = "Scenario clause tracker, contrast non-vacuity checks, and executed-checks JSONL manifest writer" },
     // Real-VM acceptance runner: compiled by `zig build test` and run by `zig build acceptance`; holds no `test` blocks.
@@ -105,7 +106,7 @@ const modules = [_]Mod{
 };
 
 /// The extensions Ravine ships, each a folder of `extensions/` holding its `manifest.json`.
-const shipped_extensions = [_][]const u8{ "anthropic", "openai", "google", "github", "npm", "pypi" };
+const shipped_extensions = [_][]const u8{ "anthropic", "openai", "google", "github", "npm", "pypi", "local-model" };
 
 /// The files beside a shipped manifest that it names, each the one copy of its text: the
 /// extension, the file, and the name the modules embed it by. The decoders embed the reading
@@ -203,6 +204,11 @@ pub fn build(b: *std.Build) void {
         const root = if (m.native) tested: {
             const t_mod = b.createModule(.{ .root_source_file = b.path(m.root), .target = target, .optimize = optimize, .link_libc = m.libc });
             linkBoundary(b, t_mod, target, native, true);
+            // The Local Model extension's manifest as Ravine ships it, so that the service
+            // channel's test decides real calls with its rules.
+            if (std.mem.eql(u8, m.name, "boundary")) {
+                t_mod.addAnonymousImport("shipped_local_model", .{ .root_source_file = b.path("../extensions/local-model/manifest.json") });
+            }
             break :tested t_mod;
         } else mod;
         const t = b.addTest(.{ .root_module = root, .filters = test_filters });
@@ -379,7 +385,9 @@ fn makeModules(
         if (m.header) mod.addImport("ravine_client_h", header);
         if (m.native) linkBoundary(b, mod, target, native, false);
         if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
-        if (std.mem.eql(u8, m.name, "drivers")) {
+        // The acceptance runner reads the guest's forwarder of the Mac's services from the same
+        // script, to put it on a computer whose base disk was prepared before it.
+        if (std.mem.eql(u8, m.name, "drivers") or std.mem.eql(u8, m.name, "acceptance")) {
             mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });
         }
         if (std.mem.eql(u8, m.name, "recorder")) {
@@ -387,10 +395,13 @@ fn makeModules(
             // writes from the file itself. A copy, not the file: it is not a module of its own.
             const relay = b.addWriteFiles().addCopyFile(b.path("src/helper/boundary/relay.zig"), "relay.zig.txt");
             mod.addAnonymousImport("boundary_relay_text", .{ .root_source_file = relay });
+            // The service channel writes its own kinds, read the same way.
+            const service = b.addWriteFiles().addCopyFile(b.path("src/helper/boundary/service.zig"), "service.zig.txt");
+            mod.addAnonymousImport("boundary_service_text", .{ .root_source_file = service });
         }
         if (std.mem.eql(u8, m.name, "extensions")) {
             for (shipped_extensions) |id| {
-                mod.addAnonymousImport(b.fmt("shipped_{s}", .{id}), .{ .root_source_file = b.path(b.fmt("../extensions/{s}/manifest.json", .{id})) });
+                mod.addAnonymousImport(b.fmt("shipped_{s}", .{std.mem.replaceOwned(u8, b.allocator, id, "-", "_") catch @panic("OOM")}), .{ .root_source_file = b.path(b.fmt("../extensions/{s}/manifest.json", .{id})) });
             }
         }
         if (std.mem.eql(u8, m.name, "extensions") or std.mem.eql(u8, m.name, "decoders")) {

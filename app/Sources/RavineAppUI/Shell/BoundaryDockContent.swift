@@ -60,6 +60,7 @@ struct BoundaryDockContent: View {
                         }
                         BoundaryHostsSection(
                             store: store, computer: row, ghosts: ghosts, highlightedHost: highlightedHost)
+                        BoundaryServicesSection(store: store, computer: row, ghosts: ghosts)
                         BoundarySeenSection(
                             store: store, computer: row, highlightedHost: highlightedHost)
                         BoundaryPortsSection(store: store, computer: row, ports: ports, ghosts: ghosts)
@@ -129,6 +130,15 @@ struct BoundaryGhosts: Equatable {
     var closing: [UInt16] = []
     var attaching: [Attach] = []
     var detaching: [UInt64] = []
+    /// A grant of a service under way, by its port and the label asked.
+    var granting: [Granting] = []
+    /// A revoke of a service under way, by its port.
+    var revokingServices: [UInt16] = []
+
+    struct Granting: Equatable {
+        let port: UInt16
+        let name: String
+    }
 
     init() {}
 
@@ -168,6 +178,9 @@ struct BoundaryGhosts: Equatable {
             case .closePort(let port): closing.append(port)
             case .attachSecret(let secret, let envVar): attaching.append(Attach(secretId: secret, envVar: envVar))
             case .detachSecret(let secret): detaching.append(secret)
+            case .grantService(let port, let name): granting.append(Granting(port: port, name: name))
+            case .revokeService(let port): revokingServices.append(port)
+            case .addServiceRule, .removeServiceRule: continue
             case .addSecret, .deleteSecret, .setUpComputer, .forkComputer, .createCheckpoint, .restoreCheckpoint, .lifecycle:
                 continue
             }
@@ -244,7 +257,7 @@ struct BoundarySeenHost: Equatable, Identifiable {
 // MARK: - Sections & Rows
 
 /// A workbench `.sh` section title with an optional mono count directly beside it and trailing controls.
-private struct BoundarySectionTitle<Trailing: View>: View {
+struct BoundarySectionTitle<Trailing: View>: View {
     let title: String
     var count: Int?
     @ViewBuilder var trailing: Trailing
@@ -280,7 +293,7 @@ extension BoundarySectionTitle where Trailing == EmptyView {
 
 /// A workbench `.hr` row inside the Boundary dock: hover `e3` bleed, optional `2pt` Clay left bar
 /// when highlighted from the Network lens, single-line 30pt or two-line height.
-private struct BoundaryRow<Leading: View, Trailing: View>: View {
+struct BoundaryRow<Leading: View, Trailing: View>: View {
     var isLit: Bool = false
     var twoLine: Bool = false
     @ViewBuilder var leading: Leading
@@ -321,7 +334,7 @@ private struct BoundaryRow<Leading: View, Trailing: View>: View {
 }
 
 /// Compact 22×22pt inline `×` remove/close button matching `.hr .x` in the HTML workbench.
-private struct BoundaryRemoveButton: View {
+struct BoundaryRemoveButton: View {
     let title: String
     let action: @MainActor () -> Void
 
@@ -369,7 +382,7 @@ private struct BoundaryModeSection: View {
                 store.submit(.setNetworkMode(computer: computer.id, mode: mode), history: history)
             }
             .disabled(!store.connectionState.isLive || held)
-            .help(computer.networkMode.summary)
+            .help(computer.networkMode.summary(services: computer.services.count))
             .accessibilityLabel("Network mode")
             if let problem = store.lastProblem(key) {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
@@ -1163,6 +1176,13 @@ private struct BoundaryExtensionsSection: View {
                                 .foregroundStyle(row.enabled ? palette.ink3 : palette.amberText)
                                 .lineLimit(1)
                         }
+                    }
+                    // A preset that names a port of your Mac: its line, and the grant as a step of its own.
+                    let presets = store.extensionList.value?.servicePresets(of: row.id) ?? []
+                    if !presets.isEmpty {
+                        ServicePresetLines(store: store, computer: computer, presets: presets, enabled: row.enabled)
+                            .padding(.leading, 0)
+                            .padding(.bottom, 6)
                     }
                 }
             }

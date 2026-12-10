@@ -51,6 +51,13 @@ pub const Record = struct {
 
     /// Writes one line: `fields` is the inside of a JSON object, after the time and the computer.
     pub fn write(r: *Record, comptime fmt: []const u8, args: anytype) void {
+        _ = r.put(fmt, args);
+    }
+
+    /// `write`, saying whether the line was written as it was given: false when a `gap` line
+    /// stands in its place, or the file did not take it whole. What must be in the record before
+    /// it happens is refused on false.
+    pub fn put(r: *Record, comptime fmt: []const u8, args: anytype) bool {
         var buf: [8192]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
         var ts: c.timespec = undefined;
@@ -129,18 +136,19 @@ pub const Record = struct {
             // Static ASCII template with only timestamps and byte count: carries no payload or
             // secret bytes, requires no allocation, and `managed_record.boundaryLine` maps
             // `"kind":"gap"` to `skip(1)` (`kinds-of-lines`).
-            out_text = std.fmt.bufPrint(&gap_buf, "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"{s}\",\"bytes\":{d}}}\n", .{ ms, why, need_bytes }) catch return;
+            out_text = std.fmt.bufPrint(&gap_buf, "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"{s}\",\"bytes\":{d}}}\n", .{ ms, why, need_bytes }) catch return false;
             r.gaps += 1;
         }
         r.lines += 1;
         if (r.on_line) |hook| hook.line_fn(hook.ctx, out_text);
-        if (r.fd < 0) return;
+        if (r.fd < 0) return gap_why == null;
         var done: usize = 0;
         while (done < out_text.len) {
             const rc = c.write(r.fd, out_text[done..].ptr, out_text.len - done);
-            if (rc <= 0) return;
+            if (rc <= 0) return false;
             done += @intCast(rc);
         }
+        return gap_why == null;
     }
 
     /// Replaces in `text` every value of `set`, as it is and as a reader of the record decodes

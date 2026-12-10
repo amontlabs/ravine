@@ -144,6 +144,15 @@ public enum RecordLineKind: Hashable, Sendable {
     case hostReconnected
     /// A host the boundary reached, as records of the first version name it.
     case network
+    /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
+    /// refused (no preamble, a port not granted, a grant revoked).
+    case service
+    /// A call on a channel to a service of your Mac, as the boundary decided it.
+    case serviceCall
+    /// A header the boundary set on a call to a service of your Mac (`Host`).
+    case headerSet
+    /// Headers the boundary removed from a call to a service of your Mac (`Origin`).
+    case headerRemoved
     case other(String)
 
     /// Every kind named here that is not an engine event or `other`, as written.
@@ -157,7 +166,7 @@ public enum RecordLineKind: Hashable, Sendable {
     public static let boundary: [RecordLineKind] = [
         .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
         .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
-        .held, .holdEnded, .yesSpent, .hostReconnected, .network,
+        .held, .holdEnded, .yesSpent, .hostReconnected, .network, .service, .serviceCall, .headerSet, .headerRemoved,
     ]
 
     /// The kind a line names. Only a line whose source is an engine event names an engine
@@ -206,6 +215,10 @@ public enum RecordLineKind: Hashable, Sendable {
         case .yesSpent: "yes_spent"
         case .hostReconnected: "host_reconnected"
         case .network: "network"
+        case .service: "service"
+        case .serviceCall: "service_call"
+        case .headerSet: "header_set"
+        case .headerRemoved: "header_removed"
         case .other(let s): s
         }
     }

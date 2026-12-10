@@ -48,7 +48,8 @@ const sizes: Sizes = switch (api.limits_profile) {
         .failed_checkpoints = 64,
         .read_events_max = 128,
         .link_ttl_ns = 10 * 60 * 1_000_000_000,
-        .rules = 256,
+        // Every computer's whole share at once: `computers` times `rules_per_computer`.
+        .rules = 2048,
         .ask_lines = 160,
         .ask_lines_per_computer = 5,
         .extension_items = 32,
@@ -216,6 +217,9 @@ comptime {
     if (ports > @FieldType(api.PortList, "rows").capacity) @compileError("`ports.list` cannot hold every port");
     // An extension's rules all fit one computer's share, and its change one log slot's parts.
     if (extension_items > rules_per_computer or extension_items > std.math.maxInt(u16)) @compileError("an extension's things cannot all fit one computer");
+    // Every computer's whole share of rules fits the table at once: no computers together ever
+    // take another's. The tiny profile keeps its table smaller than one share, so that it fills.
+    if (api.limits_profile == .prod and rules < computers * rules_per_computer) @compileError("every computer's share of rules must fit the table at once");
     if (extension_installs < computers) @compileError("every computer needs room for one installed extension");
     if (sessions == 0 or computers == 0 or secrets == 0 or links == 0 or ports == 0 or operations == 0) {
         @compileError("a table with no row can hold nothing");

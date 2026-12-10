@@ -1,1 +1,1 @@
-{"v":7,"history":"d4d565dce616b7457c867c2c125cc833","seq":10,"computers":[],"secrets":[{"id":1,"name":"github","hosts":["api.github.com"]}],"attachments":[],"links":[],"ports":[],"operations":[],"rules":[],"ask_lines":[],"extensions":[]}
+{"v":8,"history":"d4d565dce616b7457c867c2c125cc833","seq":10,"computers":[],"secrets":[{"id":1,"name":"github","hosts":["api.github.com"]}],"attachments":[],"links":[],"ports":[],"operations":[],"rules":[],"ask_lines":[],"extensions":[]}

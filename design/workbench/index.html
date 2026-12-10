@@ -370,6 +370,30 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 .ck[aria-checked="true"]:hover .bx{background:var(--clay)}
 .needs .warn{display:flex;gap:8px;align-items:flex-start;font-size:12px;color:var(--ink);padding:6px 8px;border-radius:6px;background:var(--amber-wash)}
 .needs .warn svg{color:var(--amber);flex:none;margin-top:1px}
+/* services on this Mac */
+.svc .hr .lb{font-size:12.5px;font-weight:500;flex:none;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.svc .hr .h{color:var(--ink3)}
+.svc .hr .m.rc{flex:none}
+.svc .more{width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;border-radius:4px;color:var(--ink3);flex:none}
+.svc .more:hover,.svc .more[aria-expanded="true"]{background:var(--e4);color:var(--ink)}
+.svc .sd{display:flex;flex-direction:column;gap:6px;margin:2px 0 8px;padding:8px;border-radius:6px;background:var(--e1);box-shadow:var(--lip)}
+.svc .sd .why{font-size:11.5px;color:var(--ink3)}
+.svc .sd .warn{display:flex;gap:8px;align-items:flex-start;font-size:12px;color:var(--ink);padding:6px 8px;border-radius:6px;background:var(--amber-wash)}
+.svc .sd .warn svg{color:var(--amber);flex:none;margin-top:1px}
+.svc .sr2{display:flex;align-items:center;gap:8px;min-height:24px;font-size:12px}
+.svc .sr2 .act{font:600 10.5px var(--mono);letter-spacing:.04em;text-transform:uppercase;flex:none;width:44px}
+.svc .sr2 .act.allow{color:var(--moss,var(--ink2))}
+.svc .sr2 .act.hold{color:var(--amber)}
+.svc .sr2 .act.deny{color:var(--carmine)}
+.svc .sr2 .ph{flex:1;min-width:0;font:12px var(--mono);overflow-wrap:anywhere}
+.svc .cf2{display:flex;flex-direction:column;gap:6px;margin-top:6px;padding:8px;border-radius:6px;background:var(--e1);box-shadow:var(--lip)}
+.svc .cf2 .row{display:flex;gap:6px;justify-content:flex-end}
+.svc .rf{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.svc .rf .inp{height:26px;display:flex;align-items:center;padding:0 8px;border-radius:6px;background:var(--e0);box-shadow:var(--recess);font:12px var(--mono);min-width:0}
+.svc .rf .inp input,.svc .rf .inp select{width:100%;font:inherit;color:inherit;background:none;-webkit-appearance:none;appearance:none}
+.svc .seg2{display:grid;grid-auto-flow:row;height:auto}
+.svc .seg2 button{height:24px;text-align:left;padding:0 8px}
+.svc .rf .wide{grid-column:1 / -1}
 .addrow{display:flex;gap:6px;margin-top:6px;align-items:center}
 .addrow .inp{flex:1;height:26px;display:flex;align-items:center;padding:0 8px;border-radius:6px;background:var(--e0);box-shadow:var(--recess);font:12px var(--mono);min-width:0}
 .addrow .inp:focus-within{box-shadow:inset 0 0 0 1.5px var(--clay)}
@@ -690,6 +714,15 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <button class="b" data-sc="8"><span class="n">8</span>Asks<span class="long"> on unlisted hosts</span></button>
     <button class="b" data-sc="9"><span class="n">9</span>Extensions<span class="long"> &amp; presets</span></button>
     <button class="b" data-sc="10"><span class="n">10</span>Import<span class="long"> from your Mac</span></button>
+    <button class="b" data-sc="10"><span class="n">0</span>Services<span class="long"> on this Mac</span></button>
+  </div>
+  <div class="g" id="hz-svc" hidden><span class="lb">Services</span>
+    <button class="b" data-svs="none">None</button>
+    <button class="b" data-svs="one">One</button>
+    <button class="b" data-svs="several">Several</button>
+    <button class="b" data-svs="revoking">Revoke under way</button>
+    <button class="b" data-svs="all-calls">All calls</button>
+    <button class="b" data-svs="held">Held call</button>
   </div>
   <div class="g" id="hz-imp" hidden><span class="lb">Import</span></div>
   <div class="g" id="hz-ext" hidden><span class="lb">Extensions</span>
@@ -1058,9 +1091,20 @@ function buildWorld(sc) {
   }
   // Each computer's open ask: whether it asks on unlisted hosts, its revision and its lines.
   for (const c of W.comps.values()) c.ask = { on: false, rev: 0, lines: [] };
+  // Services on this Mac: what each computer is granted, and the grants a revoke or a grant has under way.
+  for (const c of W.comps.values()) c.svc = { grants: [], pending: [], epoch: 20 };
   if (sc === 8) {
     const f = SCENARIO('asks-unlisted'), c = W.comps.get(f.computer);
     if (c) { c.mode = f.networkMode; c.ask = { on: f.askUnlisted, rev: f.askRevision, lines: f.lines.map(l => ({ ...l })) }; }
+  }
+  if (sc === 10) {
+    const f = SCENARIO('services-on-this-mac'), c = W.comps.get(f.computer);
+    if (c) {
+      c.mode = f.networkMode; c.ask = { on: false, rev: f.askRevision, lines: [] };
+      // The calls the boundary recorded: port, label, method, path, verdict, and the two header notes.
+      f.calls.forEach((k, i) => c.lines.push({ t: H(14, 30, 10 + i * 6), k: 'control', is: 'fact', f: { action: 'service_call', port: k.port, name: k.name, method: k.method, path: k.path, verdict: k.verdict, rule: k.rule, field: k.field || null, notes: k.notes.map(n => n.note === 'header-set' ? fill(HOSTS.serviceNoteHost, { host: '127.0.0.1:' + k.port }) + ' (was ' + n.was + ')' : HOSTS.serviceNoteOrigin).join('; ') || null, by: 'ravine' } }));
+      c.lines.sort((a, b) => a.t - b.t); c.lines.forEach((l, i) => l.seq = i + 1); reindex(c);
+    }
   }
   // Extensions & presets: the computer's hosts, and the lines rules hold on it.
   if (sc === 9) {
@@ -1930,6 +1974,9 @@ function ctlText(f) {
     case 'checkpoint': return 'Checkpoint #' + f.checkpoint + ' taken' + (f.label ? ' · ' + f.label : '') + (f.trigger === 'before_restore' ? ' · before restore' : f.trigger === 'before_drop' ? ' · before drop' : '');
     case 'set_up': return 'Set up';
     case 'fork': return 'Forked from ' + f.from + ' at #' + f.at;
+    case 'grant_service': return 'Let this computer reach port ' + f.port + ' on this Mac, as ' + f.name;
+    case 'revoke_service': return 'Took back port ' + f.port + ' of this Mac' + (f.name ? ' (' + f.name + ')' : '');
+    case 'service_call': return 'Call to port ' + f.port + ' (' + f.name + ') ' + f.method + ' ' + f.path + ' ' + f.verdict + (f.rule ? ' by ' + f.rule : '');
     case 'allow_host': return 'Allowed ' + f.host;
     case 'revoke_host': return 'Revoked ' + f.host;
     case 'read_host': return 'Turned reading on for ' + f.host;
@@ -2894,6 +2941,9 @@ function heldHTML({ cid, l }) {
   // The answers shown are given on the ask as it is drawn now.
   l.readRev = comp(cid).ask.rev;
   const what = l.port ? `<span class="cb">${ASKS.connection} :${l.port}</span>` : `<span class="path" title="${esc(l.method + ' ' + l.path)}">${esc(l.method)} ${esc(l.path)}</span>`;
+  // A call to a service on this Mac names its port and the name you gave it, and no host.
+  const sv = l.service ? (svcOf(comp(cid), l.service) || { name: '' }) : null;
+  const hostText = l.service ? `127.0.0.1:${l.service}${sv.name ? ' (' + sv.name + ')' : ''}` : l.host;
   const burst = l.copies > 1 ? `<span class="burst" title="${l.copies} copies of the same request">×${l.copies}</span>` : '';
   const word = l.status === 'not_answered' ? ASKS.notAnswered : l.status === 'answered' ? ASKS.answered : ASKS.held;
   // An answered line keeps its answers in view, off, until its yes is spent: a second answer
@@ -2906,8 +2956,8 @@ function heldHTML({ cid, l }) {
   // A rule holds it: the rule's id, and the tool a tool rule holds the call for.
   const held = l.rule ? `${l.tool ? `<span class="tool" title="${esc(ASKS.tool)}">${esc(l.tool)}</span>` : ''}<span class="rule" title="${esc(ASKS.ruleWhy)}">${esc(ASKS.rule)} ${esc(l.rule)}</span>` : '';
   const expired = l.expired ? `<div class="why bad" role="status">${esc(ASKS.expired)}</div>` : '';
-  return `<div class="ask held" tabindex="0" data-ask="${esc(cid)}:${l.line}" aria-label="${esc(ASKS.title)}: ${esc(l.host)} from ${esc(cid)}"><span class="who">${esc(cid)}</span>
-    <div class="main"><div class="l1"><span class="host">${esc(l.host)}</span>${what}${burst}${held}</div><div class="why">${esc(word)}</div>${expired}</div>
+  return `<div class="ask held" tabindex="0" data-ask="${esc(cid)}:${l.line}" aria-label="${esc(ASKS.title)}: ${esc(hostText)} from ${esc(cid)}"><span class="who">${esc(cid)}</span>
+    <div class="main"${l.service ? ` title="${esc(ASKS.serviceOnceOnly)}"` : ''}><div class="l1"><span class="host">${esc(hostText)}</span>${what}${burst}${held}</div><div class="why">${esc(word)}</div>${expired}</div>
     <div class="acts">${acts}</div></div>`;
 }
 function renderAsks() {
@@ -3101,6 +3151,7 @@ function boundaryHTML(cid) {
     ${askRow}
     <div class="sec"><div class="sh">${HOSTS.title} <span class="n">${listed.length}</span>${listed.length ? `<span class="grow"></span><span class="col">${HOSTS.readColumn}</span>` : ''}</div><div class="hl">${rows}${gh}${none}</div>
       <div class="addrow">${pickBtn('b-preset', w.hostDraft && w.hostDraft.name, PRESETS.pick)}<label class="inp${w.err.allow ? ' bad' : ''}"><input id="allowIn" placeholder="host.example.com" autocomplete="off" spellcheck="false" aria-label="${addRead ? 'Host to read' : 'Host to allow'}"></label><button class="btn" data-act="${addRead ? 'read-add' : 'allow'}" data-mut>${addRead ? HOSTS.readHost : HOSTS.allowHost}</button></div>${hostDraftHTML(cid)}${ferr(w.err.allow)}</div>
+    ${svcHTML(cid)}
     <div class="sec"><div class="sh">Seen, not on the list</div><div class="hl">${seen}</div></div>
     <div class="sec"><div class="sh">Sign-in callbacks <span class="n">${c.ports.length}</span></div><div class="hl">${ports || '<div class="note" style="color:var(--ink3)">None active — opened automatically on sign-in link approval</div>'}</div></div>
     <div class="sec"><div class="sh">Secrets attached <span class="n">${attOf(cid).length}</span><span class="grow"></span><button class="btn ghost sm" data-act="secrets" style="letter-spacing:0;text-transform:none">All secrets <span class="kbd">⌘5</span></button></div><div class="hl">${att}</div>
@@ -3664,6 +3715,117 @@ function readTyped(cid, raw) {
 // Turns reading of one host on or off. `done(ok)` runs once the engine answered.
 // Turning asking off narrows what the computer may do, so it is in force from the call on;
 // turning it on widens it, so it is in force once the helper applies it.
+// ---------- services on this Mac (host-service-channel) ----------
+const SVC_ACT = { allow: HOSTS.serviceActionAllow, hold: HOSTS.serviceActionHold, deny: HOSTS.serviceActionDeny };
+const SVC_OP = { equals: HOSTS.serviceOpEquals, prefix: HOSTS.serviceOpPrefix, suffix: HOSTS.serviceOpSuffix };
+const fill = (t, o) => t.replace(/\{(\w+)\}/g, (_, k) => o[k]);
+const svcOf = (c, port) => c.svc.grants.find(g => g.port === port);
+const svcAll = g => g.rules.some(r => r.action === 'allow' && r.allCalls);
+// What a rule names: `GET /api/tags`, or `POST /api/chat when model starts with llama3:`.
+function svcRuleText(r) {
+  if (r.allCalls) return HOSTS.serviceAllCalls.toLowerCase();
+  const t = [r.method, r.path].filter(Boolean).join(' ') || 'calls';
+  return r.field ? `${t} when ${r.field.key} ${SVC_OP[r.field.op]} ${r.field.values.join(' or ')}` : t;
+}
+function svcHTML(cid) {
+  const c = comp(cid), w = ws(cid), busy = k => S.busy[k], g = c.svc.grants, open = w.svcOpen, menu = w.svcMenu;
+  const rows = g.map(x => {
+    const rb = busy('svcrev:' + cid + ':' + x.port), n = x.rules.length;
+    const cnt = n === 1 ? HOSTS.serviceRulesOne : fill(HOSTS.serviceRulesMany, { n });
+    const more = rb ? ghostStat(PROGRESS.revokeService)
+      : `<button class="more" data-act="svc-menu" data-port="${x.port}" aria-expanded="${menu === x.port}" aria-label="${HOSTS.serviceMore} ${esc(x.name)}" title="${HOSTS.serviceMore}">${ic('more', 's12')}</button>`;
+    const mrow = menu === x.port && !rb
+      ? `<div class="hr"><span class="h">${esc(HOSTS.serviceRevokeWhy)}</span><button class="btn sm danger" data-act="svc-revoke" data-port="${x.port}" data-mut>${HOSTS.serviceRevoke}</button></div>` : '';
+    const head = `<div class="hr${open === x.port ? ' lit' : ''}" data-svc="${x.port}"><button class="lb" data-act="svc-open" data-port="${x.port}" aria-expanded="${open === x.port}" title="${esc(x.name)}">${esc(x.name)}</button><span class="h">127.0.0.1:${x.port}</span><span class="m rc">${cnt}</span>${more}</div>`;
+    return head + mrow + (open === x.port ? svcDetailHTML(cid, x) : '');
+  }).join('');
+  const ghosts = c.svc.pending.map(p => `<div class="hr ghost"><span class="h">${p.name ? esc(p.name) + ' · ' : ''}127.0.0.1:${p.port}</span>${ghostStat(p.step)}</div>`).join('');
+  const none = rows || ghosts ? '' : `<div class="note" style="color:var(--ink3)">${HOSTS.serviceNone}</div>`;
+  const d = w.svcDraft, conf = d && d.confirm;
+  const form = conf
+    ? `<div class="cf2" role="alertdialog"><span class="note">${esc(fill(HOSTS.serviceConfirm, { computer: cid, port: d.port }))} <b class="mono">(${esc(d.label)})</b></span><div class="row"><button class="btn sm" data-act="svc-cancel">${HOSTS.serviceCancel}</button><button class="btn sm primary" data-act="svc-grant" data-mut>${HOSTS.serviceGrant}</button></div></div>`
+    : `<div class="addrow"><label class="inp${w.err.svc ? ' bad' : ''}" style="flex:0 0 76px"><input id="svcPort" inputmode="numeric" placeholder="${HOSTS.servicePort}" autocomplete="off" spellcheck="false" aria-label="${HOSTS.servicePort}" value="${esc(d ? d.port : '')}"></label><label class="inp${w.err.svc ? ' bad' : ''}"><input id="svcName" placeholder="${HOSTS.serviceName}" autocomplete="off" spellcheck="false" aria-label="${HOSTS.serviceName}" value="${esc(d ? d.label : '')}"></label><button class="btn" data-act="svc-ask" data-mut>${HOSTS.serviceAdd}</button></div>${ferr(w.err.svc)}`;
+  return `<div class="sec svc"><div class="sh">${HOSTS.serviceTitle} <span class="n">${g.length}</span></div><div class="hl">${rows}${ghosts}${none}</div>${form}</div>`;
+}
+function svcDetailHTML(cid, x) {
+  const w = ws(cid), all = svcAll(x), k = 'svcrule:' + cid + ':' + x.port, bz = S.busy[k];
+  // Choosing All calls shows its warning first: nothing is sent until you confirm it.
+  const ask = w.svcAllConfirm === x.port && !all, lean = all || ask;
+  const seg = `<div class="seg2" role="radiogroup" aria-label="${esc(x.name)}"><button role="radio" aria-checked="${lean}" data-act="svc-all" data-port="${x.port}" data-on="1" data-mut>${HOSTS.serviceAllCalls}</button><button role="radio" aria-checked="${!lean}" data-act="svc-all" data-port="${x.port}" data-on="0" data-mut>${HOSTS.serviceOnlyRules}</button></div>`;
+  const warn = lean ? `<div class="warn" role="note">${ic('shield', 's12')}<span>${esc(HOSTS.serviceAllCallsWarning)}</span></div>` : '';
+  const okRow = ask ? `<div style="display:flex;gap:6px;justify-content:flex-end"><button class="btn sm" data-act="svc-all-cancel">${HOSTS.serviceCancel}</button><button class="btn sm primary" data-act="svc-all-ok" data-port="${x.port}" data-mut>${HOSTS.serviceAllCalls}</button></div>` : '';
+  const rules = x.rules.filter(r => !r.allCalls).map(r =>
+    `<div class="sr2"><span class="act ${r.action}">${SVC_ACT[r.action]}</span><span class="ph" title="${esc(svcRuleText(r))}">${esc(svcRuleText(r))}</span><button class="x" data-act="svc-rule-x" data-port="${x.port}" data-rule="${esc(r.id)}" data-mut title="${HOSTS.serviceRemoveRule}" aria-label="${HOSTS.serviceRemoveRule} ${esc(svcRuleText(r))}" style="width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;color:var(--ink3)">${ic('x', 's12')}</button></div>`).join('');
+  const empty = !all && !x.rules.some(r => r.action === 'allow') ? `<div class="why">${HOSTS.serviceNoRules}</div>` : '';
+  const form = all ? '' : `<div class="rf">
+      <label class="inp"><select id="svcAct" aria-label="Action">${['allow', 'hold', 'deny'].map(a => `<option value="${a}">${SVC_ACT[a]}</option>`).join('')}</select></label>
+      <label class="inp"><input id="svcMethod" placeholder="${HOSTS.serviceMethod}: GET" autocomplete="off" spellcheck="false" aria-label="${HOSTS.serviceMethod}"></label>
+      <label class="inp wide"><input id="svcPath" placeholder="${HOSTS.servicePath}: /api/tags" autocomplete="off" spellcheck="false" aria-label="${HOSTS.servicePath}"></label>
+      <label class="inp"><input id="svcFKey" placeholder="${HOSTS.serviceField}: model" autocomplete="off" spellcheck="false" aria-label="${HOSTS.serviceField}"></label>
+      <label class="inp"><select id="svcFOp" aria-label="Compare">${['equals', 'prefix', 'suffix'].map(o => `<option value="${o}">${SVC_OP[o]}</option>`).join('')}</select></label>
+      <label class="inp wide"><input id="svcFVals" placeholder="${HOSTS.serviceValues}" autocomplete="off" spellcheck="false" aria-label="${HOSTS.serviceValues}"></label>
+      <div class="wide" style="display:flex;justify-content:flex-end">${bz ? ghostStat(bz) : `<button class="btn sm" data-act="svc-rule-add" data-port="${x.port}" data-mut>${HOSTS.serviceAddRule}</button>`}</div>
+    </div>${ferr(w.err['svcrule' + x.port])}`;
+  return `<div class="sd">${seg}${warn}${okRow}${rules}${empty}${form}</div>`;
+}
+function svcGrant(cid) {
+  const c = comp(cid), w = ws(cid), d = w.svcDraft, k = 'svcgrant:' + cid + ':' + d.port;
+  if (!guard() || S.busy[k]) return;
+  w.svcDraft = null; S.busy[k] = true; c.svc.pending.push({ port: d.port, name: d.label, step: PROGRESS.grantService }); renderDock();
+  later(ENGINE_MS, () => {
+    delete S.busy[k]; c.svc.pending = c.svc.pending.filter(p => p.port !== d.port);
+    c.svc.grants.push({ port: d.port, name: d.label, grant: c.svc.epoch++, rules: [] });
+    appendLine(cid, 'control', { action: 'grant_service', port: d.port, name: d.label, by: 'you' });
+    w.svcOpen = d.port; renderDock();
+  });
+}
+function svcAsk(cid) {
+  const c = comp(cid), w = ws(cid), port = $('#svcPort').value.trim(), label = $('#svcName').value.trim().toLowerCase();
+  w.svcDraft = { port, label, confirm: false };
+  if (!/^\d+$/.test(port) || +port < 1024 || +port > 65535) return setErr(w, 'svc', 'Refused: the port is a number from 1024 to 65535');
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(label)) return setErr(w, 'svc', 'Refused: the name is 1 to 32 of a-z, 0-9 and -, starting with a letter');
+  if (svcOf(c, +port) || c.svc.pending.some(p => p.port === +port)) return setErr(w, 'svc', `Refused: port ${port} is granted already`);
+  if (c.svc.grants.length >= 8) return setErr(w, 'svc', 'Refused: a computer is granted at most 8 services');
+  w.err.svc = null; w.svcDraft = { port: +port, label, confirm: true }; renderDock();
+}
+function svcRevoke(cid, port) {
+  const c = comp(cid), x = svcOf(c, port), k = 'svcrev:' + cid + ':' + port; if (!x || !guard() || S.busy[k]) return;
+  const w = ws(cid); w.svcMenu = null; S.busy[k] = true; renderDock();
+  // A revoke is in the row at once and in force once the boundary has cut every call under the grant.
+  later(ENGINE_MS - 150, () => {
+    delete S.busy[k]; c.svc.grants = c.svc.grants.filter(g => g.port !== port); if (w.svcOpen === port) w.svcOpen = null;
+    appendLine(cid, 'control', { action: 'revoke_service', port, name: x.name, by: 'you' });
+  });
+}
+function svcSetAll(cid, port, on) {
+  const c = comp(cid), x = svcOf(c, port), k = 'svcrule:' + cid + ':' + port; if (!x || !guard() || S.busy[k] || svcAll(x) === on) return;
+  S.busy[k] = on ? PROGRESS.addServiceRule : PROGRESS.removeServiceRule; renderDock();
+  later(ENGINE_MS - 150, () => {
+    delete S.busy[k];
+    if (on) { x.rules.push({ id: 'service-' + port + '-all', action: 'allow', allCalls: true }); }
+    else x.rules = x.rules.filter(r => !r.allCalls);
+    renderDock();
+  });
+}
+function svcAddRule(cid, port) {
+  const c = comp(cid), w = ws(cid), x = svcOf(c, port), k = 'svcrule:' + cid + ':' + port, ek = 'svcrule' + port; if (!x || !guard() || S.busy[k]) return;
+  const v = id => ($('#' + id) || { value: '' }).value.trim();
+  const method = v('svcMethod'), path = v('svcPath'), key = v('svcFKey'), vals = v('svcFVals').split(',').map(t => t.trim()).filter(Boolean);
+  if (!method && !path && !key) return setErr(w, ek, 'Refused: name a method, a path or a field. A rule that names none lets every call through: choose All calls.');
+  if (method && !/^[A-Z]+$/.test(method)) return setErr(w, ek, 'Refused: a method is written in capital letters, such as GET or POST');
+  if (path && !path.startsWith('/')) return setErr(w, ek, 'Refused: a path starts with /');
+  if (key && (!vals.length || vals.length > 8)) return setErr(w, ek, 'Refused: give 1 to 8 values for the field');
+  const rule = { id: 'service-' + port + '-' + hash32([v('svcAct'), method, path, key, v('svcFOp'), vals.join('\u001f')].join('|')).toString(16).padStart(8, '0'), action: v('svcAct'), method, path };
+  if (key) rule.field = { key, op: v('svcFOp'), values: vals };
+  if (x.rules.some(r => r.id === rule.id)) return setErr(w, ek, 'Refused: the computer has this rule already');
+  w.err[ek] = null; S.busy[k] = PROGRESS.addServiceRule; renderDock();
+  later(ENGINE_MS - 150, () => { delete S.busy[k]; x.rules.push(rule); renderDock(); });
+}
+function svcRemoveRule(cid, port, id) {
+  const c = comp(cid), x = svcOf(c, port), k = 'svcrule:' + cid + ':' + port; if (!x || !guard() || S.busy[k]) return;
+  S.busy[k] = PROGRESS.removeServiceRule; renderDock();
+  later(ENGINE_MS - 150, () => { delete S.busy[k]; x.rules = x.rules.filter(r => r.id !== id); renderDock(); });
+}
 function setAskUnlisted(cid, on) {
   const c = comp(cid), k = 'askun:' + cid; if (!c || !guard() || S.busy[k] || c.ask.on === on) return;
   S.busy[k] = PROGRESS.askUnlisted;
@@ -3979,6 +4141,18 @@ const ACT = {
   'read-add': () => { const i = $('#allowIn'); if (readTyped(S.cid, i && i.value)) clearField('#allowIn'); },
   'read-tg': a => setRead(S.cid, a.dataset.host, a.getAttribute('aria-checked') !== 'true', null),
   'ask-tg': a => setAskUnlisted(S.cid, a.getAttribute('aria-checked') !== 'true'),
+  'svc-open': a => { const w = ws(S.cid), p = +a.dataset.port; w.svcOpen = w.svcOpen === p ? null : p; w.svcMenu = null; renderDock(); },
+  'svc-menu': a => { const w = ws(S.cid), p = +a.dataset.port; w.svcMenu = w.svcMenu === p ? null : p; renderDock(); },
+  'svc-ask': () => svcAsk(S.cid),
+  'svc-preset': a => { const w = ws(S.cid); w.svcDraft = { port: +a.dataset.port, label: a.dataset.id, confirm: true }; w.err.svc = null; renderDock(); },
+  'svc-cancel': () => { ws(S.cid).svcDraft = null; renderDock(); },
+  'svc-grant': () => svcGrant(S.cid),
+  'svc-revoke': a => svcRevoke(S.cid, +a.dataset.port),
+  'svc-all': a => { const w = ws(S.cid), p = +a.dataset.port, on = a.dataset.on === '1'; if (on) { w.svcAllConfirm = p; renderDock(); } else { w.svcAllConfirm = null; svcSetAll(S.cid, p, false); } },
+  'svc-all-ok': a => { ws(S.cid).svcAllConfirm = null; svcSetAll(S.cid, +a.dataset.port, true); },
+  'svc-all-cancel': () => { ws(S.cid).svcAllConfirm = null; renderDock(); },
+  'svc-rule-add': a => svcAddRule(S.cid, +a.dataset.port),
+  'svc-rule-x': a => svcRemoveRule(S.cid, +a.dataset.port, a.dataset.rule),
   'ask-answer': a => answerAsk(a.dataset.cid, +a.dataset.line, a.dataset.answer),
   'ask-dismiss': a => dismissAsk(a.dataset.cid, +a.dataset.line),
   need: a => { const o = S.ui.needs[a.dataset.key] || (S.ui.needs[a.dataset.key] = { read: false, allow: false }); o[a.dataset.need] = !o[a.dataset.need]; renderDock(); },
@@ -4093,7 +4267,7 @@ function commitHostDraft() {
   return !bad.length;
 }
 // Typing in a field clears the refusal shown under it.
-const FIELD_ERR = { allowIn: ['w', 'allow'], portIn: ['w', 'port'], attEnv: ['w', 'attach'], secName: ['s', 'add'], secVal: ['s', 'add'], secHostIn: ['s', 'add'] };
+const FIELD_ERR = { svcPort: ['w', 'svc'], svcName: ['w', 'svc'], allowIn: ['w', 'allow'], portIn: ['w', 'port'], attEnv: ['w', 'attach'], secName: ['s', 'add'], secVal: ['s', 'add'], secHostIn: ['s', 'add'] };
 document.addEventListener('input', e => {
   const id = e.target.id; if (!id) return;
   if (id === 'secHostIn' && /[\s,]/.test(e.target.value)) { commitHostDraft(); return; }
@@ -4105,6 +4279,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('keydown', e => {
   const id = e.target.id || '';
+  if ((id === 'svcPort' || id === 'svcName') && e.key === 'Enter') { svcAsk(S.cid); e.preventDefault(); return; }
   if (id === 'allowIn' && e.key === 'Enter') { (comp(S.cid).mode === 'open' ? ACT['read-add'] : ACT.allow)(); e.preventDefault(); return; }
   if (id === 'portIn' && e.key === 'Enter') { ACT['open-port'](); e.preventDefault(); return; }
   if (id === 'attEnv' && e.key === 'Enter') { ACT.attach(); e.preventDefault(); return; }
@@ -4240,6 +4415,8 @@ function alwaysDenyScope(tool) {
 // The answers a held line offers, narrowest first: no Allow & add on a line a rule holds, since
 // a hold beats an allow; Always deny of a line a tool rule holds refuses that tool on the host.
 function askOffers(l) {
+  // A held call to a service is answered once: Allow once or Deny, never a rule.
+  if (l.service) return [['deny', ASKS.deny, ASKS.denyWhy], ['allow_once', ASKS.allowOnce, ASKS.allowOnceWhy]];
   const why = { host: ASKS.alwaysDenyWhy, tool: ASKS.toolAlwaysDenyWhy, anyTool: ASKS.anyToolAlwaysDenyWhy }[alwaysDenyScope(l.tool)];
   const out = [['deny', ASKS.deny, ASKS.denyWhy], ['always_deny', ASKS.alwaysDeny, why]];
   if (!l.rule) out.push(['allow_and_add', ASKS.allowAndAdd, ASKS.allowAndAddWhy]);
@@ -4288,7 +4465,13 @@ function extSectionHTML(cid) {
     const st = extStatus(e, cid);
     return `<div class="hr"><span class="h">${esc(e.name || e.id)}</span>${e.origin !== 'shipped' ? `<span class="og${e.origin === 'missing' ? ' miss' : ''}">${e.origin === 'missing' ? EXT.missing : EXT.importedOrigin}</span>` : ''}<span class="m"${st === 'disabled' ? ' style="color:var(--amber)"' : ''}>${st === 'installed' ? EXT.installed : EXT.disabled}</span></div>`;
   }).join('') || `<div class="note" style="color:var(--ink3)">${HOSTS.empty}</div>`;
-  return `<div class="sec"><div class="sh">${EXT.title} <span class="n">${mine.length}</span><span class="grow"></span><button class="btn ghost sm" data-act="ext-open" style="letter-spacing:0;text-transform:none" title="${esc(EXT.openWhy)}">${EXT.openAll}</button></div><div class="hl">${rows}</div></div>`;
+  // A preset that names a service: its line, and the grant as a step of its own that you confirm (never implied by enabling).
+  const pre = S.sc === 10 ? SCENARIO('services-on-this-mac').preset : null;
+  const preRows = pre ? pre.services.map(v => {
+    const have = comp(cid).svc.grants.some(g => g.port === v.port);
+    return `<div class="hr two"><div class="col"><span class="h" style="font-family:inherit">${esc(pre.name)}</span><span class="why">${esc(fill(EXT.servicePreset, { port: v.port, name: v.name }))}</span><span class="why">${esc(EXT.serviceGrantStepWhy)}</span></div>${have ? `<span class="m">${EXT.serviceGrantedAlready}</span>` : `<button class="btn sm" data-act="svc-preset" data-port="${v.port}" data-id="${esc(v.id)}" data-mut>${esc(fill(EXT.serviceGrantStep, { computer: cid, port: v.port }))}…</button>`}</div>`;
+  }).join('') : '';
+  return `<div class="sec"><div class="sh">${EXT.title} <span class="n">${mine.length}</span><span class="grow"></span><button class="btn ghost sm" data-act="ext-open" style="letter-spacing:0;text-transform:none" title="${esc(EXT.openWhy)}">${EXT.openAll}</button></div><div class="hl">${rows}${preRows}</div></div>`;
 }
 
 // The Extensions panel: the list on the left, the one picked on the right with every grant, what
@@ -4664,6 +4847,8 @@ function syncHarness() {
   $('#hz-ext').hidden = S.sc !== 9;
   $('#hz-imp').hidden = S.sc !== 10;
   $$('#hz [data-iv]').forEach(b => b.setAttribute('aria-pressed', !!S.imp && S.imp.v === b.dataset.iv));
+  $('#hz-svc').hidden = S.sc !== 10;
+  $$('#hz [data-svs]').forEach(b => b.setAttribute('aria-pressed', b.dataset.svs === S.svcState));
   $$('#hz [data-xv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.xv === 'refused' ? !!(S.ext.imp && S.ext.imp.state === 'refused') : S.ext.view === b.dataset.xv));
   $$('#hz [data-edge]').forEach(b => b.setAttribute('aria-pressed', !!S.edge[b.dataset.edge]));
   $('#hz [data-tel="tamper"]').setAttribute('aria-pressed', S.tamper);
@@ -4682,6 +4867,17 @@ function edgeChanged(k) {
     S.edge.unknownCid = S.edge.unknown && c ? cid : null;
   }
 }
+// A state of the services fixture: the grants, the calls the boundary recorded and the lines it holds.
+function svcState(id) {
+  const f = SCENARIO('services-on-this-mac'), st = f.states.find(x => x.id === id), c = comp(f.computer), w = ws(f.computer);
+  if (!st || !c) return;
+  c.svc = { grants: st.services.map(g => ({ ...g, rules: g.rules.map(r => ({ ...r })) })), pending: [], epoch: 20 };
+  for (const k of Object.keys(S.busy)) if (k.startsWith('svc')) delete S.busy[k];
+  for (const p of st.revoking || []) { S.busy['svcrev:' + f.computer + ':' + p] = true; }
+  c.ask.lines = (st.lines || []).map(l => ({ ...l })); c.ask.rev += 1;
+  w.svcOpen = st.warning || st.id === 'one' ? st.services[0].port : null; w.svcMenu = null; w.svcDraft = null; w.svcAllConfirm = null; w.err = {};
+  S.svcState = id;
+}
 function setScenario(n) {
   S.sc = n; S.W = buildWorld(n); S.ws = {}; S.busy = {}; S.ovDock = null;
   S.ov = { cross: null, hsel: null, hcol: false, hH: null, tags: [], q: '', shiftA: null, conf: null, msg: null, stepIdx: -1 };
@@ -4698,6 +4894,7 @@ function setScenario(n) {
     const d = netData('fix-auth'); const i = d.findIndex(e => e.host.startsWith('api.anthropic.com')); w.sel.network = Math.max(0, i); w.lit = 'api.anthropic.com';
   }
   if (n === 6) { S.view = 'computer'; S.cid = 'fix-auth'; }
+  if (n === 10) { const cid = SCENARIO('services-on-this-mac').computer; S.view = 'computer'; S.cid = cid; ws(cid).dock = 'boundary'; ws(cid).lens = 'record'; svcState(new URLSearchParams(location.search).get('svs') || 'one'); }
   if (n === 8) { const cid = SCENARIO('asks-unlisted').computer; S.view = 'computer'; S.cid = cid; ws(cid).dock = 'boundary'; }
   if (n === 9) {
     const f = SCENARIO('extensions-and-presets'), cid = f.computer, w = ws(cid);
@@ -4773,6 +4970,7 @@ function initHarness() {
     if (b.dataset.tel === 'tamper') { S.tamper = !S.tamper; syncHarness(); }
     if (b.dataset.xv) { extHarness(b.dataset.xv); syncHarness(); }
     if (b.dataset.iv) { impHarness(b.dataset.iv); syncHarness(); }
+    if (b.dataset.svs) { svcState(b.dataset.svs); syncHarness(); renderAll(); }
   });
   $('#hz-size').addEventListener('change', e => { S.size = e.target.value; applySize(); onWinResize(); });
   window.addEventListener('resize', () => { if (S.size !== 'fit') applySize(); });

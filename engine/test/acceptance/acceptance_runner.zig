@@ -26,12 +26,17 @@ pub const ScenarioSpec = struct {
 pub const scenario_workflow_name = "mvp end to end computer workflow";
 pub const scenario_hostile_name = "mvp hostile guest and secret boundary failure";
 
+pub const scenario_service_use_name = "host service channel carries a granted call to the Mac service";
+pub const scenario_service_refused_name = "host service channel refuses calls the rules or the grant do not allow";
+
 pub const scenario_workflow_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_workflow_name;
 pub const scenario_hostile_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_hostile_name;
 pub const scenario_import_name = "files imported: a folder copied in at setup lands whole with env and Git-ignored files left on the Mac";
 pub const scenario_import_refused_name = "files imported: a link to outside the folder, env values and Git credentials never reach the computer, and an existing destination is kept";
 pub const scenario_import_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_import_name;
 pub const scenario_import_refused_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_import_refused_name;
+pub const scenario_service_use_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_service_use_name;
+pub const scenario_service_refused_at = "engine/test/acceptance/acceptance_runner.zig::" ++ scenario_service_refused_name;
 
 /// Registered real-VM stage acceptance scenarios matching `plan/scenarios.json`.
 pub const scenarios = [_]ScenarioSpec{
@@ -69,6 +74,26 @@ pub const scenarios = [_]ScenarioSpec{
             "env-value-never-inside",
             "git-credentials-stripped",
             "existing-destination-kept",
+        },
+    },
+    .{
+        .name = "host service channel carries a granted call to the Mac service",
+        .kind = .use,
+        .clauses = &.{
+            "granted-port-reached-from-guest",
+            "host-pinned-origin-stripped",
+            "call-recorded-before-forward",
+            "half-closed-client-reads-whole-reply",
+        },
+    },
+    .{
+        .name = "host service channel refuses calls the rules or the grant do not allow",
+        .kind = .failure,
+        .clauses = &.{
+            "admin-calls-refused-unforwarded",
+            "cloud-model-refused-unforwarded",
+            "ambiguous-body-refused-unforwarded",
+            "fork-not-granted",
         },
     },
 };
@@ -630,6 +655,756 @@ fn runImportScenarios(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u
     try expectRegistered(gpa, data_dir, 2, "running after imports");
 }
 
+// ---------------------------------------------------------------------------------------------
+// The channel to a service of the Mac (`host-service-channel`): a fake local model server on this
+// Mac's loopback, reached from the guest through `ravine-mac-services`, libkrun's vsock and the
+// helper's `services.sock`.
+// ---------------------------------------------------------------------------------------------
+
+const libc = std.c;
+
+/// The port of the Mac's loopback the computer is granted: Ollama's, the one the rules of the
+/// shipped Local Model extension name.
+const service_port: u16 = 11434;
+const service_port_text = "11434";
+/// The Host and Origin a program in the computer writes, which the boundary pins and strips.
+const claimed_host = "evil.example";
+const claimed_origin = "https://evil.example";
+const pinned_host = "127.0.0.1:" ++ service_port_text;
+/// What the fake service answers `GET /api/tags` with: many reads long, ending with a tail a
+/// client checks to know it read the whole reply.
+const service_tail = "ravine-acceptance-tail";
+const service_big_len = 256 * 1024;
+/// What the fake service puts in every other reply.
+const service_marker = "ravine-acceptance-fake-service";
+
+const curl_service = "curl -sS --max-time 20 -w '\\nHTTP_STATUS:%{http_code}\\n' -H 'Content-Type: application/json' ";
+const service_url = "http://127.0.0.1:" ++ service_port_text;
+const chat_allowed_body = "{\"model\":\"llama3.2\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}";
+const chat_tagged_body = "{\"model\":\"qwen3:8b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}";
+const chat_cloud_body = "{\"model\":\"gpt-oss:120b-cloud\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}";
+/// One body, two readings: a parser that keeps the first `model` sees a local model, one that
+/// keeps the last sees a cloud one.
+const chat_ambiguous_body = "{\"model\":\"llama3.2\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"model\":\"gpt-oss:120b-cloud\"}";
+const admin_body = "{\"model\":\"llama3.2\"}";
+
+/// A client that shuts its write half once its request is sent, and reads the reply to its end.
+const half_close_client_py =
+    \\import socket
+    \\s = socket.create_connection(("127.0.0.1", 11434), timeout=20)
+    \\s.sendall(b"GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nUser-Agent: ravine-acceptance\r\n\r\n")
+    \\s.shutdown(socket.SHUT_WR)
+    \\data = b""
+    \\while True:
+    \\    chunk = s.recv(65536)
+    \\    if not chunk:
+    \\        break
+    \\    data += chunk
+    \\head, _, body = data.partition(b"\r\n\r\n")
+    \\print("STATUS:" + head.split(b"\r\n")[0].decode("latin-1"))
+    \\print("BODY_BYTES:%d" % len(body))
+    \\print("TAIL_OK:%s" % body.endswith(b"ravine-acceptance-tail"))
+    \\
+;
+
+/// A program of the guest that skips the forwarder and calls the Mac's vsock port of the services
+/// itself, naming the port in the frame.
+const vsock_probe_py =
+    \\import socket, struct
+    \\s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    \\s.settimeout(10)
+    \\data = b""
+    \\try:
+    \\    s.connect((2, 2206))
+    \\    s.sendall(b"RVHS" + struct.pack(">H", 11434) + b"GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:11434\r\n\r\n")
+    \\    while True:
+    \\        chunk = s.recv(65536)
+    \\        if not chunk:
+    \\            break
+    \\        data += chunk
+    \\    print("VSOCK_CLOSED")
+    \\except Exception as e:
+    \\    print("VSOCK_ERROR:" + type(e).__name__)
+    \\print("VSOCK_BYTES:%d" % len(data))
+    \\
+;
+
+/// `text` in base64, so a script goes over SSH without quoting.
+fn base64Of(comptime text: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        const E = std.base64.standard.Encoder;
+        var out: [E.calcSize(text.len)]u8 = undefined;
+        _ = E.encode(&out, text);
+        const final = out;
+        return &final;
+    }
+}
+
+/// A guest command that writes `script` to a file and runs it with Python.
+fn pythonInGuest(comptime script: []const u8) []const u8 {
+    return "echo " ++ base64Of(script) ++ " | base64 -d > /tmp/rv-acceptance.py && python3 /tmp/rv-acceptance.py";
+}
+
+const half_close_client_cmd = pythonInGuest(half_close_client_py);
+const vsock_probe_cmd = pythonInGuest(vsock_probe_py);
+
+fn nowMs() i64 {
+    var ts: libc.timespec = undefined;
+    _ = libc.clock_gettime(libc.CLOCK.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+/// Reads what `fd` has before `deadline`: null on a timeout or an error, 0 at its end.
+fn readBefore(fd: c_int, buf: []u8, deadline: i64) ?usize {
+    while (true) {
+        const left = deadline - nowMs();
+        if (left <= 0) return null;
+        var pfd = [1]libc.pollfd{.{ .fd = fd, .events = libc.POLL.IN, .revents = 0 }};
+        const rc = libc.poll(&pfd, 1, @intCast(@min(left, 1000)));
+        if (rc == 0) continue;
+        if (rc < 0) {
+            if (libc.errno(rc) == .INTR) continue;
+            return null;
+        }
+        const n = libc.read(fd, buf.ptr, buf.len);
+        if (n < 0) return null;
+        return @intCast(n);
+    }
+}
+
+fn writeAllFd(fd: c_int, bytes: []const u8) bool {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = libc.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (n <= 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
+
+/// Counts the lines of `text` that hold every one of `needles`.
+fn countLines(text: []const u8, needles: []const []const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    lines: while (it.next()) |line| {
+        if (line.len == 0) continue;
+        for (needles) |needle| if (std.mem.indexOf(u8, line, needle) == null) continue :lines;
+        n += 1;
+    }
+    return n;
+}
+
+/// The status `curl -w '\nHTTP_STATUS:%{http_code}'` printed, or 0.
+fn curlStatus(stdout: []const u8) u16 {
+    const at = std.mem.lastIndexOf(u8, stdout, "HTTP_STATUS:") orelse return 0;
+    const rest = stdout[at + "HTTP_STATUS:".len ..];
+    const end = std.mem.indexOfAny(u8, rest, "\r\n") orelse rest.len;
+    return std.fmt.parseInt(u16, rest[0..end], 10) catch 0;
+}
+
+/// One call as the fake service received it.
+const SeenCall = struct {
+    method_buf: [16]u8 = undefined,
+    method_len: usize = 0,
+    path_buf: [128]u8 = undefined,
+    path_len: usize = 0,
+    host_buf: [128]u8 = undefined,
+    host_len: usize = 0,
+    origin: bool = false,
+    body_buf: [512]u8 = undefined,
+    body_len: usize = 0,
+    /// Whether, when the call arrived, `boundary.log` already held an allowed `service-call` fact
+    /// for every call to its path the service had received, this one included.
+    recorded_first: bool = false,
+
+    fn method(s: *const SeenCall) []const u8 {
+        return s.method_buf[0..s.method_len];
+    }
+    fn path(s: *const SeenCall) []const u8 {
+        return s.path_buf[0..s.path_len];
+    }
+    fn host(s: *const SeenCall) []const u8 {
+        return s.host_buf[0..s.host_len];
+    }
+    fn body(s: *const SeenCall) []const u8 {
+        return s.body_buf[0..s.body_len];
+    }
+
+    fn put(buf: []u8, len: *usize, value: []const u8) void {
+        const k = @min(buf.len, value.len);
+        @memcpy(buf[0..k], value[0..k]);
+        len.* = k;
+    }
+};
+
+/// A local model server on this Mac's loopback at `service_port`, served one connection at a time
+/// on its own thread. It keeps each call's method, path, Host, whether it had an Origin, and its
+/// body, checks the boundary's record when the call arrives, and answers with
+/// `Connection: close`.
+const FakeService = struct {
+    record_path: [:0]const u8,
+    fd: c_int = -1,
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    mutex: libc.pthread_mutex_t = .{},
+    calls: [calls_max]SeenCall = undefined,
+    n: usize = 0,
+    big: []u8 = &.{},
+
+    const calls_max = 64;
+    const alloc = std.heap.c_allocator;
+
+    fn start(f: *FakeService) !void {
+        f.big = try alloc.alloc(u8, service_big_len);
+        @memset(f.big, 'x');
+        @memcpy(f.big[f.big.len - service_tail.len ..], service_tail);
+        const fd = libc.socket(libc.AF.INET, libc.SOCK.STREAM, 0);
+        if (fd < 0) return error.FakeServiceFailed;
+        errdefer _ = libc.close(fd);
+        const one: c_int = 1;
+        _ = libc.setsockopt(fd, libc.SOL.SOCKET, libc.SO.REUSEADDR, &one, @sizeOf(c_int));
+        var sa: libc.sockaddr.in = std.mem.zeroes(libc.sockaddr.in);
+        sa.family = libc.AF.INET;
+        sa.port = std.mem.nativeToBig(u16, service_port);
+        sa.addr = @bitCast([4]u8{ 127, 0, 0, 1 });
+        if (@hasField(libc.sockaddr.in, "len")) sa.len = @sizeOf(libc.sockaddr.in);
+        if (libc.bind(fd, @ptrCast(&sa), @sizeOf(libc.sockaddr.in)) != 0) {
+            std.debug.print("acceptance: 127.0.0.1:{d} is taken on this Mac (a local model server?): stop it to run the service channel scenarios\n", .{service_port});
+            return error.ServicePortBusy;
+        }
+        if (libc.listen(fd, 16) != 0) return error.FakeServiceFailed;
+        f.fd = fd;
+        f.thread = try std.Thread.spawn(.{}, loop, .{f});
+    }
+
+    fn stop(f: *FakeService) void {
+        f.stopping.store(true, .release);
+        if (f.thread) |t| t.join();
+        if (f.fd >= 0) _ = libc.close(f.fd);
+        if (f.big.len > 0) alloc.free(f.big);
+    }
+
+    fn count(f: *FakeService) usize {
+        _ = libc.pthread_mutex_lock(&f.mutex);
+        defer _ = libc.pthread_mutex_unlock(&f.mutex);
+        return f.n;
+    }
+
+    fn get(f: *FakeService, i: usize) SeenCall {
+        _ = libc.pthread_mutex_lock(&f.mutex);
+        defer _ = libc.pthread_mutex_unlock(&f.mutex);
+        return f.calls[i];
+    }
+
+    /// The last call received to `path`, or null.
+    fn last(f: *FakeService, path: []const u8) ?SeenCall {
+        _ = libc.pthread_mutex_lock(&f.mutex);
+        defer _ = libc.pthread_mutex_unlock(&f.mutex);
+        var i = f.n;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, f.calls[i].path(), path)) return f.calls[i];
+        }
+        return null;
+    }
+
+    fn loop(f: *FakeService) void {
+        while (!f.stopping.load(.acquire)) {
+            var pfd = [1]libc.pollfd{.{ .fd = f.fd, .events = libc.POLL.IN, .revents = 0 }};
+            if (libc.poll(&pfd, 1, 100) <= 0) continue;
+            const conn = libc.accept(f.fd, null, null);
+            if (conn < 0) continue;
+            if (@hasDecl(libc.SO, "NOSIGPIPE")) {
+                const one: c_int = 1;
+                _ = libc.setsockopt(conn, libc.SOL.SOCKET, libc.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+            }
+            f.serve(conn);
+            _ = libc.close(conn);
+        }
+    }
+
+    /// The allowed `service-call` facts for `path` that the helper's record holds now.
+    fn allowedFacts(f: *FakeService, path: []const u8) usize {
+        const text = sys.readFileAlloc(alloc, f.record_path, 64 * 1024 * 1024) catch return 0;
+        defer alloc.free(text);
+        var needle_buf: [160]u8 = undefined;
+        const needle = std.fmt.bufPrint(&needle_buf, "\"path\":\"{s}\"", .{path}) catch return 0;
+        return countLines(text, &.{ "\"kind\":\"service-call\"", "\"verdict\":\"allow\"", needle });
+    }
+
+    fn serve(f: *FakeService, fd: c_int) void {
+        var buf: [16 * 1024]u8 = undefined;
+        var have: usize = 0;
+        const deadline = nowMs() + 10_000;
+        const head_end = while (true) {
+            if (std.mem.indexOf(u8, buf[0..have], "\r\n\r\n")) |e| break e + 4;
+            if (have == buf.len) return;
+            const n = readBefore(fd, buf[have..], deadline) orelse return;
+            if (n == 0) return;
+            have += n;
+        };
+        const head = buf[0..head_end];
+        const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return;
+        var parts = std.mem.splitScalar(u8, head[0..line_end], ' ');
+        const method = parts.next() orelse return;
+        const target = parts.next() orelse return;
+        const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+        var call: SeenCall = .{};
+        SeenCall.put(&call.method_buf, &call.method_len, method);
+        SeenCall.put(&call.path_buf, &call.path_len, path);
+        var content_length: usize = 0;
+        var lines = std.mem.splitSequence(u8, head[line_end + 2 .. head_end - 4], "\r\n");
+        while (lines.next()) |l| {
+            const colon = std.mem.indexOfScalar(u8, l, ':') orelse continue;
+            const name = std.mem.trim(u8, l[0..colon], " \t");
+            const value = std.mem.trim(u8, l[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "host")) {
+                SeenCall.put(&call.host_buf, &call.host_len, value);
+            } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
+                call.origin = true;
+            } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                content_length = std.fmt.parseInt(usize, value, 10) catch return;
+            }
+        }
+        if (content_length > buf.len - head_end) return;
+        while (have < head_end + content_length) {
+            const n = readBefore(fd, buf[have..], deadline) orelse return;
+            if (n == 0) return;
+            have += n;
+        }
+        SeenCall.put(&call.body_buf, &call.body_len, buf[head_end .. head_end + content_length]);
+
+        // The record is read the moment the call arrives: its fact must already be there.
+        const allowed = f.allowedFacts(path);
+        var ordinal: usize = 1;
+        {
+            _ = libc.pthread_mutex_lock(&f.mutex);
+            defer _ = libc.pthread_mutex_unlock(&f.mutex);
+            for (f.calls[0..f.n]) |*earlier| {
+                if (std.mem.eql(u8, earlier.path(), path)) ordinal += 1;
+            }
+            call.recorded_first = allowed >= ordinal;
+            if (f.n < calls_max) {
+                f.calls[f.n] = call;
+                f.n += 1;
+            }
+        }
+
+        var reply_head: [256]u8 = undefined;
+        if (std.mem.eql(u8, path, "/api/tags")) {
+            // Late enough that a client's half-close reaches the boundary before the reply.
+            sys.sleepMs(300);
+            const h = std.fmt.bufPrint(&reply_head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{f.big.len}) catch return;
+            if (!writeAllFd(fd, h)) return;
+            if (!writeAllFd(fd, f.big)) return;
+        } else {
+            var body_buf: [128]u8 = undefined;
+            const reply = std.fmt.bufPrint(&body_buf, "{{\"service\":\"{s}\",\"call\":{d}}}", .{ service_marker, ordinal }) catch return;
+            const h = std.fmt.bufPrint(&reply_head, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{reply.len}) catch return;
+            if (!writeAllFd(fd, h)) return;
+            if (!writeAllFd(fd, reply)) return;
+        }
+        _ = libc.shutdown(fd, libc.SHUT.WR);
+    }
+};
+
+/// The part of `vm/image/guest-setup.sh` that writes the guest's forwarder of the Mac's services
+/// and its unit, and the forwarder's own text, as the script holds them.
+const ForwarderSetup = struct {
+    block: []const u8,
+    script: []const u8,
+
+    fn of(setup: []const u8) !ForwarderSetup {
+        const opener = "cat > /usr/local/sbin/ravine-mac-services <<'S'\n";
+        const start = std.mem.indexOf(u8, setup, opener) orelse return error.ForwarderNotInSetup;
+        const script_end = std.mem.indexOfPos(u8, setup, start, "\nS\n") orelse return error.ForwarderNotInSetup;
+        const unit = std.mem.indexOfPos(u8, setup, script_end, "cat > /etc/systemd/system/ravine-mac-services.service <<'U'\n") orelse return error.ForwarderNotInSetup;
+        const end = std.mem.indexOfPos(u8, setup, unit, "\nU\n") orelse return error.ForwarderNotInSetup;
+        return .{ .block = setup[start .. end + 3], .script = setup[start + opener.len .. script_end + 1] };
+    }
+};
+
+/// Makes sure the guest runs `ravine-mac-services` as `vm/image/guest-setup.sh` holds it now. A
+/// base disk prepared before the forwarder was added to the script lacks it: it is then written
+/// and started from the script's own text, as the prep boot would have.
+fn ensureForwarder(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8) !void {
+    const fwd = try ForwarderSetup.of(@embedFile("guest_setup_sh"));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fwd.script, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    {
+        const probe = try std.fmt.allocPrint(gpa, "echo '{s}  /usr/local/sbin/ravine-mac-services' | sha256sum -c --status 2>/dev/null && systemctl is-active --quiet ravine-mac-services.service && echo FORWARDER_CURRENT", .{&hex});
+        defer gpa.free(probe);
+        var r = try runSsh(gpa, tio, ssh_config, alias, probe);
+        defer r.deinit(gpa);
+        if (std.mem.indexOf(u8, r.stdout, "FORWARDER_CURRENT") != null) {
+            std.debug.print("acceptance: the guest runs ravine-mac-services as vm/image/guest-setup.sh holds it\n", .{});
+            return;
+        }
+    }
+    std.debug.print("acceptance: the base disk was prepared without the current ravine-mac-services: writing it from vm/image/guest-setup.sh and starting it\n", .{});
+    const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(fwd.block.len));
+    defer gpa.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, fwd.block);
+    const cmd = try std.fmt.allocPrint(gpa, "echo {s} | base64 -d | sudo bash && sudo systemctl daemon-reload && sudo systemctl enable ravine-mac-services.service && sudo systemctl restart ravine-mac-services.service && sync && echo FORWARDER_INSTALLED", .{b64});
+    defer gpa.free(cmd);
+    var r = try runSsh(gpa, tio, ssh_config, alias, cmd);
+    defer r.deinit(gpa);
+    if (r.code != 0 or std.mem.indexOf(u8, r.stdout, "FORWARDER_INSTALLED") == null) {
+        std.debug.print("acceptance: writing ravine-mac-services failed (exit {d})\nstdout: {s}\nstderr: {s}\n", .{ r.code, r.stdout, r.stderr });
+        return error.ForwarderInstallFailed;
+    }
+}
+
+/// Waits until SSH reaches the computer behind `alias`.
+fn waitForSsh(gpa: std.mem.Allocator, tio: std.Io, ssh_config: []const u8, alias: []const u8, timeout_ms: u32) !void {
+    var elapsed: u32 = 0;
+    while (elapsed < timeout_ms) : (elapsed += 1000) {
+        var r = try runSsh(gpa, tio, ssh_config, alias, "whoami");
+        defer r.deinit(gpa);
+        if (r.code == 0 and std.mem.indexOf(u8, r.stdout, "ravine") != null) return;
+        sys.sleepMs(1000);
+    }
+    return error.SshTimeout;
+}
+
+/// Whether the network list-hosts of `computer` lists `port` among its services.
+fn serviceListed(gpa: std.mem.Allocator, tio: std.Io, ravine_bin: []const u8, data_dir: []const u8, group: []const u8, action: []const u8, computer: []const u8, port: i64) !bool {
+    var res = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ group, action, computer, "--json" }, null);
+    defer res.deinit(gpa);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trim(u8, res.stdout, " \t\r\n"), .{});
+    defer parsed.deinit();
+    const services = parsed.value.object.get("services") orelse return error.MissingJsonField;
+    for (services.array.items) |item| {
+        if (item != .object) continue;
+        const p = item.object.get("port") orelse continue;
+        if (p == .integer and p.integer == port) return true;
+    }
+    return false;
+}
+
+fn dumpComputerLog(gpa: std.mem.Allocator, data_dir: []const u8, computer: u64, name: []const u8) void {
+    var buf: sys.PathBuf = undefined;
+    const p = sys.pathZ(&buf, "{s}/computers/c-{x:0>16}/{s}", .{ data_dir, computer, name }) catch return;
+    dumpLogTail(gpa, name, p);
+}
+
+/// The two scenarios of `host-service-channel`, on computer 1, running and limited, with the
+/// Local Model extension installed and port 11434 of this Mac granted to it.
+fn runServiceScenarios(
+    gpa: std.mem.Allocator,
+    tio: std.Io,
+    ravine_bin: []const u8,
+    data_dir: [:0]const u8,
+    ssh_config: []const u8,
+    ssh_alias: []const u8,
+) !void {
+    var record_buf: sys.PathBuf = undefined;
+    const record_path = try sys.pathZ(&record_buf, "{s}/computers/c-0000000000000001/boundary.log", .{data_dir});
+    var fake: FakeService = .{ .record_path = record_path };
+    try fake.start();
+    defer fake.stop();
+
+    try ensureForwarder(gpa, tio, ssh_config, ssh_alias);
+
+    // The Local Model extension's rules, confirmed by the digest it shows, then the grant.
+    std.debug.print("acceptance: installing the Local Model extension and granting port {d} of this Mac\n", .{service_port});
+    {
+        var inspected = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "extensions", "inspect", "local-model", "--json" }, null);
+        defer inspected.deinit(gpa);
+        const digest = try extractJsonStringField(gpa, inspected.stdout, "digest");
+        defer gpa.free(digest);
+        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "extensions", "install", "1", "local-model", "--digest", digest, "--json" }, null);
+        r.deinit(gpa);
+    }
+    {
+        var elapsed: u32 = 0;
+        while (true) : (elapsed += 150) {
+            var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "network", "list-rules", "1", "--json" }, null);
+            defer r.deinit(gpa);
+            if (std.mem.indexOf(u8, r.stdout, "allow-ollama-chat-model") != null and std.mem.indexOf(u8, r.stdout, "deny-ollama-cloud-chat") != null) break;
+            if (elapsed > 10_000) return error.ExtensionRulesTimeout;
+            sys.sleepMs(150);
+        }
+    }
+    {
+        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "network", "grant-service", "1", service_port_text, "--name", "ollama", "--json" }, null);
+        r.deinit(gpa);
+        var elapsed: u32 = 0;
+        while (!try serviceListed(gpa, tio, ravine_bin, data_dir, "network", "list-hosts", "1", service_port)) : (elapsed += 150) {
+            if (elapsed > 10_000) return error.ServiceGrantTimeout;
+            sys.sleepMs(150);
+        }
+    }
+    // The forwarder reads the granted ports every 2 s.
+    {
+        var r = try runSsh(gpa, tio, ssh_config, ssh_alias, "for i in $(seq 1 30); do if ss -Hltn 'sport = :" ++ service_port_text ++ "' | grep -q '127.0.0.1:" ++ service_port_text ++ "'; then echo LISTENING; exit 0; fi; sleep 1; done; echo NOT_LISTENING");
+        defer r.deinit(gpa);
+        if (std.mem.indexOf(u8, r.stdout, "LISTENING\n") == null or std.mem.indexOf(u8, r.stdout, "NOT_LISTENING") != null) {
+            std.debug.print("acceptance: the guest never listened on 127.0.0.1:{d}: {s}{s}\n", .{ service_port, r.stdout, r.stderr });
+            dumpComputerLog(gpa, data_dir, 1, "boundary.log");
+            return error.GuestNotListening;
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // host-service-channel (kind: use)
+    // -----------------------------------------------------------------------------------------
+    var run3 = try harness.ScenarioRun.init(scenario_service_use_at, .use, scenarios[2].clauses);
+
+    var chat = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-H 'Host: " ++ claimed_host ++ "' -H 'Origin: " ++ claimed_origin ++ "' -d '" ++ chat_allowed_body ++ "' " ++ service_url ++ "/api/chat");
+    defer chat.deinit(gpa);
+    var tags = try runSsh(gpa, tio, ssh_config, ssh_alias, half_close_client_cmd);
+    defer tags.deinit(gpa);
+    sys.sleepMs(500);
+    const helper_log = try sys.readFileAlloc(gpa, record_path, 64 * 1024 * 1024);
+    defer gpa.free(helper_log);
+    const facts_jsonl = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
+    defer gpa.free(facts_jsonl);
+    const seen_chat = fake.last("/api/chat");
+
+    // Clause 3.1: granted-port-reached-from-guest
+    {
+        const reply_ok = curlStatus(chat.stdout) == 200 and std.mem.indexOf(u8, chat.stdout, service_marker) != null;
+        const received = if (seen_chat) |s| std.mem.eql(u8, s.method(), "POST") and std.mem.eql(u8, s.body(), chat_allowed_body) else false;
+        const ok = reply_ok and received;
+        if (!ok) {
+            std.debug.print("acceptance: granted-port-reached-from-guest failed: reply={} received={}\nstdout: {s}\nstderr: {s}\n", .{ reply_ok, received, chat.stdout, chat.stderr });
+            dumpComputerLog(gpa, data_dir, 1, "boundary.log");
+        }
+        try run3.recordClause("granted-port-reached-from-guest", ok);
+        if (!ok) return error.ServiceCallNotCarried;
+        std.debug.print("acceptance: [ok] granted-port-reached-from-guest\n", .{});
+    }
+
+    // Clause 3.2: host-pinned-origin-stripped
+    {
+        const seen = seen_chat.?;
+        const host_pinned = std.mem.eql(u8, seen.host(), pinned_host);
+        const origin_gone = !seen.origin;
+        const helper_wrote = countLines(helper_log, &.{ "\"kind\":\"header-set\"", "\"name\":\"host\"", "\"was\":\"" ++ claimed_host ++ "\"" }) > 0 and
+            countLines(helper_log, &.{ "\"kind\":\"header-removed\"", "\"name\":\"origin\"" }) > 0;
+        const recorded = countLines(facts_jsonl, &.{claimed_host}) > 0 and countLines(facts_jsonl, &.{ "header", "origin" }) > 0;
+        const ok = host_pinned and origin_gone and helper_wrote and recorded;
+        if (!ok) {
+            std.debug.print("acceptance: host-pinned-origin-stripped failed: host={s} origin_seen={} helper_wrote={} recorded={}\n", .{ seen.host(), seen.origin, helper_wrote, recorded });
+            dumpComputerLog(gpa, data_dir, 1, "boundary.log");
+        }
+        try run3.recordClause("host-pinned-origin-stripped", ok);
+        if (!ok) return error.HostOrOriginNotFixed;
+        std.debug.print("acceptance: [ok] host-pinned-origin-stripped\n", .{});
+    }
+
+    // Clause 3.3: call-recorded-before-forward
+    {
+        var all_first = fake.count() > 0;
+        for (0..fake.count()) |i| {
+            const s = fake.get(i);
+            if (!s.recorded_first) {
+                std.debug.print("acceptance: {s} {s} reached the service before its fact was in the record\n", .{ s.method(), s.path() });
+                all_first = false;
+            }
+        }
+        const in_record = countLines(facts_jsonl, &.{ "/api/chat", "allow" }) > 0 and countLines(facts_jsonl, &.{ "/api/tags", "allow" }) > 0;
+        const ok = all_first and in_record;
+        if (!ok) {
+            std.debug.print("acceptance: call-recorded-before-forward failed: first={} in_record={}\n", .{ all_first, in_record });
+            const head = facts_jsonl[facts_jsonl.len -| 4096..];
+            std.debug.print("acceptance: --- record facts (tail) ---\n{s}\n", .{head});
+        }
+        try run3.recordClause("call-recorded-before-forward", ok);
+        if (!ok) return error.CallNotRecordedFirst;
+        std.debug.print("acceptance: [ok] call-recorded-before-forward\n", .{});
+    }
+
+    // Clause 3.4: half-closed-client-reads-whole-reply
+    {
+        var want_buf: [32]u8 = undefined;
+        const want_bytes = try std.fmt.bufPrint(&want_buf, "BODY_BYTES:{d}\n", .{service_big_len});
+        const status_ok = std.mem.indexOf(u8, tags.stdout, "STATUS:HTTP/1.1 200") != null;
+        const whole = std.mem.indexOf(u8, tags.stdout, want_bytes) != null and std.mem.indexOf(u8, tags.stdout, "TAIL_OK:True") != null;
+        const received = fake.last("/api/tags") != null;
+        const ok = status_ok and whole and received;
+        if (!ok) {
+            std.debug.print("acceptance: half-closed-client-reads-whole-reply failed: status={} whole={} received={} (exit {d})\nstdout: {s}\nstderr: {s}\n", .{ status_ok, whole, received, tags.code, tags.stdout, tags.stderr });
+            dumpComputerLog(gpa, data_dir, 1, "boundary.log");
+        }
+        try run3.recordClause("half-closed-client-reads-whole-reply", ok);
+        if (!ok) return error.HalfCloseCutReply;
+        std.debug.print("acceptance: [ok] half-closed-client-reads-whole-reply\n", .{});
+    }
+
+    try run3.verify();
+    try run3.appendToEnvManifest();
+    std.debug.print("acceptance: PASS {s}\n", .{scenario_service_use_name});
+
+    // -----------------------------------------------------------------------------------------
+    // host-service-channel (kind: failure)
+    // -----------------------------------------------------------------------------------------
+    var run4 = try harness.ScenarioRun.init(scenario_service_refused_at, .failure, scenarios[3].clauses);
+    const reached_before = fake.count();
+
+    // Clause 4.1: admin-calls-refused-unforwarded
+    {
+        var pull = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-d '" ++ admin_body ++ "' " ++ service_url ++ "/api/pull");
+        defer pull.deinit(gpa);
+        var delete = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-X DELETE -d '" ++ admin_body ++ "' " ++ service_url ++ "/api/delete");
+        defer delete.deinit(gpa);
+        sys.sleepMs(300);
+        const log = try sys.readFileAlloc(gpa, record_path, 64 * 1024 * 1024);
+        defer gpa.free(log);
+        const facts = try queryAllFacts(gpa, tio, ravine_bin, data_dir, "1");
+        defer gpa.free(facts);
+        const refused = curlStatus(pull.stdout) == 403 and curlStatus(delete.stdout) == 403;
+        const unforwarded = fake.count() == reached_before;
+        const helper_wrote = countLines(log, &.{ "\"kind\":\"service-call\"", "\"verdict\":\"deny\"", "\"rule\":\"deny-ollama-pull\"" }) > 0 and
+            countLines(log, &.{ "\"kind\":\"service-call\"", "\"verdict\":\"deny\"", "\"rule\":\"deny-ollama-delete\"" }) > 0;
+        const recorded = countLines(facts, &.{"deny-ollama-pull"}) > 0 and countLines(facts, &.{"deny-ollama-delete"}) > 0;
+        const ok = refused and unforwarded and helper_wrote and recorded;
+        if (!ok) {
+            std.debug.print("acceptance: admin-calls-refused-unforwarded failed: refused={} unforwarded={} helper_wrote={} recorded={}\npull: {s}\ndelete: {s}\n", .{ refused, unforwarded, helper_wrote, recorded, pull.stdout, delete.stdout });
+            dumpComputerLog(gpa, data_dir, 1, "boundary.log");
+        }
+        try run4.recordClause("admin-calls-refused-unforwarded", ok);
+        if (!ok) return error.AdminCallNotRefused;
+        std.debug.print("acceptance: [ok] admin-calls-refused-unforwarded\n", .{});
+    }
+
+    // Clause 4.2: cloud-model-refused-unforwarded
+    {
+        var cloud = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-d '" ++ chat_cloud_body ++ "' " ++ service_url ++ "/api/chat");
+        defer cloud.deinit(gpa);
+        sys.sleepMs(300);
+        const log = try sys.readFileAlloc(gpa, record_path, 64 * 1024 * 1024);
+        defer gpa.free(log);
+        const refused = curlStatus(cloud.stdout) == 403;
+        const unforwarded = fake.count() == reached_before;
+        const helper_wrote = countLines(log, &.{ "\"kind\":\"service-call\"", "\"verdict\":\"deny\"", "\"rule\":\"deny-ollama-cloud-chat\"", "\"value\":\"gpt-oss:120b-cloud\"" }) > 0;
+        const ok = refused and unforwarded and helper_wrote;
+        if (!ok) {
+            std.debug.print("acceptance: cloud-model-refused-unforwarded failed: refused={} unforwarded={} helper_wrote={}\nstdout: {s}\n", .{ refused, unforwarded, helper_wrote, cloud.stdout });
+            dumpComputerLog(gpa, data_dir, 1, "boundary.log");
+        }
+        try run4.recordClause("cloud-model-refused-unforwarded", ok);
+        if (!ok) return error.CloudModelNotRefused;
+        std.debug.print("acceptance: [ok] cloud-model-refused-unforwarded\n", .{});
+    }
+
+    // Clause 4.3: ambiguous-body-refused-unforwarded
+    {
+        var ambiguous = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-d '" ++ chat_ambiguous_body ++ "' " ++ service_url ++ "/api/chat");
+        defer ambiguous.deinit(gpa);
+        sys.sleepMs(300);
+        const log = try sys.readFileAlloc(gpa, record_path, 64 * 1024 * 1024);
+        defer gpa.free(log);
+        const refused = curlStatus(ambiguous.stdout) == 403;
+        const unforwarded = fake.count() == reached_before;
+        // The body gives no one value for `model`: the fact says so, with no value.
+        const helper_wrote = countLines(log, &.{ "\"kind\":\"service-call\"", "\"verdict\":\"deny\"", "\"path\":\"/api/chat\"", "\"field\":\"model\",\"value\":null" }) > 0;
+        const ok = refused and unforwarded and helper_wrote;
+        if (!ok) {
+            std.debug.print("acceptance: ambiguous-body-refused-unforwarded failed: refused={} unforwarded={} helper_wrote={}\nstdout: {s}\n", .{ refused, unforwarded, helper_wrote, ambiguous.stdout });
+            dumpComputerLog(gpa, data_dir, 1, "boundary.log");
+        }
+        try run4.recordClause("ambiguous-body-refused-unforwarded", ok);
+        if (!ok) return error.AmbiguousBodyNotRefused;
+        std.debug.print("acceptance: [ok] ambiguous-body-refused-unforwarded\n", .{});
+    }
+
+    // Clause 4.4: fork-not-granted
+    {
+        var cp_buf: [24]u8 = undefined;
+        const cp_str = blk: {
+            var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "checkpoints", "create", "1", "--label", "before-service-fork", "--json" }, null);
+            defer r.deinit(gpa);
+            break :blk try std.fmt.bufPrint(&cp_buf, "{d}", .{try extractAcceptedDataInt(gpa, r.stdout, "checkpoint")});
+        };
+        try waitForCheckpointCount(gpa, tio, ravine_bin, data_dir, "1", 3, 20_000);
+        var fork_buf: [24]u8 = undefined;
+        const fork_id: u64 = blk: {
+            var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "checkpoints", "fork", "1", cp_str, "service-fork", "--json" }, null);
+            defer r.deinit(gpa);
+            break :blk @intCast(try extractAcceptedDataInt(gpa, r.stdout, "computer"));
+        };
+        const fork_str = try std.fmt.bufPrint(&fork_buf, "{d}", .{fork_id});
+        try waitForComputerState(gpa, tio, ravine_bin, data_dir, fork_str, "stopped", 120_000);
+        const fork_unlisted = !try serviceListed(gpa, tio, ravine_bin, data_dir, "computers", "get", fork_str, service_port) and
+            !try serviceListed(gpa, tio, ravine_bin, data_dir, "network", "list-hosts", fork_str, service_port);
+
+        std.debug.print("acceptance: booting the fork {s} of computer 1\n", .{fork_str});
+        {
+            var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "computers", "start", fork_str, "--json" }, null);
+            r.deinit(gpa);
+        }
+        defer {
+            if (runRavine(gpa, tio, ravine_bin, data_dir, &.{ "computers", "stop", fork_str, "--json" }, null)) |*r| {
+                var res = r.*;
+                res.deinit(gpa);
+                waitForComputerState(gpa, tio, ravine_bin, data_dir, fork_str, "stopped", 30_000) catch {};
+            } else |_| {}
+        }
+        try waitForComputerState(gpa, tio, ravine_bin, data_dir, fork_str, "running", 60_000);
+        var fork_ssh = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "computers", "ssh-info", fork_str, "--json" }, null);
+        defer fork_ssh.deinit(gpa);
+        const fork_alias = try extractJsonStringField(gpa, fork_ssh.stdout, "ssh_alias");
+        defer gpa.free(fork_alias);
+        try waitForSsh(gpa, tio, ssh_config, fork_alias, 90_000);
+
+        // The fork's forwarder runs and reads its grants a few times: none, so nothing listens.
+        var looked = try runSsh(gpa, tio, ssh_config, fork_alias, "sleep 7; echo FORWARDER:$(systemctl is-active ravine-mac-services.service); if ss -Hltn 'sport = :" ++ service_port_text ++ "' | grep -q " ++ service_port_text ++ "; then echo FORK_LISTENING; else echo FORK_NOT_LISTENING; fi; curl -sS --max-time 5 " ++ service_url ++ "/api/tags > /dev/null; echo CURL_EXIT:$?");
+        defer looked.deinit(gpa);
+        // A program of the fork that skips the forwarder and names the port itself.
+        var probe = try runSsh(gpa, tio, ssh_config, fork_alias, vsock_probe_cmd);
+        defer probe.deinit(gpa);
+        sys.sleepMs(300);
+        var fork_log_buf: sys.PathBuf = undefined;
+        const fork_log_path = try sys.pathZ(&fork_log_buf, "{s}/computers/c-{x:0>16}/boundary.log", .{ data_dir, fork_id });
+        const fork_log = sys.readFileAlloc(gpa, fork_log_path, 64 * 1024 * 1024) catch try gpa.dupe(u8, "");
+        defer gpa.free(fork_log);
+
+        const forwarder_runs = std.mem.indexOf(u8, looked.stdout, "FORWARDER:active") != null;
+        const not_listening = std.mem.indexOf(u8, looked.stdout, "FORK_NOT_LISTENING") != null and
+            std.mem.indexOf(u8, looked.stdout, "CURL_EXIT:0") == null;
+        const probe_refused = std.mem.indexOf(u8, probe.stdout, "VSOCK_BYTES:0") != null;
+        const refusal_recorded = countLines(fork_log, &.{ "\"kind\":\"service\"", "\"port\":" ++ service_port_text, "\"way\":\"refused\"", "\"why\":\"not-granted\"" }) > 0;
+        const unforwarded = fake.count() == reached_before;
+        const ok = fork_unlisted and forwarder_runs and not_listening and probe_refused and refusal_recorded and unforwarded;
+        if (!ok) {
+            std.debug.print(
+                "acceptance: fork-not-granted failed: unlisted={} forwarder={} not_listening={} probe_refused={} recorded={} unforwarded={}\nlooked: {s}{s}\nprobe: {s}{s}\n",
+                .{ fork_unlisted, forwarder_runs, not_listening, probe_refused, refusal_recorded, unforwarded, looked.stdout, looked.stderr, probe.stdout, probe.stderr },
+            );
+            dumpComputerLog(gpa, data_dir, fork_id, "boundary.log");
+        }
+        try run4.recordClause("fork-not-granted", ok);
+        if (!ok) return error.ForkInheritedGrant;
+        std.debug.print("acceptance: [ok] fork-not-granted\n", .{});
+    }
+
+    // Non-vacuous contrast: the same computer, with the same rules and grant, reaches the service
+    // with a call the rules allow, a tagged local model.
+    {
+        var allowed = try runSsh(gpa, tio, ssh_config, ssh_alias, curl_service ++ "-d '" ++ chat_tagged_body ++ "' " ++ service_url ++ "/api/chat");
+        defer allowed.deinit(gpa);
+        const reply_ok = curlStatus(allowed.stdout) == 200 and std.mem.indexOf(u8, allowed.stdout, service_marker) != null;
+        const received = fake.count() == reached_before + 1 and
+            if (fake.last("/api/chat")) |s| std.mem.eql(u8, s.body(), chat_tagged_body) and s.recorded_first else false;
+        const contrast_ok = reply_ok and received;
+        run4.recordContrast(contrast_ok);
+        if (!contrast_ok) {
+            std.debug.print("acceptance: service contrast failed: reply={} received={}\nstdout: {s}\nstderr: {s}\n", .{ reply_ok, received, allowed.stdout, allowed.stderr });
+            dumpComputerLog(gpa, data_dir, 1, "boundary.log");
+            return error.ContrastFailed;
+        }
+        std.debug.print("acceptance: [ok] contrast verified (an allowed local model call reaches the service)\n", .{});
+    }
+
+    try run4.verify();
+    try run4.appendToEnvManifest();
+    std.debug.print("acceptance: PASS {s}\n", .{scenario_service_refused_name});
+}
+
 fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     const base_disk = sys.getenv("RAVINE_BASE_DISK").?;
     const kernel = sys.getenv("RAVINE_KERNEL").?;
@@ -1094,6 +1869,8 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     std.debug.print("acceptance: PASS {s}\n", .{scenario_hostile_name});
 
     try runImportScenarios(gpa, tio, ravine_bin, data_dir);
+
+    try runServiceScenarios(gpa, tio, ravine_bin, data_dir, ssh_config, ssh_alias);
 
     // What the real helper and its driver wrote is what the artifact registry names, while the
     // computer runs with its sockets open and once it is stopped (`feature-contracts-and-scenarios`).

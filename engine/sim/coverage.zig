@@ -204,7 +204,7 @@ pub const Coverage = struct {
                                 .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret => {},
                                 .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp => {},
                                 .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed => {},
-                                .unknown_panel, .panel_refused => {},
+                                .unknown_panel, .panel_refused, .invalid_port, .service_granted, .unknown_service, .once_only => {},
                                 .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => {},
                             }
                             break :blk .refused;
@@ -284,7 +284,7 @@ pub const Coverage = struct {
                                 }
                             },
                             .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                         }
                     },
                     .session_registered, .call_refused, .computer_added, .computer_state, .network_mode => {},
@@ -304,7 +304,7 @@ pub const Coverage = struct {
                         }
                     },
                     .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed => {},
-                    .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
+                    .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => {},
                 }
             }
         }

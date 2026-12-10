@@ -46,6 +46,7 @@ enum Wire {
                     "parent_computer": null(c.parentComputer), "parent_checkpoint": null(c.parentCheckpoint), "op": null(c.op),
                     "hosts": c.hosts, "read_hosts": c.readHosts,
                     "ask_unlisted": c.askUnlisted, "ask_revision": c.askRevision,
+                    "services": c.services.map { ["port": $0.port, "name": $0.name, "grant": $0.grant] as [String: Any] },
                 ] as [String: Any]
             },
             "secrets": p.secrets.map { ["id": $0.id, "name": $0.name, "hosts": $0.hosts] as [String: Any] },
@@ -76,9 +77,15 @@ enum Wire {
     static func rule(_ r: FakeState.Rule) -> [String: Any] {
         [
             "computer": r.computer,
-            "rule": ["id": r.id, "action": r.action.rawValue, "host": r.host, "method": "", "path": "", "reason": "",
-                     "tool": toolMatch(r.tool), "extension": ""] as [String: Any],
+            "rule": ["id": r.id, "action": r.action.rawValue, "host": r.host, "method": r.method, "path": r.path, "reason": "",
+                     "tool": toolMatch(r.tool), "extension": "", "service": r.service,
+                     "field": r.field.map { fieldMatch($0) } ?? NSNull()] as [String: Any],
         ]
+    }
+
+    /// A field of a service rule as the engine writes it.
+    static func fieldMatch(_ f: FieldMatch) -> [String: Any] {
+        ["key": f.key, "op": f.op.rawValue, "values": f.values]
     }
 
     /// A rule's tools as the engine writes them: `{"kind":"equals","data":"web_fetch_20250910"}`.
@@ -96,7 +103,7 @@ enum Wire {
             "computer": l.computer, "fingerprint": l.fingerprint, "line": l.line, "host": l.host, "port": l.port,
             "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status.rawValue,
             "answer": l.answer.map { $0.rawValue as Any } ?? NSNull(), "copies": l.copies, "revision": l.revision,
-            "rule": l.rule, "tool": l.tool,
+            "rule": l.rule, "tool": l.tool, "service": l.service,
         ]
     }
 

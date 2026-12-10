@@ -35,6 +35,8 @@ public enum RavineEventKind: String, Codable, Sendable, CaseIterable {
     case extensionRow = "extension_row"
     case extensionRowRemoved = "extension_row_removed"
     case filesImported = "files_imported"
+    case serviceGranted = "service_granted"
+    case serviceRevoked = "service_revoked"
 }
 
 /// What happened: every change of the state a client sees is one of these.
@@ -87,6 +89,10 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     /// An import ended: what your Mac sent and left behind, or why nothing was placed. Told just
     /// before the import's `operation_finished`.
     case filesImported(FilesImported)
+    /// The computer is granted a channel to a port of your Mac, with the grant's id.
+    case serviceGranted(computer: UInt64, grant: ServiceGrant)
+    /// The computer's channel to a port of your Mac is revoked.
+    case serviceRevoked(computer: UInt64, port: UInt16)
 
     public struct CallRefused: Hashable, Sendable, Decodable {
         public let session: UInt64
@@ -189,6 +195,8 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .extensionRow: .extensionRow
         case .extensionRowRemoved: .extensionRowRemoved
         case .filesImported: .filesImported
+        case .serviceGranted: .serviceGranted
+        case .serviceRevoked: .serviceRevoked
         }
     }
 
@@ -211,6 +219,8 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     private struct RuleRef: Decodable { let computer: UInt64; let id: String }
     private struct AskUnlisted: Decodable { let computer: UInt64; let on: Bool }
     private struct ExtensionRowRef: Decodable { let computer: UInt64; let id: String }
+    private struct ServiceGranted: Decodable { let computer: UInt64; let grant: ServiceGrant }
+    private struct ServiceRef: Decodable { let computer: UInt64; let port: UInt16 }
 
     /// `{"kind":"<case>","data":{...}}`.
     public init(from decoder: any Decoder) throws {
@@ -290,6 +300,12 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
             let d = try data(ExtensionRowRef.self)
             self = .extensionRowRemoved(computer: d.computer, id: d.id)
         case .filesImported: self = .filesImported(try data(FilesImported.self))
+        case .serviceGranted:
+            let d = try data(ServiceGranted.self)
+            self = .serviceGranted(computer: d.computer, grant: d.grant)
+        case .serviceRevoked:
+            let d = try data(ServiceRef.self)
+            self = .serviceRevoked(computer: d.computer, port: d.port)
         }
     }
 }
@@ -350,7 +366,7 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":7,"events":[...]}`.
+    /// `{"v":8,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
         try RavineJSON.decode(Events.self, from: data).events
     }

@@ -273,6 +273,10 @@ pub const Work = union(enum(u8)) {
     answer_ask: effects.AnswerAsk = 19,
     apply_extension: effects.Policy(effects.ExtensionChange) = 20,
     import_files: effects.ImportFiles = 21,
+    /// A grant of a service: in the row once applied, its id the policy's number.
+    grant_service: effects.Policy(api.ServiceGrantChange) = 22,
+    /// A revoke of a service: out of the row from the call on, asked until applied.
+    revoke_service: effects.Policy(api.ServiceRef) = 23,
 };
 
 /// An operation under way, and the one effect it issued. One row holds both, so there is never
@@ -301,6 +305,8 @@ pub const Operation = struct {
             .unread_host => .unread_host,
             .change_rules => .change_rules,
             .answer_ask => .answer_ask,
+            .grant_service => .grant_service,
+            .revoke_service => .revoke_service,
             .apply_extension => |*w| switch (w.change.action) {
                 .install => .install_extension,
                 .disable => .disable_extension,
@@ -326,6 +332,8 @@ pub const Operation = struct {
             .restore => |w| w.computer,
             .set_mode => |w| w.change.computer,
             .allow_host, .revoke_host, .read_host, .unread_host => |*w| w.change.computer,
+            .grant_service => |*w| w.change.computer,
+            .revoke_service => |*w| w.change.computer,
             .change_rules => |*w| w.change.computer,
             .apply_extension => |*w| w.change.computer,
             .answer_ask => |*w| w.computer,
@@ -353,7 +361,7 @@ pub const Operation = struct {
             // An import holds its computer running: nothing stops or swaps what it copies into.
             .import_files => |*w| w.computer,
             .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-            .open_link, .bind_callback, .open_port, .close_port, .apply_extension => null,
+            .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .grant_service, .revoke_service => null,
         };
     }
 
@@ -365,7 +373,7 @@ pub const Operation = struct {
             .restore => |*w| if (w.save.taken) null else w.save.checkpoint,
             .control => |*w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
             .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-            .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => null,
+            .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => null,
         };
     }
 
@@ -376,6 +384,7 @@ pub const Operation = struct {
             .set_mode => |*w| &w.retry,
             .revoke_host => |*w| &w.retry,
             .unread_host => |*w| &w.retry,
+            .revoke_service => |*w| &w.retry,
             // A narrowing of the rules, and an answer, are asked until they hold.
             .change_rules => |*w| if (w.narrowing) &w.retry else null,
             .apply_extension => |*w| if (w.narrowing) &w.retry else null,
@@ -387,7 +396,7 @@ pub const Operation = struct {
             .setup, .fork, .control, .restore, .allow_host, .read_host, .attach_secret, .create_checkpoint => null,
             // An import is never asked again by the core: a copy that may have been placed is
             // told as such (`outcome_unknown`), never placed twice.
-            .open_link, .open_port, .import_files => null,
+            .open_link, .open_port, .import_files, .grant_service => null,
         };
     }
 
@@ -424,6 +433,8 @@ fn effectOf(work: *const Work) effects.Effect {
         .unread_host => |w| .{ .unread_host = w },
         .change_rules => |w| .{ .change_rules = w },
         .apply_extension => |w| .{ .apply_extension = w },
+        .grant_service => |w| .{ .grant_service = w },
+        .revoke_service => |w| .{ .revoke_service = w },
         .answer_ask => |w| .{ .answer_ask = w },
         .attach_secret => |w| .{ .attach_secret = w },
         .detach_secret => |w| .{ .detach_secret = w },
@@ -455,7 +466,7 @@ pub fn holdsComputer(kind: api.OperationKind) bool {
         .setup, .start, .stop, .pause, .@"resume", .drop, .create_checkpoint, .restore_checkpoint, .fork, .import_files => true,
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => false,
         .open_link, .open_port, .close_port => false,
-        .install_extension, .disable_extension, .enable_extension => false,
+        .install_extension, .disable_extension, .enable_extension, .grant_service, .revoke_service => false,
     };
 }
 
@@ -484,6 +495,8 @@ pub const Touch = union(enum) {
     /// An extension's change of a computer under way: one at a time on each computer, and one
     /// install or enable at a time of every computer, as it holds the parts staged in one place.
     extension: struct { computer: ids.ComputerId, stages: bool },
+    /// A service of a computer being granted (`grants`) or revoked, by its port.
+    service: struct { computer: ids.ComputerId, port: u16, grants: bool },
 };
 
 pub fn touches(work: *const Work) Touch {
@@ -512,6 +525,8 @@ pub fn touches(work: *const Work) Touch {
             .install, .enable => true,
             .disable => false,
         } } },
+        .grant_service => |*w| .{ .service = .{ .computer = w.change.computer, .port = w.change.port, .grants = true } },
+        .revoke_service => |*w| .{ .service = .{ .computer = w.change.computer, .port = w.change.port, .grants = false } },
     };
 }
 
@@ -600,10 +615,11 @@ pub const State = struct {
         for (self.operations.constSlice()) |*op| {
             const on, const widening = switch (op.work) {
                 .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
+                .grant_service => |*w| .{ w.change.computer, w.epoch },
                 .set_mode => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
                 .change_rules => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
                 .apply_extension => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
-                .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .answer_ask => continue,
+                .revoke_host, .unread_host, .revoke_service, .attach_secret, .detach_secret, .delete_secret, .answer_ask => continue,
                 .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
             };
             if (on != computer or mark.passed(widening)) continue;

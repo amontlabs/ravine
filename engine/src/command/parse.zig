@@ -1051,3 +1051,37 @@ test "ravine proxy takes the variables the user allows, each a pattern, a few at
         }
     }
 }
+
+test "a rule is on a host or on a service, never both and never neither, and takes one kind of field match" {
+    const bad = [_]struct { args: []const []const u8, want: std.meta.Tag(Problem) }{
+        .{ .args = &.{ "network", "add-rule", "1", "x", "deny" }, .want = .form },
+        .{ .args = &.{ "network", "add-rule", "1", "x", "deny", "pypi.org", "--service", "11434" }, .want = .form },
+        .{ .args = &.{ "network", "add-rule", "1", "x", "deny", "--service", "11434", "--equals", "a", "--prefix", "b" }, .want = .exclusive },
+        .{ .args = &.{ "network", "add-rule", "1", "x", "deny", "--service", "0" }, .want = .bad_value },
+        .{ .args = &.{ "network", "add-rule", "1", "x", "deny", "--service", "65536" }, .want = .bad_value },
+        .{ .args = &.{ "network", "add-rule", "1", "x", "deny", "--service", "11434", "--suffix", "a", "--suffix", "b", "--suffix", "c", "--suffix", "d", "--suffix", "e", "--suffix", "f", "--suffix", "g", "--suffix", "h", "--suffix", "i" }, .want = .too_many },
+    };
+    for (bad) |case| {
+        const got = try problemOf(case.args);
+        if (std.meta.activeTag(got) != case.want) {
+            for (case.args) |a| std.debug.print("{s} ", .{a});
+            std.debug.print(": {s}, not {s}\n", .{ @tagName(std.meta.activeTag(got)), @tagName(case.want) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    const p = try run(&.{ "network", "add-rule", "1", "x", "allow", "--service", "11434", "--field", "model", "--equals", "llama3", "--equals", "qwen3" });
+    try testing.expectEqual(@as(?u64, 11434), p.optNumber(.network_add_rule, "service"));
+    try testing.expect(p.optText(.network_add_rule, "host") == null);
+    var buf: [most_max][]const u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), p.texts(.network_add_rule, "equals", &buf).len);
+}
+
+test "a service is granted by port with a label given as --name, and the label is required" {
+    const p = try run(&.{ "network", "grant-service", "1", "11434", "--name", "ollama" });
+    try testing.expectEqual(@as(u64, 11434), p.number(.network_grant_service, "port"));
+    try testing.expectEqualStrings("ollama", p.text(.network_grant_service, "name"));
+    try testing.expectEqual(std.meta.Tag(Problem).missing, std.meta.activeTag(try problemOf(&.{ "network", "grant-service", "1", "11434" })));
+    try testing.expectEqual(std.meta.Tag(Problem).extra_argument, std.meta.activeTag(try problemOf(&.{ "network", "grant-service", "1", "11434", "ollama" })));
+    const r = try run(&.{ "network", "revoke-service", "1", "11434" });
+    try testing.expectEqual(@as(u64, 11434), r.number(.network_revoke_service, "port"));
+}

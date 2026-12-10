@@ -26,10 +26,13 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes. Version 7: a file or a folder of your Mac is
-/// copied into a computer once, at setup (`Setup.copy_in`) or later (`computers.import`), as an
-/// operation of its own that holds the computer, and each copy is told by one `files_imported`
-/// event. Version 6: a rule may match the tools a model
+/// The protocol version this definition describes. Version 8: you may grant a computer a channel
+/// to one TCP port of your Mac's loopback (`ComputerRow.services`, `network.grant_service` and
+/// `network.revoke_service`), and a rule may name such a service and a field of a request's JSON
+/// body (`Rule.service`, `Rule.field`); an ask line may hold a call to one. Version 7: a file or a
+/// folder of your Mac is copied into a computer once, at setup (`Setup.copy_in`) or later
+/// (`computers.import`), as an operation of its own that holds the computer, and each copy is told
+/// by one `files_imported` event. Version 6: a rule may match the tools a model
 /// call turns on that the provider runs (`Rule.tool`), and names the extension that brought it
 /// (`Rule.extension`); a rule's reason holds 200 bytes, an extension's question whole. Version 5:
 /// a computer has rules that allow,
@@ -40,9 +43,9 @@ pub const limits_profile = @import("build_options").limits_profile;
 /// of its own. Version 3 had none of them; it carried, as version 4 does, the nonce a `welcome`
 /// gives every later message, and the states, events and outcomes of a helper's generation and
 /// policy numbers, which version 2 had not.
-pub const version: u16 = 7;
+pub const version: u16 = 8;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{7};
+pub const versions_read = [_]u16{8};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -281,6 +284,14 @@ pub const ErrorCode = enum(u16) {
     /// What was named is left out by the import's filters itself, an env file or Git-ignored:
     /// there is nothing to copy.
     nothing_to_import = 51,
+    /// A service's port is 0, or below 1024, where only a privileged program listens.
+    invalid_port = 52,
+    /// The computer is granted that port already: it is revoked first.
+    service_granted = 53,
+    /// The computer is granted no service on that port.
+    unknown_service = 54,
+    /// A held call to a service is answered once: Allow once or Deny, never a rule.
+    once_only = 55,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -317,6 +328,9 @@ pub const TextKind = enum {
     manifest_field,
     panel_id,
     guest_path,
+    service_name,
+    field_key,
+    field_value,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -485,6 +499,17 @@ pub const PanelId = Text(64, .panel_id);
 pub const GuestPath = Text(255, .guest_path);
 pub const secret_hosts_max = 8;
 pub const SecretHosts = List(Host, secret_hosts_max);
+/// The label you give a service granted to a computer (`ollama`): 1 to 32 of `a-z`, `0-9` and
+/// `-`, starting with a letter. A claim: the port is the fact.
+pub const ServiceName = Text(32, .service_name);
+/// A top-level key of a request's JSON body that a rule matches (`model`).
+pub const FieldKey = Text(64, .field_key);
+/// A value a rule matches a body's field against.
+pub const FieldValue = Text(64, .field_value);
+/// The most services one computer is granted at once.
+pub const services_max = 8;
+/// The most values one field match names.
+pub const field_values_max = 8;
 
 // ---------------------------------------------------------------------------------------------
 // Words of the state
@@ -541,6 +566,8 @@ pub const OperationKind = enum(u8) {
     enable_extension = 25,
     /// A file or a folder of your Mac copied into a computer, asked for or a setup's copy-in.
     import_files = 26,
+    grant_service = 27,
+    revoke_service = 28,
 };
 
 pub const RuleAction = enum(u8) { allow = 1, hold = 2, deny = 3 };
@@ -581,6 +608,40 @@ pub const ToolMatch = union(enum(u8)) {
     }
 };
 
+/// A channel you granted a computer to `127.0.0.1:port` of your Mac (`host-service-channel`).
+/// `grant` is the grant's id: the number of the policy that made it, so a revoke then a grant of
+/// the same port is a grant of its own, with another id.
+pub const ServiceGrant = struct {
+    port: u16,
+    name: ServiceName,
+    grant: u64,
+
+    pub fn eql(a: *const ServiceGrant, b: *const ServiceGrant) bool {
+        return a.port == b.port and a.name.eql(&b.name) and a.grant == b.grant;
+    }
+};
+
+/// How a field match compares the value a body's field holds with each value the rule names.
+pub const FieldOp = enum(u8) { equals = 1, prefix = 2, suffix = 3 };
+
+/// A top-level field of a request's JSON body a service rule matches (`operation-of-a-request`):
+/// its value compared, by `op`, with each of `values`. An allow matches only a field read as one
+/// string that compares true with one of them; a hold or a deny matches unless the field is read
+/// as one string that compares true with none.
+pub const FieldMatch = struct {
+    key: FieldKey,
+    op: FieldOp,
+    values: List(FieldValue, field_values_max),
+
+    pub fn eql(a: *const FieldMatch, b: *const FieldMatch) bool {
+        if (!a.key.eql(&b.key) or a.op != b.op or a.values.len != b.values.len) return false;
+        for (a.values.constSlice(), b.values.constSlice()) |*x, *y| {
+            if (!x.eql(y)) return false;
+        }
+        return true;
+    }
+};
+
 /// A rule of a computer, as data (`rules-are-data`): what it does, the host it names, and, on a
 /// request Ravine reads, the method and the path prefix it names, empty when it names none, or
 /// the tools a model call turns on that it matches.
@@ -595,11 +656,26 @@ pub const Rule = struct {
     /// The extension that brought the rule, empty for a rule you added: disabling the extension
     /// takes out its rules and no other.
     extension: ExtensionId = .{},
+    /// The port of a service on your Mac the rule matches calls to; 0 for a rule on the network.
+    /// A service rule names no host and no tool: it decides only the calls on its service's
+    /// channel, and no rule on the network decides one of them.
+    service: u16 = 0,
+    /// The field of a call's JSON body a service rule matches, with its method and path.
+    field: ?FieldMatch = null,
 
     /// Whether two rules are the same in every field.
     pub fn eql(a: *const Rule, b: *const Rule) bool {
         return a.id.eql(&b.id) and a.action == b.action and a.host.eql(&b.host) and a.method.eql(&b.method) and
-            a.path.eql(&b.path) and a.reason.eql(&b.reason) and a.tool.eql(&b.tool) and a.extension.eql(&b.extension);
+            a.path.eql(&b.path) and a.reason.eql(&b.reason) and a.tool.eql(&b.tool) and a.extension.eql(&b.extension) and
+            a.service == b.service and fieldEql(&a.field, &b.field);
+    }
+
+    fn fieldEql(a: *const ?FieldMatch, b: *const ?FieldMatch) bool {
+        if (a.*) |*x| {
+            if (b.*) |*y| return x.eql(y);
+            return false;
+        }
+        return b.* == null;
     }
 };
 
@@ -646,6 +722,9 @@ pub const AskLineRow = struct {
     /// The kind of the tool a tool rule holds the model call for (`tools-the-provider-runs`);
     /// empty when a rule on the request holds it, or the tool's kind could not be read.
     tool: ToolKind = .{},
+    /// The port of the service on your Mac a held call goes to; 0 for a request on the network.
+    /// A line of a service names no host, and is answered only Allow once or Deny.
+    service: u16 = 0,
 };
 pub const ClientRole = enum(u8) { command = 1, app = 2, recorder = 3 };
 pub const ExportFormat = enum(u8) { markdown = 1, jsonl = 2, bundle = 3 };
@@ -681,6 +760,10 @@ pub const ComputerRow = struct {
     /// The number of the computer's open ask as you last saw it: each line raised or changed
     /// takes the next, and an answer given to an older one is refused.
     ask_revision: u64 = 0,
+    /// The services of your Mac the computer may reach, each on its own channel, in every
+    /// network mode (`host-service-channel`). A grant is in the row once its helper applied it,
+    /// and out of it from your revoke on. A fork starts with none.
+    services: List(ServiceGrant, services_max) = .{},
 };
 
 pub const SecretRow = struct {
@@ -764,6 +847,10 @@ pub const Setup = struct { name: ComputerName, network_mode: NetworkMode, copy_i
 pub const ImportFiles = struct { computer: ComputerId, spec: ImportSpec };
 pub const SetMode = struct { computer: ComputerId, mode: NetworkMode };
 pub const HostChange = struct { computer: ComputerId, host: Host };
+/// A grant of `127.0.0.1:port` of your Mac to a computer, under the label `name`.
+pub const ServiceGrantChange = struct { computer: ComputerId, port: u16, name: ServiceName };
+/// A service granted to a computer, by its port.
+pub const ServiceRef = struct { computer: ComputerId, port: u16 };
 /// `value` travels only on the host socket and never enters the core (`mvp-api`).
 pub const SecretAdd = struct { name: SecretName, allowed_hosts: SecretHosts, value: SecretValue };
 pub const Attach = struct { secret: SecretId, computer: ComputerId, env_var: EnvVar };
@@ -882,6 +969,16 @@ pub const StoredKind = enum {
     host_reconnected,
     /// A host the boundary reached, as records of the first version name it.
     network,
+    /// A connection on a computer's channel to a service of your Mac: opened under a grant, or
+    /// refused (no preamble, a port not granted, a grant revoked).
+    service,
+    /// A call on a channel to a service of your Mac, as the boundary decided it, written before
+    /// any byte of it reaches the service.
+    service_call,
+    /// A header the boundary set on a call to a service of your Mac (`Host`).
+    header_set,
+    /// Headers the boundary removed from a call to a service of your Mac (`Origin`).
+    header_removed,
     /// The name of an engine event (`Event`).
     event,
     /// Any other name, as a source wrote it.
@@ -896,6 +993,7 @@ pub const StoredKind = enum {
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
             .held, .hold_ended, .yes_spent, .host_reconnected => return k,
+            .service, .service_call, .header_set, .header_removed => return k,
             // These two name no stored kind: a line that writes them is read as any other name.
             .event, .other => return .other,
         };
@@ -918,6 +1016,7 @@ pub const StoredKind = enum {
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
             .held, .hold_ended, .yes_spent, .host_reconnected => .control,
+            .service, .service_call, .header_set, .header_removed => .control,
         };
     }
 
@@ -933,6 +1032,7 @@ pub const StoredKind = enum {
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
             .held, .hold_ended, .yes_spent, .host_reconnected => .fact,
+            .service, .service_call, .header_set, .header_removed => .fact,
             .event => if (from_engine) .fact else .report,
             .report, .other => .report,
         };
@@ -1004,6 +1104,8 @@ pub const NetworkMutation = union(enum(u8)) {
     ask_unlisted: AskUnlisted = 9,
     answer_ask: AskAnswer = 10,
     dismiss_ask: AskDismiss = 13,
+    grant_service: ServiceGrantChange = 14,
+    revoke_service: ServiceRef = 15,
 };
 pub const NetworkRead = union(enum(u8)) { list_hosts: ComputerRef = 4, list_rules: ComputerRef = 11, list_asks: ComputerFilter = 12 };
 pub const SecretsMutation = union(enum(u8)) { add: SecretAdd = 1, attach: Attach = 3, detach: Detach = 4, delete: SecretRef = 5 };
@@ -1312,6 +1414,8 @@ pub const PortStateChanged = struct { port: PortId, state: PortState, computer: 
 pub const PortClosed = struct { port: PortId, computer: ComputerId };
 /// A computer's helper generation or policy numbers changed.
 pub const ComputerEpochs = struct { computer: ComputerId, helper_gen: u32, policy_epoch: u64, acked_epoch: u64 };
+/// A service granted to a computer, with its grant's id: in the computer's row now.
+pub const ServiceGranted = struct { computer: ComputerId, grant: ServiceGrant };
 pub const OperationStarted = struct {
     op: OperationId,
     computer: ?ComputerId,
@@ -1398,6 +1502,8 @@ pub const Event = union(enum(u8)) {
     extension_row_removed: ExtensionRowRef = 32,
     /// An import ended: what was copied, or why nothing was.
     files_imported: FilesImported = 33,
+    service_granted: ServiceGranted = 34,
+    service_revoked: ServiceRef = 35,
 };
 
 /// An event with its number. `ends_input` marks the last event of one input: a client applies
@@ -1435,6 +1541,9 @@ pub const ComputerSummary = struct {
     parent_computer: ?ComputerId,
     parent_checkpoint: ?CheckpointId,
     op: ?OperationId,
+    /// The ports of your Mac the computer is granted, each with its label and grant id, as its
+    /// row holds them.
+    services: List(ServiceGrant, services_max) = .{},
 };
 pub const ComputerList = struct { rows: List(ComputerSummary, 32) };
 pub const SshInfo = struct {
@@ -1448,6 +1557,9 @@ pub const HostLists = struct {
     read: List(Host, 64),
     seen: List(Host, 64),
     denied: List(Host, 64),
+    /// The ports of your Mac the computer is granted, each on its own channel: the port, the
+    /// label you gave it and the grant's id.
+    services: List(ServiceGrant, services_max) = .{},
 };
 pub const SecretSummary = struct {
     id: SecretId,
@@ -1471,7 +1583,10 @@ pub const DiffRow = struct { path: Path, kind: DiffKind, size_before: ?u64, size
 pub const DiffList = struct { rows: List(DiffRow, 48), next: ?u32 };
 pub const LinkList = struct { rows: List(LinkRow, 32), next: ?LinkId };
 pub const PortList = struct { rows: List(PortRow, 128) };
-pub const rules_per_computer = 32;
+/// The most rules one computer holds: every shipped model extension's together (Anthropic,
+/// OpenAI, Google and Local Model bring 39) with room for rules of your own. Every row at its
+/// longest still fits `network.list_rules` in one frame.
+pub const rules_per_computer = 64;
 pub const RuleList = struct { ask_unlisted: bool, rows: List(Rule, rules_per_computer) };
 /// Every open line of every computer, each at its longest, in one frame (`core/limits.zig`).
 pub const ask_lines_max = 160;
@@ -1881,8 +1996,8 @@ test "a header round-trips and its reserved bytes must be zero" {
 
     // Version 1, of before computers were peers, 2 and 3, of before the welcome's nonce and the
     // hosts read, 4, of before rules and asks, 5, of before tool rules and extensions, 6, of
-    // before files imported from your Mac, and a later one.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 8 }) |other| {
+    // before files imported from your Mac, 7, of before services, and a later one.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 9 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));

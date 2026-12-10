@@ -158,6 +158,7 @@ const c1_secret_name_too_long: [api.SecretName.capacity + 1]u8 = @splat('s');
 const c1_host_too_long: [api.Host.capacity + 1]u8 = @splat('h');
 const c1_env_too_long: [api.EnvVar.capacity + 1]u8 = @splat('E');
 const c1_label_too_long: [api.Label.capacity + 1]u8 = @splat('l');
+const c1_service_name_too_long: [api.ServiceName.capacity + 1]u8 = @splat('s');
 
 test "W4A-C1: a mutating call refused before it reaches the engine leaves its out cleared" {
     try begin();
@@ -235,6 +236,29 @@ test "W4A-C1: a mutating call refused before it reaches the engine leaves its ou
         .{ .what = "checkpoints_fork, a name too long", .call = struct {
             fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
                 return ravine.ravine_checkpoints_fork(1, 1, 1, str(&c1_name_too_long), out);
+            }
+        }.f },
+        .{ .what = "grant_service, a label too long", .call = struct {
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_network_grant_service(1, 1, 11434, str(&c1_service_name_too_long), out);
+            }
+        }.f },
+        .{ .what = "add_service_rule, no such field comparison", .call = struct {
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                const values = [_]ravine.RavineStr{str("llama3")};
+                return ravine.ravine_network_add_service_rule(1, 1, str("r"), h.RAVINE_RULE_ALLOW, 11434, str(""), str(""), str("model"), 9, &values, values.len, str(""), out);
+            }
+        }.f },
+        .{ .what = "add_service_rule, more values than a field match holds", .call = struct {
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                const values: [api.field_values_max + 1]ravine.RavineStr = @splat(str("llama3"));
+                return ravine.ravine_network_add_service_rule(1, 1, str("r"), h.RAVINE_RULE_ALLOW, 11434, str(""), str(""), str("model"), h.RAVINE_FIELD_EQUALS, &values, values.len, str(""), out);
+            }
+        }.f },
+        .{ .what = "add_service_rule, values with no key", .call = struct {
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                const values = [_]ravine.RavineStr{str("llama3")};
+                return ravine.ravine_network_add_service_rule(1, 1, str("r"), h.RAVINE_RULE_ALLOW, 11434, str(""), str(""), str(""), h.RAVINE_FIELD_EQUALS, &values, values.len, str(""), out);
             }
         }.f },
         .{ .what = "ports_open, no such kind", .call = struct {
@@ -2246,24 +2270,25 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",         "ravine_client_deinit",                "ravine_buf_free",                "ravine_client_open",
-    "ravine_client_close",        "ravine_engine_status",                "ravine_engine_snapshot",         "ravine_engine_follow",
-    "ravine_engine_stop",         "ravine_computers_setup",              "ravine_computers_list",          "ravine_computers_get",
-    "ravine_computers_start",     "ravine_computers_stop",               "ravine_computers_pause",         "ravine_computers_resume",
-    "ravine_computers_drop",      "ravine_computers_ssh_info",           "ravine_network_set_mode",        "ravine_network_allow_host",
-    "ravine_network_revoke_host", "ravine_network_read_host",            "ravine_network_unread_host",     "ravine_network_list_hosts",
-    "ravine_secrets_add",         "ravine_secrets_list",                 "ravine_secrets_attach",          "ravine_secrets_detach",
-    "ravine_secrets_delete",      "ravine_checkpoints_create",           "ravine_checkpoints_list",        "ravine_checkpoints_restore",
-    "ravine_checkpoints_fork",    "ravine_checkpoints_diff",             "ravine_links_list_pending",      "ravine_links_approve",
-    "ravine_links_deny",          "ravine_ports_list",                   "ravine_ports_open",              "ravine_ports_close",
-    "ravine_record_query",        "ravine_record_query_pages",           "ravine_record_head",             "ravine_record_verify",
-    "ravine_record_opinions",     "ravine_receipts_list",                "ravine_receipts_get",            "ravine_receipts_get_between",
-    "ravine_receipts_export",     "ravine_receipts_export_between",      "ravine_extension_manifest_read", "ravine_network_add_rule",
-    "ravine_network_remove_rule", "ravine_network_ask_unlisted",         "ravine_network_list_rules",      "ravine_network_list_asks",
-    "ravine_network_answer_ask",  "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule",   "ravine_extensions_list",
-    "ravine_extensions_inspect",  "ravine_extensions_import",            "ravine_extensions_install",      "ravine_extensions_enable",
-    "ravine_extensions_disable",  "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",
-    "ravine_computers_import",    "ravine_computers_setup_with_copy_in",
+    "ravine_client_init",              "ravine_client_deinit",                "ravine_buf_free",                "ravine_client_open",
+    "ravine_client_close",             "ravine_engine_status",                "ravine_engine_snapshot",         "ravine_engine_follow",
+    "ravine_engine_stop",              "ravine_computers_setup",              "ravine_computers_list",          "ravine_computers_get",
+    "ravine_computers_start",          "ravine_computers_stop",               "ravine_computers_pause",         "ravine_computers_resume",
+    "ravine_computers_drop",           "ravine_computers_ssh_info",           "ravine_network_set_mode",        "ravine_network_allow_host",
+    "ravine_network_revoke_host",      "ravine_network_read_host",            "ravine_network_unread_host",     "ravine_network_list_hosts",
+    "ravine_secrets_add",              "ravine_secrets_list",                 "ravine_secrets_attach",          "ravine_secrets_detach",
+    "ravine_secrets_delete",           "ravine_checkpoints_create",           "ravine_checkpoints_list",        "ravine_checkpoints_restore",
+    "ravine_checkpoints_fork",         "ravine_checkpoints_diff",             "ravine_links_list_pending",      "ravine_links_approve",
+    "ravine_links_deny",               "ravine_ports_list",                   "ravine_ports_open",              "ravine_ports_close",
+    "ravine_record_query",             "ravine_record_query_pages",           "ravine_record_head",             "ravine_record_verify",
+    "ravine_record_opinions",          "ravine_receipts_list",                "ravine_receipts_get",            "ravine_receipts_get_between",
+    "ravine_receipts_export",          "ravine_receipts_export_between",      "ravine_extension_manifest_read", "ravine_network_add_rule",
+    "ravine_network_remove_rule",      "ravine_network_ask_unlisted",         "ravine_network_list_rules",      "ravine_network_list_asks",
+    "ravine_network_answer_ask",       "ravine_network_dismiss_ask",          "ravine_network_add_tool_rule",   "ravine_extensions_list",
+    "ravine_extensions_inspect",       "ravine_extensions_import",            "ravine_extensions_install",      "ravine_extensions_enable",
+    "ravine_extensions_disable",       "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",
+    "ravine_computers_import",         "ravine_computers_setup_with_copy_in", "ravine_network_grant_service",   "ravine_network_revoke_service",
+    "ravine_network_add_service_rule",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2288,7 +2313,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 70), exported.len);
+    try testing.expectEqual(@as(usize, 73), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -3027,6 +3052,68 @@ fn everyFunction() !void {
         try expectHolds(lists, "\"read\":[]");
     }
 
+    // services: a channel to one port of the Mac, which a rule on the service then decides
+    try expectOk(lib("ravine_network_grant_service")(a, main, 11434, str("ollama"), &acc));
+    try testing.expect(acc.op != 0);
+    try support.waitIdle(data);
+    {
+        events.clearRetainingCapacity();
+        tries = 0;
+        while (std.mem.indexOf(u8, events.items, "\"kind\":\"service_granted\"") == null) : (tries += 1) {
+            if (tries > 200) return error.Timeout;
+            try expectOk(lib("ravine_engine_follow")(a, 50, &follow));
+            defer _ = lib("ravine_buf_free")(&follow.events_json);
+            try events.appendSlice(gpa, bufText(&follow.events_json));
+        }
+        const got = try takeText(lib("ravine_engine_snapshot")(a, &out), &out);
+        defer gpa.free(got);
+        try expectHolds(got, "\"services\":[{\"port\":11434,\"name\":\"ollama\"");
+    }
+    // The same port again, a port below 1024 and a label that is none are refused by their names.
+    try expectCode(@backingInt(api.ErrorCode.service_granted), lib("ravine_network_grant_service")(a, main, 11434, str("other"), &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_port), lib("ravine_network_grant_service")(a, main, 80, str("web"), &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_network_grant_service")(a, main, 11435, str("Not A Label"), &acc));
+    try expectCode(unknown_computer, lib("ravine_network_grant_service")(a, 99, 11434, str("ollama"), &acc));
+    {
+        const values = [_]ravine.RavineStr{ str("llama3:"), str("qwen3:") };
+        try expectOk(lib("ravine_network_add_service_rule")(a, main, str("local-chat"), h.RAVINE_RULE_ALLOW, 11434, str("POST"), str("/api/chat"), str("model"), h.RAVINE_FIELD_PREFIX, &values, values.len, str(""), &acc));
+        try support.waitIdle(data);
+        // A rule that names the port alone, with no field match.
+        try expectOk(lib("ravine_network_add_service_rule")(a, main, str("hold-all"), h.RAVINE_RULE_HOLD, 11434, str(""), str(""), str(""), 0, null, 0, str("Ask first"), &acc));
+        try support.waitIdle(data);
+        const rules = try takeText(lib("ravine_network_list_rules")(a, main, &out), &out);
+        defer gpa.free(rules);
+        try expectHolds(rules, "\"id\":\"local-chat\"");
+        try expectHolds(rules, "\"service\":11434");
+        try expectHolds(rules, "\"key\":\"model\",\"op\":\"prefix\"");
+        try expectHolds(rules, "\"qwen3:\"");
+        // A service rule names a port from 1024.
+        try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_network_add_service_rule")(a, main, str("low"), h.RAVINE_RULE_DENY, 80, str(""), str(""), str(""), 0, null, 0, str(""), &acc));
+        // Port 0 names no service, so the rule has no host either: the host is what is refused.
+        try expectCode(@backingInt(api.ErrorCode.invalid_host), lib("ravine_network_add_service_rule")(a, main, str("nothing"), h.RAVINE_RULE_DENY, 0, str(""), str(""), str(""), 0, null, 0, str(""), &acc));
+    }
+    try expectOk(lib("ravine_network_remove_rule")(a, main, str("local-chat"), &acc));
+    try support.waitIdle(data);
+    try expectOk(lib("ravine_network_remove_rule")(a, main, str("hold-all"), &acc));
+    try support.waitIdle(data);
+    try expectOk(lib("ravine_network_revoke_service")(a, main, 11434, &acc));
+    try support.waitIdle(data);
+    {
+        events.clearRetainingCapacity();
+        tries = 0;
+        while (std.mem.indexOf(u8, events.items, "\"kind\":\"service_revoked\"") == null) : (tries += 1) {
+            if (tries > 200) return error.Timeout;
+            try expectOk(lib("ravine_engine_follow")(a, 50, &follow));
+            defer _ = lib("ravine_buf_free")(&follow.events_json);
+            try events.appendSlice(gpa, bufText(&follow.events_json));
+        }
+        const got = try takeText(lib("ravine_engine_snapshot")(a, &out), &out);
+        defer gpa.free(got);
+        try expectHolds(got, "\"services\":[]");
+    }
+    try expectCode(@backingInt(api.ErrorCode.unknown_service), lib("ravine_network_revoke_service")(a, main, 11434, &acc));
+    try expectCode(unknown_computer, lib("ravine_network_revoke_service")(a, 99, 11434, &acc));
+
     // extensions: imported, refused, inspected, installed, disabled, enabled and removed.
     {
         const imported = try takeText(lib("ravine_extensions_import")(a, str(test_manifest), &out), &out);
@@ -3425,9 +3512,17 @@ fn checkManifestAnswer(source: []const u8, answer: []const u8) !void {
     const no_presets: std.json.ObjectMap = .empty;
     const sp = if (s.get("presets")) |p| p.object else no_presets;
     const ap = (a.get("presets") orelse return error.TestUnexpectedResult).object;
-    try expectCount("presets", 3, ap.count());
+    try expectCount("presets", 4, ap.count());
     try expectSame("presets.hosts", orElse(sp, "hosts", emptyList()), ap.get("hosts"));
     try expectSame("presets.read", orElse(sp, "read", emptyList()), ap.get("read"));
+    // Each service as the manifest writes it: its id, its name and its port.
+    const s_services = orElse(sp, "services", emptyList()).array.items;
+    const a_services = (ap.get("services") orelse return error.TestUnexpectedResult).array.items;
+    try expectCount("services", s_services.len, a_services.len);
+    for (s_services, a_services) |sv, av| {
+        try expectCount("service", 3, av.object.count());
+        for ([_][]const u8{ "id", "name", "port" }) |k| try expectSame(k, sv.object.get(k).?, av.object.get(k));
+    }
     const s_secrets = orElse(sp, "secrets", emptyList()).array.items;
     const a_secrets = (ap.get("secrets") orelse return error.TestUnexpectedResult).array.items;
     try expectCount("secrets", s_secrets.len, a_secrets.len);
@@ -3451,6 +3546,26 @@ fn checkManifestAnswer(source: []const u8, answer: []const u8) !void {
         try expectSame("rule ask", orElse(so, "ask", .null), ao.get("ask"));
         const sw = so.get("when").?.object;
         const aw = (ao.get("when") orelse return error.TestUnexpectedResult).object;
+        if (sw.get("service") != null) {
+            // A rule on a service is answered by its port and what narrows it, `null` for what it
+            // leaves out, and no host.
+            try expectCount("rule's when", 4, aw.count());
+            try expectSame("rule service", sw.get("service").?, aw.get("service"));
+            try expectSame("rule method", orElse(sw, "method", .null), aw.get("method"));
+            try expectSame("rule path", orElse(sw, "path", .null), aw.get("path"));
+            if (sw.get("field")) |sf| {
+                const af = (aw.get("field") orelse return error.TestUnexpectedResult).object;
+                try expectCount("rule's field", 3, af.count());
+                try expectSame("field key", sf.object.get("key").?, af.get("key"));
+                const ops = [_][]const u8{ "equals", "prefix", "suffix" };
+                const op = for (ops) |o| {
+                    if (sf.object.get(o) != null) break o;
+                } else return error.TestUnexpectedResult;
+                try expectSame("field op", .{ .string = op }, af.get("op"));
+                try expectSame("field values", sf.object.get(op).?, af.get("values"));
+            } else try expectSame("rule field", .null, aw.get("field"));
+            continue;
+        }
         try expectCount("rule's when", 3, aw.count());
         try expectSame("rule host", sw.get("host").?, aw.get("host"));
         try expectSame("rule fact", sw.get("fact").?, aw.get("fact"));
@@ -3520,6 +3635,8 @@ const refusals = [_]struct { from: []const u8, to: []const u8, message: []const 
     .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\u2066API\"", .message = "{\"error\":\"badText\",\"field\":\"name\"}" },
     .{ .from = "\"cdn.acme.dev\"", .to = "\"printer.local\"", .message = "{\"error\":\"badHost\",\"field\":\"presets.hosts[1]\"}" },
     .{ .from = "\"read\":[\"api.acme.dev\"]", .to = "\"read\":[\"evil.acme.io\"]", .message = "{\"error\":\"hostNotListed\",\"field\":\"presets.read[0]\"}" },
+    .{ .from = "\"read\":[\"api.acme.dev\"]", .to = "\"read\":[\"api.acme.dev\"],\"services\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"port\":80}]", .message = "{\"error\":\"badPort\",\"field\":\"presets.services[0].port\"}" },
+    .{ .from = "\"rules\":[", .to = "\"rules\":[{\"id\":\"s\",\"when\":{\"service\":11434},\"action\":\"allow\"},", .message = "{\"error\":\"serviceNotListed\",\"field\":\"rules[0].when.service\"}" },
     .{ .from = "\"ACME_API_KEY\"", .to = "\"LD_PRELOAD\"", .message = "{\"error\":\"badEnvVar\",\"field\":\"presets.secrets[0].env_var\"}" },
     .{ .from = "\"header:x-acme-key\"", .to = "\"body\"", .message = "{\"error\":\"badPlace\",\"field\":\"presets.secrets[0].places[0]\"}" },
     .{ .from = "\"places\":[\"header:x-acme-key\"]", .to = "\"places\":[\"header:x-acme-key\"],\"known_prefix\":\"ac me\"", .message = "{\"error\":\"badPrefix\",\"field\":\"presets.secrets[0].known_prefix\"}" },

@@ -391,7 +391,7 @@ import Testing
 
     @Test func aReceiptApertureIsFrozenWithClayBrackets() throws {
         let computer = Wire.decode(ComputerRow.self, [
-            "id": 1, "name": "main", "state": "running", "network_mode": "limited", "last_checkpoint": 4, "hosts": [], "read_hosts": [], "ask_unlisted": false, "ask_revision": 0,
+            "id": 1, "name": "main", "state": "running", "network_mode": "limited", "last_checkpoint": 4, "hosts": [], "read_hosts": [], "ask_unlisted": false, "ask_revision": 0, "services": [Any](),
         ])
         var log = RecordLog()
         log.merge([Self.line(1, at: 1, kind: "model_call"), Self.line(2, at: 2, kind: "tool_call")])

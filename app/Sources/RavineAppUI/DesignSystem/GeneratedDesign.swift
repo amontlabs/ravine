@@ -289,6 +289,10 @@ enum DesignCopy {
         static let remove = "Removing"
         static let importExtension = "Importing"
         static let importFiles = "Copying from your Mac"
+        static let grantService = "Granting service"
+        static let revokeService = "Revoking service"
+        static let addServiceRule = "Adding rule"
+        static let removeServiceRule = "Removing rule"
     }
 
     enum StateWord {
@@ -312,13 +316,50 @@ enum DesignCopy {
         static let allow = "Allow"
         static let allowHost = "Allow host"
         static let readHost = "Read traffic"
-        static let emptyLimited = "None: the computer reaches nothing"
+        static let emptyLimited = "None: the computer reaches no host"
+        static let modeServicesOne = "{n} Mac service granted"
+        static let modeServicesMany = "{n} Mac services granted"
         static let empty = "None"
         static let attachRead = "Read traffic on"
         static let attachReadWhy = "Ravine swaps the secret in only on traffic it reads."
         static let attachAllow = "Allow"
         static let attachAllowWhy = "Limited mode refuses every host not on the list."
         static let attachClosed = "The network is closed, so the secret reaches no host until you change the mode."
+        static let serviceTitle = "Services on this Mac"
+        static let serviceWhy = "Off until you grant it. A granted port is reached in every network mode, closed included, and the rules below decide each call."
+        static let serviceNone = "None: the computer reaches no program on this Mac"
+        static let servicePort = "Port"
+        static let serviceName = "Name"
+        static let serviceAdd = "Add a service"
+        static let serviceGrant = "Grant"
+        static let serviceCancel = "Cancel"
+        static let serviceConfirm = "Let {computer} reach port {port} on this Mac"
+        static let serviceRevoke = "Revoke"
+        static let serviceRevokeWhy = "The computer stops reaching this port on your Mac, and calls in flight are cut."
+        static let serviceMore = "More"
+        static let serviceRulesOne = "1 rule"
+        static let serviceRulesMany = "{n} rules"
+        static let serviceAllCalls = "All calls"
+        static let serviceOnlyRules = "Only the calls its rules allow"
+        static let serviceAllCallsWarning = "The computer can ask this service to do anything it supports, including sending your data on, for example through a model that runs in the cloud."
+        static let serviceNoRules = "No rule allows a call yet, so every call is refused."
+        static let serviceAddRule = "Add a rule"
+        static let serviceMethod = "Method"
+        static let servicePath = "Path"
+        static let serviceField = "Field of the body"
+        static let serviceValues = "Values, separated by commas"
+        static let serviceActionAllow = "Allow"
+        static let serviceActionHold = "Hold for my answer"
+        static let serviceActionDeny = "Deny"
+        static let serviceOpEquals = "is"
+        static let serviceOpPrefix = "starts with"
+        static let serviceOpSuffix = "ends with"
+        static let serviceRemoveRule = "Remove rule"
+        static let serviceCallVerdictAllowed = "allowed"
+        static let serviceCallVerdictDenied = "refused"
+        static let serviceCallVerdictHeld = "held"
+        static let serviceNoteHost = "Host sent as {host}"
+        static let serviceNoteOrigin = "Origin removed"
     }
 
     enum Asks {
@@ -346,6 +387,8 @@ enum DesignCopy {
         static let tool = "tool"
         static let rule = "held by rule"
         static let ruleWhy = "A rule holds it, so Allow & add is not offered."
+        static let serviceCall = "call"
+        static let serviceOnceOnly = "A call to a service is answered once, Allow once or Deny. Add a rule to decide more than one."
     }
 
     enum Presets {
@@ -413,6 +456,11 @@ enum DesignCopy {
         static let readAgain = "Read again"
         static let stale = "Not read again"
         static let unreadable = "File not read"
+        static let servicePreset = "Asks to reach port {port} on your Mac ({name})"
+        static let serviceGrantStep = "Let {computer} reach port {port} on this Mac"
+        static let serviceGrantStepWhy = "Enabling does not give this access. You grant it here, as a step of its own."
+        static let serviceGrantedAlready = "Granted"
+        static let services = "Services"
     }
 
     enum Imports {

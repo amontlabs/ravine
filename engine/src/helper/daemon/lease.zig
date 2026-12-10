@@ -11,11 +11,13 @@
 //!   magic "RAVNLEAS" (8), version u16, flags u16 (bit 0: run), computer u64, generation u64,
 //!   effect u64, fence_effect u64, disk u64, policy_epoch u64, mode u8, host count u8,
 //!   secret count u8, read host count u8, each host as its length (u8) and bytes, each read
-//!   host the same way, rule count u8, each rule (`putRule`), each secret ref (u64), crc32 u32.
-//!   Flag bit 1 says the computer asks on unlisted hosts.
+//!   host the same way, rule count u8, each rule (`putRule`), service count u8, each service
+//!   (`putService`), each secret ref (u64), crc32 u32. Flag bit 1 says the computer asks on
+//!   unlisted hosts.
 //!
 //! Version 1, before the read hosts, had a zero byte where the read host count is; version 2
-//! had no rules; version 3 had rules that matched no tool. `decode` refuses each as an
+//! had no rules; version 3 had rules that matched no tool; version 4 had no services and no rule
+//! that named one. `decode` refuses each as an
 //! unsupported version (`BadVersion`), as it does any version but this one: nothing here reads
 //! them or rewrites them. A helper waiting for its lock stops with that error; a
 //! running helper that rereads it keeps the policy it applies.
@@ -35,7 +37,7 @@ const sys = io.sys;
 pub const file_name = "lease";
 
 pub const magic = "RAVNLEAS".*;
-pub const version: u16 = 4;
+pub const version: u16 = 5;
 
 /// Hosts a limited computer may reach, at most; and hosts whose traffic is read, at most: as many
 /// as the engine allows a computer of each.
@@ -47,26 +49,41 @@ pub const secrets_max = 32;
 
 /// Rules one computer holds, at most (`allow-hold-or-deny`); and the longest of each of a
 /// rule's texts. The boundary checks its own bounds against these.
-pub const rules_max = 32;
+pub const rules_max = 64;
 pub const rule_id_max = 64;
 pub const rule_method_max = 16;
 pub const rule_path_max = 256;
 pub const rule_reason_max = 200;
 /// The longest tool kind a tool rule names.
 pub const rule_tool_kind_max = 64;
+/// The longest key of a body's field a service rule names, and the longest of each value it
+/// compares it with; and the most values it names.
+pub const rule_field_max = 64;
+pub const rule_field_values_max = 8;
+/// Services of your Mac granted to one computer, at most, and the longest label of one.
+pub const services_max = 8;
+pub const service_name_max = 32;
+/// The lowest port a service is granted on.
+pub const service_port_min: u16 = 1024;
 /// One rule at its longest: action, then id, host, method, path and reason, each with its length,
-/// then the tools it matches and the length of the kind it names. A rule that names a kind names
-/// no method or path, and its kind is shorter than they are together.
-pub const rule_encoded_max = 1 + (1 + rule_id_max) + (1 + host_len_max) + (1 + rule_method_max) + (2 + rule_path_max) + (1 + rule_reason_max) + 1 + 1;
+/// then the tools it matches and the length of the kind it names, then the service's port and
+/// the comparison of the field it matches, then the field's key and its values, each with its
+/// length. A rule that names a kind names no method, path or service, and its kind is shorter
+/// than they are together; a service rule names no host and no kind, and only it names a field,
+/// which takes more room than a host.
+pub const rule_encoded_max = 1 + (1 + rule_id_max) + 1 + (1 + rule_method_max) + (2 + rule_path_max) + (1 + rule_reason_max) + 1 + 1 + 2 + 1 +
+    @max(host_len_max, (1 + rule_field_max) + 1 + rule_field_values_max * (1 + rule_field_max));
+/// One service: its port, its grant's id, and its label with its length.
+pub const service_encoded_max = 2 + 8 + 1 + service_name_max;
 
 /// The longest lease the format allows.
 /// Magic, version, flags, six u64 fields, mode and three counts, the hosts, the read hosts, the
-/// rules with their count, the secrets, the CRC.
-pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + 2 * hosts_max * (1 + host_len_max) + 1 + rules_max * rule_encoded_max + secrets_max * 8 + 4;
+/// rules with their count, the services with their count, the secrets, the CRC.
+pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + 2 * hosts_max * (1 + host_len_max) + 1 + rules_max * rule_encoded_max + 1 + services_max * service_encoded_max + secrets_max * 8 + 4;
 
 comptime {
     // Each count is one byte.
-    if (hosts_max > std.math.maxInt(u8) or secrets_max > std.math.maxInt(u8) or rules_max > std.math.maxInt(u8)) @compileError("a lease's counts are one byte each");
+    if (hosts_max > std.math.maxInt(u8) or secrets_max > std.math.maxInt(u8) or rules_max > std.math.maxInt(u8) or services_max > std.math.maxInt(u8)) @compileError("a lease's counts are one byte each");
     // A tool rule's kind takes the room of the method and the path it does not name.
     if (rule_tool_kind_max > rule_method_max + rule_path_max) @compileError("a tool rule's kind does not fit a rule's room");
 }
@@ -142,9 +159,17 @@ pub const ToolMatch = enum(u8) {
     versioned_prefix = 4,
 };
 
-/// One rule of a computer, as data: an id, an action, a host, and optionally the method and the
-/// path prefix of a request Ravine reads, or the tools of a model call it matches; with the words
-/// a refusal by it says.
+/// How a service rule compares a field of a call's JSON body with each value it names.
+pub const FieldOp = enum(u8) {
+    equals = 1,
+    prefix = 2,
+    suffix = 3,
+};
+
+/// One rule of a computer, as data: an id, an action, a host or the port of a service of your
+/// Mac, and optionally the method and the path prefix of a request Ravine reads, a field of a
+/// service call's body, or the tools of a model call it matches; with the words a refusal by it
+/// says.
 pub const Rule = struct {
     action: RuleAction = .deny,
     id_len: u8 = 0,
@@ -160,6 +185,16 @@ pub const Rule = struct {
     tool: ToolMatch = .none,
     tool_kind_len: u8 = 0,
     tool_kind_buf: [rule_tool_kind_max]u8 = undefined,
+    /// The port of the service of your Mac a service rule matches calls to; 0 for a rule on the
+    /// network, which names a host.
+    service: u16 = 0,
+    /// The comparison of the body's field a service rule matches; null when it names none.
+    field_op: ?FieldOp = null,
+    field_key_len: u8 = 0,
+    field_key_buf: [rule_field_max]u8 = undefined,
+    field_values_len: u8 = 0,
+    field_value_lens: [rule_field_values_max]u8 = @splat(0),
+    field_value_bufs: [rule_field_values_max][rule_field_max]u8 = undefined,
 
     pub fn id(r: *const Rule) []const u8 {
         return r.id_buf[0..r.id_len];
@@ -182,6 +217,13 @@ pub const Rule = struct {
     pub fn toolKind(r: *const Rule) []const u8 {
         return r.tool_kind_buf[0..r.tool_kind_len];
     }
+    /// Empty when the rule names no field.
+    pub fn fieldKey(r: *const Rule) []const u8 {
+        return r.field_key_buf[0..r.field_key_len];
+    }
+    pub fn fieldValue(r: *const Rule, i: usize) []const u8 {
+        return r.field_value_bufs[i][0..r.field_value_lens[i]];
+    }
 
     pub const Error = error{BadRule};
 
@@ -189,14 +231,25 @@ pub const Rule = struct {
     /// host as a lease holds one, a method of capital letters, a path that starts with `/`, a
     /// reason of plain text.
     pub fn init(action: RuleAction, id_text: []const u8, host_text: []const u8, method_text: []const u8, path_text: []const u8, reason_text: []const u8) Error!Rule {
-        if (id_text.len == 0 or id_text.len > rule_id_max or !ruleText(id_text)) return error.BadRule;
         if (!validHost(host_text)) return error.BadRule;
+        return initOn(action, id_text, host_text, 0, method_text, path_text, reason_text);
+    }
+
+    /// A rule on calls to the service of your Mac on `port`: it names no host. Refused below
+    /// `service_port_min`.
+    pub fn initService(action: RuleAction, id_text: []const u8, port: u16, method_text: []const u8, path_text: []const u8, reason_text: []const u8) Error!Rule {
+        if (port < service_port_min) return error.BadRule;
+        return initOn(action, id_text, "", port, method_text, path_text, reason_text);
+    }
+
+    fn initOn(action: RuleAction, id_text: []const u8, host_text: []const u8, service: u16, method_text: []const u8, path_text: []const u8, reason_text: []const u8) Error!Rule {
+        if (id_text.len == 0 or id_text.len > rule_id_max or !ruleText(id_text)) return error.BadRule;
         if (method_text.len > rule_method_max) return error.BadRule;
         for (method_text) |b| if (!std.ascii.isUpper(b)) return error.BadRule;
         if (path_text.len > rule_path_max or !ruleText(path_text)) return error.BadRule;
         if (path_text.len > 0 and path_text[0] != '/') return error.BadRule;
         if (reason_text.len > rule_reason_max or !ruleText(reason_text)) return error.BadRule;
-        var r: Rule = .{ .action = action };
+        var r: Rule = .{ .action = action, .service = service };
         @memcpy(r.id_buf[0..id_text.len], id_text);
         r.id_len = @intCast(id_text.len);
         @memcpy(r.host_buf[0..host_text.len], host_text);
@@ -218,6 +271,11 @@ pub const Rule = struct {
         var out = r;
         switch (match) {
             .none => if (kind.len > 0) return error.BadRule,
+            // A service rule matches calls to its service, never the tools of a model call.
+            .any, .equals, .versioned_prefix => if (r.service != 0) return error.BadRule,
+        }
+        switch (match) {
+            .none => {},
             .any => if (kind.len > 0 or r.method_len > 0 or r.path_len > 0) return error.BadRule,
             .equals, .versioned_prefix => if (!validToolKind(kind) or r.method_len > 0 or r.path_len > 0) return error.BadRule,
         }
@@ -227,11 +285,118 @@ pub const Rule = struct {
         return out;
     }
 
+    /// `r`, a service rule, made to match the body's field `key` compared by `op` with each of
+    /// `values`: 1 to `rule_field_values_max` of them, each, as the key, of `validFieldText`.
+    pub fn withField(r: Rule, op: FieldOp, key: []const u8, values: []const []const u8) Error!Rule {
+        if (r.service == 0 or !validFieldText(key)) return error.BadRule;
+        if (values.len == 0 or values.len > rule_field_values_max) return error.BadRule;
+        var out = r;
+        out.field_op = op;
+        @memcpy(out.field_key_buf[0..key.len], key);
+        out.field_key_len = @intCast(key.len);
+        for (values, 0..) |v, i| {
+            if (!validFieldText(v)) return error.BadRule;
+            @memcpy(out.field_value_bufs[i][0..v.len], v);
+            out.field_value_lens[i] = @intCast(v.len);
+        }
+        out.field_values_len = @intCast(values.len);
+        return out;
+    }
+
     /// Whether `a` and `b` are the same rule, every field alike.
     pub fn same(a: *const Rule, b: *const Rule) bool {
-        return a.action == b.action and std.mem.eql(u8, a.id(), b.id()) and std.mem.eql(u8, a.host(), b.host()) and
+        if (!(a.action == b.action and std.mem.eql(u8, a.id(), b.id()) and std.mem.eql(u8, a.host(), b.host()) and
             std.mem.eql(u8, a.method(), b.method()) and std.mem.eql(u8, a.path(), b.path()) and std.mem.eql(u8, a.reason(), b.reason()) and
-            a.tool == b.tool and std.mem.eql(u8, a.toolKind(), b.toolKind());
+            a.tool == b.tool and std.mem.eql(u8, a.toolKind(), b.toolKind()))) return false;
+        if (a.service != b.service or a.field_op != b.field_op) return false;
+        if (a.field_op == null) return true;
+        if (!std.mem.eql(u8, a.fieldKey(), b.fieldKey()) or a.field_values_len != b.field_values_len) return false;
+        for (0..a.field_values_len) |i| if (!std.mem.eql(u8, a.fieldValue(i), b.fieldValue(i))) return false;
+        return true;
+    }
+};
+
+/// A field's key or a value a service rule compares it with: 1 to `rule_field_max` visible ASCII
+/// bytes, no quote or back slash, so that a frame and the record carry it as it is.
+pub fn validFieldText(text: []const u8) bool {
+    if (text.len == 0 or text.len > rule_field_max) return false;
+    for (text) |b| if (b <= 0x20 or b >= 0x7f or b == '"' or b == '\\') return false;
+    return true;
+}
+
+/// A service's label: 1 to `service_name_max` bytes of `a-z`, `0-9` and `-`, starting with a
+/// letter.
+pub fn validServiceName(text: []const u8) bool {
+    if (text.len == 0 or text.len > service_name_max) return false;
+    if (!(text[0] >= 'a' and text[0] <= 'z')) return false;
+    for (text) |b| if (!((b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '-')) return false;
+    return true;
+}
+
+/// A service of your Mac granted to the computer: its port on the Mac's loopback, the id of its
+/// grant, which is the number of the policy that made it, and the label you gave it.
+pub const Service = struct {
+    port: u16 = 0,
+    grant: u64 = 0,
+    name_len: u8 = 0,
+    name_buf: [service_name_max]u8 = undefined,
+
+    pub fn name(sv: *const Service) []const u8 {
+        return sv.name_buf[0..sv.name_len];
+    }
+
+    /// A service of these fields; refused on a port below `service_port_min`, a grant id of 0,
+    /// or a label `validServiceName` refuses.
+    pub fn init(port: u16, grant: u64, name_text: []const u8) error{BadService}!Service {
+        if (port < service_port_min or grant == 0 or !validServiceName(name_text)) return error.BadService;
+        var sv: Service = .{ .port = port, .grant = grant };
+        @memcpy(sv.name_buf[0..name_text.len], name_text);
+        sv.name_len = @intCast(name_text.len);
+        return sv;
+    }
+
+    pub fn same(a: *const Service, b: *const Service) bool {
+        return a.port == b.port and a.grant == b.grant and std.mem.eql(u8, a.name(), b.name());
+    }
+};
+
+/// The services granted to a computer, at most one per port.
+pub const Services = struct {
+    len: u8 = 0,
+    items: [services_max]Service = undefined,
+
+    pub fn add(ss: *Services, sv: Service) error{ TooManyServices, PortTaken }!void {
+        if (ss.byPort(sv.port)) |had| {
+            if (had.same(&sv)) return;
+            return error.PortTaken;
+        }
+        if (ss.len >= services_max) return error.TooManyServices;
+        ss.items[ss.len] = sv;
+        ss.len += 1;
+    }
+
+    pub fn slice(ss: *const Services) []const Service {
+        return ss.items[0..ss.len];
+    }
+
+    pub fn byPort(ss: *const Services, port: u16) ?*const Service {
+        for (ss.slice()) |*sv| if (sv.port == port) return sv;
+        return null;
+    }
+
+    /// Whether the service on `port` is granted under the grant `grant`.
+    pub fn holds(ss: *const Services, port: u16, grant: u64) bool {
+        const sv = ss.byPort(port) orelse return false;
+        return sv.grant == grant;
+    }
+
+    /// Whether every service of `ss` is one of `other`, label included.
+    pub fn within(ss: *const Services, other: *const Services) bool {
+        for (ss.slice()) |*sv| {
+            const o = other.byPort(sv.port) orelse return false;
+            if (!o.same(sv)) return false;
+        }
+        return true;
     }
 };
 
@@ -305,6 +470,9 @@ pub const Policy = struct {
     /// In a limited computer, whether a host off its list is held for your answer rather than
     /// refused (`limited-ask-unlisted-hosts`).
     ask_unlisted: bool = false,
+    /// The services of your Mac the computer may reach on their own channel, in every mode
+    /// (`host-service-channel`).
+    services: Services = .{},
 
     /// Whether the policy lets a connection to `host` through.
     pub fn allows(p: *const Policy, host: []const u8) bool {
@@ -343,6 +511,9 @@ pub const Policy = struct {
             .hold, .deny => {},
         };
         if (p.ask_unlisted and !other.ask_unlisted) return true;
+        // A grant taken away, or granted again under another id, cuts every call the grant
+        // before let through (`RevokeAckedOnlyAfterCut`).
+        for (p.services.slice()) |*sv| if (!other.services.holds(sv.port, sv.grant)) return true;
         // A closed computer reads nothing, whatever its list says.
         return switch (p.mode) {
             .closed => false,
@@ -357,7 +528,8 @@ pub fn samePayload(a: *const Policy, b: *const Policy) bool {
     return a.mode == b.mode and a.ask_unlisted == b.ask_unlisted and
         a.hosts.within(&b.hosts) and b.hosts.within(&a.hosts) and
         a.read_hosts.within(&b.read_hosts) and b.read_hosts.within(&a.read_hosts) and
-        a.rules.within(&b.rules) and b.rules.within(&a.rules);
+        a.rules.within(&b.rules) and b.rules.within(&a.rules) and
+        a.services.within(&b.services) and b.services.within(&a.services);
 }
 
 /// The policy that lets through and reads only what both `a` and `b` do, at `a`'s epoch: never
@@ -365,20 +537,29 @@ pub fn samePayload(a: *const Policy, b: *const Policy) bool {
 pub fn narrowest(a: *const Policy, b: *const Policy) Policy {
     const mode = if (a.mode.width() <= b.mode.width()) a.mode else b.mode;
     var out: Policy = .{ .epoch = a.epoch, .mode = mode };
+    // The services both grant under the same grant: a service's channel is not the network, and
+    // a closed computer keeps it.
+    for (a.services.slice()) |sv| {
+        if (b.services.holds(sv.port, sv.grant)) out.services.add(sv) catch return .{ .epoch = a.epoch, .mode = .closed };
+    }
     switch (mode) {
-        .closed => return out,
-        .open => {},
+        // A closed computer reaches no host and reads none.
+        .closed => {},
+        .open => out.read_hosts = bothOf(&a.read_hosts, &b.read_hosts),
         // Each of `a` and `b` is limited or open: an open one lets every host of the other's list.
-        .limited => out.hosts = switch (a.mode) {
-            .limited => switch (b.mode) {
-                .limited => bothOf(&a.hosts, &b.hosts),
-                .closed, .open => a.hosts,
-            },
-            .closed, .open => b.hosts,
+        .limited => {
+            out.hosts = switch (a.mode) {
+                .limited => switch (b.mode) {
+                    .limited => bothOf(&a.hosts, &b.hosts),
+                    .closed, .open => a.hosts,
+                },
+                .closed, .open => b.hosts,
+            };
+            out.read_hosts = bothOf(&a.read_hosts, &b.read_hosts);
         },
     }
-    out.read_hosts = bothOf(&a.read_hosts, &b.read_hosts);
-    // Every rule that holds or denies, of either; the allow rules both have. Rules that do not
+    // Every rule that holds or denies, of either; the allow rules both have. A closed computer
+    // keeps them too: its services' rules decide the calls on their channels. Rules that do not
     // fit narrow it all the way.
     out.ask_unlisted = a.ask_unlisted and b.ask_unlisted;
     for ([_]*const Policy{ a, b }) |p| for (p.rules.slice()) |r| {
@@ -386,7 +567,7 @@ pub fn narrowest(a: *const Policy, b: *const Policy) Policy {
             .hold, .deny => true,
             .allow => a.rules.has(&r) and b.rules.has(&r),
         };
-        if (keep) out.rules.add(r) catch return .{ .epoch = a.epoch, .mode = .closed };
+        if (keep) out.rules.add(r) catch return .{ .epoch = a.epoch, .mode = .closed, .services = out.services };
     };
     return out;
 }
@@ -481,14 +662,36 @@ pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
     putHosts(buf, &w, &l.policy.read_hosts);
     putInt(u8, buf, &w, l.policy.rules.len);
     for (l.policy.rules.slice()) |*r| putRule(buf, &w, r);
+    putInt(u8, buf, &w, l.policy.services.len);
+    for (l.policy.services.slice()) |*sv| putService(buf, &w, sv);
     for (l.secrets[0..l.secret_count]) |s| putInt(u64, buf, &w, s);
     putInt(u32, buf, &w, std.hash.Crc32.hash(buf[0..w]));
     return buf[0..w];
 }
 
+/// A service: its port (u16), its grant's id (u64), its label as its length (u8) and bytes.
+fn putService(buf: []u8, w: *usize, sv: *const Service) void {
+    putInt(u16, buf, w, sv.port);
+    putInt(u64, buf, w, sv.grant);
+    putInt(u8, buf, w, sv.name_len);
+    put(buf, w, sv.name());
+}
+
+fn takeService(r: *Reader) DecodeError!Service {
+    const port = try r.int(u16);
+    const grant = try r.int(u64);
+    const name_text = try r.take(try r.int(u8));
+    return Service.init(port, grant, name_text) catch |err| switch (err) {
+        error.BadService => error.BadField,
+    };
+}
+
 /// A rule: its action (u8), then its id, host, method, path and reason, each as its length
 /// (u8; u16 for the path) and bytes, then the tools it matches (u8) and the kind it names, as
-/// its length (u8) and bytes. An empty method, path or kind names none.
+/// its length (u8) and bytes, then the port of the service it names (u16, 0 for none) and the
+/// comparison of the field it matches (u8, 0 for none), and when it names one, the field's key
+/// and its values' count (u8) and each value, as its length (u8) and bytes. An empty host,
+/// method, path or kind names none.
 fn putRule(buf: []u8, w: *usize, r: *const Rule) void {
     putInt(u8, buf, w, @backingInt(r.action));
     putInt(u8, buf, w, r.id_len);
@@ -504,6 +707,19 @@ fn putRule(buf: []u8, w: *usize, r: *const Rule) void {
     putInt(u8, buf, w, @backingInt(r.tool));
     putInt(u8, buf, w, r.tool_kind_len);
     put(buf, w, r.toolKind());
+    putInt(u16, buf, w, r.service);
+    const op = r.field_op orelse {
+        putInt(u8, buf, w, 0);
+        return;
+    };
+    putInt(u8, buf, w, @backingInt(op));
+    putInt(u8, buf, w, r.field_key_len);
+    put(buf, w, r.fieldKey());
+    putInt(u8, buf, w, r.field_values_len);
+    for (0..r.field_values_len) |i| {
+        putInt(u8, buf, w, r.field_value_lens[i]);
+        put(buf, w, r.fieldValue(i));
+    }
 }
 
 fn takeRule(r: *Reader) DecodeError!Rule {
@@ -526,10 +742,32 @@ fn takeRule(r: *Reader) DecodeError!Rule {
         else => return error.BadField,
     };
     const kind_text = try r.take(try r.int(u8));
-    const plain = Rule.init(action, id_text, host_text, method_text, path_text, reason_text) catch |err| switch (err) {
+    const service = try r.int(u16);
+    const made = if (service == 0)
+        Rule.init(action, id_text, host_text, method_text, path_text, reason_text)
+    else if (host_text.len != 0)
+        error.BadRule
+    else
+        Rule.initService(action, id_text, service, method_text, path_text, reason_text);
+    const plain = made catch |err| switch (err) {
         error.BadRule => return error.BadField,
     };
-    return plain.withTool(tool, kind_text) catch |err| switch (err) {
+    const tooled = plain.withTool(tool, kind_text) catch |err| switch (err) {
+        error.BadRule => return error.BadField,
+    };
+    const op: FieldOp = switch (try r.int(u8)) {
+        0 => return tooled,
+        1 => .equals,
+        2 => .prefix,
+        3 => .suffix,
+        else => return error.BadField,
+    };
+    const key = try r.take(try r.int(u8));
+    const count = try r.int(u8);
+    if (count == 0 or count > rule_field_values_max) return error.BadField;
+    var values: [rule_field_values_max][]const u8 = undefined;
+    for (values[0..count]) |*v| v.* = try r.take(try r.int(u8));
+    return tooled.withField(op, key, values[0..count]) catch |err| switch (err) {
         error.BadRule => error.BadField,
     };
 }
@@ -612,6 +850,14 @@ pub fn decode(bytes: []const u8) DecodeError!Lease {
         // A rule given twice is a lease the engine never writes.
         if (l.policy.rules.has(&rule)) return error.BadField;
         l.policy.rules.add(rule) catch return error.BadField;
+    }
+    const service_count = try r.int(u8);
+    if (service_count > services_max) return error.BadField;
+    for (0..service_count) |_| {
+        const sv = try takeService(&r);
+        // Two services on one port is a lease the engine never writes.
+        if (l.policy.services.byPort(sv.port) != null) return error.BadField;
+        l.policy.services.add(sv) catch return error.BadField;
     }
     var i: usize = 0;
     while (i < secret_count) : (i += 1) {
@@ -877,8 +1123,9 @@ test "a version 1, 2 or 3 lease is refused, and so are too many or bad read host
     var l = try sampleLease();
     var buf: [encoded_max]u8 = undefined;
     var bytes = buf[0..encode(&l, &buf).len];
-    // The same lease, said to be an older version, with its checksum made right.
-    for ([_]u16{ 1, 2, 3 }) |old| {
+    // The same lease, said to be an older version, with its checksum made right: version 4 had
+    // no services and no service rule.
+    for ([_]u16{ 1, 2, 3, 4 }) |old| {
         std.mem.writeInt(u16, bytes[8..10], old, .little);
         std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
         try testing.expectError(error.BadVersion, decode(bytes));
@@ -947,11 +1194,17 @@ test "the longest lease the format allows is exactly encoded_max bytes" {
     path[0] = '/';
     const method: [rule_method_max]u8 = @splat('P');
     const reason: [rule_reason_max]u8 = @splat('w');
+    // A service rule with a field at its longest takes more room than one that names a host.
+    const value: [rule_field_max]u8 = @splat('v');
+    const values: [rule_field_values_max][]const u8 = @splat(&value);
     for (0..rules_max) |k| {
         id[0] = 'a' + @as(u8, @intCast(k % 26));
         id[1] = 'a' + @as(u8, @intCast(k / 26));
-        try l.policy.rules.add(try Rule.init(.hold, &id, &name, &method, &path, &reason));
+        const plain = try Rule.initService(.hold, &id, 11434, &method, &path, &reason);
+        try l.policy.rules.add(try plain.withField(.prefix, &value, &values));
     }
+    var label: [service_name_max]u8 = @splat('s');
+    for (0..services_max) |k| try l.policy.services.add(try Service.init(@intCast(5000 + k), k + 1, &label));
     l.policy.ask_unlisted = true;
     for (&l.secrets, 1..) |*s, k| s.* = k;
     var buf: [encoded_max]u8 = undefined;
@@ -1048,4 +1301,105 @@ test "a rule added or an allow rule taken away narrows a policy; asking turned o
     try testing.expect(n.rules.has(&deny) and !n.rules.has(&allow));
     try testing.expect(!n.ask_unlisted);
     try testing.expect(!samePayload(&both, &with_allow));
+}
+
+test "a service rule with its field, and the services granted, read back; a bad one is refused" {
+    var l: Lease = .{ .computer = 3, .generation = 1, .run = true };
+    l.policy = .{ .epoch = 9, .mode = .closed };
+    const chat = try (try Rule.initService(.allow, "chat", 11434, "POST", "/api/chat", "")).withField(.prefix, "model", &.{ "llama3:", "qwen2.5:" });
+    const pull = try Rule.initService(.deny, "no-pull", 11434, "POST", "/api/pull", "no pulls");
+    try l.policy.rules.add(chat);
+    try l.policy.rules.add(pull);
+    try l.policy.services.add(try Service.init(11434, 7, "ollama"));
+    var buf: [encoded_max]u8 = undefined;
+    const back = try decode(encode(&l, &buf));
+    try testing.expect(samePayload(&back.policy, &l.policy));
+    try testing.expect(back.policy.rules.has(&chat) and back.policy.rules.has(&pull));
+    try testing.expectEqual(@as(u64, 7), back.policy.services.byPort(11434).?.grant);
+    try testing.expectEqualStrings("ollama", back.policy.services.byPort(11434).?.name());
+    try testing.expectEqualStrings("qwen2.5:", back.policy.rules.slice()[0].fieldValue(1));
+    // A service rule below 1024, one that names a tool, a field on a rule on the network, a field
+    // with no value or with a value of a space, and a service on a port below 1024 or with a grant
+    // id of 0, or a label in capitals.
+    try testing.expectError(error.BadRule, Rule.initService(.allow, "x", 80, "", "", ""));
+    try testing.expectError(error.BadRule, (try Rule.initService(.deny, "x", 11434, "", "", "")).withTool(.any, ""));
+    try testing.expectError(error.BadRule, (try Rule.init(.allow, "x", "api.example.com", "", "", "")).withField(.equals, "model", &.{"a"}));
+    try testing.expectError(error.BadRule, (try Rule.initService(.allow, "x", 11434, "", "", "")).withField(.equals, "model", &.{}));
+    try testing.expectError(error.BadRule, (try Rule.initService(.allow, "x", 11434, "", "", "")).withField(.equals, "model", &.{"a b"}));
+    try testing.expectError(error.BadService, Service.init(80, 1, "ollama"));
+    try testing.expectError(error.BadService, Service.init(11434, 0, "ollama"));
+    try testing.expectError(error.BadService, Service.init(11434, 1, "Ollama"));
+    // Two services on one port is a lease the engine never writes.
+    var two = l;
+    two.policy.services.items[1] = two.policy.services.items[0];
+    two.policy.services.items[1].grant = 8;
+    two.policy.services.len = 2;
+    try testing.expectError(error.BadField, decode(encode(&two, &buf)));
+}
+
+test "a grant removed, or granted again under another id, narrows a policy, and the narrowest holds only the grants both hold under one id" {
+    var granted: Policy = .{ .epoch = 3, .mode = .closed };
+    try granted.services.add(try Service.init(11434, 2, "ollama"));
+    try granted.services.add(try Service.init(5000, 3, "web"));
+    // Another grant added widens; none taken away.
+    var wider = granted;
+    wider.epoch = 4;
+    try wider.services.add(try Service.init(6000, 4, "more"));
+    try testing.expect(!granted.widerThan(&wider));
+    try testing.expect(wider.widerThan(&granted));
+    // A grant removed narrows.
+    var removed: Policy = .{ .epoch = 4, .mode = .closed };
+    try removed.services.add(try Service.init(5000, 3, "web"));
+    try testing.expect(granted.widerThan(&removed));
+    try testing.expect(!removed.widerThan(&granted));
+    // The same port granted again, revoked in between: its id changed, and that narrows, though
+    // the port is granted in both.
+    var again: Policy = .{ .epoch = 6, .mode = .closed };
+    try again.services.add(try Service.init(11434, 6, "ollama"));
+    try again.services.add(try Service.init(5000, 3, "web"));
+    try testing.expect(granted.widerThan(&again));
+    try testing.expect(again.widerThan(&granted));
+    try testing.expect(!samePayload(&granted, &again));
+    // The narrowest holds the grant both hold under one id, and not the port granted under two;
+    // a closed computer keeps its services.
+    const both = narrowest(&granted, &again);
+    try testing.expectEqual(@as(u8, 1), both.services.len);
+    try testing.expectEqual(@as(u16, 5000), both.services.slice()[0].port);
+    try testing.expect(!both.widerThan(&granted) and !both.widerThan(&again));
+    try testing.expect(samePayload(&narrowest(&granted, &granted), &granted));
+    // A grant's label alone changed: the same grant, and the same id.
+    var relabelled: Policy = .{ .epoch = 3, .mode = .closed };
+    try relabelled.services.add(try Service.init(11434, 2, "other"));
+    try relabelled.services.add(try Service.init(5000, 3, "web"));
+    try testing.expect(!granted.widerThan(&relabelled));
+    try testing.expect(!samePayload(&granted, &relabelled));
+}
+
+test "the narrowest of two policies, one closed, keeps their service rules as it keeps any rule: a hold or a deny of either, an allow of both" {
+    const chat = try (try Rule.initService(.allow, "allow-chat", 11434, "POST", "/api/chat", "")).withField(.prefix, "model", &.{"llama3.2:"});
+    const tags = try Rule.initService(.allow, "allow-tags", 11434, "GET", "/api/tags", "");
+    const pull = try Rule.initService(.deny, "deny-pull", 11434, "", "/api/pull", "no pulls");
+    const show = try Rule.initService(.hold, "hold-show", 11434, "POST", "/api/show", "");
+    for ([_]Mode{ .closed, .limited, .open }) |mode| {
+        var a: Policy = .{ .epoch = 5, .mode = mode };
+        try a.services.add(try Service.init(11434, 2, "ollama"));
+        try a.rules.add(chat);
+        try a.rules.add(tags);
+        try a.rules.add(pull);
+        var b: Policy = .{ .epoch = 5, .mode = .closed };
+        try b.services.add(try Service.init(11434, 2, "ollama"));
+        try b.rules.add(chat);
+        try b.rules.add(show);
+        for ([_][2]*const Policy{ .{ &a, &b }, .{ &b, &a } }) |pair| {
+            const n = narrowest(pair[0], pair[1]);
+            try testing.expectEqual(Mode.closed, n.mode);
+            try testing.expect(n.services.holds(11434, 2));
+            // The allow both have, and the deny and the hold that one has each; not the allow
+            // only one has.
+            try testing.expect(n.rules.has(&chat) and n.rules.has(&pull) and n.rules.has(&show));
+            try testing.expect(!n.rules.has(&tags));
+            try testing.expectEqual(@as(u8, 3), n.rules.len);
+            try testing.expectEqual(@as(u8, 0), n.hosts.len + n.read_hosts.len);
+        }
+    }
 }

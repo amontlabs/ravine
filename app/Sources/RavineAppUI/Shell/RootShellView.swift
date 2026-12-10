@@ -1142,6 +1142,10 @@ private struct HeldRequestRow: View {
         let problem = Self.problem(store, key)
         let name = computer?.name ?? "Computer #\(row.computer)"
         let history = store.projection?.history
+        // A call to a service on this Mac names its port and the label you gave it, and no host.
+        let heldHost: String = row.isServiceCall
+            ? "127.0.0.1:\(row.service)" + (computer?.services.first { $0.port == row.service }.map { " (\($0.name))" } ?? "")
+            : row.host
 
         HStack(alignment: .center, spacing: 12) {
             Text(verbatim: name)
@@ -1153,7 +1157,7 @@ private struct HeldRequestRow: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 8) {
-                    Text(verbatim: row.host)
+                    Text(verbatim: heldHost)
                         .font(RavineFonts.font(size: 13.5, weight: .semibold))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
@@ -1272,7 +1276,8 @@ private struct HeldRequestRow: View {
         .onHover { hovering = $0 }
         .ravineAnimation(Motion.hover, value: hovering)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(DesignCopy.Asks.title): \(row.host) from \(name)")
+        .accessibilityLabel("\(DesignCopy.Asks.title): \(heldHost) from \(name)")
+        .help(row.isServiceCall ? DesignCopy.Asks.serviceOnceOnly : "")
     }
 
     /// Why the last answer on this line was not taken. The engine refuses with `expired` an
@@ -1293,6 +1298,10 @@ private struct HeldRequestRow: View {
 /// says so (`AskDenyScope`).
 enum AskAnswers {
     static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {
+        // A held call to a service is answered once: Allow once or Deny, never a rule.
+        if row.isServiceCall {
+            return [(.deny, DesignCopy.Asks.denyWhy), (.allowOnce, DesignCopy.Asks.allowOnceWhy)]
+        }
         var out: [(action: AskAction, why: String)] = [
             (.deny, DesignCopy.Asks.denyWhy),
             (.alwaysDeny, alwaysDenyWhy(row.tool)),

@@ -25,6 +25,8 @@ const Expected = struct {
     rules: []const []const u8 = &.{},
     decoders: []const []const u8 = &.{},
     panels: []const []const u8 = &.{},
+    /// The ports of your Mac the extension asks to reach.
+    service_ports: []const u16 = &.{},
 };
 
 const expected = [_]Expected{
@@ -34,6 +36,49 @@ const expected = [_]Expected{
     .{ .id = "github", .name = "GitHub", .hosts = &.{ "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, .read = &.{"api.github.com"}, .template = "github-token", .env_var = "GITHUB_TOKEN", .secret_hosts = &.{ "api.github.com", "github.com" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "" },
     .{ .id = "npm", .name = "npm", .hosts = &.{"registry.npmjs.org"}, .read = &.{}, .template = "npm-token", .env_var = "NPM_TOKEN", .secret_hosts = &.{"registry.npmjs.org"}, .places = &.{"authorization:Bearer"}, .prefix = "npm_" },
     .{ .id = "pypi", .name = "PyPI", .hosts = &.{ "pypi.org", "upload.pypi.org", "files.pythonhosted.org" }, .read = &.{}, .template = "pypi-token", .env_var = "PYPI_TOKEN", .secret_hosts = &.{ "pypi.org", "upload.pypi.org" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "pypi-" },
+    // No host and no secret: it asks to reach two ports of your Mac and brings rules for them.
+    .{
+        .id = "local-model",
+        .name = "Local Model",
+        .hosts = &.{},
+        .read = &.{},
+        .template = "",
+        .env_var = "",
+        .secret_hosts = &.{},
+        .places = &.{},
+        .prefix = "",
+        .service_ports = &.{ 11434, 1234 },
+        .rules = &.{
+            "allow-ollama-list-models",
+            "allow-ollama-version",
+            "allow-ollama-openai-models",
+            "allow-ollama-chat-model",
+            "allow-ollama-chat-model-tag",
+            "allow-ollama-generate-model",
+            "allow-ollama-generate-model-tag",
+            "allow-ollama-show-model",
+            "allow-ollama-show-model-tag",
+            "allow-ollama-openai-chat-model",
+            "allow-ollama-openai-chat-model-tag",
+            "deny-ollama-pull",
+            "deny-ollama-push",
+            "deny-ollama-delete",
+            "deny-ollama-create",
+            "deny-ollama-copy",
+            "deny-ollama-blobs",
+            "deny-ollama-cloud-chat",
+            "deny-ollama-cloud-generate",
+            "deny-ollama-cloud-show",
+            "deny-ollama-cloud-embed",
+            "deny-ollama-cloud-embeddings",
+            "deny-ollama-cloud-openai-chat",
+            "deny-ollama-cloud-openai-completions",
+            "deny-ollama-cloud-openai-embeddings",
+            "deny-ollama-cloud-openai-responses",
+            "allow-lm-studio-models",
+            "allow-lm-studio-chat",
+        },
+    },
 };
 
 fn expectStrings(want: []const []const u8, got: []const []const u8) !void {
@@ -66,13 +111,19 @@ test "every shipped extension is read, makes no computer, and brings exactly its
         try testing.expect(!g.needs_computer);
         try expectStrings(want.hosts, g.hosts_to_allow);
         try expectStrings(want.read, g.hosts_to_read);
-        try testing.expectEqual(@as(usize, 1), g.secret_templates.len);
-        const t = g.secret_templates[0];
-        try testing.expectEqualStrings(want.template, t.template);
-        try testing.expectEqualStrings(want.env_var, t.env_var);
-        try expectStrings(want.secret_hosts, t.hosts);
-        try expectStrings(want.places, t.places);
-        try testing.expectEqualStrings(want.prefix, t.known_prefix);
+        try testing.expectEqual(want.service_ports.len, g.services.len);
+        for (want.service_ports, g.services) |port, svc| try testing.expectEqual(port, svc.port);
+        if (want.template.len == 0) {
+            try testing.expectEqual(@as(usize, 0), g.secret_templates.len);
+        } else {
+            try testing.expectEqual(@as(usize, 1), g.secret_templates.len);
+            const t = g.secret_templates[0];
+            try testing.expectEqualStrings(want.template, t.template);
+            try testing.expectEqualStrings(want.env_var, t.env_var);
+            try expectStrings(want.secret_hosts, t.hosts);
+            try expectStrings(want.places, t.places);
+            try testing.expectEqualStrings(want.prefix, t.known_prefix);
+        }
         try testing.expectEqual(want.rules.len, g.rules.len);
         for (want.rules, g.rules) |id, r| try testing.expectEqualStrings(id, r.id);
         try expectStrings(want.decoders, g.decoders);
@@ -121,7 +172,7 @@ test "a shipped extension's grants read the same every time, as text and as JSON
         \\{"id":"anthropic","name":"Anthropic","digest":"
         ,
         &hex,
-        \\","kind":"declarative","needs_computer":false,"hosts_to_allow":["api.anthropic.com"],"hosts_to_read":["api.anthropic.com"],"secret_templates":[{"template":"anthropic-api-key","env_var":"ANTHROPIC_API_KEY","hosts":["api.anthropic.com"],"places":["header:x-api-key","authorization:Bearer"],"known_prefix":"sk-ant-"}],"rules":{"allow":1,"hold":1,"deny":0,"list":[{"id":"allow-anthropic-web-search","action":"allow","host":"api.anthropic.com","fact":"tool_declared","versioned_prefix":"web_search_"},{"id":"hold-anthropic-web-fetch","action":"hold","host":"api.anthropic.com","fact":"tool_declared","versioned_prefix":"web_fetch_","ask":"Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any address from Anthropic's servers, outside the hosts this computer allows."}]},"decoders":["messages.rvn"],"panels":["traffic.json"],"tools":[]}
+        \\","kind":"declarative","needs_computer":false,"hosts_to_allow":["api.anthropic.com"],"hosts_to_read":["api.anthropic.com"],"services":[],"secret_templates":[{"template":"anthropic-api-key","env_var":"ANTHROPIC_API_KEY","hosts":["api.anthropic.com"],"places":["header:x-api-key","authorization:Bearer"],"known_prefix":"sk-ant-"}],"rules":{"allow":1,"hold":1,"deny":0,"list":[{"id":"allow-anthropic-web-search","action":"allow","host":"api.anthropic.com","fact":"tool_declared","versioned_prefix":"web_search_"},{"id":"hold-anthropic-web-fetch","action":"hold","host":"api.anthropic.com","fact":"tool_declared","versioned_prefix":"web_fetch_","ask":"Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any address from Anthropic's servers, outside the hosts this computer allows."}]},"decoders":["messages.rvn"],"panels":["traffic.json"],"tools":[]}
     });
     defer gpa.free(want_json);
     try testing.expectEqualStrings(want_json, json);
@@ -191,6 +242,232 @@ test "extension-manifest-inspect-enable-and-prefill" {
     var again = try reg.planEnable(gpa, "github", shown, after.policy);
     defer again.deinit();
     try testing.expect(again.grantsNothing());
+}
+
+/// An extension that asks to reach one service of your Mac and has a rule on it of each kind.
+const with_service =
+    \\{"v":1,"kind":"declarative","id":"svc","name":"Service",
+    \\ "presets":{"services":[{"id":"ollama","name":"Ollama","port":11434},{"id":"other","name":"Other","port":8080}]},
+    \\ "rules":[
+    \\  {"id":"allow-tags","when":{"service":11434,"method":"GET","path":"/api/tags"},"action":"allow"},
+    \\  {"id":"allow-chat","when":{"service":11434,"method":"POST","path":"/api/chat","field":{"key":"model","prefix":["llama3.2:","qwen3:"]}},"action":"allow"},
+    \\  {"id":"hold-all","when":{"service":8080},"action":"hold","ask":"Let the computer call this service?"},
+    \\  {"id":"deny-pull","when":{"service":11434,"path":"/api/pull"},"action":"deny"}]}
+;
+
+test "a manifest names services and rules on them, and enabling shows a service and never grants it" {
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    const entry = try reg.importManifest(with_service, null);
+    const g = entry.manifest.grants();
+    try testing.expectEqual(@as(usize, 2), g.services.len);
+    try testing.expectEqualStrings("ollama", g.services[0].id);
+    try testing.expectEqualStrings("Ollama", g.services[0].name);
+    try testing.expectEqual(@as(u16, 11434), g.services[0].port);
+    try testing.expectEqual(@as(usize, 2), g.rule_counts.allow);
+    try testing.expectEqual(@as(usize, 1), g.rule_counts.hold);
+    try testing.expectEqual(@as(usize, 1), g.rule_counts.deny);
+    // A rule on a service names no host, no fact and no kind.
+    for (g.rules) |r| {
+        try testing.expectEqualStrings("", r.host);
+        try testing.expectEqualStrings("", r.fact);
+        try testing.expect(r.service != 0);
+    }
+    const chat = g.rules[1];
+    try testing.expectEqualStrings("POST", chat.method);
+    try testing.expectEqualStrings("/api/chat", chat.path);
+    try testing.expectEqualStrings("model", chat.field.?.key);
+    try testing.expectEqual(manifest.FieldOp.prefix, chat.field.?.op);
+    try expectStrings(&.{ "llama3.2:", "qwen3:" }, chat.field.?.values);
+    try testing.expect(g.rules[2].field == null and g.rules[2].method.len == 0 and g.rules[2].path.len == 0);
+
+    // The services are one line each, ahead of the rules, in the text the app shows too.
+    const text = try textOf(g);
+    defer gpa.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "Hosts read: none\nAsks to reach port 11434 on your Mac (Ollama)\nAsks to reach port 8080 on your Mac (Other)\nSecret templates: none\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  allow allow-chat: port 11434, method POST, path /api/chat, field model starts with \"llama3.2:\" or \"qwen3:\"\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  hold hold-all: port 8080, asks \"Let the computer call this service?\"\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "  deny deny-pull: port 11434, path /api/pull\n") != null);
+
+    // Enabling shows each service the computer cannot reach yet, and installs the rules only: no
+    // host, and nothing that grants a service.
+    var plan = try reg.planEnable(gpa, "svc", g.digest, .{});
+    defer plan.deinit();
+    try testing.expectEqual(@as(usize, 2), plan.services_to_reach.len);
+    try testing.expectEqual(@as(usize, 4), plan.rules_to_add.len);
+    try testing.expectEqual(@as(usize, 0), plan.hosts_to_allow.len);
+    try testing.expectEqual(@as(usize, 0), plan.hosts_to_read.len);
+    try testing.expect(!plan.grantsNothing());
+    var after = try plan.applyTo(gpa, .{});
+    defer after.deinit();
+    try testing.expectEqual(@as(usize, 4), after.policy.rules.len);
+    try testing.expectEqual(@as(usize, 0), after.policy.services.len);
+
+    // A computer that may reach one of them already is not shown it again.
+    var some = try reg.planEnable(gpa, "svc", g.digest, .{ .services = &.{11434} });
+    defer some.deinit();
+    try testing.expectEqual(@as(usize, 1), some.services_to_reach.len);
+    try testing.expectEqual(@as(u16, 8080), some.services_to_reach[0].port);
+
+    // The plan holds copies: it outlives the extension.
+    var copy = try reg.planEnable(gpa, "svc", g.digest, .{});
+    try reg.remove("svc");
+    defer copy.deinit();
+    try testing.expectEqualStrings("Ollama", copy.services_to_reach[0].name);
+    try testing.expectEqualStrings("llama3.2:", copy.rules_to_add[1].field.?.values[0]);
+    try testing.expectEqualStrings("/api/chat", copy.rules_to_add[1].path);
+}
+
+test "a service rule is another rule when its port, method, path or field changes" {
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    const base = try reg.importManifest(with_service, null);
+    const chat = base.manifest.rules[1];
+    const changes = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"service\":11434,\"method\":\"POST\",\"path\":\"/api/chat\",\"field\":{\"key\":\"model\",\"prefix\"", .to = "\"service\":8080,\"method\":\"POST\",\"path\":\"/api/chat\",\"field\":{\"key\":\"model\",\"prefix\"" },
+        .{ .from = "\"method\":\"POST\"", .to = "\"method\":\"PUT\"" },
+        .{ .from = "\"path\":\"/api/chat\"", .to = "\"path\":\"/api/chat/\"" },
+        .{ .from = "\"key\":\"model\"", .to = "\"key\":\"name\"" },
+        .{ .from = "\"prefix\":[\"llama3.2:\",\"qwen3:\"]", .to = "\"suffix\":[\"llama3.2:\",\"qwen3:\"]" },
+        .{ .from = "\"prefix\":[\"llama3.2:\",\"qwen3:\"]", .to = "\"prefix\":[\"llama3.2:\"]" },
+        .{ .from = "\"prefix\":[\"llama3.2:\",\"qwen3:\"]", .to = "\"prefix\":[\"qwen3:\",\"llama3.2:\"]" },
+        .{ .from = ",\"field\":{\"key\":\"model\",\"prefix\":[\"llama3.2:\",\"qwen3:\"]}", .to = "" },
+    };
+    for (changes) |c| {
+        const bytes = try std.mem.replaceOwned(u8, gpa, with_service, c.from, c.to);
+        defer gpa.free(bytes);
+        try testing.expect(!std.mem.eql(u8, bytes, with_service));
+        var m = manifest.parseAndValidate(gpa, bytes, null) catch |err| {
+            std.debug.print("{s} -> {s}: {t}\n", .{ c.from, c.to, err });
+            return err;
+        };
+        defer m.deinit();
+        const other = for (m.rules) |r| {
+            if (std.mem.eql(u8, r.id, "allow-chat")) break r;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(!std.mem.eql(u8, &chat.digest, &other.digest));
+    }
+    // The same bytes make the same digest.
+    var again = try manifest.parseAndValidate(gpa, with_service, null);
+    defer again.deinit();
+    try testing.expectEqualSlices(u8, &chat.digest, &again.rules[1].digest);
+    // A rule of a computer from an earlier version of the extension is replaced, with its field.
+    const old: registry.Policy = .{ .rules = &.{.{ .extension = "svc", .rule = "allow-chat", .action = .allow, .digest = @splat(7) }} };
+    var plan = try reg.planEnable(gpa, "svc", base.manifest.digest, old);
+    defer plan.deinit();
+    try testing.expectEqual(@as(usize, 1), plan.rules_replaced.len);
+    try testing.expectEqual(@as(usize, 4), plan.rules_to_add.len);
+}
+
+test "the manifest as the app reads it holds the services and the rules on them" {
+    const read = try manifest.answer(gpa, with_service);
+    defer switch (read) {
+        .manifest, .refused => |t| gpa.free(t),
+    };
+    const text = switch (read) {
+        .manifest => |t| t,
+        .refused => return error.TestUnexpectedResult,
+    };
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+    defer parsed.deinit();
+    const services = parsed.value.object.get("presets").?.object.get("services").?.array.items;
+    try testing.expectEqual(@as(usize, 2), services.len);
+    try testing.expectEqualStrings("Ollama", services[0].object.get("name").?.string);
+    try testing.expectEqual(@as(i64, 11434), services[0].object.get("port").?.integer);
+    const rules = parsed.value.object.get("rules").?.array.items;
+    const chat = rules[1].object.get("when").?.object;
+    try testing.expectEqual(@as(i64, 11434), chat.get("service").?.integer);
+    try testing.expectEqualStrings("POST", chat.get("method").?.string);
+    try testing.expectEqualStrings("/api/chat", chat.get("path").?.string);
+    const field = chat.get("field").?.object;
+    try testing.expectEqualStrings("model", field.get("key").?.string);
+    try testing.expectEqualStrings("prefix", field.get("op").?.string);
+    try testing.expectEqualStrings("qwen3:", field.get("values").?.array.items[1].string);
+    // What a rule leaves out is `null`, and a rule on a service has no host.
+    const all = rules[2].object.get("when").?.object;
+    try testing.expect(all.get("method").? == .null and all.get("path").? == .null and all.get("field").? == .null);
+    try testing.expect(all.get("host") == null);
+    // A manifest with no service writes an empty list, and a rule on a host writes what it did.
+    const plain = try manifest.answer(gpa, acme);
+    defer switch (plain) {
+        .manifest, .refused => |t| gpa.free(t),
+    };
+    try testing.expect(std.mem.indexOf(u8, plain.manifest, "\"services\":[]") != null);
+    try testing.expect(std.mem.indexOf(u8, plain.manifest, "\"when\":{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"versioned_prefix\":\"delete_\"}}") != null);
+}
+
+test "services, field values and ports are held at their limits on both sides" {
+    var diag: manifest.Diagnostic = .{};
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    // The services: the limit, then one more.
+    for ([_]usize{ manifest.limits.services, manifest.limits.services + 1 }) |n| {
+        list.clearRetainingCapacity();
+        try list.appendSlice(gpa, "{\"v\":1,\"kind\":\"declarative\",\"id\":\"many\",\"name\":\"Many\",\"presets\":{\"services\":[");
+        for (0..n) |i| {
+            if (i > 0) try list.append(gpa, ',');
+            try list.print(gpa, "{{\"id\":\"s{d}\",\"name\":\"S\",\"port\":{d}}}", .{ i, 2000 + i });
+        }
+        try list.appendSlice(gpa, "]}}");
+        if (n <= manifest.limits.services) {
+            var m = try manifest.parseAndValidate(gpa, list.items, &diag);
+            m.deinit();
+        } else {
+            try testing.expectError(error.TooMany, manifest.parseAndValidate(gpa, list.items, &diag));
+            try testing.expectEqualStrings("presets.services", diag.field());
+        }
+    }
+    // The values of a field: the limit, then one more.
+    for ([_]usize{ manifest.limits.field_values, manifest.limits.field_values + 1 }) |n| {
+        list.clearRetainingCapacity();
+        try list.appendSlice(gpa, "{\"v\":1,\"kind\":\"declarative\",\"id\":\"many\",\"name\":\"Many\",\"presets\":{\"services\":[{\"id\":\"s\",\"name\":\"S\",\"port\":2000}]},\"rules\":[{\"id\":\"r\",\"when\":{\"service\":2000,\"field\":{\"key\":\"model\",\"equals\":[");
+        for (0..n) |i| {
+            if (i > 0) try list.append(gpa, ',');
+            try list.print(gpa, "\"v{d}\"", .{i});
+        }
+        try list.appendSlice(gpa, "]}},\"action\":\"allow\"}]}");
+        if (n <= manifest.limits.field_values) {
+            var m = try manifest.parseAndValidate(gpa, list.items, &diag);
+            m.deinit();
+        } else {
+            try testing.expectError(error.TooMany, manifest.parseAndValidate(gpa, list.items, &diag));
+            try testing.expectEqualStrings("rules[0].when.field.equals", diag.field());
+        }
+    }
+    // The ports: the lowest and the highest, and one outside on each side.
+    for ([_]struct { port: []const u8, ok: bool }{
+        .{ .port = "1023", .ok = false },
+        .{ .port = "1024", .ok = true },
+        .{ .port = "65535", .ok = true },
+        .{ .port = "65536", .ok = false },
+        .{ .port = "0", .ok = false },
+        .{ .port = "-1", .ok = false },
+        .{ .port = "99999999999999999999", .ok = false },
+    }) |c| {
+        list.clearRetainingCapacity();
+        try list.print(gpa, "{{\"v\":1,\"kind\":\"declarative\",\"id\":\"p\",\"name\":\"P\",\"presets\":{{\"services\":[{{\"id\":\"s\",\"name\":\"S\",\"port\":{s}}}]}}}}", .{c.port});
+        if (c.ok) {
+            var m = try manifest.parseAndValidate(gpa, list.items, &diag);
+            m.deinit();
+        } else {
+            // A number that is not an integer of i64 is not read as an integer at all.
+            const want: anyerror = if (std.mem.eql(u8, c.port, "99999999999999999999")) error.WrongType else error.BadPort;
+            try testing.expectError(want, manifest.parseAndValidate(gpa, list.items, &diag));
+            try testing.expectEqualStrings("presets.services[0].port", diag.field());
+        }
+    }
+    // Methods, paths and field texts one by one.
+    for ([_][]const u8{ "GET", "POST", "M" }) |m| try testing.expect(manifest.validMethod(m));
+    for ([_][]const u8{ "", "get", "GET ", "G3T", "ABCDEFGHIJKLMNOPQ" }) |m| try testing.expect(!manifest.validMethod(m));
+    for ([_][]const u8{ "/", "/api/tags", "/api/blobs/", "/a%41", "/a%2", "/a.b", "/...", "/%2e%2e%2e" }) |p| try testing.expect(manifest.validPrefixPath(p));
+    for ([_][]const u8{ "", "api", "/a/./b", "/a/../b", "/a/%2e/b", "/a/%2E%2e/b", "/.", "/..", "/a;b", "/a%2fb", "/a%5Cb", "/a\\b", "/a b", "/a\"b", "/\xc3\xa9", "/a\x01" }) |p| try testing.expect(!manifest.validPrefixPath(p));
+    var long: [manifest.limits.path_bytes + 1]u8 = undefined;
+    @memset(&long, 'a');
+    long[0] = '/';
+    try testing.expect(!manifest.validPrefixPath(&long));
+    try testing.expect(manifest.validPrefixPath(long[0..manifest.limits.path_bytes]));
+    for ([_][]const u8{ "model", "llama3.2:", "-cloud", long[0..manifest.limits.field_bytes] }) |t| try testing.expect(manifest.validFieldText(t));
+    for ([_][]const u8{ "", "a b", "a\"b", "a\\b", "\xc3\xa9", long[0 .. manifest.limits.field_bytes + 1] }) |t| try testing.expect(!manifest.validFieldText(t));
 }
 
 /// The registry's ids, in order, and the names of the store's files, sorted.
@@ -1073,7 +1350,7 @@ test "every case of the parity corpus is read as the app reads it" {
     const corpus = try std.json.parseFromSliceLeaky(std.json.Value, a, parity_corpus, .{});
     const base = corpus.object.get("base").?.string;
     const cases = corpus.object.get("cases").?.array.items;
-    try testing.expect(cases.len >= 100);
+    try testing.expect(cases.len >= 190);
     for (cases) |c| {
         const case = c.object;
         const name = case.get("name").?.string;

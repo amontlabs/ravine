@@ -44,13 +44,19 @@ public protocol RavineClientProtocol: Sendable {
     func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
     func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists
     /// A rule on requests, or, when `rule.tool` matches tools, a tool rule as
-    /// `networkAddToolRule` adds it.
+    /// `networkAddToolRule` adds it, or, when `rule.service` is a port, a rule of that service.
     func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult
     /// A tool rule: it matches the tools a limited computer's model call to `host` turns on that
     /// the provider runs, and no request. `tool` is not `none`. `reason` may be empty.
     func networkAddToolRule(
         computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String
     ) throws(RavineError) -> RavineAcceptedResult
+    /// Grants `computer` a channel to `127.0.0.1:port` of this Mac under the label `name`, in every
+    /// network mode. It is in the computer's row once its boundary applied it.
+    func networkGrantService(computer: UInt64, port: UInt16, name: String) throws(RavineError) -> RavineAcceptedResult
+    /// Takes that channel back: gone from the row at once, in force once the boundary confirms
+    /// after it cut every connection under the grant.
+    func networkRevokeService(computer: UInt64, port: UInt16) throws(RavineError) -> RavineAcceptedResult
     func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult
     func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult
     /// Your answer to line `line` of the ask line for `fingerprint`, on the ask as it was at

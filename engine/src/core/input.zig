@@ -52,6 +52,8 @@ pub const Call = union(enum(u8)) {
     extensions_enable: api.SealedExtensionChange = 30,
     extensions_remove: api.ExtensionRemove = 31,
     computers_import: api.ImportFiles = 32,
+    network_grant_service: api.ServiceGrantChange = 33,
+    network_revoke_service: api.ServiceRef = 34,
 };
 
 /// One thing an extension's install or enable adds to a computer that it lacks.
@@ -129,6 +131,9 @@ pub const Held = struct {
     rule: api.RuleId = .{},
     /// The kind of the tool a tool rule holds it for; empty otherwise.
     tool: api.ToolKind = .{},
+    /// The port of the service on your Mac a held call goes to; 0 for a request on the network,
+    /// which names its host. A held call to a service names no host.
+    service: u16 = 0,
 };
 
 /// The yes of line `line` was spent, or used up by a deny: the line is done.
@@ -296,6 +301,7 @@ fn asCalled(call: *const Call) Call {
         .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => {},
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => {},
         .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
+        .network_grant_service, .network_revoke_service => {},
         .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => {},
         .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close => {},
         .extensions_disable, .extensions_remove => {},
@@ -327,6 +333,8 @@ fn mutation(wire: *const api.SealedCall) Call {
             .ask_unlisted => |a| .{ .network_ask_unlisted = a },
             .answer_ask => |a| .{ .network_answer_ask = a },
             .dismiss_ask => |a| .{ .network_dismiss_ask = a },
+            .grant_service => |a| .{ .network_grant_service = a },
+            .revoke_service => |a| .{ .network_revoke_service = a },
         },
         .secrets => |c| switch (c) {
             .add => |*a| .{ .secrets_add = .{
@@ -379,7 +387,10 @@ fn check(body: *const Body) ValidationError!void {
             },
             .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
             .held => |*h| {
-                if (!validHost(try text(&h.host))) return error.InvalidHost;
+                // A held call to a service names its port and no host; any other names a host.
+                if (h.service != 0) {
+                    if ((try text(&h.host)).len != 0 or h.port != 0) return error.InvalidInput;
+                } else if (!validHost(try text(&h.host))) return error.InvalidHost;
                 if (!validMethod(try text(&h.method), true)) return error.InvalidInput;
                 if (!validRuleText(try text(&h.path))) return error.InvalidInput;
                 const rule = try text(&h.rule);
@@ -446,6 +457,9 @@ fn checkCall(call: *const Call) ValidationError!void {
         .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => |*a| {
             if (!validHost(try text(&a.host))) return error.InvalidHost;
         },
+        // The port is the core's to refuse, by name (`invalid_port`); the label is checked here.
+        .network_grant_service => |*a| if (!validServiceName(try text(&a.name))) return error.InvalidInput,
+        .network_revoke_service => {},
         .secrets_add => |*a| {
             if (!validSecretName(try text(&a.name))) return error.InvalidInput;
             const hosts = a.allowed_hosts.checkedSlice() orelse return error.InvalidInput;
@@ -495,11 +509,60 @@ fn checkRuleText(r: *const api.Rule) ValidationError!void {
     const id = try text(&r.id);
     // `ask-<line>` names the rule an answer to an ask adds, so no other rule takes it.
     if (!validRuleId(id) or std.mem.startsWith(u8, id, ask_rule_prefix)) return error.InvalidInput;
-    if (!validHost(try text(&r.host))) return error.InvalidHost;
+    try checkTarget(r);
     if (!validMethod(try text(&r.method), true)) return error.InvalidInput;
     if (!validRulePath(try text(&r.path))) return error.InvalidInput;
     if (!validRuleText(try text(&r.reason))) return error.InvalidInput;
     try checkToolMatch(r);
+    try checkFieldMatch(r);
+}
+
+/// A rule names exactly one of a host and a service. A service rule names a port a service may
+/// be granted on, no host and no tool: a channel to a service is not the network.
+fn checkTarget(r: *const api.Rule) ValidationError!void {
+    if (r.service == 0) {
+        if (!validHost(try text(&r.host))) return error.InvalidHost;
+        return;
+    }
+    if (r.service < service_port_min or (try text(&r.host)).len != 0) return error.InvalidInput;
+    switch (r.tool) {
+        .none => {},
+        .any, .equals, .versioned_prefix => return error.InvalidInput,
+    }
+}
+
+/// A field match is on a service rule alone, and names a key and 1 to `api.field_values_max`
+/// values, each of `validFieldText`.
+pub fn checkFieldMatch(r: *const api.Rule) ValidationError!void {
+    const f = if (r.field) |*f| f else return;
+    if (r.service == 0) return error.InvalidInput;
+    if (!validFieldText(try text(&f.key))) return error.InvalidInput;
+    const values = f.values.checkedSlice() orelse return error.InvalidInput;
+    if (values.len == 0) return error.InvalidInput;
+    for (values) |*v| if (!validFieldText(try text(v))) return error.InvalidInput;
+}
+
+/// A body field's key or a value a rule compares it with: 1 to 64 bytes, each visible ASCII
+/// other than `"` and `\`, so a frame, a lease and the record carry it as it is.
+pub fn validFieldText(t: []const u8) bool {
+    if (t.len == 0 or t.len > api.FieldKey.capacity) return false;
+    for (t) |c| if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
+    return true;
+}
+
+/// The lowest port of your Mac a service may be granted on: below it, only a privileged program
+/// listens.
+pub const service_port_min: u16 = 1024;
+
+/// A service's label: 1 to 32 bytes of lowercase letters, digits and `-`, starting with a
+/// letter.
+pub fn validServiceName(name: []const u8) bool {
+    if (name.len == 0 or name.len > api.ServiceName.capacity) return false;
+    if (!std.ascii.isLower(name[0])) return false;
+    for (name) |c| {
+        if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return false;
+    }
+    return true;
 }
 
 /// A rule that matches tools names a kind of 1 to 64 visible bytes, or none for `any`, and no

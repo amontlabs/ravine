@@ -22,6 +22,13 @@ pub const NetworkMode = enum { open, limited, closed };
 /// computer's own (`foreign-credential-on-a-secret-host`).
 pub const Subscription = struct { host: []const u8, account: []const u8 };
 
+/// A service of your Mac granted to the computer (`host-service-channel`): its port on the Mac's
+/// loopback, the label you gave it, and its grant's id, the number of the policy that made it.
+pub const Service = struct { port: u16, name: []const u8 = "", grant: u64 };
+
+/// The most services one computer is granted.
+pub const services_max = 8;
+
 const File = struct {
     computer: []const u8,
     /// The policy's number: each change the engine makes to the computer's network setting or
@@ -66,7 +73,15 @@ const File = struct {
         /// `versioned_prefix`, the last two of `tool_kind`. None for a rule that matches requests.
         tool: ?[]const u8 = null,
         tool_kind: []const u8 = "",
+        /// The port of the service a service rule decides calls to; 0 for a rule on the
+        /// network.
+        service: u16 = 0,
+        /// The field of a call's body a service rule matches: its key, `equals`, `prefix` or
+        /// `suffix`, and the values.
+        field: ?struct { key: []const u8, op: []const u8, values: []const []const u8 } = null,
     } = &.{},
+    /// The services of your Mac the computer may reach, each on its own channel, in every mode.
+    services: []const Service = &.{},
     /// The version the rules are issued at: the engine's policy epoch. 0: the configuration's
     /// own epoch.
     rule_version: u64 = 0,
@@ -100,6 +115,8 @@ pub const Config = struct {
     hold_whole_max: usize,
     tls13_only_inside: bool,
     rules: []const rules_mod.Rule,
+    /// The services granted, at most one per port.
+    services: []const Service,
     ask_unlisted: bool,
     /// The version the rules are issued at (`rule_version`): what every decision is stamped with.
     rule_version: u64,
@@ -212,8 +229,19 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
             .path_prefix = r.path_prefix,
             .reason = r.reason,
             .tool = try toolMatchOf(r.tool, r.tool_kind),
+            .service = r.service,
+            .field = if (r.field) |f| .{
+                .key = f.key,
+                .op = rules_mod.FieldOp.parse(f.op) orelse return error.BadRule,
+                .values = f.values,
+            } else null,
         };
         if (!out.valid()) return error.BadRule;
+    }
+    if (file.services.len > services_max) return error.BadConfig;
+    for (file.services, 0..) |sv, i| {
+        if (sv.port < rules_mod.service_port_min or sv.grant == 0) return error.BadConfig;
+        for (file.services[0..i]) |earlier| if (earlier.port == sv.port) return error.BadConfig;
     }
     // Everything is allocated before the arena is handed over: an allocation after would grow
     // the copy left behind, and what it took would never be freed.
@@ -236,6 +264,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
         .hold_whole_max = file.hold_whole_max,
         .tls13_only_inside = file.tls13_only_inside,
         .rules = rules,
+        .services = file.services,
         .ask_unlisted = file.ask_unlisted,
         .rule_version = if (file.rule_version == 0) file.epoch else file.rule_version,
         .hold_limit_ms = file.hold_limit_ms,
@@ -308,4 +337,45 @@ test "a configuration carries its tool rules, and refuses one that names a metho
         \\{"computer":"c1","roots":"r","rules":[{"id":"t","action":"deny","host":"x.example","method":"POST","tool":"any"}]}
         ,
     }) |bad| try std.testing.expectError(error.BadRule, parse(std.testing.allocator, bad));
+}
+
+test "a configuration carries its services and its service rules, and refuses one it cannot read" {
+    var cfg = try parse(std.testing.allocator,
+        \\{"computer":"c1","epoch":7,"mode":"closed","roots":"r",
+        \\ "services":[{"port":11434,"name":"ollama","grant":5}],
+        \\ "rules":[{"id":"tags","action":"allow","host":"","service":11434,"method":"GET","path_prefix":"/api/tags"},
+        \\  {"id":"chat","action":"allow","host":"","service":11434,"method":"POST","path_prefix":"/api/chat","field":{"key":"model","op":"prefix","values":["llama3:","qwen2.5:"]}}]}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(usize, 1), cfg.services.len);
+    try std.testing.expectEqual(@as(u16, 11434), cfg.services[0].port);
+    try std.testing.expectEqual(@as(u64, 5), cfg.services[0].grant);
+    try std.testing.expectEqualStrings("ollama", cfg.services[0].name);
+    try std.testing.expect(cfg.rules[0].isService() and cfg.rules[0].field == null);
+    const f = cfg.rules[1].field orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(rules_mod.FieldOp.prefix, f.op);
+    try std.testing.expectEqualStrings("qwen2.5:", f.values[1]);
+    for ([_][]const u8{
+        // A service rule that names a host, one below 1024, a field on a rule on the network,
+        // a field with no value, an unknown comparison, a tool on a service rule.
+        \\{"computer":"c1","roots":"r","rules":[{"id":"x","action":"allow","host":"x.example","service":11434}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"x","action":"allow","host":"","service":80}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"x","action":"allow","host":"x.example","field":{"key":"model","op":"equals","values":["a"]}}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"x","action":"allow","host":"","service":11434,"field":{"key":"model","op":"equals","values":[]}}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"x","action":"allow","host":"","service":11434,"field":{"key":"model","op":"like","values":["a"]}}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"x","action":"deny","host":"","service":11434,"tool":"any"}]}
+        ,
+    }) |bad| try std.testing.expectError(error.BadRule, parse(std.testing.allocator, bad));
+    // Two services on one port, and one below 1024.
+    try std.testing.expectError(error.BadConfig, parse(std.testing.allocator,
+        \\{"computer":"c1","roots":"r","services":[{"port":11434,"grant":1},{"port":11434,"grant":2}]}
+    ));
+    try std.testing.expectError(error.BadConfig, parse(std.testing.allocator,
+        \\{"computer":"c1","roots":"r","services":[{"port":80,"grant":1}]}
+    ));
 }

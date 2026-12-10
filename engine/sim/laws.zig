@@ -85,6 +85,8 @@ pub const Law = enum {
     import_holds_its_computer,
     every_import_ends,
     a_fault_free_import_is_done,
+    grant_given_by_name,
+    revoke_in_force_once_applied,
 };
 
 pub const Entry = struct {
@@ -137,6 +139,8 @@ pub const registry: std.EnumArray(Law, Entry) = .init(.{
     .a_fault_free_sign_in_completes = .{ .kind = .liveness, .says = "Once every driver answers done, within `bounds.drain_answers` answers a link whose callback port was being bound while it was wanted has sent the browser to it." },
     .checkpoint_work_settles = .{ .kind = .liveness, .says = "Once every driver answers done, within `bounds.drain_answers` answers no checkpoint is being made and no computer is being restored." },
     .operations_succeed_without_faults = .{ .kind = .liveness, .says = "Once every driver answers done, every checkpoint, restore and fork it answers ends done, unless the catalog does not hold what it asks for." },
+    .grant_given_by_name = .{ .kind = .safety, .says = "A computer holds a service only once its driver applied a grant of that port asked of that computer by name, under the number of that grant's policy: a computer made, a fork among them, holds none (`GrantNeedsYou`, `ForkNeverInheritsGrant`)." },
+    .revoke_in_force_once_applied = .{ .kind = .safety, .says = "A revoked service is out of its computer's row from the call on, and while the revoke is under way the computer's confirmed policy number stays below the revoke's, unless a helper started since read a policy that holds it whole: no revoke is counted in force that no helper applied (`RevokeAckedOnlyAfterCut`, `ConfirmFence`)." },
     .parts_are_staged_in_order = .{ .kind = .safety, .says = "A part of an extension's install or enable changes nothing but the staging: part 0 starts it again, the next part of the staging it names is added to it, and any other part, any part for a computer the state does not hold, and any part while an extension's change is under way is dropped; none is answered or tells anything." },
     .import_only_asked = .{ .kind = .safety, .says = "An import starts only from `computers.import`, or from the end of a setup's copy-in start that left its computer running, and copies what was asked into the computer named; a copy-in's start follows only the setup that carries it (`ImportOnlyAsked`)." },
     .imports_recorded_once = .{ .kind = .safety, .says = "Each import, and each copy-in whose setup or start ended with no next step, is told by exactly one `files_imported` just before the end of its operation, with that end's outcome and what the driver said it sent; no other input tells one (`RecordedOnce`)." },
@@ -591,6 +595,7 @@ fn rowEpochOf(before: *const Before, c: *const api.ComputerRow) u64 {
     for (before.operations.constSlice()) |*op| {
         const on = switch (op.work) {
             .allow_host, .read_host => |*w| w.change.computer,
+            .grant_service => |*w| w.change.computer,
             .set_mode => |w| w.change.computer,
             .change_rules => |*w| w.change.computer,
             .apply_extension => |*w| w.change.computer,
@@ -599,6 +604,7 @@ fn rowEpochOf(before: *const Before, c: *const api.ComputerRow) u64 {
         if (on != c.id or passedWidening(before, op)) continue;
         const widening = switch (op.work) {
             .allow_host, .read_host => |*w| w.epoch,
+            .grant_service => |*w| w.epoch,
             .set_mode => |w| if (w.narrowing) continue else w.epoch,
             .change_rules => |*w| if (w.narrowing) continue else w.epoch,
             .apply_extension => |*w| if (w.narrowing) continue else w.epoch,
@@ -614,6 +620,7 @@ fn rowEpochOf(before: *const Before, c: *const api.ComputerRow) u64 {
 fn passedWidening(before: *const Before, op: *const Operation) bool {
     const computer, const epoch = switch (op.work) {
         .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
+        .grant_service => |*w| .{ w.change.computer, w.epoch },
         .set_mode => |w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
         .change_rules => |*w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
         .apply_extension => |*w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
@@ -736,6 +743,10 @@ pub const reach: std.EnumArray(api.ErrorCode, Reach) = .init(.{
     .source_changed = .{ .operation = true },
     .guest_disk_full = .{ .operation = true },
     .nothing_to_import = .{ .operation = true },
+    .invalid_port = .{ .reply = true },
+    .service_granted = .{ .reply = true },
+    .unknown_service = .{ .reply = true },
+    .once_only = .{ .reply = true },
 });
 
 comptime {
@@ -814,6 +825,8 @@ pub const transition_laws = [_]TransitionLaw{
     .{ .law = .import_only_asked, .holds = importOnlyAsked },
     .{ .law = .imports_recorded_once, .holds = importsRecordedOnce },
     .{ .law = .import_holds_its_computer, .holds = importHoldsItsComputer },
+    .{ .law = .grant_given_by_name, .holds = grantGivenByName },
+    .{ .law = .revoke_in_force_once_applied, .holds = revokeInForceOnceApplied },
 };
 
 /// Whether `law` is read from one transition.
@@ -1035,7 +1048,7 @@ fn sessionsEvictTheOneUsedLongestAgo(t: *const Transition, its_case: *bool) ?[]c
             .session_registered, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => return "an eviction put out no `session_evicted`",
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => return "an eviction put out no `session_evicted`",
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => return "an eviction put out no `session_evicted`",
-            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => return "an eviction put out no `session_evicted`",
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => return "an eviction put out no `session_evicted`",
         }
     }
     const last = it.next() orelse return "a register put out no `session_registered`";
@@ -1044,7 +1057,7 @@ fn sessionsEvictTheOneUsedLongestAgo(t: *const Transition, its_case: *bool) ?[]c
         .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => return "a register put out no `session_registered`",
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => return "a register put out no `session_registered`",
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => return "a register put out no `session_registered`",
-        .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => return "a register put out no `session_registered`",
+        .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => return "a register put out no `session_registered`",
     }
     if (it.next() != null) return "a register put out more than its session's events";
     return null;
@@ -1072,7 +1085,7 @@ fn refusedCallChangesOnlyItsSession(t: *const Transition, its_case: *bool) ?[]co
         .session_registered, .session_evicted, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => return "a refused call put out another event than `call_refused`",
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => return "a refused call put out another event than `call_refused`",
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => return "a refused call put out another event than `call_refused`",
-        .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => return "a refused call put out another event than `call_refused`",
+        .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => return "a refused call put out another event than `call_refused`",
     }
     if (it.next() != null) return "a refused call put out more than `call_refused`";
     return null;
@@ -1106,7 +1119,7 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
         switch (expected.work) {
             .change_rules => |*w| w.narrowing = true,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => {},
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
         const taken = for (t.after.rules.constSlice()) |*row| {
             if (row.computer == computer and row.rule.id.eql(&r.id)) break true;
@@ -1129,7 +1142,7 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
             if (same.eql(Operation, &expected, now)) return true;
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     };
     // A deletion leaves out a computer that stopped or was dropped: it holds the value no more.
     switch (was.work) {
@@ -1153,7 +1166,7 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
             if (same.eql(Operation, &expected, now)) return true;
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     }
     const port = switch (t.input.*) {
         .observation => |o| switch (o) {
@@ -1174,7 +1187,7 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
             w.port_finished = true;
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     }
     return same.eql(Operation, &expected, now);
 }
@@ -1301,6 +1314,7 @@ fn nextStep(t: *const Transition, was: *const Operation) Operation {
         .set_mode => |*w| waits(&w.retry, t.before.awake_ns),
         .revoke_host => |*w| waits(&w.retry, t.before.awake_ns),
         .unread_host => |*w| waits(&w.retry, t.before.awake_ns),
+        .revoke_service => |*w| waits(&w.retry, t.before.awake_ns),
         .detach_secret => |*w| waits(&w.retry, t.before.awake_ns),
         .delete_secret => |*w| waits(&w.retry, t.before.awake_ns),
         .bind_callback => |*w| {
@@ -1311,7 +1325,7 @@ fn nextStep(t: *const Transition, was: *const Operation) Operation {
         .change_rules => |*w| waits(&w.retry, t.before.awake_ns),
         .apply_extension => |*w| waits(&w.retry, t.before.awake_ns),
         .answer_ask => |*w| waits(&w.retry, t.before.awake_ns),
-        .setup, .fork, .allow_host, .read_host, .attach_secret => {},
+        .setup, .fork, .allow_host, .read_host, .attach_secret, .grant_service => {},
         .create_checkpoint, .open_link, .open_port, .import_files => {},
     }
     return next;
@@ -1356,12 +1370,13 @@ pub fn goesOn(before: *const Before, op: *const Operation, outcome: moves.Outcom
         .apply_extension => |*w| failed and w.narrowing and mayRunIn(before, w.change.computer),
         .revoke_host => |*w| failed and mayRunIn(before, w.change.computer),
         .unread_host => |*w| failed and mayRunIn(before, w.change.computer),
+        .revoke_service => |*w| failed and mayRunIn(before, w.change.computer),
         .detach_secret => |w| failed and mayRunIn(before, w.change.computer),
         .delete_secret => failed,
         .bind_callback => |*w| failed and w.retry.tries < limits.retries_max and !w.port_finished and bindWanted(before, w),
         // A close while a stop or a restore holds the computer, whose helper may outlive it.
         .close_port => |w| failed and !w.port_finished and closeKept(before, &w),
-        .setup, .fork, .allow_host, .read_host, .attach_secret => false,
+        .setup, .fork, .allow_host, .read_host, .attach_secret, .grant_service => false,
         .create_checkpoint, .open_link, .open_port, .import_files => false,
         .answer_ask => |*w| outcome == .gave_up and w.retry.tries < limits.retries_max and answerResent(before, w),
     };
@@ -1380,7 +1395,7 @@ fn goesOnAtOnce(op: *const Operation) bool {
     return switch (op.work) {
         .restore, .control => true,
         .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => false,
-        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => false,
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => false,
     };
 }
 
@@ -1465,7 +1480,7 @@ fn operationsStartAndFinishOnce(t: *const Transition, its_case: *bool) ?[]const 
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
             .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host => {},
             .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved => {},
-            .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
+            .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
         }
     }
     // An operation started or finished, or a driver said something of one.
@@ -1524,7 +1539,7 @@ fn controlOf(call: *const input.Call) ?Controlled {
         .computers_setup, .computers_import, .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => null,
         .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => null,
         .checkpoints_create, .checkpoints_restore, .checkpoints_fork => null,
-        .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => null,
+        .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .network_grant_service, .network_revoke_service => null,
     };
 }
 
@@ -1537,7 +1552,7 @@ pub fn dropped(t: *const Transition, computer: ids.ComputerId) bool {
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint => {},
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
-            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
         }
     }
     return false;
@@ -1570,7 +1585,7 @@ fn computersMoveByTheTable(t: *const Transition, its_case: *bool) ?[]const u8 {
                         .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host => return "a control the table lets through was refused with a failure that is not its own",
                         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => return "a control the table lets through was refused with a failure that is not its own",
                         .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged => return "a control the table lets through was refused with a failure that is not its own",
-                        .log_damaged, .driver_failed, .unknown_panel, .panel_refused => return "a control the table lets through was refused with a failure that is not its own",
+                        .log_damaged, .driver_failed, .unknown_panel, .panel_refused, .invalid_port, .service_granted, .unknown_service, .once_only => return "a control the table lets through was refused with a failure that is not its own",
                         .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => return "a control the table lets through was refused with a failure that is not its own",
                     },
                     .accepted => {
@@ -1583,7 +1598,7 @@ fn computersMoveByTheTable(t: *const Transition, its_case: *bool) ?[]const u8 {
                             .control => |w| if (w.control != c.control or w.computer != c.computer or w.before != was.state) return "a control does not keep the state its computer was in",
                             .setup, .fork, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return "a control started another operation than itself",
                             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => return "a control started another operation than itself",
-                            .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => return "a control started another operation than itself",
+                            .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => return "a control started another operation than itself",
                         }
                     },
                 },
@@ -1617,7 +1632,7 @@ fn computersMoveByTheTable(t: *const Transition, its_case: *bool) ?[]const u8 {
         },
         .create_checkpoint, .import_files => .{ .state = was.state },
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return null,
-        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => return null,
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .grant_service, .revoke_service => return null,
     };
     switch (end) {
         .removed => {
@@ -1647,7 +1662,7 @@ fn removedByItsOperation(t: *const Transition, computer: ids.ComputerId) bool {
         .setup => |*w| w.computer == computer and outcome != .done,
         .fork => |*w| w.fork == computer and outcome != .done,
         .control => |w| w.computer == computer and w.control == .drop and outcome == .done,
-        .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .apply_extension => false,
+        .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .apply_extension, .grant_service, .revoke_service => false,
         .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files => false,
     };
 }
@@ -1677,7 +1692,7 @@ fn computersArePeers(t: *const Transition, its_case: *bool) ?[]const u8 {
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => {},
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => {},
         .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork => {},
-        .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
+        .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .network_grant_service, .network_revoke_service => {},
     }
     // A computer set up names no source; a fork names the computer and the checkpoint it was
     // made from.
@@ -1695,7 +1710,7 @@ fn computersArePeers(t: *const Transition, its_case: *bool) ?[]const u8 {
             .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => {},
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => {},
             .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore => {},
-            .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => {},
+            .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => {},
         }
     }
     return null;
@@ -1717,7 +1732,7 @@ fn checkpointRefused(before: *const Before, checkpoint: ids.CheckpointId) bool {
                 if (!save.taken and save.checkpoint == checkpoint) return true;
             },
             .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
     }
     return false;
@@ -1766,13 +1781,13 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
                         if (!e.taken or e.label != null) return "a drop's save is not told taken, with no label";
                     },
                     .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return "a computer reached a checkpoint no driver made or restored",
-                    .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => return "a computer reached a checkpoint no driver made or restored",
+                    .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => return "a computer reached a checkpoint no driver made or restored",
                 }
             },
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
-            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
         }
     }
     for (t.after.computers.constSlice()) |*now| {
@@ -1798,7 +1813,7 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
                 .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return "a computer was added by a call that makes none",
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => return "a computer was added by a call that makes none",
                 .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore, .links_approve => return "a computer was added by a call that makes none",
-                .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return "a computer was added by a call that makes none",
+                .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return "a computer was added by a call that makes none",
             }
         }
     }
@@ -1817,7 +1832,7 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
             .restore => |w| if (w.save.taken) null else w.save.checkpoint,
             .control => |w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
             .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => null,
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => null,
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => null,
         };
     };
     if (failed_creation) |checkpoint| {
@@ -1838,7 +1853,7 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
             .checkpoints_fork => |*a| .{ a.checkpoint, a.computer },
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return null,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return null,
-            .secrets_delete, .checkpoints_create, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return null,
+            .secrets_delete, .checkpoints_create, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return null,
         };
         its_case.* = true;
         const held = rowOf(&t.before.computers, computer) != null;
@@ -1894,7 +1909,7 @@ fn worksOn(op: *const Operation, computer: ids.ComputerId) bool {
     }
     return switch (op.work) {
         .fork => |*w| w.source == computer,
-        .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .apply_extension => false,
+        .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .apply_extension, .grant_service, .revoke_service => false,
         .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => false,
         .open_port, .close_port, .change_rules, .answer_ask, .import_files => false,
     };
@@ -1913,7 +1928,7 @@ fn portsAreUniqueAndNoneLeaks(t: *const Transition, its_case: *bool) ?[]const u8
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => continue,
             .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host => continue,
             .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening => continue,
-            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => continue,
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => continue,
         };
         its_case.* = true;
         const was = rowOf(&t.before.ports, port) orelse return "an event names a port the state did not hold";
@@ -1932,7 +1947,7 @@ fn portsAreUniqueAndNoneLeaks(t: *const Transition, its_case: *bool) ?[]const u8
                 .ports_open => false,
                 .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return "a port was opened by a call that opens none",
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return "a port was opened by a call that opens none",
-                .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return "a port was opened by a call that opens none",
+                .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return "a port was opened by a call that opens none",
             },
             .register, .driver, .observation, .clock, .extension_part => return "a port was opened by an input that is no call",
         };
@@ -1970,7 +1985,7 @@ fn worksOnSecret(op: *const Operation, secret: ids.SecretId) bool {
         .detach_secret => |w| w.change.secret == secret,
         .delete_secret => |*w| w.secret == secret,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => false,
-        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => false,
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => false,
     };
 }
 
@@ -1994,7 +2009,7 @@ fn secretsAndAttachmentsHoldTogether(t: *const Transition, its_case: *bool) ?[]c
         const op = endedOperation(t) orelse return "a secret was removed and no driver deleted it";
         switch (op.work) {
             .delete_secret => |w| if (w.secret != was.id) return "another secret was removed than the one deleted",
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .apply_extension => return "a secret was removed and no driver deleted it",
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .apply_extension, .grant_service, .revoke_service => return "a secret was removed and no driver deleted it",
             .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files => return "a secret was removed and no driver deleted it",
         }
         for (t.after.operations.constSlice()) |*other| {
@@ -2025,7 +2040,7 @@ fn secretsAndAttachmentsHoldTogether(t: *const Transition, its_case: *bool) ?[]c
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => {},
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_detach => {},
             .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
-            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => {},
+            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => {},
         }
     }
     return null;
@@ -2063,7 +2078,7 @@ pub fn endsRunOf(t: *const Transition, computer: ids.ComputerId) bool {
                 .computers_setup, .computers_start, .computers_pause, .computers_resume, .computers_drop, .computers_import => false,
                 .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => false,
                 .secrets_delete, .checkpoints_create, .checkpoints_fork, .links_approve, .links_deny => false,
-                .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => false,
+                .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => false,
             };
         },
         .observation => |o| switch (o) {
@@ -2101,7 +2116,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                 const by_bind = if (endedOperation(t)) |op| switch (op.work) {
                     .bind_callback => |*w| w.link.link == e.link,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => false,
-                    .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => false,
+                    .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => false,
                 } else false;
                 if (by_bind) switch (e.outcome) {
                     .approved, .expired => {
@@ -2118,7 +2133,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return "a link was approved by another call than `links.approve`",
                             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return "a link was approved by another call than `links.approve`",
                             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny => return "a link was approved by another call than `links.approve`",
-                            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return "a link was approved by another call than `links.approve`",
+                            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return "a link was approved by another call than `links.approve`",
                         }
                         if (due(t.before.awake_ns, was)) return "a link was approved after its time had passed";
                     },
@@ -2129,7 +2144,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return "a link was denied by another call than `links.deny`",
                             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return "a link was denied by another call than `links.deny`",
                             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve => return "a link was denied by another call than `links.deny`",
-                            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return "a link was denied by another call than `links.deny`",
+                            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return "a link was denied by another call than `links.deny`",
                         }
                     },
                     .expired => {
@@ -2155,7 +2170,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
             .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host => {},
             .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state => {},
-            .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => {},
+            .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
         }
     }
     for (t.after.links.constSlice()) |*link| {
@@ -2203,7 +2218,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                 .links_deny => |a| a.link,
                 .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => null,
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => null,
-                .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => null,
+                .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => null,
             };
             if (named) |link| {
                 its_case.* = true;
@@ -2275,7 +2290,7 @@ fn failuresAreTheOnesClassed(t: *const Transition, its_case: *bool) ?[]const u8 
             },
             .session_registered, .session_evicted, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => {},
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
-            .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
+            .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => {},
             // An import ends as its driver said; a copy-in whose computer did not come to run
             // ends `invalid_state`, a failure of a step before it, or the outcome of its start.
             .files_imported => |*e| switch (e.outcome) {
@@ -2322,7 +2337,7 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
             const op = ended orelse return "a computer's mode widened with no driver applying it";
             switch (op.work) {
                 .set_mode => |w| if (!applied or w.change.computer != now.id or w.change.mode != now.network_mode) return "a computer's mode widened with no driver applying it",
-                .setup, .fork, .control, .restore, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .apply_extension => return "a computer's mode widened with no driver applying it",
+                .setup, .fork, .control, .restore, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .apply_extension, .grant_service, .revoke_service => return "a computer's mode widened with no driver applying it",
                 .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files => return "a computer's mode widened with no driver applying it",
             }
         }
@@ -2334,7 +2349,7 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
                 .allow_host => |*w| if (!applied or w.change.computer != now.id or !w.change.host.eql(host)) return "a host was allowed with no driver applying it",
                 .apply_extension => |*w| if (!applied or w.change.computer != now.id or !stagesHost(t.before, &w.change, host, .host)) return "a host was allowed with no driver applying it",
                 .setup, .fork, .control, .restore, .set_mode, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => return "a host was allowed with no driver applying it",
-                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files => return "a host was allowed with no driver applying it",
+                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files, .grant_service, .revoke_service => return "a host was allowed with no driver applying it",
             }
         }
         for (now.read_hosts.constSlice()) |*host| {
@@ -2345,7 +2360,7 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
                 .read_host => |*w| if (!applied or w.change.computer != now.id or !w.change.host.eql(host)) return "a host was read with no driver applying it",
                 .apply_extension => |*w| if (!applied or w.change.computer != now.id or !stagesHost(t.before, &w.change, host, .read_host)) return "a host was read with no driver applying it",
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .unread_host, .attach_secret, .detach_secret => return "a host was read with no driver applying it",
-                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files => return "a host was read with no driver applying it",
+                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files, .grant_service, .revoke_service => return "a host was read with no driver applying it",
             }
         }
     }
@@ -2359,7 +2374,7 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
         switch (op.work) {
             .attach_secret => |*w| if (!applied or w.change.secret != a.secret or w.change.computer != a.computer) return "a secret was attached with no driver applying it",
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => return "a secret was attached with no driver applying it",
-            .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => return "a secret was attached with no driver applying it",
+            .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => return "a secret was attached with no driver applying it",
         }
     }
     // A narrowing asked for is in force at once.
@@ -2375,6 +2390,48 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
         .network_set_mode => |a| if (rowOf(&t.after.computers, a.computer)) |now| {
             its_case.* = true;
             if (modeRank(now.network_mode) > modeRank(a.mode)) return "a narrowed mode is not in force after the call";
+        },
+        else => {},
+    };
+    return null;
+}
+
+fn grantGivenByName(t: *const Transition, its_case: *bool) ?[]const u8 {
+    const ended = endedOperation(t);
+    const applied = if (resultOf(t)) |r| r.outcome == .ok else false;
+    for (t.after.computers.constSlice()) |*now| {
+        const was = rowOf(&t.before.computers, now.id) orelse {
+            its_case.* = true;
+            if (now.services.len != 0) return "a computer was made holding a service";
+            continue;
+        };
+        for (now.services.constSlice()) |*g| {
+            if (grantOf(was, g.port)) |had| if (had.grant == g.grant) continue;
+            its_case.* = true;
+            const op = ended orelse return "a service was granted with no driver applying its grant";
+            switch (op.work) {
+                .grant_service => |*w| if (!applied or w.change.computer != now.id or w.change.port != g.port or w.epoch != g.grant or !w.change.name.eql(&g.name)) return "a service was granted with no driver applying its grant",
+                else => return "a service was granted with no driver applying its grant",
+            }
+        }
+    }
+    return null;
+}
+
+fn revokeInForceOnceApplied(t: *const Transition, its_case: *bool) ?[]const u8 {
+    if (carriedOut(t)) |r| if (replyOf(t)) |reply| if (refusalOf(reply) == null) switch (r.call) {
+        .network_revoke_service => |*a| {
+            its_case.* = true;
+            if (rowOf(&t.after.computers, a.computer)) |now| if (grantOf(now, a.port) != null) return "a revoked service is still granted after the call";
+        },
+        else => {},
+    };
+    for (t.after.operations.constSlice()) |*op| switch (op.work) {
+        .revoke_service => |*w| {
+            its_case.* = true;
+            const c = rowOf(&t.after.computers, w.change.computer) orelse continue;
+            const mark = rowOf(&t.after.computer_marks, w.change.computer) orelse continue;
+            if (c.acked_epoch >= w.epoch and mark.whole < w.epoch) return "a revoke is counted in force before any helper applied it";
         },
         else => {},
     };
@@ -2521,7 +2578,7 @@ fn deleteConverges(t: *const Transition, its_case: *bool) ?[]const u8 {
                 }
             },
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
     }
     // While a deletion is under way, its secret is attached nowhere, so no helper launched is
@@ -2536,7 +2593,7 @@ fn deleteConverges(t: *const Transition, its_case: *bool) ?[]const u8 {
             }
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     };
     const op = endedOperation(t) orelse return null;
     switch (op.work) {
@@ -2547,7 +2604,7 @@ fn deleteConverges(t: *const Transition, its_case: *bool) ?[]const u8 {
             for (t.after.holders.constSlice()) |*h| if (h.secret == w.secret) return "a secret deleted is still held";
             for (t.after.attachments.constSlice()) |*a| if (a.secret == w.secret) return "a secret deleted is still attached";
         },
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .apply_extension => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .apply_extension, .grant_service, .revoke_service => {},
         .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files => {},
     }
     return null;
@@ -2561,7 +2618,7 @@ fn restoreSwapsOnlyAfterItsSave(t: *const Transition, its_case: *bool) ?[]const 
             switch (op.work) {
                 .restore => |w| if (!w.save.taken) return "a swap was asked before its restore's save was taken",
                 .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => return "a swap was asked of no restore under way",
-                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => return "a swap was asked of no restore under way",
+                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => return "a swap was asked of no restore under way",
             }
         },
         else => {},
@@ -2581,7 +2638,7 @@ fn restoredDiskIsTheCheckpoint(t: *const Transition, its_case: *bool) ?[]const u
             if (at != w.checkpoint) return "a restored computer is at another checkpoint than the one restored";
         },
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     }
     return null;
 }
@@ -2735,7 +2792,7 @@ fn hostChangeUnderWay(before: *const Before, computer: ids.ComputerId, host: *co
         .allow_host, .revoke_host => |*w| if (!reads and w.change.computer == computer and w.change.host.eql(host)) return true,
         .read_host, .unread_host => |*w| if (reads and w.change.computer == computer and w.change.host.eql(host)) return true,
         .setup, .fork, .control, .restore, .set_mode, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint => {},
-        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     };
     return false;
 }
@@ -2762,6 +2819,7 @@ fn ruleEditUnderWay(before: *const Before, computer: ids.ComputerId, edit: *cons
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
         .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files => {},
+        .grant_service, .revoke_service => {},
     };
     return false;
 }
@@ -2787,6 +2845,7 @@ fn ruleAddsUnderWay(before: *const Before, computer: ids.ComputerId) struct { he
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
         .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files => {},
+        .grant_service, .revoke_service => {},
     };
     return .{ .here = here, .all = all };
 }
@@ -2816,7 +2875,8 @@ fn ruleEditEffect(before: *const Before, computer: ids.ComputerId, edit: *const 
 /// matches is denied.
 fn ruleEditNarrows(before: *const Before, computer: ids.ComputerId, edit: *const api.RuleEdit) bool {
     return switch (edit.*) {
-        .add => |*r| r.action == .deny or (r.action == .hold and r.tool == .none),
+        // A hold on a service, as on tools, widens: a call no service rule matches is denied.
+        .add => |*r| r.action == .deny or (r.action == .hold and r.tool == .none and r.service == 0),
         .remove => |*id| if (ruleBefore(before, computer, id)) |r|
             !ruleOutWidensBefore(before, computer, r, .{ .rule = id })
         else
@@ -2827,16 +2887,19 @@ fn ruleEditNarrows(before: *const Before, computer: ids.ComputerId, edit: *const
 
 /// Whether taking rule `taken` out of `computer`, with the others of `out`, lets more through:
 /// never for an allow; always for a hold or deny on requests; for a hold or deny on tools, when
-/// a tool rule left on its host is weaker, as a tool no rule matches is denied.
+/// a tool rule left on its host is weaker, as a tool no rule matches is denied; for a hold or
+/// deny on a service, when a rule left on that service is weaker, as a call no rule matches is
+/// denied.
 fn ruleOutWidensBefore(before: *const Before, computer: ids.ComputerId, taken: *const api.Rule, out: union(enum) { rule: *const api.RuleId, extension: *const api.ExtensionId }) bool {
     if (taken.action == .allow) return false;
-    if (taken.tool == .none) return true;
+    if (taken.tool == .none and taken.service == 0) return true;
     for (before.rules.constSlice()) |*left| {
         const gone = switch (out) {
             .rule => |id| left.rule.id.eql(id),
             .extension => |id| left.rule.extension.eql(id),
         };
-        if (left.computer != computer or gone or !left.rule.host.eql(&taken.host) or left.rule.tool == .none) continue;
+        if (left.computer != computer or gone or left.rule.service != taken.service) continue;
+        if (taken.service == 0 and (!left.rule.host.eql(&taken.host) or left.rule.tool == .none)) continue;
         if (left.rule.action == .allow) return true;
         if (left.rule.action == .hold and taken.action == .deny) return true;
     }
@@ -3041,7 +3104,7 @@ fn carriedRule(before: *const Before, computer: ids.ComputerId, op: *const Opera
             }
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => return null,
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => return null,
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => return null,
     }
 }
 
@@ -3056,7 +3119,8 @@ fn answerVersionOf(before: *const Before, computer: ids.ComputerId, line: *const
             .change_rules => |w| .{ w.change.computer, w.epoch, w.narrowing },
             .apply_extension => |w| .{ w.change.computer, w.epoch, w.narrowing },
             .revoke_host, .unread_host => |*w| .{ w.change.computer, w.epoch, true },
-            .setup, .fork, .control, .restore, .allow_host, .read_host, .answer_ask => continue,
+            .revoke_service => |*w| .{ w.change.computer, w.epoch, true },
+            .setup, .fork, .control, .restore, .allow_host, .read_host, .grant_service, .answer_ask => continue,
             .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
         };
         if (on == computer and narrowing) version = @max(version, epoch);
@@ -3069,7 +3133,7 @@ fn answerUnderWayBefore(before: *const Before, computer: ids.ComputerId, line: u
     for (before.operations.constSlice()) |*op| switch (op.work) {
         .answer_ask => |*w| if (w.computer == computer and w.line == line) return true,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     };
     return false;
 }
@@ -3130,7 +3194,7 @@ fn answerChangedSince(before: *const Before, op: *const Operation, w: *const @Fi
         for (before.operations.constSlice()) |*other| switch (other.work) {
             .answer_ask => |*o| if (other.id != op.id and o.computer == w.computer and o.line == w.line) return null,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         };
         return .{ .answer_ask = .{ .computer = w.computer, .fingerprint = w.fingerprint, .line = w.line, .action = now, .version = time.answer_version } };
     }
@@ -3225,10 +3289,11 @@ fn wideningUnderWay(before: *const Before, computer: ids.ComputerId) bool {
     for (before.operations.constSlice()) |*op| {
         const on = switch (op.work) {
             .allow_host, .read_host => |*w| w.change.computer,
+            .grant_service => |*w| w.change.computer,
             .set_mode => |w| if (w.narrowing) continue else w.change.computer,
             .change_rules => |*w| if (w.narrowing) continue else w.change.computer,
             .apply_extension => |*w| if (w.narrowing) continue else w.change.computer,
-            .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
+            .revoke_host, .unread_host, .revoke_service, .attach_secret, .detach_secret, .delete_secret => continue,
             .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files => continue,
         };
         if (on == computer) return true;
@@ -3259,7 +3324,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                 switch (op.work) {
                     .set_mode => |w| if (w.change.computer == a.computer) return true,
                     .setup, .fork, .control, .restore, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                 }
             }
             // A mode that narrows nothing is a widening: it waits for one under way.
@@ -3272,7 +3337,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                 switch (op.work) {
                     .allow_host, .revoke_host => |*w| if (w.change.computer == a.computer and w.change.host.eql(&a.host)) return true,
                     .setup, .fork, .control, .restore, .set_mode, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
-                    .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                    .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                 }
             }
             // An allow that changes something is a widening: it waits for one under way.
@@ -3291,7 +3356,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                 switch (op.work) {
                     .read_host, .unread_host => |*w| if (w.change.computer == a.computer and w.change.host.eql(&a.host)) return true,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
-                    .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                    .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                 }
             }
             // A read that changes something is a widening: it waits for one under way.
@@ -3312,7 +3377,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                     .detach_secret => |w| if (w.change.computer == a.computer and w.change.secret == a.secret) return true,
                     .delete_secret => |*w| if (w.secret == a.secret) return true,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => {},
-                    .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                    .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                 }
             }
             return false;
@@ -3325,7 +3390,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                     .detach_secret => |w| if (w.change.computer == a.computer and w.change.secret == a.secret) return true,
                     .delete_secret => |*w| if (w.secret == a.secret) return true,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => {},
-                    .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                    .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                 }
             }
             return false;
@@ -3351,7 +3416,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             for (ops) |*op| switch (op.work) {
                 .bind_callback => |*w| if (w.link.link == a.link) return true,
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
             };
             return false;
         },
@@ -3428,7 +3493,57 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             return row.enabled and !disableNarrowsBefore(before, a.computer, &a.id) and wideningUnderWay(before, a.computer);
         },
         .extensions_remove => return false,
+        // A grant or a revoke of the same port of the computer under way; a grant waits for a
+        // widening under way.
+        .network_grant_service => |*a| return beingMadeOrDropped(before, a.computer) or serviceChangeUnderWay(before, a.computer, a.port) or wideningUnderWay(before, a.computer),
+        .network_revoke_service => |*a| return beingMadeOrDropped(before, a.computer) or serviceChangeUnderWay(before, a.computer, a.port),
     }
+}
+
+/// The grant of `port` in `computer`'s row, when it has one.
+fn grantOf(computer: *const api.ComputerRow, port: u16) ?*const api.ServiceGrant {
+    for (computer.services.constSlice()) |*g| {
+        if (g.port == port) return g;
+    }
+    return null;
+}
+
+/// Whether a grant or a revoke of `port` of `computer` is under way.
+fn serviceChangeUnderWay(before: *const Before, computer: ids.ComputerId, port: u16) bool {
+    for (before.operations.constSlice()) |*op| switch (op.work) {
+        .grant_service => |*w| if (w.change.computer == computer and w.change.port == port) return true,
+        .revoke_service => |*w| if (w.change.computer == computer and w.change.port == port) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Whether a computer is granted `port` of your Mac as a service, or a grant or a revoke of it is
+/// under way: the boundary dials it until the revoke is cut, so no callback is bound there.
+fn servicePortHeld(before: *const Before, port: u16) bool {
+    for (before.computers.constSlice()) |*c| {
+        for (c.services.constSlice()) |*g| {
+            if (g.port == port) return true;
+        }
+    }
+    for (before.operations.constSlice()) |*op| switch (op.work) {
+        .grant_service => |*w| if (w.change.port == port) return true,
+        .revoke_service => |*w| if (w.change.port == port) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// How many grants of `computer` are under way.
+fn grantsUnderWay(before: *const Before, computer: ids.ComputerId) usize {
+    var n: usize = 0;
+    for (before.operations.constSlice()) |*op| switch (op.work) {
+        .grant_service => |*w| if (w.change.computer == computer) {
+            n += 1;
+        },
+        else => {},
+    };
+    return n;
 }
 
 fn portsOf(before: *const Before, computer: ids.ComputerId) usize {
@@ -3458,7 +3573,7 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
                         being_allowed += 1;
                     },
                     .setup, .fork, .control, .restore, .set_mode, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                 }
             }
             return computer.hosts.len + being_allowed >= limits.allowed_hosts_per_computer or no_operation;
@@ -3480,7 +3595,7 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
                         being_read += 1;
                     },
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .unread_host, .attach_secret, .detach_secret => {},
-                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                 }
             }
             return computer.read_hosts.len + being_read >= limits.read_hosts_per_computer or no_operation;
@@ -3498,7 +3613,7 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
                 switch (op.work) {
                     .attach_secret => being_attached += 1,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
-                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
                 }
             }
             return before.attachments.len + being_attached >= limits.secret_attachments or no_operation;
@@ -3558,6 +3673,17 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
             return row.enabled and no_operation;
         },
         .extensions_remove => return false,
+        // Grants under way count against the computer's list, so that each has its place when
+        // its driver answers.
+        .network_grant_service => |*a| {
+            const computer = rowOf(&before.computers, a.computer) orelse return false;
+            return computer.services.len + grantsUnderWay(before, a.computer) >= api.services_max or no_operation;
+        },
+        // A port that is not granted asks for nothing.
+        .network_revoke_service => |*a| {
+            const computer = rowOf(&before.computers, a.computer) orelse return false;
+            return grantOf(computer, a.port) != null and no_operation;
+        },
     }
 }
 
@@ -3612,6 +3738,32 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
         .unknown_panel, .panel_refused => return false,
         // What an import's driver ends it with: never a reason to refuse a call.
         .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import => return false,
+        // A grant of a port below 1024, where only a privileged program listens.
+        .invalid_port => switch (call.*) {
+            .network_grant_service => |*a| return a.port < input.service_port_min,
+            else => return false,
+        },
+        // A grant of a port the computer holds already.
+        .service_granted => switch (call.*) {
+            .network_grant_service => |*a| return if (rowOf(&before.computers, a.computer)) |c| grantOf(c, a.port) != null else false,
+            else => return false,
+        },
+        // A revoke of a port the computer is not granted.
+        .unknown_service => switch (call.*) {
+            .network_revoke_service => |*a| return if (rowOf(&before.computers, a.computer)) |c| grantOf(c, a.port) == null else false,
+            else => return false,
+        },
+        // An answer of a held call to a service that would add a rule.
+        .once_only => switch (call.*) {
+            .network_answer_ask => |*a| {
+                const line = answeredLine(before, a) orelse return false;
+                return line.service != 0 and switch (a.action) {
+                    .allow_and_add, .always_deny => true,
+                    .allow_once, .deny => false,
+                };
+            },
+            else => return false,
+        },
         .table_full => return noRoom(before, call),
         .operation_under_way => return underWay(before, call),
         .invalid_input => switch (call.*) {
@@ -3655,7 +3807,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                     .answered => false,
                 };
             },
-            .network_dismiss_ask => return false,
+            .network_dismiss_ask, .network_grant_service, .network_revoke_service => return false,
             // Parts it cannot take: none staged when it counts some, one thing twice, a host
             // already allowed or read, a rule of another extension.
             .extensions_install, .extensions_enable => |*a| return stagedWrongly(before, a),
@@ -3678,6 +3830,8 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                 .network_ask_unlisted => |a| a.computer,
                 .network_answer_ask => |*a| a.computer,
                 .network_dismiss_ask => |*a| a.computer,
+                .network_grant_service => |*a| a.computer,
+                .network_revoke_service => |*a| a.computer,
                 .extensions_install, .extensions_enable => |*a| a.computer,
                 .extensions_disable => |*a| a.computer,
                 .computers_setup, .secrets_add, .secrets_delete, .links_approve, .links_deny, .ports_close, .extensions_remove => return false,
@@ -3721,7 +3875,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                 },
                 .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
-                .secrets_delete, .links_approve, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
+                .secrets_delete, .links_approve, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .network_grant_service, .network_revoke_service => return false,
             }
         },
         .duplicate_secret_name => switch (call.*) {
@@ -3734,14 +3888,14 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve => return false,
-            .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+            .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return false,
         },
         .empty_hosts => switch (call.*) {
             .secrets_add => |*a| return a.allowed_hosts.len == 0,
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve => return false,
-            .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+            .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return false,
         },
         .unknown_secret => {
             const named: ids.SecretId = switch (call.*) {
@@ -3750,7 +3904,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                 .secrets_delete => |a| a.secret,
                 .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return false,
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .checkpoints_create => return false,
-                .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+                .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return false,
             };
             return rowOf(&before.secrets, named) == null;
         },
@@ -3759,13 +3913,13 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .checkpoints_fork => |*a| return checkpointRefused(before, a.checkpoint),
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
-            .secrets_delete, .checkpoints_create, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+            .secrets_delete, .checkpoints_create, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return false,
         },
         .unknown_link => switch (call.*) {
             .links_approve, .links_deny => |a| return rowOf(&before.links, a.link) == null,
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
-            .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+            .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return false,
         },
         .port_busy => switch (call.*) {
             // A callback takes its own number on your Mac, which no port of any computer holds,
@@ -3773,6 +3927,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .links_approve => |a| {
                 const link = rowOf(&before.links, a.link) orelse return false;
                 const callback = link.callback_port orelse return false;
+                if (servicePortHeld(before, callback)) return true;
                 for (before.ports.constSlice()) |*p| {
                     if (p.host_port == callback or (p.computer == link.computer and p.guest_port == callback)) return true;
                 }
@@ -3784,9 +3939,16 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                 }
                 return false;
             },
+            // The port of your Mac a port of any computer holds.
+            .network_grant_service => |*a| {
+                for (before.ports.constSlice()) |*p| {
+                    if (p.host_port == a.port) return true;
+                }
+                return false;
+            },
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
-            .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+            .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_revoke_service => return false,
         },
         .expired => switch (call.*) {
             .links_approve => |a| {
@@ -3797,6 +3959,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_open => return false,
             .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+            .network_grant_service, .network_revoke_service => return false,
             // The ask changed since the answer was given on it, or holds no such line.
             .network_answer_ask => |*a| return rowOf(&before.computers, a.computer) != null and answeredLine(before, a) == null,
             // No such shown line.
@@ -3807,7 +3970,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return false,
-            .ports_open, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+            .ports_open, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return false,
         },
         .not_supported_in_mvp => switch (call.*) {
             // Manual `ports.open` waits for `ports-reached-from-your-mac` after MVP (B13).
@@ -3815,7 +3978,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return false,
-            .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return false,
+            .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => return false,
         },
     }
 }
@@ -3878,6 +4041,9 @@ const Change = struct {
     host_revoked: ?*const api.Host = null,
     host_read: ?*const api.Host = null,
     host_unread: ?*const api.Host = null,
+    /// A service granted to `computer`, with its grant's id, and one revoked, by its port.
+    service_granted: ?api.ServiceGrant = null,
+    service_revoked: ?u16 = null,
     hold: Hold = .as_it_was,
     secret_added: ?*const input.SecretMeta = null,
     attached: ?*const api.Attach = null,
@@ -3997,7 +4163,7 @@ fn restoredHolders(before: *const Before, computer: ids.ComputerId, out: *[limit
             out[n] = .{ .secret = w.change.secret, .computer = computer };
             n += 1;
         },
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .apply_extension => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .apply_extension, .grant_service, .revoke_service => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files => {},
     };
     return out[0..n];
@@ -4365,6 +4531,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                 .revision = 0,
                 .rule = h.rule,
                 .tool = h.tool,
+                .service = h.service,
             });
             m.times.appendAssumeCapacity(.{ .computer = id, .line = m.next_line, .first_ns = now, .last_ns = now, .shown = t.before.ask_gather_ns == 0 });
             m.next_line += 1;
@@ -4639,6 +4806,7 @@ fn computerIs(t: *const Transition, c: *const Change, was: *const api.ComputerRo
                 .add, .remove => was.ask_unlisted,
             } else was.ask_unlisted,
             .ask_revision => now.ask_revision == askModel(t, c).revisionOf(was),
+            .services => servicesChangedAs(&was.services, &now.services, c.service_granted, c.service_revoked),
         };
         if (!ok) return false;
     }
@@ -4689,6 +4857,30 @@ fn listChangedAs(was: anytype, now: anytype, added: ?*const api.Host, removed: ?
     return j == after.len;
 }
 
+/// Whether the services `now` are `was` with the grant of `removed` taken out and `added` put at
+/// their end.
+fn servicesChangedAs(was: anytype, now: anytype, added: ?api.ServiceGrant, removed: ?u16) bool {
+    const after = now.constSlice();
+    var j: usize = 0;
+    var revoked = false;
+    for (was.constSlice()) |*g| {
+        if (removed) |port| {
+            if (!revoked and g.port == port) {
+                revoked = true;
+                continue;
+            }
+        }
+        if (j == after.len or !g.eql(&after[j])) return false;
+        j += 1;
+    }
+    if (removed != null and !revoked) return false;
+    if (added) |*new| {
+        if (j == after.len or !new.eql(&after[j])) return false;
+        j += 1;
+    }
+    return j == after.len;
+}
+
 /// Whether `now` is the row of the computer `new` describes, as a call adds it.
 fn newComputerIs(t: *const Transition, new: *const NewComputer, now: *const api.ComputerRow) bool {
     inline for (comptime std.enums.values(std.meta.FieldEnum(api.ComputerRow))) |field| {
@@ -4711,6 +4903,8 @@ fn newComputerIs(t: *const Transition, new: *const NewComputer, now: *const api.
             // Nor asks on unlisted hosts, nor held a request: a fork takes neither of its source.
             .ask_unlisted => !now.ask_unlisted,
             .ask_revision => now.ask_revision == 0,
+            // Nor any service: a fork is granted none of its source's (`ForkNeverInheritsGrant`).
+            .services => now.services.len == 0,
         };
         if (!ok) return false;
     }
@@ -4853,13 +5047,13 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
                 w.retry.tries = 0;
                 if (w.retry.wait_until != null) w.retry.wait_until = t.before.awake_ns;
             },
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => {},
             .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
         };
         if (c.carries) if (c.computer) |computer| if (carriedRule(t.before, computer, was) != null) switch (want.work) {
             .change_rules => |*w| w.narrowing = true,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => {},
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         };
         // A deletion leaves out a computer that stopped or was dropped.
         switch (want.work) {
@@ -4871,7 +5065,7 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
                 }
             },
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
         // A deletion under way wipes a secret handed to a computer that starts.
         if (c.holders_restored) |computer| switch (want.work) {
@@ -4882,7 +5076,7 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
                 }
             },
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         };
         if (j == after.len or !same.eql(Operation, &want, &after[j])) return false;
         j += 1;
@@ -4962,6 +5156,8 @@ fn tells(t: *const Transition, c: *const Change) bool {
         if (c.host_revoked) |host| told.next(.{ .host_revoked = .{ .computer = computer, .host = host.* } });
         if (c.host_read) |host| told.next(.{ .host_read = .{ .computer = computer, .host = host.* } });
         if (c.host_unread) |host| told.next(.{ .host_unread = .{ .computer = computer, .host = host.* } });
+        if (c.service_granted) |grant| told.next(.{ .service_granted = .{ .computer = computer, .grant = grant } });
+        if (c.service_revoked) |port| told.next(.{ .service_revoked = .{ .computer = computer, .port = port } });
         if (c.carries) for (t.before.operations.constSlice()) |*op| {
             const r = carriedRule(t.before, computer, op) orelse continue;
             told.next(.{ .rule_added = .{ .computer = computer, .rule = r } });
@@ -5200,6 +5396,30 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
                 c.mark = mark;
             }
             c.started = .{ .unread_host = .{ .change = a.*, .epoch = was.policy_epoch + 1, .narrowing = true } };
+            return .{ .op = op };
+        },
+        // A grant is a widening, in the row once applied; a revoke a narrowing, out of the row
+        // from the call on.
+        .network_grant_service => |*a| {
+            const was = rowOf(&before.computers, a.computer) orelse return null;
+            c.computer = a.computer;
+            c.policy_epoch = was.policy_epoch + 1;
+            c.started = .{ .grant_service = .{ .change = a.*, .epoch = was.policy_epoch + 1 } };
+            return .{ .op = op };
+        },
+        .network_revoke_service => |*a| {
+            const was = rowOf(&before.computers, a.computer) orelse return null;
+            c.computer = a.computer;
+            c.service_revoked = a.port;
+            c.policy_epoch = was.policy_epoch + 1;
+            // A narrowing is the last one asked of its computer from now on.
+            {
+                var mark = markOfBefore(before, a.computer) orelse return null;
+                mark.last_narrowing = was.policy_epoch + 1;
+                c.carries = true;
+                c.mark = mark;
+            }
+            c.started = .{ .revoke_service = .{ .change = a.*, .epoch = was.policy_epoch + 1, .narrowing = true } };
             return .{ .op = op };
         },
         // A change that changes nothing starts nothing; a narrowing is in force from the call on.
@@ -5476,6 +5696,8 @@ fn answeredPolicy(before: *const Before, c: *Change, op: *const Operation, compu
         const pending: ?u64 = switch (other.work) {
             .set_mode => |w| if (w.change.computer == computer) w.epoch else null,
             .allow_host, .revoke_host, .read_host, .unread_host => |*w| if (w.change.computer == computer) w.epoch else null,
+            .grant_service => |*w| if (w.change.computer == computer) w.epoch else null,
+            .revoke_service => |*w| if (w.change.computer == computer) w.epoch else null,
             .attach_secret => |*w| if (w.change.computer == computer) w.epoch else null,
             .detach_secret => |w| if (w.change.computer == computer) w.epoch else null,
             .change_rules => |*w| if (w.change.computer == computer) w.epoch else null,
@@ -5588,6 +5810,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             .set_mode => |*w| waits(&w.retry, before.awake_ns),
             .revoke_host => |*w| waits(&w.retry, before.awake_ns),
             .unread_host => |*w| waits(&w.retry, before.awake_ns),
+            .revoke_service => |*w| waits(&w.retry, before.awake_ns),
             .detach_secret => |*w| waits(&w.retry, before.awake_ns),
             .delete_secret => |*w| waits(&w.retry, before.awake_ns),
             .bind_callback => |*w| {
@@ -5603,7 +5826,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.computer = w.computer;
                 c.ask = .{ .taken = .{ .fingerprint = w.fingerprint, .line = w.line } };
             },
-            .setup, .fork, .allow_host, .read_host, .attach_secret => {},
+            .setup, .fork, .allow_host, .read_host, .attach_secret, .grant_service => {},
             .create_checkpoint, .open_link, .open_port, .import_files => {},
         }
         c.went_on = next;
@@ -5688,6 +5911,8 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                             const pending: ?u64 = switch (other.work) {
                                 .set_mode => |p| if (p.change.computer == w.computer) p.epoch else null,
                                 .allow_host, .revoke_host, .read_host, .unread_host => |*p| if (p.change.computer == w.computer) p.epoch else null,
+                                .grant_service => |*p| if (p.change.computer == w.computer) p.epoch else null,
+                                .revoke_service => |*p| if (p.change.computer == w.computer) p.epoch else null,
                                 .attach_secret => |*p| if (p.change.computer == w.computer) p.epoch else null,
                                 .detach_secret => |p| if (p.change.computer == w.computer) p.epoch else null,
                                 .change_rules => |*p| if (p.change.computer == w.computer) p.epoch else null,
@@ -5739,6 +5964,13 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
         },
         .unread_host => |*w| answeredPolicy(before, &c, op, w.change.computer, w.epoch, done),
+        // A grant is in the row once applied, under the number of its policy, unless a
+        // narrowing passed it.
+        .grant_service => |*w| {
+            if (done and !passedWidening(before, op)) c.service_granted = .{ .port = w.change.port, .name = w.change.name, .grant = w.epoch };
+            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+        },
+        .revoke_service => |*w| answeredPolicy(before, &c, op, w.change.computer, w.epoch, done),
         // A widening is taken in once applied, unless a narrowing passed it.
         .change_rules => |*w| {
             if (done and !passedWidening(before, op)) {
@@ -5941,7 +6173,7 @@ pub fn cellMet(t: *const Transition) ?Cell {
         },
         .setup, .fork, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return null,
         .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => return null,
-        .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => return null,
+        .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => return null,
     }
 }
 
@@ -6051,7 +6283,7 @@ pub fn checkpointWorkSettled(state: *const State) ?[]const u8 {
         .create_checkpoint => return "a checkpoint is still being made after every driver answered",
         .restore => return "a restore is still under way after every driver answered",
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-        .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+        .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     };
     for (state.computers.constSlice()) |*c| switch (c.state) {
         .restoring => return "a computer is still being restored after every driver answered",
@@ -6085,6 +6317,7 @@ pub const ToldPolicy = struct {
 pub fn policyConverged(state: *const State, told: *const std.AutoHashMapUnmanaged(u64, ToldPolicy)) ?[]const u8 {
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .apply_extension => return "a policy change is still under way after every driver answered",
+        .grant_service, .revoke_service => return "a policy change is still under way after every driver answered",
         .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => {},
         .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .import_files => {},
     };
@@ -6119,7 +6352,7 @@ pub fn wantedSignIns(state: *const State) Wanted {
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .bind_callback => |*w| if (signInWanted(state, w)) out.appendAssumeCapacity(w.link.link),
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-        .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => {},
+        .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
     };
     return out;
 }
@@ -6222,6 +6455,8 @@ pub const Planted = enum {
     import_started_unasked,
     import_recorded_twice,
     stop_taken_while_importing,
+    fork_takes_its_source_grant,
+    revoke_counted_in_force_unapplied,
     // Planted in the loop around the core.
     event_not_delivered,
     client_shown_half_an_input,
@@ -6275,6 +6510,8 @@ pub fn caughtBy(fault: Planted) Law {
         .grandchild_of_a_fork_being_made => .grandchild_holds_its_source,
         .failed_checkpoint_read_back => .checkpoints_read_back_as_taken,
         .part_staged_twice => .parts_are_staged_in_order,
+        .fork_takes_its_source_grant => .grant_given_by_name,
+        .revoke_counted_in_force_unapplied => .revoke_in_force_once_applied,
         .checkpoint_names_another_parent, .failed_checkpoint_forgotten => .checkpoints_keep_their_lineage,
         .port_of_a_dropped_computer_stays => .ports_are_unique_and_none_leaks,
         .attachment_of_a_deleted_secret_stays => .secrets_and_attachments_hold_together,
@@ -6344,7 +6581,7 @@ pub fn plant(fault: Planted, b: *Bench) void {
                     .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
                     .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
                     .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
-                    .extension_row, .extension_row_removed, .files_imported => {},
+                    .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
                 }
             }
         },
@@ -6393,6 +6630,10 @@ pub fn plant(fault: Planted, b: *Bench) void {
         .restored_elsewhere => state.computers.items[0].last_checkpoint = ids.make(ids.CheckpointId, 2),
         .fork_of_a_source_being_restored, .grandchild_of_a_fork_being_made => answerAs(b, .{ .accepted = .{ .computer = .{ .op = ids.make(ids.OperationId, 99), .computer = ids.make(ids.ComputerId, 99) } } }),
         .failed_checkpoint_read_back => state.computers.items[0].last_checkpoint = state.failed_checkpoints.items[state.failed_checkpoints.len - 1],
+        // The fork is made with the grant its source holds.
+        .fork_takes_its_source_grant => state.computers.items[1].services = state.computers.items[0].services,
+        // The revoke just asked is counted in force, though no helper applied it.
+        .revoke_counted_in_force_unapplied => state.computers.items[0].acked_epoch = state.computers.items[0].policy_epoch,
         // The part is staged, and staged again after it.
         .part_staged_twice => {
             const staging = &state.extension_staging.items[0];
@@ -6454,7 +6695,7 @@ pub fn answerAs(b: *Bench, reply: api.Reply) void {
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
             .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
-            .extension_row, .extension_row_removed, .files_imported => {},
+            .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => {},
         }
     }
 }
@@ -6491,6 +6732,7 @@ pub fn plantedIn(fault: Planted) Where {
         .failed_checkpoint_read_back => .transition,
         .part_staged_twice => .transition,
         .import_started_unasked, .import_recorded_twice, .stop_taken_while_importing => .transition,
+        .fork_takes_its_source_grant, .revoke_counted_in_force_unapplied => .transition,
 
         .event_not_delivered, .client_shown_half_an_input, .saved_byte_changed, .replay_dropped_a_slot => .loop,
         .malformed_input_let_through, .malformed_input_refused_as_another, .refused_input_changed_the_state => .loop,
@@ -6749,6 +6991,26 @@ pub fn reachFor(fault: Planted, b: *Bench) Bench.Error!void {
             _ = try b.call(.{ .computers_import = .{ .computer = computer, .spec = testSpec() } });
             _ = try b.call(.{ .computers_stop = .{ .computer = computer } });
         },
+        // A service granted to the computer, then a fork of it.
+        .fork_takes_its_source_grant => {
+            const computer = try setUp(b, name);
+            _ = try reachAccepted(try b.call(.{ .network_grant_service = .{ .computer = computer, .port = 11434, .name = try reachServiceName() } }));
+            try b.drive(.ok);
+            const checkpoint = try reachCheckpoint(b, computer);
+            const fork_name = api.ComputerName.init("fork") catch |err| switch (err) {
+                error.TooLong => return error.InvalidInput,
+            };
+            _ = try reachAccepted(try b.call(.{ .checkpoints_fork = .{ .computer = computer, .checkpoint = checkpoint, .name = fork_name } }));
+        },
+        // A service granted to the running computer, then revoked.
+        .revoke_counted_in_force_unapplied => {
+            const computer = try setUp(b, name);
+            _ = try reachAccepted(try b.call(.{ .computers_start = .{ .computer = computer } }));
+            try b.drive(.ok);
+            _ = try reachAccepted(try b.call(.{ .network_grant_service = .{ .computer = computer, .port = 11434, .name = try reachServiceName() } }));
+            try b.drive(.ok);
+            _ = try reachAccepted(try b.call(.{ .network_revoke_service = .{ .computer = computer, .port = 11434 } }));
+        },
         .event_not_delivered, .client_shown_half_an_input, .saved_byte_changed, .replay_dropped_a_slot => {},
         .malformed_input_let_through, .malformed_input_refused_as_another, .refused_input_changed_the_state => {},
         .view_differs_from_the_state, .driver_never_answers, .clock_stands_still => {},
@@ -6765,6 +7027,13 @@ fn reachAccepted(reply: api.Reply) Bench.Error!api.Accepted {
     return switch (reply) {
         .accepted => |a| a,
         .refused => error.InvalidInput,
+    };
+}
+
+/// The label of the service `reachFor` grants.
+fn reachServiceName() Bench.Error!api.ServiceName {
+    return api.ServiceName.init("ollama") catch |err| switch (err) {
+        error.TooLong => return error.InvalidInput,
     };
 }
 
@@ -6835,7 +7104,7 @@ test "every fault planted in a transition is caught by its law, and the same tra
         try testing.expect(b.check() != null);
         caught += 1;
     }
-    try testing.expectEqual(@as(usize, 37), caught);
+    try testing.expectEqual(@as(usize, 39), caught);
 }
 
 test "every law read from one transition has its own planted fault" {
@@ -6976,7 +7245,7 @@ fn startWork(b: *Bench, work: WorkKind) !void {
                 .attach_secret => break :blk try b.call(attach),
                 .detach_secret, .delete_secret => {},
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => return error.TestUnexpectedResult,
-                .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => return error.TestUnexpectedResult,
+                .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => return error.TestUnexpectedResult,
             }
             _ = try acceptedOf(try b.call(attach));
             try b.drive(.ok);
@@ -6984,7 +7253,7 @@ fn startWork(b: *Bench, work: WorkKind) !void {
                 .detach_secret => try b.call(.{ .secrets_detach = .{ .secret = secret, .computer = computer } }),
                 .delete_secret => try b.call(.{ .secrets_delete = .{ .secret = secret } }),
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return error.TestUnexpectedResult,
-                .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files => return error.TestUnexpectedResult,
+                .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => return error.TestUnexpectedResult,
             };
         },
         .create_checkpoint => try b.call(.{ .checkpoints_create = .{ .computer = try setUp(b, name), .label = null } }),
@@ -7025,6 +7294,14 @@ fn startWork(b: *Bench, work: WorkKind) !void {
             const revision = (rowOf(&b.state.computers, computer) orelse return error.TestUnexpectedResult).ask_revision;
             break :blk try b.call(.{ .network_answer_ask = .{ .computer = computer, .fingerprint = line.fingerprint, .line = line.line, .action = .allow_once, .revision = revision } });
         },
+        .grant_service => try b.call(.{ .network_grant_service = .{ .computer = try setUp(b, name), .port = 11434, .name = try api.ServiceName.init("ollama") } }),
+        // A narrowing is asked again only of a computer a helper runs in.
+        .revoke_service => blk: {
+            const computer = try running(b, name);
+            _ = try acceptedOf(try b.call(.{ .network_grant_service = .{ .computer = computer, .port = 11434, .name = try api.ServiceName.init("ollama") } }));
+            try b.drive(.ok);
+            break :blk try b.call(.{ .network_revoke_service = .{ .computer = computer, .port = 11434 } });
+        },
         // An install of the test's extension: its host and its rule, staged.
         .apply_extension => blk: {
             const computer = try setUp(b, name);
@@ -7052,8 +7329,9 @@ fn doneDiffersIn(work: WorkKind) std.meta.FieldEnum(Before) {
         // A rule done is confirmed on its computer's row; an answer that failed opens its line
         // again, under the computer's next ask revision.
         .change_rules, .answer_ask => .computers,
-        // An install done adds its host to its computer's row.
-        .apply_extension => .computers,
+        // An install done adds its host to its computer's row; a grant done, its service.
+        .apply_extension, .grant_service => .computers,
+        .revoke_service => .next,
         .open_port, .close_port => .ports,
         // An opened link, and an import, leave nothing in the state: only their events say how
         // they ended.
@@ -7120,7 +7398,7 @@ test "every work ends as it says, done and failed, and the state the other answe
             try expectDetail(notAs(.last_event), holds(law, &b.transition()));
         }
     }
-    try testing.expectEqual(@as(usize, 40), ended);
+    try testing.expectEqual(@as(usize, 44), ended);
 }
 
 /// Runs a short history on `b` after which `kind` is accepted, and gives the call. `second`
@@ -7143,7 +7421,7 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import, .network_set_mode => {},
         .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_attach, .secrets_detach, .secrets_delete, .checkpoints_create => {},
         .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
-        .extensions_install, .extensions_disable, .extensions_enable => {},
+        .extensions_install, .extensions_disable, .extensions_enable, .network_grant_service, .network_revoke_service => {},
     }
     const computer = try setUp(b, name);
     switch (kind) {
@@ -7253,7 +7531,7 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
         .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => {},
         .network_set_mode, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete, .checkpoints_create => {},
         .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_open, .ports_close => {},
-        .extensions_enable, .extensions_remove => {},
+        .extensions_enable, .extensions_remove, .network_grant_service, .network_revoke_service => {},
     }
     if (second) return null;
     switch (kind) {
@@ -7268,7 +7546,7 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
                 .computers_setup, .computers_start, .computers_drop, .computers_import, .network_set_mode, .network_allow_host => return error.TestUnexpectedResult,
                 .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => return error.TestUnexpectedResult,
                 .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return error.TestUnexpectedResult,
-                .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return error.TestUnexpectedResult,
+                .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .network_grant_service, .network_revoke_service => return error.TestUnexpectedResult,
                 .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return error.TestUnexpectedResult,
             }
             _ = try acceptedOf(try b.call(.{ .computers_pause = .{ .computer = computer } }));
@@ -7301,6 +7579,13 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
         .checkpoints_restore => return .{ .checkpoints_restore = .{ .computer = computer, .checkpoint = try checkpointOf(b, computer) } },
         .checkpoints_fork => return .{ .checkpoints_fork = .{ .computer = computer, .checkpoint = try checkpointOf(b, computer), .name = try api.ComputerName.init("fork") } },
         .links_deny => return .{ .links_deny = .{ .link = try linkOf(b, computer, null) } },
+        // A grant, and a revoke of a port granted.
+        .network_grant_service => return .{ .network_grant_service = .{ .computer = computer, .port = 11434, .name = try api.ServiceName.init("ollama") } },
+        .network_revoke_service => {
+            _ = try acceptedOf(try b.call(.{ .network_grant_service = .{ .computer = computer, .port = 11434, .name = try api.ServiceName.init("ollama") } }));
+            try b.drive(.ok);
+            return .{ .network_revoke_service = .{ .computer = computer, .port = 11434 } };
+        },
         // Manual `ports.open` is not supported in MVP (B13); callback ports open via `links.approve`.
         .ports_open => return null,
         .ports_close => {
@@ -7391,7 +7676,7 @@ test "every call is accepted as its call decides, in every way a call is accepte
             try expectDetail(notAs(.operations), holds(law, &b.transition()));
         }
     }
-    try testing.expectEqual(@as(usize, 43), accepted_calls);
+    try testing.expectEqual(@as(usize, 45), accepted_calls);
     for (std.enums.values(std.meta.Tag(api.Accepted))) |way| {
         if (way == .port) continue;
         if (ways.get(way) == 0) {
@@ -7536,7 +7821,7 @@ test "a law is counted only for a transition that is one of its cases" {
             .restore_swaps_only_after_its_save, .restored_disk_is_the_checkpoint, .fork_holds_its_source => 0,
             .grandchild_holds_its_source, .checkpoints_read_back_as_taken, .ports_end_once_their_time_passed => 0,
             .policy_converges, .a_fault_free_sign_in_completes, .checkpoint_work_settles => 0,
-            .operations_succeed_without_faults, .parts_are_staged_in_order => 0,
+            .operations_succeed_without_faults, .parts_are_staged_in_order, .grant_given_by_name, .revoke_in_force_once_applied => 0,
             .import_only_asked, .imports_recorded_once, .import_holds_its_computer, .every_import_ends, .a_fault_free_import_is_done => 0,
         };
         try testing.expectEqual(counted, ran.get(law));

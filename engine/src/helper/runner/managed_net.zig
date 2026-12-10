@@ -38,6 +38,7 @@ comptime {
     const rules = boundary.rules;
     if (lease.rules_max > rules.rules_max or lease.rule_id_max > rules.id_max or lease.rule_method_max > rules.method_max or
         lease.rule_path_max > rules.path_max or lease.rule_reason_max > rules.reason_max or lease.rule_tool_kind_max > rules.tool_kind_max) @compileError("the lease's rules exceed the boundary's bounds");
+    if (lease.rule_field_max > rules.field_max or lease.rule_field_values_max > rules.field_values_max or lease.services_max > config.services_max) @compileError("the lease's services and fields exceed the boundary's bounds");
 }
 
 /// Where a secret's placeholder is swapped for its value: the places the providers' own
@@ -49,6 +50,13 @@ pub const ca_port: u32 = 2203;
 /// The vsock port the guest reads its attached secret placeholder env vars from (`B2`).
 /// Serves only `ENV_VAR=ravine-secret-<16hex>\n` lines; never holds or transmits real secret values.
 pub const env_port: u32 = 2204;
+/// The vsock port the guest reaches the services of your Mac it is granted on
+/// (`host-service-channel`): libkrun connects to `{computer}/services.sock`, and each connection
+/// names its service's port in its preamble (`boundary.service`).
+pub const services_port: u32 = 2206;
+/// The vsock port the guest reads the ports it is granted from: libkrun connects to
+/// `{computer}/services-list.sock`, which writes them one per line and closes.
+pub const services_list_port: u32 = 2207;
 /// What the guest has to read the authority's PEM text or placeholder env lines.
 const ca_send_timeout_ms = 2_000;
 /// Maximum rendered placeholder env payload (`ENV_VAR=ravine-secret-<16hex>\n` * `secrets_max`).
@@ -99,7 +107,7 @@ pub const Gvproxy = struct {
     computers: u32 = 1,
 };
 
-pub const StartError = error{ OutOfMemory, BadPath, RecordFailed, BoundaryFailed, AuthorityFailed, ResolverFailed, HandoffFailed, LinkFailed, LifelineFailed, GvproxyFailed };
+pub const StartError = error{ OutOfMemory, BadPath, RecordFailed, BoundaryFailed, AuthorityFailed, ResolverFailed, HandoffFailed, ServicesFailed, LinkFailed, LifelineFailed, GvproxyFailed };
 
 pub const Net = struct {
     gpa: std.mem.Allocator,
@@ -116,6 +124,12 @@ pub const Net = struct {
     dns_running: bool = false,
     handoff: relay.HandoffListener = undefined,
     handoff_running: bool = false,
+    /// The channel to the services of your Mac the computer is granted, and the list of their
+    /// ports, served in every network mode.
+    services: relay.HandoffListener = undefined,
+    services_running: bool = false,
+    services_list: relay.HandoffListener = undefined,
+    services_list_running: bool = false,
     /// The authority's public certificate as PEM text: what `authority.pem` holds and `ca.sock`
     /// serves.
     authority_pem: ?[]u8 = null,
@@ -205,6 +219,14 @@ pub const Net = struct {
         const hp = sys.pathZ(&n.handoff_path, "{s}/handoff.sock", .{dir}) catch return error.BadPath;
         n.handoff.start(shared, hp, .{}) catch return error.HandoffFailed;
         n.handoff_running = true;
+        var services_buf: sys.PathBuf = undefined;
+        const sp = sys.pathZ(&services_buf, "{s}/services.sock", .{dir}) catch return error.BadPath;
+        boundary.service.listen(&n.services, shared, sp) catch return error.ServicesFailed;
+        n.services_running = true;
+        var list_buf: sys.PathBuf = undefined;
+        const lp_list = sys.pathZ(&list_buf, "{s}/services-list.sock", .{dir}) catch return error.BadPath;
+        boundary.service.listenList(&n.services_list, shared, lp_list) catch return error.ServicesFailed;
+        n.services_list_running = true;
 
         const g = gv orelse return;
         var link: [2]Fd = undefined;
@@ -464,6 +486,10 @@ pub const Net = struct {
         n.supervisor = null;
         if (n.handoff_running) n.handoff.stop();
         n.handoff_running = false;
+        if (n.services_running) n.services.stop();
+        n.services_running = false;
+        if (n.services_list_running) n.services_list.stop();
+        n.services_list_running = false;
         if (n.dns_running) n.dns.stop();
         n.dns_running = false;
         if (n.shared) |s| freeShared(n.gpa, s);
@@ -849,6 +875,35 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
                 o.str(r.toolKind());
             },
         }
+        if (r.service != 0) {
+            o.put(",\"service\":");
+            o.number(r.service);
+        }
+        if (r.field_op) |op| {
+            o.put(",\"field\":{\"key\":");
+            o.str(r.fieldKey());
+            o.put(",\"op\":");
+            o.str(@tagName(op));
+            o.put(",\"values\":[");
+            for (0..r.field_values_len) |v| {
+                if (v > 0) o.put(",");
+                o.str(r.fieldValue(v));
+            }
+            o.put("]}");
+        }
+        o.put("}");
+    }
+    o.put("]");
+    // The services granted, in every mode: a service's channel is not the network.
+    o.put(",\"services\":[");
+    for (policy.services.slice(), 0..) |*sv, i| {
+        if (i > 0) o.put(",");
+        o.put("{\"port\":");
+        o.number(sv.port);
+        o.put(",\"name\":");
+        o.str(sv.name());
+        o.put(",\"grant\":");
+        o.number(sv.grant);
         o.put("}");
     }
     o.put("]");
@@ -968,6 +1023,43 @@ test "a policy's rules and its asking on unlisted hosts reach the boundary, at t
     try testing.expectEqualStrings("POST", cfg.rules[0].method orelse "");
     try testing.expect(cfg.rules[1].method == null and cfg.rules[1].path_prefix == null);
     try testing.expectEqual(boundary.rules.Action.deny, cfg.rules[1].action);
+}
+
+test "a policy's services and service rules reach the boundary in every mode, a closed one included, and decide its calls there" {
+    for ([_]lease.Mode{ .open, .limited, .closed }) |mode| {
+        var p: lease.Policy = .{ .epoch = 9, .mode = mode };
+        try p.services.add(try lease.Service.init(11434, 5, "ollama"));
+        try p.rules.add(try (try lease.Rule.initService(.allow, "chat", 11434, "POST", "/api/chat", "")).withField(.prefix, "model", &.{ "llama3:", "qwen2.5:" }));
+        try p.rules.add(try (try lease.Rule.initService(.deny, "cloud", 11434, "", "", "no model in the cloud")).withField(.suffix, "model", &.{"-cloud"}));
+        try p.rules.add(try lease.Rule.init(.allow, "net", "api.example.com", "", "", ""));
+        var cfg = try configOf(testing.allocator, "00000000000000aa", "r", 3, &p, &.{}, &.{});
+        defer cfg.deinit();
+        try testing.expectEqual(@as(usize, 1), cfg.services.len);
+        try testing.expectEqual(@as(u16, 11434), cfg.services[0].port);
+        try testing.expectEqual(@as(u64, 5), cfg.services[0].grant);
+        try testing.expectEqualStrings("ollama", cfg.services[0].name);
+        try testing.expectEqual(@as(usize, 3), cfg.rules.len);
+        const chat = cfg.rules[0];
+        try testing.expect(chat.isService() and chat.host.len == 0 and chat.valid());
+        try testing.expectEqual(@as(u16, 11434), chat.service);
+        try testing.expectEqual(boundary.rules.FieldOp.prefix, chat.field.?.op);
+        try testing.expectEqualStrings("model", chat.field.?.key);
+        try testing.expectEqual(@as(usize, 2), chat.field.?.values.len);
+        try testing.expectEqualStrings("qwen2.5:", chat.field.?.values[1]);
+        try testing.expectEqualStrings("no model in the cloud", cfg.rules[1].reason);
+        const Facts = boundary.rules.ServiceFacts;
+        const local: Facts = .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = .{ .one = "llama3:8b" } }} };
+        const cloud: Facts = .{ .method = "POST", .path = "/api/chat", .fields = &.{.{ .key = "model", .read = .{ .one = "llama3:8b-cloud" } }} };
+        try testing.expectEqual(boundary.rules.Action.allow, boundary.rules.decideService(cfg.rules, 11434, local).action);
+        try testing.expectEqualStrings("cloud", cfg.rules[boundary.rules.decideService(cfg.rules, 11434, cloud).rule.?].id);
+        // The network's rule takes no part in a call, nor a service rule in the network.
+        try testing.expectEqual(boundary.rules.Action.deny, boundary.rules.decideService(cfg.rules, 11434, .{ .method = "GET", .path = "/" }).action);
+    }
+    // No grant: no service.
+    var none: lease.Policy = .{ .epoch = 1, .mode = .open };
+    var cfg = try configOf(testing.allocator, "00000000000000aa", "r", 1, &none, &.{}, &.{});
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 0), cfg.services.len);
 }
 
 test "the authority's seed is made once and read back on every later start" {

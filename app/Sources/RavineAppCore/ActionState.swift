@@ -45,6 +45,10 @@ public enum ActionKey: Hashable, Sendable {
     case extensionOn(computer: UInt64, id: String)
     /// `removeExtension`.
     case `extension`(id: String)
+    /// `grantService` and `revokeService`: one at a time per port of a computer.
+    case service(computer: UInt64, port: UInt16)
+    /// `addServiceRule` and `removeServiceRule`: one at a time per rule.
+    case serviceRule(computer: UInt64, id: String)
 }
 
 /// Where an action under way stands.
@@ -112,6 +116,10 @@ public enum GhostIntent: Equatable, Sendable {
     case createCheckpoint(name: String?)
     case restoreCheckpoint(checkpoint: UInt64)
     case lifecycle(UserAction.Kind)
+    case grantService(port: UInt16, name: String)
+    case revokeService(port: UInt16)
+    case addServiceRule(Rule)
+    case removeServiceRule(id: String)
 }
 
 /// An action the store sent and that has not ended. The state shown never changes for it: only
@@ -290,7 +298,8 @@ extension ActionKey {
     public var computer: UInt64? {
         switch self {
         case .computer(let c), .networkMode(let c), .host(let c, _), .attachment(_, let c), .newPort(let c, _),
-             .askUnlisted(let c), .askLine(let c, _), .extensionOn(let c, _): c
+             .askUnlisted(let c), .askLine(let c, _), .extensionOn(let c, _), .service(let c, _),
+             .serviceRule(let c, _): c
         case .newComputer, .newSecret, .secret, .link, .port, .extension: nil
         }
     }
@@ -304,6 +313,8 @@ extension ActionKey {
         case .port(let p): "#\(p)"
         case .askLine(_, let line): "line \(line)"
         case .extensionOn(_, let id), .extension(let id): id
+        case .service(_, let port): "port \(port)"
+        case .serviceRule(_, let id): id
         case .computer, .networkMode, .attachment, .secret, .link, .askUnlisted: nil
         }
     }

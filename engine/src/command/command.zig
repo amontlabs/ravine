@@ -1,6 +1,6 @@
 //! `ravine`, the command on your Mac (`ravine-command`): every MVP feature, through the same Zig
 //! client the Swift app links (`mvp-api-v2`, `engine-client`), as plain text for a person or,
-//! with `--json`, one JSON object per line, each with `"v":7`.
+//! with `--json`, one JSON object per line, each with `"v":8`.
 //!
 //! ```
 //! ravine <group> <action> [arguments] [flags]

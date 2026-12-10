@@ -2423,7 +2423,8 @@ const KindModel = struct {
         "caller",     "request_refused", "foreign_credential",    "secret_swapped", "placeholder_seen",
         "request",    "reply_refused",   "request_body_not_read", "reply_cut",      "secret_removed",
         "reply",      "reply_rewritten", "websocket",             "network",        "held",
-        "hold_ended", "yes_spent",       "host_reconnected",
+        "hold_ended", "yes_spent",       "host_reconnected",      "service",        "service_call",
+        "header_set", "header_removed",
     };
     const gaps = [_][]const u8{ "gap", "disk_gap", "silence" };
 
@@ -2559,6 +2560,25 @@ test "every kind the boundary's relay writes is a fact of the record, never a re
     // The first version's boundary wrote `network`: it is still a fact.
     try testing.expectEqual(api.Shown.fact, api.StoredKind.of("network").shown(false, false));
     try testing.expectEqual(api.RecordKind.control, api.StoredKind.of("network").queryKind(false));
+}
+
+test "every kind the boundary's service channel writes is a fact of the record, never a report" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const kinds = try relayKinds(arena, @embedFile("boundary_service_text"));
+    // The scan reads the service channel as it is: every kind it is known to write is found.
+    for ([_][]const u8{ "service", "service_call", "header_set", "header_removed", "reply_cut", "hold_ended", "reply" }) |want| {
+        for (kinds) |k| {
+            if (std.mem.eql(u8, k, want)) break;
+        } else {
+            std.debug.print("the scan of the service channel did not find {s}\n", .{want});
+            return error.TestExpectedEqual;
+        }
+    }
+    const missed = try notFacts(arena, kinds);
+    for (missed) |k| std.debug.print("the service channel writes {s}, which the record shows as no fact\n", .{k});
+    try testing.expectEqual(@as(usize, 0), missed.len);
 }
 
 test "planted: a kind the relay starts writing that the record does not know is caught" {

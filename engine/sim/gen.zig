@@ -472,12 +472,24 @@ fn observation(r: std.Random) input.RawObservation {
         3...5 => .{ .port_finished = arbitrary(api.PortRef, r) },
         6...8 => .{ .computer_exited = arbitrary(input.ComputerExited, r) },
         else => switch (r.uintLessThan(u8, 4)) {
-            0 => .{ .held = arbitrary(input.Held, r) },
+            0 => .{ .held = held(r) },
             1 => .{ .yes_spent = arbitrary(input.YesSpent, r) },
             2 => .{ .helper_listening = arbitrary(input.HelperListening, r) },
             else => .{ .hold_ended = arbitrary(input.HoldEnded, r) },
         },
     };
+}
+
+/// A request a helper holds: on the network, or one time in five a call to a service of your
+/// Mac, which names its port and no host.
+fn held(r: std.Random) input.Held {
+    var h = arbitrary(input.Held, r);
+    if (r.uintLessThan(u8, 5) == 0) {
+        h.service = service_port_pool[0];
+        h.host = .{};
+        h.port = 0;
+    }
+    return h;
 }
 
 /// A value of `T`, a union or an enum whose first case is the one that goes well: that case
@@ -508,6 +520,13 @@ const method_pool = [_][]const u8{ "", "GET", "POST" };
 const path_pool = [_][]const u8{ "", "/", "/v1/" };
 /// Tool kinds a tool rule names, and a held model call's tool: a prefix and two kinds, one under it.
 const tool_pool = [_][]const u8{ "web_search_", "web_search_20250305", "web_fetch_20250910" };
+/// Labels of a service granted, and values a field match names.
+const service_name_pool = [_][]const u8{ "ollama", "web" };
+const field_value_pool = [_][]const u8{ "llama3:", "llama3", "-cloud" };
+/// Ports of your Mac a grant names: two a service may be granted on, one below 1024, and the
+/// callback port of the links the generator asks for, which a port of a computer may hold
+/// (`url`).
+pub const service_port_pool = [_]u16{ 11434, 5000, 80, 8085 };
 
 fn numbered(comptime T: type, comptime prefix: []const u8, n: u32) T {
     var buf: [32]u8 = undefined;
@@ -538,6 +557,9 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .tool_kind => text(T, tool_pool[r.uintLessThan(usize, tool_pool.len)]),
         // The extensions the simulated engine holds (`world.sim_extensions`).
         .extension_id => numbered(T, "ext-", r.uintLessThan(u32, 3)),
+        .service_name => text(T, service_name_pool[r.uintLessThan(usize, service_name_pool.len)]),
+        .field_key => text(T, "model"),
+        .field_value => text(T, field_value_pool[r.uintLessThan(usize, field_value_pool.len)]),
         .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk, .panel_id => text(T, "x"),
         .manifest, .manifest_reason, .manifest_field => text(T, "x"),
     };
@@ -595,6 +617,18 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
                     rule.path = .{};
                 },
             }
+            // One rule in six decides calls to a service: it names no host and no tool, and
+            // sometimes a field of the body.
+            if (r.uintLessThan(u8, 6) == 0) {
+                rule.host = .{};
+                rule.tool = .none;
+                rule.service = service_port_pool[r.uintLessThan(usize, 2)];
+                if (r.boolean()) {
+                    var values: api.List(api.FieldValue, api.field_values_max) = .{};
+                    values.appendAssumeCapacity(arbitraryText(api.FieldValue, r));
+                    rule.field = .{ .key = arbitraryText(api.FieldKey, r), .op = r.enumValue(api.FieldOp), .values = values };
+                }
+            }
             return rule;
         },
         else => {},
@@ -639,6 +673,11 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
 fn field(comptime Parent: type, comptime name: []const u8, comptime F: type, r: std.Random) F {
     // A port a program listens on, never 0.
     if (F == u16 and comptime std.mem.eql(u8, name, "guest_port")) return port_pool[r.uintLessThan(usize, port_pool.len)];
+    // A port of your Mac a service is granted on, or not.
+    if (F == u16 and (Parent == api.ServiceGrantChange or Parent == api.ServiceRef)) return service_port_pool[r.uintLessThan(usize, service_port_pool.len)];
+    // A held request on the network names a host and no service; one in five is a call to a
+    // service, which names no host.
+    if (Parent == input.Held and comptime std.mem.eql(u8, name, "service")) return 0;
     // A line of an ask is numbered from 1, and the first lines come most.
     if (F == u32 and comptime std.mem.eql(u8, name, "line")) return 1 + r.uintLessThan(u32, 4);
     // Mostly the kind of port the engine opens.
@@ -737,6 +776,7 @@ test "the generator makes every kind of action, every call, every read the core 
                     .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => {},
                     .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
                     .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
+                    .network_grant_service, .network_revoke_service => {},
                     .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => {},
                 }
             },

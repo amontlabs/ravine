@@ -348,6 +348,7 @@ private struct ExtensionDetail: View {
                             StaleNotice(text: "\(DesignCopy.Extensions.stale) · \(error.userMessage)") { readAgain() }
                         }
                         changes
+                        servicePresetSteps
                         files
                     }
                 }
@@ -397,6 +398,20 @@ private struct ExtensionDetail: View {
                             .strokeBorder(palette.line2, lineWidth: 1)
                     }
                     .fixedSize()
+            }
+        }
+    }
+
+    /// The ports of your Mac its presets name, with the grant as a step of its own on the computer
+    /// picked: shown whatever the plan says, and never part of enabling.
+    @ViewBuilder
+    private var servicePresetSteps: some View {
+        let presets = (inspect?.value?.grants ?? row.grants)?.servicePresets ?? []
+        if !presets.isEmpty, let id = computer, let target = store.projection?.computer(id) {
+            VStack(alignment: .leading, spacing: 8) {
+                ExtensionSectionTitle(title: DesignCopy.Extensions.services, detail: target.name)
+                ServicePresetLines(store: store, computer: target, presets: presets, enabled: row.status == .installed)
+                    .font(.ravine(.small))
             }
         }
     }
@@ -498,7 +513,8 @@ private struct ExtensionDetail: View {
 enum ExtensionPlanLines {
     static func lines(_ plan: ExtensionPlan) -> [String] {
         plan.hostsToAllow.map { "+ allow \($0)" } + plan.hostsToRead.map { "+ read \($0)" }
-            + plan.rulesToAdd.map { "+ \($0.action.rawValue) \($0.id) on \($0.host)" }
+            + plan.servicesToReach.map { ServiceCopy.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name]) }
+            + plan.rulesToAdd.map { "+ \($0.action.rawValue) \($0.id) \($0.service != 0 ? "on port \($0.service)" : "on \($0.host)")" }
             + plan.rulesReplaced.map { "~ \($0.id) \(DesignCopy.Extensions.replaces) its \($0.action.rawValue)" }
     }
 }
@@ -535,9 +551,9 @@ struct ExtensionGrantsView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 8) {
                                         RuleActionTag(action: rule.action)
-                                        Text(verbatim: Self.matchText(rule.match))
+                                        Text(verbatim: Self.ruleWhat(rule))
                                             .lineLimit(1)
-                                        Text(verbatim: "on \(rule.host)")
+                                        Text(verbatim: Self.ruleWhere(rule))
                                             .foregroundStyle(palette.ink3)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
@@ -553,6 +569,11 @@ struct ExtensionGrantsView: View {
                             }
                         }
                     }
+                }
+                row(DesignCopy.Extensions.services) {
+                    list(grants.servicePresets.map {
+                        ServiceCopy.fill(DesignCopy.Extensions.servicePreset, ["port": String($0.port), "name": $0.name])
+                    })
                 }
                 row(DesignCopy.Extensions.decoders) { list(grants.decoders) }
                 row(DesignCopy.Extensions.panels) { list(grants.panels) }
@@ -589,6 +610,17 @@ struct ExtensionGrantsView: View {
         var line = "\(t.template) → \(t.envVar) · \(t.places.joined(separator: ", "))"
         if !t.knownPrefix.isEmpty { line += " · \(t.knownPrefix)…" }
         return line
+    }
+
+    /// What a rule decides: the call of a service (method, path, field of the body) or the tools of
+    /// a model call to a host.
+    static func ruleWhat(_ rule: ExtensionRuleGrant) -> String {
+        rule.service != 0 ? ServiceCopy.phrase(method: rule.method, path: rule.path, field: rule.field) : matchText(rule.match)
+    }
+
+    /// Where it decides it: a port of your Mac, or a host.
+    static func ruleWhere(_ rule: ExtensionRuleGrant) -> String {
+        rule.service != 0 ? "on port \(rule.service)" : "on \(rule.host)"
     }
 
     /// The tools a rule matches: `web_fetch_…` for a beginning, the name for an exact one.

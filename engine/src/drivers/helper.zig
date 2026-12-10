@@ -149,6 +149,8 @@ const queue_capacity = core.limits.operations;
 comptime {
     if (lease_mod.hosts_max < core.limits.allowed_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may allow");
     if (lease_mod.hosts_max < core.limits.read_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may read");
+    if (lease_mod.services_max < api.services_max or lease_mod.service_name_max < api.ServiceName.capacity) @compileError("the lease holds fewer services than a computer may be granted");
+    if (lease_mod.rule_field_values_max < api.field_values_max or lease_mod.rule_field_max < api.FieldKey.capacity or lease_mod.rule_field_max < api.FieldValue.capacity) @compileError("the lease holds less of a field match than a rule may name");
 }
 /// Helpers the monitor watches at once: during a restore's swap, two of one computer.
 const watch_max = 2 * core.limits.computers;
@@ -189,10 +191,11 @@ fn narrowingOf(effect: *const core.Effect) ?Narrowing {
     return switch (effect.*) {
         .update_network_mode => |e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .revoke_host, .unread_host => |e| .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch },
+        .revoke_service => |e| .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch },
         .change_rules => |*e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .apply_extension => |*e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .detach_secret => |e| .{ .computer = @backingInt(e.change.computer), .secret = @backingInt(e.change.secret) },
-        .allow_host, .read_host, .attach_secret, .delete_secret, .answer_ask => null,
+        .allow_host, .read_host, .grant_service, .attach_secret, .delete_secret, .answer_ask => null,
         .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => null,
         .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .import_files => null,
     };
@@ -207,7 +210,8 @@ const PolicyCopy = struct {
     read_hosts: api.List(api.Host, 64),
     rules: api.List(api.Rule, api.rules_per_computer) = .{},
     ask_unlisted: bool = false,
-    /// The change did not fit a list of hosts or rules.
+    services: api.List(api.ServiceGrant, api.services_max) = .{},
+    /// The change did not fit a list of hosts, rules or services.
     overflow: bool = false,
 };
 
@@ -727,6 +731,7 @@ pub const HelperDriver = struct {
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask => false,
             .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork_computer => false,
             .open_link, .open_port, .close_port => false,
+            .grant_service, .revoke_service => false,
         };
     }
 
@@ -770,6 +775,7 @@ pub const HelperDriver = struct {
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
             .import_files, .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+            .grant_service, .revoke_service => {},
             .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port, .apply_extension => {},
         }
         const v = self.view orelse return error.NoView;
@@ -806,6 +812,15 @@ pub const HelperDriver = struct {
             .change_rules => |*e| {
                 job.snap.policy = policyOf(st, e.change.computer);
                 if (job.snap.policy) |*p| editRules(p, &e.change.edit);
+            },
+            // The grant's id is the number of the policy that makes it.
+            .grant_service => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| addService(p, .{ .port = e.change.port, .name = e.change.name, .grant = e.epoch });
+            },
+            .revoke_service => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| removeService(p, e.change.port);
             },
             .apply_extension => |*e| {
                 job.snap.policy = policyOf(st, e.change.computer);
@@ -934,6 +949,8 @@ pub const HelperDriver = struct {
             .unread_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .change_rules => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .apply_extension => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .grant_service => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .revoke_service => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .answer_ask => |*e| self.answerAsk(client, e),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
@@ -1074,19 +1091,10 @@ pub const HelperDriver = struct {
         for (p.hosts.constSlice()) |*h| policy.hosts.add(h.slice()) catch return error.BadPolicy;
         for (p.read_hosts.constSlice()) |*h| policy.read_hosts.add(h.slice()) catch return error.BadPolicy;
         policy.ask_unlisted = p.ask_unlisted;
-        for (p.rules.constSlice()) |*r| {
-            const rule = lease_mod.Rule.init(switch (r.action) {
-                .allow => .allow,
-                .hold => .hold,
-                .deny => .deny,
-            }, r.id.slice(), r.host.slice(), r.method.slice(), r.path.slice(), r.reason.slice()) catch return error.BadPolicy;
-            const ruled = switch (r.tool) {
-                .none => rule,
-                .any => rule.withTool(.any, ""),
-                .equals => |*k| rule.withTool(.equals, k.slice()),
-                .versioned_prefix => |*k| rule.withTool(.versioned_prefix, k.slice()),
-            } catch return error.BadPolicy;
-            policy.rules.add(ruled) catch return error.BadPolicy;
+        for (p.rules.constSlice()) |*r| policy.rules.add(try leaseRule(r)) catch return error.BadPolicy;
+        for (p.services.constSlice()) |*g| {
+            const sv = lease_mod.Service.init(g.port, g.grant, g.name.slice()) catch return error.BadPolicy;
+            policy.services.add(sv) catch return error.BadPolicy;
         }
         l.policy = policy;
     }
@@ -1607,6 +1615,9 @@ pub const HelperDriver = struct {
         var rule_bufs: [lease_mod.rules_max][control.rule_text_max]u8 = undefined;
         var rules: [lease_mod.rules_max][]const u8 = undefined;
         for (p.rules.slice(), 0..) |*r, i| rules[i] = control.ruleText(&rule_bufs[i], r);
+        var service_bufs: [lease_mod.services_max][control.service_text_max]u8 = undefined;
+        var services: [lease_mod.services_max][]const u8 = undefined;
+        for (p.services.slice(), 0..) |*sv, i| services[i] = control.serviceText(&service_bufs[i], sv);
         return self.ask(client, id, .{ .apply_policy = .{
             .epoch = p.epoch,
             .mode = p.mode,
@@ -1615,6 +1626,7 @@ pub const HelperDriver = struct {
             .narrowing = narrowing,
             .rules = rules[0..p.rules.len],
             .ask_unlisted = p.ask_unlisted,
+            .services = services[0..p.services.len],
         } });
     }
 
@@ -2668,6 +2680,7 @@ fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, sec
         .attach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret, .apply_extension => {},
+        .grant_service, .revoke_service => {},
     };
     return false;
 }
@@ -2680,7 +2693,7 @@ fn computerRow(st: *const core.State, id: core.ids.ComputerId) ?*const api.Compu
 fn policyOf(st: *const core.State, id: core.ids.ComputerId) ?PolicyCopy {
     const row = computerRow(st, id) orelse return null;
     // Numbered as the newest policy the row holds whole: a widening under way is applied after.
-    var p: PolicyCopy = .{ .epoch = st.rowPolicyEpoch(id), .mode = row.network_mode, .hosts = row.hosts, .read_hosts = row.read_hosts, .ask_unlisted = row.ask_unlisted };
+    var p: PolicyCopy = .{ .epoch = st.rowPolicyEpoch(id), .mode = row.network_mode, .hosts = row.hosts, .read_hosts = row.read_hosts, .ask_unlisted = row.ask_unlisted, .services = row.services };
     for (st.rules.constSlice()) |*r| if (r.computer == id) p.rules.append(r.rule) catch |err| switch (err) {
         error.Full => p.overflow = true,
     };
@@ -2699,6 +2712,7 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
                 .computer = id,
                 .helper_gen = gen,
                 .fingerprint = key,
+                .service = h.service,
                 .host = api.Host.init(h.host) catch return null,
                 .port = h.port,
                 .method = api.RuleMethod.init(h.method) catch return null,
@@ -2774,6 +2788,49 @@ fn applyExtension(p: *PolicyCopy, st: *const core.State, change: *const core.eff
     }
 }
 
+/// A rule as the lease holds it: on a host, or, naming a service, on calls to it, with the field
+/// of a body it matches.
+fn leaseRule(r: *const api.Rule) error{BadPolicy}!lease_mod.Rule {
+    const action: lease_mod.RuleAction = switch (r.action) {
+        .allow => .allow,
+        .hold => .hold,
+        .deny => .deny,
+    };
+    const rule = (if (r.service == 0)
+        lease_mod.Rule.init(action, r.id.slice(), r.host.slice(), r.method.slice(), r.path.slice(), r.reason.slice())
+    else
+        lease_mod.Rule.initService(action, r.id.slice(), r.service, r.method.slice(), r.path.slice(), r.reason.slice())) catch return error.BadPolicy;
+    const ruled = switch (r.tool) {
+        .none => rule,
+        .any => rule.withTool(.any, ""),
+        .equals => |*k| rule.withTool(.equals, k.slice()),
+        .versioned_prefix => |*k| rule.withTool(.versioned_prefix, k.slice()),
+    } catch return error.BadPolicy;
+    const f = if (r.field) |*f| f else return ruled;
+    var values: [api.field_values_max][]const u8 = undefined;
+    for (f.values.constSlice(), 0..) |*v, i| values[i] = v.slice();
+    const op: lease_mod.FieldOp = switch (f.op) {
+        .equals => .equals,
+        .prefix => .prefix,
+        .suffix => .suffix,
+    };
+    return ruled.withField(op, f.key.slice(), values[0..f.values.len]) catch error.BadPolicy;
+}
+
+fn addService(p: *PolicyCopy, grant: api.ServiceGrant) void {
+    for (p.services.constSlice()) |*g| if (g.port == grant.port) return;
+    p.services.append(grant) catch |err| switch (err) {
+        error.Full => p.overflow = true,
+    };
+}
+
+fn removeService(p: *PolicyCopy, port: u16) void {
+    var i: usize = 0;
+    while (i < p.services.len) {
+        if (p.services.items[i].port == port) p.services.orderedRemove(i) else i += 1;
+    }
+}
+
 fn addReadHost(p: *PolicyCopy, host: *const api.Host) void {
     for (p.read_hosts.constSlice()) |*h| if (h.eql(host)) return;
     p.read_hosts.append(host.*) catch |err| switch (err) {
@@ -2824,7 +2881,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
             .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => .none,
         },
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => .none,
-        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files => .none,
+        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => .none,
     };
     return .none;
 }
@@ -2834,7 +2891,7 @@ fn linkOf(st: *const core.State, op: core.ids.OperationId) ?api.Url {
     for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
         .bind_callback => |*b| b.link.url,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-        .create_checkpoint, .open_link, .open_port, .close_port, .apply_extension, .import_files => null,
+        .create_checkpoint, .open_link, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => null,
     };
     return null;
 }
@@ -2845,7 +2902,7 @@ fn portComputer(st: *const core.State, op: core.ids.OperationId, port: core.ids.
         switch (o.work) {
             .close_port => |w| return @backingInt(w.computer),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
-            .create_checkpoint, .open_link, .bind_callback, .open_port, .apply_extension, .import_files => {},
+            .create_checkpoint, .open_link, .bind_callback, .open_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
         }
     }
     for (st.ports.constSlice()) |*p| if (p.id == port) return @backingInt(p.computer);

@@ -104,12 +104,13 @@ import Testing
         return facts.contains(kind) ? .fact : .report
     }
 
-    /// The kinds the boundary's relay writes of a request or a reply, and the first version's
-    /// `network`.
+    /// The kinds the boundary's relay writes of a request or a reply, the first version's
+    /// `network`, and the kinds its channel to a service of your Mac writes.
     static let boundaryKinds = [
         "request_refused", "foreign_credential", "secret_swapped", "placeholder_seen", "request", "reply_refused",
         "request_body_not_read", "reply_cut", "secret_removed", "reply", "reply_rewritten", "websocket",
         "held", "hold_ended", "yes_spent", "host_reconnected", "network",
+        "service", "service_call", "header_set", "header_removed",
     ]
 
     /// What the boundary writes of a request or a reply is a fact, never demoted to a report, and

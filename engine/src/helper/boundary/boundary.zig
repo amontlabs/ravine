@@ -41,6 +41,8 @@ pub const rules = @import("rules.zig");
 pub const refusal = @import("refusal.zig");
 pub const hold = @import("hold.zig");
 pub const placeholders = @import("placeholders.zig");
+pub const fields = @import("fields.zig");
+pub const service = @import("service.zig");
 
 test {
     _ = forms;
@@ -72,6 +74,8 @@ test {
     _ = refusal;
     _ = hold;
     _ = placeholders;
+    _ = fields;
+    _ = service;
     _ = @import("fuzz_test.zig");
     _ = @import("test/track5_ported_test.zig");
     _ = @import("test/wave3d_test.zig");

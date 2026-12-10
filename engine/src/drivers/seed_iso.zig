@@ -558,3 +558,24 @@ test "cidata ISO 9660 image carries valid PVD, Joliet SVD, Rock Ridge NM entries
     try testing.expect(found_ud);
     try testing.expect(found_md);
 }
+
+test "the guest setup writes the forwarder of the Mac's granted ports and its hardened unit, and enables the unit" {
+    const setup = guest_setup_sh;
+    const script_at = std.mem.indexOf(u8, setup, "cat > /usr/local/sbin/ravine-mac-services <<'S'").?;
+    const unit_at = std.mem.indexOf(u8, setup, "cat > /etc/systemd/system/ravine-mac-services.service <<'U'").?;
+    const enable_at = std.mem.indexOf(u8, setup, "systemctl enable ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service").?;
+    try testing.expect(script_at < unit_at and unit_at < enable_at);
+    const script = setup[script_at..unit_at];
+    // The grant list is read from vsock port 2207, a connection goes to 2206 behind the frame RVHS.
+    try testing.expect(std.mem.indexOf(u8, script, "LIST_PORT = 2207") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "SERVICE_PORT = 2206") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "b\"RVHS\" + struct.pack(\">H\", port)") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "\"127.0.0.1\"") != null and std.mem.indexOf(u8, script, "\"::1\"") != null);
+    // The unit runs it without privilege, as the other forwarder of the computer is run.
+    const unit = setup[unit_at..enable_at];
+    for ([_][]const u8{ "ExecStart=/usr/local/sbin/ravine-mac-services", "User=nobody", "Group=nogroup", "NoNewPrivileges=yes", "CapabilityBoundingSet=", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "WantedBy=multi-user.target" }) |line| {
+        try testing.expect(std.mem.indexOf(u8, unit, line) != null);
+    }
+    // Setup fails, under `set -e`, when the unit is not enabled.
+    try testing.expect(std.mem.indexOf(u8, setup, "systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service ravine-env-sync.service ravine-mac-services.service") != null);
+}
