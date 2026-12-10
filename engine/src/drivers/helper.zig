@@ -24,9 +24,15 @@
 //!   opened with `ping`, and probes each helper's lock: once it is free, the helper's exit reaches
 //!   the sink as `computer_exited`. A helper the driver stops itself is no longer watched first:
 //!   its end is the stop's result.
-//! - **Teardown.** `attach(null)` stops and joins every worker and the monitor before it returns:
-//!   no call into the sink can race the engine freeing it. Jobs still queued are dropped, their
-//!   secrets wiped: the engine issues them again when it starts.
+//! - **An import has a thread of its own.** Copying a folder from the Mac into a computer can take
+//!   minutes: imports run one at a time on the import thread, never on the workers that carry
+//!   every computer's stops, revokes and detaches. An import takes no stripe lock: the core
+//!   holds its computer, so nothing else touches the computer's folder while it runs, and its
+//!   journal (`{computer}/imports/`) is its own.
+//! - **Teardown.** `attach(null)` stops and joins every worker, the import thread and the monitor
+//!   before it returns: no call into the sink can race the engine freeing it. An import under way
+//!   kills its ssh and ends without a result. Jobs still queued are dropped, their secrets wiped:
+//!   the engine issues them again when it starts.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -37,6 +43,8 @@ const ssh = @import("ssh");
 const signin = @import("signin");
 const driver_mod = @import("driver.zig");
 const base_image = @import("base_image.zig");
+/// The copy of a file or folder of the Mac into a computer (`files-imported-from-your-mac`).
+pub const import = @import("import/import.zig");
 
 const core = engine.core;
 const api = engine.api;
@@ -114,6 +122,11 @@ pub const Config = struct {
     poll_ms: u32 = 50,
     /// Worker threads, from 1 to `workers_max`.
     workers: u8 = 4,
+    /// Where an import's scripts run in place of the computer's SSH: a test gives a local guest.
+    /// Null in the engine.
+    import_guest: ?import.Guest = null,
+    /// Whose global Git excludes an import's walk reads: the user's own in the engine.
+    import_excludes_home: import.ExcludesHome = .process,
 };
 
 pub const workers_max = 8;
@@ -218,11 +231,15 @@ const Snapshot = struct {
     restart: Restart = .none,
     /// The computer whose port a `close_port` closes.
     port_computer: ?u64 = null,
+    /// The engine's history: with the effect and the operation, it names an import's journal.
+    history: u128 = 0,
 };
 
 const Job = struct {
     row: EffectRow,
     snap: Snapshot = .{},
+    /// What an import sent and left behind, once it ran.
+    summary: ?api.ImportSummary = null,
 
     fn deinit(job: *Job, gpa: std.mem.Allocator) void {
         for (job.snap.secrets) |*s| std.crypto.secureZero(u8, &s.value);
@@ -268,21 +285,45 @@ const Life = enum { gone, alive, unknown };
 /// A job given up because the driver is being let go: the engine issues it again.
 const Stopping = error{Stopping};
 
+/// Jobs waiting for a thread, first in first out, and the condition their threads wait on.
+const Lane = struct {
+    cond: c.pthread_cond_t = .{},
+    jobs: [queue_capacity]*Job = undefined,
+    head: usize = 0,
+    len: usize = 0,
+
+    /// Takes `job`; the caller saw room for it.
+    fn push(lane: *Lane, job: *Job) void {
+        std.debug.assert(lane.len < queue_capacity);
+        lane.jobs[(lane.head + lane.len) % queue_capacity] = job;
+        lane.len += 1;
+    }
+
+    fn pop(lane: *Lane) ?*Job {
+        if (lane.len == 0) return null;
+        const job = lane.jobs[lane.head];
+        lane.head = (lane.head + 1) % queue_capacity;
+        lane.len -= 1;
+        return job;
+    }
+};
+
 pub const HelperDriver = struct {
     gpa: std.mem.Allocator,
     config: Config,
 
     mutex: sys.Mutex = .{},
-    cond: c.pthread_cond_t = .{},
-    queue: [queue_capacity]*Job = undefined,
-    queue_head: usize = 0,
-    queue_len: usize = 0,
-    /// The effects queued or under way.
-    busy: [queue_capacity + workers_max]?core.ids.EffectId = @splat(null),
+    /// The workers' jobs: every effect but an import.
+    queue: Lane = .{},
+    /// The imports, for the import thread.
+    imports: Lane = .{},
+    /// The effects queued or under way: one per operation, and the import thread's.
+    busy: [queue_capacity + workers_max + 1]?core.ids.EffectId = @splat(null),
     sink: ?*Sink = null,
     stopping: std.atomic.Value(bool) = .init(false),
     workers: [workers_max]?std.Thread = @splat(null),
     clients: [workers_max]?*control.Client = @splat(null),
+    importer: ?std.Thread = null,
     monitor: ?std.Thread = null,
 
     /// The engine's view, on the engine's thread, while it is attached.
@@ -432,6 +473,10 @@ pub const HelperDriver = struct {
                 },
             };
         }
+        // With no import thread, every import fails at once (`issue`), and nothing is placed.
+        self.importer = std.Thread.spawn(.{}, importerMain, .{self}) catch |err| switch (err) {
+            error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => null,
+        };
         const mc = self.gpa.create(control.Client) catch |err| switch (err) {
             // With no client, the monitor does not run: a stale computer's lifelines are still
             // closed as they come, and its helper is stopped once a monitor runs again.
@@ -448,12 +493,16 @@ pub const HelperDriver = struct {
     fn detach(self: *HelperDriver) void {
         self.mutex.lock();
         self.stopping.store(true, .release);
-        _ = c.pthread_cond_broadcast(&self.cond);
+        _ = c.pthread_cond_broadcast(&self.queue.cond);
+        _ = c.pthread_cond_broadcast(&self.imports.cond);
         self.mutex.unlock();
         for (&self.workers) |*t| if (t.*) |th| {
             th.join();
             t.* = null;
         };
+        // An import under way sees `stopping`, kills its ssh and ends.
+        if (self.importer) |th| th.join();
+        self.importer = null;
         if (self.monitor) |th| th.join();
         self.monitor = null;
         if (self.monitor_client) |mc| self.gpa.destroy(mc);
@@ -464,12 +513,8 @@ pub const HelperDriver = struct {
         };
         // What is still queued is let go: the engine issues it again when it starts.
         self.mutex.lock();
-        while (self.queue_len > 0) {
-            const job = self.queue[self.queue_head];
-            self.queue_head = (self.queue_head + 1) % queue_capacity;
-            self.queue_len -= 1;
-            job.deinit(self.gpa);
-        }
+        while (self.queue.pop()) |job| job.deinit(self.gpa);
+        while (self.imports.pop()) |job| job.deinit(self.gpa);
         self.busy = @splat(null);
         self.sink = null;
         self.mutex.unlock();
@@ -531,7 +576,15 @@ pub const HelperDriver = struct {
         const self = of(ctx);
         self.mutex.lock();
         const known = self.isBusy(row.id);
-        const running = self.sink != null and !self.stopping.load(.acquire) and self.workers[0] != null;
+        const is_import = switch (row.effect) {
+            .import_files => true,
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => false,
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask => false,
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork_computer => false,
+            .open_link, .open_port, .close_port => false,
+        };
+        const thread = if (is_import) self.importer != null else self.workers[0] != null;
+        const running = self.sink != null and !self.stopping.load(.acquire) and thread;
         self.mutex.unlock();
         if (known) return;
         if (!running) return self.notIssued(sink, row);
@@ -540,14 +593,14 @@ pub const HelperDriver = struct {
         };
         self.mutex.lock();
         // Only the engine's thread issues: nothing made the effect busy since the look above.
-        if (self.queue_len == queue_capacity or !self.markBusy(row.id)) {
+        const lane = if (is_import) &self.imports else &self.queue;
+        if (lane.len == queue_capacity or !self.markBusy(row.id)) {
             self.mutex.unlock();
             job.deinit(self.gpa);
             return self.notIssued(sink, row);
         }
-        self.queue[(self.queue_head + self.queue_len) % queue_capacity] = job;
-        self.queue_len += 1;
-        _ = c.pthread_cond_signal(&self.cond);
+        lane.push(job);
+        _ = c.pthread_cond_signal(&lane.cond);
         self.mutex.unlock();
     }
 
@@ -691,14 +744,15 @@ pub const HelperDriver = struct {
         job.* = .{ .row = row.* };
         errdefer job.deinit(self.gpa);
         switch (row.effect) {
-            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask, .import_files => return job,
-            .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
+            .import_files, .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
             .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port, .apply_extension => {},
         }
         const v = self.view orelse return error.NoView;
         const st = v.state();
         switch (row.effect) {
-            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask, .import_files => {},
+            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => {},
+            .import_files => job.snap.history = @backingInt(st.history),
             .setup_computer => try self.snapNames(job, st, null),
             .drop_computer => |e| try self.snapNames(job, st, e.computer),
             .start_computer => |e| {
@@ -789,37 +843,42 @@ pub const HelperDriver = struct {
     // -----------------------------------------------------------------------------------------
 
     fn workerMain(self: *HelperDriver, client: *control.Client) void {
-        while (self.next()) |job| {
-            const outcome: ?Outcome = self.run(client, job) catch |err| switch (err) {
-                error.Stopping => null,
-            };
-            if (outcome) |o| {
-                if (self.sink) |s| s.complete(&job.row, o) catch |err| switch (err) {
-                    error.Full => {
-                        _ = self.dropped.fetchAdd(1, .monotonic);
-                    },
-                };
-            }
-            self.mutex.lock();
-            self.unmarkBusy(job.row.id);
-            self.mutex.unlock();
-            job.deinit(self.gpa);
-        }
+        while (self.next(&self.queue)) |job| self.serve(client, job);
     }
 
-    /// The next job, or null once the driver is let go.
-    fn next(self: *HelperDriver) ?*Job {
+    /// The import thread: one import at a time, so that a long copy never holds a worker.
+    fn importerMain(self: *HelperDriver) void {
+        // An import asks no helper anything: this client is never connected.
+        var client: control.Client = .{ .fd = -1 };
+        while (self.next(&self.imports)) |job| self.serve(&client, job);
+    }
+
+    /// Runs `job` and hands its result to the sink, unless the driver is being let go.
+    fn serve(self: *HelperDriver, client: *control.Client, job: *Job) void {
+        const outcome: ?Outcome = self.run(client, job) catch |err| switch (err) {
+            error.Stopping => null,
+        };
+        if (outcome) |o| {
+            if (self.sink) |s| s.completeWith(&job.row, o, job.summary) catch |err| switch (err) {
+                error.Full => {
+                    _ = self.dropped.fetchAdd(1, .monotonic);
+                },
+            };
+        }
+        self.mutex.lock();
+        self.unmarkBusy(job.row.id);
+        self.mutex.unlock();
+        job.deinit(self.gpa);
+    }
+
+    /// The next job of `lane`, or null once the driver is let go.
+    fn next(self: *HelperDriver, lane: *Lane) ?*Job {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
             if (self.stopping.load(.acquire)) return null;
-            if (self.queue_len > 0) {
-                const job = self.queue[self.queue_head];
-                self.queue_head = (self.queue_head + 1) % queue_capacity;
-                self.queue_len -= 1;
-                return job;
-            }
-            switch (c.pthread_cond_wait(&self.cond, &self.mutex.inner)) {
+            if (lane.pop()) |job| return job;
+            switch (c.pthread_cond_wait(&lane.cond, &self.mutex.inner)) {
                 .SUCCESS => {},
                 // A wait that fails waits a moment instead, then looks again.
                 else => {
@@ -861,8 +920,67 @@ pub const HelperDriver = struct {
             .open_link => |*e| self.openLink(e),
             .open_port => |*e| self.openPort(client, job, e),
             .close_port => |e| self.closePort(client, job, @backingInt(e.port)),
-            // This driver does not run the copy yet: every import fails, and nothing is placed.
-            .import_files => .{ .failed = .failed },
+            // On the import thread: `issue` hands no import to a worker.
+            .import_files => |*e| self.importFiles(job, e),
+        };
+    }
+
+    /// Copies the file or folder `e` names from the Mac into its computer (`import.run`), over
+    /// the computer's SSH, and keeps what was sent in `job.summary`. The journal is the
+    /// computer's `imports/` folder; the key is the effect, its operation and the engine's
+    /// history, so an effect issued again after a restart finds its own journal.
+    fn importFiles(self: *HelperDriver, job: *Job, e: *const core.effects.ImportFiles) Stopping!Outcome {
+        const id: u64 = @backingInt(e.computer);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return .{ .failed = .failed };
+        var journal_buf: sys.PathBuf = undefined;
+        const journal_dir = sys.pathZ(&journal_buf, "{s}/imports", .{dir}) catch |err| switch (err) {
+            error.NameTooLong => return .{ .failed = .failed },
+        };
+        // The session the managed SSH entry would open (`writeSsh`), every option given.
+        const guest: import.Guest = self.config.import_guest orelse .{ .ssh = .{
+            .ravine = self.config.ravine_bin,
+            .data_dir = self.config.data_dir,
+            .dir = dir,
+            .computer = id,
+            .user = self.config.ssh_user,
+            .home = sys.getenv("HOME"),
+        } };
+        const ctx: import.Context = .{
+            .spec = .{
+                .source = e.spec.source.slice(),
+                .dest = e.spec.dest.slice(),
+                .include_ignored = e.spec.include_ignored,
+                .include_env = e.spec.include_env,
+                .https_remotes = e.spec.https_remotes,
+            },
+            .key = .{ .effect = @backingInt(job.row.id), .op = @backingInt(job.row.op), .history = job.snap.history },
+            .journal_dir = journal_dir,
+            .guest = guest,
+            .stopping = &self.stopping,
+            .excludes_home = self.config.import_excludes_home,
+        };
+        return switch (import.run(self.gpa, &ctx)) {
+            .done => |s| {
+                job.summary = importSummary(s);
+                return .ok;
+            },
+            .failed => |f| {
+                job.summary = if (f.summary) |s| importSummary(s) else null;
+                return switch (f.why) {
+                    .source_unreadable => .{ .failed = .source_unreadable },
+                    .destination_exists => .{ .failed = .destination_exists },
+                    .too_large => .{ .failed = .import_too_large },
+                    .source_changed => .{ .failed = .source_changed },
+                    .guest_disk_full => .{ .failed = .guest_disk_full },
+                    .nothing_to_import => .{ .failed = .nothing_to_import },
+                    .failed => .{ .failed = .failed },
+                    // The commit's session was lost: the copy may be in place.
+                    .unknown => .gave_up,
+                    // The teardown: the engine issues the import again when it starts.
+                    .stopping => error.Stopping,
+                };
+            },
         };
     }
 
@@ -2373,6 +2491,15 @@ pub const HelperDriver = struct {
 };
 
 /// Closes what a watched place holds and frees it.
+/// What an import sent and left behind, as the protocol tells it: field by field, every field of
+/// the one named in the other.
+fn importSummary(s: import.Summary) api.ImportSummary {
+    var out: api.ImportSummary = undefined;
+    inline for (@typeInfo(api.ImportSummary).@"struct".field_names) |name| @field(out, name) = @field(s, name);
+    comptime std.debug.assert(@typeInfo(api.ImportSummary).@"struct".field_names.len == @typeInfo(import.Summary).@"struct".field_names.len);
+    return out;
+}
+
 fn releaseWatched(w: *Watched) void {
     if (w.fd) |fd| sys.close(fd);
     if (w.lifeline) |fd| sys.close(fd);

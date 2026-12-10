@@ -188,6 +188,16 @@ fn assertDriverParity(mock_out: Outcome, helper_out: Outcome, quarantined: bool)
     if (quarantined and same) return error.StaleQuarantineWaiver;
 }
 
+const ImportParityError = ParityError || error{ImportSummaryMissing};
+
+/// Compares two drivers' results of one import: their outcomes as `assertDriverParity` does,
+/// and what each says it sent. A driver whose result carries a summary where the other's does
+/// says what the Mac sent and left behind; one that drops it leaves the record without it.
+fn assertImportParity(mock_res: core.effects.DriverResult, helper_res: core.effects.DriverResult) ImportParityError!void {
+    try assertDriverParity(mock_res.outcome, helper_res.outcome, false);
+    if ((mock_res.summary == null) != (helper_res.summary == null)) return error.ImportSummaryMissing;
+}
+
 const Tmp = struct {
     buf: sys.PathBuf = undefined,
     len: usize = 0,
@@ -511,8 +521,12 @@ fn denyRule(id: []const u8, host: []const u8) !api.Rule {
 }
 
 fn importSpec() !api.ImportSpec {
+    return importSpecOf("/Users/me/app");
+}
+
+fn importSpecOf(source: []const u8) !api.ImportSpec {
     return .{
-        .source = try api.Path.init("/Users/me/app"),
+        .source = try api.Path.init(source),
         .dest = try api.GuestPath.init("app"),
         .include_ignored = false,
         .include_env = false,
@@ -656,6 +670,12 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
     mock_drv.attach(mock_sink);
     defer mock_drv.attach(null);
 
+    // An import's scripts run on this Mac, in a guest home of the test's, with the real tar:
+    // no ssh in a unit test.
+    var guest_buf: sys.PathBuf = undefined;
+    const guest_home = try tmp.sub(&guest_buf, "guest");
+    try sys.mkdirPrivate(guest_home);
+
     var opener: StubOpener = .{};
     const hdrv = try HelperDriver.init(testing.allocator, .{
         .data_dir = tmp.path(),
@@ -666,6 +686,8 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .cmd_timeout_ms = 2_000,
         .poll_ms = 5,
         .workers = 2,
+        .import_guest = .{ .local = .{ .home = guest_home } },
+        .import_excludes_home = .none,
     });
     defer {
         hdrv.driver().setView(null);
@@ -721,9 +743,6 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .{ .effect = .{ .close_port = .{ .port = @fromBackingInt(1) } } },
         // B13 fixed: `open_port(.forward)` fails on BOTH MockDriver and HelperDriver.
         .{ .effect = .{ .open_port = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1), .guest_port = 3000, .host_port = 3000, .kind = .forward } } },
-        // An import: the MockDriver copies, and the HelperDriver does not run the copy yet, so it
-        // fails. Quarantined until the HelperDriver copies; the waiver then fails as stale.
-        .{ .effect = .{ .import_files = .{ .computer = @fromBackingInt(1), .spec = try importSpec() } }, .quarantined_divergence = true },
     };
 
     for (cases) |tc| {
@@ -843,6 +862,44 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         try testing.expectEqual(@as(usize, 0), disabled.policy.rules.slice().len);
     }
 
+    // 6. An import: both drivers copy, and each result says what the Mac sent. The HelperDriver
+    // runs the real walk, archive, journal and guest scripts, on its import thread.
+    {
+        var src_buf: sys.PathBuf = undefined;
+        const src = try tmp.sub(&src_buf, "src");
+        try sys.mkdirPrivate(src);
+        try sys.writeFileAtomic(src, "main.zig", "pub fn main() void {}\n");
+        try sys.writeFileAtomic(src, ".env", "TOKEN=never-sent\n");
+        const import_eff: core.Effect = .{ .import_files = .{ .computer = @fromBackingInt(1), .spec = try importSpecOf(src) } };
+        const m_res = try runDriverResult(mock_drv, mock_sink, &mock_id, import_eff);
+        const h_res = try runDriverResult(helper_drv, helper_sink, &helper_id, import_eff);
+        try assertImportParity(m_res, h_res);
+        // The summary is the walk's: one file sent, the env file left on the Mac.
+        const sent = h_res.summary.?;
+        try testing.expectEqual(@as(u32, 1), sent.files);
+        try testing.expectEqual(@as(u32, 1), sent.skipped_env);
+        try testing.expectEqual(@as(u8, 1), sent.attempts);
+        var landed_buf: sys.PathBuf = undefined;
+        const landed = try sys.pathZ(&landed_buf, "{s}/app/main.zig", .{guest_home});
+        const text = try sys.readFileAlloc(testing.allocator, landed, 1024);
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings("pub fn main() void {}\n", text);
+        var env_buf: sys.PathBuf = undefined;
+        try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&env_buf, "{s}/app/.env", .{guest_home})));
+        // The journal is in the computer's folder.
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, tmp.path(), 1);
+        var journal_buf: sys.PathBuf = undefined;
+        _ = try sys.stat(try sys.pathZ(&journal_buf, "{s}/imports", .{dir}));
+
+        // Planted fault: a second import onto the same destination. The MockDriver copies; the
+        // HelperDriver keeps what is there and fails, and the comparator catches the divergence.
+        const again_m = try runDriverResult(mock_drv, mock_sink, &mock_id, import_eff);
+        const again_h = try runDriverResult(helper_drv, helper_sink, &helper_id, import_eff);
+        try testing.expectEqual(Outcome{ .failed = .destination_exists }, again_h.outcome);
+        try testing.expectError(error.DriverContractDivergence, assertImportParity(again_m, again_h));
+    }
+
     // B13 fixed: link-driven `open_port(.oneshot_callback)` (via a `bind_callback` operation in
     // engine state) succeeds on BOTH MockDriver and HelperDriver.
     // `runDriverOutcome` increments `helper_id` before constructing the EffectRow, so the next op/effect id is `helper_id + 1`.
@@ -882,6 +939,20 @@ test "planted fault: driver parity comparator catches unquarantined divergence a
     try testing.expectError(
         error.StaleQuarantineWaiver,
         assertDriverParity(.ok, .ok, true),
+    );
+    // An import done on both, where one driver drops what it sent, must fail.
+    const effect: core.ids.EffectId = @fromBackingInt(1);
+    const op: core.ids.OperationId = @fromBackingInt(1);
+    try testing.expectError(
+        error.ImportSummaryMissing,
+        assertImportParity(
+            .{ .effect = effect, .op = op, .outcome = .ok, .summary = MockDriver.import_summary },
+            .{ .effect = effect, .op = op, .outcome = .ok, .summary = null },
+        ),
+    );
+    try assertImportParity(
+        .{ .effect = effect, .op = op, .outcome = .ok, .summary = MockDriver.import_summary },
+        .{ .effect = effect, .op = op, .outcome = .ok, .summary = .{ .files = 1, .dirs = 0, .links = 0, .bytes = 1, .skipped_ignored = 0, .skipped_env = 0, .skipped_links_outside = 0, .skipped_special = 0, .skipped_unreadable = 0, .ssh_remotes = 0, .remotes_rewritten = 0, .credentials_removed = 0, .attempts = 1 } },
     );
 }
 

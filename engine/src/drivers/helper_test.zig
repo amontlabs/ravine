@@ -1303,6 +1303,125 @@ test "letting the driver go stops a start that waits for its helper, and answers
     b.driver.driver().attach(b.sink);
 }
 
+/// The whole result of `row`, once the driver answered.
+fn resultOf(sink: *Sink, row: *const EffectRow) !core.effects.DriverResult {
+    var waited: u32 = 0;
+    while (waited < 20_000) : (waited += 5) {
+        while (sink.take()) |p| switch (p) {
+            .driver => |d| if (d.effect == row.id) return d,
+            .observation => {},
+        };
+        sys.sleepMs(5);
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// A folder of the Mac to import: one file, and an env file that stays behind.
+fn importSource(b: *Bench, buf: *sys.PathBuf) ![:0]const u8 {
+    const src = try b.tmp.sub(buf, "src");
+    try sys.mkdirPrivate(src);
+    try sys.writeFileAtomic(src, "notes.txt", "kept\n");
+    try sys.writeFileAtomic(src, ".env", "TOKEN=left\n");
+    return src;
+}
+
+fn importOf(source: []const u8) !core.Effect {
+    return .{ .import_files = .{ .computer = cid(1), .spec = .{
+        .source = try api.Path.init(source),
+        .dest = try api.GuestPath.init("app"),
+        .include_ignored = false,
+        .include_env = false,
+        .https_remotes = false,
+    } } };
+}
+
+test "an import has a thread of its own: a hung one holds no worker, is the same request when issued again, and letting the driver go kills its ssh and answers nothing" {
+    var b: Bench = undefined;
+    try b.make(.{ .workers = 1 });
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .running;
+    var src_buf: sys.PathBuf = undefined;
+    const src = try importSource(&b, &src_buf);
+    // An ssh that never connects: it says its process and waits.
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "hung-ssh");
+    var text_buf: [512]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho $$ > {s}/ssh.pid\nexec /bin/sleep 30\n", .{b.tmp.path()});
+    try sys.writeFileAtomic(b.tmp.path(), "hung-ssh", text);
+    try sys.chmod(script, 0o700);
+    var dir_buf: sys.PathBuf = undefined;
+    b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
+    b.driver.config.import_excludes_home = .none;
+
+    const row = rowOf(try importOf(src));
+    b.driver.driver().issue(&row, b.sink);
+    // The same effect issued again while it runs is the same request.
+    b.driver.driver().issue(&row, b.sink);
+    var pid_buf: sys.PathBuf = undefined;
+    const pid_path = try b.tmp.sub(&pid_buf, "ssh.pid");
+    var waited: u32 = 0;
+    while (!exists(pid_path) and waited < 10_000) : (waited += 5) sys.sleepMs(5);
+    try testing.expect(exists(pid_path));
+    sys.sleepMs(50);
+    const pid_text = try readAll(pid_path);
+    defer testing.allocator.free(pid_text);
+    const pid = try std.fmt.parseInt(c.pid_t, std.mem.trimEnd(u8, pid_text, "\n"), 10);
+    // The only worker answers another effect meanwhile.
+    try testing.expectEqual(ok, try b.run(.{ .open_link = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init("https://example.com/login") } }));
+
+    const before = try sys.tryAwakeNs();
+    b.driver.driver().attach(null);
+    const after = try sys.tryAwakeNs();
+    try testing.expect(after - before < 5 * std.time.ns_per_s);
+    // Nothing was answered, and the ssh is gone: the engine issues the import again.
+    try testing.expect(b.sink.take() == null);
+    // Signal 0 asks only whether the process is there.
+    try testing.expect(std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0);
+    b.driver.driver().attach(b.sink);
+}
+
+test "an import's result carries what the Mac sent: done, a commit whose session was lost given up, and a source that does not read failed with nothing sent" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .running;
+    var src_buf: sys.PathBuf = undefined;
+    const src = try importSource(&b, &src_buf);
+    var home_buf: sys.PathBuf = undefined;
+    const home = try b.tmp.sub(&home_buf, "guest");
+    try sys.mkdirPrivate(home);
+    b.driver.config.import_excludes_home = .none;
+
+    // A commit whose session is lost after its script ran: the copy may be in place.
+    b.driver.config.import_guest = .{ .local = .{ .home = home, .lost_after = .commit } };
+    const lost = rowOf(try importOf(src));
+    b.driver.driver().issue(&lost, b.sink);
+    const given_up = try resultOf(b.sink, &lost);
+    try testing.expectEqual(Outcome.gave_up, given_up.outcome);
+    try testing.expectEqual(@as(u32, 1), given_up.summary.?.files);
+    try testing.expectEqual(@as(u32, 1), given_up.summary.?.skipped_env);
+
+    // Issued again, as the engine does after a restart: the journal sends it to the commit,
+    // which finds it done.
+    b.driver.config.import_guest = .{ .local = .{ .home = home } };
+    b.driver.driver().issue(&lost, b.sink);
+    const done = try resultOf(b.sink, &lost);
+    try testing.expectEqual(ok, done.outcome);
+    try testing.expectEqual(@as(u32, 1), done.summary.?.files);
+    var landed_buf: sys.PathBuf = undefined;
+    try testing.expect(exists(try sys.pathZ(&landed_buf, "{s}/app/notes.txt", .{home})));
+
+    // A source that is not there: nothing was walked, nothing sent.
+    var gone_buf: sys.PathBuf = undefined;
+    const gone = rowOf(try importOf(try b.tmp.sub(&gone_buf, "nothing-here")));
+    b.driver.driver().issue(&gone, b.sink);
+    const unread = try resultOf(b.sink, &gone);
+    try testing.expectEqual(Outcome{ .failed = .source_unreadable }, unread.outcome);
+    try testing.expect(unread.summary == null);
+}
+
 test "on a Mac: a helper launched by the driver boots, a narrowing it fails ends gvproxy through the lifeline, and a restore launches the next generation" {
     if (!sys.is_darwin) return error.SkipZigTest;
     var b: Bench = undefined;
