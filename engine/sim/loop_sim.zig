@@ -24,8 +24,9 @@
 //!   (`RavineRecordCounts`);
 //! - every checkpoint names the one its computer stood on as its parent, and the receipt cut
 //!   along those parents is the same at every later start (`ReceiptLineage`);
-//! - each import is told by one line of its computer's record at most, and only once it ended,
-//!   across every stop (`RecordedOnce`).
+//! - each import whose end is in its computer's record is told there by exactly one line, none
+//!   of an import still under way, and one told done says what was sent, across every stop
+//!   (`RecordedOnce`).
 //!
 //! The same history is run with two values of each secret: no byte of either is anywhere on the
 //! machine, and the record is the same byte for byte (`secret-values`): the value changes
@@ -90,8 +91,9 @@ pub const Property = enum {
     /// back to, and the receipt that ends at it, cut along those parents, is the same at every
     /// later start (`ReceiptLineage`: `CausalSpanExact`, `EndingAtExact`, `CrossForkMonotonic`).
     receipts_follow_lineage,
-    /// Each import is told by one `files_imported` line of its computer's record at most, and
-    /// only once its operation ended, after every stop (`RecordedOnce`).
+    /// Each import whose end is in its computer's record is told by exactly one `files_imported`
+    /// line there, only once its operation ended, and one told done carries its summary, after
+    /// every stop (`RecordedOnce`).
     imports_recorded_once,
 };
 
@@ -641,43 +643,31 @@ pub const World = struct {
         w.checkImports(p);
     }
 
-    /// In every computer's record: each import is told by one line at most, and none of an
-    /// import still under way.
+    /// In every computer's record: each import whose end is there is told by exactly one line,
+    /// none of an import still under way, and each told done carries its summary.
     fn checkImports(w: *World, p: *Runtime) void {
         const st = p.state();
         var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        var under_way: std.ArrayList(u64) = .empty;
+        for (st.operations.constSlice()) |*op| switch (op.work) {
+            .import_files => under_way.append(arena, @backingInt(op.id)) catch @panic("out of memory"),
+            else => {},
+        };
         var id: u64 = 1;
         while (id < st.next.computer) : (id += 1) {
-            _ = arena_state.reset(.retain_capacity);
             const lines = w.scopeLines(arena, st.history, id) catch |err| {
                 w.fail(.imports_recorded_once, "the record of computer {d} does not read: {t}", .{ id, err });
                 return;
             };
-            var told: std.AutoHashMapUnmanaged(u64, void) = .empty;
-            for (lines) |*l| {
-                if (!receipts.fromEngine(l) or !std.mem.eql(u8, l.kind, "files_imported")) continue;
-                const op = receipts.intField(l.object, "op") orelse {
-                    w.fail(.imports_recorded_once, "a line of an import of computer {d} names no operation", .{id});
+            const told = importsTold(arena, lines, under_way.items) catch @panic("out of memory");
+            switch (told) {
+                .whole => |n| w.stats.imports_checked += n,
+                .broken => |b| {
+                    w.fail(.imports_recorded_once, "in the record of computer {d}, operation {d}: {s}", .{ id, b.op, b.why });
                     return;
-                };
-                const was = told.fetchPut(arena, op, {}) catch @panic("out of memory");
-                if (was != null) {
-                    w.fail(.imports_recorded_once, "the import of operation {d} is told twice in the record of computer {d}", .{ op, id });
-                    return;
-                }
-                for (st.operations.constSlice()) |*under_way| {
-                    if (@backingInt(under_way.id) != op) continue;
-                    switch (under_way.work) {
-                        .import_files => {
-                            w.fail(.imports_recorded_once, "the import of operation {d} is told while it is under way", .{op});
-                            return;
-                        },
-                        else => {},
-                    }
-                }
-                w.stats.imports_checked += 1;
+                },
             }
         }
     }
@@ -2969,6 +2959,97 @@ fn expectNone(v: ?Violation) !void {
     if (v) |found| {
         std.debug.print("{t} at step {d}: {s}\n", .{ found.property, found.step, found.text() });
         return error.TestUnexpectedResult;
+    }
+}
+
+/// What `importsTold` found in one computer's record.
+const Told = union(enum) {
+    /// Every import line holds; this many lines were read.
+    whole: u64,
+    broken: struct { op: u64, why: []const u8 },
+};
+
+/// Reads one computer's record `lines` for its imports: each import whose `operation_finished`
+/// is there is told by exactly one `files_imported` line; no import of `under_way` is told; and
+/// a line told done carries the summary of what was sent.
+fn importsTold(arena: Allocator, lines: []const receipts.Line, under_way: []const u64) Allocator.Error!Told {
+    var told: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var started: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var ended: std.ArrayList(u64) = .empty;
+    var n: u64 = 0;
+    for (lines) |*l| {
+        if (!receipts.fromEngine(l)) continue;
+        if (std.mem.eql(u8, l.kind, "operation_started")) {
+            const kind = receipts.strField(l.object, "operation_kind") orelse continue;
+            if (!std.mem.eql(u8, kind, "import_files")) continue;
+            const op = receipts.intField(l.object, "op") orelse return .{ .broken = .{ .op = 0, .why = "an import's start names no operation" } };
+            try started.put(arena, op, {});
+            continue;
+        }
+        if (std.mem.eql(u8, l.kind, "operation_finished")) {
+            const op = receipts.intField(l.object, "op") orelse continue;
+            try ended.append(arena, op);
+            continue;
+        }
+        if (!std.mem.eql(u8, l.kind, "files_imported")) continue;
+        const op = receipts.intField(l.object, "op") orelse return .{ .broken = .{ .op = 0, .why = "a line of an import names no operation" } };
+        if ((try told.fetchPut(arena, op, {})) != null) return .{ .broken = .{ .op = op, .why = "the import is told twice" } };
+        if (std.mem.indexOfScalar(u64, under_way, op) != null) return .{ .broken = .{ .op = op, .why = "the import is told while it is under way" } };
+        const outcome = switch (l.object.get("outcome") orelse return .{ .broken = .{ .op = op, .why = "an import's line says no outcome" } }) {
+            .object => |o| o,
+            else => return .{ .broken = .{ .op = op, .why = "an import's line says no outcome" } },
+        };
+        const kind = receipts.strField(outcome, "kind") orelse return .{ .broken = .{ .op = op, .why = "an import's line says no outcome" } };
+        if (std.mem.eql(u8, kind, "done")) switch (l.object.get("summary") orelse .null) {
+            .object => {},
+            else => return .{ .broken = .{ .op = op, .why = "an import told done says nothing of what was sent" } },
+        };
+        n += 1;
+    }
+    for (ended.items) |op| {
+        if (started.contains(op) and !told.contains(op)) return .{ .broken = .{ .op = op, .why = "the import ended with no line" } };
+    }
+    return .{ .whole = n };
+}
+
+test "the check of a record's import lines catches a line told twice, one missing, one under way and a done one with no summary" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { lines: []const []const u8, under_way: []const u64 = &.{}, broken: ?[]const u8 };
+    const started = "operation_started|{\"op\":7,\"computer_id\":1,\"operation_kind\":\"import_files\",\"holds_computer\":true}";
+    const finished = "operation_finished|{\"op\":7,\"outcome\":{\"kind\":\"done\"},\"computer_id\":1}";
+    const done = "files_imported|{\"computer_id\":1,\"op\":7,\"outcome\":{\"kind\":\"done\"},\"summary\":{\"files\":1}}";
+    const bare = "files_imported|{\"computer_id\":1,\"op\":7,\"outcome\":{\"kind\":\"done\"},\"summary\":null}";
+    const failed = "files_imported|{\"computer_id\":1,\"op\":7,\"outcome\":{\"kind\":\"failed\",\"data\":\"destination_exists\"},\"summary\":null}";
+    const cases = [_]Case{
+        .{ .lines = &.{ started, done, finished }, .broken = null },
+        .{ .lines = &.{ started, failed, finished }, .broken = null },
+        // Started and not yet ended: no line is owed.
+        .{ .lines = &.{started}, .broken = null },
+        .{ .lines = &.{ started, done, done, finished }, .broken = "the import is told twice" },
+        .{ .lines = &.{ started, finished }, .broken = "the import ended with no line" },
+        .{ .lines = &.{ started, done }, .under_way = &.{7}, .broken = "the import is told while it is under way" },
+        .{ .lines = &.{ started, bare, finished }, .broken = "an import told done says nothing of what was sent" },
+    };
+    for (cases) |c| {
+        var lines: std.ArrayList(receipts.Line) = .empty;
+        for (c.lines) |spec| {
+            const bar = std.mem.indexOfScalar(u8, spec, '|').?;
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, spec[bar + 1 ..], .{});
+            var object = parsed.object;
+            try object.put(arena, "source", .{ .object = blk: {
+                var src: std.json.ObjectMap = .empty;
+                try src.put(arena, "engine_event", .{ .integer = 1 });
+                break :blk src;
+            } });
+            try lines.append(arena, .{ .raw = spec, .seq = 0, .time = "", .time_ns = 0, .is_fact = true, .kind = spec[0..bar], .object = object });
+        }
+        const told = try importsTold(arena, lines.items, c.under_way);
+        switch (told) {
+            .whole => try testing.expect(c.broken == null),
+            .broken => |b| try testing.expectEqualStrings(c.broken orelse return error.TestUnexpectedResult, b.why),
+        }
     }
 }
 
