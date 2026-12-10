@@ -17,21 +17,21 @@ public struct ImportChoice: Hashable, Sendable {
 
     public init() {}
 
-    /// Takes `path` as the source. The destination becomes its name unless one was typed.
+    /// Takes `path` as the source. The destination becomes its name unless one is typed; a
+    /// destination the person emptied counts as not typed, so a new item fills it again.
     public mutating func choose(_ path: String) {
         source = path
-        if !destEdited { dest = ImportSpec.defaultDest(for: path) }
+        if !destEdited || dest.isEmpty {
+            dest = ImportSpec.defaultDest(for: path)
+            destEdited = false
+        }
     }
 
-    /// The destination as the person types it; empty goes back to the chosen item's name.
+    /// The destination as the person types it. Emptying it leaves it empty, so the field never
+    /// refills under the cursor; the empty-destination problem shows until they type or choose.
     public mutating func setDest(_ text: String) {
-        if text.isEmpty {
-            destEdited = false
-            dest = source.map(ImportSpec.defaultDest(for:)) ?? ""
-        } else {
-            destEdited = true
-            dest = text
-        }
+        destEdited = true
+        dest = text
     }
 
     /// Forgets the source and the typed destination; the switches stay as set.
@@ -63,6 +63,9 @@ public enum ImportStatus: Hashable, Sendable {
     case copying(op: UInt64)
     /// It ended: what the Mac sent and left behind, or why nothing was placed.
     case ended(FilesImported)
+    /// The operation is gone and no end was told (a resync or reconnect skipped its events), so
+    /// whether the copy is in place is not known.
+    case unseen
 
     public var ended: FilesImported? {
         if case .ended(let e) = self { return e }
@@ -76,6 +79,16 @@ public enum CopyInPhase: Hashable, Sendable {
     case starting
     case copying
     case ended(FilesImported)
+    /// The copy's operation is gone with no end told: the chain is over, its result not known.
+    case unseen
+
+    /// Whether the chain is over, whatever its result.
+    public var isOver: Bool {
+        switch self {
+        case .ended, .unseen: true
+        default: false
+        }
+    }
 
     /// The phase for computer `computer` once its setup was accepted: the import's end when
     /// one was told, the copy while an import holds it, the start while one runs, and the setup
@@ -83,6 +96,7 @@ public enum CopyInPhase: Hashable, Sendable {
     public static func of(computer: UInt64, in projection: RavineProjection?, imports: [UInt64: ImportStatus]) -> CopyInPhase {
         switch imports[computer] {
         case .ended(let e)?: return .ended(e)
+        case .unseen?: return .unseen
         case .copying?: return .copying
         case nil: break
         }
@@ -103,7 +117,7 @@ public enum CopyInPhase: Hashable, Sendable {
         switch self {
         case .settingUp: 1
         case .starting: 2
-        case .copying, .ended: 3
+        case .copying, .ended, .unseen: 3
         }
     }
 
@@ -113,9 +127,16 @@ public enum CopyInPhase: Hashable, Sendable {
         case .settingUp: UserAction.Kind.setUpComputer.progressText
         case .starting: UserAction.Kind.start.progressText
         case .copying: UserAction.Kind.importFiles.progressText
-        case .ended: nil
+        case .ended, .unseen: nil
         }
     }
+}
+
+/// Whether the import panel has done its work: the import it sent was accepted and the
+/// computer shows it under way, ended or unseen. An import quick enough to start and end in
+/// one batch shows no copying step, so any status counts.
+public func importPanelCloses(status: ImportStatus?, sent: Bool) -> Bool {
+    sent && status != nil
 }
 
 /// One import's result as facts to show: what the Mac counted it sent and left behind, and

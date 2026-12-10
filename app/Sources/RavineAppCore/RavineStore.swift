@@ -667,12 +667,16 @@ public final class RavineStore {
 
     /// Puts away the line of a computer's import that ended; one under way stays.
     public func dismissImport(computer c: UInt64) {
-        if case .ended? = importsByComputer[c] { importsByComputer[c] = nil }
+        switch importsByComputer[c] {
+        case .ended?, .unseen?: importsByComputer[c] = nil
+        default: break
+        }
     }
 
     /// Keeps each computer's import status to the state shown: an import the state shows under
     /// way is copying, and one said to copy whose operation is gone with no end told (a resync
-    /// skipped its events) is forgotten rather than shown copying for ever.
+    /// skipped its events) becomes unseen: its result is not known, and it is no longer shown
+    /// copying for ever.
     private func syncImports(_ p: RavineProjection) {
         let running = Set(p.operations.filter { $0.kind == .importFiles }.map(\.id))
         for op in p.operations where op.kind == .importFiles {
@@ -680,7 +684,7 @@ public final class RavineStore {
             if importsByComputer[c] != .copying(op: op.id) { importsByComputer[c] = .copying(op: op.id) }
         }
         for (c, status) in importsByComputer {
-            if case .copying(let op) = status, !running.contains(op) { importsByComputer[c] = nil }
+            if case .copying(let op) = status, !running.contains(op) { importsByComputer[c] = .unseen }
         }
     }
 

@@ -92,7 +92,7 @@ struct NewComputerPanel: View {
             if done { openMade() }
         }
         .onChange(of: chainPhase) { _, phase in
-            if case .ended? = phase { openChainComputer() }
+            if phase?.isOver == true { openChainComputer() }
         }
         .onChange(of: chainComputer.map { store.projection?.computer($0) == nil } ?? false) { _, gone in
             // Dropped before its copy ended: nothing is left to open.
@@ -294,7 +294,7 @@ struct NewComputerPanel: View {
         // A copy-in goes on after the setup: the panel stays through the start and the copy.
         if copyIn.source != nil, let made {
             chainComputer = made
-            if case .ended = CopyInPhase.of(computer: made, in: store.projection, imports: store.importsByComputer) {
+            if CopyInPhase.of(computer: made, in: store.projection, imports: store.importsByComputer).isOver {
                 openChainComputer()
             }
             return

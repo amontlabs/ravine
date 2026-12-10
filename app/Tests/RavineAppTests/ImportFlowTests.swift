@@ -43,7 +43,10 @@ import Testing
         choice.choose("/Users/ana/code/shop-api")
         #expect(choice.dest == "work/notes.md", "a typed destination stays")
         choice.setDest("")
-        #expect(choice.dest == "shop-api" && !choice.destEdited, "emptied, it follows the item again")
+        #expect(choice.dest.isEmpty && choice.destProblem == .empty, "emptied, it stays empty and says why")
+        #expect(choice.spec == nil)
+        choice.choose("/Users/ana/code/shop-api")
+        #expect(choice.dest == "shop-api" && !choice.destEdited, "a new item fills an emptied destination")
         choice.includeEnv = true
         choice.httpsRemotes = true
         #expect(choice.spec == ImportSpec(source: "/Users/ana/code/shop-api", dest: "shop-api", includeEnv: true, httpsRemotes: true))
@@ -126,7 +129,7 @@ import Testing
         let e = try #require(h.store.importsByComputer[c]?.ended)
         #expect(e.spec == spec && e.outcome == .done && e.op == op)
         #expect(e.summary == h.engine.importSummary)
-        #expect(h.store.historyEntries.contains { $0.title == "Copied ~/shop-api from your Mac into dev-box" })
+        #expect(h.store.historyEntries.contains { $0.title == "Copied from your Mac into dev-box at ~/shop-api" })
         h.store.dismissImport(computer: c)
         #expect(h.store.importsByComputer[c] == nil)
         h.checkConverged()
@@ -143,6 +146,8 @@ import Testing
             let e = try #require(h.store.importsByComputer[c]?.ended)
             #expect(e.outcome == .failed(code))
             #expect((e.summary != nil) == walked, "\(code)")
+            let line = code == .outcomeUnknown ? "Copy into dev-box at ~/app not known to be in place" : "Copy into dev-box at ~/app placed nothing"
+            #expect(h.store.historyEntries.contains { $0.title == line }, "\(code)")
             #expect(h.store.projection?.computer(c)?.state == .running, "a failed import leaves the computer as it was")
         }
         // Refused at once on a computer that does not run: nothing starts.
@@ -209,6 +214,49 @@ import Testing
         let report = ImportReport(e)
         #expect(ImportWording.failure(report.outcome, spec: report.spec) == "The copy into ~/shop-api failed: nothing was placed.")
         h.checkConverged()
+    }
+
+    /// A copy-in whose operation vanished without its end told (a resync skipped it) leaves the
+    /// chain as over with an unknown result, not as the setup step for ever.
+    @Test func aCopyInWhoseEndWasMissedIsOverWithItsResultUnknown() async throws {
+        let h = Harness()
+        try await h.start()
+        let spec = ImportSpec(source: "/Users/ana/code/shop-api", dest: "shop-api")
+        await h.store.submitAnswered(.setUpComputerWithCopyIn(name: "shop", networkMode: .limited, copyIn: spec))
+        try await h.converge("setting up")
+        let c = try #require(h.store.projection?.computers.first { $0.name == "shop" }?.id)
+        func phase() -> CopyInPhase { CopyInPhase.of(computer: c, in: h.store.projection, imports: h.store.importsByComputer) }
+        for _ in 0..<2 {
+            h.engine.finish(try #require(h.engine.runningOps.first))
+            try await h.converge("next step")
+        }
+        #expect(phase() == .copying)
+        h.engine.dropsImportEnds = true
+        h.engine.finish(try #require(h.engine.runningOps.first))
+        try await h.converge("import gone")
+        #expect(h.store.importsByComputer[c] == .unseen)
+        #expect(phase() == .unseen && phase().isOver && phase().progressText == nil)
+        h.store.dismissImport(computer: c)
+        #expect(h.store.importsByComputer[c] == nil)
+        h.checkConverged()
+    }
+
+    /// The panel closes for an import that is under way, ended or unseen by the time it hears.
+    @Test func theImportPanelClosesOnceItsImportShowsAnyStatus() {
+        let e = Self.ended(.done)
+        #expect(importPanelCloses(status: .copying(op: 9), sent: true))
+        #expect(importPanelCloses(status: .ended(e), sent: true), "started and ended in one batch")
+        #expect(importPanelCloses(status: .unseen, sent: true))
+        #expect(!importPanelCloses(status: nil, sent: true))
+        #expect(!importPanelCloses(status: .ended(e), sent: false), "an older import's line does not close it")
+    }
+
+    /// A copy-in whose setup or start gave up placed nothing, and says so definitely.
+    @Test func aCopyInWhoseSetupGaveUpPlacedNothing() {
+        let r = ImportReport(Self.ended(.failed(.invalidState), summary: nil))
+        #expect(r.outcome == .failed(.invalidState))
+        #expect(ImportWording.failure(r.outcome, spec: r.spec) == "The computer's setup or start did not leave it running, so nothing was copied.")
+        #expect(DesignCopy.Imports.failUnknown != DesignCopy.Imports.failNotRunning)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -283,11 +331,11 @@ import Testing
         #expect(say(.failed(.destinationExists)) == "~/shop-api already exists in the computer: nothing was replaced.")
         #expect(say(.failed(.sourceChanged)) == "A file changed on your Mac while it was copied: nothing was placed at ~/shop-api. Import again.")
         #expect(say(.failed(.sourceUnreadable)) == "~/code/shop-api cannot be read on your Mac: nothing was copied.")
-        #expect(say(.failed(.importTooLarge)) == "~/code/shop-api holds too much to copy: an import takes at most 200,000 files and 16 GB.")
+        #expect(say(.failed(.importTooLarge)) == "~/code/shop-api holds too much to copy: an import takes at most 200,000 items and 16 GiB.")
         #expect(say(.failed(.guestDiskFull)) == "The computer's disk has too little room for ~/code/shop-api: nothing was placed.")
         #expect(say(.failed(.nothingToImport)) == "~/code/shop-api is itself an env file or Git-ignored: turn on Env files or Git-ignored files to send it.")
         #expect(say(.failed(.outcomeUnknown)) == "Whether the copy is in place at ~/shop-api is not known: look in the computer before you import again.")
-        #expect(say(.failed(.invalidState)) == "The computer did not come to run, so nothing was copied.")
+        #expect(say(.failed(.invalidState)) == "The computer's setup or start did not leave it running, so nothing was copied.")
         #expect(say(.failed(.diskTooSmall)) == "Nothing was copied: the computer's setup or start failed.")
         #expect(ImportReport(Self.ended(.failed(.outcomeUnknown))).outcome == .unknown)
         // A path outside the home is shown whole.

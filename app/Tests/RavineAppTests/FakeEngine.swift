@@ -661,11 +661,15 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
+    /// Leaves `files_imported` out of what operations end with, as a follow resync that skipped it.
+    var dropsImportEnds = false
+
     var runningOps: [UInt64] { locked { running.keys.sorted() } }
 
     private func finishLocked(_ op: UInt64, outcome: OperationOutcome) {
         guard let r = running.removeValue(forKey: op) else { return }
         var events = r.finish(self, outcome)
+        if dropsImportEnds { events.removeAll { $0.0 == .filesImported } }
         if let spec = r.copyIn, let c = r.computer, case .failed = outcome {
             events.append(filesImported(c, op, spec, outcome, walked: false))
         }

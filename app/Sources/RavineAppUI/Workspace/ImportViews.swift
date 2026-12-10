@@ -380,8 +380,8 @@ struct ImportPanel: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(RavineAccessibilityID.panelImport)
         .onChange(of: store.importsByComputer[computer.id]) { _, status in
-            // Under way: the computer's import line shows the rest.
-            if case .copying? = status, store.sent(mine)?.isBusy == true { onClose() }
+            // Under way or already ended: the computer's import line shows the rest.
+            if importPanelCloses(status: status, sent: store.sent(mine) != nil) { onClose() }
         }
         .onKeyPress(.escape) {
             onClose()
@@ -415,6 +415,19 @@ struct ImportResultLine: View {
                 Spacer(minLength: 0)
             case .ended(let e):
                 ended(ImportReport(e))
+            case .unseen:
+                Text(verbatim: "?")
+                    .font(.ravineMono(.small, weight: .semibold))
+                    .foregroundStyle(palette.amber)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+                Text(DesignCopy.Imports.unseen)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(DesignCopy.Imports.unseen)
+                Spacer(minLength: 0)
+                hide
             }
         }
         .font(.ravine(.small))

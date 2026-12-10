@@ -227,7 +227,7 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         case .ruleIdTaken: "A rule this extension brings has the ID of a rule the computer already has. Remove that rule first."
         case .sourceUnreadable: "The file or folder on your Mac cannot be read. Nothing was copied."
         case .destinationExists: "Something is already at that place in the computer. Nothing was replaced: choose another destination."
-        case .importTooLarge: "There is too much to copy. An import takes at most 200,000 files and 16 GB."
+        case .importTooLarge: "There is too much to copy. An import takes at most 200,000 items and 16 GiB."
         case .sourceChanged: "A file changed on your Mac while it was copied. Nothing was placed: import again."
         case .guestDiskFull: "The computer's disk has too little room for the copy. Nothing was placed."
         case .nothingToImport: "What you chose is itself an env file or Git-ignored. Turn on Env files or Git-ignored files to send it."
