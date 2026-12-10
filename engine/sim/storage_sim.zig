@@ -1096,7 +1096,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }.of;
     const first = number(args, 1, 1);
-    const seeds = number(args, 2, 32);
+    const seeds = number(args, 2, 64);
     const steps = number(args, 3, 300);
     if (seeds == 0 or steps == 0) usage();
     const gpa = init.gpa;
@@ -1258,5 +1258,17 @@ test "the planted faults the script reaches without a crash are caught" {
         const o = try runScript(arena.allocator(), p, 1, .{ null, null });
         const v = o.v orelse return error.TestUnexpectedResult;
         try testing.expect(caughtBy(p, v));
+    }
+}
+
+test "a flush after the page cache wrote out the newer of two writes to a block keeps the newer" {
+    // Seed 43's history: two writes to block 46 land, the page cache writes the newer out, a
+    // restore's save flushes the disk and its moment is struck by a crash; checkpoint 12, which
+    // reads that block from the base the restore kept, must still read as taken.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    if (try runRandom(arena.allocator(), .none, 43, 300)) |v| {
+        std.debug.print("seed 43: {t} at step {d}: {s}\n", .{ v.law, v.step, v.text() });
+        return error.TestUnexpectedResult;
     }
 }

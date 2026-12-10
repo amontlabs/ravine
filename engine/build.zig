@@ -274,7 +274,7 @@ pub fn build(b: *std.Build) void {
     // fault caught.
     const storage_sim_exe = b.addExecutable(.{ .name = "storage-sim", .root_module = moduleOf(made, "storage_sim") });
     const run_storage_sim = b.addRunArtifact(storage_sim_exe);
-    const storage_seeds = b.option(u64, "storage_seeds", "Seeds of the storage simulator (default 32)") orelse 32;
+    const storage_seeds = b.option(u64, "storage_seeds", "Seeds of the storage simulator (default 64)") orelse 64;
     const storage_steps = b.option(u64, "storage_steps", "Steps of each random history of the storage's simulator (default 300)") orelse 300;
     run_storage_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{storage_seeds}), b.fmt("{d}", .{storage_steps}) });
     b.step("storage-sim", "Run the storage's simulator: every call struck by every crash and a full volume, random histories, and every planted fault caught").dependOn(&run_storage_sim.step);
