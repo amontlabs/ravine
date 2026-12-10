@@ -108,6 +108,16 @@ fn runProgram(args: []const []const u8, stdin: ?[]const u8) !Ran {
 
 const Stdin = union(enum) { none, bytes: []const u8, closed };
 
+/// Feeds `bytes` to a spawned child's standard input. A program that refuses its arguments or
+/// finds no engine may exit and close the read end before the write runs, so `BrokenPipe` is
+/// expected and the caller checks the child's exit code and standard error instead.
+fn writeChildStdin(tio: std.Io, stdin_file: std.Io.File, bytes: []const u8) !void {
+    stdin_file.writeStreamingAll(tio, bytes) catch |err| switch (err) {
+        error.BrokenPipe => {},
+        else => |e| return e,
+    };
+}
+
 fn runProgramWith(args: []const []const u8, how: Stdin) !Ran {
     const tio = testing.io;
     var argv: std.ArrayList([]const u8) = .empty;
@@ -131,7 +141,7 @@ fn runProgramWith(args: []const []const u8, how: Stdin) !Ran {
     });
     defer child.kill(tio);
     if (stdin) |bytes| {
-        try child.stdin.?.writeStreamingAll(tio, bytes);
+        try writeChildStdin(tio, child.stdin.?, bytes);
         child.stdin.?.close(tio);
         child.stdin = null;
     }
@@ -3570,4 +3580,12 @@ test "ravine engine stop refuses while a computer runs, stops when idle, and sup
     }
     stopped2 = true;
     try r2.stop(gpa);
+}
+
+test "writeChildStdin ignores BrokenPipe when the program exits before reading standard input" {
+    var fds: [2]sys.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    sys.close(fds[0]);
+    defer sys.close(fds[1]);
+    try writeChildStdin(testing.io, .{ .handle = fds[1], .flags = .{ .nonblocking = false } }, "ignored\n");
 }
