@@ -1,8 +1,10 @@
 name: VM Runtime
 
-# Builds and publishes one versioned archive of Ravine's patched VM runtime
-# (libkrun.dylib, gvproxy, arm64 Linux Image + config + THIRD_PARTY_NOTICES.txt)
-# plus the GPL-2.0-only corresponding source archive for Linux 6.12.119.
+# Builds and publishes one versioned archive of Ravine's patched VM runtime per target:
+#   darwin-arm64   ravine-vm-runtime-<hash>.tar.xz               (libkrun.dylib, gvproxy, arm64 Linux Image)
+#   linux-x86_64   ravine-vm-runtime-linux-x86_64-<hash>.tar.xz  (libkrun.so, static gvproxy, x86_64 Linux vmlinux)
+# each with its kernel config and THIRD_PARTY_NOTICES.txt, plus the GPL-2.0-only corresponding
+# source archive for Linux 6.12.119, all attached to one release.
 #
 # Tag format: vm-runtime-<16-hex-vm-tree-hash>
 on:
@@ -139,7 +141,7 @@ jobs:
           mkdir -p "$src_pkg/patches"
           cp "$RUNNER_TEMP/kernel/linux-6.12.119.tar.xz" "$src_pkg/"
           cp "$RUNNER_TEMP/kernel/config" "$src_pkg/config"
-          cp vm/kernel/ravine-arm64.config vm/kernel/build.sh vm/kernel/check-config.sh "$src_pkg/"
+          cp vm/kernel/ravine-arm64.config vm/kernel/ravine-x86_64.config vm/kernel/build.sh vm/kernel/check-config.sh "$src_pkg/"
           cp vm/kernel/patches/*.patch "$src_pkg/patches/"
           cp app/Resources/THIRD_PARTY_NOTICES.txt "$src_pkg/"
           tar -C "$src_pkg" -cf "$RUNNER_TEMP/out/ravine-linux-kernel-source-$VM_HASH.tar" .
@@ -155,9 +157,61 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-linux:
+    name: Build and package the VM runtime (linux-x86_64)
+    needs: meta
+    if: needs.meta.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.25'
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev curl patch xz-utils file
+      - name: Verify host architecture and toolchains
+        run: |
+          # stage.sh builds the linux-x86_64 runtime only natively: nothing is cross-compiled.
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "x86_64"
+          rustc --version
+          cargo --version
+          go version
+      - name: Build and stage libkrun.so, gvproxy and vmlinux from source
+        run: |
+          vm/stage.sh --target linux-x86_64 --from-source --out "$RUNNER_TEMP/staged"
+          vm/stage.sh --target linux-x86_64 --check --out "$RUNNER_TEMP/staged"
+          file "$RUNNER_TEMP/staged/libkrun.so" | tee /dev/stderr | grep -q 'ELF 64-bit LSB shared object, x86-64'
+          file "$RUNNER_TEMP/staged/gvproxy" | tee /dev/stderr | grep -q 'statically linked'
+          file "$RUNNER_TEMP/staged/vmlinux" | tee /dev/stderr | grep -q 'ELF 64-bit LSB executable, x86-64'
+      - name: Package versioned linux-x86_64 runtime archive
+        run: |
+          vm/stage.sh --target linux-x86_64 --package "$RUNNER_TEMP/staged" "$RUNNER_TEMP/release"
+          # Smoke-test staging back from the packaged archive before publishing.
+          RAVINE_VM_RUNTIME_BASE_URL="file://$RUNNER_TEMP/release" \
+          RAVINE_VM_RUNTIME_CACHE="$RUNNER_TEMP/cache" \
+            vm/stage.sh --target linux-x86_64 --out "$RUNNER_TEMP/verify-out"
+          vm/stage.sh --target linux-x86_64 --check --out "$RUNNER_TEMP/verify-out"
+      # Only the archive and its checksum: MANIFEST.json, SHA256SUMS and THIRD_PARTY_NOTICES.txt
+      # beside it have the darwin-arm64 archive's names, and the release keeps that archive's.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-runtime-linux-x86_64-${{ needs.meta.outputs.hash }}
+          path: |
+            ${{ runner.temp }}/release/ravine-vm-runtime-linux-x86_64-${{ needs.meta.outputs.hash }}.tar.xz
+            ${{ runner.temp }}/release/ravine-vm-runtime-linux-x86_64-${{ needs.meta.outputs.hash }}.tar.xz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Package and publish VM runtime release
-    needs: [meta, build-macos, build-kernel]
+    needs: [meta, build-macos, build-kernel, build-linux]
     if: needs.meta.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -175,6 +229,14 @@ jobs:
         with:
           name: vm-runtime-kernel-${{ needs.meta.outputs.hash }}
           path: ${{ runner.temp }}/staged
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-runtime-linux-x86_64-${{ needs.meta.outputs.hash }}
+          path: ${{ runner.temp }}/linux-release
+      - name: Verify linux-x86_64 archive checksum
+        env:
+          VM_HASH: ${{ needs.meta.outputs.hash }}
+        run: (cd "$RUNNER_TEMP/linux-release" && sha256sum -c "ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz.sha256")
       - name: Package versioned VM runtime archive
         env:
           VM_HASH: ${{ needs.meta.outputs.hash }}
@@ -206,19 +268,23 @@ jobs:
                 "$RUNNER_TEMP/release/SHA256SUMS" \
                 "$RUNNER_TEMP/release/THIRD_PARTY_NOTICES.txt" \
                 "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar" \
-                "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar.sha256"
+                "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar.sha256" \
+                "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz" \
+                "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz.sha256"
             else
               echo "Release $TAG already published."
             fi
           else
             gh release create "$TAG" \
               --title "VM Runtime ($VM_HASH)" \
-              --notes "Pinned Ravine VM runtime assets (\`libkrun.dylib\`, \`gvproxy\`, arm64 Linux 6.12.119 \`Image\`, kernel \`config\`, and \`THIRD_PARTY_NOTICES.txt\`) plus the complete GPL-2.0-only corresponding kernel source archive for \`vm/\` hash \`$VM_HASH\`." \
+              --notes "Pinned Ravine VM runtime assets for \`vm/\` hash \`$VM_HASH\`: darwin-arm64 (\`libkrun.dylib\`, \`gvproxy\`, arm64 Linux 6.12.119 \`Image\`) and linux-x86_64 (\`libkrun.so\`, static \`gvproxy\`, x86_64 Linux 6.12.119 \`vmlinux\`), each with its kernel \`config\` and \`THIRD_PARTY_NOTICES.txt\`, plus the complete GPL-2.0-only corresponding kernel source archive." \
               "$RUNNER_TEMP/release/ravine-vm-runtime-$VM_HASH.tar.xz" \
               "$RUNNER_TEMP/release/ravine-vm-runtime-$VM_HASH.tar.xz.sha256" \
               "$RUNNER_TEMP/release/MANIFEST.json" \
               "$RUNNER_TEMP/release/SHA256SUMS" \
               "$RUNNER_TEMP/release/THIRD_PARTY_NOTICES.txt" \
               "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar" \
-              "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar.sha256"
+              "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar.sha256" \
+              "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz" \
+              "$RUNNER_TEMP/linux-release/ravine-vm-runtime-linux-x86_64-$VM_HASH.tar.xz.sha256"
           fi
