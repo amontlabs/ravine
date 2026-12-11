@@ -661,13 +661,28 @@ fn beside(gpa: std.mem.Allocator, bin: []const u8, darwin: bool, name: []const u
 
 fn runtimeAsset(gpa: std.mem.Allocator, data: []const u8, bin: []const u8, bundled: []const u8, name: []const u8) error{OutOfMemory}![]const u8 {
     var buf: sys.PathBuf = undefined;
-    const path = sys.pathZ(&buf, "{s}/{s}", .{ bin, bundled }) catch return std.fmt.allocPrint(gpa, "{s}/base/{s}", .{ data, name });
-    if (sys.stat(path)) |_| return gpa.dupe(u8, path) else |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
+    if (sys.pathZ(&buf, "{s}/{s}", .{ bin, bundled })) |path| {
+        if (sys.stat(path)) |_| return gpa.dupe(u8, path) else |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
+        }
+    } else |err| switch (err) {
+        error.NameTooLong => {},
     }
-    const sibling = sys.pathZ(&buf, "{s}/{s}", .{ bin, name }) catch return std.fmt.allocPrint(gpa, "{s}/base/{s}", .{ data, name });
-    if (sys.stat(sibling)) |_| return gpa.dupe(u8, sibling) else |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
+    if (sys.pathZ(&buf, "{s}/{s}", .{ bin, name })) |sibling| {
+        if (sys.stat(sibling)) |_| return gpa.dupe(u8, sibling) else |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
+        }
+    } else |err| switch (err) {
+        error.NameTooLong => {},
+    }
+    if (std.fs.path.dirname(data)) |parent| {
+        if (sys.pathZ(&buf, "{s}/ravine-vm/{s}", .{ parent, name })) |staged| {
+            if (sys.stat(staged)) |_| return gpa.dupe(u8, staged) else |err| switch (err) {
+                error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
+            }
+        } else |err| switch (err) {
+            error.NameTooLong => {},
+        }
     }
     return std.fmt.allocPrint(gpa, "{s}/base/{s}", .{ data, name });
 }
@@ -760,4 +775,35 @@ test "the programs ravine starts are found in the app bundle's MacOS folder when
     const linux = try beside(gpa, helpers, false, "ravine-helper");
     defer gpa.free(linux);
     try std.testing.expectEqualStrings(try sys.pathZ(&want_buf, "{s}/ravine-helper", .{helpers}), linux);
+}
+
+test "runtimeAsset finds staged Linux VM assets in sibling ravine-vm directory" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var root_buf: sys.PathBuf = undefined;
+    const root = try sys.pathZ(&root_buf, "/tmp/ravine-vm-asset-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(root);
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/ravine", .{root});
+    var vm_buf: sys.PathBuf = undefined;
+    const vm_dir = try sys.pathZ(&vm_buf, "{s}/ravine-vm", .{root});
+    var bin_buf: sys.PathBuf = undefined;
+    const bin_dir = try sys.pathZ(&bin_buf, "{s}/bin", .{root});
+    try sys.mkdirPrivate(data);
+    try sys.mkdirPrivate(vm_dir);
+    try sys.mkdirPrivate(bin_dir);
+    try sys.writeFileAtomic(vm_dir, "vmlinux", "elf");
+    var file_buf: sys.PathBuf = undefined;
+    defer {
+        sys.unlink(sys.pathZ(&file_buf, "{s}/vmlinux", .{vm_dir}) catch unreachable) catch {};
+        sys.rmdir(bin_dir) catch {};
+        sys.rmdir(vm_dir) catch {};
+        sys.rmdir(data) catch {};
+        sys.rmdir(root) catch {};
+    }
+    const found = try runtimeAsset(gpa, data, bin_dir, "vmlinux", "vmlinux");
+    defer gpa.free(found);
+    var want_buf: sys.PathBuf = undefined;
+    try std.testing.expectEqualStrings(try sys.pathZ(&want_buf, "{s}/vmlinux", .{vm_dir}), found);
 }
