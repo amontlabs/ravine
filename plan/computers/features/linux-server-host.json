@@ -47,7 +47,8 @@
           "id": "refuses-with-remediation",
           "check": "The engine refuses to start with a clear named failure explaining how to enable /dev/kvm or initialize a preallocated XFS store."
         }
-      ]
+      ],
+      "at": "engine/src/drivers/linux_host.zig::a host with no KVM, one its user cannot open, or a store that shares no blocks is named, and one with all of it is not"
     }
   ],
   "suggest": {

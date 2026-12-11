@@ -20,7 +20,8 @@
           "id": "local-proxy-guards-before-hop",
           "check": "Local ravine proxy audits the parent ssh command before opening the remote hop using the Mac's local SSH private key."
         }
-      ]
+      ],
+      "at": "engine/src/ssh/proxy.zig::remote-computer-reached-over-ssh-relay-with-local-guard: a plain connection passes the check here, then goes through a session to the host"
     },
     {
       "id": "remote-ssh-hop-refuses-forbidden-forwarding-locally",
@@ -36,12 +37,14 @@
           "id": "forbidden-forwarding-blocked-locally",
           "check": "Local ravine proxy refuses the connection before initiating any SSH hop to the remote host."
         }
-      ]
+      ],
+      "at": "engine/src/ssh/proxy.zig::remote-ssh-hop-refuses-forbidden-forwarding-locally: a connection that forwards the agent or a port is refused here, before any session to the host"
     }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Developers work from more than one machine, and reaching the same computer from each keeps one continuous place where the agents work."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-11"
 }

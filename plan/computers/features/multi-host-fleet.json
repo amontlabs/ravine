@@ -28,7 +28,8 @@
           "id": "remote-lifecycle-works-end-to-end",
           "check": "Create, start, stop, checkpoint, fork, and SSH actions route cleanly to the selected host's engine."
         }
-      ]
+      ],
+      "at": "app/Tests/RavineAppTests/MultiHostFleetTests.swift::eachActionGoesToTheEngineOfItsHost"
     },
     {
       "id": "fleet-reports-unreachable-host-without-failing-local-host",
@@ -45,7 +46,8 @@
           "id": "offline-host-explicit-not-omitted",
           "check": "The unreachable host is shown as offline with actions disabled and named explicitly in CLI output while local computers remain usable."
         }
-      ]
+      ],
+      "at": "app/Tests/RavineAppTests/MultiHostFleetTests.swift::anUnreachableHostIsListedOfflineWithActionsOffWhileThisMacWorks"
     }
   ],
   "suggest": {

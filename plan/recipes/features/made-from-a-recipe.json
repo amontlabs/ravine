@@ -54,7 +54,8 @@
           "id": "refused-fail-closed",
           "check": "Ravine fails closed, names the offending line or checksum mismatch, and creates no computer."
         }
-      ]
+      ],
+      "at": "engine/src/recipes/builder_test.zig::recipe-preflight-refuses-unknown-capability-or-bad-checksum"
     }
   ],
   "suggest": {
