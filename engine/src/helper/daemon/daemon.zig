@@ -10,6 +10,7 @@
 //! - `lease`: the durable lease, the start's fence, and when a helper is proved gone;
 //! - `lock`: the helper lock, a free one the only proof that a helper is gone;
 //! - `launchd`: the job's plist and what the engine asks launchctl;
+//! - `systemd`: a helper's scope on a Linux host, and what the engine asks systemctl;
 //! - `spawn`: how the helper starts gvproxy;
 //! - `gvproxy`: gvproxy's policy on a restart, the helper's belief of it, its connections, and
 //!   the engine's kill of it on a narrowing deadline;
@@ -41,6 +42,7 @@ const io = @import("io");
 pub const lease = @import("lease.zig");
 pub const lock = @import("lock.zig");
 pub const launchd = @import("launchd.zig");
+pub const systemd = @import("systemd.zig");
 pub const spawn = @import("spawn.zig");
 pub const gvproxy = @import("gvproxy.zig");
 pub const deadline = @import("deadline.zig");
@@ -206,6 +208,7 @@ test {
     _ = lease;
     _ = lock;
     _ = launchd;
+    _ = systemd;
     _ = spawn;
     _ = gvproxy;
     _ = deadline;

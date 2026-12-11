@@ -1896,6 +1896,253 @@ test "on a Mac: a launchd helper that gives no lifeline is not started: the engi
     try testing.expect(b.driver.watching(1) == null);
 }
 
+/// Whether helpers get scopes here: only Linux starts a program detached.
+const starts_scopes = switch (@import("builtin").os.tag) {
+    .linux => true,
+    else => false,
+};
+
+/// Stands in for systemd's two programs: each writes where it was told the user's systemd is
+/// and its arguments, `systemd-run` to `{tmp}/run.log` and `systemctl` to `{tmp}/ctl.log`, and
+/// ends well. `systemd-run` says a word on each of its standard streams and starts nothing: the
+/// fake helper comes up once its log names the generation.
+fn fakeSystemd(b: *Bench, run_buf: *sys.PathBuf, ctl_buf: *sys.PathBuf) !void {
+    var text_buf: [2 * sys.path_max]u8 = undefined;
+    const run = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$XDG_RUNTIME_DIR $* \" > {s}/run.log\necho out\necho err >&2\nexit 0\n", .{b.tmp.path()});
+    try sys.writeFileAtomic(b.tmp.path(), "systemd-run", run);
+    const ctl = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$XDG_RUNTIME_DIR $*\" >> {s}/ctl.log\nexit 0\n", .{b.tmp.path()});
+    try sys.writeFileAtomic(b.tmp.path(), "systemctl", ctl);
+    const run_path = try b.tmp.sub(run_buf, "systemd-run");
+    const ctl_path = try b.tmp.sub(ctl_buf, "systemctl");
+    try sys.chmod(run_path, 0o700);
+    try sys.chmod(ctl_path, 0o700);
+    b.driver.config.systemd_run_path = run_path;
+    b.driver.config.systemctl_path = ctl_path;
+}
+
+test "on Linux: a helper is started in its computer's scope through systemd-run, with no lifeline of the engine's, and its scope is stopped once it is" {
+    if (!starts_scopes) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .systemd_scope, .runtime_dir = "/run/user/4242" });
+    defer b.deinit();
+    var run_buf: sys.PathBuf = undefined;
+    var ctl_buf: sys.PathBuf = undefined;
+    try fakeSystemd(&b, &run_buf, &ctl_buf);
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    var run_log_buf: sys.PathBuf = undefined;
+    const run_log = try b.tmp.sub(&run_log_buf, "run.log");
+    var ctl_log_buf: sys.PathBuf = undefined;
+    const ctl_log = try b.tmp.sub(&ctl_log_buf, "ctl.log");
+    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = run_log, .needs_generation = true };
+    try f.loop();
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    {
+        // The whole of what systemd-run was asked: the user's systemd, a scope named by the
+        // computer whose stop ends every process in it, and then the helper as it is started
+        // anywhere, without a lifeline of the engine's.
+        const ran = try readAll(run_log);
+        defer testing.allocator.free(ran);
+        var want_buf: [4 * sys.path_max]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "/run/user/4242 --user --scope --quiet --collect --unit=ravine-helper-0000000000000001 --property=KillMode=control-group --property=TimeoutStopSec=10 -- /usr/bin/false run --computer 0000000000000001 --data {s} --generation 1 \n", .{b.tmp.path()});
+        try testing.expectEqualStrings(want, ran);
+        // A scope left of the computer was stopped before its unit's name was taken again.
+        const calls = try readAll(ctl_log);
+        defer testing.allocator.free(calls);
+        try testing.expectEqualStrings("/run/user/4242 --user stop ravine-helper-0000000000000001.scope\n", calls);
+    }
+    {
+        // What it said went to the helper's log in the computer's folder.
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        var log_buf: sys.PathBuf = undefined;
+        const log = try sys.pathZ(&log_buf, "{s}/helper.log", .{dir});
+        var waited: u32 = 0;
+        while (waited < 5_000) : (waited += 5) {
+            const said = try readAll(log);
+            defer testing.allocator.free(said);
+            if (holds(said, "out\n") and holds(said, "err\n")) break;
+            sys.sleepMs(5);
+        }
+        const said = try readAll(log);
+        defer testing.allocator.free(said);
+        try testing.expect(holds(said, "out\n"));
+        try testing.expect(holds(said, "err\n"));
+    }
+    // The start took the helper's own lifeline before it was done, and the helper is watched
+    // as one the engine did not spawn.
+    try testing.expectEqual(@as(usize, 1), f.asked(.lifeline));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+    try testing.expectEqual(@as(?u32, 1), b.driver.watching(1));
+    // A narrowing the helper fails: the engine closes the lifeline, so gvproxy's guard sees its
+    // end (GvKill), and the helper is neither killed nor stopped.
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    f.apply_reply = .ok;
+    // Stopped: the scope is stopped once the lock is free, and nothing was killed.
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    const after = try readAll(ctl_log);
+    defer testing.allocator.free(after);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, after, "--user stop ravine-helper-0000000000000001.scope\n"));
+    try testing.expect(!holds(after, " kill "));
+}
+
+test "on Linux, where systemd gives scopes: a helper the driver starts runs in its computer's scope, and stopping the computer leaves nothing in it" {
+    if (!starts_scopes) return error.SkipZigTest;
+    // The system's own systemd-run and systemctl, asked where the user's systemd is: a host
+    // that gives no scope, as most containers, has nothing to hold them to.
+    var runtime_buf: sys.PathBuf = undefined;
+    const runtime_dir = try helper_daemon.systemd.runtimeDir(&runtime_buf, sys.getenv("XDG_RUNTIME_DIR"), sys.geteuid());
+    if (!driver_mod.linux_host.scopes(.{ .runtime_dir = runtime_dir })) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .systemd_scope, .runtime_dir = runtime_dir });
+    defer b.deinit();
+    // The helper program: it says its process, its control group and its arguments, then
+    // stays, as a helper and its gvproxy do, until something ends it.
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "ravine-helper");
+    var text_buf: [4 * sys.path_max]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho $$ > {s}/pid\ncat /proc/self/cgroup > {s}/cgroup\necho \"$@ \" > {s}/args\nsleep 600 &\nexec sleep 600\n", .{ b.tmp.path(), b.tmp.path(), b.tmp.path() });
+    try sys.writeFileAtomic(b.tmp.path(), "ravine-helper", text);
+    try sys.chmod(script, 0o700);
+    b.driver.config.helper_bin = script;
+    // An id no other run of this test has: its unit's name is this run's alone.
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const id = std.mem.readInt(u64, &rnd, .little) | 1;
+    try b.setUp(id, "main", .open);
+    b.computerRow(0).state = .starting;
+    var args_buf: sys.PathBuf = undefined;
+    const args_path = try b.tmp.sub(&args_buf, "args");
+    var pid_buf: sys.PathBuf = undefined;
+    const pid_path = try b.tmp.sub(&pid_buf, "pid");
+    // Whatever the test comes to, the program it started does not stay behind.
+    defer if (readAll(pid_path)) |said| {
+        defer testing.allocator.free(said);
+        if (std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10)) |pid| {
+            _ = c.kill(pid, .KILL);
+        } else |_| {}
+    } else |_| {};
+    var f: Fake = .{ .data = b.tmp.path(), .id = id, .relaunch = true, .needs = args_path, .needs_generation = true };
+    try f.loop();
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(id), .helper_gen = 1, .policy_epoch = 1 } }));
+
+    // Its control group is its computer's scope, which is none of this process's.
+    var unit_buf: [helper_daemon.systemd.unit_len]u8 = undefined;
+    const unit = helper_daemon.systemd.unit(&unit_buf, id);
+    var cgroup_buf: sys.PathBuf = undefined;
+    const in = try readAll(try b.tmp.sub(&cgroup_buf, "cgroup"));
+    defer testing.allocator.free(in);
+    try testing.expect(holds(in, unit));
+    const mine = try readAll("/proc/self/cgroup");
+    defer testing.allocator.free(mine);
+    try testing.expect(!holds(mine, unit));
+    // It is no child of this process: there is none to wait for.
+    const said = try readAll(pid_path);
+    defer testing.allocator.free(said);
+    const pid = try std.fmt.parseInt(c.pid_t, std.mem.trim(u8, said, "\n"), 10);
+    var status: c_int = 0;
+    try testing.expectEqual(@as(c.pid_t, -1), c.waitpid(pid, &status, c.W.NOHANG));
+    try testing.expectEqual(@as(c_int, 0), c.kill(pid, @fromBackingInt(@intCast(0))));
+
+    // The computer is stopped: the helper said so and let go of its lock, and its scope is
+    // stopped with what it left running.
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(id) } }));
+    var waited: u32 = 0;
+    while (c.kill(pid, @fromBackingInt(@intCast(0))) == 0 and waited < 15_000) : (waited += 10) sys.sleepMs(10);
+    try testing.expect(c.kill(pid, @fromBackingInt(@intCast(0))) != 0);
+    // The unit's name is free again: the computer's next helper takes it.
+    b.computerRow(0).state = .starting;
+    try sys.unlink(args_path);
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(id), .helper_gen = 2, .policy_epoch = 1 } }));
+    const again = try readAll(pid_path);
+    defer testing.allocator.free(again);
+    try testing.expect(!std.mem.eql(u8, said, again));
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(id) } }));
+}
+
+test "on Linux: a helper in a scope that gives no lifeline is not started: the engine could not end its gvproxy" {
+    if (!starts_scopes) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .systemd_scope, .runtime_dir = "/run/user/4242" });
+    defer b.deinit();
+    var run_buf: sys.PathBuf = undefined;
+    var ctl_buf: sys.PathBuf = undefined;
+    try fakeSystemd(&b, &run_buf, &ctl_buf);
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    var run_log_buf: sys.PathBuf = undefined;
+    const run_log = try b.tmp.sub(&run_log_buf, "run.log");
+    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = run_log, .gives_lifeline = false };
+    try f.loop();
+    defer f.stop();
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    try testing.expect(f.asked(.lifeline) >= 1);
+    try testing.expect(!f.isUp());
+    const l = try b.leaseOf(1);
+    try testing.expect(!l.run);
+    try testing.expect(l.fence_effect != 0);
+    try testing.expect(b.driver.watching(1) == null);
+}
+
+test "a scope's helper started with no place to find the user's systemd in is not started" {
+    if (!starts_scopes) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .systemd_scope, .start_timeout_ms = 200 });
+    defer b.deinit();
+    var run_buf: sys.PathBuf = undefined;
+    var ctl_buf: sys.PathBuf = undefined;
+    try fakeSystemd(&b, &run_buf, &ctl_buf);
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    // Neither program ran: it would have asked the wrong systemd, or none.
+    var log_buf: sys.PathBuf = undefined;
+    try testing.expect(!exists(try b.tmp.sub(&log_buf, "run.log")));
+    try testing.expect(!exists(try b.tmp.sub(&log_buf, "ctl.log")));
+}
+
+test "a helper in a scope that outlived the engine is adopted by its lock and socket, and hands the monitor its lifeline" {
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .systemd_scope, .lifeline_retry_ms = 10, .runtime_dir = "/run/user/4242" });
+    defer b.deinit();
+    var run_buf: sys.PathBuf = undefined;
+    var ctl_buf: sys.PathBuf = undefined;
+    try fakeSystemd(&b, &run_buf, &ctl_buf);
+    var f: Fake = undefined;
+    // The engine starts again: it holds the computer as running, and no process or lifeline of
+    // its helper.
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+    try testing.expectEqual(@as(?u32, 1), b.driver.watching(1));
+    // The start asked again finds the helper booted: nothing is launched, and its scope is
+    // left alone.
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    var log_buf: sys.PathBuf = undefined;
+    try testing.expect(!exists(try b.tmp.sub(&log_buf, "run.log")));
+    try testing.expect(!exists(try b.tmp.sub(&log_buf, "ctl.log")));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+    // A narrowing that fails ends gvproxy through the lifeline taken at adoption, as for a
+    // helper this engine started.
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_000));
+    try testing.expect(f.isUp());
+    // Stopped by the engine that adopted it: its scope is stopped by its unit.
+    f.apply_reply = .ok;
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    const calls = try readAll(try b.tmp.sub(&log_buf, "ctl.log"));
+    defer testing.allocator.free(calls);
+    try testing.expectEqualStrings("/run/user/4242 --user stop ravine-helper-0000000000000001.scope\n", calls);
+}
+
 /// A launchd helper, running and held by the engine as running, whose lifeline the monitor
 /// takes once the engine hands the driver its view, as after a restart.
 fn adoptLaunchd(b: *Bench, f: *Fake) !void {

@@ -1,7 +1,8 @@
 //! The helper driver: the driver that carries out every effect with the helpers of the Mac
 //! (`computers-linux-main-on-a-mac`), and of a Linux host (`linux-server-host`). It sets up each
 //! computer's folder, its disk and its lease, launches the computer's `ravine-helper` (as its
-//! own child, `helper_daemon.spawn`, or on a Mac as a launchd job), talks to it
+//! own child, `helper_daemon.spawn`, on a Mac as a launchd job, or on a Linux host in a systemd
+//! scope of its own), talks to it
 //! over its control socket (`{data}/h/<hex16>.sock`), takes checkpoints, restores and forks with
 //! the storage of a stopped computer, writes the managed SSH entries, and opens sign-in links in
 //! the browser.
@@ -63,6 +64,7 @@ const lock_mod = helper_daemon.lock;
 const control = helper_daemon.control;
 const control_json = helper_daemon.control_json;
 const launchd = helper_daemon.launchd;
+const systemd = helper_daemon.systemd;
 const spawn = helper_daemon.spawn;
 
 const EffectRow = driver_mod.EffectRow;
@@ -74,11 +76,16 @@ const Lease = lease_mod.Lease;
 /// How a helper is started.
 pub const LaunchMode = enum {
     /// A child of the engine (`helper_daemon.spawn`), which holds the write end of the helper's
-    /// lifeline: for development and the tests on a Mac, and the one way a Linux host has. A
-    /// helper started so ends with the engine.
+    /// lifeline: for development and the tests, and for a Linux host whose systemd gives the
+    /// user no scope. A helper started so ends with the engine.
     direct,
     /// A launchd job of the user's GUI domain, from a plist in the computer's folder: a Mac's.
     launchd,
+    /// A transient scope of the user's systemd, one for each computer (`helper_daemon.systemd`):
+    /// a Linux host's. The helper is no child of the engine and in no control group of its
+    /// service, so it outlives the engine as a launchd job does, and is adopted the same way:
+    /// by its lock and its control socket, which hands the engine its lifeline.
+    systemd_scope,
 };
 
 /// What the driver is built with. Every path is borrowed for the driver's whole life.
@@ -105,6 +112,12 @@ pub const Config = struct {
     launch_mode: LaunchMode = .direct,
     /// The program launchd jobs are asked through.
     launchctl_path: []const u8 = launchd.launchctl,
+    /// The programs a helper's scope is made by and asked through.
+    systemd_run_path: []const u8 = systemd.systemd_run,
+    systemctl_path: []const u8 = systemd.systemctl,
+    /// Where those two find the user's systemd, as their `XDG_RUNTIME_DIR`
+    /// (`systemd.runtimeDir`). Needed with `systemd_scope`.
+    runtime_dir: []const u8 = "",
     /// The name of the managed SSH entries file, under `{data}/ssh/`.
     ssh_config_name: []const u8 = "config",
     /// The `ravine` program the SSH entries run as their proxy.
@@ -124,7 +137,8 @@ pub const Config = struct {
     /// How long a fork made by a running source's helper may take: a clone, its deltas laid
     /// over it and the login scrub of the whole disk.
     fork_timeout_ms: u32 = 120_000,
-    /// How often a launchd helper whose lifeline the engine does not hold is asked for one.
+    /// How often a helper the engine did not spawn (a launchd job, or one in a scope) whose
+    /// lifeline it does not hold is asked for one.
     lifeline_retry_ms: u32 = 500,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
@@ -275,7 +289,8 @@ const Watched = struct {
     /// The helper's process, when this driver spawned it and has not reaped it.
     pid: ?c.pid_t = null,
     /// The write end of the helper's lifeline: once closed, gvproxy ends (`GvKill`). The engine
-    /// makes it for a helper it spawns, and takes it from a launchd helper over its socket.
+    /// makes it for a helper it spawns, and takes it from a launchd helper, or one in a scope,
+    /// over its socket.
     lifeline: ?sys.Fd = null,
     /// The awake time before which the monitor does not ask the helper for its lifeline again.
     /// A helper hands over a fresh one each time it starts gvproxy, after a line that ended, so
@@ -1374,11 +1389,11 @@ pub const HelperDriver = struct {
         }
         // The helper booted: from here on it is watched, whatever comes of the rest.
         self.watch(id, gen, pid, lifeline);
-        // A launchd helper hands its lifeline over before the start is done: a narrowing relies
-        // on the engine holding it. One that gives none is not started.
+        // A helper the engine did not spawn hands its lifeline over before the start is done: a
+        // narrowing relies on the engine holding it. One that gives none is not started.
         switch (self.config.launch_mode) {
             .direct => {},
-            .launchd => if (!self.ensureLifeline(id, gen)) {
+            .launchd, .systemd_scope => if (!self.ensureLifeline(id, gen)) {
                 const still: ?c.pid_t = switch (try self.stopHelper(client, id)) {
                     .stopped => null,
                     .still_running => pid,
@@ -1487,6 +1502,9 @@ pub const HelperDriver = struct {
         switch (self.life(id)) {
             .gone => {
                 if (w) |old| self.forget(old);
+                // A helper that ended by itself may have left its job loaded, or something
+                // running in its scope.
+                self.bootout(id);
                 return .stopped;
             },
             .alive, .unknown => {},
@@ -1537,8 +1555,8 @@ pub const HelperDriver = struct {
             .stopped => {},
             .still_running => return .gave_up,
         }
-        // The lease no longer lets the generation run: a helper of it that launchd starts late
-        // exits before it boots.
+        // The lease no longer lets the generation run: a helper of it that launchd or systemd
+        // starts late exits before it boots.
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         if (readLease(dir)) |current| {
@@ -2164,7 +2182,7 @@ pub const HelperDriver = struct {
     const Launched = struct { pid: ?c.pid_t, lifeline: ?sys.Fd };
 
     /// Starts the helper of generation `gen`: as a child of the engine, with the read end of its
-    /// lifeline at descriptor 3, or as a launchd job.
+    /// lifeline at descriptor 3, as a launchd job, or in a systemd scope.
     fn launch(self: *HelperDriver, dir: [:0]const u8, id: u64, gen: u32) error{LaunchFailed}!Launched {
         var hex: [16]u8 = undefined;
         lease_mod.hex16(&hex, id);
@@ -2214,7 +2232,65 @@ pub const HelperDriver = struct {
                 if (code != 0) return error.LaunchFailed;
                 return .{ .pid = null, .lifeline = null };
             },
+            .systemd_scope => {
+                // A scope left from an earlier helper of the computer is stopped first, with
+                // whatever still runs in it: systemd makes a unit of a name only once.
+                _ = self.systemctl(.stop, id);
+                var buf: [96]u8 = undefined;
+                var args: [systemd.run_args][]const u8 = undefined;
+                const scope = systemd.runArgv(id, &buf, &args) catch return error.LaunchFailed;
+                var scoped: Argv = .{};
+                scoped.add(self.config.systemd_run_path) catch return error.LaunchFailed;
+                for (scope[1..]) |a| scoped.add(a) catch return error.LaunchFailed;
+                for (argv.slices()) |a| scoped.add(a) catch return error.LaunchFailed;
+                var env_buf: [sys.path_max + 32]u8 = undefined;
+                const env = self.systemdEnv(&env_buf) orelse return error.LaunchFailed;
+                // What `systemd-run` and then the helper say goes to the helper's own log, as a
+                // launchd job's does: never to the engine's.
+                var log_buf: sys.PathBuf = undefined;
+                const log_path = sys.pathZ(&log_buf, "{s}/helper.log", .{dir}) catch return error.LaunchFailed;
+                const log = sys.open(log_path, .append_create) catch return error.LaunchFailed;
+                defer sys.close(log);
+                // `systemd-run` becomes the helper once its scope is made. Detached, it is no
+                // child of the engine, which neither reaps it nor ends it by ending.
+                spawn.spawnDetached(.{
+                    .path = scoped.ptr(0),
+                    .argv = scoped.list(),
+                    .env = &env,
+                    .keep = &.{ .{ .from = log, .to = c.STDOUT_FILENO }, .{ .from = log, .to = c.STDERR_FILENO } },
+                }) catch return error.LaunchFailed;
+                return .{ .pid = null, .lifeline = null };
+            },
         }
+    }
+
+    /// The environment of `systemd-run` and `systemctl`: the clean one, and where they find the
+    /// user's systemd, written in `buf`. Null when the driver was given no such place.
+    fn systemdEnv(self: *const HelperDriver, buf: []u8) ?[spawn.clean_env.len + 1:null]?[*:0]const u8 {
+        if (self.config.runtime_dir.len == 0) return null;
+        const entry = std.fmt.bufPrintSentinel(buf, "{s}={s}", .{ systemd.runtime_dir_var, self.config.runtime_dir }, 0) catch return null;
+        var env: [spawn.clean_env.len + 1:null]?[*:0]const u8 = @splat(null);
+        for (spawn.clean_env, 0..) |e, i| env[i] = e;
+        env[spawn.clean_env.len] = entry.ptr;
+        return env;
+    }
+
+    /// Runs `systemctl` for computer `id`'s scope: its exit code, or null when it did not run.
+    fn systemctl(self: *HelperDriver, cmd: systemd.Command, id: u64) ?u8 {
+        var unit_buf: [systemd.unit_len]u8 = undefined;
+        var args: [5][]const u8 = undefined;
+        const list = systemd.argvOf(cmd, id, &unit_buf, &args);
+        var argv: Argv = .{};
+        argv.add(self.config.systemctl_path) catch return null;
+        for (list[1..]) |a| argv.add(a) catch return null;
+        var env_buf: [sys.path_max + 32]u8 = undefined;
+        const env = self.systemdEnv(&env_buf) orelse return null;
+        const pid = spawn.spawn(.{ .path = argv.ptr(0), .argv = argv.list(), .env = &env }) catch return null;
+        const ended = spawn.wait(pid) catch return null;
+        return switch (ended) {
+            .code => |code| code,
+            .signal => null,
+        };
     }
 
     /// Runs `launchctl` for computer `id`: its exit code, or null when it did not run.
@@ -2233,15 +2309,19 @@ pub const HelperDriver = struct {
         };
     }
 
+    /// Lets go of what started a helper proved gone: its launchd job is unloaded, its scope
+    /// stopped, and with it whatever the helper left running there.
     fn bootout(self: *HelperDriver, id: u64) void {
         switch (self.config.launch_mode) {
             .direct => {},
             .launchd => _ = self.launchctl(.bootout, id, ""),
+            .systemd_scope => _ = self.systemctl(.stop, id),
         }
     }
 
     /// Kills a helper wanted gone: the child this driver spawned, or the launchd job by its
-    /// label, never a pid launchd may have given to another process since.
+    /// label or the scope by its unit, never a pid that may have been given to another process
+    /// since.
     fn kill(self: *HelperDriver, id: u64, pid: ?c.pid_t) void {
         switch (self.config.launch_mode) {
             .direct => if (pid) |p| {
@@ -2250,6 +2330,7 @@ pub const HelperDriver = struct {
                 };
             },
             .launchd => _ = self.launchctl(.kill, id, ""),
+            .systemd_scope => _ = self.systemctl(.kill, id),
         }
     }
 
@@ -2321,9 +2402,10 @@ pub const HelperDriver = struct {
         }
         switch (self.config.launch_mode) {
             .direct => {},
-            // A launchd helper's fresh line not yet claimed, as while its gvproxy started
-            // again, is taken and closed now: no narrowing cut ever skips one.
-            .launchd => if (!cut) {
+            // The fresh line of a helper the engine did not spawn, not yet claimed, as while
+            // its gvproxy started again, is taken and closed now: no narrowing cut ever skips
+            // one.
+            .launchd, .systemd_scope => if (!cut) {
                 if (self.claimLifeline(id)) |line| sys.close(line);
             },
         }
@@ -2426,12 +2508,12 @@ pub const HelperDriver = struct {
             self.watch_mutex.lock();
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
-                // A launchd helper whose lifeline the engine does not hold, adopted after a
-                // restart or whose line a narrowing ended, is asked for a fresh one, at most once
-                // every `lifeline_retry_ms`.
+                // A helper the engine did not spawn whose lifeline it does not hold, adopted
+                // after a restart or whose line a narrowing ended, is asked for a fresh one, at
+                // most once every `lifeline_retry_ms`.
                 const claim = switch (self.config.launch_mode) {
                     .direct => false,
-                    .launchd => if (now) |t| w.lifeline == null and t >= w.lifeline_next_ns else false,
+                    .launchd, .systemd_scope => if (now) |t| w.lifeline == null and t >= w.lifeline_next_ns else false,
                 };
                 if (claim) w.lifeline_next_ns = (now orelse w.lifeline_next_ns) + @as(u64, self.config.lifeline_retry_ms) * std.time.ns_per_ms;
                 places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation, .claim = claim };

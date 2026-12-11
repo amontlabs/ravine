@@ -5,6 +5,7 @@
 //! ravine-engine [--data <dir>] [--keychain-in-memory] [--managed-by-app]
 //!             [--driver local|helper] [--helper <path>] [--base-disk <path>]
 //!             [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]
+//!             [--systemd-scope]
 //! ```
 //!
 //! The values of secrets are kept in the Mac's Keychain, and on a Linux host, which has none,
@@ -16,10 +17,14 @@
 //! effects that change only the engine's own metadata and fails the others; `helper` runs every
 //! computer under its own `ravine-helper` (`--helper`, required with it), each set up from the disk
 //! `--base-disk` (required with it), with the libkrun, gvproxy and kernel the helper is given.
-//! Helpers are started by the engine itself unless `--launchd` makes each a launchd job, which
-//! only a Mac has: the flag is refused anywhere else. The helper flags are refused with the
-//! local driver. Every flag that takes a value refuses another
-//! flag in its place.
+//! Helpers are started by the engine itself, and end with it, unless `--launchd` makes each a
+//! launchd job, which only a Mac has: the flag is refused anywhere else. On Linux each helper
+//! runs in a scope of the user's systemd whenever systemd gives the user one
+//! (`systemd-run --user --scope`), and then outlives the engine as a launchd job does; where it
+//! gives none, each helper is the engine's own child. `--systemd-scope` asks for the scopes: with
+//! it, an engine whose user gets none says so and does not start, and the flag is refused
+//! anywhere but on Linux. The helper flags are refused with the local driver. Every flag that
+//! takes a value refuses another flag in its place.
 //!
 //! On Linux the helper driver runs computers with KVM and forks their disks by sharing blocks:
 //! an engine whose user cannot open `/dev/kvm`, or whose data directory is on a file system that
@@ -90,6 +95,7 @@ const Run = struct {
     gvproxy: ?[]const u8 = null,
     kernel: ?[]const u8 = null,
     launchd: bool = false,
+    systemd_scope: bool = false,
 };
 
 /// The flags of the helper driver that take a path, and where each goes.
@@ -124,6 +130,9 @@ fn parseArgs(it: anytype) Args {
         } else if (std.mem.eql(u8, arg, "--launchd")) {
             run.launchd = true;
             helper_flag = arg;
+        } else if (std.mem.eql(u8, arg, "--systemd-scope")) {
+            run.systemd_scope = true;
+            helper_flag = arg;
         } else {
             inline for (path_flags) |p| {
                 if (std.mem.eql(u8, arg, p.flag)) {
@@ -147,7 +156,7 @@ fn parseArgs(it: anytype) Args {
     return .{ .run = run };
 }
 
-const usage = "usage: ravine-engine [--data <dir>] [--keychain-in-memory] [--managed-by-app] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]";
+const usage = "usage: ravine-engine [--data <dir>] [--keychain-in-memory] [--managed-by-app] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd] [--systemd-scope]";
 
 /// The `ravine` program beside `ravine-engine`, for the SSH entries' proxy: beside the program as the
 /// system names it, whatever path it was started by, else beside `argv0` when that names it by an
@@ -241,6 +250,45 @@ fn refusedHost(dir: []const u8) bool {
     return true;
 }
 
+/// The system the engine runs on, as far as how helpers are started goes.
+const Host = enum { mac, linux, other };
+
+const host: Host = if (sys.is_darwin) .mac else switch (builtin.os.tag) {
+    .linux => .linux,
+    else => .other,
+};
+
+/// How the helper driver starts helpers, or why the engine does not start.
+const Launch = union(enum) {
+    mode: drivers.helper.LaunchMode,
+    /// `--launchd` anywhere but on a Mac.
+    launchd_off_mac,
+    /// `--systemd-scope` anywhere but on Linux.
+    scope_off_linux,
+    /// `--systemd-scope` where the user's systemd gives no scope.
+    scope_unavailable,
+};
+
+/// What the flags and the host come to. `scopes`: whether the user's systemd gives a scope
+/// (`drivers.linux_host.scopes`), asked on Linux alone. Without a flag, Linux takes the scopes
+/// when it has them and starts each helper itself when it has not.
+fn launchOf(run: *const Run, on: Host, scopes: bool) Launch {
+    if (run.launchd) switch (on) {
+        .mac => {},
+        .linux, .other => return .launchd_off_mac,
+    };
+    if (run.systemd_scope) switch (on) {
+        .linux => {},
+        .mac, .other => return .scope_off_linux,
+    };
+    if (run.launchd) return .{ .mode = .launchd };
+    if (run.systemd_scope) return if (scopes) .{ .mode = .systemd_scope } else .scope_unavailable;
+    return switch (on) {
+        .linux => .{ .mode = if (scopes) .systemd_scope else .direct },
+        .mac, .other => .{ .mode = .direct },
+    };
+}
+
 /// Makes the process safe before it opens a file or holds a secret. Descriptors 0, 1 and 2 are
 /// open, so no file of the engine takes one of their numbers and receives what it says on
 /// standard error. It can write no core file.
@@ -302,12 +350,43 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     };
 
-    if (run.launchd and !sys.is_darwin) {
-        say("ravine-engine: --launchd is for a Mac: on this system the engine starts each helper itself", .{});
-        return 2;
+    // Where systemd's programs find the user's systemd, and whether it gives a scope: asked
+    // only where helpers could get one.
+    var runtime_buf: sys.PathBuf = undefined;
+    var runtime_dir: []const u8 = "";
+    var scopes = false;
+    if (host == .linux and run.driver == .helper and !run.launchd) {
+        if (drivers.linux_host.runtimeDir(&runtime_buf, default_data.Env.process.get("XDG_RUNTIME_DIR"), sys.geteuid())) |found_dir| {
+            runtime_dir = found_dir;
+            scopes = drivers.linux_host.scopes(.{ .runtime_dir = found_dir });
+        } else |err| switch (err) {
+            // A place too long to name is none to ask.
+            error.NoSpaceLeft => {},
+        }
     }
+    const launch_mode: drivers.helper.LaunchMode = switch (launchOf(&run, host, scopes)) {
+        .mode => |m| m,
+        .launchd_off_mac => {
+            say("ravine-engine: --launchd is for a Mac: on Linux each helper gets a scope of the user's systemd (--systemd-scope), and elsewhere the engine starts each itself", .{});
+            return 2;
+        },
+        .scope_off_linux => {
+            say("ravine-engine: --systemd-scope is for Linux: on a Mac each helper is a launchd job (--launchd)", .{});
+            return 2;
+        },
+        .scope_unavailable => {
+            say("ravine-engine: scopes_unavailable: systemd gives this user no scope (systemd-run --user --scope, asked at {s})", .{runtime_dir});
+            say("ravine-engine: start the engine from a session of the user's, or let the user's systemd run without one (sudo loginctl enable-linger \"$USER\"); without --systemd-scope the engine starts each helper itself, and they end with it", .{});
+            return 1;
+        },
+    };
     if (builtin.os.tag == .linux and run.driver == .helper) {
         if (refusedHost(dir)) return 1;
+        switch (launch_mode) {
+            .systemd_scope => say("ravine-engine: each helper runs in a systemd scope of its own (ravine-helper-<id>.scope) and outlives the engine", .{}),
+            .direct => say("ravine-engine: systemd gives this user no scope: each helper is the engine's child and ends with it", .{}),
+            .launchd => {},
+        }
     }
 
     var local: drivers.LocalDriver = .{};
@@ -330,7 +409,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .gvproxy_path = run.gvproxy orelse "",
             .kernel_path = kernel_path,
             .auto_prepare_base_image = kernel_path.len > 0,
-            .launch_mode = if (run.launchd) .launchd else .direct,
+            .launch_mode = launch_mode,
+            .runtime_dir = runtime_dir,
             .ravine_bin = ravineBeside(&ravine_buf, argv0) orelse "/usr/local/bin/ravine",
             .user_ssh_config = user_ssh,
         }) catch |err| switch (err) {
@@ -491,6 +571,45 @@ test "the driver: local when not given, the helper with its paths, and launchd o
     try testing.expect(job.run.launchd);
     // The flags may come in any order; the last of one flag wins.
     try testing.expectEqualStrings("/h2", parsed(&.{ "--helper", "/h1", "--base-disk", "/b", "--helper", "/h2", "--driver", "helper" }).run.helper.?);
+    // Scopes are asked for by their own flag, a flag of the helper driver as `--launchd` is.
+    try testing.expect(!direct.run.systemd_scope);
+    const scoped = parsed(&.{ "--driver", "helper", "--helper", "/h", "--base-disk", "/b", "--systemd-scope" });
+    try testing.expect(scoped.run.systemd_scope);
+    try testing.expect(!scoped.run.launchd);
+    try testing.expectEqualDeep(Args{ .helper_only = "--systemd-scope" }, parsed(&.{"--systemd-scope"}));
+}
+
+test "how helpers are started: launchd on a Mac when asked, a scope on Linux when systemd gives one, and the engine itself otherwise" {
+    const plain: Run = .{ .driver = .helper };
+    const job: Run = .{ .driver = .helper, .launchd = true };
+    const scoped: Run = .{ .driver = .helper, .systemd_scope = true };
+    const both: Run = .{ .driver = .helper, .launchd = true, .systemd_scope = true };
+    const LaunchMode = drivers.helper.LaunchMode;
+
+    // With no flag: Linux takes the scopes when it has them, and falls back to its own children
+    // when it has not. A Mac starts its own unless asked, whatever is said of scopes.
+    try testing.expectEqual(Launch{ .mode = LaunchMode.systemd_scope }, launchOf(&plain, .linux, true));
+    try testing.expectEqual(Launch{ .mode = LaunchMode.direct }, launchOf(&plain, .linux, false));
+    try testing.expectEqual(Launch{ .mode = LaunchMode.direct }, launchOf(&plain, .mac, false));
+    try testing.expectEqual(Launch{ .mode = LaunchMode.direct }, launchOf(&plain, .mac, true));
+    try testing.expectEqual(Launch{ .mode = LaunchMode.direct }, launchOf(&plain, .other, true));
+
+    // Asked for, scopes are had or the engine does not start: never its own children in their
+    // place, which would end with it.
+    try testing.expectEqual(Launch{ .mode = LaunchMode.systemd_scope }, launchOf(&scoped, .linux, true));
+    try testing.expectEqual(Launch.scope_unavailable, launchOf(&scoped, .linux, false));
+    try testing.expectEqual(Launch.scope_off_linux, launchOf(&scoped, .mac, true));
+    try testing.expectEqual(Launch.scope_off_linux, launchOf(&scoped, .other, true));
+
+    // launchd is a Mac's alone, and stays refused on Linux whatever systemd gives.
+    try testing.expectEqual(Launch{ .mode = LaunchMode.launchd }, launchOf(&job, .mac, false));
+    try testing.expectEqual(Launch.launchd_off_mac, launchOf(&job, .linux, true));
+    try testing.expectEqual(Launch.launchd_off_mac, launchOf(&job, .linux, false));
+    try testing.expectEqual(Launch.launchd_off_mac, launchOf(&job, .other, false));
+
+    // Both at once are one too many on any system.
+    try testing.expectEqual(Launch.scope_off_linux, launchOf(&both, .mac, true));
+    try testing.expectEqual(Launch.launchd_off_mac, launchOf(&both, .linux, true));
 }
 
 test "the driver's flags: a value missing, a flag in a value's place, a driver unknown, and what the helper needs" {

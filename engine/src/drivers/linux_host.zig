@@ -4,13 +4,20 @@
 //! forks. `check` is asked once, before the engine starts. What it finds missing has a name of
 //! its own and the words that put it right: the engine says both and does not start, rather than
 //! boot no computer later or copy a whole disk at every fork.
+//!
+//! `scopes` asks what a host may have and need not: a systemd of the user's that gives each
+//! helper a scope of its own, in which it outlives the engine (`helper_daemon.systemd`). A host
+//! without one still runs computers: each helper is then the engine's child and ends with it.
 
 const std = @import("std");
 const io = @import("io");
 const storage = @import("storage");
+const helper_daemon = @import("helper_daemon");
 
 const sys = io.sys;
 const c = std.c;
+const systemd = helper_daemon.systemd;
+const spawn = helper_daemon.spawn;
 
 /// What a host lacks.
 pub const Problem = enum {
@@ -66,7 +73,85 @@ pub fn check(data_dir: [:0]const u8, host: Host) ?Problem {
     return null;
 }
 
+/// How `scopes` asks the user's systemd, so that a test can stand in for it.
+pub const Manager = struct {
+    /// `systemd-run`, by its full path.
+    systemd_run: []const u8 = systemd.systemd_run,
+    /// Where it finds the user's systemd (`runtimeDir`).
+    runtime_dir: []const u8,
+};
+
+/// Where the programs of systemd find the user's: the engine's own `XDG_RUNTIME_DIR` when it
+/// names a directory, else the one systemd keeps for user `uid`.
+pub const runtimeDir = systemd.runtimeDir;
+
+/// Whether the user's systemd gives this user a scope: asked by running, in a scope of no name,
+/// a program that ends at once. It does not on a host without systemd, in most containers, and
+/// for a user with no session and no lingering.
+pub fn scopes(m: Manager) bool {
+    var path_buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&path_buf, "{s}", .{m.systemd_run}) catch |err| switch (err) {
+        error.NameTooLong => return false,
+    };
+    var entry_buf: [sys.path_max + 32]u8 = undefined;
+    const entry = std.fmt.bufPrintSentinel(&entry_buf, "{s}={s}", .{ systemd.runtime_dir_var, m.runtime_dir }, 0) catch |err| switch (err) {
+        error.NoSpaceLeft => return false,
+    };
+    var argv: [systemd.probe_argv.len:null]?[*:0]const u8 = @splat(null);
+    argv[0] = path.ptr;
+    for (systemd.probe_argv[1..], argv[1..]) |arg, *slot| slot.* = arg.ptr;
+    var env: [spawn.clean_env.len + 1:null]?[*:0]const u8 = @splat(null);
+    for (spawn.clean_env, env[0..spawn.clean_env.len]) |e, *slot| slot.* = e;
+    env[spawn.clean_env.len] = entry.ptr;
+    const pid = spawn.spawn(.{ .path = path.ptr, .argv = &argv, .env = &env }) catch |err| switch (err) {
+        error.Unsupported, error.SpawnFailed, error.NotFound, error.BadSpec => return false,
+    };
+    const ended = spawn.wait(pid) catch |err| switch (err) {
+        error.WaitFailed => return false,
+    };
+    return switch (ended) {
+        .code => |code| code == 0,
+        .signal => false,
+    };
+}
+
 const testing = std.testing;
+
+/// Makes `{dir}/systemd-run` a program that writes where it was told the user's systemd is and
+/// its arguments to `{dir}/asked`, and ends with `code`.
+fn fakeSystemdRun(dir: [:0]const u8, path: [:0]const u8, code: u8) !void {
+    var text_buf: [2 * sys.path_max]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$XDG_RUNTIME_DIR $*\" > '{s}/asked'\nexit {d}\n", .{ dir, code });
+    try sys.writeFileAtomic(dir, "systemd-run", text);
+    try sys.chmod(path, 0o700);
+}
+
+test "a host gives scopes exactly when systemd-run makes one for the user, asked where its systemd is" {
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-scopes-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirPrivate(dir);
+    defer sys.rmdir(dir) catch {};
+    var asked_buf: sys.PathBuf = undefined;
+    const asked = try sys.pathZ(&asked_buf, "{s}/asked", .{dir});
+    defer sys.unlink(asked) catch {};
+    var run_buf: sys.PathBuf = undefined;
+    const program = try sys.pathZ(&run_buf, "{s}/systemd-run", .{dir});
+    defer sys.unlink(program) catch {};
+
+    // The scope was made: helpers get theirs.
+    try fakeSystemdRun(dir, program, 0);
+    try testing.expect(scopes(.{ .systemd_run = program, .runtime_dir = "/run/user/4242" }));
+    const said = try sys.readFileAlloc(testing.allocator, asked, 4096);
+    defer testing.allocator.free(said);
+    try testing.expectEqualStrings("/run/user/4242 --user --scope --quiet --collect -- /usr/bin/true\n", said);
+    // systemd-run fails, as with no systemd of the user's to ask: none.
+    try fakeSystemdRun(dir, program, 1);
+    try testing.expect(!scopes(.{ .systemd_run = program, .runtime_dir = "/run/user/4242" }));
+    // No systemd-run at all: none.
+    try testing.expect(!scopes(.{ .systemd_run = "/nowhere-at-all/systemd-run", .runtime_dir = "/run/user/4242" }));
+}
 
 fn shares(_: []const u8) storage.io.ProbeError!void {}
 

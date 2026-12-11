@@ -22,6 +22,13 @@
 //! helper.
 //!
 //! Elsewhere `spawn` fails with `Unsupported`.
+//!
+//! `spawnDetached` is how the engine starts what outlives it on Linux, a helper in a systemd
+//! scope of its own (`systemd`): the program is no child of the process that starts it, gets no
+//! signal when that process ends, and is in a session of its own, so a signal to the engine's
+//! process group or a hangup of its terminal never reaches it. The child of the fork starts a
+//! session, forks again and ends at once; its own child becomes the program. Only Linux has it:
+//! on a Mac launchd starts what outlives the engine.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -74,8 +81,9 @@ pub const fd_max: c.fd_t = std.math.maxInt(c.fd_t) - keep_max - 1;
 pub const SpawnError = error{ Unsupported, SpawnFailed, NotFound, BadSpec };
 
 /// Variables a child's environment may hold: the names gvproxy and the tools a helper starts
-/// read, and nothing that carries what the helper was given.
-pub const env_allowed = [_][]const u8{ "PATH", "HOME", "TMPDIR", "LANG", "TZ" };
+/// read, the directory `systemd-run` and `systemctl` find the user's systemd in, and nothing
+/// that carries what the helper was given.
+pub const env_allowed = [_][]const u8{ "PATH", "HOME", "TMPDIR", "LANG", "TZ", "XDG_RUNTIME_DIR" };
 
 /// Whether `entry`, `NAME=value`, may be in a child's environment.
 pub fn envAllowed(entry: []const u8) bool {
@@ -91,6 +99,23 @@ pub const clean_env = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin:/usr/sbin:/sbi
 
 /// Starts the program of `spec`. The child's pid is returned; the helper reaps it.
 pub fn spawn(spec: Spec) SpawnError!c.pid_t {
+    try checkSpec(spec);
+    if (is_darwin) return spawnDarwin(spec);
+    if (is_linux) return spawnLinux(spec, .child);
+    return error.Unsupported;
+}
+
+/// Starts the program of `spec` as no child of this process, in a session of its own: it
+/// outlives this process, and nothing here reaps it. Linux alone has it.
+pub fn spawnDetached(spec: Spec) SpawnError!void {
+    try checkSpec(spec);
+    if (!is_linux) return error.Unsupported;
+    // The pid is the child between the two forks, which ended and was reaped.
+    _ = try spawnLinux(spec, .detached);
+}
+
+/// Whether `spec` asks only for what a spawn gives.
+fn checkSpec(spec: Spec) error{BadSpec}!void {
     var i: usize = 0;
     while (spec.env[i]) |e| : (i += 1) {
         if (!envAllowed(std.mem.span(e))) return error.BadSpec;
@@ -105,9 +130,6 @@ pub fn spawn(spec: Spec) SpawnError!c.pid_t {
             if (later.to == k.to) return error.BadSpec;
         }
     }
-    if (is_darwin) return spawnDarwin(spec);
-    if (is_linux) return spawnLinux(spec);
-    return error.Unsupported;
 }
 
 /// Every signal the helper changed, which goes back to its default in the child: SIGPIPE above
@@ -116,6 +138,7 @@ const reset_signals = [_]std.posix.SIG{ .PIPE, .TERM, .INT, .HUP, .CHLD };
 
 extern "c" fn getpgrp() c.pid_t;
 extern "c" fn getpgid(pid: c.pid_t) c.pid_t;
+extern "c" fn getsid(pid: c.pid_t) c.pid_t;
 extern "c" fn pause() c_int;
 extern "c" fn posix_spawnattr_setsigdefault(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
 extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
@@ -176,7 +199,15 @@ fn spawnDarwin(spec: Spec) SpawnError!c.pid_t {
 /// The exit code of a child that could not start its program.
 const child_failed_code = 127;
 
-fn spawnLinux(spec: Spec) SpawnError!c.pid_t {
+/// Whose the program of a Linux spawn is.
+const Kin = enum {
+    /// The child of the process that spawns it, ended by the kernel with it.
+    child,
+    /// No child of it: the child of a process that ended once it had forked.
+    detached,
+};
+
+fn spawnLinux(spec: Spec, kin: Kin) SpawnError!c.pid_t {
     const linux = std.os.linux;
     var top: c.fd_t = 2;
     for (spec.keep) |k| top = @max(top, @max(k.from, k.to));
@@ -199,24 +230,38 @@ fn spawnLinux(spec: Spec) SpawnError!c.pid_t {
     std.posix.sigprocmask(std.posix.SIG.SETMASK, &all, &before);
     const parent = linux.getpid();
     const pid = c.fork();
-    if (pid == 0) childLinux(spec, top, report, parent);
+    if (pid == 0) childLinux(spec, top, report, parent, kin);
     std.posix.sigprocmask(std.posix.SIG.SETMASK, &before, null);
     _ = c.close(report);
     if (pid < 0) return error.SpawnFailed;
+    switch (kin) {
+        .child => {},
+        // The process between the two forks ends as soon as it has forked: it is reaped here,
+        // and the pipe then tells of the program, whose process this one never waits for.
+        .detached => reapFailed(pid),
+    }
 
     var code: u32 = 0;
     const said = readWhole(pipe[0], std.mem.asBytes(&code)) catch |err| switch (err) {
         error.ReadFailed => {
             // Whether the program runs is not known: it is ended rather than left running
-            // under a pid no caller holds.
-            _ = c.kill(pid, .KILL);
-            reapFailed(pid);
+            // under a pid no caller holds. A detached one has no pid here to end it by.
+            switch (kin) {
+                .child => {
+                    _ = c.kill(pid, .KILL);
+                    reapFailed(pid);
+                },
+                .detached => {},
+            }
             return error.SpawnFailed;
         },
     };
     if (said == 0) return pid;
     // The child ended without its program: it is reaped here, so no caller is handed its pid.
-    reapFailed(pid);
+    switch (kin) {
+        .child => reapFailed(pid),
+        .detached => {},
+    }
     if (said != @sizeOf(u32)) return error.SpawnFailed;
     return switch (@as(linux.E, @fromBackingInt(@intCast(code)))) {
         .NOENT => error.NotFound,
@@ -258,13 +303,26 @@ fn sysOk(rc: usize) bool {
 /// The child's side of `spawnLinux`, from the fork to the program. It makes system calls and
 /// nothing else, no libc and no allocation: another thread of the helper may have held any lock
 /// when it forked. What fails is written to `report` as the system's error, and the child exits.
-fn childLinux(spec: Spec, top: c.fd_t, report: c.fd_t, parent: c.pid_t) noreturn {
+fn childLinux(spec: Spec, top: c.fd_t, report: c.fd_t, parent: c.pid_t, kin: Kin) noreturn {
     const linux = std.os.linux;
-    // SIGTERM once the helper ends. A helper that ended before this call sends nothing: the
-    // child looks for it once, and ends itself.
-    const death = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.TERM), 0, 0, 0);
-    if (!sysOk(death)) childFailed(report, death);
-    if (linux.getppid() != parent) linux.exit_group(child_failed_code);
+    switch (kin) {
+        .child => {
+            // SIGTERM once the helper ends. A helper that ended before this call sends nothing:
+            // the child looks for it once, and ends itself.
+            const death = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.TERM), 0, 0, 0);
+            if (!sysOk(death)) childFailed(report, death);
+            if (linux.getppid() != parent) linux.exit_group(child_failed_code);
+        },
+        .detached => {
+            // A session of its own, then a fork: this process ends, and its child, which leads
+            // no session and is no child of the process that spawned it, goes on to the program.
+            const session = linux.setsid();
+            if (!sysOk(session)) childFailed(report, session);
+            const forked = linux.fork();
+            if (!sysOk(forked)) childFailed(report, forked);
+            if (forked != 0) linux.exit_group(0);
+        },
+    }
 
     const default: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
     for (reset_signals) |s| {
@@ -492,4 +550,67 @@ test "on Linux a child gets SIGTERM when the process that started it ends" {
     var fds = [1]c.pollfd{.{ .fd = alive[0], .events = c.POLL.IN, .revents = 0 }};
     try testing.expectEqual(@as(c_int, 1), c.poll(&fds, 1, 5000));
     try testing.expectEqual(@as(isize, 0), c.read(alive[0], &b, 1));
+}
+
+test "on Linux a detached program is in a session of its own, is no child of what started it, and outlives it" {
+    if (!is_linux) {
+        const argv = [_:null]?[*:0]const u8{"true"};
+        try testing.expectError(error.Unsupported, spawnDetached(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env }));
+        return;
+    }
+    // A process in the middle starts the program detached and is killed. The program says its
+    // pid, then sleeps holding the writing end of `alive`: its reading end closes only once the
+    // program itself has ended.
+    var alive: [2]c.fd_t = undefined;
+    var said: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&alive));
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&said));
+    defer _ = c.close(alive[0]);
+    defer _ = c.close(said[0]);
+    const middle = c.fork();
+    try testing.expect(middle >= 0);
+    if (middle == 0) {
+        const argv = [_:null]?[*:0]const u8{ "sh", "-c", "echo $$ >&4; exec sleep 30" };
+        spawnDetached(.{ .path = "/bin/sh", .argv = &argv, .env = &clean_env, .keep = &.{ .{ .from = alive[1], .to = 3 }, .{ .from = said[1], .to = 4 } } }) catch c._exit(1);
+        // The process between the two forks was reaped by the spawn: nothing is left to wait for.
+        var status: c_int = 0;
+        if (c.waitpid(-1, &status, c.W.NOHANG) != -1) c._exit(2);
+        while (true) _ = pause();
+    }
+    _ = c.close(alive[1]);
+    _ = c.close(said[1]);
+    // The pid, as the shell wrote it, up to the end of its line.
+    var text: [16]u8 = undefined;
+    var len: usize = 0;
+    while (len < text.len) {
+        const n = c.read(said[0], text[len..].ptr, 1);
+        try testing.expectEqual(@as(isize, 1), n);
+        if (text[len] == '\n') break;
+        len += 1;
+    }
+    const pid = try std.fmt.parseInt(c.pid_t, text[0..len], 10);
+    // A session that is neither the starter's nor one it leads: no terminal's hangup or
+    // interrupt reaches it, and it can take no terminal of its own.
+    const session = getsid(pid);
+    try testing.expect(session > 0);
+    try testing.expect(session != getsid(0));
+    try testing.expect(session != pid);
+    try testing.expect(getpgid(pid) != getpgrp());
+
+    try testing.expectEqual(@as(c_int, 0), c.kill(middle, .KILL));
+    try testing.expectEqual(Exit{ .signal = 9 }, try wait(middle));
+    // The starter ended, and nothing reached the program: its end of `alive` is still open.
+    var fds = [1]c.pollfd{.{ .fd = alive[0], .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 0), c.poll(&fds, 1, 300));
+    // Ended by the test, it lets go of the pipe.
+    try testing.expectEqual(@as(c_int, 0), c.kill(pid, .KILL));
+    try testing.expectEqual(@as(c_int, 1), c.poll(&fds, 1, 5000));
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), c.read(alive[0], &b, 1));
+}
+
+test "on Linux a detached program that is not there is said not found" {
+    if (!is_linux) return;
+    const argv = [_:null]?[*:0]const u8{"nothing"};
+    try testing.expectError(error.NotFound, spawnDetached(.{ .path = "/nowhere-at-all/nothing", .argv = &argv, .env = &clean_env }));
 }

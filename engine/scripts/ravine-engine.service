@@ -17,25 +17,33 @@
 # An engine that lacks either says which on its standard error and exits:
 # journalctl --user -u ravine-engine shows it.
 #
-# The paths below are where this unit expects Ravine's programs. Change them to where yours are.
+# The paths below are where this unit expects Ravine: its programs in ~/.local/bin, and the
+# runtime vm/stage.sh stages (libkrun.so, gvproxy and the kernel, vmlinux) in
+# ~/.local/share/ravine-vm. Change them to where yours are.
 
 [Unit]
 Description=Ravine engine
 
 [Service]
 Type=exec
-# gvproxy is looked for beside ravine-helper, and libkrun.so beside it, in ../lib, or where the
-# system keeps libraries.
-ExecStart=%h/.local/lib/ravine/bin/ravine-engine \
+# --systemd-scope: each computer's helper runs in a scope of its own, ravine-helper-<id>.scope,
+# which holds the helper and its network stack and nothing else. An engine whose user systemd
+# gives no scope says so and does not start, rather than run helpers that would end with it.
+ExecStart=%h/.local/bin/ravine-engine \
     --driver helper \
-    --helper %h/.local/lib/ravine/bin/ravine-helper \
-    --kernel %h/.local/lib/ravine/share/kernel \
+    --systemd-scope \
+    --helper %h/.local/bin/ravine-helper \
+    --libkrun %h/.local/share/ravine-vm/libkrun.so \
+    --gvproxy %h/.local/share/ravine-vm/gvproxy \
+    --kernel %h/.local/share/ravine-vm/vmlinux \
     --base-disk %h/.local/share/ravine/base/disk.raw
 
-# The engine starts each computer's helper itself, and a helper its network stack. Stopping the
-# service stops them all: SIGTERM to the engine, which stops its computers, then the rest of
-# the service's processes.
-KillMode=mixed
+# Stopping or restarting the service stops no computer. The helpers are outside this unit's
+# control group, and a stop signals the engine alone (KillMode=process), so not even a helper
+# on its way into its scope is ended with it. The engine that starts next takes each helper
+# back by its lock and its control socket. `ravine computers stop <name>` stops one computer;
+# `systemctl --user stop 'ravine-helper-*.scope'` ends them all, as a crash of each would.
+KillMode=process
 TimeoutStopSec=90
 Restart=on-failure
 RestartSec=5

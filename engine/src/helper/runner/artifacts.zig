@@ -218,9 +218,9 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/helper.log",
         .kind = .diagnostic_log,
-        .writer = "launchd, from src/drivers/helper.zig (launchd.plist)",
+        .writer = "launchd (launchd.plist), or systemd-run and the helper in its scope, from src/drivers/helper.zig",
         .consumer = "operator diagnostics",
-        .purpose = "The helper's standard output and error under launchd",
+        .purpose = "The helper's standard output and error as a launchd job or in a systemd scope",
     },
     .{
         .pattern = "computers/<id>/helper.plist",
