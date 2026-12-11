@@ -61,7 +61,7 @@ public protocol RemoteHostTransport: AnyObject, Sendable {
 /// forwarded socket file or open port (`reaching-a-host`).
 public enum RavineSSHNative {
     public typealias Open = @Sendable (SSHEndpoint) throws(RavineError) -> any RavineClientProtocol
-    public static let open: Open? = { endpoint in
+    public static let open: Open? = { (endpoint: SSHEndpoint) throws(RavineError) -> any RavineClientProtocol in
         LiveRavineClient(handle: try RavineClientHandle.openSSH(sshTarget: endpoint.sshTarget, remoteDataDir: endpoint.remoteDataDir))
     }
 }
