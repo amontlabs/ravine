@@ -256,6 +256,9 @@ struct HostsPanel: View {
             }
             .background(palette.e3)
         }
+        // The tracer checks the panels on screen against the one `ShellState` shows.
+        .onAppear { AppKitTracerBridge.shared.notePanelMounted(.hosts, mounted: true) }
+        .onDisappear { AppKitTracerBridge.shared.notePanelMounted(.hosts, mounted: false) }
     }
 
     private func hostRow(_ host: HostEntry) -> some View {
