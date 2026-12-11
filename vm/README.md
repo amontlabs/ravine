@@ -27,8 +27,8 @@ require them).
 Each command takes `--target darwin-arm64` or `--target linux-x86_64`. Without it the target is
 linux-x86_64 on x86_64 Linux and darwin-arm64 on any other machine. The linux-x86_64 runtime is
 staged into `vm/.out/linux-x86_64/`, and its archive is named
-`ravine-vm-runtime-linux-x86_64-<hash>.tar.xz`. No archive of it is published yet: build it on
-x86_64 Linux with `vm/stage.sh --from-source`.
+`ravine-vm-runtime-linux-x86_64-<hash>.tar.xz`. Both targets are published under the same
+`vm-runtime-<hash>` release, or can be built locally with `vm/stage.sh --from-source`.
 
 ## Base Ubuntu image
 
