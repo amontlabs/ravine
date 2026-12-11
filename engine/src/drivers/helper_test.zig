@@ -9,6 +9,7 @@ const io = @import("io");
 const helper_daemon = @import("helper_daemon");
 const storage = @import("storage");
 const signin = @import("signin");
+const recipes = @import("recipes");
 const driver_mod = @import("driver.zig");
 const helper = @import("helper.zig");
 const base_image = @import("base_image.zig");
@@ -2126,6 +2127,155 @@ test "a fork gets its source's SSH key and no pinned host key: it makes its own 
     try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
     var kh_buf: sys.PathBuf = undefined;
     try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 2, "known_hosts")));
+}
+
+/// A recipe's kept disk in the bench's data directory, as a build leaves one, and what makes
+/// claims of it.
+const KeptDisk = struct {
+    key: recipes.store.CacheKey = .{ .arch = .native, .content_hash = @splat('a') },
+
+    const text = "a recipe's kept disk";
+    const base_id = "the base";
+
+    fn publish(k: *const KeptDisk, b: *Bench) !void {
+        var buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try b.tmp.sub(&buf, "recipes"));
+        try sys.mkdirPrivate(try b.tmp.sub(&buf, "recipes/cache"));
+        const entry = try recipes.store.cachePath(&buf, b.tmp.path(), &k.key, "");
+        try sys.mkdirPrivate(entry);
+        try sys.writeFileAtomic(entry, recipes.store.disk_file, text);
+        const meta = try recipes.store.Meta.init(k.key, recipes.Pin.pinned, base_id, text.len);
+        try recipes.store.writeMeta(&sys.real, entry, &meta);
+    }
+
+    fn refuse(_: *anyopaque, _: *const recipes.builder.BuildLaunch) recipes.builder.RunnerError!recipes.builder.BuildChild {
+        return error.RunnerFailed;
+    }
+
+    /// The claim a `ravine` lays before it asks for the setup of `name`.
+    fn claim(k: *const KeptDisk, b: *Bench, name: []const u8) !recipes.claim.Claim {
+        const cfg: recipes.builder.Config = .{
+            .data_dir = b.tmp.path(),
+            .base_disk_path = "",
+            .base_id = base_id,
+            .runner = .{ .ctx = @constCast(k), .spawn_fn = refuse },
+        };
+        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, 1, 0);
+    }
+};
+
+test "a setup of a name a ravine laid a claim under gives the computer the claim's disk and token, the base's SSH key and no pinned host key" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
+    const kept: KeptDisk = .{};
+    try kept.publish(&b);
+    var claim = try kept.claim(&b, "web");
+    defer claim.release(testing.allocator);
+
+    // A computer of another name, set up while the claim waits, is the base's.
+    try b.setUp(6, "main", .limited);
+    var other_buf: sys.PathBuf = undefined;
+    const other = try computerDir(&other_buf, b.tmp.path(), 6);
+    try testing.expect(!claim.placedIn(other));
+    var kh_buf: sys.PathBuf = undefined;
+    try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 6, "known_hosts")));
+
+    try b.setUp(7, "web", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+    // The disk is the recipe's, as large as the claim asked, and the token is the claim's own.
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+    defer testing.allocator.free(disk);
+    try testing.expectEqual(@as(usize, 1024 * 1024), disk.len);
+    try testing.expectEqualStrings(KeptDisk.text, disk[0..KeptDisk.text.len]);
+    try testing.expect(claim.placedIn(dir));
+    // It signs in with the base's key, which the recipe's disk still lets in, and pins no host
+    // key: it makes its own at its first boot, and the helper pins that one.
+    var id_buf: sys.PathBuf = undefined;
+    const id = try readAll(try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519"));
+    defer testing.allocator.free(id);
+    try testing.expectEqualStrings(test_identity, id);
+    try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+    // Its lease is a setup's, with its mode, and nothing of the claim is left to take.
+    const l = try b.leaseOf(7);
+    try testing.expectEqual(@as(u64, 7), l.computer);
+    try testing.expect(!l.run);
+    var claims_buf: sys.PathBuf = undefined;
+    try testing.expect(!exists(try b.tmp.sub(&claims_buf, "recipes/claims/web")));
+    try testing.expect(!exists(try b.tmp.sub(&claims_buf, "recipes/claims/.taken-0000000000000007")));
+
+    // The same setup again, after a restart, is the same request: the disk, the token and the
+    // absence of a pinned key stay, whether or not the maker still waits.
+    const again: core.Effect = .{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("web"), .network_mode = .limited } };
+    try testing.expectEqual(ok, try b.run(again));
+    try testing.expect(claim.placedIn(dir));
+    try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+    const same = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+    defer testing.allocator.free(same);
+    try testing.expectEqualSlices(u8, disk, same);
+}
+
+test "a claim whose maker is gone gives a setup nothing: the computer of that name is the base's" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
+    const kept: KeptDisk = .{};
+    try kept.publish(&b);
+    var claim = try kept.claim(&b, "web");
+    // The maker ends as a process does: its locks are let go, and what it laid stays.
+    claim.s.close(claim.held);
+    claim.turn.release();
+
+    try b.setUp(7, "web", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+    defer testing.allocator.free(disk);
+    var base_buf: sys.PathBuf = undefined;
+    const base = try readAll(try b.tmp.sub(&base_buf, "base.raw"));
+    defer testing.allocator.free(base);
+    try testing.expectEqualSlices(u8, base, disk);
+    var token_buf: sys.PathBuf = undefined;
+    try testing.expect(!exists(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir})));
+    var kh_buf: sys.PathBuf = undefined;
+    try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+    // The dead stamp is where it was, for the next maker to remove.
+    var claims_buf: sys.PathBuf = undefined;
+    try testing.expect(exists(try b.tmp.sub(&claims_buf, "recipes/claims/web/disk.raw")));
+}
+
+test "a setup stopped once it took a claim finishes from it when issued again, and never falls back to the base" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    const kept: KeptDisk = .{};
+    try kept.publish(&b);
+    var claim = try kept.claim(&b, "web");
+    const token = claim.stamped.token;
+    // The engine stopped right after the stamp's folder took the computer's number, and the
+    // maker, which lost its engine, is gone by the time the setup is issued again.
+    var from_buf: sys.PathBuf = undefined;
+    var to_buf: sys.PathBuf = undefined;
+    try sys.rename(try b.tmp.sub(&from_buf, "recipes/claims/web"), try b.tmp.sub(&to_buf, "recipes/claims/.taken-0000000000000007"));
+    claim.release(testing.allocator);
+
+    try b.setUp(7, "web", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+    defer testing.allocator.free(disk);
+    try testing.expectEqualStrings(KeptDisk.text, disk[0..KeptDisk.text.len]);
+    var token_buf: sys.PathBuf = undefined;
+    const held = try readAll(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir}));
+    defer testing.allocator.free(held);
+    try testing.expectEqualStrings(&token, held);
+    try testing.expect(!exists(try b.tmp.sub(&to_buf, "recipes/claims/.taken-0000000000000007")));
 }
 
 test "B12: writeSsh checks user_ssh_config for AliasCollision before overwriting managed entries" {

@@ -169,9 +169,9 @@ pub const registry = [_]Artifact{
     .{
         .pattern = "computers/<id>/fork.token",
         .kind = .internal_state,
-        .writer = "src/drivers/helper.zig, src/helper/runner/managed.zig",
+        .writer = "src/drivers/helper.zig, src/helper/runner/managed.zig, src/recipes/claim.zig (a recipe's stamp, taken by a setup)",
         .consumer = "src/helper/runner/managed.zig (ravine.fork on the kernel line)",
-        .purpose = "The fork's own token, which its kernel line carries",
+        .purpose = "The token of a fork, or of a computer made from a recipe, which its kernel line carries",
     },
     .{
         .pattern = "computers/<id>/authority.seed",
@@ -402,13 +402,17 @@ pub fn orphanCount(items: []const Artifact) usize {
 /// passes over it. An entry ending in `/` is a directory taken whole. On a Linux host it also
 /// keeps the values of secrets there, encrypted, with their key (`io.keychain.File`), and asks
 /// the directory's file system whether it shares blocks with two files it removes
-/// (`storage.io.probeReflink`).
+/// (`storage.io.probeReflink`). The recipes are there too, which `ravine` keeps
+/// (`src/recipes/store.zig`): their registry, the disk kept for each, the claims a setup takes
+/// its disk from (`src/recipes/claim.zig`), and the build computers' own data directory.
 pub const engine_owned = [_][]const u8{
     "LAYOUT",
     "engine/",
     "record/",
     "run/engine.sock",
     "extensions/",
+    "recipes/",
+    "rb/",
     "secrets.vault",
     "secrets.key",
     ".ravine-reflink-probe.src",
@@ -747,7 +751,7 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
     const c = "computers/c-00000000c0ffee01/";
     // A computer missing its folder.
     try std.testing.expectError(error.MissingComputerFolder, verifyDataDir(gpa, dir.path(), id));
-    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", "ssh/config", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src" }) |rel| try plant(dir.path(), rel);
+    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", "ssh/config", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
     // The control socket, a socket indeed.
     var hb: sys.PathBuf = undefined;
     try sys.mkdirPrivate(try sys.pathZ(&hb, "{s}/h", .{dir.path()}));

@@ -47,6 +47,7 @@ const helper_daemon = @import("helper_daemon");
 const storage = @import("storage");
 const ssh = @import("ssh");
 const signin = @import("signin");
+const recipes = @import("recipes");
 const driver_mod = @import("driver.zig");
 const base_image = @import("base_image.zig");
 /// The copy of a file or folder of the Mac into a computer (`files-imported-from-your-mac`).
@@ -1190,6 +1191,12 @@ pub const HelperDriver = struct {
         self.makeDirs(dir) catch return failed;
         var disk_buf: sys.PathBuf = undefined;
         const disk = sys.pathZ(&disk_buf, "{s}/{s}", .{ dir, storage.chain.disk_name }) catch return failed;
+        // A computer whose name a `ravine` laid a claim under is made from a recipe: its disk
+        // and its token are the claim's (`made-from-a-recipe`), and no base is copied.
+        if (!exists(disk)) {
+            _ = recipes.claim.take(&sys.real, self.gpa, self.config.data_dir, e.name.slice(), id, dir) catch return failed;
+        }
+        recipes.claim.settle(&sys.real, self.gpa, self.config.data_dir, id);
         if (!exists(disk)) {
             var base_buf: sys.PathBuf = undefined;
             const base = sys.pathZ(&base_buf, "{s}", .{self.config.base_disk_path}) catch return failed;
@@ -1234,20 +1241,25 @@ pub const HelperDriver = struct {
             },
             error.Damaged => return failed,
         }
-        self.provideSsh(dir, null, id) catch return failed;
+        // A computer with a token of its own makes its own host keys at its first boot, as a
+        // fork does: the base's is not its.
+        var token_buf: sys.PathBuf = undefined;
+        const own_identity = exists(sys.pathZ(&token_buf, "{s}/{s}", .{ dir, recipes.builder.fork_token_file }) catch return failed);
+        self.provideSsh(dir, null, if (own_identity) null else id) catch return failed;
         self.refreshSsh(job);
         return .ok;
     }
 
     /// Gives the computer in `dir` what its managed SSH entry names: `ssh/id_ed25519`, the key
     /// `ssh` signs in with, copied from `from` (a source's folder) or else from beside the base
-    /// disk; and, for a computer set up from the base (`from` null), `ssh/known_hosts` pinning
-    /// the host key `prep-base.sh` saved beside it, as `ravine-<id>`, the entry's HostKeyAlias. A
-    /// fork pins nothing here: it makes its own host keys at its first boot, and the helper pins
-    /// them at the first SSH connection. A file already there is kept, also one another writer
-    /// puts there between the check and the write, and a file missing beside the base, as on a
-    /// disk made for tests, gives nothing.
-    fn provideSsh(self: *const HelperDriver, dir: [:0]const u8, from: ?[:0]const u8, id: u64) error{Failed}!void {
+    /// disk; and, for a computer that boots with the base's own host keys (`pin` its id),
+    /// `ssh/known_hosts` pinning the host key `prep-base.sh` saved beside the base, as
+    /// `ravine-<id>`, the entry's HostKeyAlias. A fork and a computer made from a recipe pin
+    /// nothing here: each makes its own host keys at its first boot, and the helper pins them at
+    /// the first SSH connection. A file already there is kept, also one another writer puts
+    /// there between the check and the write, and a file missing beside the base, as on a disk
+    /// made for tests, gives nothing.
+    fn provideSsh(self: *const HelperDriver, dir: [:0]const u8, from: ?[:0]const u8, pin: ?u64) error{Failed}!void {
         var ssh_buf: sys.PathBuf = undefined;
         const ssh_dir = sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}) catch return error.Failed;
         sys.mkdirPrivate(ssh_dir) catch return error.Failed;
@@ -1263,7 +1275,7 @@ pub const HelperDriver = struct {
                 _ = sys.writeFileNew(ssh_dir, ssh_identity, k) catch return error.Failed;
             }
         }
-        if (from != null) return;
+        const id = pin orelse return;
         if (exists(sys.pathZ(&have_buf, "{s}/known_hosts", .{ssh_dir}) catch return error.Failed)) return;
         const text = try self.readBeside(base_host_key) orelse return;
         defer self.gpa.free(text);
@@ -1937,7 +1949,7 @@ pub const HelperDriver = struct {
                 .failed, .gave_up => return made,
             };
         }
-        self.provideSsh(dst, src, fork) catch return failed;
+        self.provideSsh(dst, src, null) catch return failed;
         if (readLease(dst)) |_| {} else |err| switch (err) {
             error.NotFound => {
                 var l: Lease = .{ .computer = fork, .effect = @backingInt(job.row.id) };
