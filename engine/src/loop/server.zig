@@ -4558,6 +4558,9 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
         c.draining = at % 3 == 0;
         try c.out.appendSlice(gpa, "owed");
     }
+    // The sockets are the kernel's, not the simulated machine's: a peer is the user this test
+    // runs as, whoever the machine says its own user is.
+    e.opts.peer_auth.expected_uid = socket.peerUid(peers[0]) orelse return error.TestUnexpectedResult;
     const newcomer = blk: {
         var fds: [2]sys.Fd = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));

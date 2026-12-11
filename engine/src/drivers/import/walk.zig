@@ -1650,6 +1650,12 @@ test "files imported: the walk sends exactly what a reference filter keeps, over
                 try nodes.append(a, .{ .rel = rel, .kind = .file, .data = data });
             } else if (roll < 17) {
                 const text = link_pool[r.uintLessThan(usize, link_pool.len)];
+                // Linux makes no link to nothing (`symlink(2)` refuses an empty target), so no
+                // tree there holds one: the case goes without it.
+                if (is_linux and text.len == 0) {
+                    try testing.expectError(error.SymlinkFailed, fixture.symlink(text, abs));
+                    continue;
+                }
                 try fixture.symlink(text, abs);
                 try nodes.append(a, .{ .rel = rel, .kind = .link, .data = text });
             } else if (roll < 19) {

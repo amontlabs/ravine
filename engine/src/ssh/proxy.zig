@@ -1040,20 +1040,25 @@ test "the arguments that ask ssh to forward its standard streams are found as ss
     for (no) |args| try testing.expect(!hasStdioForward(args));
 }
 
+/// The entry of a host reached through a jump, as its user writes it for the check to allow it:
+/// every setting the check holds an outer ssh to that ssh does not have by default. An ssh of
+/// Debian or Ubuntu is built with `ForwardX11Trusted yes`, so the entry turns it off too.
+const jumped_host_entry =
+    \\Host localhost
+    \\  StrictHostKeyChecking yes
+    \\  PasswordAuthentication no
+    \\  KbdInteractiveAuthentication no
+    \\  PreferredAuthentications publickey
+    \\  IdentityAgent none
+    \\  GSSAPIDelegateCredentials no
+    \\  EnableEscapeCommandline no
+    \\  ForwardX11Trusted no
+    \\
+;
+
 test "a jump hop, which forwards standard streams, is checked with the ssh that jumped" {
-    const after =
-        \\Host localhost
-        \\  StrictHostKeyChecking yes
-        \\  PasswordAuthentication no
-        \\  KbdInteractiveAuthentication no
-        \\  PreferredAuthentications publickey
-        \\  IdentityAgent none
-        \\  GSSAPIDelegateCredentials no
-        \\  EnableEscapeCommandline no
-        \\
-    ;
     var setup: Setup = undefined;
-    try setup.make(1, after);
+    try setup.make(1, jumped_host_entry);
     defer setup.td.remove();
     const computer = try pair();
     defer sys.close(computer[1]);
@@ -1257,19 +1262,8 @@ const chain_atoms = [_]Atom{
 };
 
 test "model: a connection through jumps is allowed exactly when every ssh of the chain is, and a bare hop never is" {
-    const after =
-        \\Host localhost
-        \\  StrictHostKeyChecking yes
-        \\  PasswordAuthentication no
-        \\  KbdInteractiveAuthentication no
-        \\  PreferredAuthentications publickey
-        \\  IdentityAgent none
-        \\  GSSAPIDelegateCredentials no
-        \\  EnableEscapeCommandline no
-        \\
-    ;
     var setup: Setup = undefined;
-    try setup.make(1, after);
+    try setup.make(1, jumped_host_entry);
     defer setup.td.remove();
     var prng = std.Random.DefaultPrng.init(0xc4a1);
     const random = prng.random();

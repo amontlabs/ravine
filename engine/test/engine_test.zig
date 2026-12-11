@@ -892,15 +892,26 @@ test "a follower holds at most one input's events before it applies them" {
     defer fake.stop();
     const f = try client_mod.Follower.open(gpa, tmp.path(), .{ .retries = 0 });
     defer f.close();
-    const got = f.poll(2000) catch |err| switch (err) {
-        error.ProtocolViolation => {
-            // It kept nothing of the input, and starts again from the whole state.
-            try testing.expectEqual(@as(u64, 0), @backingInt(f.view().seq));
-            try testing.expectEqual(client_mod.Update.resynced, try f.poll(2000));
-            return;
-        },
-        else => return err,
-    };
+    // The flood comes in more than one message, and a poll takes the messages that have come
+    // so far: one that took part of the input applied none of it and says `none`, and the next
+    // takes what follows. At most one poll for each message.
+    const messages = (flood.len + api.events_per_message_max - 1) / api.events_per_message_max;
+    var got: client_mod.Update = .none;
+    for (0..messages) |_| {
+        got = f.poll(2000) catch |err| switch (err) {
+            error.ProtocolViolation => {
+                // It kept nothing of the input, and starts again from the whole state.
+                try testing.expectEqual(@as(u64, 0), @backingInt(f.view().seq));
+                try testing.expectEqual(client_mod.Update.resynced, try f.poll(2000));
+                return;
+            },
+            else => return err,
+        };
+        switch (got) {
+            .none => try testing.expectEqual(@as(u64, 0), @backingInt(f.view().seq)),
+            .events, .resynced => break,
+        }
+    }
     std.debug.print("the follower took {d} events of one input that never ends, and said {s}\n", .{ flood.len, @tagName(got) });
     return error.TestUnexpectedResult;
 }
