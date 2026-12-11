@@ -3,8 +3,8 @@
 //! the engine's environment reaches it, where its disk goes and comes back to, and what is left
 //! when it fails, when the script cannot be put in the computer, and when it is ended.
 //!
-//! Only a Mac starts a helper (`helper_daemon.spawn`): elsewhere a start is refused, and that
-//! is what is checked there. No `ravine-helper` and no guest run here.
+//! A Mac and Linux start a helper (`helper_daemon.spawn`): elsewhere a start is refused, and
+//! that is what is checked there. No `ravine-helper` and no guest run here.
 //!
 //! The script's way into the computer (`SshDeliver`) is held to its command line, word for
 //! word, and run against a shell script started in ssh's place: what it is handed, what of
@@ -24,6 +24,12 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const sys = io.sys;
 const lease = helper_daemon.lease;
+
+/// Whether `helper_daemon.spawn` starts a helper on this system: a Mac and Linux.
+const spawns_helpers = sys.is_darwin or switch (@import("builtin").os.tag) {
+    .linux => true,
+    else => false,
+};
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
@@ -188,9 +194,9 @@ test "a build computer is a helper with a lease limited to the build's hosts, no
     } };
     const launch = setup.launch(&build_hosts);
 
-    if (!sys.is_darwin) {
-        // No helper is started off a Mac: the start is refused, and the disk stays where the
-        // builder removes it.
+    if (!spawns_helpers) {
+        // No helper is started on unsupported platforms: the start is refused, and the disk
+        // stays where the builder removes it.
         try testing.expectError(error.RunnerFailed, runner.runner().spawn(&launch));
         try testing.expect(fixtures.exists(setup.disk()));
         try testing.expectEqual(@as(usize, 0), try setup.folders());
@@ -266,7 +272,7 @@ test "the helper is told where libkrun, gvproxy and the kernel are when the driv
         .deliver = delivered.deliver(),
     } };
     const launch = setup.launch(&build_hosts);
-    if (!sys.is_darwin) {
+    if (!spawns_helpers) {
         try testing.expectError(error.RunnerFailed, runner.runner().spawn(&launch));
         return;
     }
@@ -306,8 +312,8 @@ test "a host a lease does not hold starts no helper" {
 }
 
 test "a helper that fails, cannot be handed the script, or is ended leaves no folder and no disk" {
-    if (!sys.is_darwin) {
-        // Off a Mac no helper starts at all: the first test of this file holds that.
+    if (!spawns_helpers) {
+        // Elsewhere no helper starts at all: the first test of this file holds that.
         var setup = try Setup.init(helper_fails);
         defer setup.deinit();
         var delivered: Delivered = .{ .data_dir = setup.dataDir() };
@@ -805,6 +811,10 @@ test "the runner hands its build computer to the real delivery: the helper is st
         .deliver = d.deliver(),
     } };
     const launch = setup.launch(&build_hosts);
+    if (!spawns_helpers) {
+        try testing.expectError(error.RunnerFailed, runner.runner().spawn(&launch));
+        return;
+    }
     const child = try runner.runner().spawn(&launch);
     defer child.killAndWait();
     try testing.expectEqual(builder.ChildStatus.running, child.poll());
