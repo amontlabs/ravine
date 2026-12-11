@@ -8,6 +8,11 @@ import SwiftUI
 /// Nothing is shown before the engine has it (`app-shows-only-real-states`): the dialog waits
 /// while setup is under way, and with a copy-in through the start and the copy that follow it.
 /// Once done, it closes and opens the new computer, whose screen shows the copy's result.
+///
+/// When recipes are registered, the computer starts blank or from one of them
+/// (`made-from-a-recipe`). A recipe picked shows what it adds, the hosts it allows and the secrets
+/// it needs before anything is made (`recipe-names-its-needs`), and the computer is then made by
+/// the `ravine` command of the app (`RecipeSetupRun`), which checks the recipe first.
 struct NewComputerPanel: View {
     /// The store of the host the window shows.
     let shownStore: RavineStore
@@ -39,9 +44,15 @@ struct NewComputerPanel: View {
     @State private var copyIn = ImportChoice()
     /// The computer a setup with a copy-in made, while its start and its copy run.
     @State private var chainComputer: UInt64?
+    /// The recipes registered on this Mac, read when the dialog opens.
+    @State private var recipes: [RecipeEntry] = []
+    /// What the computer starts from: nil is read as blank.
+    @State private var source: ComputerSource? = .blank
+    @State private var recipeRun = RecipeSetupRun()
     @FocusState private var nameFocused: Bool
 
     @Environment(\.palette) private var palette
+    @Environment(\.recipeService) private var recipeService
 
     private static let width: CGFloat = 400
 
@@ -54,7 +65,31 @@ struct NewComputerPanel: View {
     }
 
     private var busy: Bool {
-        sendingOwn || chainComputer != nil || store.actions[.newComputer(name: trimmedName)] != nil
+        sendingOwn || chainComputer != nil || store.actions[.newComputer(name: trimmedName)] != nil || recipeBusy
+    }
+
+    /// The recipe picked, among those registered.
+    private var pickedRecipe: RecipeEntry? {
+        guard let name = source?.recipeName else { return nil }
+        return recipes.first { $0.name == name }
+    }
+
+    /// The computer a recipe run made, once the host's state shows it.
+    private var recipeMade: UInt64? {
+        guard case .made(let name) = recipeRun.phase else { return nil }
+        return store.projection?.computers.first { $0.name == name }?.id
+    }
+
+    /// A recipe run under way, or done with its computer not shown by the host yet.
+    private var recipeBusy: Bool {
+        if recipeRun.isRunning { return true }
+        if case .made = recipeRun.phase { return recipeMade == nil }
+        return false
+    }
+
+    private var sourceItems: [MachinedMenuPicker<ComputerSource>.Item] {
+        [.init(value: .blank, title: ComputerSource.blankTitle)]
+            + recipes.map { .init(value: .recipe($0.name), title: $0.name, detail: $0.system) }
     }
 
     /// Where the setup's copy-in is, once the setup made its computer.
@@ -96,6 +131,8 @@ struct NewComputerPanel: View {
         .onExitCommand { escape() }
         .onAppear {
             nameFocused = true
+            // Read before the first frame, so the choice is there when the dialog is.
+            recipes = recipeService.catalog.recipes()
             AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true)
         }
         .task {
@@ -118,10 +155,26 @@ struct NewComputerPanel: View {
             // Dropped before its copy ended: nothing is left to open.
             if gone { close() }
         }
-        .onChange(of: name) { if !sendingOwn { mine = nil } }
-        .onChange(of: choice) { if !sendingOwn { mine = nil } }
-        .onChange(of: copyIn) { if !sendingOwn { mine = nil } }
-        .onChange(of: pickedHost) { if !sendingOwn { mine = nil } }
+        .onChange(of: recipeMade) { _, made in
+            guard let made else { return }
+            close()
+            openOnPickedHost(made)
+        }
+        .onChange(of: name) { formChanged() }
+        .onChange(of: choice) { formChanged() }
+        .onChange(of: copyIn) { formChanged() }
+        .onChange(of: pickedHost) { formChanged() }
+        .onChange(of: source) {
+            // A computer made from a recipe takes no copy-in: one chosen before is let go.
+            if pickedRecipe != nil { copyIn = ImportChoice() }
+            formChanged()
+        }
+    }
+
+    /// What an earlier try said is about the form as it was.
+    private func formChanged() {
+        if !sendingOwn { mine = nil }
+        recipeRun.reset()
     }
 
     private var form: some View {
@@ -159,6 +212,20 @@ struct NewComputerPanel: View {
                 .onTapGesture { nameFocused = true }
                 .disabled(sendingOwn)
             }
+            if !recipes.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    SectionHeader("Starts from")
+                    MachinedMenuPicker(
+                        selection: $source, items: sourceItems, placeholder: ComputerSource.blankTitle,
+                        accessibilityTitle: "Starts from"
+                    )
+                    .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerSource)
+                    if let recipe = pickedRecipe {
+                        recipeSummary(recipe)
+                    }
+                }
+                .disabled(busy)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader("Network")
                 SegmentedGhostControl(options: [.closed, .limited, .open], active: choice, title: \.title) { choice = $0 }
@@ -174,24 +241,39 @@ struct NewComputerPanel: View {
                 }
                 .foregroundStyle(palette.ink2)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                SectionHeader(DesignCopy.Imports.copyIn)
-                ImportSourceRow(choice: $copyIn, ids: .newComputer)
-                if copyIn.source != nil {
-                    ImportOptionSwitches(choice: $copyIn, ids: .newComputer)
+            if pickedRecipe == nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    SectionHeader(DesignCopy.Imports.copyIn)
+                    ImportSourceRow(choice: $copyIn, ids: .newComputer)
+                    if copyIn.source != nil {
+                        ImportOptionSwitches(choice: $copyIn, ids: .newComputer)
+                    }
+                    if let copyInProblem {
+                        Text(copyInProblem)
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.carmine)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if let copyInProblem {
-                    Text(copyInProblem)
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.carmine)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                .disabled(busy)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCopyIn)
             }
-            .disabled(busy)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCopyIn)
             if let status = activeBaseImageStatus {
                 baseImageProgressCard(status)
+            } else if recipeBusy {
+                Text(RecipeSetupRun.progressText)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if case .failed(let text) = recipeRun.phase {
+                Text(verbatim: text)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.carmine)
+                    .lineLimit(8)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerRecipeFailure)
             } else if let text = store.sent(mine)?.text {
                 Text(text)
                     .font(.ravine(.small))
@@ -206,6 +288,38 @@ struct NewComputerPanel: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// What the recipe picked adds and needs, a line each, before anything is made from it.
+    private func recipeSummary(_ recipe: RecipeEntry) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(recipe.summary) { row in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(row.title)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                        .frame(width: 104, alignment: .leading)
+                    Text(verbatim: row.text)
+                        .font(.ravineMono(.caption))
+                        .foregroundStyle(row.values.isEmpty ? palette.ink3 : palette.ink)
+                        .lineLimit(3)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.e2, in: RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+                .strokeBorder(palette.line, lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerRecipeSummary)
     }
 
     private func baseImageProgressCard(_ status: BaseImageStatus) -> some View {
@@ -296,6 +410,11 @@ struct NewComputerPanel: View {
         guard !busy, !name.isEmpty, copyInProblem == nil else { return }
         let history = store.projection?.history
         asked = (name, history)
+        if let recipe = pickedRecipe {
+            mine = nil
+            recipeRun.start(computer: name, mode: choice, recipe: recipe.name, host: pickedHost, service: recipeService)
+            return
+        }
         if copyIn.source != nil {
             guard let spec = copyIn.spec else { return }
             mine.record(store.submit(.setUpComputerWithCopyIn(name: name, networkMode: choice, copyIn: spec), history: history))
@@ -392,5 +511,18 @@ private struct BaseImageProgressBar: View {
         .frame(height: 4)
         .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
         .accessibilityHidden(true)
+    }
+}
+
+/// Where the dialog finds the registered recipes and the command that makes a computer from
+/// one: the app's own, unless a test or a preview gives another.
+private struct RecipeServiceKey: EnvironmentKey {
+    static let defaultValue: RecipeService = .bundled()
+}
+
+extension EnvironmentValues {
+    var recipeService: RecipeService {
+        get { self[RecipeServiceKey.self] }
+        set { self[RecipeServiceKey.self] = newValue }
     }
 }

@@ -63,6 +63,9 @@ enum RavineAccessibilityID {
     static let hostSidebar = "ravine.hosts.sidebar"
     static let hostSidebarManage = "ravine.hosts.sidebar.manage"
     static let panelNewComputerHostPicker = "ravine.panel.newComputer.hostPicker"
+    static let panelNewComputerSource = "ravine.panel.newComputer.source"
+    static let panelNewComputerRecipeSummary = "ravine.panel.newComputer.recipeSummary"
+    static let panelNewComputerRecipeFailure = "ravine.panel.newComputer.recipeFailure"
     static let secretsRootDisclosure = "ravine.dock.secrets.rootDisclosure"
     static let panelExtensionsClose = "ravine.panel.extensions.close"
     static let panelExtensionsImport = "ravine.panel.extensions.import"
@@ -101,6 +104,7 @@ enum RavineAccessibilityID {
         panelJumpTo, panelJumpToField,
         panelHosts, panelHostsClose, panelHostsNameField, panelHostsTargetField, panelHostsDataDirField, panelHostsAdd,
         panelHostsRemove, panelHostsGrowStore, hostSidebar, hostSidebarManage, panelNewComputerHostPicker,
+        panelNewComputerSource, panelNewComputerRecipeSummary, panelNewComputerRecipeFailure,
         secretsRootDisclosure,
         boundaryServicePort, boundaryServiceName, boundaryServiceAdd, boundaryServiceConfirm, boundaryServiceGrant,
         boundaryPortsGrantField, previewWindow,
