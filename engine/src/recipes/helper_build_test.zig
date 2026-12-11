@@ -5,10 +5,16 @@
 //!
 //! Only a Mac starts a helper (`helper_daemon.spawn`): elsewhere a start is refused, and that
 //! is what is checked there. No `ravine-helper` and no guest run here.
+//!
+//! The script's way into the computer (`SshDeliver`) is held to its command line, word for
+//! word, and run against a shell script started in ssh's place: what it is handed, what of
+//! this process's environment reaches it, and what is left and said when the computer does not
+//! answer, refuses the script, or the base system's keys are not there.
 
 const std = @import("std");
 const io = @import("io");
 const helper_daemon = @import("helper_daemon");
+const ssh = @import("ssh");
 const helper_build = @import("helper_build.zig");
 const builder = @import("builder.zig");
 const nix = @import("nix.zig");
@@ -366,4 +372,461 @@ test "a helper that fails, cannot be handed the script, or is ended leaves no fo
         try testing.expectEqual(@as(usize, 0), try setup.folders());
         try testing.expect(fixtures.exists(setup.disk()));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The script sent over SSH
+// ---------------------------------------------------------------------------------------------
+
+test "the script is sent by an ssh that reads no settings, asks and forwards nothing, offers one key and holds the computer to one host key" {
+    const session: helper_build.SshSession = .{
+        .ssh_path = "/usr/bin/ssh",
+        .known_hosts = "/Users/me/Library/Application Support/Ravine/rb/computers/c-000000000000002a/ssh/known_hosts",
+        .identity = "/Users/me/Library/Application Support/Ravine/base/id_ed25519",
+        .ravine_bin = "/Applications/Ravine.app/Contents/MacOS/ravine",
+        .build_data_dir = "/Users/me/Library/Application Support/Ravine/rb",
+        .computer = 42,
+    };
+    var args: helper_build.Args = .{};
+    try session.arguments(&args, helper_build.start_command);
+    const want = [_][]const u8{
+        "/usr/bin/ssh",
+        "-F",
+        "/dev/null",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "IdentityAgent=none",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
+        "-o",
+        "UpdateHostKeys=no",
+        "-o",
+        "UserKnownHostsFile=\"/Users/me/Library/Application Support/Ravine/rb/computers/c-000000000000002a/ssh/known_hosts\"",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "ProxyCommand=\"/Applications/Ravine.app/Contents/MacOS/ravine\" proxy-vm 42 --data \"/Users/me/Library/Application Support/Ravine/rb\"",
+        "-i",
+        "/Users/me/Library/Application Support/Ravine/base/id_ed25519",
+        "-l",
+        "ravine",
+        "ravine-42",
+        "sudo -n /bin/sh -c 'umask 077; cat > /run/ravine-recipe-build.sh && systemd-run --quiet --unit=ravine-recipe-build --property=StandardOutput=journal+console --property=StandardError=journal+console /bin/sh /run/ravine-recipe-build.sh'",
+    };
+    try testing.expectEqual(want.len, args.count);
+    for (want, 0..) |word, i| try testing.expectEqualStrings(word, args.get(i));
+    // The list ssh is started with ends where the words do.
+    try testing.expectEqual(@as(?[*:0]const u8, null), args.ptrs[args.count]);
+
+    // The same session asks whether the computer answers with another last word, and no other.
+    var probe: helper_build.Args = .{};
+    try session.arguments(&probe, helper_build.probe_command);
+    try testing.expectEqual(want.len, probe.count);
+    for (want[0 .. want.len - 1], 0..) |word, i| try testing.expectEqualStrings(word, probe.get(i));
+    try testing.expectEqualStrings("true", probe.get(want.len - 1));
+}
+
+test "a path that ssh or a shell would read as more than itself gives no command line" {
+    const good: helper_build.SshSession = .{
+        .ssh_path = "/usr/bin/ssh",
+        .known_hosts = "/data/rb/computers/c-0000000000000001/ssh/known_hosts",
+        .identity = "/data/base/id_ed25519",
+        .ravine_bin = "/usr/local/bin/ravine",
+        .build_data_dir = "/data/rb",
+        .computer = 1,
+    };
+    var args: helper_build.Args = .{};
+    try good.arguments(&args, helper_build.probe_command);
+    for ([_][]const u8{
+        // What ssh puts something else in the place of.
+        "/data/%h",
+        "/data/~root",
+        // What ends the quotes, or a shell reads between them.
+        "/data/a\" -o ProxyCommand=\"evil",
+        "/data/$(id)",
+        "/data/`id`",
+        "/data/a\\b",
+        "/data/a\nb",
+        // Not a place of its own.
+        "data/rb",
+        "/data/../etc",
+        "",
+    }) |bad| {
+        inline for (.{ "ssh_path", "known_hosts", "identity", "ravine_bin", "build_data_dir" }) |field| {
+            var session = good;
+            @field(session, field) = bad;
+            try testing.expectError(error.StartFailed, session.arguments(&args, helper_build.probe_command));
+        }
+    }
+}
+
+/// What stands in for ssh: it counts its runs, keeps each one's words and environment, and
+/// answers the question whether the computer is there as `probe` says and the script as
+/// `script` says, the script kept as it came on its standard input.
+const FakeSsh = struct {
+    /// The shell that answers `true`: `$n` is the number of this run, from 1.
+    probe: []const u8 = "exit 0",
+    /// The shell that answers the script, once it is kept.
+    script: []const u8 = "echo 'the unit is started'; exit 0",
+};
+
+const Sent = struct {
+    tmp: fixtures.TmpDir,
+    ssh_buf: sys.PathBuf = undefined,
+    ssh_len: usize = 0,
+    base_buf: sys.PathBuf = undefined,
+    base_len: usize = 0,
+    data_buf: sys.PathBuf = undefined,
+    data_len: usize = 0,
+    log_buf: sys.PathBuf = undefined,
+    log_len: usize = 0,
+    hash: [nix.hash_hex_len]u8 = fixtures.sha_a.*,
+
+    const computer: u64 = 0x2a;
+    const script = "#!/bin/sh\necho the build script\n";
+    /// The base system's host key, as `prep-base.sh` saves it beside the disk.
+    const host_key: ssh.hostkey.Key = ssh.hostkey.key_prefix.* ++ @as([32]u8, @splat(0x42));
+
+    fn init(fake: FakeSsh) !Sent {
+        var s: Sent = .{ .tmp = try fixtures.TmpDir.init() };
+        errdefer s.tmp.deinit();
+        const root = s.tmp.path();
+        var body_buf: [2048]u8 = undefined;
+        const body = try std.fmt.bufPrint(&body_buf,
+            \\#!/bin/sh
+            \\dir='{s}'
+            \\n=$(cat "$dir/runs" 2>/dev/null || echo 0)
+            \\n=$((n + 1))
+            \\echo "$n" > "$dir/runs"
+            \\for word in "$@"; do printf '%s\n' "$word"; done > "$dir/words.$n"
+            \\env > "$dir/env.$n"
+            \\for last in "$@"; do :; done
+            \\if [ "$last" = true ]; then
+            \\  {s}
+            \\fi
+            \\cat > "$dir/script.$n"
+            \\{s}
+            \\
+        , .{ root, fake.probe, fake.script });
+        const ssh_path = try sys.pathZ(&s.ssh_buf, "{s}/ssh", .{root});
+        s.ssh_len = ssh_path.len;
+        try fixtures.writeFile(ssh_path, body);
+        try sys.chmod(ssh_path, 0o700);
+
+        const base_dir = try sys.pathZ(&s.base_buf, "{s}/base", .{root});
+        s.base_len = base_dir.len;
+        try sys.mkdirPrivate(base_dir);
+        try sys.writeFileAtomic(base_dir, helper_build.identity_file, "the base system's login key\n");
+        var pub_buf: [ssh.hostkey.pubkey_line_max_len]u8 = undefined;
+        try sys.writeFileAtomic(base_dir, helper_build.host_key_file, ssh.hostkey.publicKeyLine(&pub_buf, &host_key).?);
+
+        // The build computer's folder, as the runner makes it before the script is sent.
+        const data_dir = try sys.pathZ(&s.data_buf, "{s}/rb", .{root});
+        s.data_len = data_dir.len;
+        try sys.mkdirPrivate(data_dir);
+        var buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/computers", .{data_dir}));
+        var name_buf: [18]u8 = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/computers/{s}", .{ data_dir, lease.folderName(&name_buf, computer) }));
+        s.log_len = (try sys.pathZ(&s.log_buf, "{s}/build.log", .{root})).len;
+        return s;
+    }
+
+    fn deinit(s: *Sent) void {
+        s.tmp.deinit();
+    }
+
+    fn base(s: *const Sent) [:0]const u8 {
+        return s.base_buf[0..s.base_len :0];
+    }
+    fn data(s: *const Sent) [:0]const u8 {
+        return s.data_buf[0..s.data_len :0];
+    }
+    fn log(s: *const Sent) [:0]const u8 {
+        return s.log_buf[0..s.log_len :0];
+    }
+
+    fn sender(s: *const Sent) helper_build.SshDeliver {
+        return .{
+            .build_data_dir = s.data(),
+            .base_dir = s.base(),
+            .ravine_bin = "/usr/local/bin/ravine",
+            .ssh_path = s.ssh_buf[0..s.ssh_len :0],
+            .boot_wait_ms = 10_000,
+            .session_timeout_ms = 10_000,
+            .poll_ms = 5,
+        };
+    }
+
+    fn launch(s: *const Sent) builder.BuildLaunch {
+        return .{
+            .disk_path = s.log(),
+            .script = script,
+            .script_path = s.log(),
+            .allow_hosts = &build_hosts,
+            .arch = .arm64,
+            .content_hash = &s.hash,
+            .cpus = 2,
+            .mem_mib = 2048,
+            .log_path = s.log(),
+        };
+    }
+
+    fn send(s: *const Sent, d: *helper_build.SshDeliver) error{DeliverFailed}!void {
+        const l = s.launch();
+        return d.deliver().start(computer, &l);
+    }
+
+    /// The file `name` of the folder the stand-in writes in; null when it is not there.
+    fn read(s: *const Sent, comptime fmt: []const u8, args: anytype) !?[]u8 {
+        var name_buf: [64]u8 = undefined;
+        var buf: sys.PathBuf = undefined;
+        const path = try sys.pathZ(&buf, "{s}/{s}", .{ s.tmp.path(), try std.fmt.bufPrint(&name_buf, fmt, args) });
+        if (!fixtures.exists(path)) return null;
+        return try fixtures.readFile(path);
+    }
+
+    /// How many times ssh was run.
+    fn runs(s: *const Sent) !u32 {
+        const text = try s.read("runs", .{}) orelse return 0;
+        defer gpa.free(text);
+        return std.fmt.parseInt(u32, std.mem.trim(u8, text, " \n"), 10);
+    }
+
+    fn logHolds(s: *const Sent, needle: []const u8) !void {
+        const text = try fixtures.readFile(s.log());
+        defer gpa.free(text);
+        if (std.mem.indexOf(u8, text, needle) == null) {
+            std.debug.print("the build's log does not hold {s}:\n{s}\n", .{ needle, text });
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+test "the script reaches a computer that answers after a while, whole, with the base system's host key pinned and none of this process's environment" {
+    // The computer's SSH server is not up for the first two tries.
+    var sent = try Sent.init(.{ .probe = "[ \"$n\" -ge 3 ] && exit 0; echo 'kex_exchange_identification: Connection closed' >&2; exit 255" });
+    defer sent.deinit();
+    try testing.expectEqual(@as(c_int, 0), setenv("RAVINE_RECIPES_TEST_SECRET", "hunter2-not-for-a-build", 1));
+    try testing.expectEqual(@as(c_int, 0), setenv("SSH_AUTH_SOCK", "/tmp/an-agent-not-for-a-build", 1));
+
+    var d = sent.sender();
+    try sent.send(&d);
+
+    // Three tries to reach it, then the one session that starts the script.
+    try testing.expectEqual(@as(u32, 4), try sent.runs());
+    const script = (try sent.read("script.4", .{})).?;
+    defer gpa.free(script);
+    try testing.expectEqualStrings(Sent.script, script);
+    for (1..4) |n| try testing.expectEqual(@as(?[]u8, null), try sent.read("script.{d}", .{n}));
+
+    // Every run is the session of the test above: its last word says which.
+    var name_buf: [18]u8 = undefined;
+    var known_buf: sys.PathBuf = undefined;
+    const known_hosts = try sys.pathZ(&known_buf, "{s}/computers/{s}/ssh/known_hosts", .{ sent.data(), lease.folderName(&name_buf, Sent.computer) });
+    var real_buf: sys.PathBuf = undefined;
+    const real_base = try sys.realpath(sent.base(), &real_buf);
+    var identity_buf: sys.PathBuf = undefined;
+    const session: helper_build.SshSession = .{
+        .ssh_path = d.ssh_path,
+        .known_hosts = known_hosts,
+        .identity = try sys.pathZ(&identity_buf, "{s}/{s}", .{ real_base, helper_build.identity_file }),
+        .ravine_bin = d.ravine_bin,
+        .build_data_dir = d.build_data_dir,
+        .computer = Sent.computer,
+    };
+    for ([_]struct { n: u32, command: []const u8 }{
+        .{ .n = 1, .command = helper_build.probe_command },
+        .{ .n = 3, .command = helper_build.probe_command },
+        .{ .n = 4, .command = helper_build.start_command },
+    }) |run| {
+        var args: helper_build.Args = .{};
+        try session.arguments(&args, run.command);
+        const words = (try sent.read("words.{d}", .{run.n})).?;
+        defer gpa.free(words);
+        var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, words, "\n"), '\n');
+        // The stand-in is not told its own name.
+        for (1..args.count) |i| try testing.expectEqualStrings(args.get(i), it.next().?);
+        try testing.expectEqual(@as(?[]const u8, null), it.next());
+    }
+
+    // The one host key ssh takes for this computer is the base system's.
+    const pinned = try fixtures.readFile(known_hosts);
+    defer gpa.free(pinned);
+    var line_buf: [ssh.hostkey.line_max_len]u8 = undefined;
+    try testing.expectEqualStrings(ssh.hostkey.knownHostsLine(&line_buf, Sent.computer, &Sent.host_key).?, pinned);
+
+    // Nothing this process was given is in ssh's environment: no agent, no secret.
+    const env = (try sent.read("env.4", .{})).?;
+    defer gpa.free(env);
+    for ([_][]const u8{ "RAVINE_RECIPES_TEST_SECRET", "hunter2", "SSH_AUTH_SOCK", "HOME=", "USER=" }) |refused| {
+        if (std.mem.indexOf(u8, env, refused) != null) {
+            std.debug.print("ssh's environment holds {s}:\n{s}\n", .{ refused, env });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(std.mem.indexOf(u8, env, "PATH=/usr/bin:/bin:/usr/sbin:/sbin\n") != null);
+
+    // What the session that started the script printed is in the build's log; the tries that
+    // found no computer yet left nothing there.
+    const log = try fixtures.readFile(sent.log());
+    defer gpa.free(log);
+    try testing.expectEqualStrings("the unit is started\n", log);
+}
+
+test "a computer that refuses the script fails the delivery, and the build's log says what it said" {
+    var sent = try Sent.init(.{ .script = "echo 'sudo: a password is required' >&2; exit 1" });
+    defer sent.deinit();
+    var d = sent.sender();
+    try testing.expectError(error.DeliverFailed, sent.send(&d));
+    try testing.expectEqual(@as(u32, 2), try sent.runs());
+    try sent.logHolds("sudo: a password is required\n");
+    try sent.logHolds(builder.failed_at ++ "deliver (the build script could not be started in the build computer)\n");
+}
+
+test "a computer that never answers is given up after its time, the script never sent" {
+    var sent = try Sent.init(.{ .probe = "echo 'Connection timed out during banner exchange' >&2; exit 255" });
+    defer sent.deinit();
+    var d = sent.sender();
+    d.boot_wait_ms = 150;
+    try testing.expectError(error.DeliverFailed, sent.send(&d));
+    const runs = try sent.runs();
+    try testing.expect(runs >= 2);
+    for (1..runs + 1) |n| try testing.expectEqual(@as(?[]u8, null), try sent.read("script.{d}", .{n}));
+    // The last try's own words are kept, once, with the stage the build failed at.
+    const log = try fixtures.readFile(sent.log());
+    defer gpa.free(log);
+    try testing.expectEqualStrings("Connection timed out during banner exchange\n" ++ builder.failed_at ++ "deliver (the build computer did not answer on SSH within 0 s)\n", log);
+}
+
+test "an ssh that hangs is ended at its time: neither a try nor the script's session outlasts it" {
+    // The try to reach the computer hangs.
+    {
+        var sent = try Sent.init(.{ .probe = "exec sleep 600" });
+        defer sent.deinit();
+        var d = sent.sender();
+        d.session_timeout_ms = 100;
+        d.boot_wait_ms = 150;
+        const begun = try sys.tryAwakeNs();
+        try testing.expectError(error.DeliverFailed, sent.send(&d));
+        try testing.expect(try sys.tryAwakeNs() - begun < 20 * std.time.ns_per_s);
+        try sent.logHolds("did not answer on SSH");
+    }
+    // The session that takes the script hangs once it has it.
+    {
+        var sent = try Sent.init(.{ .script = "exec sleep 600" });
+        defer sent.deinit();
+        var d = sent.sender();
+        d.session_timeout_ms = 100;
+        const begun = try sys.tryAwakeNs();
+        try testing.expectError(error.DeliverFailed, sent.send(&d));
+        try testing.expect(try sys.tryAwakeNs() - begun < 20 * std.time.ns_per_s);
+        try sent.logHolds("could not be started");
+    }
+}
+
+test "without the base system's keys beside its disk, with a host key that is not one, or on a path ssh would read as more, no ssh is run" {
+    // No host key to hold the computer to.
+    {
+        var sent = try Sent.init(.{});
+        defer sent.deinit();
+        var buf: sys.PathBuf = undefined;
+        try sys.unlink(try sys.pathZ(&buf, "{s}/{s}", .{ sent.base(), helper_build.host_key_file }));
+        var d = sent.sender();
+        try testing.expectError(error.DeliverFailed, sent.send(&d));
+        try testing.expectEqual(@as(u32, 0), try sent.runs());
+        try sent.logHolds(builder.failed_at ++ "deliver (the base system's host key is not beside its disk, or is not one ssh-ed25519 key)\n");
+    }
+    // A host key file that would pin two hosts, or none.
+    for ([_][]const u8{ "ssh-rsa AAAAB3NzaC1yc2E=\n", "ssh-ed25519 AAAA\nevil ssh-ed25519 AAAA\n", "" }) |text| {
+        var sent = try Sent.init(.{});
+        defer sent.deinit();
+        try sys.writeFileAtomic(sent.base(), helper_build.host_key_file, text);
+        var d = sent.sender();
+        try testing.expectError(error.DeliverFailed, sent.send(&d));
+        try testing.expectEqual(@as(u32, 0), try sent.runs());
+    }
+    // No key to sign in with.
+    {
+        var sent = try Sent.init(.{});
+        defer sent.deinit();
+        var buf: sys.PathBuf = undefined;
+        try sys.unlink(try sys.pathZ(&buf, "{s}/{s}", .{ sent.base(), helper_build.identity_file }));
+        var d = sent.sender();
+        try testing.expectError(error.DeliverFailed, sent.send(&d));
+        try testing.expectEqual(@as(u32, 0), try sent.runs());
+        try sent.logHolds(builder.failed_at ++ "deliver (the base system's login key is not beside its disk)\n");
+    }
+    // A `ravine` whose path would end the quotes of the ProxyCommand.
+    {
+        var sent = try Sent.init(.{});
+        defer sent.deinit();
+        var d = sent.sender();
+        d.ravine_bin = "/usr/local/bin/ravine\" -o ProxyCommand=\"/bin/sh";
+        try testing.expectError(error.DeliverFailed, sent.send(&d));
+        try testing.expectEqual(@as(u32, 0), try sent.runs());
+        try sent.logHolds(builder.failed_at ++ "deliver (a path of this build is not one ssh takes between quotes)\n");
+    }
+}
+
+test "a build called off sends nothing more" {
+    var sent = try Sent.init(.{ .probe = "exit 255" });
+    defer sent.deinit();
+    var stopping: std.atomic.Value(bool) = .init(true);
+    var d = sent.sender();
+    d.stopping = &stopping;
+    try testing.expectError(error.DeliverFailed, sent.send(&d));
+    try testing.expectEqual(@as(u32, 0), try sent.runs());
+    try sent.logHolds(builder.failed_at ++ "deliver (the build was called off)\n");
+}
+
+test "the runner hands its build computer to the real delivery: the helper is started, then the script sent to that computer" {
+    var setup = try Setup.init(helper_hangs);
+    defer setup.deinit();
+    var sent = try Sent.init(.{});
+    defer sent.deinit();
+    var d = sent.sender();
+    d.build_data_dir = setup.dataDir();
+    var runner: helper_build.HelperBuildRunner = .{ .cfg = .{
+        .build_data_dir = setup.dataDir(),
+        .helper_bin = setup.helper(),
+        .deliver = d.deliver(),
+    } };
+    const launch = setup.launch(&build_hosts);
+    const child = try runner.runner().spawn(&launch);
+    defer child.killAndWait();
+    try testing.expectEqual(builder.ChildStatus.running, child.poll());
+
+    // One try found the computer, and one session took the script, for the computer the
+    // runner made: its folder holds the pinned host key.
+    try testing.expectEqual(@as(u32, 2), try sent.runs());
+    const script = (try sent.read("script.2", .{})).?;
+    defer gpa.free(script);
+    try testing.expectEqualStrings(launch.script, script);
+    var buf: sys.PathBuf = undefined;
+    const names = try sys.listDir(gpa, try sys.pathZ(&buf, "{s}/computers", .{setup.dataDir()}));
+    defer sys.freeNames(gpa, names);
+    try testing.expectEqual(@as(usize, 1), names.len);
+    try testing.expect(fixtures.exists(try sys.pathZ(&buf, "{s}/computers/{s}/ssh/known_hosts", .{ setup.dataDir(), names[0] })));
+    const words = (try sent.read("words.2", .{})).?;
+    defer gpa.free(words);
+    var alias_buf: [32]u8 = undefined;
+    const alias = try std.fmt.bufPrint(&alias_buf, "\nravine-{d}\n", .{try std.fmt.parseInt(u64, names[0][2..], 16)});
+    try testing.expect(std.mem.indexOf(u8, words, alias) != null);
+
+    // Ended, the build keeps nothing: the folder goes, the pinned key with it.
+    child.killAndWait();
+    try testing.expectEqual(@as(usize, 0), try setup.folders());
 }

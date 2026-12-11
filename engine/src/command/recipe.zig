@@ -402,14 +402,20 @@ fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Pl
     var real_buf: sys.PathBuf = undefined;
     const absolute = sys.realpath(data_path, &real_buf) catch return .{ .recipe = .recipe_io_failed };
     const build_data = try std.fmt.allocPrint(arena, "{s}/rb", .{absolute});
-    var delivery: Delivery = .{ .gpa = arena, .build_data = build_data, .base = base, .ravine = exe, .stopping = world.stop };
+    var delivery: helper_build.SshDeliver = .{
+        .build_data_dir = build_data,
+        .base_dir = std.fs.path.dirname(base) orelse ".",
+        .ravine_bin = exe,
+        .ssh_path = calls.optionsFor(world, false).ssh_path,
+        .stopping = world.stop,
+    };
     var helper: helper_build.HelperBuildRunner = .{ .cfg = .{
         .build_data_dir = build_data,
         .helper_bin = paths.helper orelse world.env.get("RAVINE_HELPER_BIN") orelse try std.fmt.allocPrint(arena, "{s}/ravine-helper", .{bin_dir}),
         .kernel_path = paths.kernel orelse world.env.get("RAVINE_KERNEL") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Resources/Image" else "vmlinux", if (world.darwin) "Image" else "vmlinux"),
         .libkrun_path = paths.libkrun orelse world.env.get("RAVINE_LIBKRUN") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Frameworks/libkrun.dylib" else "libkrun.so", if (world.darwin) "libkrun.dylib" else "libkrun.so"),
         .gvproxy_path = paths.gvproxy orelse world.env.get("RAVINE_GVPROXY") orelse try runtimeAsset(arena, data, bin_dir, "gvproxy", "gvproxy"),
-        .deliver = .{ .ctx = &delivery, .start_fn = Delivery.start },
+        .deliver = delivery.deliver(),
     } };
     const cfg: builder.Config = .{
         .data_dir = data,
@@ -456,102 +462,6 @@ fn runtimeAsset(gpa: std.mem.Allocator, data: []const u8, bin: []const u8, bundl
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
     }
     return std.fmt.allocPrint(gpa, "{s}/base/{s}", .{ data, name });
-}
-
-/// Sends the generated script to the prepared guest over the helper's authenticated SSH relay.
-/// The base's host key pins this connection, and the base's login key stays on this host.
-const Delivery = struct {
-    gpa: std.mem.Allocator,
-    build_data: []const u8,
-    base: []const u8,
-    ravine: []const u8,
-    stopping: ?*const std.atomic.Value(bool),
-
-    const upload_command = "sudo -n /bin/sh -c 'umask 077; cat > /run/ravine-recipe-build.sh && " ++
-        "systemd-run --quiet --unit=ravine-recipe-build --property=StandardOutput=journal+console " ++
-        "--property=StandardError=journal+console /bin/sh /run/ravine-recipe-build.sh'";
-
-    fn start(ctx: *anyopaque, computer: u64, launch: *const builder.BuildLaunch) error{DeliverFailed}!void {
-        const d: *Delivery = @ptrCast(@alignCast(ctx));
-        const base_dir = std.fs.path.dirname(d.base) orelse ".";
-        var base_buf: sys.PathBuf = undefined;
-        const beside = sys.pathZ(&base_buf, "{s}", .{base_dir}) catch return error.DeliverFailed;
-        var real_buf: sys.PathBuf = undefined;
-        const absolute = sys.realpath(beside, &real_buf) catch return error.DeliverFailed;
-        if (!ssh.names.validPath(d.ravine) or !ssh.names.validPath(d.build_data) or !ssh.names.validPath(absolute)) return error.DeliverFailed;
-        var identity_buf: sys.PathBuf = undefined;
-        const identity = sys.pathZ(&identity_buf, "{s}/id_ed25519", .{absolute}) catch return error.DeliverFailed;
-        var host_key_buf: sys.PathBuf = undefined;
-        const host_key = sys.pathZ(&host_key_buf, "{s}/ssh_host_ed25519_key.pub", .{absolute}) catch return error.DeliverFailed;
-        const public_key = sys.readFileAlloc(d.gpa, host_key, 4096) catch return error.DeliverFailed;
-        defer d.gpa.free(public_key);
-        const pin = baseHostPin(computer, public_key, d.gpa) catch return error.DeliverFailed;
-        defer d.gpa.free(pin);
-
-        var ssh_dir_buf: sys.PathBuf = undefined;
-        const ssh_dir = sys.pathZ(&ssh_dir_buf, "{s}/computers/c-{x:0>16}/ssh", .{ d.build_data, computer }) catch return error.DeliverFailed;
-        sys.mkdirPrivate(ssh_dir) catch return error.DeliverFailed;
-        sys.writeFileAtomic(ssh_dir, "known_hosts", pin) catch return error.DeliverFailed;
-        const known_hosts = std.fmt.allocPrintSentinel(d.gpa, "UserKnownHostsFile=\"{s}/known_hosts\"", .{ssh_dir}, 0) catch return error.DeliverFailed;
-        const proxy = std.fmt.allocPrintSentinel(d.gpa, "ProxyCommand=\"{s}\" proxy-vm {d} --data \"{s}\"", .{ d.ravine, computer, d.build_data }, 0) catch return error.DeliverFailed;
-        const alias = std.fmt.allocPrintSentinel(d.gpa, "ravine-{d}", .{computer}, 0) catch return error.DeliverFailed;
-
-        var argv = [_:null]?[*:0]const u8{
-            remote.ssh_default, "-F",                        "/dev/null", "-T",
-            "-o",               "BatchMode=yes",             "-o",        "IdentitiesOnly=yes",
-            "-o",               "StrictHostKeyChecking=yes", "-o",        "GlobalKnownHostsFile=/dev/null",
-            "-o",               "ClearAllForwardings=yes",   "-o",        "ForwardAgent=no",
-            "-o",               "ConnectTimeout=5",          "-o",        "LogLevel=QUIET",
-            "-o",               known_hosts,                 "-o",        proxy,
-            "-i",               identity,                    "-l",        "ravine",
-            alias,              "true",
-        };
-        const begun = sys.tryAwakeNs() catch return error.DeliverFailed;
-        while (!guestCommand(&argv, "")) {
-            if (d.stopping) |stopping| if (stopping.load(.acquire)) return error.DeliverFailed;
-            const now = sys.tryAwakeNs() catch return error.DeliverFailed;
-            if (now - begun >= 90 * std.time.ns_per_s) return error.DeliverFailed;
-            sys.sleepMs(250);
-        }
-        argv[argv.len - 1] = upload_command;
-        if (!guestCommand(&argv, launch.script)) return error.DeliverFailed;
-    }
-};
-
-fn baseHostPin(computer: u64, public_key: []const u8, gpa: std.mem.Allocator) error{ BadBaseHostKey, OutOfMemory }![]u8 {
-    var words = std.mem.tokenizeAny(u8, public_key, " \t\r\n");
-    const kind = words.next() orelse return error.BadBaseHostKey;
-    if (!std.mem.eql(u8, kind, "ssh-ed25519")) return error.BadBaseHostKey;
-    const blob = words.next() orelse return error.BadBaseHostKey;
-    var key: ssh.hostkey.Key = undefined;
-    const decoder = std.base64.standard.Decoder;
-    const size = decoder.calcSizeForSlice(blob) catch return error.BadBaseHostKey;
-    if (size != key.len) return error.BadBaseHostKey;
-    decoder.decode(&key, blob) catch return error.BadBaseHostKey;
-    if (!std.mem.startsWith(u8, &key, ssh.hostkey.key_prefix)) return error.BadBaseHostKey;
-    var line: [ssh.hostkey.line_max_len]u8 = undefined;
-    return gpa.dupe(u8, ssh.hostkey.knownHostsLine(&line, computer, &key) orelse return error.BadBaseHostKey);
-}
-
-fn guestCommand(argv: [*:null]const ?[*:0]const u8, input: []const u8) bool {
-    const child = remote.run(remote.ssh_default, argv) catch return false;
-    var reaped = false;
-    defer if (!reaped) {
-        sys.close(child.fd);
-        remote.reap(child.pid);
-    };
-    socket.setTimeouts(child.fd, 10_000);
-    socket.sendAll(child.fd, input) catch return false;
-    if (c.shutdown(child.fd, c.SHUT.WR) != 0) return false;
-    var buf: [512]u8 = undefined;
-    while ((sys.readSome(child.fd, &buf) catch return false) != 0) {}
-    sys.close(child.fd);
-    const ended = remote.wait(child.pid);
-    reaped = true;
-    return switch (ended) {
-        .exited => |code| code == 0,
-        .signalled, .gone => false,
-    };
 }
 
 fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: []const u8, disk_mib: ?u64) Error!?Failure {

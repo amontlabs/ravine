@@ -57,6 +57,25 @@ pub fn knownHostsLine(out: []u8, computer: u64, key: *const Key) ?[]const u8 {
     return std.fmt.bufPrint(out, "ravine-{d} ssh-ed25519 {s}\n", .{ computer, enc }) catch null;
 }
 
+/// The line of `known_hosts` that pins the host key `text` (an OpenSSH `.pub`: `ssh-ed25519`,
+/// the key's blob in base64 and maybe a comment, on one line) for `ravine-<computer>`; null when
+/// `text` is not one such line or its blob is not one `ssh-ed25519` key.
+pub fn knownHostsLineOfPublicKey(out: []u8, computer: u64, text: []const u8) ?[]const u8 {
+    const line = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
+    for (line) |ch| if (ch < 0x20 or ch > 0x7e) return null;
+    var parts = std.mem.splitScalar(u8, line, ' ');
+    const kind = parts.next() orelse return null;
+    const blob = parts.next() orelse return null;
+    if (!std.mem.eql(u8, kind, "ssh-ed25519")) return null;
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(blob) catch return null;
+    if (n != key_len) return null;
+    var key: Key = undefined;
+    dec.decode(&key, blob) catch return null;
+    if (!std.mem.eql(u8, key[0..key_prefix.len], key_prefix)) return null;
+    return std.fmt.bufPrint(out, "ravine-{d} ssh-ed25519 {s}\n", .{ computer, blob }) catch null;
+}
+
 /// `ssh-ed25519 <base64 of key>\n` (matching OpenSSH `ssh_host_ed25519_key.pub`); null if short.
 pub fn publicKeyLine(out: []u8, key: *const Key) ?[]const u8 {
     var b64: [b64_len]u8 = undefined;
@@ -257,4 +276,28 @@ test "publicKeyLine and knownHostsLine format an ssh-ed25519 blob cleanly" {
     const kh_line = knownHostsLine(&kh_buf, 7, &sample).?;
     try testing.expect(std.mem.startsWith(u8, kh_line, "ravine-7 ssh-ed25519 "));
     try testing.expectEqualStrings(pub_line, kh_line["ravine-7 ".len..]);
+}
+
+test "a public key file pins its one ssh-ed25519 key, comment or not, and nothing else is pinned" {
+    const sample: Key = key_prefix.* ++ @as([32]u8, @splat(0x42));
+    var pub_buf: [pubkey_line_max_len]u8 = undefined;
+    const pub_line = publicKeyLine(&pub_buf, &sample).?;
+    var want_buf: [line_max_len]u8 = undefined;
+    const want = knownHostsLine(&want_buf, 9, &sample).?;
+
+    var out: [line_max_len + 64]u8 = undefined;
+    try testing.expectEqualStrings(want, knownHostsLineOfPublicKey(&out, 9, pub_line).?);
+    var commented_buf: [pubkey_line_max_len + 16]u8 = undefined;
+    const commented = try std.fmt.bufPrint(&commented_buf, "{s} root@base\n", .{pub_line[0 .. pub_line.len - 1]});
+    try testing.expectEqualStrings(want, knownHostsLineOfPublicKey(&out, 9, commented).?);
+
+    for ([_][]const u8{
+        "",
+        "ssh-ed25519",
+        "ssh-rsa AAAAB3NzaC1yc2E=\n",
+        "ssh-ed25519 not-base64!\n",
+        "ssh-ed25519 AAAA\n",
+        // Two lines would pin a second host.
+        "ssh-ed25519 AAAA\nother ssh-ed25519 AAAA\n",
+    }) |text| try testing.expectEqual(@as(?[]const u8, null), knownHostsLineOfPublicKey(&out, 9, text));
 }

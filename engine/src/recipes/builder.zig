@@ -372,8 +372,9 @@ fn holdsFile(gpa: std.mem.Allocator, fd: sys.Fd, path: []const u8, report: *Repo
 // Building
 // ---------------------------------------------------------------------------------------------
 
-/// What the build script prints when a stage fails (`nix.writeBuildScript`).
-const failed_at = "ravine-recipe: failed at stage ";
+/// What the build script prints when a stage fails (`nix.writeBuildScript`), and what puts
+/// the script in the computer when it cannot (`helper_build.SshDeliver`).
+pub const failed_at = "ravine-recipe: failed at stage ";
 
 /// Reads the end of the build's log into `report`, and the stage its script failed at.
 fn readLog(cfg: *const Config, log_path: [:0]const u8, report: *Report) void {

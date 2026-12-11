@@ -45,10 +45,10 @@ const modules = [_]Mod{
     // lock and build script Nix builds it from, the registry of recipes, and the disk kept for
     // each: built once in a computer of its own, checked as ext4 with the storage's reader, and
     // copied for every computer made from it. It never touches the core's limits.
-    .{ .name = "recipes", .root = "src/recipes/recipes.zig", .imports = &.{ "io", "helper_daemon", "storage" }, .tiny = false, .step = "test-recipes", .about = "Recipes: the TOML a recipe is written in and its fuzz target, the preflight plan and its refusals, the Nix flake, lock and build script, the registry on a simulated machine stopped at every call, and a disk built in a stand-in computer, checked, kept and copied for two computers" },
+    .{ .name = "recipes", .root = "src/recipes/recipes.zig", .imports = &.{ "io", "helper_daemon", "storage", "ssh" }, .tiny = false, .step = "test-recipes", .about = "Recipes: the TOML a recipe is written in and its fuzz target, the preflight plan and its refusals, the Nix flake, lock and build script, the registry on a simulated machine stopped at every call, and a disk built in a stand-in computer, checked, kept and copied for two computers" },
     // The drivers: the local one, the mock of the tests, and the helper driver, which carries
     // effects out with the helpers, their storage, the SSH entries and the sign-in's opener.
-    .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
+    .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin", "recipes" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
     .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tiny = false, .step = "test-recorder", .about = "The recorder: its lines, segments, counts, queries and the kinds a stored line names" },
     .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{ "engine", "io" }, .tiny = false, .step = "test-receipts", .about = "Receipts: their sections, gaps and exports" },
     // Panels: an extension's declarative views of the record, folded by the engine. No libc, no system, no other module.
