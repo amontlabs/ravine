@@ -91,6 +91,15 @@ pub const RecipeFailure = enum {
     recipe_cancelled,
     recipe_remote_refused,
     recipe_remote_failed,
+    /// Another `ravine` is making a computer of the same name from a recipe.
+    recipe_claim_busy,
+    /// The engine set the computer up without the recipe's disk: the computer was dropped.
+    recipe_not_stamped,
+    /// The same, and the computer could not be dropped: it is there, made from the base system.
+    recipe_not_stamped_kept,
+    /// The host refused to make the computer from the recipe, or the command failed there.
+    recipe_host_setup_refused,
+    recipe_host_setup_failed,
 
     fn exit(r: RecipeFailure) Exit {
         return switch (r) {
@@ -109,12 +118,17 @@ pub const RecipeFailure = enum {
             .recipe_disk_exists,
             .recipe_no_space,
             .recipe_remote_refused,
+            .recipe_claim_busy,
+            .recipe_host_setup_refused,
             => .refused,
             .recipe_source_unreadable,
             .recipe_io_failed,
             .recipe_transfer_failed,
             .recipe_cancelled,
             .recipe_remote_failed,
+            .recipe_not_stamped,
+            .recipe_not_stamped_kept,
+            .recipe_host_setup_failed,
             => .failed,
         };
     }
@@ -141,6 +155,11 @@ pub const RecipeFailure = enum {
             .recipe_cancelled => "The recipe build was cancelled.",
             .recipe_remote_refused => "The host refused the recipe build.",
             .recipe_remote_failed => "The recipe build command on the host failed.",
+            .recipe_claim_busy => "Another ravine is making a computer of this name from a recipe. Wait for it, or choose another name.",
+            .recipe_not_stamped => "The engine set the computer up without the recipe's disk, so Ravine dropped it: no computer was made. The engine that runs may be older than this ravine.",
+            .recipe_not_stamped_kept => "The engine set the computer up without the recipe's disk, and it could not be dropped: it is there, made from the base system and not from the recipe. Drop it with ravine computers drop.",
+            .recipe_host_setup_refused => "The host refused to make the computer from the recipe.",
+            .recipe_host_setup_failed => "The command that makes the computer from the recipe failed on the host.",
         };
     }
 };

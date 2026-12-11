@@ -26,6 +26,8 @@ const text = @import("text.zig");
 const jsonl = @import("jsonl.zig");
 const secret_input = @import("secret_input.zig");
 const failure = @import("failure.zig");
+const recipe = @import("recipe.zig");
+const recipes = @import("recipes");
 
 const api = engine.api;
 const sys = io.sys;
@@ -1578,12 +1580,18 @@ fn importFlagWithoutImport(p: *const Parsed) ?*const Param {
 }
 
 /// `computers setup`: with `--import`, the computer is set up, started, and the copy made, one
-/// after the other in the engine; the command waits for the copy's line and prints it.
+/// after the other in the engine; the command waits for the copy's line and prints it. With
+/// `--recipe`, the computer is made from a registered recipe (`setupFromRecipe`).
 fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
     const name = api.ComputerName.init(p.text(.computers_setup, "name")) catch |err| switch (err) {
         error.TooLong => return notTaken(.computers_setup, .invalid_input),
     };
     const mode = p.choice(.computers_setup, "network_mode", api.NetworkMode);
+    if (p.optText(.computers_setup, "recipe")) |recipe_name| {
+        // The parser refuses `--import` beside it; its flags alone import nothing either.
+        if (importFlagWithoutImport(p)) |pm| return .{ .usage = .{ .scope = .{ .group = .computers, .action = .computers_setup }, .problem = .{ .unknown_flag = pm.name } } };
+        return setupFromRecipe(s, name, mode, recipe_name);
+    }
     const given = p.optText(.computers_setup, "import") orelse {
         if (importFlagWithoutImport(p)) |pm| {
             const import_param = for (table.specOf(.computers_setup).params) |*q| {
@@ -1602,6 +1610,213 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = spec } } };
     return importAndWait(s, .computers_setup, &c);
+}
+
+/// `computers setup --recipe` (`made-from-a-recipe`, `recipe-names-its-needs`): a computer made
+/// from a registered recipe, on this machine or on the registered host the command line names.
+///
+/// 1. The recipe is read with its lock and planned for the machine's architecture: one that
+///    gives no plan says every line it cannot use, and nothing is built or made.
+/// 2. Its disk is kept on that machine, built once in a computer with no secret when it is not.
+/// 3. A copy of the kept disk, with a token of its own, is laid as the claim of the computer's
+///    name, and the engine is asked for the setup: its driver puts the copy in the computer's
+///    folder. A computer that did not get it is dropped: none is made from the base system in
+///    the recipe's place.
+/// 4. Each host the recipe allows is allowed, one after the other, as `network allow-host`
+///    does. The secrets it needs are named, each with the command that attaches it: none is
+///    attached here.
+///
+/// On a registered host, the host's own `ravine` does all of it beside its engine, once the
+/// recipe and its lock are sent there (`recipe.setupOnHost`).
+fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, recipe_name: []const u8) RunError!?Failure {
+    const world = s.world;
+    const gpa = world.gpa;
+    if (!recipes.store.validName(recipe_name)) return .{ .recipe = .invalid_recipe_name };
+    if (s.host) |host| return try recipe.setupOnHost(world, s.data, host, name.slice(), @tagName(mode), recipe_name, s.json);
+
+    // A name the engine would refuse is refused before the recipe is built, by the name the
+    // engine gives it. It is asked with a read, which opens no session: a build may take long.
+    if (try computerNamed(s, &name)) |_| return .{ .refused = .invalid_input };
+
+    var ready = switch (try recipe.ready(world, s.data, recipe_name, s.json)) {
+        .ready => |r| r,
+        .failed => |f| return f,
+    };
+    defer ready.deinit(gpa);
+    const plan = ready.plan();
+    if (!s.json) {
+        try world.out.print("Recipe {s} is ready: its disk {s}.\n", .{ recipe_name, if (ready.built()) "was built" else "is kept" });
+        try world.out.flush();
+    }
+
+    const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = null } } };
+    const cl = try s.calls();
+    if (cl.refusedBeforeSending(&setup)) |code| return notTaken(.computers_setup, code);
+    // Opened before the setup is asked, so its end is told on it. The build may have taken
+    // long: the name is looked at again, since with no computer of it no setup waits for a
+    // stamp left under it (`recipes.claim`).
+    const f = try s.follows();
+    defer f.close();
+    for (f.view().computers.constSlice()) |*row| {
+        if (row.name.eql(&name)) return .{ .refused = .invalid_input };
+    }
+    var claim = switch (try ready.claim(world, s.data, name.slice())) {
+        .laid => |c| c,
+        .failed => |failed| return failed,
+    };
+    // Let go with its stamp removed, unless the engine took the setup and its end is not known.
+    var left = false;
+    defer if (!left) claim.release(gpa);
+
+    const reply = cl.call(&setup) catch |err| {
+        // The engine may have taken the setup: the computer of this name, if it holds one now,
+        // is the one the stamp is for.
+        if (computerNamed(s, &name) catch null) |made| {
+            claim.asked(@backingInt(made)) catch |e| switch (e) {
+                error.IoFailed => {},
+            };
+            claim.leave();
+            left = true;
+        }
+        return err;
+    };
+    const made: api.ComputerAccepted = switch (reply) {
+        .refused => |code| return .{ .refused = code },
+        .accepted => |*a| blk: {
+            if (s.json) try jsonl.line(world.out, api.Accepted, a) else try text.writeAccepted(world.out, a);
+            break :blk switch (a.*) {
+                .computer => |x| x,
+                .unchanged, .op, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed, .ports_granted, .ports_revoked => return error.ProtocolViolation,
+            };
+        },
+    };
+    const id = @backingInt(made.computer);
+    // From here the stamp is this computer's, whether or not this command sees it placed.
+    claim.asked(id) catch |err| switch (err) {
+        // The claim is live while this command waits: the setup takes it all the same.
+        error.IoFailed => {},
+    };
+    try world.out.flush();
+    const ended = operationEnded(s, f, made.op) catch |err| {
+        claim.leave();
+        left = true;
+        return err;
+    };
+    switch (ended) {
+        .done => {},
+        // The engine removed the computer it could not set up.
+        .failed => |code| return .{ .refused = code },
+        .unknown => {
+            claim.leave();
+            left = true;
+            return .outcome_unknown;
+        },
+    }
+
+    if (!claim.placed(s.data, id)) {
+        // Set up from the base system, by an engine that takes no claim: not what was asked.
+        const drop: api.MutationCall = .{ .computers = .{ .drop = .{ .computer = made.computer } } };
+        const dropped = switch (cl.call(&drop) catch return .{ .recipe = .recipe_not_stamped_kept }) {
+            .accepted => true,
+            .refused => false,
+        };
+        return .{ .recipe = if (dropped) .recipe_not_stamped else .recipe_not_stamped_kept };
+    }
+
+    // The recipe's rules are switched on: one widening of a computer at a time.
+    for (plan.allow()) |entry| {
+        const host = api.Host.init(entry.text) catch |err| switch (err) {
+            error.TooLong => return notTaken(.network_allow_host, .invalid_host),
+        };
+        if (try inForce(s, f, .allow, made.computer, &host)) |bad| {
+            try world.err.print("Computer {d} is made from recipe {s}, but {s} is not allowed yet: ravine network allow-host {d} {s} allows it.\n", .{ id, recipe_name, host.slice(), id, host.slice() });
+            return bad;
+        }
+    }
+    if (!s.json) {
+        try world.out.print("Computer {d} is made from recipe {s}", .{ id, recipe_name });
+        const allowed = plan.allow();
+        if (allowed.len == 0) try world.out.writeAll(".\n") else {
+            try world.out.writeAll(", and may reach ");
+            for (allowed, 0..) |entry, i| {
+                if (i != 0) try world.out.writeAll(if (i + 1 == allowed.len) " and " else ", ");
+                try world.out.writeAll(entry.text);
+            }
+            try world.out.writeAll(switch (mode) {
+                .limited => ".\n",
+                .open => ": its network is open, so it reaches every other host too.\n",
+                .closed => " once its network is limited: it is closed now.\n",
+            });
+        }
+    }
+    // The secrets it needs are named, never attached: attaching one is the person's own yes.
+    for (plan.secrets()) |entry| {
+        const needed = entry.text;
+        const env_var = if (engine.core.input.validEnvVar(needed)) needed else "<ENV_VAR>";
+        var held: ?api.SecretId = null;
+        for (f.view().secrets.constSlice()) |*row| {
+            if (std.mem.eql(u8, row.name.slice(), needed)) held = row.id;
+        }
+        if (held) |secret| {
+            try warn(s, .secret_needed, id, null, "Recipe {s} needs the secret {s}, which computer {d} does not have yet: ravine secrets attach {d} {d} {s} attaches it.", .{ recipe_name, needed, id, @backingInt(secret), id, env_var });
+        } else {
+            try warn(s, .secret_needed, id, null, "Recipe {s} needs the secret {s}, which Ravine does not hold: add it with ravine secrets add {s} --host <host> --value-stdin, then attach it with ravine secrets attach <secret> {d} {s}.", .{ recipe_name, needed, needed, id, env_var });
+        }
+    }
+    return null;
+}
+
+/// The computer the engine holds under `name`, if it holds one.
+fn computerNamed(s: *Session, name: *const api.ComputerName) RunError!?api.ComputerId {
+    const rc = try s.reads();
+    const reply = try rc.readReply(&.{ .computers = .list });
+    defer s.world.gpa.destroy(reply);
+    const list = switch (client_mod.replyAs(.computers_list, reply)) {
+        .answer => |v| v,
+        .refused, .other => return error.ProtocolViolation,
+    };
+    for (list.rows.constSlice()) |*row| {
+        if (row.name.eql(name)) return row.id;
+    }
+    return null;
+}
+
+/// How an operation waited for ended.
+const Ended = union(enum) {
+    done,
+    failed: api.ErrorCode,
+    /// It ended while this command was not told, or the engine went away for too long.
+    unknown,
+};
+
+/// Waits on `f`, opened before the operation `op` was asked, until `op` ends.
+fn operationEnded(s: *Session, f: *Follower, op: api.OperationId) RunError!Ended {
+    var tries: u32 = 0;
+    while (true) {
+        const update = f.poll(@intCast(look_ms)) catch |err| switch (err) {
+            // The engine went away: it is waited for, a while, as a restart takes.
+            error.EngineUnreachable => {
+                tries += 1;
+                if (tries > s.world.follow_retries) return .unknown;
+                sys.sleepMs(100);
+                continue;
+            },
+            error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
+        };
+        tries = 0;
+        switch (update) {
+            .none => {},
+            .events => for (f.applied.items) |*record| {
+                const e = endOf(&record.event) orelse continue;
+                if (e.op == op) return switch (e.outcome) {
+                    .done => .done,
+                    .failed => |code| .{ .failed = code },
+                };
+            },
+            // What happened meanwhile was not told: an operation no longer under way ended unseen.
+            .resynced => if (!operationUnderWay(f.view(), op)) return .unknown,
+        }
+    }
 }
 
 /// `computers import`: the copy into a running computer, waited for.
@@ -1785,8 +2000,9 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     return null;
 }
 
-/// What a secret's hosts still need once it is attached, said on standard error.
-const Warning = enum { network_closed, allow_not_limited, host_not_allowed, host_not_read, all_calls };
+/// What a secret's hosts still need once it is attached, and what a computer made from a recipe
+/// still needs, said on standard error.
+const Warning = enum { network_closed, allow_not_limited, host_not_allowed, host_not_read, all_calls, secret_needed };
 
 fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Host, comptime fmt: []const u8, args: anytype) RunError!void {
     if (!s.json) return s.world.err.print(fmt ++ "\n", args);

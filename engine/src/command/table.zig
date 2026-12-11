@@ -290,6 +290,7 @@ pub fn words(comptime E: type) []const []const u8 {
 
 const computer = arg("computer", .{ .id = .computer }, "The computer's id.");
 const name_max = api.ComputerName.capacity;
+const recipe_name_max = @import("recipes").store.name_max;
 
 /// The computer whose record is read; without it, the engine's own record, which holds every
 /// event.
@@ -358,12 +359,14 @@ pub const specs = [_]Spec{
     .{
         .action = .computers_setup,
         .kind = "granting",
-        .about = "Sets up a new computer with this name and network mode. With --import, then starts it and copies a file or folder of your Mac into it once, waits for the copy, and prints what your Mac sent and left behind.",
+        .about = "Sets up a new computer with this name and network mode. With --recipe, makes it from a registered recipe: the recipe is checked, its disk is built once on the computer's host in a computer with no secret, the new computer gets a copy with an identity of its own, the hosts the recipe allows are allowed, and the secrets it needs are named. With --import, then starts it and copies a file or folder of your Mac into it once, waits for the copy, and prints what your Mac sent and left behind.",
         .params = &([_]Param{
             textArg("name", name_max, .computer_name, "The computer's name: lowercase letters, digits and -, starting with a letter."),
             arg("network_mode", .{ .choice = words(api.NetworkMode) }, "What the computer's network reaches: every host, the hosts you allow, or none."),
+            flag("recipe", .{ .text = recipe_name_max }, "A recipe registered with ravine recipe add, which the computer is made from. Without it: a blank computer of the base system."),
             flag("import", .path, "A file or folder of your Mac to copy into the computer once it runs. Nothing stays shared: later changes on either side stay there."),
         } ++ import_flags),
+        .exclusive = &.{ "recipe", "import" },
         .shape = .imported,
         .refusals = &.{ .invalid_input, .disk_too_small, .table_full, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import },
     },

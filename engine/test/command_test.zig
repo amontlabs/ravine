@@ -4406,3 +4406,439 @@ test "ravine recipe build finds the published disk and stamp gives each copy its
     defer gpa.free(still);
     try testing.expectEqualStrings(a, still);
 }
+
+// ---------------------------------------------------------------------------------------------
+// A computer made from a recipe
+// ---------------------------------------------------------------------------------------------
+
+const kept_recipe_disk = "cached recipe disk";
+
+/// A data directory that holds a prepared base disk and, once `keep` ran, a registered recipe
+/// with its disk kept as a build leaves it: what `computers setup --recipe` finds on a machine
+/// that built the recipe before.
+const RecipeData = struct {
+    tmp: support.TmpDir,
+
+    fn make(name: []const u8) !RecipeData {
+        const d: RecipeData = .{ .tmp = try support.TmpDir.make(name) };
+        errdefer d.tmp.remove();
+        var buf: sys.PathBuf = undefined;
+        const base_dir = try d.tmp.sub(&buf, "base");
+        try sys.mkdirPrivate(base_dir);
+        try sys.writeFileAtomic(base_dir, "disk.raw", "prepared base");
+        return d;
+    }
+
+    fn path(d: *const RecipeData) [:0]const u8 {
+        return d.tmp.path();
+    }
+
+    fn base(d: *const RecipeData, buf: *sys.PathBuf) ![:0]const u8 {
+        return d.tmp.sub(buf, "base/disk.raw");
+    }
+
+    /// Registers `source` under `name`, and keeps a disk for it on this machine's architecture.
+    fn keep(d: *const RecipeData, name: []const u8, source: []const u8) !recipes.store.CacheKey {
+        const registry: recipes.Registry = .{ .s = &sys.real, .data_dir = d.path() };
+        var diag: recipes.toml.Diagnostic = .{};
+        const registered = try registry.register(gpa, name, source, &.pinned, &diag);
+        const key: recipes.store.CacheKey = .{ .arch = .native, .content_hash = registered.content_hash };
+        try d.keepDisk(&key, registered.pin);
+        return key;
+    }
+
+    /// Keeps a disk for `key`, built on this directory's base disk.
+    fn keepDisk(d: *const RecipeData, key: *const recipes.store.CacheKey, pin: recipes.Pin) !void {
+        var base_buf: sys.PathBuf = undefined;
+        const info = try sys.stat(try d.base(&base_buf));
+        var id_buf: [recipes.store.base_id_max]u8 = undefined;
+        const base_id = try std.fmt.bufPrint(&id_buf, "{x}:{x}:{x}:{x}", .{ info.dev, info.ino, info.size, info.mtime_ns });
+        var buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try d.tmp.sub(&buf, "recipes"));
+        try sys.mkdirPrivate(try d.tmp.sub(&buf, "recipes/cache"));
+        const cache = try recipes.store.cachePath(&buf, d.path(), key, "");
+        try sys.mkdirPrivate(cache);
+        try sys.writeFileAtomic(cache, recipes.store.disk_file, kept_recipe_disk);
+        const meta = try recipes.store.Meta.init(key.*, pin, base_id, kept_recipe_disk.len);
+        try recipes.store.writeMeta(&sys.real, cache, &meta);
+    }
+
+    /// The file `leaf` of computer `id`'s folder.
+    fn inComputer(d: *const RecipeData, buf: *sys.PathBuf, id: u64, leaf: []const u8) ![:0]const u8 {
+        return sys.pathZ(buf, "{s}/computers/c-{x:0>16}/{s}", .{ d.path(), id, leaf });
+    }
+
+    /// The start of computer `id`'s disk, which is too large to read whole.
+    fn diskStart(d: *const RecipeData, id: u64, out: []u8) ![]const u8 {
+        var buf: sys.PathBuf = undefined;
+        const fd = try sys.open(try d.inComputer(&buf, id, "disk.raw"), .read);
+        defer sys.close(fd);
+        return out[0..try sys.readFull(fd, out)];
+    }
+
+    fn token(d: *const RecipeData, id: u64) ![]u8 {
+        var buf: sys.PathBuf = undefined;
+        return sys.readFileAlloc(gpa, try d.inComputer(&buf, id, recipes.builder.fork_token_file), 256);
+    }
+
+    fn has(d: *const RecipeData, rel: []const u8) !bool {
+        var buf: sys.PathBuf = undefined;
+        _ = sys.stat(try d.tmp.sub(&buf, rel)) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
+    /// What is left where claims are kept: nothing but the turns of the names made.
+    fn expectNoClaim(d: *const RecipeData) !void {
+        var buf: sys.PathBuf = undefined;
+        const names = sys.listDir(gpa, try d.tmp.sub(&buf, recipes.claim.claims_dir)) catch |err| switch (err) {
+            error.NotFound => return,
+            else => return err,
+        };
+        defer sys.freeNames(gpa, names);
+        for (names) |name| {
+            if (std.mem.endsWith(u8, name, ".lock")) continue;
+            std.debug.print("a claim is left: {s}\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+/// An engine whose driver sets computers up as on a real machine: folders, disks and leases.
+/// No test starts a computer of it, so no helper is launched.
+const StampingEngine = struct {
+    driver: *drivers.HelperDriver,
+    running: *support.Running,
+    base_buf: sys.PathBuf = undefined,
+
+    fn start(self: *StampingEngine, data: *const RecipeData) !void {
+        const base = try data.base(&self.base_buf);
+        self.driver = try drivers.HelperDriver.init(gpa, .{
+            .data_dir = data.path(),
+            .helper_bin = "/usr/bin/false",
+            .base_disk_path = base,
+            .start_timeout_ms = 2_000,
+            .cmd_timeout_ms = 2_000,
+            .poll_ms = 5,
+            .workers = 2,
+        });
+        errdefer self.driver.deinit();
+        self.running = try support.Running.start(gpa, .{ .data = data.path(), .driver = self.driver.driver(), .clock_interval_ms = 3_600_000 });
+    }
+
+    fn stop(self: *StampingEngine) !void {
+        try self.running.stop(gpa);
+        self.driver.deinit();
+    }
+};
+
+/// The names of the computers the engine at `data` holds, in the engine's order, joined by a
+/// space.
+fn computerNames(arena: std.mem.Allocator, data: []const u8) ![]const u8 {
+    const ran = try runIn(data, &.{ "computers", "list", "--host", "local", "--json" }, .{});
+    defer ran.deinit();
+    try ran.expectCode(0);
+    var out: std.ArrayList(u8) = .empty;
+    for (try jsonLines(arena, try arena.dupe(u8, ran.out))) |row| {
+        if (out.items.len != 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, str(row, "name"));
+    }
+    return out.items;
+}
+
+test "recipe-builds-in-isolated-vm-and-stamps-unique-computers: computers setup --recipe makes two computers from one kept disk, each with a token of its own, the recipe's host allowed and its secret named" {
+    var data = try RecipeData.make("cmd-recipe-setup");
+    defer data.tmp.remove();
+    _ = try data.keep("tools", recipe_source);
+    var engine_at: StampingEngine = undefined;
+    try engine_at.start(&data);
+    var stopped = false;
+    errdefer if (!stopped) engine_at.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The first computer, limited: the recipe's host is what it may reach.
+    const first = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{});
+    defer first.deinit();
+    try first.expectCode(0);
+    try testing.expectEqualStrings(
+        \\Recipe tools is ready: its disk is kept.
+        \\Started operation 1: computer 1 is being made.
+        \\Started operation 2. ravine engine follow shows when it ends.
+        \\Computer 1 is made from recipe tools, and may reach github.com.
+        \\
+    , first.out);
+    // The secret it needs is named with the commands that give it: none is attached.
+    try testing.expectEqualStrings("Recipe tools needs the secret GITHUB_TOKEN, which Ravine does not hold: add it with ravine secrets add GITHUB_TOKEN --host <host> --value-stdin, then attach it with ravine secrets attach <secret> 1 GITHUB_TOKEN.\n", first.err);
+    try support.waitIdle(data.path());
+
+    // The second, open, as JSON lines: what the engine accepted on standard output, and what
+    // is still needed as a line of its own on standard error.
+    const second = try runIn(data.path(), &.{ "computers", "setup", "api", "open", "--recipe", "tools", "--json" }, .{});
+    defer second.deinit();
+    try second.expectCode(0);
+    const accepted = try jsonLines(arena, try arena.dupe(u8, second.out));
+    try testing.expectEqual(@as(usize, 2), accepted.len);
+    try testing.expectEqualStrings("computer", str(accepted[0], "kind"));
+    try testing.expectEqual(@as(i64, 2), int(dataOf(accepted[0]), "computer"));
+    try testing.expectEqualStrings("op", str(accepted[1], "kind"));
+    const needed = try jsonLines(arena, try arena.dupe(u8, second.err));
+    try testing.expectEqual(@as(usize, 1), needed.len);
+    try testing.expectEqualStrings("secret_needed", str(needed[0], "warning"));
+    try testing.expectEqual(@as(i64, 2), int(needed[0], "computer"));
+    try expectHolds(str(needed[0], "message"), "needs the secret GITHUB_TOKEN");
+    try support.waitIdle(data.path());
+
+    // Each computer's disk is a copy of the kept one, and each has a token no other has: what
+    // its first boot makes its machine id and its SSH host keys from.
+    var start_buf: [kept_recipe_disk.len]u8 = undefined;
+    for ([_]u64{ 1, 2 }) |id| {
+        try testing.expectEqualStrings(kept_recipe_disk, try data.diskStart(id, &start_buf));
+        var buf: sys.PathBuf = undefined;
+        // As large as the recipe's computer, not as the kept disk.
+        try testing.expectEqual(@as(u64, recipes.preflight.default_disk_mib * 1024 * 1024), (try sys.stat(try data.inComputer(&buf, id, "disk.raw"))).size);
+        // The base's host key is not this computer's: none is pinned before its first boot.
+        try testing.expect(!try data.has(try std.fmt.allocPrint(arena, "computers/c-{x:0>16}/ssh/known_hosts", .{id})));
+    }
+    const a = try data.token(1);
+    defer gpa.free(a);
+    const b = try data.token(2);
+    defer gpa.free(b);
+    try testing.expectEqual(@as(usize, recipes.builder.token_len), a.len);
+    try testing.expectEqual(a.len, b.len);
+    try testing.expect(!std.mem.eql(u8, a, b));
+    try data.expectNoClaim();
+
+    // The rules are switched on in the engine, as `network allow-host` leaves them, whatever
+    // the mode; and both computers are there, stopped, for the person to start.
+    for ([_][]const u8{ "1", "2" }) |id| {
+        const hosts = try runIn(data.path(), &.{ "network", "list-hosts", id, "--json" }, .{});
+        defer hosts.deinit();
+        try hosts.expectCode(0);
+        try expectHolds(hosts.out, "\"allowed\":[\"github.com\"]");
+    }
+    try testing.expectEqualStrings("web api", try computerNames(arena, data.path()));
+
+    // A secret Ravine holds under the name is named by its id, ready to attach.
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    try sys.writeAll(fds[1], "tok_0123456789\n");
+    sys.close(fds[1]);
+    var fd_buf: [16]u8 = undefined;
+    const added = try runIn(data.path(), &.{ "secrets", "add", "GITHUB_TOKEN", "--host", "api.github.com", "--value-fd", try std.fmt.bufPrint(&fd_buf, "{d}", .{fds[0]}) }, .{});
+    defer added.deinit();
+    sys.close(fds[0]);
+    try added.expectCode(0);
+    const third = try runIn(data.path(), &.{ "computers", "setup", "ci", "closed", "--recipe", "tools" }, .{});
+    defer third.deinit();
+    try third.expectCode(0);
+    try expectHolds(third.out, "Computer 3 is made from recipe tools, and may reach github.com once its network is limited: it is closed now.\n");
+    try testing.expectEqualStrings("Recipe tools needs the secret GITHUB_TOKEN, which computer 3 does not have yet: ravine secrets attach 1 3 GITHUB_TOKEN attaches it.\n", third.err);
+    try support.waitIdle(data.path());
+
+    stopped = true;
+    try engine_at.stop();
+}
+
+test "recipe-preflight-refuses-unknown-capability-or-bad-checksum: a recipe that gives no plan, an unknown recipe and a name already taken make no computer and lay no claim" {
+    var data = try RecipeData.make("cmd-recipe-refused");
+    defer data.tmp.remove();
+    _ = try data.keep("tools", recipe_source);
+    // Registered, and with no checksum for this machine's architecture: the one a preflight for
+    // it refuses, though the recipe reads.
+    const other = switch (recipes.catalog.Arch.native) {
+        .arm64 => "x86_64",
+        .x86_64 => "arm64",
+    };
+    const one_arch = try std.fmt.allocPrint(gpa, recipe_system ++ "\n[agents]\nclaude-code = {{ version = \"2.1.345\", sha256_{s} = \"" ++ @as([64]u8, @splat('a')) ++ "\" }}\n", .{other});
+    defer gpa.free(one_arch);
+    _ = try data.keep("elsewhere", one_arch);
+    var engine_at: StampingEngine = undefined;
+    try engine_at.start(&data);
+    var stopped = false;
+    errdefer if (!stopped) engine_at.stop() catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Refused at preflight: the line and why, and nothing made.
+    const refused = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "elsewhere" }, .{});
+    defer refused.deinit();
+    try refused.expectCode(1);
+    try expectHolds(refused.out, "No computer is made from this recipe:\n");
+    try expectHolds(refused.out, "claude-code");
+    try expectHolds(refused.err, "The recipe failed preflight.");
+    // The same as JSON: the problems on standard output, the error's name on standard error.
+    const refused_json = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "elsewhere", "--json" }, .{});
+    defer refused_json.deinit();
+    try refused_json.expectCode(1);
+    try expectHolds(refused_json.out, "{\"ok\":false,\"problems\":[");
+    try expectHolds(refused_json.out, "\"reason\":\"agent_checksum_missing\"");
+    try expectHolds(refused_json.err, "recipe_preflight_refused");
+
+    const unknown = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "missing" }, .{});
+    defer unknown.deinit();
+    try unknown.expectCode(1);
+    try expectHolds(unknown.err, "No recipe is registered under this name.");
+    const bad_name = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "Bad_Name" }, .{});
+    defer bad_name.deinit();
+    try bad_name.expectCode(1);
+    try expectHolds(bad_name.err, "lowercase letters, digits or hyphens for the recipe name");
+    // A flag of an import imports nothing here, and is no flag of a recipe.
+    const stray = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools", "--include-env" }, .{});
+    defer stray.deinit();
+    try stray.expectCode(2);
+
+    try testing.expectEqualStrings("", try computerNames(arena, data.path()));
+    try testing.expect(!try data.has("computers"));
+    try testing.expect(!try data.has(recipes.claim.claims_dir));
+
+    // Contrast: the valid recipe of the same directory passes preflight and makes its computer.
+    const made = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{});
+    defer made.deinit();
+    try made.expectCode(0);
+    try expectHolds(made.out, "Computer 1 is made from recipe tools");
+    try support.waitIdle(data.path());
+
+    // A name the engine holds is refused as the engine refuses it, before any claim is laid.
+    const taken = try runIn(data.path(), &.{ "computers", "setup", "web", "open", "--recipe", "tools", "--json" }, .{});
+    defer taken.deinit();
+    try taken.expectCode(1);
+    try testing.expectEqualStrings("", taken.out);
+    try expectHolds(taken.err, "invalid_input");
+    try testing.expectEqualStrings("web", try computerNames(arena, data.path()));
+    try data.expectNoClaim();
+
+    stopped = true;
+    try engine_at.stop();
+}
+
+test "an engine that sets a computer up without the recipe's disk leaves none: the computer is dropped and the command fails" {
+    var data = try RecipeData.make("cmd-recipe-unstamped");
+    defer data.tmp.remove();
+    _ = try data.keep("tools", recipe_source);
+    // A driver that takes no claim, as an engine older than this command.
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = data.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ran = try runIn(data.path(), &.{ "computers", "setup", "web", "limited", "--recipe", "tools" }, .{});
+    defer ran.deinit();
+    try ran.expectCode(2);
+    try expectHolds(ran.err, "The engine set the computer up without the recipe's disk, so Ravine dropped it: no computer was made.");
+    try expectLacks(ran.out, "is made from recipe");
+    try support.waitIdle(data.path());
+    try testing.expectEqualStrings("", try computerNames(arena, data.path()));
+    // No host was allowed for a computer that is not the recipe's, and the stamp is gone.
+    try data.expectNoClaim();
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "computers setup --recipe on a registered host sends the recipe and its lock, and the host's own ravine makes the computer beside its engine" {
+    var local = try support.TmpDir.make("cmd-recipe-near");
+    defer local.remove();
+    var remote = try RecipeData.make("cmd-recipe-far");
+    defer remote.tmp.remove();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The recipe is registered on this machine only. The host built it before: its disk is
+    // kept there, under the hash both machines give the recipe and its lock.
+    try sys.writeFileAtomic(local.path(), "tools.toml", recipe_source);
+    var file_buf: sys.PathBuf = undefined;
+    const added = try runIn(local.path(), &.{ "recipe", "add", "tools", try local.sub(&file_buf, "tools.toml") }, .{});
+    defer added.deinit();
+    try added.expectCode(0);
+    const registry: recipes.Registry = .{ .s = &sys.real, .data_dir = local.path() };
+    var loaded = try registry.load(gpa, "tools");
+    defer loaded.deinit(gpa);
+    try remote.keepDisk(&.{ .arch = .native, .content_hash = loaded.content_hash }, loaded.pin);
+    var engine_at: StampingEngine = undefined;
+    try engine_at.start(&remote);
+    var stopped = false;
+    errdefer if (!stopped) engine_at.stop() catch {};
+
+    // What stands in for ssh runs the words on this machine as the host would, keeps each
+    // session's words, and keeps what the host's `ravine` says went wrong or is still needed.
+    var ssh_dir = try support.TmpDir.make("cmd-recipe-ssh");
+    defer ssh_dir.remove();
+    var ssh_buf: sys.PathBuf = undefined;
+    const body = try std.fmt.allocPrint(arena,
+        \\[ "$RAVINE_TARGET" = me@devbox ] || exit 91
+        \\[ "$1" = ravine ] || exit 127
+        \\shift
+        \\printf '%s\n' "$*" >> '{s}/sessions'
+        \\exec '{s}' "$@" 2>>'{s}/stderr'
+    , .{ ssh_dir.path(), ravine_bin.path, ssh_dir.path() });
+    const fake = try io.remote.writeFakeSsh(ssh_dir.path(), "ssh", body, &ssh_buf);
+    const host = try runArgs(&.{ "host", "add", "devbox", "me@devbox", "--data", local.path(), "--remote-data", remote.path() }, .{});
+    defer host.deinit();
+    try host.expectCode(0);
+
+    const ran = try runIn(local.path(), &.{ "computers", "setup", "web.devbox", "limited", "--recipe", "tools" }, .{ .ssh = fake });
+    defer ran.deinit();
+    try ran.expectCode(0);
+    // What the host printed is this command's: its disk found kept, then the computer made.
+    try expectHolds(ran.out, "Found cached recipe disk ");
+    try expectHolds(ran.out, "Recipe tools is ready: its disk is kept.\n");
+    try expectHolds(ran.out, "Computer 1 is made from recipe tools, and may reach github.com.\n");
+
+    // Two sessions, in this order, each word one the host's shell reads as itself.
+    const sessions = try readFile(ssh_dir.path(), "sessions");
+    defer gpa.free(sessions);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "recipe import-and-build tools --data {s}\ncomputers setup web limited --recipe=tools --data={s}\n", .{ remote.path(), remote.path() }), sessions);
+    const said = try readFile(ssh_dir.path(), "stderr");
+    defer gpa.free(said);
+    try expectHolds(said, "Recipe tools needs the secret GITHUB_TOKEN");
+
+    // The recipe and its lock are the host's now, byte for byte, and the computer is the host's:
+    // made from the kept disk, with a token of its own, the recipe's host allowed.
+    for ([_][]const u8{ "recipe.toml", "lock.json" }) |leaf| {
+        const rel = try std.fmt.allocPrint(arena, "recipes/definitions/tools/{s}", .{leaf});
+        const from = try readFile(local.path(), rel);
+        defer gpa.free(from);
+        const to = try readFile(remote.path(), rel);
+        defer gpa.free(to);
+        try testing.expectEqualStrings(from, to);
+    }
+    try support.waitIdle(remote.path());
+    var start_buf: [kept_recipe_disk.len]u8 = undefined;
+    try testing.expectEqualStrings(kept_recipe_disk, try remote.diskStart(1, &start_buf));
+    const token = try remote.token(1);
+    defer gpa.free(token);
+    try testing.expectEqual(@as(usize, recipes.builder.token_len), token.len);
+    try testing.expectEqualStrings("web", try computerNames(arena, remote.path()));
+    const hosts = try runIn(remote.path(), &.{ "network", "list-hosts", "1", "--json" }, .{});
+    defer hosts.deinit();
+    try hosts.expectCode(0);
+    try expectHolds(hosts.out, "\"allowed\":[\"github.com\"]");
+    try remote.expectNoClaim();
+    // Nothing of it is this machine's: no engine runs here, and none was asked.
+    var buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try local.sub(&buf, "computers")));
+
+    // A name the host holds already is the host's refusal, said as the host said it.
+    const again = try runIn(local.path(), &.{ "computers", "setup", "web", "open", "--recipe", "tools", "--host", "devbox" }, .{ .ssh = fake });
+    defer again.deinit();
+    try again.expectCode(1);
+    try expectHolds(again.err, "The host refused to make the computer from the recipe.");
+    try testing.expectEqualStrings("web", try computerNames(arena, remote.path()));
+    // A host that is not registered is asked nothing.
+    const nowhere = try runIn(local.path(), &.{ "computers", "setup", "web", "open", "--recipe", "tools", "--host", "mini" }, .{ .ssh = fake });
+    defer nowhere.deinit();
+    try nowhere.expectCode(1);
+    try expectHolds(nowhere.err, "No host is registered under this name.");
+
+    stopped = true;
+    try engine_at.stop();
+}

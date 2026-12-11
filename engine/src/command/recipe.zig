@@ -1,6 +1,10 @@
 //! Recipe definitions, preflight, and cached disks. A remote build sends the recipe and its
 //! lock through the registered host's SSH session. On either host, the helper builds in an
 //! isolated computer and the builder checks the resulting disk before it enters the cache.
+//!
+//! `computers setup --recipe` (`calls.zig`) makes a computer from a recipe with what is here:
+//! `ready` checks the recipe for this machine and keeps its disk, `Ready.claim` lays the copy
+//! the engine's setup takes, and `setupOnHost` has a registered host do the whole of it.
 
 const std = @import("std");
 const io = @import("io");
@@ -221,7 +225,7 @@ fn remove(world: *const World, registry: *const Registry, name: []const u8) Erro
 fn build(world: *const World, registry: *const Registry, name: []const u8, host: ?[]const u8, paths: parse.RecipePaths) Error!?Failure {
     var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
     defer loaded.deinit(world.gpa);
-    if (host) |h| return buildOnHost(world, registry.data_dir, h, name, &loaded, paths);
+    if (host) |h| return buildOnHost(world, world.out, registry.data_dir, h, name, &loaded, paths);
     const report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(report);
     const planned = readPreflight(report, loaded.source, native_arch) orelse {
@@ -293,7 +297,10 @@ const Transfer = struct {
     }
 };
 
-fn buildOnHost(world: *const World, data: []const u8, name: []const u8, recipe_name: []const u8, loaded: *const store.Loaded, paths: parse.RecipePaths) Error!?Failure {
+/// Sends the recipe and its lock to the registered host `name`, which checks them for its own
+/// architecture and keeps the recipe's disk, building it when it is not kept. What the host
+/// prints is written to `out`.
+fn buildOnHost(world: *const World, out: *Writer, data: []const u8, name: []const u8, recipe_name: []const u8, loaded: *const store.Loaded, paths: parse.RecipePaths) Error!?Failure {
     const transfer: Transfer = .{ .source = loaded.source, .lock = loaded.lock_text, .paths = paths };
     if (!transfer.valid()) return .{ .recipe = .recipe_transfer_invalid };
     var hosts = switch (try calls.loadHosts(world.gpa, data)) {
@@ -322,7 +329,7 @@ fn buildOnHost(world: *const World, data: []const u8, name: []const u8, recipe_n
         const n = sys.readSome(child.fd, &buf) catch return .{ .recipe = .recipe_transfer_failed };
         if (n == 0) break;
         if (!output_failed) {
-            world.out.writeAll(buf[0..n]) catch |err| switch (err) {
+            out.writeAll(buf[0..n]) catch |err| switch (err) {
                 error.WriteFailed => output_failed = true,
             };
         }
@@ -341,6 +348,89 @@ fn buildOnHost(world: *const World, data: []const u8, name: []const u8, recipe_n
         .signalled, .gone => {},
     }
     return .{ .recipe = .recipe_remote_failed };
+}
+
+/// The words of `ravine computers setup <computer> <mode> --recipe=<recipe>` as a host runs
+/// them: each flag with its value in one word, so the whole is never more than a session takes.
+fn hostSetupWords(out: *[remote.words_max][]const u8, text: *[sys.path_max + store.name_max + 32]u8, computer: []const u8, mode: []const u8, recipe_name: []const u8, remote_data: ?[]const u8, json: bool) error{NameTooLong}![]const []const u8 {
+    var used: usize = 0;
+    var n: usize = 0;
+    for ([_][]const u8{ "ravine", "computers", "setup", computer, mode }) |word| {
+        out[n] = word;
+        n += 1;
+    }
+    const recipe_flag = std.fmt.bufPrint(text[used..], "--recipe={s}", .{recipe_name}) catch return error.NameTooLong;
+    used += recipe_flag.len;
+    out[n] = recipe_flag;
+    n += 1;
+    if (remote_data) |dir| {
+        const data_flag = std.fmt.bufPrint(text[used..], "--data={s}", .{dir}) catch return error.NameTooLong;
+        out[n] = data_flag;
+        n += 1;
+    }
+    if (json) {
+        out[n] = "--json";
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// `computers setup --recipe` for the registered host `host_name`: the recipe and its lock are
+/// sent there, where the host checks them for its own architecture and keeps the disk, and the
+/// host's own `ravine` then makes the computer from it, beside its engine, allows the hosts
+/// the recipe allows and names the secrets it needs. What it prints is this command's, line
+/// for line; what it says went wrong reaches standard error through the ssh session.
+pub fn setupOnHost(world: *const World, data: []const u8, host_name: []const u8, computer: []const u8, mode: []const u8, recipe_name: []const u8, json: bool) Error!?Failure {
+    const registry: Registry = .{ .s = &sys.real, .data_dir = data };
+    var loaded = registry.load(world.gpa, recipe_name) catch |err| return try registryFailure(err);
+    defer loaded.deinit(world.gpa);
+    // What the host builds is said on standard error when standard output holds JSON lines.
+    if (try buildOnHost(world, if (json) world.err else world.out, data, host_name, recipe_name, &loaded, .{})) |failed| return failed;
+    try world.out.flush();
+    try world.err.flush();
+
+    var hosts = switch (try calls.loadHosts(world.gpa, data)) {
+        .ok => |found| found,
+        .failed => |f| return f,
+    };
+    defer hosts.deinit();
+    const host = hosts.find(host_name) orelse return .unknown_host;
+    var words_buf: [remote.words_max][]const u8 = undefined;
+    var text_buf: [sys.path_max + store.name_max + 32]u8 = undefined;
+    const words = hostSetupWords(&words_buf, &text_buf, computer, mode, recipe_name, host.remote_data_dir, json) catch return .{ .recipe = .recipe_host_setup_failed };
+    const opts = calls.optionsFor(world, true);
+    const child = remote.spawn(opts.ssh_path, host.ssh_target, words, opts.ssh_connect_timeout_s) catch return .host_unreachable;
+    var reaped = false;
+    defer if (!reaped) {
+        sys.close(child.fd);
+        remote.reap(child.pid);
+    };
+    // The host's command reads nothing.
+    _ = c.shutdown(child.fd, c.SHUT.WR);
+    var buf: [4096]u8 = undefined;
+    var output_failed = false;
+    while (true) {
+        const n = sys.readSome(child.fd, &buf) catch return .{ .recipe = .recipe_host_setup_failed };
+        if (n == 0) break;
+        if (!output_failed) {
+            world.out.writeAll(buf[0..n]) catch |err| switch (err) {
+                error.WriteFailed => output_failed = true,
+            };
+        }
+    }
+    sys.close(child.fd);
+    const ended = remote.wait(child.pid);
+    reaped = true;
+    if (output_failed) return .output_failed;
+    switch (ended) {
+        .exited => |code| {
+            if (code == 0) return null;
+            if (code == 255 or code == 3) return .host_unreachable;
+            if (code == 1) return .{ .recipe = .recipe_host_setup_refused };
+        },
+        .signalled, .gone => {},
+    }
+    return .{ .recipe = .recipe_host_setup_failed };
 }
 
 fn importAndBuild(world: *const World, registry: *const Registry, name: []const u8) Error!?Failure {
@@ -379,7 +469,32 @@ fn buildFailure(err: builder.Error) error{OutOfMemory}!Failure {
     };
 }
 
+/// A recipe's disk as this machine keeps it.
+const Kept = struct {
+    entry: builder.Entry,
+    /// What names the base system the disk was built on (`builder.Config.base_id`).
+    base_id_buf: [store.base_id_max]u8 = undefined,
+    base_id_len: u8 = 0,
+
+    fn baseId(k: *const Kept) []const u8 {
+        return k.base_id_buf[0..k.base_id_len];
+    }
+};
+
 fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Plan, pin: *const recipes.Pin, content_hash: [recipes.nix.hash_hex_len]u8, paths: parse.RecipePaths) Error!?Failure {
+    var kept: Kept = undefined;
+    if (try keep(world, data, planned, pin, content_hash, paths, &kept)) |failed| return failed;
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = store.cachePath(&disk_buf, data, &kept.entry.key, store.disk_file) catch return .{ .recipe = .recipe_io_failed };
+    try world.out.print("{s} recipe disk ", .{if (kept.entry.built) "Built" else "Found cached"});
+    try io.printable.writeEscaped(world.out, disk);
+    try world.out.print("\nContent hash {s}\n", .{&kept.entry.key.content_hash});
+    return null;
+}
+
+/// Makes sure this machine keeps the disk of `planned` at `pin`, building it in a computer of
+/// its own when it does not. A build that fails says where its log is on standard error.
+fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, pin: *const recipes.Pin, content_hash: [recipes.nix.hash_hex_len]u8, paths: parse.RecipePaths, kept: *Kept) Error!?Failure {
     var arena_state: std.heap.ArenaAllocator = .init(world.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -409,14 +524,18 @@ fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Pl
         .ssh_path = calls.optionsFor(world, false).ssh_path,
         .stopping = world.stop,
     };
-    var helper: helper_build.HelperBuildRunner = .{ .cfg = .{
-        .build_data_dir = build_data,
-        .helper_bin = paths.helper orelse world.env.get("RAVINE_HELPER_BIN") orelse try std.fmt.allocPrint(arena, "{s}/ravine-helper", .{bin_dir}),
-        .kernel_path = paths.kernel orelse world.env.get("RAVINE_KERNEL") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Resources/Image" else "vmlinux", if (world.darwin) "Image" else "vmlinux"),
-        .libkrun_path = paths.libkrun orelse world.env.get("RAVINE_LIBKRUN") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Frameworks/libkrun.dylib" else "libkrun.so", if (world.darwin) "libkrun.dylib" else "libkrun.so"),
-        .gvproxy_path = paths.gvproxy orelse world.env.get("RAVINE_GVPROXY") orelse try runtimeAsset(arena, data, bin_dir, "gvproxy", "gvproxy"),
-        .deliver = delivery.deliver(),
-    } };
+    var helper: helper_build.HelperBuildRunner = .{
+        .cfg = .{
+            .build_data_dir = build_data,
+            // In `Ravine.app`, `ravine` is in `Contents/Helpers` and the programs it starts are in
+            // `Contents/MacOS`; outside a bundle they are beside it.
+            .helper_bin = paths.helper orelse world.env.get("RAVINE_HELPER_BIN") orelse try beside(arena, bin_dir, world.darwin, "ravine-helper"),
+            .kernel_path = paths.kernel orelse world.env.get("RAVINE_KERNEL") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Resources/Image" else "vmlinux", if (world.darwin) "Image" else "vmlinux"),
+            .libkrun_path = paths.libkrun orelse world.env.get("RAVINE_LIBKRUN") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Frameworks/libkrun.dylib" else "libkrun.so", if (world.darwin) "libkrun.dylib" else "libkrun.so"),
+            .gvproxy_path = paths.gvproxy orelse world.env.get("RAVINE_GVPROXY") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../MacOS/gvproxy" else "gvproxy", "gvproxy"),
+            .deliver = delivery.deliver(),
+        },
+    };
     const cfg: builder.Config = .{
         .data_dir = data,
         .base_disk_path = base,
@@ -443,12 +562,101 @@ fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Pl
         }
         return try buildFailure(err);
     };
-    var disk_buf: sys.PathBuf = undefined;
-    const disk = builder.diskPath(&disk_buf, &cfg, &entry.key) catch |err| return try buildFailure(err);
-    try world.out.print("{s} recipe disk ", .{if (entry.built) "Built" else "Found cached"});
-    try io.printable.writeEscaped(world.out, disk);
-    try world.out.print("\nContent hash {s}\n", .{&entry.key.content_hash});
+    if (base_id.len > kept.base_id_buf.len) return .{ .recipe = .recipe_io_failed };
+    kept.* = .{ .entry = entry, .base_id_len = @intCast(base_id.len) };
+    @memcpy(kept.base_id_buf[0..base_id.len], base_id);
     return null;
+}
+
+/// A builder that only copies kept disks: it is asked for no build.
+fn refuseBuild(_: *anyopaque, _: *const builder.BuildLaunch) builder.RunnerError!builder.BuildChild {
+    return error.RunnerFailed;
+}
+
+/// A registered recipe ready for a computer of this machine: read with its lock, planned for
+/// this machine's architecture, and its disk kept.
+pub const Ready = struct {
+    loaded: store.Loaded,
+    /// Holds the plan, whose texts are slices of `loaded.source`.
+    report: *preflight.Report,
+    kept: Kept,
+
+    pub fn plan(r: *const Ready) *const preflight.Plan {
+        return &r.report.outcome.plan;
+    }
+
+    /// Whether this call built the disk, or found it kept.
+    pub fn built(r: *const Ready) bool {
+        return r.kept.entry.built;
+    }
+
+    /// Lays the claim the setup of the computer `computer` takes its disk from
+    /// (`recipes.claim`): a copy of the kept disk as large as the recipe asks, with a token of
+    /// its own. The engine holds no computer of that name.
+    pub fn claim(r: *const Ready, world: *const World, data: []const u8, computer: []const u8) error{OutOfMemory}!union(enum) { laid: recipes.claim.Claim, failed: Failure } {
+        var unused: u8 = 0;
+        const cfg: builder.Config = .{
+            .data_dir = data,
+            .base_disk_path = "",
+            .base_id = r.kept.baseId(),
+            .runner = .{ .ctx = &unused, .spawn_fn = refuseBuild },
+            .stopping = world.stop,
+        };
+        const laid = recipes.claim.Claim.make(world.gpa, &cfg, &r.kept.entry.key, computer, r.plan().disk_mib, recipes.claim.Claim.turn_wait_ms) catch |err| switch (err) {
+            // Another maker of this name has the turn.
+            error.Busy => return .{ .failed = .{ .recipe = .recipe_claim_busy } },
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BaseMissing, error.BuildFailed, error.BuildTimedOut, error.DiskRefused, error.NotBuilt, error.AlreadyThere, error.Cancelled, error.NoSpace, error.IoFailed => |e| return .{ .failed = try buildFailure(e) },
+        };
+        return .{ .laid = laid };
+    }
+
+    pub fn deinit(r: *Ready, gpa: std.mem.Allocator) void {
+        gpa.destroy(r.report);
+        r.loaded.deinit(gpa);
+        r.* = undefined;
+    }
+};
+
+/// Makes the registered recipe `name` ready for a computer of this machine: it is read with
+/// its lock, planned for this machine's architecture, and its disk is kept, built in a
+/// computer of its own when it is not. A recipe that gives no plan says every line it cannot
+/// use on standard output, as JSON with `json`, and nothing is built.
+pub fn ready(world: *const World, data: []const u8, name: []const u8, json: bool) Error!union(enum) { ready: Ready, failed: Failure } {
+    const registry: Registry = .{ .s = &sys.real, .data_dir = data };
+    var loaded = registry.load(world.gpa, name) catch |err| return .{ .failed = try registryFailure(err) };
+    errdefer loaded.deinit(world.gpa);
+    const report = try world.gpa.create(preflight.Report);
+    errdefer world.gpa.destroy(report);
+    const planned = readPreflight(report, loaded.source, native_arch) orelse {
+        try sayPreflight(world, report, json);
+        world.gpa.destroy(report);
+        loaded.deinit(world.gpa);
+        return .{ .failed = .{ .recipe = .recipe_preflight_refused } };
+    };
+    var kept: Kept = undefined;
+    if (try keep(world, data, planned, &loaded.pin, loaded.content_hash, .{}, &kept)) |failed| {
+        world.gpa.destroy(report);
+        loaded.deinit(world.gpa);
+        return .{ .failed = failed };
+    }
+    return .{ .ready = .{ .loaded = loaded, .report = report, .kept = kept } };
+}
+
+/// The program `name` this `ravine` starts: in the app bundle's `Contents/MacOS` when `ravine`
+/// is in its `Contents/Helpers`, else beside `ravine`.
+fn beside(gpa: std.mem.Allocator, bin: []const u8, darwin: bool, name: []const u8) error{OutOfMemory}![]const u8 {
+    if (darwin) {
+        var buf: sys.PathBuf = undefined;
+        if (sys.pathZ(&buf, "{s}/../MacOS/{s}", .{ bin, name })) |bundled| {
+            if (sys.stat(bundled)) |_| return gpa.dupe(u8, bundled) else |err| switch (err) {
+                error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => {},
+            }
+        } else |err| switch (err) {
+            error.NameTooLong => {},
+        }
+    }
+    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ bin, name });
 }
 
 fn runtimeAsset(gpa: std.mem.Allocator, data: []const u8, bin: []const u8, bundled: []const u8, name: []const u8) error{OutOfMemory}![]const u8 {
@@ -518,4 +726,38 @@ test "recipe transfer rejects incomplete and oversized frames" {
     std.mem.writeInt(u32, &len, Transfer.max + 1, .big);
     try sys.writeAll(oversized[0], &len);
     try std.testing.expectError(error.InvalidTransfer, Transfer.read(gpa, oversized[1]));
+}
+
+test "the programs ravine starts are found in the app bundle's MacOS folder when ravine is in its Helpers, and beside it elsewhere" {
+    const gpa = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var root_buf: sys.PathBuf = undefined;
+    const root = try sys.pathZ(&root_buf, "/tmp/ravine-bundle-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(root);
+    var helpers_buf: sys.PathBuf = undefined;
+    const helpers = try sys.pathZ(&helpers_buf, "{s}/Helpers", .{root});
+    var macos_buf: sys.PathBuf = undefined;
+    const macos = try sys.pathZ(&macos_buf, "{s}/MacOS", .{root});
+    try sys.mkdirPrivate(helpers);
+    try sys.mkdirPrivate(macos);
+    try sys.writeFileAtomic(macos, "ravine-helper", "x");
+    var file_buf: sys.PathBuf = undefined;
+    defer {
+        sys.unlink(sys.pathZ(&file_buf, "{s}/ravine-helper", .{macos}) catch unreachable) catch {};
+        sys.rmdir(macos) catch {};
+        sys.rmdir(helpers) catch {};
+        sys.rmdir(root) catch {};
+    }
+    const bundled = try beside(gpa, helpers, true, "ravine-helper");
+    defer gpa.free(bundled);
+    var want_buf: sys.PathBuf = undefined;
+    try std.testing.expectEqualStrings(try sys.pathZ(&want_buf, "{s}/../MacOS/ravine-helper", .{helpers}), bundled);
+    // A program the bundle does not hold, and any program off a Mac, is looked for beside ravine.
+    const missing = try beside(gpa, helpers, true, "gvproxy");
+    defer gpa.free(missing);
+    try std.testing.expectEqualStrings(try sys.pathZ(&want_buf, "{s}/gvproxy", .{helpers}), missing);
+    const linux = try beside(gpa, helpers, false, "ravine-helper");
+    defer gpa.free(linux);
+    try std.testing.expectEqualStrings(try sys.pathZ(&want_buf, "{s}/ravine-helper", .{helpers}), linux);
 }

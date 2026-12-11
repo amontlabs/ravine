@@ -211,6 +211,14 @@ pub const Claim = struct {
         return std.mem.eql(u8, buf[0..n], &c.stamped.token);
     }
 
+    /// `placedIn` for the computer `computer` of the data directory `data_dir`.
+    pub fn placed(c: *const Claim, data_dir: []const u8, computer: u64) bool {
+        var name: [18]u8 = undefined;
+        var buf: sys.PathBuf = undefined;
+        const dir = sys.pathZ(&buf, "{s}/computers/{s}", .{ data_dir, helper_daemon.lease.folderName(&name, computer) }) catch return false;
+        return c.placedIn(dir);
+    }
+
     /// Says the engine took the setup of computer `computer` for this claim: from here on the
     /// stamp is that computer's, whether or not this maker lives to see it placed. A stamp the
     /// setup already took needs no saying.

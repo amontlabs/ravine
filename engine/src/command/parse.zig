@@ -1292,6 +1292,17 @@ test "a group, an action, its arguments in their places and its flags" {
     try testing.expectEqualStrings("main", p.text(.computers_setup, "name"));
     try testing.expectEqual(api.NetworkMode.limited, p.choice(.computers_setup, "network_mode", api.NetworkMode));
 
+    try testing.expectEqual(@as(?[]const u8, null), p.optText(.computers_setup, "recipe"));
+    // A recipe the computer is made from, written either way a flag's value is.
+    for ([_][]const []const u8{
+        &.{ "computers", "setup", "main", "limited", "--recipe", "tools" },
+        &.{ "computers", "setup", "main", "--recipe=tools", "limited" },
+    }) |args| {
+        const r = try run(args);
+        try testing.expectEqualStrings("tools", r.optText(.computers_setup, "recipe").?);
+        try testing.expectEqualStrings("main", r.text(.computers_setup, "name"));
+    }
+
     // `-` is read as `_`, and a flag's value comes after it or after `=`.
     const q = try run(&.{ "--json", "record", "query", "3", "--kind", "file-change", "--kind=report", "--is", "fact", "--limit=5", "--since", "2026-11-30T09:00:00Z" });
     try testing.expectEqual(@as(?u64, 3), q.optNumber(.record_query, "computer"));
@@ -1365,6 +1376,10 @@ test "wrong command lines are refused, each by what is wrong" {
         .{ .args = &.{ "ports", "open", "1", "65536", "oneshot_callback" }, .want = .bad_value },
         .{ .args = &.{ "secrets", "add", "gh" }, .want = .missing },
         .{ .args = &.{ "secrets", "add", "gh", "--host", "a.com", "--value-stdin", "--value-fd", "3" }, .want = .exclusive },
+        // A computer is made from a recipe or given a copy of a folder, not both at once.
+        .{ .args = &.{ "computers", "setup", "main", "open", "--recipe", "tools", "--import", "/tmp" }, .want = .exclusive },
+        .{ .args = &.{ "computers", "setup", "main", "open", "--recipe" }, .want = .no_value },
+        .{ .args = &.{ "computers", "setup", "main", "open", "--recipe", "a-recipe-name-longer-than-the-sixty-three-bytes-a-recipe-is-registered-under" }, .want = .bad_value },
         .{ .args = &.{ "receipts", "get" }, .want = .form },
         .{ .args = &.{ "receipts", "get", "2", "--computer", "1", "--from", "1", "--to", "2" }, .want = .form },
         .{ .args = &.{ "receipts", "get", "--computer", "1", "--from", "1" }, .want = .form },

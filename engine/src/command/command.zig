@@ -149,7 +149,15 @@ fn writeVersion(w: *Writer, json: bool) Writer.Error!void {
 
 /// Says the failure, if any, and gives the exit code.
 fn finish(world: *const World, json: bool, failed: ?Failure) u8 {
-    const f = failed orelse return 0;
+    const f = failed orelse {
+        // What a command that was done still said on standard error, such as what a computer
+        // still needs, goes out with it.
+        world.err.flush() catch |err| switch (err) {
+            // Standard error cannot be written: the command was done all the same.
+            error.WriteFailed => {},
+        };
+        return 0;
+    };
     report(world, json, f) catch |err| switch (err) {
         // Standard error cannot be written: the exit code alone says what happened.
         error.WriteFailed => {},

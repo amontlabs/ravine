@@ -141,10 +141,17 @@ fn writeRecipeHelp(w: *Writer) Error!void {
         \\                           [--kernel <path>] [--libkrun <path>] [--gvproxy <path>]
         \\  ravine recipe stamp <name> <computer-dir> [--disk-mib N]
         \\
+        \\Make a computer from a registered recipe:
+        \\
+        \\  ravine computers setup <name> <network_mode> --recipe <recipe> [--host <host>]
+        \\
         \\Use --data <dir> to choose the data directory. plan defaults to this machine's
         \\architecture. build uses the architecture and runtime paths of the host doing the
         \\build. The default prepared base disk is <data>/base/disk.raw.
         \\stamp copies the cached disk to the destination and writes a fresh fork.token.
+        \\computers setup --recipe checks the recipe for the host's architecture, builds its
+        \\disk there when it is not kept, gives the computer a copy with an identity of its
+        \\own, allows the hosts the recipe allows, and names the secrets it needs.
         \\
     );
 }
