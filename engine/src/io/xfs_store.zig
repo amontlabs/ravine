@@ -377,8 +377,8 @@ pub const GrowError = error{
     NoSpace,
     /// `losetup` or `xfs_growfs` is not installed (`util-linux`, `xfsprogs`).
     ToolMissing,
-    /// A step failed. The store is as large as it was, or larger, and never smaller: growing it
-    /// again takes up where this stopped.
+    /// A step failed. The store is as large as it was, or larger, and never smaller: it can be
+    /// grown again.
     Failed,
     /// This system has no such store.
     Unsupported,
@@ -425,12 +425,13 @@ pub fn growStoreWith(path: [:0]const u8, growth: Growth, root: bool, tool: Tool)
     };
     if (!before.growable()) return error.NotAStoreFile;
     const backing = before.backing_file orelse return error.NotAStoreFile;
+    const loop = loopName(before.source.slice()) orelse return error.NotAStoreFile;
     var file_buf: sys.PathBuf = undefined;
     const file = sys.pathZ(&file_buf, "{s}", .{backing.slice()}) catch return error.Failed;
     const file_before = (sys.stat(file) catch return error.Failed).size;
-    // A growth cut short left a file larger than its file system: the same request finishes
-    // it, so the size to pass is the file system's, not the file's.
-    const target = try grownSize(@min(file_before, before.total_bytes), growth);
+    // The store's size is its loop device's, which is its file's unless a growth was cut short
+    // after the file was extended: the same request then finishes it.
+    const target = try grownSize(loopBytes(loop) orelse return error.Failed, growth);
     if (!root) return error.NeedsRoot;
 
     if (file_before < target) try extendFile(file, file_before, target);
@@ -449,6 +450,16 @@ pub fn growStoreWith(path: [:0]const u8, growth: Growth, root: bool, tool: Tool)
         .total_before = before.total_bytes,
         .total_after = after.total_bytes,
     };
+}
+
+/// The size of the loop device `name` (`loop7`), which the kernel says in sectors of 512 bytes.
+fn loopBytes(name: []const u8) ?u64 {
+    var path_buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&path_buf, "/sys/block/{s}/size", .{name}) catch return null;
+    var text_buf: [32]u8 = undefined;
+    const text = readSmall(path, &text_buf) orelse return null;
+    const sectors = std.fmt.parseInt(u64, std.mem.trimEnd(u8, text, "\n"), 10) catch return null;
+    return std.math.mul(u64, sectors, 512) catch null;
 }
 
 /// Makes the file at `path`, of `from` bytes, `to` bytes long, every block of the growth
@@ -653,6 +664,7 @@ test "a store named by RAVINE_TEST_XFS_STORE refuses whoever is not root and a s
     const file = try sys.pathZ(&file_buf, "{s}", .{before.backing_file.?.slice()});
     const file_before = (try sys.stat(file)).size;
 
+    try testing.expectError(error.NotLarger, growStoreWith(path, .{ .to = file_before }, true, noTool));
     try testing.expectError(error.NotLarger, growStoreWith(path, .{ .to = before.total_bytes }, true, noTool));
     try testing.expectError(error.NotLarger, growStoreWith(path, .{ .by = 0 }, true, noTool));
     try testing.expectError(error.NeedsRoot, growStoreWith(path, .{ .by = 64 * grow_unit }, false, noTool));
