@@ -1443,6 +1443,9 @@ test "a follow after a snapshot hands out the next event, never one past it" {
 
     var round: usize = 0;
     while (round < 5) : (round += 1) {
+        // The round before left an operation on the computer, its setup or a host being
+        // allowed: until it ends, the engine refuses the next call on that computer.
+        try support.waitIdle(tmp.path());
         const snap = try snapshotOf(a);
         defer gpa.free(snap);
         const n = try seqOf(snap);
