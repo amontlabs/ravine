@@ -16,8 +16,9 @@
 //! effects that change only the engine's own metadata and fails the others; `helper` runs every
 //! computer under its own `ravine-helper` (`--helper`, required with it), each set up from the disk
 //! `--base-disk` (required with it), with the libkrun, gvproxy and kernel the helper is given.
-//! Helpers are started by the engine itself unless `--launchd` makes each a launchd job. The
-//! helper flags are refused with the local driver. Every flag that takes a value refuses another
+//! Helpers are started by the engine itself unless `--launchd` makes each a launchd job, which
+//! only a Mac has: the flag is refused anywhere else. The helper flags are refused with the
+//! local driver. Every flag that takes a value refuses another
 //! flag in its place.
 //!
 //! On Linux the helper driver runs computers with KVM and forks their disks by sharing blocks:
@@ -301,6 +302,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 2;
     };
 
+    if (run.launchd and !sys.is_darwin) {
+        say("ravine-engine: --launchd is for a Mac: on this system the engine starts each helper itself", .{});
+        return 2;
+    }
     if (builtin.os.tag == .linux and run.driver == .helper) {
         if (refusedHost(dir)) return 1;
     }

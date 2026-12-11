@@ -954,8 +954,27 @@ pub fn monotonicNs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
+/// Fills `buf` with the system's random bytes. On Linux it is `getrandom`, which every kernel
+/// the helper runs on has: glibc before 2.36 has no `arc4random_buf`. A kernel that gives none
+/// ends the helper, which makes no key and no id without them.
 pub fn entropy(buf: []u8) void {
-    c.arc4random_buf(buf.ptr, buf.len);
+    switch (builtin.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            var done: usize = 0;
+            while (done < buf.len) {
+                const rc = linux.getrandom(buf[done..].ptr, buf.len - done, 0);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    else => c.abort(),
+                }
+                if (rc == 0) c.abort();
+                done += rc;
+            }
+        },
+        else => c.arc4random_buf(buf.ptr, buf.len),
+    }
 }
 
 test "a stream's waits end as soon as its cancel pipe is closed, whatever they wait for" {

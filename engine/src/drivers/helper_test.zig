@@ -16,6 +16,13 @@ const base_image = @import("base_image.zig");
 const core = engine.core;
 const api = engine.api;
 const sys = io.sys;
+
+/// Whether the driver starts a helper itself on this system: a Mac, and Linux. Elsewhere the
+/// tests that launch one are skipped.
+const spawns_helpers = sys.is_darwin or switch (@import("builtin").os.tag) {
+    .linux => true,
+    else => false,
+};
 const socket = io.socket;
 const c = std.c;
 const lease_mod = helper_daemon.lease;
@@ -1370,7 +1377,7 @@ test "with no view or no sink, an effect that needs one fails at once" {
 }
 
 test "letting the driver go stops a start that waits for its helper, and answers nothing after" {
-    if (!sys.is_darwin) return error.SkipZigTest;
+    if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
     try b.make(.{ .start_timeout_ms = 60_000, .helper_bin = "/usr/bin/true" });
     defer b.deinit();
@@ -1689,7 +1696,7 @@ test "an import the driver cannot take or place ends given up: an earlier issue 
 }
 
 test "on a Mac: a helper launched by the driver boots, a narrowing it fails ends gvproxy through the lifeline, and a restore launches the next generation" {
-    if (!sys.is_darwin) return error.SkipZigTest;
+    if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
     try b.make(.{});
     defer b.deinit();
@@ -1819,7 +1826,7 @@ test "on a Mac: a launchd helper's job is written and bootstrapped through launc
 }
 
 test "on a Mac: a restore of a paused computer whose new helper does not pause stops it, and reports its exit before the result" {
-    if (!sys.is_darwin) return error.SkipZigTest;
+    if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
     try b.make(.{});
     defer b.deinit();
@@ -2240,7 +2247,7 @@ fn lockFolder(b: *Bench, id: u64, locked: bool) !void {
 }
 
 test "a narrowing whose lease is not written is applied by the running helper all the same, and asked again until its lease is" {
-    if (!sys.is_darwin) return error.SkipZigTest;
+    if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
     var f: Fake = undefined;
     try launchdStarted(&b, &f);
@@ -2265,7 +2272,7 @@ test "a narrowing whose lease is not written is applied by the running helper al
 }
 
 test "a narrowing that reaches neither its lease nor the running helper stops the helper, whose gvproxy runs on that lease no more" {
-    if (!sys.is_darwin) return error.SkipZigTest;
+    if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
     var f: Fake = undefined;
     try launchdStarted(&b, &f);
@@ -2286,7 +2293,7 @@ test "a narrowing that reaches neither its lease nor the running helper stops th
 }
 
 test "a narrowing that cannot be handed to a worker cuts gvproxy at once and stops the helper" {
-    if (!sys.is_darwin) return error.SkipZigTest;
+    if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
     var f: Fake = undefined;
     try launchdStarted(&b, &f);
@@ -2399,7 +2406,7 @@ test "a secret attached again lifts its detach from the computer's mark, by atta
 }
 
 test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {
-    if (!sys.is_darwin) return error.SkipZigTest;
+    if (!spawns_helpers) return error.SkipZigTest;
     var b: Bench = undefined;
     try b.make(.{ .launch_mode = .launchd });
     defer b.deinit();

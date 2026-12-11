@@ -1,6 +1,7 @@
 //! The helper driver: the driver that carries out every effect with the helpers of the Mac
-//! (`computers-linux-main-on-a-mac`). It sets up each computer's folder, its disk and its lease,
-//! launches the computer's `ravine-helper` (by `posix_spawn`, or as a launchd job), talks to it
+//! (`computers-linux-main-on-a-mac`), and of a Linux host (`linux-server-host`). It sets up each
+//! computer's folder, its disk and its lease, launches the computer's `ravine-helper` (as its
+//! own child, `helper_daemon.spawn`, or on a Mac as a launchd job), talks to it
 //! over its control socket (`{data}/h/<hex16>.sock`), takes checkpoints, restores and forks with
 //! the storage of a stopped computer, writes the managed SSH entries, and opens sign-in links in
 //! the browser.
@@ -71,10 +72,11 @@ const Lease = lease_mod.Lease;
 
 /// How a helper is started.
 pub const LaunchMode = enum {
-    /// `posix_spawn` by the engine, which holds the write end of the helper's lifeline: for
-    /// development and the tests.
+    /// A child of the engine (`helper_daemon.spawn`), which holds the write end of the helper's
+    /// lifeline: for development and the tests on a Mac, and the one way a Linux host has. A
+    /// helper started so ends with the engine.
     direct,
-    /// A launchd job of the user's GUI domain, from a plist in the computer's folder.
+    /// A launchd job of the user's GUI domain, from a plist in the computer's folder: a Mac's.
     launchd,
 };
 
@@ -2149,8 +2151,8 @@ pub const HelperDriver = struct {
 
     const Launched = struct { pid: ?c.pid_t, lifeline: ?sys.Fd };
 
-    /// Starts the helper of generation `gen`: by `posix_spawn`, with the read end of its lifeline
-    /// at descriptor 3, or as a launchd job.
+    /// Starts the helper of generation `gen`: as a child of the engine, with the read end of its
+    /// lifeline at descriptor 3, or as a launchd job.
     fn launch(self: *HelperDriver, dir: [:0]const u8, id: u64, gen: u32) error{LaunchFailed}!Launched {
         var hex: [16]u8 = undefined;
         lease_mod.hex16(&hex, id);
