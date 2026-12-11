@@ -122,9 +122,31 @@ pub fn writeUsageIndented(w: *Writer, action: Action, indent: []const u8) Error!
 }
 
 pub fn writeHelp(w: *Writer, scope: parse.Scope) Error!void {
+    if (scope.recipe) return writeRecipeHelp(w);
     if (scope.action) |a| return writeActionHelp(w, a);
     if (scope.group) |g| return writeGroupHelp(w, g);
     return writeRavineHelp(w);
+}
+
+fn writeRecipeHelp(w: *Writer) Error!void {
+    try w.writeAll(
+        \\Manage recipes and build their disks in isolated computers.
+        \\
+        \\  ravine recipe add <name> <file.toml>
+        \\  ravine recipe list
+        \\  ravine recipe show <name>
+        \\  ravine recipe plan <name-or-file.toml> [--arch arm64|x86_64] [--json]
+        \\  ravine recipe remove <name>
+        \\  ravine recipe build <name> [--host <host>] [--helper <path>] [--base-disk <path>]
+        \\                           [--kernel <path>] [--libkrun <path>] [--gvproxy <path>]
+        \\  ravine recipe stamp <name> <computer-dir> [--disk-mib N]
+        \\
+        \\Use --data <dir> to choose the data directory. plan defaults to this machine's
+        \\architecture. build uses the architecture and runtime paths of the host doing the
+        \\build. The default prepared base disk is <data>/base/disk.raw.
+        \\stamp copies the cached disk to the destination and writes a fresh fork.token.
+        \\
+    );
 }
 
 fn writeRavineHelp(w: *Writer) Error!void {
@@ -153,6 +175,7 @@ fn writeRavineHelp(w: *Writer) Error!void {
         \\ravine store status and ravine store grow <size-gib> show and grow the store a Linux host
         \\keeps its computers' disks in. ravine engine relay and ravine proxy-vm <computer> are run by
         \\ssh on a host, for a ravine on another machine: they are not run by hand.
+        \\ravine recipe manages, preflights and builds recipes. Run ravine recipe --help for its actions.
         \\
     );
     try w.writeAll("\nFlags of every command:\n");
@@ -423,6 +446,7 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
         .proxy_vm_usage => try w.writeAll("ravine proxy-vm takes one computer id: ravine proxy-vm <computer> [--data <dir>]. ssh runs it on a host, for the ravine proxy of another machine."),
         .host_usage => try w.writeAll("ravine host takes one of: ravine host add <name> <ssh-target> [--remote-data <dir>], ravine host list, ravine host remove <name>, ravine host status [<name>]; each with or without --data <dir>."),
         .store_usage => try w.writeAll("ravine store takes one of: ravine store status [--host <name>], ravine store grow <size-gib> [--host <name>]; each with or without --data <dir>."),
+        .recipe_usage => try w.writeAll("Wrong arguments for ravine recipe."),
     }
 }
 

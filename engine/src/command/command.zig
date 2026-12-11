@@ -39,6 +39,7 @@ pub const ssh_install = @import("ssh_install.zig");
 pub const relay = @import("relay.zig");
 pub const host = @import("host.zig");
 pub const store = @import("store.zig");
+pub const recipe = @import("recipe.zig");
 
 const sys = io.sys;
 const default_data = io.default_data;
@@ -62,7 +63,7 @@ pub fn run(world: *const World, args: []const []const u8) u8 {
         .proxy_vm => |computer| return relay.runComputer(world, req.data, computer),
         .host => |given| return host.run(world, req.data, given),
         .store => |given| return store.run(world, req.data, given),
-        .run, .help, .version, .llms, .schema, .usage => {},
+        .recipe, .run, .help, .version, .llms, .schema, .usage => {},
     }
     var failed = executeRaw(world, &req) catch |err| switch (err) {
         error.OutOfMemory => @as(?Failure, .out_of_memory),
@@ -110,6 +111,7 @@ fn executeRaw(world: *const World, req: *const parse.Request) error{ OutOfMemory
         .proxy_vm => return .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } },
         .host => return .{ .usage = .{ .scope = .{}, .problem = .host_usage } },
         .store => return .{ .usage = .{ .scope = .{}, .problem = .store_usage } },
+        .recipe => |given| return recipe.execute(world, req, given),
         .run => |*parsed| {
             var buf: sys.PathBuf = undefined;
             const found = req.data orelse default_data.defaultData(&buf, world.env, world.darwin) catch |err| switch (err) {
@@ -165,6 +167,7 @@ fn writeMessage(w: *Writer, f: *const Failure) Writer.Error!void {
         .manifest_unreadable, .digest_not_given => try w.writeAll(failure.about(f.*)),
         .import_failed => |*line| try text.writeImportFailed(w, line),
         .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => try w.writeAll(failure.about(f.*)),
+        .recipe => try w.writeAll(failure.about(f.*)),
     }
 }
 
@@ -189,6 +192,8 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
             try w.writeAll("Usage:\n");
             try help.writeUsageIndented(w, a, "  ");
             try w.print("Run ravine {s} {s} --help for its arguments and flags.\n", .{ @tagName(table.groupOf(a)), table.nameOf(a) });
+        } else if (u.scope.recipe) {
+            try w.writeAll("Run ravine recipe --help for its actions.\n");
         } else if (u.scope.group) |g| {
             try w.print("Run ravine {s} --help for its actions.\n", .{@tagName(g)});
         } else try w.writeAll("Run ravine --help for the groups.\n"),
@@ -197,6 +202,7 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => {},
         .manifest_refused, .manifest_unreadable, .digest_not_given, .import_failed => {},
         .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => {},
+        .recipe => {},
     }
     try w.flush();
 }
@@ -259,6 +265,7 @@ pub const FdWriter = struct {
 /// Set by a signal while `engine follow` runs, which then stops.
 var stop: std.atomic.Value(bool) = .init(false);
 var following: std.atomic.Value(bool) = .init(false);
+var building_recipe: std.atomic.Value(bool) = .init(false);
 /// Whether standard output may end inside a line: a write of it is held, or what was written
 /// ends inside one.
 var out_line_open: std.atomic.Value(bool) = .init(false);
@@ -272,13 +279,17 @@ const stop_grace_s = 1;
 /// throwing away what was typed: no part of a secret's value is left for the shell. `engine
 /// follow` then finishes the line it was printing and stops at its next look, with 0, and
 /// `onAlarm` ends it after `stop_grace_s` if anything holds it, with 4 when that may cut a line;
-/// anything else ends at once, as the signal would end it.
+/// a recipe build stops after it has ended its helper. Other commands end at once.
 fn onSignal(sig: std.posix.SIG) callconv(.c) void {
     secret_input.restoreEcho();
     if (following.load(.acquire)) {
         if (!stop.swap(true, .acq_rel)) _ = std.c.alarm(stop_grace_s);
         const fd = follow_fd.load(.acquire);
         if (fd >= 0) _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
+        return;
+    }
+    if (building_recipe.load(.acquire)) {
+        stop.store(true, .release);
         return;
     }
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
@@ -401,6 +412,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .stdin = std.c.STDIN_FILENO,
         .cwd = cwd,
         .stop = &stop,
+        .building_recipe = &building_recipe,
         .following = &following,
         .follow_fd = &follow_fd,
         .width = if (sys.terminalColumns(std.c.STDOUT_FILENO)) |cols| @max(cols, text.width_min) else 100,
@@ -447,4 +459,5 @@ test {
     _ = relay;
     _ = host;
     _ = store;
+    _ = recipe;
 }

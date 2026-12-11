@@ -59,6 +59,8 @@ pub const World = struct {
     cwd: ?[]const u8 = null,
     /// Set when the process is asked to stop: `engine follow` ends at its next look.
     stop: ?*const std.atomic.Value(bool) = null,
+    /// Set while a local recipe build owns a helper, so a signal lets it clean up.
+    building_recipe: ?*std.atomic.Value(bool) = null,
     /// Set while `engine follow` runs, so that a signal asks it to stop rather than ending the
     /// process at once.
     following: ?*std.atomic.Value(bool) = null,
@@ -2102,7 +2104,7 @@ fn ruleOfLine(args: []const []const u8) !api.Rule {
     const req = parse.parse(args);
     return switch (req.what) {
         .run => |*p| try ruleOf(p),
-        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => error.TestUnexpectedResult,
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => error.TestUnexpectedResult,
     };
 }
 

@@ -28,6 +28,7 @@ const command = @import("command");
 const ravine = @import("ravine_client");
 const ravine_bin = @import("ravine_bin");
 const client_mod = @import("client");
+const recipes = @import("recipes");
 
 const api = engine.api;
 const sys = io.sys;
@@ -2031,7 +2032,7 @@ test "a command line made from each action's schema reads, and one without a req
             try commandLineOf(a, action, form, &words);
             switch (command.parse.parse(words.items).what) {
                 .run => |p| try testing.expectEqual(action, p.action),
-                .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => {
+                .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => {
                     for (words.items) |w| std.debug.print("{s} ", .{w});
                     std.debug.print("does not read\n", .{});
                     return error.TestUnexpectedResult;
@@ -2044,7 +2045,7 @@ test "a command line made from each action's schema reads, and one without a req
                 try fewer.appendSlice(a, words.items[drop + 1 ..]);
                 switch (command.parse.parse(fewer.items).what) {
                     .usage => {},
-                    .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => {
+                    .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => {
                         for (fewer.items) |w| std.debug.print("{s} ", .{w});
                         std.debug.print("still reads\n", .{});
                         return error.TestUnexpectedResult;
@@ -2077,7 +2078,7 @@ test "a command line made from each action's schema reads, and one without a req
         }
         const reads = switch (command.parse.parse(case.args).what) {
             .run => true,
-            .usage, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => false,
+            .usage, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => false,
         };
         try testing.expectEqual(case.holds, reads);
     }
@@ -4116,4 +4117,227 @@ test "a list of hosts that does not read fails a command that needs it before an
     try testing.expectEqualStrings("not a list of hosts", kept);
     stopped = true;
     try r.stop(gpa);
+}
+
+const recipe_system = "system = \"ubuntu-26.04\"\n";
+const recipe_source = "# Development tools\n" ++ recipe_system ++
+    "\n[packages]\ngit = \"latest\"\n" ++
+    "\n[agents]\nclaude-code = { version = \"2.1.345\", sha256 = \"" ++ @as([64]u8, @splat('a')) ++ "\" }\n" ++
+    "\n[rules]\nallow = [\"github.com\"]\n" ++
+    "\n[secrets]\nrequire = [\"GITHUB_TOKEN\"]\n";
+
+test "ravine recipe add, list, show, plan and remove work without an engine" {
+    var tmp = try support.TmpDir.make("cmd-recipe");
+    defer tmp.remove();
+    try sys.writeFileAtomic(tmp.path(), "tools.toml", recipe_source);
+    var file_buf: sys.PathBuf = undefined;
+    const file = try tmp.sub(&file_buf, "tools.toml");
+
+    const add = try runProgram(&.{ "recipe", "add", "tools", file, "--data", tmp.path() }, null);
+    defer add.deinit();
+    try add.expectCode(0);
+    for ([_][]const u8{ "Registered tools", "git latest", "claude-code 2.1.345", "github.com", "GITHUB_TOKEN", "Content hash" }) |line| {
+        try expectHolds(add.out, line);
+    }
+    const source = try readFile(tmp.path(), "recipes/definitions/tools/recipe.toml");
+    defer gpa.free(source);
+    try expectLacks(source, "Development tools");
+    const lock = try readFile(tmp.path(), "recipes/definitions/tools/lock.json");
+    defer gpa.free(lock);
+    try expectHolds(lock, "\"nixpkgs_rev\"");
+
+    const list = try runIn(tmp.path(), &.{ "recipe", "list" }, .{});
+    defer list.deinit();
+    try list.expectCode(0);
+    try expectHolds(list.out, "tools  ubuntu-26.04  1  1  ");
+    try expectHolds(list.out, "  no\n");
+
+    const show = try runIn(tmp.path(), &.{ "recipe", "show", "tools" }, .{});
+    defer show.deinit();
+    try show.expectCode(0);
+    try expectHolds(show.out, source);
+    try expectHolds(show.out, lock);
+
+    const named = try runIn(tmp.path(), &.{ "recipe", "plan", "tools", "--arch", "x86_64", "--json" }, .{});
+    defer named.deinit();
+    try named.expectCode(0);
+    try expectHolds(named.out, "\"ok\":true");
+    try expectHolds(named.out, "\"arch\":\"x86_64\"");
+    const planned_file = try runArgs(&.{ "recipe", "plan", file, "--arch=arm64" }, .{});
+    defer planned_file.deinit();
+    try planned_file.expectCode(0);
+    try expectHolds(planned_file.out, "A computer of ubuntu-26.04 on arm64");
+
+    var def_buf: sys.PathBuf = undefined;
+    const definition = try tmp.sub(&def_buf, "recipes/definitions/tools");
+    try sys.writeFileAtomic(definition, "recipe.toml", recipe_source ++ "\n[computer]\ncpus = 8\n");
+    const changed = try runIn(tmp.path(), &.{ "recipe", "plan", "tools" }, .{});
+    defer changed.deinit();
+    try changed.expectCode(1);
+    try expectHolds(changed.err, "does not match the recipe");
+
+    const removed = try runIn(tmp.path(), &.{ "recipe", "remove", "tools" }, .{});
+    defer removed.deinit();
+    try removed.expectCode(0);
+    const empty = try runIn(tmp.path(), &.{ "recipe", "list" }, .{});
+    defer empty.deinit();
+    try empty.expectCode(0);
+    try testing.expectEqualStrings("No recipes are registered.\n", empty.out);
+    const missing = try runIn(tmp.path(), &.{ "recipe", "show", "tools" }, .{});
+    defer missing.deinit();
+    try missing.expectCode(1);
+    try expectHolds(missing.err, "No recipe is registered");
+}
+
+test "ravine recipe preflight refuses unknown keys, pieces, invalid checksums and private hosts" {
+    var tmp = try support.TmpDir.make("cmd-recipe-refusals");
+    defer tmp.remove();
+    var file_buf: sys.PathBuf = undefined;
+    const file = try tmp.sub(&file_buf, "refused.toml");
+    const cases = [_]struct { source: []const u8, reason: []const u8 }{
+        .{ .source = "unrecognized = true\n", .reason = "unrecognized" },
+        .{ .source = "pieces = []\n", .reason = "recipes-of-pieces" },
+        .{ .source = "\n[agents]\nclaude-code = { version = \"2.1.345\", sha256 = \"abc\" }\n", .reason = "64 lower-case hex digits" },
+        .{ .source = "\n[rules]\nallow = [\"localhost\"]\n", .reason = "loopback" },
+        .{ .source = "\n[agents]\nclaude-code = { version = \"2.1.345\", sha256_arm64 = \"" ++ @as([64]u8, @splat('a')) ++ "\" }\n", .reason = "agent_checksum_missing" },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(gpa, u8, &.{ recipe_system, case.source });
+        defer gpa.free(source);
+        try sys.writeFileAtomic(tmp.path(), "refused.toml", source);
+        const plan = try runProgram(&.{ "recipe", "plan", file, "--arch", "x86_64", "--json" }, null);
+        defer plan.deinit();
+        try plan.expectCode(1);
+        try expectHolds(plan.out, "\"ok\":false");
+        try expectHolds(plan.out, case.reason);
+    }
+    try sys.writeFileAtomic(tmp.path(), "refused.toml", recipe_system ++ "pieces = []\n");
+    const add = try runIn(tmp.path(), &.{ "recipe", "add", "refused", file }, .{});
+    defer add.deinit();
+    try add.expectCode(1);
+    try expectHolds(add.out, "recipes-of-pieces");
+    const empty = try runIn(tmp.path(), &.{ "recipe", "list" }, .{});
+    defer empty.deinit();
+    try empty.expectCode(0);
+    try testing.expectEqualStrings("No recipes are registered.\n", empty.out);
+}
+
+test "ravine recipe build sends TOML and its lock inline over SSH to a registered host" {
+    var local = try support.TmpDir.make("cmd-recipe-local");
+    defer local.remove();
+    var remote_data = try support.TmpDir.make("cmd-recipe-remote");
+    defer remote_data.remove();
+    try sys.writeFileAtomic(local.path(), "tools.toml", recipe_source);
+    var file_buf: sys.PathBuf = undefined;
+    const file = try local.sub(&file_buf, "tools.toml");
+    const added = try runIn(local.path(), &.{ "recipe", "add", "tools", file }, .{});
+    defer added.deinit();
+    try added.expectCode(0);
+
+    const host = try runArgs(&.{ "host", "add", "devbox", "me@devbox", "--data", local.path(), "--remote-data", remote_data.path() }, .{});
+    defer host.deinit();
+    try host.expectCode(0);
+
+    var ssh_buf: sys.PathBuf = undefined;
+    const body = try std.fmt.allocPrint(gpa,
+        \\[ "$RAVINE_TARGET" = me@devbox ] && [ "$#" = 6 ] || exit 91
+        \\[ "$1 $2 $3 $4 $5" = "ravine recipe import-and-build tools --data" ] || exit 92
+        \\[ "$6" = '{s}' ] || exit 93
+        \\shift
+        \\exec '{s}' "$@" 2>'{s}/build.stderr'
+    , .{ remote_data.path(), ravine_bin.path, remote_data.path() });
+    defer gpa.free(body);
+    const fake = try io.remote.writeFakeSsh(local.path(), "ssh", body, &ssh_buf);
+    var base_buf: sys.PathBuf = undefined;
+    const missing_base = try remote_data.sub(&base_buf, "missing base.raw");
+    var default_base_buf: sys.PathBuf = undefined;
+    const default_base = try remote_data.sub(&default_base_buf, "base");
+    try sys.mkdirPrivate(default_base);
+    try sys.writeFileAtomic(default_base, "disk.raw", "prepared disk");
+    const sent = try runIn(local.path(), &.{ "recipe", "build", "tools", "--host", "devbox", "--base-disk", missing_base }, .{ .ssh = fake });
+    defer sent.deinit();
+    // The real receiver imports the pair, then refuses the absent prepared base disk.
+    try sent.expectCode(1);
+    try expectHolds(sent.err, "The host refused the recipe build.");
+    const remote_error = try readFile(remote_data.path(), "build.stderr");
+    defer gpa.free(remote_error);
+    try expectHolds(remote_error, "The prepared base disk is missing.");
+    var cache_buf: sys.PathBuf = undefined;
+    // The override reaches the receiver on stdin. The default disk would have started a build.
+    try testing.expectError(error.NotFound, sys.stat(try remote_data.sub(&cache_buf, "recipes/cache")));
+    for ([_][]const u8{ "recipe.toml", "lock.json" }) |leaf| {
+        const rel = try std.fmt.allocPrint(gpa, "recipes/definitions/tools/{s}", .{leaf});
+        defer gpa.free(rel);
+        const from = try readFile(local.path(), rel);
+        defer gpa.free(from);
+        const to = try readFile(remote_data.path(), rel);
+        defer gpa.free(to);
+        try testing.expectEqualStrings(from, to);
+    }
+}
+
+test "ravine recipe build finds the published disk and stamp gives each copy its own token" {
+    var tmp = try support.TmpDir.make("cmd-recipe-stamp");
+    defer tmp.remove();
+    const registry: recipes.Registry = .{ .s = &sys.real, .data_dir = tmp.path() };
+    var diag: recipes.toml.Diagnostic = .{};
+    const registered = try registry.register(gpa, "tools", recipe_system, &.pinned, &diag);
+    const key: recipes.store.CacheKey = .{ .arch = .native, .content_hash = registered.content_hash };
+
+    try sys.writeFileAtomic(tmp.path(), "base.raw", "prepared base");
+    var base_buf: sys.PathBuf = undefined;
+    const base = try tmp.sub(&base_buf, "base.raw");
+    const info = try sys.stat(base);
+    const base_id = try std.fmt.allocPrint(gpa, "{x}:{x}:{x}:{x}", .{ info.dev, info.ino, info.size, info.mtime_ns });
+    defer gpa.free(base_id);
+    var root_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&root_buf, "recipes/cache"));
+    var cache_buf: sys.PathBuf = undefined;
+    const cache = try recipes.store.cachePath(&cache_buf, tmp.path(), &key, "");
+    try sys.mkdirPrivate(cache);
+    const disk = "cached recipe disk";
+    try sys.writeFileAtomic(cache, recipes.store.disk_file, disk);
+    const meta = try recipes.store.Meta.init(key, registered.pin, base_id, disk.len);
+    try recipes.store.writeMeta(&sys.real, cache, &meta);
+
+    const build = try runProgram(&.{ "recipe", "build", "tools", "--data", tmp.path(), "--base-disk", base }, null);
+    defer build.deinit();
+    try build.expectCode(0);
+    try expectHolds(build.out, "Found cached recipe disk");
+    try expectHolds(build.out, cache);
+    try expectHolds(build.out, &key.content_hash);
+
+    const list = try runIn(tmp.path(), &.{ "recipe", "list" }, .{});
+    defer list.deinit();
+    try list.expectCode(0);
+    try expectHolds(list.out, "  yes\n");
+
+    var first_buf: sys.PathBuf = undefined;
+    var second_buf: sys.PathBuf = undefined;
+    const first = try tmp.sub(&first_buf, "first");
+    const second = try tmp.sub(&second_buf, "second");
+    for ([_][:0]const u8{ first, second }) |dir| {
+        const stamped = try runProgram(&.{ "recipe", "stamp", "tools", dir, "--disk-mib", "1", "--data", tmp.path() }, null);
+        defer stamped.deinit();
+        try stamped.expectCode(0);
+        const copy = try readFile(dir, recipes.store.disk_file);
+        defer gpa.free(copy);
+        try testing.expectEqual(@as(usize, 1024 * 1024), copy.len);
+        try testing.expectEqualStrings(disk, copy[0..disk.len]);
+    }
+    const a = try readFile(first, recipes.builder.fork_token_file);
+    defer gpa.free(a);
+    const b = try readFile(second, recipes.builder.fork_token_file);
+    defer gpa.free(b);
+    try testing.expectEqual(@as(usize, recipes.builder.token_len), a.len);
+    try testing.expectEqual(a.len, b.len);
+    try testing.expect(!std.mem.eql(u8, a, b));
+
+    const again = try runIn(tmp.path(), &.{ "recipe", "stamp", "tools", first, "--disk-mib", "1" }, .{});
+    defer again.deinit();
+    try again.expectCode(1);
+    try expectHolds(again.err, "already contains a disk");
+    const still = try readFile(first, recipes.builder.fork_token_file);
+    defer gpa.free(still);
+    try testing.expectEqualStrings(a, still);
 }

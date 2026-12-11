@@ -28,6 +28,12 @@ pub const Arch = enum {
     arm64,
     x86_64,
 
+    pub const native: Arch = switch (@import("builtin").cpu.arch) {
+        .aarch64 => .arm64,
+        .x86_64 => .x86_64,
+        else => @compileError("recipes require an arm64 or x86_64 host"),
+    };
+
     pub fn name(a: Arch) []const u8 {
         return switch (a) {
             .arm64 => "arm64",

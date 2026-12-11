@@ -890,24 +890,17 @@ fn writeErrors(jw: *Stringify) Error!void {
             failure.Failure{ .usage = .{ .scope = .{}, .problem = .no_group } }
         else if (std.mem.eql(u8, name, "manifest_refused"))
             failure.Failure{ .manifest_refused = .{ .code = .manifest_refused, .reason = .{}, .field = .{} } }
+        else if (std.mem.eql(u8, name, "recipe"))
+            // These names come from the payload, like the engine's refusals.
+            null
         else if (std.mem.eql(u8, name, "import_failed"))
             // Named by the failure its line tells, as `refused` is: each is listed with the codes.
             null
         else
             @unionInit(failure.Failure, name, {});
-        if (f) |known| {
-            try jw.beginObject();
-            try jw.objectField("name");
-            try jw.write(failure.nameOf(known));
-            try jw.objectField("exit");
-            try jw.write(@backingInt(failure.exitOf(known)));
-            try jw.objectField("about");
-            try jw.write(failure.about(known));
-            try jw.objectField("from");
-            try jw.write("command");
-            try jw.endObject();
-        }
+        if (f) |known| try writeCommandError(jw, known);
     }
+    for (std.enums.values(failure.RecipeFailure)) |code| try writeCommandError(jw, .{ .recipe = code });
     for (std.enums.values(api.ErrorCode)) |code| {
         const said_already = for (comptime std.meta.fieldNames(failure.Failure)) |name| {
             if (std.mem.eql(u8, name, @tagName(code))) break true;
@@ -925,6 +918,19 @@ fn writeErrors(jw: *Stringify) Error!void {
         try jw.endObject();
     }
     try jw.endArray();
+}
+
+fn writeCommandError(jw: *Stringify, known: failure.Failure) Error!void {
+    try jw.beginObject();
+    try jw.objectField("name");
+    try jw.write(failure.nameOf(known));
+    try jw.objectField("exit");
+    try jw.write(@backingInt(failure.exitOf(known)));
+    try jw.objectField("about");
+    try jw.write(failure.about(known));
+    try jw.objectField("from");
+    try jw.write("command");
+    try jw.endObject();
 }
 
 fn writeGlobalFlags(jw: *Stringify) Error!void {

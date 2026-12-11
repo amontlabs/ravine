@@ -67,6 +67,82 @@ pub const Failure = union(enum) {
     /// The action reads or writes a path of the machine its engine runs on, and was asked of
     /// another machine's engine, where the path would name another file.
     path_on_another_host,
+    recipe: RecipeFailure,
+};
+
+pub const RecipeFailure = enum {
+    invalid_recipe_name,
+    recipe_not_found,
+    recipe_source_unreadable,
+    recipe_source_too_large,
+    recipe_preflight_refused,
+    recipe_lock_invalid,
+    recipe_registry_busy,
+    recipe_io_failed,
+    recipe_transfer_invalid,
+    recipe_transfer_failed,
+    recipe_base_missing,
+    recipe_build_failed,
+    recipe_build_timed_out,
+    recipe_disk_refused,
+    recipe_not_built,
+    recipe_disk_exists,
+    recipe_no_space,
+    recipe_cancelled,
+    recipe_remote_refused,
+    recipe_remote_failed,
+
+    fn exit(r: RecipeFailure) Exit {
+        return switch (r) {
+            .invalid_recipe_name,
+            .recipe_not_found,
+            .recipe_source_too_large,
+            .recipe_preflight_refused,
+            .recipe_lock_invalid,
+            .recipe_registry_busy,
+            .recipe_transfer_invalid,
+            .recipe_base_missing,
+            .recipe_build_failed,
+            .recipe_build_timed_out,
+            .recipe_disk_refused,
+            .recipe_not_built,
+            .recipe_disk_exists,
+            .recipe_no_space,
+            .recipe_remote_refused,
+            => .refused,
+            .recipe_source_unreadable,
+            .recipe_io_failed,
+            .recipe_transfer_failed,
+            .recipe_cancelled,
+            .recipe_remote_failed,
+            => .failed,
+        };
+    }
+
+    fn message(r: RecipeFailure) []const u8 {
+        return switch (r) {
+            .invalid_recipe_name => "Use 1 to 63 lowercase letters, digits or hyphens for the recipe name, starting with a letter or digit.",
+            .recipe_not_found => "No recipe is registered under this name. Run ravine recipe list to see registered recipes.",
+            .recipe_source_unreadable => "The recipe TOML file could not be read.",
+            .recipe_source_too_large => "The recipe TOML file exceeds the parser's size limit.",
+            .recipe_preflight_refused => "The recipe failed preflight.",
+            .recipe_lock_invalid => "The recipe lock is damaged or does not match the recipe.",
+            .recipe_registry_busy => "Another operation holds the recipe's lock.",
+            .recipe_io_failed => "Ravine could not read or write the recipe files or the computer's disk.",
+            .recipe_transfer_invalid => "The recipe transfer on standard input is incomplete or invalid.",
+            .recipe_transfer_failed => "The recipe and lock could not be sent over SSH.",
+            .recipe_base_missing => "The prepared base disk is missing. Prepare the host's base disk or give --base-disk.",
+            .recipe_build_failed => "The recipe build computer could not start or its build failed.",
+            .recipe_build_timed_out => "The recipe build computer did not power off before the build deadline.",
+            .recipe_disk_refused => "The recipe build did not leave a usable disk.",
+            .recipe_not_built => "This host has no cached disk for the recipe. Run ravine recipe build first.",
+            .recipe_disk_exists => "The destination already contains a disk.",
+            .recipe_no_space => "There is too little space for the recipe disk.",
+            .recipe_cancelled => "The recipe build was cancelled.",
+            .recipe_remote_refused => "The host refused the recipe build.",
+            .recipe_remote_failed => "The recipe build command on the host failed.",
+        };
+    }
 };
 
 /// The failure an import's line tells, when it tells one.
@@ -104,6 +180,7 @@ pub fn nameOf(f: Failure) []const u8 {
         .manifest_unreadable, .digest_not_given => @tagName(f),
         .import_failed => |*line| @tagName(importCode(line)),
         .unknown_host, .host_unreachable, .hosts_unreadable, .path_on_another_host => @tagName(f),
+        .recipe => |r| @tagName(r),
     };
 }
 
@@ -143,6 +220,7 @@ pub fn exitOf(f: Failure) Exit {
         .unknown_host, .path_on_another_host => .refused,
         .host_unreachable => .engine_unreachable,
         .hosts_unreadable => .failed,
+        .recipe => |r| r.exit(),
     };
 }
 
@@ -239,6 +317,7 @@ pub fn about(f: Failure) []const u8 {
         .host_unreachable => "The host does not answer over ssh, or no engine runs there. ravine host status says which hosts answer.",
         .hosts_unreadable => "The list of hosts, hosts.json in the data directory, could not be read as a list of hosts: nothing was done, and the file is left as it is.",
         .path_on_another_host => "This action reads or writes a path on the machine its engine runs on, and another machine's engine would read it as a path of its own: run it on that host.",
+        .recipe => |r| r.message(),
     };
 }
 

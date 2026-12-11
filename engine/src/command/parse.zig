@@ -20,6 +20,7 @@ const table = @import("table.zig");
 const time = @import("time.zig");
 const ssh = @import("ssh");
 const fleet = @import("io").hosts;
+const recipes = @import("recipes");
 
 const api = engine.api;
 const input = engine.core.input;
@@ -232,6 +233,7 @@ fn requireWords(comptime p: Param, comptime E: type) void {
 pub const Scope = struct {
     group: ?api.Group = null,
     action: ?Action = null,
+    recipe: bool = false,
 };
 
 /// What is wrong with a command line. A text it holds is a word of the command line.
@@ -290,6 +292,7 @@ pub const Problem = union(enum) {
     host_usage,
     /// `ravine store` is given no action it has, or the wrong words for it.
     store_usage,
+    recipe_usage,
 };
 
 pub const Usage = struct {
@@ -305,7 +308,7 @@ pub const Usage = struct {
             .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value => null,
             .missing, .extra_argument, .no_value, .takes_no_value, .bad_value, .too_many, .exclusive, .form => null,
             .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long, .proxy_usage, .ssh_install_usage => null,
-            .bad_host, .host_conflict, .relay_usage, .proxy_vm_usage, .host_usage, .store_usage => null,
+            .bad_host, .host_conflict, .relay_usage, .proxy_vm_usage, .host_usage, .store_usage, .recipe_usage => null,
         };
     }
 };
@@ -331,6 +334,26 @@ pub const What = union(enum) {
     host: HostArgs,
     /// `ravine store ...`, the store a Linux host keeps its computers' disks in.
     store: StoreArgs,
+    recipe: RecipeArgs,
+};
+
+pub const RecipePaths = struct {
+    helper: ?[]const u8 = null,
+    base_disk: ?[]const u8 = null,
+    kernel: ?[]const u8 = null,
+    libkrun: ?[]const u8 = null,
+    gvproxy: ?[]const u8 = null,
+};
+
+pub const RecipeArgs = union(enum) {
+    add: struct { name: []const u8, file: []const u8 },
+    list,
+    show: []const u8,
+    plan: struct { source: []const u8, arch: ?recipes.catalog.Arch },
+    remove: []const u8,
+    build: struct { name: []const u8, paths: RecipePaths },
+    import_and_build: []const u8,
+    stamp: struct { name: []const u8, dir: []const u8, disk_mib: ?u64 },
 };
 
 /// What `ravine host` is given.
@@ -767,6 +790,112 @@ fn parseStore(args: []const []const u8) Request {
     return withWhat(req, usage);
 }
 
+/// Locates the group after any leading data or output flags.
+fn recipeGroup(args: []const []const u8) ?usize {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const word = args[i];
+        if (std.mem.eql(u8, word, "recipe")) return i;
+        if (std.mem.eql(u8, word, "--json")) continue;
+        if (flagValue(args, &i, "--data") != null) continue;
+        return null;
+    }
+    return null;
+}
+
+fn parseRecipe(args: []const []const u8, group: usize) Request {
+    const usage: What = .{ .usage = .{ .scope = .{ .recipe = true }, .problem = .recipe_usage } };
+    var req: Request = .{ .json = false, .data = null, .what = usage };
+    var words: [3][]const u8 = undefined;
+    var len: usize = 0;
+    var help = false;
+    var paths: RecipePaths = .{};
+    var has_paths = false;
+    var arch: ?recipes.catalog.Arch = null;
+    var disk_mib: ?u64 = null;
+    var i: usize = 0;
+    var only_arguments = false;
+    args_loop: while (i < args.len) : (i += 1) {
+        if (i == group) continue;
+        const word = args[i];
+        if (!only_arguments and std.mem.eql(u8, word, "--")) {
+            only_arguments = true;
+            continue;
+        }
+        if (!only_arguments and isFlag(word)) {
+            if (std.mem.eql(u8, word, "--help") or std.mem.eql(u8, word, "-h")) {
+                help = true;
+                continue;
+            }
+            if (std.mem.eql(u8, word, "--json")) {
+                req.json = true;
+                continue;
+            }
+            inline for (.{
+                .{ "--data", &req.data },
+                .{ "--host", &req.host },
+                .{ "--helper", &paths.helper },
+                .{ "--base-disk", &paths.base_disk },
+                .{ "--kernel", &paths.kernel },
+                .{ "--libkrun", &paths.libkrun },
+                .{ "--gvproxy", &paths.gvproxy },
+            }) |pair| {
+                if (flagValue(args, &i, pair[0])) |value| {
+                    if (value.len == 0 or isFlag(value) or pair[1].* != null) return req;
+                    pair[1].* = value;
+                    if (comptime !std.mem.eql(u8, pair[0], "--data") and !std.mem.eql(u8, pair[0], "--host")) has_paths = true;
+                    continue :args_loop;
+                }
+            }
+            if (flagValue(args, &i, "--arch")) |value| {
+                if (arch != null) return req;
+                arch = recipes.catalog.Arch.parse(value) orelse return req;
+                continue;
+            }
+            if (flagValue(args, &i, "--disk-mib")) |value| {
+                if (disk_mib != null) return req;
+                const mib = wholeNumber(value) orelse return req;
+                if (mib == 0 or mib > std.math.maxInt(i64) / (1024 * 1024)) return req;
+                disk_mib = mib;
+                continue;
+            }
+            return req;
+        }
+        if (len == words.len or word.len == 0) return req;
+        words[len] = word;
+        len += 1;
+    }
+    if (help) return withWhat(req, .{ .help = .{ .recipe = true } });
+    if (len == 0) return req;
+    const action = words[0];
+    if (sameName(action, "plan")) {
+        if (len != 2 or has_paths or req.host != null or disk_mib != null) return req;
+        return withWhat(req, .{ .recipe = .{ .plan = .{ .source = words[1], .arch = arch } } });
+    }
+    if (req.json or arch != null) return req;
+    if (sameName(action, "build")) {
+        if (len != 2 or disk_mib != null) return req;
+        if (req.host) |host| {
+            if (std.mem.eql(u8, host, fleet.local_name)) {
+                req.host = null;
+            } else if (!fleet.validName(host)) return req;
+        }
+        return withWhat(req, .{ .recipe = .{ .build = .{ .name = words[1], .paths = paths } } });
+    }
+    if (has_paths or req.host != null) return req;
+    if (sameName(action, "stamp")) {
+        if (len != 3) return req;
+        return withWhat(req, .{ .recipe = .{ .stamp = .{ .name = words[1], .dir = words[2], .disk_mib = disk_mib } } });
+    }
+    if (disk_mib != null) return req;
+    if (len == 1 and sameName(action, "list")) return withWhat(req, .{ .recipe = .list });
+    if (len == 3 and sameName(action, "add")) return withWhat(req, .{ .recipe = .{ .add = .{ .name = words[1], .file = words[2] } } });
+    if (len == 2 and sameName(action, "show")) return withWhat(req, .{ .recipe = .{ .show = words[1] } });
+    if (len == 2 and sameName(action, "remove")) return withWhat(req, .{ .recipe = .{ .remove = words[1] } });
+    if (len == 2 and sameName(action, "import_and_build")) return withWhat(req, .{ .recipe = .{ .import_and_build = words[1] } });
+    return req;
+}
+
 /// `ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]`.
 fn parseSshInstall(args: []const []const u8) Request {
     var req: Request = .{ .json = false, .data = null, .what = .version };
@@ -809,6 +938,7 @@ fn parseSshInstall(args: []const []const u8) Request {
 
 /// Reads the command line, without the program's name.
 pub fn parse(args: []const []const u8) Request {
+    if (recipeGroup(args)) |group| return parseRecipe(args, group);
     if (args.len > 0 and std.mem.eql(u8, args[0], "proxy")) return parseProxy(args[1..]);
     if (args.len > 0 and sameName(args[0], "ssh_install")) return parseSshInstall(args[1..]);
     if (args.len > 0 and sameName(args[0], "proxy_vm")) return parseProxyVm(args[1..]);
@@ -1109,14 +1239,14 @@ fn run(args: []const []const u8) !Parsed {
     const req = parse(args);
     return switch (req.what) {
         .run => |p| p,
-        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => error.TestUnexpectedResult,
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => error.TestUnexpectedResult,
     };
 }
 
 fn problemOf(args: []const []const u8) !Problem {
     return switch (parse(args).what) {
         .usage => |u| u.problem,
-        .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => error.TestUnexpectedResult,
+        .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => error.TestUnexpectedResult,
     };
 }
 
@@ -1268,7 +1398,7 @@ test "a secret's value is never taken from the command line, and the word after 
     }) |args| {
         const u = switch (parse(args).what) {
             .usage => |u| u,
-            .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => return error.TestUnexpectedResult,
+            .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => return error.TestUnexpectedResult,
         };
         try testing.expect(std.meta.activeTag(u.problem) == .secret_value_flag);
     }
@@ -1453,7 +1583,7 @@ test "a computer is named by its id or its name, on this machine unless the comm
         const req = parse(args);
         switch (req.what) {
             .run => {},
-            .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store => {
+            .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => {
                 for (args) |a| std.debug.print("{s} ", .{a});
                 std.debug.print(": not read\n", .{});
                 return error.TestUnexpectedResult;
