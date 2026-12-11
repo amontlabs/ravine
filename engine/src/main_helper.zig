@@ -391,6 +391,7 @@ fn runManaged(r: RunArgs) u8 {
         .lifeline = r.lifeline,
         .vcpus = r.cpus,
         .ram_mib = r.mem,
+        .roots = runner.managed.defaultRoots(),
     }) catch |err| {
         say("computer {x:0>16}, generation {d}: {t}", .{ r.computer, r.generation, err });
         return 1;

@@ -76,6 +76,45 @@ pub const pause_timeout_ms: u32 = 5000;
 /// one list, which a fork of a stopped computer is scrubbed of too.
 pub const login_token_prefixes = storage.scrub.login_token_prefixes;
 
+/// Fallback CA bundle path when probing finds none: macOS's `/etc/ssl/cert.pem`, or Ubuntu/Debian's
+/// `/etc/ssl/certs/ca-certificates.crt` on Linux.
+const default_roots_fallback: [:0]const u8 = if (sys.is_darwin)
+    "/etc/ssl/cert.pem"
+else
+    "/etc/ssl/certs/ca-certificates.crt";
+
+/// Standard Linux CA bundle locations, probed in order.
+const linux_roots_candidates = [_][:0]const u8{
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+};
+
+fn rootsFileAt(path: [:0]const u8) bool {
+    const info = sys.stat(path) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
+    };
+    return switch (info.kind) {
+        .file, .symlink => true,
+        .directory, .socket, .other => false,
+    };
+}
+
+/// The system's default CA bundle path: `/etc/ssl/cert.pem` on macOS, or the first standard Linux
+/// CA bundle present on disk (falling back to `/etc/ssl/certs/ca-certificates.crt`).
+pub fn defaultRoots() []const u8 {
+    return defaultRootsWith(rootsFileAt);
+}
+
+fn defaultRootsWith(there: *const fn ([:0]const u8) bool) []const u8 {
+    if (sys.is_darwin) return "/etc/ssl/cert.pem";
+    for (linux_roots_candidates) |path| {
+        if (there(path)) return path;
+    }
+    return default_roots_fallback;
+}
+
 pub const Options = struct {
     computer: u64,
     data: []const u8,
@@ -88,7 +127,7 @@ pub const Options = struct {
     vcpus: u8 = 4,
     ram_mib: u32 = 4096,
     /// The roots the boundary checks hosts against.
-    roots: []const u8 = "/etc/ssl/cert.pem",
+    roots: []const u8 = default_roots_fallback,
     /// hvc0 on a pty read into `console.log`; false: libkrun's log.
     pty: bool = true,
     /// How often the lease is read while the lock is held by another helper.
@@ -1436,6 +1475,25 @@ test "a computer's MAC address is locally administered, unicast, and its own" {
     try testing.expect(a[0] & 0x02 != 0);
     try testing.expect(a[0] & 0x01 == 0);
     try testing.expect(!std.mem.eql(u8, &a, &macOf(0x0123456789abcdee)));
+}
+
+test "defaultRoots resolves to a readable system CA bundle on this host and respects Linux candidate order" {
+    const path = defaultRoots();
+    var buf: sys.PathBuf = undefined;
+    const z = try sys.pathZ(&buf, "{s}", .{path});
+    try testing.expect(rootsFileAt(z));
+    if (!sys.is_darwin) {
+        try testing.expectEqualStrings("/etc/pki/tls/certs/ca-bundle.crt", defaultRootsWith(struct {
+            fn onlyRhel(p: [:0]const u8) bool {
+                return std.mem.eql(u8, p, "/etc/pki/tls/certs/ca-bundle.crt");
+            }
+        }.onlyRhel));
+        try testing.expectEqualStrings("/etc/ssl/certs/ca-certificates.crt", defaultRootsWith(struct {
+            fn none(_: [:0]const u8) bool {
+                return false;
+            }
+        }.none));
+    }
 }
 
 test {
