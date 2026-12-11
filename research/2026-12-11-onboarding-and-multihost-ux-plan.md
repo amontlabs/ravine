@@ -5,6 +5,19 @@ plan: where this page and `plan/` differ, `plan/` holds. Nothing here is built o
 
 ## Prompt for a fresh session
 
+### Running inside a Linux Ravine VM (no access to the Mac or the `devbox` host)
+
+```text
+Read research/2026-12-11-onboarding-and-multihost-ux-plan.md and AGENTS.md.
+You are running inside a Linux Ravine computer, so you cannot reach the devbox host or run macOS Swift/Xcode or RAVINE_TRACE app checks; test everything you can natively on Linux (Zig unit tests, `zig build check-source`, `plan check`, `tools/design/sync.mjs`, TLC TLA+ models) and list any Mac-only or host-level checks clearly as pending verification.
+Start with step 0: write the five plan entries of section 2 as files, run `plan check`, and show polarzero each one for a verdict. Do not code steps 3 to 7 before their entry is taken.
+Steps 1 and 2 are fixes on taken features and can start at once: reproduce each bug in a test first (section 3).
+Draw Add Host, Enable SSH, Install CLI and the Hosts panel's Revoke in design/workbench before any Swift (guides/interface.md), and wait for polarzero's look.
+Also review section 6 (recipe follow-ups: updating the stale nixpkgs pin to nixpkgs-unstable and replacing the hardcoded [agents] list in engine/src/recipes/catalog.zig with generic pinned URL+SHA-256 fetches).
+```
+
+### Running on the MacBook Pro (full Xcode + `ssh devbox` access)
+
 ```text
 Read research/2026-12-11-onboarding-and-multihost-ux-plan.md and AGENTS.md, then execute the plan in order.
 Start with step 0: write the five plan entries of section 2 as files, run `plan check`, and show polarzero each one for a verdict. Do not code steps 3 to 7 before their entry is taken.
@@ -438,3 +451,21 @@ changes is shown by driving the real app through LCU, started with
 - How a key list reaches a computer made from an image older than step 3 is designed in step 0,
   not here.
 - `linux-server-host` holds no `built` date; entries C and D cannot be marked built before it.
+
+## 6. Recipe follow-ups (found during dogfooding)
+
+Two recipe-engine limitations hit immediately when setting up a Ravine dev recipe:
+
+1. **Stale hardcoded `nixpkgs` pin (`engine/src/recipes/nix.zig:32`):** `default_nixpkgs_rev` is
+   pinned to `b6018f87da91d19d0ab4cf979885689b469cdd41` (`release-25.11`, dated 30 June 2026),
+   which lacks `zig 0.17.1`, `nodejs_26`, `lychee 0.24.2`, and `omp` — all four of which are
+   already present on `nixpkgs-unstable` HEAD (checked 11 December 2026). Move the default pin to
+   a current `nixpkgs-unstable` commit and let a recipe/lock update its pin (`ravine recipe update`
+   or an explicit pin field) instead of requiring a new Ravine release.
+2. **Hardcoded `[agents]` list (`engine/src/recipes/catalog.zig:203-206`):** `catalog.Agent`
+   hardcodes only `claude-code` and `codex` (and their download URLs / build hosts in `nix.zig`),
+   even though `engine/src/core/` itself is harness-agnostic. Any other proprietary binary (such as
+   Antigravity `agy`, or any new coding agent) cannot be added without modifying Zig code. Propose
+   a decision updating `claude-code-fetched-by-recipe` / `recipe-format` to replace the hardcoded
+   vendor enum with a generic pinned-binary fetch section (`url`, per-arch `sha256`, binary/archive
+   extract) whose download host is still surfaced in the preflight plan for user approval.
