@@ -419,4 +419,63 @@ final class FleetHarness {
         #expect(HostReachability.live.badge() == "Live")
         #expect(HostReachability.connecting.badge() == "Connecting")
     }
+
+    /// The `multi-host-fleet` scenario of `design/fixtures/scenarios.json`, which the HTML
+    /// workbench shows as its scenario 12, words each host, badge and command as the app does.
+    @Test func theFleetScenarioWordsHostsAsTheAppDoes() async throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let all = try JSONDecoder().decode(FleetScenarios.self, from: Data(contentsOf: url)).scenarios
+        let scenario = try #require(all.first { $0.id == "multi-host-fleet" })
+        let remote = try #require(scenario.remote)
+        let host = HostID.remote(remote.name)
+
+        #expect(HostID.local.displayName == scenario.localName)
+        let utc = TimeZone(identifier: "UTC")!
+        for r in scenario.reachability ?? [] {
+            let reach: HostReachability = switch r.state {
+            case "live": .live
+            case "connecting": .connecting
+            default: .offline(lastSeenNs: r.lastSeenNs)
+            }
+            #expect(reach.badge(timeZone: utc) == r.badge, "\(r.id)")
+        }
+        let ssh = try #require(scenario.sshCopy)
+        #expect("ssh \(host.qualifiedName(ssh.computer))" == ssh.command)
+
+        // The harness registers `devbox` as `me@devbox`, a Linux host.
+        let h = try FleetHarness()
+        #expect(h.fleet.remoteHosts.map(\.sshTarget) == [remote.sshTarget])
+        #expect(h.fleet.storeGrowCommand(for: host) == scenario.growStore)
+        #expect(h.fleet.secretsReadableByHostRoot(host) == (scenario.rootDisclosure != nil))
+        #expect(!h.fleet.secretsReadableByHostRoot(.local))
+        await h.cleanUp()
+    }
+
+    struct FleetScenarios: Decodable {
+        struct Scenario: Decodable {
+            struct Remote: Decodable {
+                let name: String
+                let sshTarget: String
+            }
+            struct Reach: Decodable {
+                let id: String
+                let state: String
+                let lastSeenNs: Int64?
+                let badge: String
+            }
+            struct SSHCopy: Decodable {
+                let computer: String
+                let command: String
+            }
+            let id: String
+            let localName: String?
+            let remote: Remote?
+            let reachability: [Reach]?
+            let sshCopy: SSHCopy?
+            let growStore: String?
+            let rootDisclosure: String?
+        }
+        let scenarios: [Scenario]
+    }
 }

@@ -601,6 +601,48 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 .pal .ri .kbd{flex:none}
 .pal .ri.dis{opacity:.45}
 .scrim{position:absolute;inset:0;background:transparent}
+
+/* ---------- multi-host fleet: host list, Hosts panel, remote secrets notice ---------- */
+.fside{width:208px;flex:none;display:flex;flex-direction:column;background:var(--e2);border-right:1px solid var(--line);min-height:0}
+.fside[hidden]{display:none}
+.fside .fl{flex:1;min-height:0;overflow-y:auto;padding:10px 0;display:flex;flex-direction:column;gap:10px}
+.fside .fg{display:flex;flex-direction:column;gap:1px}
+.fside .fh,.fside .fc{display:flex;align-items:center;gap:7px;margin:0 6px;border-radius:6px;text-align:left;min-width:0}
+.fside .fh{height:26px;padding:0 10px}
+.fside .fc{height:24px;padding:0 10px 0 26px}
+.fside .fh:hover,.fside .fc:hover{background:var(--e3)}
+.fside .fh.act,.fside .fc.act{background:var(--e4);box-shadow:var(--pressed)}
+.fside .fh .nm{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none;max-width:112px}
+.fside .fc .nm{font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.fside .fc.off{opacity:.5}
+.fside .grow{flex:1 1 0;min-width:4px}
+.fside .fb{height:36px;flex:none;display:flex;align-items:center;gap:6px;padding:0 8px;border-top:1px solid var(--line)}
+.hbadge{font:11px var(--mono);color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left;min-width:0;flex:0 1 auto}
+.hbadge.off{color:var(--bad)}
+.cdot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--emerald)}
+.cdot.connecting{background:var(--amber)}
+.cdot.offline{background:var(--bad)}
+.smk{width:8px;height:8px;border-radius:50%;flex:none;background:var(--emerald)}
+.smk.paused{background:var(--amber)}
+.smk.stopped{background:none;box-shadow:inset 0 0 0 1.5px var(--ink3)}
+.wcount{height:18px;min-width:18px;display:inline-flex;align-items:center;justify-content:center;padding:0 6px;border-radius:9px;font:500 11px var(--sans);color:var(--amber);background:var(--amber-wash);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--amber) 35%,transparent);flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
+.hostsp{position:absolute;left:50%;top:64px;transform:translateX(-50%);width:min(440px,calc(100% - 40px));background:var(--e3);border-radius:10px;box-shadow:var(--spec),var(--pop);overflow:hidden;animation:palPop 140ms var(--ease)}
+.hostsp .hrw2{height:48px;display:flex;align-items:center;gap:8px;padding:0 14px;border-bottom:1px solid var(--line)}
+.hostsp .hrw2 .tx{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.hostsp .hrw2 .tx b{font-size:12.5px;font-weight:600}
+.hostsp .hrw2 .tx .mono{font:11px var(--mono);color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hostsp .hadd{padding:14px;display:flex;flex-direction:column;gap:10px}
+.hostsp .hadd .sh{margin:0}
+.hostsp .hadd .row{display:flex;gap:8px;min-width:0}
+.hostsp .inp{height:26px;display:flex;align-items:center;padding:0 8px;border-radius:6px;background:var(--e0);box-shadow:var(--recess);font:12px var(--mono);min-width:0;flex:1}
+.hostsp .inp:focus-within{box-shadow:inset 0 0 0 1.5px var(--clay)}
+.hostsp .inp input{width:100%;min-width:0}
+.hostsp .inp.nm{flex:none;width:120px}
+.hostsp .hadd>.inp{flex:none}
+.hostsp .fbar2{display:flex;align-items:center;gap:8px;min-height:26px}
+.hostsp .fbar2 .ferr{margin:0;flex:1;min-width:0}
+.rootnote{display:flex;align-items:baseline;gap:7px;padding:8px 12px;margin:-12px -14px 12px;background:var(--amber-wash);font-size:12px;color:var(--ink)}
+.rootnote .i{color:var(--amber);flex:none;align-self:center}
 .toastless{display:none}
 
 @media (prefers-reduced-motion:reduce){
@@ -732,7 +774,9 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <button class="b" data-sc="10"><span class="n">10</span>Import<span class="long"> from your Mac</span></button>
     <button class="b" data-sc="10"><span class="n">0</span>Services<span class="long"> on this Mac</span></button>
     <button class="b" data-sc="11"><span class="n">11</span>Ports<span class="long"> · from your Mac</span></button>
+    <button class="b" data-sc="12"><span class="n">12</span>Fleet<span class="long"> · Hosts</span></button>
   </div>
+  <div class="g" id="hz-fleet" hidden><span class="lb">devbox</span></div>
   <div class="g" id="hz-ports" hidden><span class="lb">Ports</span>
     <button class="b" data-pv="mixed">Mixed</button>
     <button class="b" data-pv="many">12 listeners</button>
@@ -783,6 +827,7 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <div class="collapse" id="healthWrap"><div class="cin" id="health"></div></div>
     <div class="collapse" id="asksWrap"><div class="cin"><div class="asks" id="asks"></div></div></div>
     <div class="views">
+      <aside class="fside" id="fside" aria-label="Hosts" hidden></aside>
       <section class="ov" id="ov">
         <div class="ov-body">
           <div class="ov-main" id="ovmain"></div>
@@ -856,6 +901,10 @@ const REDUCED = matchMedia('(prefers-reduced-motion: reduce)');
 
 // ---------- icons + mark ----------
 const ICONS = {
+  rack: '<rect x="2.5" y="2.5" width="11" height="4.5" rx="1"/><rect x="2.5" y="9" width="11" height="4.5" rx="1"/><path d="M5 4.75h.01M5 11.25h.01"/>',
+  disk: '<rect x="2.5" y="8.5" width="11" height="5" rx="1.2"/><path d="M4.8 11h.01M12 2.5v4M10 4.5h4"/>',
+  minusc: '<circle cx="8" cy="8" r="5.5"/><path d="M5.5 8h5"/>',
+  warn: '<path d="M8 2.6L14.2 13.4H1.8z"/><path d="M8 6.6v3.2M8 11.7h.01"/>',
   plus: '<path d="M8 3.5v9M3.5 8h9"/>',
   search: '<circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2l3.3 3.3"/>',
   key: '<circle cx="5.2" cy="10.8" r="2.7"/><path d="M7.2 8.8L13 3M11 5l1.7 1.7M9.4 6.6l1.3 1.3"/>',
@@ -1084,6 +1133,7 @@ function genLines(d, now) {
 function buildWorld(sc) {
   const now = H(14, 32, 0);
   let defs = baseDefs();
+  if (sc === 12) defs = defs.concat(fleetDefs());
   // Hosts & Reading: each computer's mode and host lists as the shared fixture has them.
   if (sc === 7) for (const f of SCENARIO('hosts-and-reading').computers) {
     const d = defs.find(x => x.id === f.computer);
@@ -1094,11 +1144,11 @@ function buildWorld(sc) {
     const db = defs.find(d => d.id === 'dev-box');
     db.tscale = .2; db.idle = .55; db.cap = 50000;
   }
-  // Checkpoints are numbered in the order they are taken, across every computer.
+  // Checkpoints are numbered in the order they are taken, across every computer of one engine.
   const all = [];
-  defs.forEach(d => d.cps.forEach(([key, t, trigger, label]) => all.push({ key, t, trigger, label, cid: d.id })));
+  defs.forEach(d => d.cps.forEach(([key, t, trigger, label]) => all.push({ key, t, trigger, label, cid: d.id, host: d.host || 'local' })));
   all.sort((a, b) => a.t - b.t);
-  const num = new Map(); all.forEach((c, i) => { c.n = i + 1; num.set(c.key, c.n); });
+  const num = new Map(), taken = {}; all.forEach(c => { c.n = taken[c.host] = (taken[c.host] || 0) + 1; num.set(c.key, c.n); });
   defs.forEach(d => { d.cpsResolved = all.filter(c => c.cid === d.id); });
   const W = { now, comps: new Map(), order: [], links: [], secrets: [], ghosts: [], ver: 1 };
   for (const d of defs) {
@@ -1109,7 +1159,7 @@ function buildWorld(sc) {
       if (f.checkpointKey) { f.checkpoint = num.get(f.checkpointKey); f.took = num.get(f.tookKey); delete f.checkpointKey; delete f.tookKey; }
     }
     const c = {
-      id: d.id, name: d.id, state: d.state, mode: d.mode, ssh: d.id, start: d.start, end: d.end || null,
+      id: d.id, name: d.id, state: d.state, mode: d.mode, ssh: qualifiedName(d.host || 'local', d.id), host: d.host || 'local', fleetAsks: d.waitingAsks || 0, start: d.start, end: d.end || null,
       parent: d.parent ? { cid: d.parent[0], cp: num.get(d.parent[1]) } : null,
       lines, cps: [], hosts: { allowed: d.hosts.allowed.slice(), read: (d.hosts.read || []).slice(), first: {} }, ports: [], listeners: [], pregrants: [], pending: {}, tamper: null,
     };
@@ -1162,6 +1212,7 @@ function buildWorld(sc) {
     s.lines.sort((a, b) => a.t - b.t); s.lines.forEach((l, i) => l.seq = i + 1); reindex(s);
   }
   for (const k of W.links) { k.host = plainHost(k.url); k.port = callbackPort(k.url); k.pending = null; }
+  if (sc === 12) fleetWorld(W);
   return W;
 }
 
@@ -1189,6 +1240,7 @@ const S = {
   ov: { cross: null, hsel: null, hcol: false, hH: null, tags: [], q: '', shiftA: null, hov: null, conf: null, msg: null, stepIdx: -1 },
   ui: { menu: null, pal: null, confirm: null, expanded: new Set(), copied: null, linkMore: false },
   busy: {}, rec: { behindFrom: null, stopN: null },
+  fleet: { reach: 'live', host: 'local', panel: false, hosts: [], confirm: null, err: null, copied: null },
 };
 const comp = id => S.W.comps.get(id);
 const ws = cid => S.ws[cid] || (S.ws[cid] = {
@@ -1197,7 +1249,7 @@ const ws = cid => S.ws[cid] || (S.ws[cid] = {
   verify: null, lit: null, pend: {}, ghostMode: null, ghostRows: [], portKind: 'forward', attPick: null, err: {},
 });
 const bump = () => { S.W.ver++; };
-const isOffline = () => S.edge.disc;
+const isOffline = () => S.edge.disc || fleetHostDown();
 const STATE_WORD = CP.stateWords;
 const TRANSITIONAL = new Set(['settingUp', 'starting', 'restoring', 'stopping', 'dropping']);
 // Every line the record holds, across computers, dropped ones too.
@@ -3256,7 +3308,7 @@ function secretsHTML(backTo) {
   const rows = S.W.secrets.map(secretRow).join('') + (S.ui.secGhost ? `<div class="sr ghost"><div class="top">${ic('key', 's12')}<span class="nm">${esc(S.ui.secGhost)}</span><span class="stat"><span class="spin"></span>${PROGRESS.addSecret}</span></div></div>` : '');
   const t = S.ui.secPreset, e = S.ui.secErr.add, chips = S.ui.secHosts.map(h => `<span class="hchip">${esc(h)}<button data-act="sec-host-x" data-host="${esc(h)}" aria-label="Remove ${esc(h)}">${ic('x', 's12')}</button></span>`).join('');
   return `<div class="ph">${backTo ? `<button class="back" data-act="dock-back" title="Back to Boundary">${ic('chevl', 's12')}${esc(backTo)}</button>` : ''}<span class="t">Secrets <span class="m">${S.W.secrets.length}</span></span><button class="btn ghost icon sm" data-act="dock-close" title="Close" aria-label="Close">${ic('x')}</button></div>
-  <div class="pb">${rows}
+  <div class="pb">${fleetRootNote()}${rows}
     <div class="sec" style="margin-top:16px"><div class="sh">Add secret<span class="grow"></span><span style="letter-spacing:0;text-transform:none">${pickBtn('s-preset', t && t.template, PRESETS.pick)}</span></div>
       <div class="fgrid">
         <label class="fl" for="secName">Name</label><label class="inp"><input id="secName" placeholder="github" autocomplete="off" spellcheck="false"></label>
@@ -4144,6 +4196,14 @@ const ACT = {
   'pd-clear': () => { ws(S.cid).hostDraft = null; renderDock(); },
   'pd-add': () => addDraft(S.cid),
   home: () => goOverview(),
+  'fleet-host': a => { fleetSelect(a.dataset.host); renderAll(); },
+  'fleet-comp': a => { if (S.fleet.host !== a.dataset.host) fleetSelect(a.dataset.host); openComputer(a.dataset.cid); },
+  'fleet-panel': () => fleetPanel(!S.fleet.panel),
+  'fleet-panel-close': () => fleetPanel(false),
+  'fleet-grow': a => { const h = S.fleet.hosts.find(x => x.name === a.dataset.host); if (!h) return; copyText(growCommand(h)); S.fleet.copied = h.name; renderHostsPanel(); },
+  'fleet-remove-ask': a => { S.fleet.confirm = a.dataset.host; renderHostsPanel(); },
+  'fleet-remove': a => fleetRemove(a.dataset.host),
+  'fleet-add': () => fleetAdd(),
   palette: () => togglePalette(),
   'pal-close': () => closePalette(),
   secrets: () => { closeMenu(); openDock('secrets'); },
@@ -4392,6 +4452,7 @@ function escUnwind() {
   if (S.ui.menu) { closeMenu(); return 'menu'; }
   if (S.ext && S.ext.open) { closeExt(); return 'extensions'; }
   if (S.ui.pal) { closePalette(); return 'palette'; }
+  if (S.fleet.panel) { fleetPanel(false); return 'hosts'; }
   if (S.ui.confirm) { S.ui.confirm = null; renderConfirm(); focusList(); return 'confirm'; }
   if (S.ov.conf) { S.ov.conf = null; renderHistory(); return 'confirm'; }
   if (S.ui.delConf) { const n = S.ui.delConf; S.ui.delConf = null; S.ui.secErr[n] = null; renderDock(); return 'confirm'; }
@@ -4776,7 +4837,7 @@ function renderAll() {
   if (!TC) readTheme();
   if (S.view === 'computer' && !comp(S.cid)) S.view = 'overview';
   $('#ov').hidden = S.view !== 'overview'; $('#cv').hidden = S.view !== 'computer';
-  renderTitlebar(); renderConfirm(); renderHealth(); renderAsks();
+  renderTitlebar(); renderConfirm(); renderHealth(); renderAsks(); renderFleetSide();
   if (S.view === 'overview') { renderOverview(); renderOvDock(); }
   else renderComputer();
   layoutSides();
@@ -4933,6 +4994,166 @@ const IMP_STATES = [['empty', 'Empty'], ['chosen', 'Chosen'], ['dest-bad', 'Bad 
   ['destination_exists', 'Exists'], ['source_changed', 'Changed'], ['source_unreadable', 'Unreadable'], ['import_too_large', 'Too large'], ['guest_disk_full', 'Disk full'], ['nothing_to_import', 'Nothing'], ['outcome_unknown', 'Unknown'], ['invalid_state', 'Did not run'], ['setup-failed', 'Setup failed'],
   ['newcomp', 'New · copy in'], ['newcomp-chain', 'New · copying']];
 
+// ---------- multi-host fleet ----------
+// `multi-host-fleet`: This Mac and the remote hosts of `{data}/hosts.json`, each with its own
+// engine. The window shows the selected host's computers and secrets; the host list beside the
+// stage names every host with its badge and the computers last seen on it.
+const FLEET = () => SCENARIO('multi-host-fleet');
+const HOST_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const SSH_TARGET_RE = /^[0-9A-Za-z._@:][0-9A-Za-z._@:-]{0,254}$/;
+const qualifiedName = (host, name) => host === 'local' ? name : name + '.' + host;
+const growCommand = h => 'ssh -t ' + h.sshTarget + ' ravine store grow';
+const rootNoteText = host => 'Root on ' + host + ' can read these secrets.';
+function fleetInit(n) {
+  const f = FLEET(), qp = new URLSearchParams(location.search).get('fr');
+  return { reach: n === 12 && f.reachability.some(r => r.id === qp) ? qp : 'live', host: 'local', panel: false,
+    hosts: n === 12 ? [{ name: f.remote.name, sshTarget: f.remote.sshTarget, platform: f.remote.platform }] : [], confirm: null, err: null, copied: null };
+}
+// The computers of the remote host, set up as the local ones are.
+function fleetDefs() {
+  const f = FLEET();
+  return f.remote.computers.map((k, i) => ({
+    id: k.name, host: f.remote.name, waitingAsks: k.waitingAsks, start: H(10 + i, 10), ...(k.state === 'stopped' ? { end: H(13, 0) } : {}),
+    state: k.state, mode: 'limited', paths: PATHS.dev, cmds: CMDS.rs, idle: 30, crates: .3, incr: .2, deny: 0,
+    cps: [[k.name + '-a', H(12 + i, 20), 'asked', 'baseline']],
+    events: [[H(10 + i, 10, 1), 'control', { action: 'set_up', by: 'you' }]].concat(k.state === 'stopped' ? [[H(13, 0), 'control', { action: 'stop', by: 'you' }]] : []),
+    hosts: { allowed: ['api.anthropic.com', 'static.crates.io'] }, ports: [],
+  }));
+}
+// Each host's computers, secrets and waiting links; the window starts on This Mac and holds only
+// the selected host's computers, as the app's window holds only that host's store.
+function fleetWorld(W) {
+  const f = FLEET(), r = f.remote.name, running = f.remote.computers.filter(k => k.state === 'running').map(k => k.name);
+  const onHost = h => new Map([...W.comps].filter(([, c]) => c.host === h));
+  W.hostComps = { local: onHost('local'), [r]: onHost(r) };
+  W.hostOrder = { local: [...W.hostComps.local.keys()], [r]: [...W.hostComps[r].keys()] };
+  W.comps = W.hostComps.local;
+  W.hostSecrets = { local: W.secrets, [r]: [
+    { name: 'github', hosts: ['github.com', 'api.github.com'], attached: running.slice(0, 1).map(cid => ({ cid, env: 'GITHUB_TOKEN' })) },
+    { name: 'anthropic', hosts: ['api.anthropic.com'], attached: running.map(cid => ({ cid, env: 'ANTHROPIC_API_KEY' })) },
+  ] };
+  for (const s of W.hostSecrets[r]) s.id = secretId(s.name);
+  W.hostLinks = { local: W.links, [r]: [] };
+  W.order = W.hostOrder.local;
+}
+function fleetReachOf(host) {
+  if (host === 'local') return { id: 'local', state: 'live', lastSeenNs: null };
+  const f = FLEET();
+  // A host added in the workbench is never reached: it stays Connecting.
+  return f.reachability.find(r => r.id === (host === f.remote.name ? S.fleet.reach : 'connecting'));
+}
+function fleetHostDown() { return !!(S.fleet && S.sc === 12 && S.fleet.host !== 'local' && fleetReachOf(S.fleet.host).state !== 'live'); }
+// `HostReachability.badge`: Live, Connecting, Offline, or Offline · last seen HH:MM (UTC here).
+function hostBadge(r) {
+  if (r.state === 'live') return 'Live';
+  if (r.state === 'connecting') return 'Connecting';
+  if (r.lastSeenNs == null) return 'Offline';
+  const d = new Date(Math.round(r.lastSeenNs / 1e6)), p = x => String(x).padStart(2, '0');
+  return 'Offline · last seen ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+}
+// The window moves to another host: its own computers, secrets and links, on its overview.
+function fleetSelect(host) {
+  const W = S.W, was = S.fleet.host;
+  W.hostOrder[was] = W.order; W.hostSecrets[was] = W.secrets; W.hostLinks[was] = W.links;
+  S.fleet.host = host; W.comps = W.hostComps[host] || new Map(); W.order = W.hostOrder[host] || []; W.secrets = W.hostSecrets[host] || []; W.links = W.hostLinks[host] || [];
+  closeMenu(); S.ovDock = null; S.ui.forked = null; S.view = 'overview'; S.cid = null;
+  REC.key = ''; LZ.key = ''; HIST.key = ''; OV.statKey = ''; SP.statKey = '';
+}
+const fleetWaiting = (host, cid) => { const c = S.W.hostComps[host].get(cid); return c.host === 'local' ? c.ask.lines.length : c.fleetAsks; };
+function fleetGroupHTML(host, name, target) {
+  const r = fleetReachOf(host), live = r.state === 'live', badge = hostBadge(r), sel = S.fleet.host === host;
+  const ids = sel ? S.W.order : (S.W.hostOrder[host] || []);
+  const head = `<button class="fh${sel && S.view === 'overview' ? ' act' : ''}" data-act="fleet-host" data-host="${esc(host)}" title="${esc(target ? 'ssh ' + target : name)}" aria-label="${esc(name + ', ' + badge)}"><i class="cdot ${r.state}"></i><span class="nm">${esc(name)}</span><span class="grow"></span><span class="hbadge${live ? '' : ' off'}">&lrm;${esc(badge)}&lrm;</span></button>`;
+  const rows = ids.map(cid => {
+    const c = S.W.hostComps[host].get(cid), q = qualifiedName(host, cid), n = fleetWaiting(host, cid), mk = c.state === 'running' ? '' : c.state === 'paused' ? 'paused' : 'stopped';
+    return `<button class="fc${sel && S.view === 'computer' && S.cid === cid ? ' act' : ''}${live ? '' : ' off'}" data-act="fleet-comp" data-host="${esc(host)}" data-cid="${esc(cid)}" title="${esc(q)}" aria-label="${esc(live ? q : q + ', host offline')}"><i class="smk ${mk}"></i><span class="nm">${esc(cid)}</span><span class="grow"></span>${n > 0 ? `<span class="wcount">${n}</span>` : ''}</button>`;
+  }).join('');
+  return `<div class="fg">${head}${rows}</div>`;
+}
+// Shown once a remote host is registered: This Mac first, then each host by name.
+function renderFleetSide() {
+  const el = $('#fside'), on = S.sc === 12 && S.fleet.hosts.length > 0;
+  el.hidden = !on; if (!on) { el.innerHTML = ''; return; }
+  const groups = fleetGroupHTML('local', FLEET().localName, null) + S.fleet.hosts.map(h => fleetGroupHTML(h.name, h.name, h.sshTarget)).join('');
+  // Held requests on every reached host.
+  const asks = ['local', ...S.fleet.hosts.map(h => h.name)].filter(h => fleetReachOf(h).state === 'live')
+    .reduce((n, h) => n + (h === S.fleet.host ? S.W.order : (S.W.hostOrder[h] || [])).reduce((m, cid) => m + fleetWaiting(h, cid), 0), 0);
+  swapHTML(el, `<div class="fl">${groups}</div><div class="fb"><button class="btn ghost sm" data-act="fleet-panel" aria-pressed="${S.fleet.panel}">${ic('rack', 's12')}Hosts</button><span class="grow"></span>${asks ? `<span class="wcount" title="Held requests on every host">${asks} waiting</span>` : ''}</div>`);
+}
+function fleetRootNote() {
+  if (S.sc !== 12 || S.fleet.host === 'local') return '';
+  const h = S.fleet.hosts.find(x => x.name === S.fleet.host);
+  // A remote Mac keeps its secrets in its Keychain; a Linux host, or one not reached yet, does not.
+  if (h && h.platform === 'mac') return '';
+  return `<div class="rootnote" role="note" data-id="ravine.dock.secrets.rootDisclosure">${ic('warn', 's12')}<span>${esc(rootNoteText(S.fleet.host))}</span></div>`;
+}
+function hostsPanelHTML() {
+  const rows = S.fleet.hosts.map(h => {
+    const r = fleetReachOf(h.name), live = r.state === 'live', grow = growCommand(h), n = esc(h.name);
+    const growBtn = h.platform !== 'mac' ? `<button class="btn ghost icon sm" data-act="fleet-grow" data-host="${n}" title="Copy: ${esc(grow)}" aria-label="Copy: ${esc(grow)}">${ic(S.fleet.copied === h.name ? 'check' : 'disk')}</button>` : '';
+    const rm = S.fleet.confirm === h.name ? `<button class="btn danger sm" data-act="fleet-remove" data-host="${n}">Remove</button>`
+      : `<button class="btn ghost icon sm" data-act="fleet-remove-ask" data-host="${n}" title="Remove ${n}" aria-label="Remove ${n}">${ic('minusc')}</button>`;
+    return `<div class="hrw2"><i class="cdot ${r.state}"></i><div class="tx"><b>${n}</b><span class="mono">${esc(h.sshTarget)}</span></div><span class="hbadge${live ? '' : ' off'}">${esc(hostBadge(r))}</span>${growBtn}${rm}</div>`;
+  }).join('');
+  return `<div class="scrim" data-act="fleet-panel-close"></div><div class="hostsp" role="dialog" aria-label="Hosts">
+    <div class="ph"><span class="t">Hosts</span><button class="btn ghost icon sm" data-act="fleet-panel-close" title="Close" aria-label="Close">${ic('x')}</button></div>${rows}
+    <div class="hadd"><div class="sh">Add host</div>
+      <div class="row"><label class="inp nm"><input id="hostName" placeholder="name" autocomplete="off" spellcheck="false" aria-label="Host name"></label><label class="inp"><input id="hostTarget" placeholder="user@devbox" autocomplete="off" spellcheck="false" aria-label="SSH destination"></label></div>
+      <label class="inp"><input id="hostDir" placeholder="Data folder on the host (optional)" autocomplete="off" spellcheck="false" aria-label="Data folder on the host"></label>
+      <div class="fbar2"><span class="ferr" id="hostErr" role="alert">${S.fleet.err ? esc(S.fleet.err) : ''}</span><button class="btn primary sm" data-act="fleet-add" disabled>Add</button></div></div></div>`;
+}
+// Draws the panel again, keeping what the add form holds.
+function renderHostsPanel() {
+  const layer = $('#layer'), old = layer.querySelector('.hostsp-host');
+  if (!S.fleet.panel) { old?.remove(); return; }
+  const keep = ['hostName', 'hostTarget', 'hostDir'].map(id => [id, $('#' + id)?.value || '']), focus = document.activeElement && document.activeElement.id;
+  const host = old || document.createElement('div'); host.className = 'hostsp-host';
+  host.innerHTML = hostsPanelHTML(); if (old) host.querySelector('.hostsp').style.animation = 'none'; else layer.appendChild(host);
+  for (const [id, v] of keep) $('#' + id).value = v;
+  $('[data-act="fleet-add"]').disabled = !keep[0][1].trim() || !keep[1][1].trim();
+  if (focus && /^host/.test(focus)) $('#' + focus)?.focus();
+}
+function fleetPanel(open) {
+  S.fleet.panel = open; S.fleet.confirm = null; S.fleet.err = null; S.fleet.copied = null;
+  renderHostsPanel(); renderFleetSide(); syncHarness();
+  if (open) later(0, () => $('#hostName')?.focus());
+}
+// `HostRegistry.validate`, worded as `HostRegistryError` words it.
+function hostProblem(name, target, dir) {
+  if (name === 'local' || name === 'localhost') return name + ' names this Mac.';
+  if (!HOST_NAME_RE.test(name)) return 'A host name is lowercase letters, digits and -, starting with a letter.';
+  if (!SSH_TARGET_RE.test(target)) return 'Not an SSH destination.';
+  if (dir && !(dir.length >= 2 && dir.startsWith('/') && !dir.endsWith('/') && !/[:\u0000-\u001f\u007f]/.test(dir) && dir.slice(1).split('/').every(p => p && p !== '.' && p !== '..'))) return 'Not an absolute path.';
+  if (S.fleet.hosts.some(h => h.name === name)) return name + ' is already added.';
+  return null;
+}
+function fleetAdd() {
+  const name = $('#hostName').value.trim(), target = $('#hostTarget').value.trim(), dir = $('#hostDir').value.trim();
+  if (!name || !target) return;
+  const p = hostProblem(name, target, dir);
+  if (p) { S.fleet.err = p; renderHostsPanel(); return; }
+  S.fleet.hosts.push({ name, sshTarget: target, platform: null }); S.fleet.hosts.sort((a, b) => a.name < b.name ? -1 : 1);
+  S.W.hostComps[name] = new Map(); S.W.hostOrder[name] = []; S.W.hostSecrets[name] = []; S.W.hostLinks[name] = [];
+  for (const id of ['hostName', 'hostTarget', 'hostDir']) $('#' + id).value = '';
+  renderHostsPanel(); renderFleetSide();
+}
+function fleetRemove(name) {
+  S.fleet.hosts = S.fleet.hosts.filter(h => h.name !== name); S.fleet.confirm = null;
+  if (S.fleet.host === name) fleetSelect('local');
+  renderAll(); renderHostsPanel();
+}
+// A harness view: the Hosts panel, or a remote computer with its secrets open.
+function fleetHarness(v) {
+  if (S.sc !== 12) return;
+  const f = FLEET();
+  if (v === 'panel') { fleetPanel(!S.fleet.panel); return; }
+  if (v === 'secrets') {
+    if (!S.fleet.hosts.some(h => h.name === f.remote.name)) return;
+    fleetPanel(false); fleetSelect(f.remote.name); openComputer(f.sshCopy.computer); ws(f.sshCopy.computer).dock = 'secrets'; ws(f.sshCopy.computer).dockReturn = null;
+    renderAll(); syncHarness();
+  }
+}
+
 // ---------- harness ----------
 // A view of the ports fixture: its computer's data, shown in that computer's Boundary dock.
 function portsHarness(id) {
@@ -4952,6 +5173,9 @@ function syncHarness() {
   $('#hz-svc').hidden = S.sc !== 10;
   $$('#hz [data-svs]').forEach(b => b.setAttribute('aria-pressed', b.dataset.svs === S.svcState));
   $('#hz-ports').hidden = S.sc !== 11;
+  $('#hz-fleet').hidden = S.sc !== 12;
+  $$('#hz [data-fr]').forEach(b => b.setAttribute('aria-pressed', b.dataset.fr === S.fleet.reach));
+  $$('#hz [data-fp]').forEach(b => b.setAttribute('aria-pressed', b.dataset.fp === 'panel' ? S.fleet.panel : S.view === 'computer' && S.fleet.host !== 'local' && ws(S.cid).dock === 'secrets'));
   $$('#hz [data-pv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.pv === 'narrow' ? winEl().classList.contains('dockn') : S.cid === (PORTS_FIX().views.find(v => v.id === b.dataset.pv) || {}).computer && !!S.ui && S.pv === b.dataset.pv));
   $$('#hz [data-xv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.xv === 'refused' ? !!(S.ext.imp && S.ext.imp.state === 'refused') : S.ext.view === b.dataset.xv));
   $$('#hz [data-edge]').forEach(b => b.setAttribute('aria-pressed', !!S.edge[b.dataset.edge]));
@@ -4983,6 +5207,7 @@ function svcState(id) {
   S.svcState = id;
 }
 function setScenario(n) {
+  S.fleet = fleetInit(n); $('#layer .hostsp-host')?.remove();
   S.sc = n; S.W = buildWorld(n); S.ws = {}; S.busy = {}; S.ovDock = null;
   S.ov = { cross: null, hsel: null, hcol: false, hH: null, tags: [], q: '', shiftA: null, conf: null, msg: null, stepIdx: -1 };
   S.ui = { menu: null, pal: null, confirm: null, expanded: new Set(), copied: null, linkMore: false, delConf: null, secGhost: null, secHosts: [], secErr: {}, secPick: {}, attGhosts: [], needs: {}, forked: null };
@@ -5031,6 +5256,17 @@ function setScenario(n) {
       if (on.length) console.error('hosts-and-reading: closed', f.computer, 'shows reading on', on);
     }
   }
+  if (n === 12) {
+    // What the workbench words is what `FleetStore` and `HostReachability` word in the app.
+    const f = FLEET();
+    for (const r of f.reachability) if (hostBadge(r) !== r.badge) console.error('multi-host-fleet: badge of', r.id, 'is', hostBadge(r));
+    const sshOf = S.W.hostComps[f.remote.name].get(f.sshCopy.computer).ssh;
+    if ('ssh ' + sshOf !== f.sshCopy.command) console.error('multi-host-fleet: ssh command', sshOf);
+    if (growCommand(S.fleet.hosts[0]) !== f.growStore) console.error('multi-host-fleet: grow command', growCommand(S.fleet.hosts[0]));
+    if (rootNoteText(f.remote.name) !== f.rootDisclosure) console.error('multi-host-fleet: root notice', rootNoteText(f.remote.name));
+    const fp = new URLSearchParams(location.search).get('fp');
+    if (fp) { S.imp = null; syncHarness(); renderAll(); fleetHarness(fp); return; }
+  }
   if (n === 10) { S.imp = null; syncHarness(); impHarness('done'); focusList(); return; }
   S.imp = null;
   syncHarness(); renderAll(); focusList();
@@ -5057,6 +5293,7 @@ function setBreakpoints(win, w) { win.classList.toggle('nar', w < 1120); win.cla
 function initHarness() {
   $('#hz-imp').insertAdjacentHTML('beforeend', IMP_STATES.map(([v, t]) => `<button class="b" data-iv="${v}">${t}</button>`).join(''));
   document.addEventListener('input', e => {
+    if (/^host(Name|Target|Dir)$/.test(e.target.id)) { S.fleet.err = null; const er = $('#hostErr'), go = $('[data-act="fleet-add"]'); if (er) er.textContent = ''; if (go) go.disabled = !$('#hostName').value.trim() || !$('#hostTarget').value.trim(); }
     if (e.target.id === 'newName' && S.imp) S.imp.newName = e.target.value;
     if (e.target.id === 'impDest') {
       const d = impState().imp; d.dest = e.target.value; d.edited = !!d.dest; if (!d.edited && d.source) d.dest = baseName(d.source);
@@ -5064,6 +5301,9 @@ function initHarness() {
       if (err) err.textContent = p || ''; if (go) go.disabled = !d.source || !!p;
     }
   });
+  document.addEventListener('keydown', e => { if (e.key === 'Enter' && /^host(Name|Target|Dir)$/.test(e.target.id)) { e.preventDefault(); fleetAdd(); } });
+  $('#hz-fleet').insertAdjacentHTML('beforeend', FLEET().reachability.map(r => `<button class="b" data-fr="${r.id}">${esc(r.label)}</button>`).join('')
+    + '<button class="b" data-fp="panel">Hosts panel</button><button class="b" data-fp="secrets">Remote secrets</button>');
   $('#hz').addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.sc) setScenario(+b.dataset.sc);
@@ -5077,6 +5317,8 @@ function initHarness() {
     if (b.dataset.iv) { impHarness(b.dataset.iv); syncHarness(); }
     if (b.dataset.svs) { svcState(b.dataset.svs); syncHarness(); renderAll(); }
     if (b.dataset.pv) portsHarness(b.dataset.pv);
+    if (b.dataset.fr) { S.fleet.reach = b.dataset.fr; renderAll(); renderHostsPanel(); syncHarness(); }
+    if (b.dataset.fp) fleetHarness(b.dataset.fp);
   });
   $('#hz-size').addEventListener('change', e => { S.size = e.target.value; applySize(); onWinResize(); });
   window.addEventListener('resize', () => { if (S.size !== 'fit') applySize(); });
@@ -5091,7 +5333,7 @@ function boot() {
   setBreakpoints(winEl(), winEl().offsetWidth);
   const sc = +(new URLSearchParams(location.search).get('sc') || 1), th = new URLSearchParams(location.search).get('theme');
   if (th === 'light' || th === 'dark') { S.theme = th; document.documentElement.dataset.theme = th; readTheme(); }
-  setScenario(sc >= 1 && sc <= 11 ? sc : 1);
+  setScenario(sc >= 1 && sc <= 12 ? sc : 1);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { SP.statKey = ''; OV.statKey = ''; if (S.view === 'computer') spDraw(); else drawOverview(); });
 }
 window.RAVINE = { S, setScenario, fireBurst, fireDeny, fireGap, escUnwind, comp, ws, REC, AP, SP, OV, openReceipt, openComputer, lineageMarks, get VL() { return VL; } };

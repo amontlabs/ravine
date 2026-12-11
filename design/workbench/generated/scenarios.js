@@ -1219,6 +1219,68 @@ window.RAVINE_SCENARIOS = Object.freeze({
         "outcome_unknown",
         "empty"
       ]
+    },
+    {
+      "id": "multi-host-fleet",
+      "name": "Fleet · Hosts",
+      "description": "This Mac and a remote Linux host side by side: the host list beside the stage, the SSH command of a remote computer, the Hosts panel and the notice above a remote host's secrets.",
+      "remote": {
+        "name": "devbox",
+        "sshTarget": "me@devbox",
+        "platform": "linux",
+        "computers": [
+          {
+            "name": "api",
+            "state": "running",
+            "waitingAsks": 2
+          },
+          {
+            "name": "worker",
+            "state": "running",
+            "waitingAsks": 0
+          },
+          {
+            "name": "db-migrate",
+            "state": "stopped",
+            "waitingAsks": 0
+          }
+        ]
+      },
+      "reachability": [
+        {
+          "id": "live",
+          "label": "Live",
+          "state": "live",
+          "badge": "Live"
+        },
+        {
+          "id": "connecting",
+          "label": "Connecting",
+          "state": "connecting",
+          "badge": "Connecting"
+        },
+        {
+          "id": "offline",
+          "label": "Offline",
+          "state": "offline",
+          "lastSeenNs": 1796998020000000000,
+          "badge": "Offline · last seen 14:07"
+        },
+        {
+          "id": "never-seen",
+          "label": "Never seen",
+          "state": "offline",
+          "lastSeenNs": null,
+          "badge": "Offline"
+        }
+      ],
+      "localName": "This Mac",
+      "sshCopy": {
+        "computer": "api",
+        "command": "ssh api.devbox"
+      },
+      "growStore": "ssh -t me@devbox ravine store grow",
+      "rootDisclosure": "Root on devbox can read these secrets."
     }
   ]
 });
