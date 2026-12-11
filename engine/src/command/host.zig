@@ -4,6 +4,10 @@
 //! (`reaching-a-host`). Registering one changes nothing on it: its engine, its secrets and its
 //! record stay its own, and this machine only learns where it is.
 //!
+//! `ravine host sync-ssh` and `ravine host authorize-key`, which make `ssh api.devbox` reach a
+//! host's computer, are in `host_ssh.zig`. `sync-ssh` is the one command here that changes
+//! something on a host: the host lets this machine's public key in.
+//!
 //! Like `ravine proxy`, these are setup commands of this machine, not actions of the API: they
 //! take no `--json`, print plain text, and say what went wrong on standard error.
 //!
@@ -15,6 +19,7 @@ const engine = @import("engine");
 const io = @import("io");
 const client_mod = @import("client");
 const calls = @import("calls.zig");
+const host_ssh = @import("host_ssh.zig");
 const parse = @import("parse.zig");
 const table = @import("table.zig");
 
@@ -41,6 +46,19 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
     const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
         error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
     }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
+    switch (args) {
+        // Run on a host, which need hold no list of hosts of its own.
+        .authorize_key => {
+            const code = host_ssh.authorizeKey(world, data) catch |err| switch (err) {
+                error.WriteFailed => @backingInt(Exit.failed),
+            };
+            world.out.flush() catch |err| switch (err) {
+                error.WriteFailed => return @backingInt(Exit.failed),
+            };
+            return code;
+        },
+        .add, .list, .remove, .status, .sync_ssh => {},
+    }
     var registry = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
         error.OutOfMemory => return fail(world, "out of memory.", .failed),
         error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
@@ -63,6 +81,9 @@ fn act(world: *const World, data: []const u8, registry: *hosts.Registry, args: p
         .list => list(world, registry),
         .remove => |name| remove(world, data, registry, name),
         .status => |name| status(world, data, registry, name),
+        .sync_ssh => |name| host_ssh.syncSsh(world, data, registry, name),
+        // `run` carries it out before the list of hosts is read.
+        .authorize_key => host_ssh.authorizeKey(world, data),
     };
 }
 
@@ -84,7 +105,7 @@ fn add(world: *const World, data: []const u8, registry: *hosts.Registry, name: [
     };
     if (save(world, data, registry)) |code| return code;
     try world.out.print("Registered host {s}, reached over ssh as {s}. A computer of it is named <computer>.{s}, in ravine and in ssh.\n", .{ name, target, name });
-    try world.out.writeAll("Nothing was changed on the host. ravine host status says whether it answers.\n\n");
+    try world.out.print("Nothing was changed on the host. ravine host status says whether it answers. ravine host sync-ssh {s} sends it this machine's public SSH key and writes the SSH entries of its computers here.\n\n", .{name});
     try world.out.writeAll(secrets_disclosure);
     return 0;
 }
@@ -93,6 +114,8 @@ fn remove(world: *const World, data: []const u8, registry: *hosts.Registry, name
     if (!registry.remove(name)) return fail(world, "no host is registered under this name. ravine host list shows the hosts.", .refused);
     if (save(world, data, registry)) |code| return code;
     try world.out.print("Removed host {s} from this machine's list. Nothing was changed on the host: its engine, its computers and its secrets are as they were.\n", .{name});
+    // Its computers have no SSH entry here any more.
+    if (host_ssh.dropHost(world, data, registry, name)) |code| return code;
     return 0;
 }
 

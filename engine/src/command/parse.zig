@@ -292,6 +292,8 @@ pub const Problem = union(enum) {
     host_usage,
     /// `ravine store` is given no action it has, or the wrong words for it.
     store_usage,
+    /// `ravine ssh-entries` is given anything but the data directory.
+    ssh_entries_usage,
     recipe_usage,
 };
 
@@ -308,7 +310,7 @@ pub const Usage = struct {
             .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value => null,
             .missing, .extra_argument, .no_value, .takes_no_value, .bad_value, .too_many, .exclusive, .form => null,
             .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long, .proxy_usage, .ssh_install_usage => null,
-            .bad_host, .host_conflict, .relay_usage, .proxy_vm_usage, .host_usage, .store_usage, .recipe_usage => null,
+            .bad_host, .host_conflict, .relay_usage, .proxy_vm_usage, .host_usage, .store_usage, .ssh_entries_usage, .recipe_usage => null,
         };
     }
 };
@@ -334,6 +336,9 @@ pub const What = union(enum) {
     host: HostArgs,
     /// `ravine store ...`, the store a Linux host keeps its computers' disks in.
     store: StoreArgs,
+    /// `ravine ssh-entries`, this machine's computers as another machine writes their SSH
+    /// entries from: not an action of the API.
+    ssh_entries,
     recipe: RecipeArgs,
 };
 
@@ -363,6 +368,11 @@ pub const HostArgs = union(enum) {
     remove: []const u8,
     /// One host, or every one when none is named.
     status: ?[]const u8,
+    /// Lets the public key read from standard input sign in to this machine's computers.
+    authorize_key,
+    /// Has this machine's key let in on a host, and writes the SSH entries of its computers:
+    /// one host, or every one when none is named.
+    sync_ssh: ?[]const u8,
 };
 
 /// What `ravine store` is given.
@@ -727,8 +737,8 @@ fn hostWords(args: []const []const u8, req: *Request, comptime takes: struct { r
 }
 
 /// `ravine host add <name> <ssh_target> [--remote-data <dir>]`, `ravine host list`, `ravine host
-/// remove <name>` and `ravine host status [<name>]`, each with or without `--data`: the
-/// arguments after `host`. A name or a target that is none a host takes is said by the command,
+/// remove <name>`, `ravine host status [<name>]`, `ravine host sync-ssh [<name>]` and `ravine host
+/// authorize-key`, each with or without `--data`: the arguments after `host`. A name or a target that is none a host takes is said by the command,
 /// which says what one is.
 fn parseHost(args: []const []const u8) Request {
     var req: Request = .{ .json = false, .data = null, .what = .version };
@@ -756,7 +766,32 @@ fn parseHost(args: []const []const u8) Request {
         if (rest.len > 1) return withWhat(req, usage);
         return withWhat(req, .{ .host = .{ .status = if (rest.len == 1) rest[0] else null } });
     }
+    if (sameName(action, "sync_ssh")) {
+        if (rest.len > 1) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .sync_ssh = if (rest.len == 1) rest[0] else null } });
+    }
+    if (sameName(action, "authorize_key")) {
+        if (rest.len != 0) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .authorize_key });
+    }
     return withWhat(req, usage);
+}
+
+/// `ravine ssh-entries [--data <dir>]`, the arguments after `ssh-entries`.
+fn parseSshEntries(args: []const []const u8) Request {
+    var req: Request = .{ .json = false, .data = null, .what = .version };
+    var bad = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) return withWhat(req, .{ .help = .{} });
+        if (flagValue(args, &i, "--data")) |value| {
+            if (value.len == 0 or req.data != null) bad = true else req.data = value;
+            continue;
+        }
+        bad = true;
+    }
+    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .ssh_entries_usage } });
+    return withWhat(req, .ssh_entries);
 }
 
 /// The largest store `ravine store grow` asks for, in GiB.
@@ -942,6 +977,7 @@ pub fn parse(args: []const []const u8) Request {
     if (args.len > 0 and std.mem.eql(u8, args[0], "proxy")) return parseProxy(args[1..]);
     if (args.len > 0 and sameName(args[0], "ssh_install")) return parseSshInstall(args[1..]);
     if (args.len > 0 and sameName(args[0], "proxy_vm")) return parseProxyVm(args[1..]);
+    if (args.len > 0 and sameName(args[0], "ssh_entries")) return parseSshEntries(args[1..]);
     if (args.len > 0 and std.mem.eql(u8, args[0], "host")) return parseHost(args[1..]);
     if (args.len > 0 and std.mem.eql(u8, args[0], "store")) return parseStore(args[1..]);
     if (args.len > 1 and std.mem.eql(u8, args[0], "engine") and std.mem.eql(u8, args[1], "relay")) return parseRelay(args[2..]);
@@ -1239,14 +1275,14 @@ fn run(args: []const []const u8) !Parsed {
     const req = parse(args);
     return switch (req.what) {
         .run => |p| p,
-        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => error.TestUnexpectedResult,
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => error.TestUnexpectedResult,
     };
 }
 
 fn problemOf(args: []const []const u8) !Problem {
     return switch (parse(args).what) {
         .usage => |u| u.problem,
-        .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => error.TestUnexpectedResult,
+        .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => error.TestUnexpectedResult,
     };
 }
 
@@ -1398,7 +1434,7 @@ test "a secret's value is never taken from the command line, and the word after 
     }) |args| {
         const u = switch (parse(args).what) {
             .usage => |u| u,
-            .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => return error.TestUnexpectedResult,
+            .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => return error.TestUnexpectedResult,
         };
         try testing.expect(std.meta.activeTag(u.problem) == .secret_value_flag);
     }
@@ -1583,7 +1619,7 @@ test "a computer is named by its id or its name, on this machine unless the comm
         const req = parse(args);
         switch (req.what) {
             .run => {},
-            .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => {
+            .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => {
                 for (args) |a| std.debug.print("{s} ", .{a});
                 std.debug.print(": not read\n", .{});
                 return error.TestUnexpectedResult;
@@ -1748,6 +1784,9 @@ test "ravine host and ravine store take their actions and words, and nothing els
     try testing.expect(parse(&.{ "host", "status" }).what.host.status == null);
     try testing.expectEqualStrings("devbox", parse(&.{ "host", "status", "devbox" }).what.host.status.?);
     try testing.expectEqualStrings("/d", parse(&.{ "host", "list", "--data=/d" }).data.?);
+    try testing.expect(parse(&.{ "host", "sync-ssh" }).what.host.sync_ssh == null);
+    try testing.expectEqualStrings("devbox", parse(&.{ "host", "sync_ssh", "devbox" }).what.host.sync_ssh.?);
+    try testing.expect(parse(&.{ "host", "authorize-key", "--data", "/d" }).what.host == .authorize_key);
     for ([_][]const []const u8{
         &.{"host"},
         &.{ "host", "explode" },
@@ -1763,6 +1802,11 @@ test "ravine host and ravine store take their actions and words, and nothing els
         &.{ "host", "remove", "a", "b" },
         &.{ "host", "status", "a", "b" },
         &.{ "host", "status", "--host", "devbox" },
+        &.{ "host", "sync-ssh", "a", "b" },
+        &.{ "host", "sync-ssh", "--remote-data", "/d" },
+        // A key is read from standard input, never from the command line.
+        &.{ "host", "authorize-key", "ssh-ed25519" },
+        &.{ "host", "authorize-key", "--json" },
     }) |args| try testing.expectEqual(Problem.host_usage, try problemOf(args));
 
     const status = parse(&.{ "store", "status" }).what.store;
@@ -1785,4 +1829,13 @@ test "ravine host and ravine store take their actions and words, and nothing els
         &.{ "store", "status", "--json" },
     }) |args| try testing.expectEqual(Problem.store_usage, try problemOf(args));
     try testing.expectEqualStrings("Dev", (try problemOf(&.{ "store", "status", "--host", "Dev" })).bad_host);
+
+    try testing.expect(parse(&.{"ssh-entries"}).what == .ssh_entries);
+    try testing.expectEqualStrings("/srv/ravine", parse(&.{ "ssh_entries", "--data", "/srv/ravine" }).data.?);
+    for ([_][]const []const u8{
+        &.{ "ssh-entries", "devbox" },
+        &.{ "ssh-entries", "--json" },
+        &.{ "ssh-entries", "--data" },
+        &.{ "ssh-entries", "--data", "/a", "--data", "/b" },
+    }) |args| try testing.expectEqual(Problem.ssh_entries_usage, try problemOf(args));
 }

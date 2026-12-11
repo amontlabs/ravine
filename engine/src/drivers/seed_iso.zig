@@ -29,15 +29,21 @@ pub const SeedFile = struct {
 
 /// Builds the cloud-init `#cloud-config` `user-data` for the offline base-disk prep boot.
 ///
+/// The image signs in `ssh_pubkey_line`, the machine's own key, and each line of
+/// `client_lines`, the keys of the other machines the user let in (`ssh.clients.authorized`):
+/// one OpenSSH public key a line, with no blank line between them.
+///
 /// Crucially, `sshd-vsock.socket` is enabled ONLY at the end of `runcmd`, AFTER `resize_rootfs`,
 /// `guest-setup.sh`, and the `/dev/vda` whole-disk write-refusal layout verification have all
 /// succeeded. The host can therefore treat the guest's SSH host-key handshake on `ssh.sock` as
 /// proof that preparation succeeded and capture the exact host key without invoking `ssh`.
-pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8) Error![]u8 {
+pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8, client_lines: []const u8) Error![]u8 {
     const pubkey = std.mem.trim(u8, ssh_pubkey_line, " \t\r\n");
-    if (pubkey.len == 0) return error.InvalidInput;
-    for (pubkey) |ch| {
-        if (ch < 0x20 or ch > 0x7e or ch == '"' or ch == '\\') return error.InvalidInput;
+    try checkKeyLine(pubkey);
+    const clients = std.mem.trimEnd(u8, client_lines, "\n");
+    if (clients.len > 0) {
+        var lines = std.mem.splitScalar(u8, clients, '\n');
+        while (lines.next()) |line| try checkKeyLine(line);
     }
 
     const b64_len = std.base64.standard.Encoder.calcSize(guest_setup_sh.len);
@@ -58,6 +64,13 @@ pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8) Er
         \\    ssh_authorized_keys: ["
     );
     try out.appendSlice(gpa, pubkey);
+    if (clients.len > 0) {
+        var lines = std.mem.splitScalar(u8, clients, '\n');
+        while (lines.next()) |line| {
+            try out.appendSlice(gpa, "\", \"");
+            try out.appendSlice(gpa, line);
+        }
+    }
     try out.appendSlice(gpa,
         \\"]
         \\ssh_pwauth: false
@@ -128,6 +141,15 @@ pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8) Er
     );
 
     return out.toOwnedSlice(gpa);
+}
+
+/// Holds a public key line to what the setup writes between double quotes as it is: printable,
+/// and no quote or backslash.
+fn checkKeyLine(line: []const u8) Error!void {
+    if (line.len == 0) return error.InvalidInput;
+    for (line) |ch| {
+        if (ch < 0x20 or ch > 0x7e or ch == '"' or ch == '\\') return error.InvalidInput;
+    }
 }
 
 /// Builds the cloud-init `meta-data` YAML using a unique hex instance id.
@@ -485,7 +507,7 @@ const testing = std.testing;
 
 test "cidata ISO 9660 image carries valid PVD, Joliet SVD, Rock Ridge NM entries and exact payloads" {
     const gpa = testing.allocator;
-    const ud = try buildPrepUserData(gpa, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey ravine-base\n");
+    const ud = try buildPrepUserData(gpa, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey ravine-base\n", "");
     defer gpa.free(ud);
     const md = try buildPrepMetaData(gpa, "0123456789abcdef");
     defer gpa.free(md);
@@ -557,6 +579,33 @@ test "cidata ISO 9660 image carries valid PVD, Joliet SVD, Rock Ridge NM entries
     }
     try testing.expect(found_ud);
     try testing.expect(found_md);
+}
+
+test "the image signs in the machine's own key and each key of another machine let in, and no line that would end its quotes" {
+    const gpa = testing.allocator;
+    const own = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwnKey ravine-base\n";
+    {
+        const ud = try buildPrepUserData(gpa, own, "");
+        defer gpa.free(ud);
+        try testing.expect(std.mem.indexOf(u8, ud, "    ssh_authorized_keys: [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwnKey ravine-base\"]\n") != null);
+    }
+    {
+        const ud = try buildPrepUserData(gpa, own, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMac\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMini\n");
+        defer gpa.free(ud);
+        try testing.expect(std.mem.indexOf(u8, ud, "    ssh_authorized_keys: [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwnKey ravine-base\", \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMac\", \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMini\"]\n") != null);
+        // The keys are the only users' keys of the setup, and the rest of it is as without them.
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ud, "ssh_authorized_keys"));
+        try testing.expect(std.mem.indexOf(u8, ud, "\nssh_pwauth: false\n") != null);
+    }
+    for ([_][]const u8{
+        "ssh-ed25519 AAAA\"]\nruncmd: [evil]",
+        "ssh-ed25519 AAAA\\",
+        "ssh-ed25519 AAAA\n\nssh-ed25519 BBBB",
+        "ssh-ed25519 AAAA\tx",
+        "ssh-ed25519 AAAA\r",
+    }) |hostile| try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, own, hostile));
+    try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, "", ""));
+    try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, "ssh-ed25519 AAAA\"", ""));
 }
 
 test "the guest setup writes the forwarder of the Mac's granted ports and its hardened unit, and enables the unit" {

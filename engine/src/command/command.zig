@@ -19,7 +19,8 @@
 //! there through `ravine engine relay` run on the host over ssh (`reaching-a-host`). Beside the
 //! actions of the API, `ravine` has the commands of this machine's own setup, each in its file:
 //! `proxy` and `ssh-install` for SSH, `host` for the hosts it reaches, `store` for a host's
-//! store, and `engine relay` and `proxy-vm`, which ssh runs on a host for another machine.
+//! store, and `engine relay`, `proxy-vm` and `ssh-entries`, which ssh runs on a host for another
+//! machine.
 
 const std = @import("std");
 const io = @import("io");
@@ -39,6 +40,9 @@ pub const ssh_install = @import("ssh_install.zig");
 pub const relay = @import("relay.zig");
 pub const host = @import("host.zig");
 pub const store = @import("store.zig");
+pub const host_ssh = @import("host_ssh.zig");
+pub const ssh_entries = @import("ssh_entries.zig");
+pub const self_program = @import("self.zig");
 pub const recipe = @import("recipe.zig");
 
 const sys = io.sys;
@@ -63,6 +67,7 @@ pub fn run(world: *const World, args: []const []const u8) u8 {
         .proxy_vm => |computer| return relay.runComputer(world, req.data, computer),
         .host => |given| return host.run(world, req.data, given),
         .store => |given| return store.run(world, req.data, given),
+        .ssh_entries => return ssh_entries.run(world, req.data),
         .recipe, .run, .help, .version, .llms, .schema, .usage => {},
     }
     var failed = executeRaw(world, &req) catch |err| switch (err) {
@@ -111,6 +116,7 @@ fn executeRaw(world: *const World, req: *const parse.Request) error{ OutOfMemory
         .proxy_vm => return .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } },
         .host => return .{ .usage = .{ .scope = .{}, .problem = .host_usage } },
         .store => return .{ .usage = .{ .scope = .{}, .problem = .store_usage } },
+        .ssh_entries => return .{ .usage = .{ .scope = .{}, .problem = .ssh_entries_usage } },
         .recipe => |given| return recipe.execute(world, req, given),
         .run => |*parsed| {
             var buf: sys.PathBuf = undefined;
@@ -459,5 +465,8 @@ test {
     _ = relay;
     _ = host;
     _ = store;
+    _ = host_ssh;
+    _ = ssh_entries;
+    _ = self_program;
     _ = recipe;
 }

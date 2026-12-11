@@ -1,8 +1,9 @@
-//! The one line Ravine adds to the user's own SSH settings, with the user's yes: an `Include` of the
-//! managed entries file (`agent-programs-reach-every-computer`). It goes first in the file, since
-//! ssh takes the first value of an option and an `Include` inside a `Host` or `Match` block is
-//! only conditional. Nothing else of the file is read as a setting or changed: every other byte
-//! stays as it is.
+//! The lines Ravine adds to the user's own SSH settings, with the user's yes: an `Include` of each
+//! file of managed entries (`agent-programs-reach-every-computer`), the one of this machine's
+//! computers and the one of the computers of the hosts the user registered (`multi-host-fleet`).
+//! They go first in the file, since ssh takes the first value of an option and an `Include` inside
+//! a `Host` or `Match` block is only conditional. Nothing else of the file is read as a setting or
+//! changed: every other byte stays as it is.
 //!
 //! The file is the user's, and may be a link to one in a dotfiles repository. A link, a file that
 //! is not a regular file, one that is not the user's, or one that others can write is never
@@ -78,18 +79,53 @@ pub fn stateIn(text: []const u8, line: []const u8) State {
     return if (first) .first else .misplaced;
 }
 
-/// `text` with `line` first: every other copy of it removed, every other byte kept.
-fn withFirst(out: *std.Io.Writer, text: []const u8, line: []const u8) std.Io.Writer.Error!void {
-    try out.print("{s}\n", .{line});
-    try copyWithout(out, text, line);
+/// The most include lines installed at once.
+pub const includes_max = 4;
+
+/// Whether `lines`, in their order, are the first settings of `text`: nothing but blank lines
+/// and comments stands before them or between them.
+fn leads(text: []const u8, lines: []const []const u8) bool {
+    var at: usize = 0;
+    var all = std.mem.splitScalar(u8, text, '\n');
+    while (all.next()) |raw| {
+        if (at == lines.len) return true;
+        const l = std.mem.trim(u8, raw, " \t\r");
+        if (l.len == 0 or l[0] == '#') continue;
+        if (!std.mem.eql(u8, l, lines[at])) return false;
+        at += 1;
+    }
+    return at == lines.len;
 }
 
-fn copyWithout(out: *std.Io.Writer, text: []const u8, line: []const u8) std.Io.Writer.Error!void {
+/// Whether `text` holds one of `lines` as a line of its own.
+fn holdsAny(text: []const u8, lines: []const []const u8) bool {
+    var all = std.mem.splitScalar(u8, text, '\n');
+    while (all.next()) |raw| {
+        if (isAny(std.mem.trim(u8, raw, " \t\r"), lines)) return true;
+    }
+    return false;
+}
+
+fn isAny(line: []const u8, lines: []const []const u8) bool {
+    for (lines) |l| {
+        if (std.mem.eql(u8, line, l)) return true;
+    }
+    return false;
+}
+
+/// `text` with `lines` first, in their order: every other copy of each removed, every other byte
+/// kept.
+fn withFirst(out: *std.Io.Writer, text: []const u8, lines: []const []const u8) std.Io.Writer.Error!void {
+    for (lines) |line| try out.print("{s}\n", .{line});
+    try copyWithout(out, text, lines);
+}
+
+fn copyWithout(out: *std.Io.Writer, text: []const u8, lines: []const []const u8) std.Io.Writer.Error!void {
     var at: usize = 0;
     while (at < text.len) {
         const end = if (std.mem.indexOfScalarPos(u8, text, at, '\n')) |n| n + 1 else text.len;
         const raw = text[at..end];
-        if (!std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), line)) try out.writeAll(raw);
+        if (!isAny(std.mem.trim(u8, raw, " \t\r\n"), lines)) try out.writeAll(raw);
         at = end;
     }
 }
@@ -348,14 +384,41 @@ fn writeAndFlush(fd: sys.Fd, bytes: []const u8) Error!void {
     sys.flush(fd) catch return error.WriteFailed;
 }
 
+/// The include lines of `include_paths`, each in its buffer.
+const Lines = struct {
+    bufs: [includes_max][line_max]u8 = undefined,
+    lines: [includes_max][]const u8 = undefined,
+    len: usize = 0,
+
+    fn of(self: *Lines, include_paths: []const []const u8) error{BadPath}![]const []const u8 {
+        if (include_paths.len == 0 or include_paths.len > includes_max) return error.BadPath;
+        for (include_paths, 0..) |path, i| {
+            self.lines[i] = try lineOf(&self.bufs[i], path);
+            // One file included twice is one line, and no order of two.
+            for (self.lines[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier, self.lines[i])) return error.BadPath;
+            }
+        }
+        self.len = include_paths.len;
+        return self.lines[0..self.len];
+    }
+};
+
 /// Makes the include line the first setting of the settings file `config_name` in `ssh_dir`,
-/// which is made, private to the user, when it is not there. Refused when a line of the file takes
-/// the place of one of `aliases`. Written whole by one rename, with the permissions the file had
-/// (`0600` for a new one), under a lock. Returns whether the file changed.
+/// as `installAll` does for several.
 pub fn install(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []const u8, include_path: []const u8, aliases: []const []const u8) Error!bool {
+    return installAll(gpa, ssh_dir, config_name, &.{include_path}, aliases);
+}
+
+/// Makes the include lines of `include_paths`, in their order, the first settings of the
+/// settings file `config_name` in `ssh_dir`, which is made, private to the user, when it is not
+/// there. Refused when a line of the file takes the place of one of `aliases`. Written whole by
+/// one rename, with the permissions the file had (`0600` for a new one), under a lock. Returns
+/// whether the file changed.
+pub fn installAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []const u8, include_paths: []const []const u8, aliases: []const []const u8) Error!bool {
     if (!names.validFileName(config_name)) return error.BadPath;
-    var line_buf: [line_max]u8 = undefined;
-    const line = try lineOf(&line_buf, include_path);
+    var held: Lines = .{};
+    const lines = try held.of(include_paths);
     sys.mkdirPrivate(ssh_dir) catch |err| switch (err) {
         error.WriteFailed => return error.WriteFailed,
     };
@@ -367,25 +430,31 @@ pub fn install(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []con
     defer if (loaded) |l| gpa.free(l.text);
     const text: []const u8 = if (loaded) |l| l.text else "";
     if (findCollision(text, aliases) != null) return error.AliasCollision;
-    if (stateIn(text, line) == .first) return false;
+    if (leads(text, lines)) return false;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    withFirst(&out.writer, text, line) catch |err| switch (err) {
+    withFirst(&out.writer, text, lines) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     try replaceKeeping(ssh_dir, config_name, out.written(), if (loaded) |l| l.mode & 0o644 else 0o600);
     return true;
 }
 
-/// Removes every copy of the include line from the settings file, and nothing else, under the
-/// same lock. Returns whether the file changed.
+/// Removes every copy of the include line from the settings file, as `uninstallAll` does for
+/// several.
 pub fn uninstall(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []const u8, include_path: []const u8) Error!bool {
+    return uninstallAll(gpa, ssh_dir, config_name, &.{include_path});
+}
+
+/// Removes every copy of the include lines of `include_paths` from the settings file, and
+/// nothing else, under the same lock. Returns whether the file changed.
+pub fn uninstallAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []const u8, include_paths: []const []const u8) Error!bool {
     if (!names.validFileName(config_name)) return error.BadPath;
-    var line_buf: [line_max]u8 = undefined;
-    const line = try lineOf(&line_buf, include_path);
+    var held: Lines = .{};
+    const lines = try held.of(include_paths);
     var config_buf: sys.PathBuf = undefined;
     const config = sys.pathZ(&config_buf, "{s}/{s}", .{ ssh_dir, config_name }) catch return error.NameTooLong;
-    // Nothing to take the line out of when there is no directory.
+    // Nothing to take the lines out of when there is no directory.
     _ = sys.stat(ssh_dir) catch |err| switch (err) {
         error.NotFound => return false,
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
@@ -395,10 +464,10 @@ pub fn uninstall(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []c
     defer lock.release();
     const loaded = (try readConfig(gpa, config, .rewrite)) orelse return false;
     defer gpa.free(loaded.text);
-    if (stateIn(loaded.text, line) == .absent) return false;
+    if (!holdsAny(loaded.text, lines)) return false;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    copyWithout(&out.writer, loaded.text, line) catch |err| switch (err) {
+    copyWithout(&out.writer, loaded.text, lines) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     try replaceKeeping(ssh_dir, config_name, out.written(), loaded.mode & 0o644);
@@ -733,4 +802,70 @@ test "the lock file stays, so that every run locks the same file" {
     try sys.lockExclusive(held);
     try testing.expectError(error.Busy, uninstall(testing.allocator, dir, "config", inc));
     try testing.expectError(error.Busy, install(testing.allocator, dir, "config", inc, &.{}));
+}
+
+const inc_remote = "/Users/me/Library/Application Support/Ravine/ssh/remote.conf";
+const inc_remote_line = "Include \"" ++ inc_remote ++ "\"";
+
+test "two include lines are put first in their order, added to one already there, and taken out together" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}/config", .{dir});
+    const both = [_][]const u8{ inc, inc_remote };
+    const top = inc_line ++ "\n" ++ inc_remote_line ++ "\n";
+
+    try testing.expect(try installAll(testing.allocator, dir, "config", &both, &.{}));
+    {
+        const got = try readAll(file);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(top, got);
+    }
+    // Run twice: nothing changes, and the first is still found first.
+    try testing.expect(!try installAll(testing.allocator, dir, "config", &both, &.{}));
+    try testing.expectEqual(State.first, try state(testing.allocator, file, inc));
+    try testing.expectEqual(State.misplaced, try state(testing.allocator, file, inc_remote));
+
+    // Settings that hold only the first line, as an older install left them, gain the second
+    // after it; a comment or a blank line between the two is no setting.
+    const mine = "Host *\n  User me\n";
+    for ([_][]const u8{
+        inc_line ++ "\n" ++ mine,
+        mine ++ inc_remote_line ++ "\n",
+        inc_remote_line ++ "\n" ++ inc_line ++ "\n" ++ mine,
+        "Host x\n  " ++ inc_line ++ "\n" ++ inc_remote_line ++ "\nHost *\n  User me\n",
+    }) |before| {
+        try writeFile(file, before, 0o600);
+        try testing.expect(try installAll(testing.allocator, dir, "config", &both, &.{}));
+        const got = try readAll(file);
+        defer testing.allocator.free(got);
+        try testing.expect(std.mem.startsWith(u8, got, top));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, inc_line));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, inc_remote_line));
+        try testing.expect(std.mem.endsWith(u8, got, "Host *\n  User me\n"));
+    }
+    try writeFile(file, "# ravine\n" ++ inc_line ++ "\n\n# remote\n" ++ inc_remote_line ++ "\n" ++ mine, 0o600);
+    try testing.expect(!try installAll(testing.allocator, dir, "config", &both, &.{}));
+
+    // Taken out together, and nothing else with them; one alone leaves the other.
+    try writeFile(file, top ++ mine, 0o600);
+    try testing.expect(try uninstall(testing.allocator, dir, "config", inc_remote));
+    {
+        const got = try readAll(file);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(inc_line ++ "\n" ++ mine, got);
+    }
+    try testing.expect(try uninstallAll(testing.allocator, dir, "config", &both));
+    {
+        const got = try readAll(file);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(mine, got);
+    }
+    try testing.expect(!try uninstallAll(testing.allocator, dir, "config", &both));
+    // No line, a line said twice, or more than are installed at once: nothing is read.
+    try testing.expectError(error.BadPath, installAll(testing.allocator, dir, "config", &.{}, &.{}));
+    try testing.expectError(error.BadPath, installAll(testing.allocator, dir, "config", &.{ inc, inc }, &.{}));
+    try testing.expectError(error.BadPath, uninstallAll(testing.allocator, dir, "config", &@as([includes_max + 1][]const u8, @splat(inc))));
 }

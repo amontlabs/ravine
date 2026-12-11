@@ -1391,7 +1391,7 @@ fn checkCommandLine(comptime parseFn: fn ([]const []const u8) command.parse.Requ
                 if (chosen != null and std.mem.eql(u8, chosen.?, n.word) and !needed_given) return error.NeedsMissing;
             }
         },
-        .version, .llms, .schema, .ssh_install, .relay, .host, .recipe => {},
+        .version, .llms, .schema, .ssh_install, .relay, .host, .recipe, .ssh_entries => {},
         // `ravine proxy`: the id is a computer's, never zero, and its host one a host is
         // registered under, which ssh reads as one word.
         .proxy => |p| {

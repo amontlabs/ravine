@@ -1,6 +1,7 @@
 //! Pure-Zig Ed25519 OpenSSH keypair generator (`computer-image`, `computers-linux-main-on-a-mac`):
-//! produces a unique per-Mac `id_ed25519` (unencrypted `openssh-key-v1` PEM) and `id_ed25519.pub`
-//! (`ssh-ed25519 <base64> ravine-base\n`) with zero external `ssh-keygen` dependency.
+//! produces a unique per-machine `id_ed25519` (unencrypted `openssh-key-v1` PEM) and
+//! `id_ed25519.pub` (`ssh-ed25519 <base64> ravine-base\n`) with zero external `ssh-keygen`
+//! dependency. `clients.zig` keeps the pair a machine has.
 
 const std = @import("std");
 const io = @import("io");

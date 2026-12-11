@@ -15,6 +15,9 @@ pub const reach = @import("reach.zig");
 pub const proxy = @import("proxy.zig");
 pub const ancestry = @import("ancestry.zig");
 pub const hostkey = @import("hostkey.zig");
+pub const keygen = @import("keygen.zig");
+pub const clients = @import("clients.zig");
+pub const fleet = @import("fleet.zig");
 
 const std = @import("std");
 const sys = @import("io").sys;
@@ -67,6 +70,64 @@ test "ssh reads the entries through the include line, in a path with a space, an
     try std.testing.expect(std.mem.indexOf(u8, after, "ravine proxy") == null);
 }
 
+test "ssh reads a host's computer through the second include line, and the proxy's check takes it as that computer of that host" {
+    var td = try testdir.make();
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/Application Support", .{td.path()});
+    try sys.mkdirPrivate(data);
+    // What the host said of its computers, with the host key pinned for `api` there.
+    var pair = try keygen.generateFromSeed(std.testing.allocator, @splat(5), 1, "");
+    defer pair.deinit(std.testing.allocator);
+    var said_buf: [256]u8 = undefined;
+    const said = try std.fmt.bufPrint(&said_buf, fleet.form_line ++ "\n3 api ravine {s}\n", .{clients.keyOf(pair.public_line).?});
+    _ = try fleet.keep(std.testing.allocator, data, "devbox", said);
+    _ = try fleet.writeConf(std.testing.allocator, data, &.{"devbox"}, "/usr/local/bin/ravine", null);
+
+    var local_buf: sys.PathBuf = undefined;
+    const local_path = try sys.pathZ(&local_buf, "{s}/ssh/config", .{data});
+    var remote_buf: sys.PathBuf = undefined;
+    const remote_path = try sys.pathZ(&remote_buf, "{s}/ssh/{s}", .{ data, fleet.conf_name });
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(ssh_dir);
+    var config_buf: sys.PathBuf = undefined;
+    const config_path = try sys.pathZ(&config_buf, "{s}/config", .{ssh_dir});
+    {
+        const fd = try sys.open(config_path, .write_create);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "Host *\n  ForwardAgent yes\n  User me\n");
+    }
+    // The file of this machine's own computers is not there: ssh reads past an include of none.
+    try std.testing.expect(try include.installAll(std.testing.allocator, ssh_dir, "config", &.{ local_path, remote_path }, &.{}));
+
+    var out: [32768]u8 = undefined;
+    const got = try effective.run(std.testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", config_path, "api.devbox" });
+    var want_buf: [1024]u8 = undefined;
+    for ([_][]const u8{
+        "\nuser ravine\n",
+        "\nforwardagent no\n",
+        "\nstricthostkeychecking true\n",
+        "\nhostkeyalias ravine-3\n",
+        "\nproxyusefdpass no\n",
+        try std.fmt.bufPrint(want_buf[0..512], "\nproxycommand \"/usr/local/bin/ravine\" proxy 3 --host devbox --data \"{s}\"\n", .{data}),
+        try std.fmt.bufPrint(want_buf[512..], "\nuserknownhostsfile {s}/ssh/remote/devbox/3.known_hosts\n", .{data}),
+    }) |want| {
+        try std.testing.expect(std.mem.indexOf(u8, got, want) != null);
+    }
+    switch (guard.judge(got, .{ .computer = 3, .host = "devbox" })) {
+        .allowed => |f| try std.testing.expect(!f.fdpass),
+        .refused => return error.TestUnexpectedResult,
+    }
+    // The same settings are no computer of this machine, and none of another host.
+    for ([_]guard.Policy{ .{ .computer = 3 }, .{ .computer = 3, .host = "mini" }, .{ .computer = 4, .host = "devbox" } }) |other| {
+        switch (guard.judge(got, other)) {
+            .allowed => return error.TestUnexpectedResult,
+            .refused => {},
+        }
+    }
+}
+
 test {
     _ = names;
     _ = config;
@@ -79,4 +140,7 @@ test {
     _ = proxy;
     _ = ancestry;
     _ = hostkey;
+    _ = keygen;
+    _ = clients;
+    _ = fleet;
 }

@@ -1320,6 +1320,71 @@ test "an extension whose manifest left the store while the engine was down is re
 // Exit codes, and errors as JSON lines
 // ---------------------------------------------------------------------------------------------
 
+/// A driver's way to a computer over SSH, for an engine whose driver is a mock: every computer
+/// is reached under its name, as the user `ravine`.
+const SshReach = struct {
+    fn alias(_: *anyopaque, _: api.ComputerId, name: []const u8) ?api.SshAlias {
+        return api.SshAlias.init(name) catch null;
+    }
+
+    fn info(ctx: *anyopaque, computer: api.ComputerId, name: []const u8) ?api.SshInfo {
+        return .{
+            .ssh_alias = alias(ctx, computer, name) orelse return null,
+            .user = api.SshUser.init("ravine") catch return null,
+            .config_installed = false,
+            .ssh_command = api.SshCommand.init("ssh main") catch return null,
+        };
+    }
+};
+
+test "ssh-entries lists each computer ssh reaches with the user in it and its pinned host key, and none on an engine that reaches none" {
+    const key = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    for ([_]bool{ true, false }) |reached| {
+        var tmp = try support.TmpDir.make("cmd-entries");
+        defer tmp.remove();
+        var mock: drivers.MockDriver = .{};
+        var driver = mock.driver();
+        if (reached) {
+            driver.ssh_info_fn = SshReach.info;
+            driver.ssh_alias_fn = SshReach.alias;
+        }
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = 3_600_000 });
+        var stopped = false;
+        errdefer if (!stopped) r.stop(gpa) catch {};
+        const d = tmp.path();
+        for ([_][]const u8{ "api", "try-bun" }) |name| {
+            const made = try runIn(d, &.{ "computers", "setup", name, "open" }, .{});
+            defer made.deinit();
+            try made.expectCode(0);
+        }
+        try support.waitIdle(d);
+        // The host key pinned for the first computer, as its helper pins it; the second has none.
+        var dir_buf: sys.PathBuf = undefined;
+        for ([_][]const u8{ "computers", "computers/c-0000000000000001", "computers/c-0000000000000001/ssh" }) |sub| {
+            try sys.mkdirPrivate(try sys.pathZ(&dir_buf, "{s}/{s}", .{ d, sub }));
+        }
+        try sys.writeFileAtomic(try sys.pathZ(&dir_buf, "{s}/computers/c-0000000000000001/ssh", .{d}), "known_hosts", "ravine-1 ssh-ed25519 " ++ key ++ "\n");
+
+        // ssh runs it on the host with nothing but the data directory, and takes no --json.
+        const ran = try runArgs(&.{ "ssh-entries", "--data", d }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try testing.expectEqualStrings("", ran.err);
+        try testing.expectEqualStrings(if (reached)
+            "ravine-ssh-entries 1\n1 api ravine " ++ key ++ "\n2 try-bun ravine -\n"
+        else
+            "ravine-ssh-entries 1\n", ran.out);
+        stopped = true;
+        try r.stop(gpa);
+
+        // With no engine, nothing is listed: a listing is whole or it is none.
+        const down = try runArgs(&.{ "ssh-entries", "--data", d }, .{});
+        defer down.deinit();
+        try down.expectCode(3);
+        try testing.expectEqualStrings("", down.out);
+    }
+}
+
 test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
     var tmp = try support.TmpDir.make("cmd-exit");
     defer tmp.remove();
@@ -2032,7 +2097,7 @@ test "a command line made from each action's schema reads, and one without a req
             try commandLineOf(a, action, form, &words);
             switch (command.parse.parse(words.items).what) {
                 .run => |p| try testing.expectEqual(action, p.action),
-                .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => {
+                .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => {
                     for (words.items) |w| std.debug.print("{s} ", .{w});
                     std.debug.print("does not read\n", .{});
                     return error.TestUnexpectedResult;
@@ -2045,7 +2110,7 @@ test "a command line made from each action's schema reads, and one without a req
                 try fewer.appendSlice(a, words.items[drop + 1 ..]);
                 switch (command.parse.parse(fewer.items).what) {
                     .usage => {},
-                    .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => {
+                    .run, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => {
                         for (fewer.items) |w| std.debug.print("{s} ", .{w});
                         std.debug.print("still reads\n", .{});
                         return error.TestUnexpectedResult;
@@ -2078,7 +2143,7 @@ test "a command line made from each action's schema reads, and one without a req
         }
         const reads = switch (command.parse.parse(case.args).what) {
             .run => true,
-            .usage, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => false,
+            .usage, .help, .version, .llms, .schema, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => false,
         };
         try testing.expectEqual(case.holds, reads);
     }

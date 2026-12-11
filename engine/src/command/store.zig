@@ -4,35 +4,36 @@
 //! shown and grown while its computers run. A Mac, and a Linux host on XFS or Btrfs, share
 //! blocks themselves and have no store file.
 //!
-//! The command carries the request to what does the work, and prints what it says:
+//! - On this machine, `status` says what the data directory is stored on and `grow` makes its
+//!   store file larger, both through `io.xfs_store`. Growing is root's alone: anyone else is
+//!   refused before anything changes, and told the command to run as root.
+//! - With `--host <name>`, `ravine store ...` is run on that host over ssh, as every command of
+//!   a host is (`reaching-a-host`), and what it prints is printed here.
 //!
-//! - with `--host <name>`, `ravine store ...` run on that host over ssh, as every command of a
-//!   host is (`reaching-a-host`);
-//! - on this machine, the host's store program, `ravine-store` beside `ravine`, which the
-//!   host's setup installs: `ravine-store status --data <dir>` and `ravine-store grow <size-gib>
-//!   --data <dir>`. It is run by its path with its arguments as an array, and only when no one
-//!   but root or the user can change it.
-//!
-//! Like `ravine proxy`, it is no action of the API and takes no `--json`. It exits with the code
-//! of what it ran; 1 when this machine has no store to grow, or the host is not registered; 3
-//! when the host does not answer; 2 for any other failure.
+//! Like `ravine proxy`, it is no action of the API and takes no `--json`. It exits 0 when done; 1
+//! when what was asked is refused with nothing changed, a machine with no store file to grow, a
+//! size that is not larger, a growth not run as root, or a host that is not registered; 3 when the
+//! host does not answer; 2 for any other failure. With `--host` it exits with the code of the
+//! command run there.
 
 const std = @import("std");
 const io = @import("io");
-const ssh = @import("ssh");
 const calls = @import("calls.zig");
 const parse = @import("parse.zig");
+const self_program = @import("self.zig");
 const table = @import("table.zig");
 
 const sys = io.sys;
 const hosts = io.hosts;
 const remote = io.remote;
+const xfs = io.xfs_store;
 const default_data = io.default_data;
 const Exit = table.Exit;
 const World = calls.World;
+const Writer = std.Io.Writer;
 
-/// The store program's name, beside `ravine`.
-pub const helper_name = "ravine-store";
+/// The script that makes a store file, and grows one, as root.
+const setup_script = "engine/scripts/linux-setup-xfs-store.sh";
 
 /// Carries out `ravine store ...`, and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.StoreArgs) u8 {
@@ -40,26 +41,178 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.StoreArgs) u8
     const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
         error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
     }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
-    var gib_buf: [24]u8 = undefined;
-    // The words after `ravine-store`, or after `ravine store` on a host.
-    var words: [2][]const u8 = undefined;
-    const request: []const []const u8 = switch (args.what) {
-        .status => blk: {
-            words[0] = "status";
-            break :blk words[0..1];
-        },
-        .grow => |gib| blk: {
-            words[0] = "grow";
-            words[1] = std.fmt.bufPrint(&gib_buf, "{d}", .{gib}) catch |err| switch (err) {
-                error.NoSpaceLeft => return fail(world, "the size is not one a store has.", .failed),
+    if (args.host) |name| return onHost(world, data, name, args);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = sys.pathZ(&dir_buf, "{s}", .{trimmed(data)}) catch |err| switch (err) {
+        error.NameTooLong => return fail(world, "the data directory's path is too long.", .failed),
+    };
+    const code = switch (args.what) {
+        .status => status(world, dir),
+        .grow => |gib| grow(world, dir, gib),
+    } catch |err| switch (err) {
+        error.WriteFailed => return @backingInt(Exit.failed),
+    };
+    world.out.flush() catch |err| switch (err) {
+        error.WriteFailed => return @backingInt(Exit.failed),
+    };
+    return code;
+}
+
+/// `data` without the slashes after it; `/` stays itself.
+fn trimmed(data: []const u8) []const u8 {
+    const cut = std.mem.trimEnd(u8, data, "/");
+    return if (cut.len == 0 and data.len > 0) data[0..1] else cut;
+}
+
+const gib_bytes: u64 = 1 << 30;
+
+/// A size in GiB, to one decimal, rounded down.
+const Gib = struct {
+    bytes: u64,
+
+    pub fn format(self: Gib, w: *Writer) Writer.Error!void {
+        try w.print("{d}.{d} GiB", .{ self.bytes / gib_bytes, (self.bytes % gib_bytes) * 10 / gib_bytes });
+    }
+};
+
+fn gibOf(bytes: u64) Gib {
+    return .{ .bytes = bytes };
+}
+
+/// What the directory `dir` is stored on, or the exit code once it is said why it cannot be told.
+fn storedOn(world: *const World, dir: [:0]const u8) union(enum) { ok: xfs.Status, failed: u8 } {
+    const found = xfs.status(dir) catch |err| switch (err) {
+        error.NotFound => return .{ .failed = fail(world, "the data directory is not there. The engine makes it when it first starts; --data names another.", .failed) },
+        error.Unavailable => return .{ .failed = fail(world, "the system did not say what the data directory is stored on.", .failed) },
+    };
+    return .{ .ok = found };
+}
+
+/// `ravine store status` on this machine.
+fn status(world: *const World, dir: [:0]const u8) Writer.Error!u8 {
+    const found = switch (storedOn(world, dir)) {
+        .ok => |s| s,
+        .failed => |code| return code,
+    };
+    try writeStatus(world.out, dir, &found);
+    return 0;
+}
+
+/// Says what the data directory `dir` is stored on: its file system and where it is mounted,
+/// its size and free room, whether it can share blocks, and its store file when it has one.
+fn writeStatus(w: *Writer, dir: []const u8, s: *const xfs.Status) Writer.Error!void {
+    try w.print("Data directory: {s}\n", .{dir});
+    const type_name = if (s.type_name.len > 0) s.type_name.slice() else @tagName(s.filesystem);
+    try w.print("File system: {s}", .{type_name});
+    if (s.mount_point.len > 0) try w.print(", mounted at {s}", .{s.mount_point.slice()});
+    if (s.source.len > 0) try w.print(" from {s}", .{s.source.slice()});
+    try w.print("\nSize: {f}, {f} free\n", .{ gibOf(s.total_bytes), gibOf(s.free_bytes) });
+    try w.writeAll(switch (s.filesystem.sharing()) {
+        .always => "Block sharing: yes. A fork shares its source's blocks.\n",
+        .when_made_so => "Block sharing: only if this XFS was made with reflink. The engine asks the file system when it starts, and does not start without it.\n",
+        .never => "Block sharing: no. The engine does not start on this file system: " ++ setup_script ++ " init makes a store file that shares blocks.\n",
+        .unknown => "Block sharing: not known for this file system. The engine asks it when it starts, and does not start without it.\n",
+    });
+    if (s.backing_file) |*file| {
+        try w.print("Store file: {s}\n", .{file.slice()});
+        try w.writeAll(if (s.growable())
+            "Growable: yes. ravine store grow <size-gib> makes it larger while computers run, as root.\n"
+        else
+            "Growable: no. ravine store grow grows an XFS store file only.\n");
+    } else {
+        try w.writeAll("Store file: none. The computers' disks are on the file system itself, which is grown with its own tools.\n");
+    }
+}
+
+/// `ravine store grow <gib>` on this machine: the store is made `gib` GiB large.
+fn grow(world: *const World, dir: [:0]const u8, gib: u64) Writer.Error!u8 {
+    const grown = xfs.growStore(dir, .{ .to = gib * gib_bytes }) catch |err| return growRefused(world, dir, gib, err);
+    try world.out.print("The store grew from {f} to {f}. Its file grew from {f} to {f}.\n", .{
+        gibOf(grown.total_before), gibOf(grown.total_after), gibOf(grown.file_before), gibOf(grown.file_after),
+    });
+    return 0;
+}
+
+/// Says why the store of `dir` was not grown to `gib` GiB, and what to do, and gives the exit
+/// code.
+fn growRefused(world: *const World, dir: [:0]const u8, gib: u64, err: xfs.GrowError) u8 {
+    var text: [2 * sys.path_max + 512]u8 = undefined;
+    var w: Writer = .fixed(&text);
+    const exit: Exit = switch (err) {
+        error.NotFound => return fail(world, "the data directory is not there. The engine makes it when it first starts; --data names another.", .failed),
+        error.Unsupported => return fail(world, "this machine has no store file: a Mac shares blocks itself, and its computers' disks are in the data directory. There is nothing to grow.", .refused),
+        error.NotAStoreFile => return fail(world, "the data directory is not on a store file, an XFS file system kept in one file: there is nothing to grow. A file system on a drive of its own is grown with its own tools. ravine store status says what the directory is on.", .refused),
+        error.NoSpace => return fail(world, "the drive that holds the store's file has no room for it at that size. Nothing was changed.", .refused),
+        error.ToolMissing => return fail(world, "losetup or xfs_growfs is not installed: install util-linux and xfsprogs, and run this again.", .failed),
+        error.Failed => return fail(world, "a step of the growth failed. The store is as large as it was or larger, never smaller: run the same command again.", .failed),
+        error.NotLarger => blk: {
+            // The size it has, when the system still says it.
+            const now: ?u64 = if (xfs.status(dir)) |s| s.total_bytes else |status_err| switch (status_err) {
+                error.NotFound, error.Unavailable => null,
             };
-            break :blk words[0..2];
+            sayNotLarger(&w, gib, now) catch |write_err| switch (write_err) {
+                // A message longer than the buffer is cut.
+                error.WriteFailed => {},
+            };
+            break :blk .refused;
+        },
+        error.NeedsRoot => blk: {
+            var self_buf: sys.PathBuf = undefined;
+            sayNeedsRoot(&w, self_program.path(&self_buf) orelse "ravine", dir, gib) catch |write_err| switch (write_err) {
+                error.WriteFailed => {},
+            };
+            break :blk .refused;
         },
     };
-    const session = if (args.host) |name| onHost(world, data, name, request) else here(world, data, request);
-    const started = switch (session) {
-        .started => |child| child,
-        .ended => |code| return code,
+    return fail(world, w.buffered(), exit);
+}
+
+fn sayNotLarger(w: *Writer, gib: u64, now: ?u64) Writer.Error!void {
+    try w.print("{d} GiB is not larger than the store", .{gib});
+    if (now) |bytes| try w.print(", which holds {f}", .{gibOf(bytes)});
+    try w.writeAll(". A store only grows, by 1 MiB at least: give its new size in GiB. Nothing was changed.");
+}
+
+/// The two commands that grow the store as root: this program, by its path since root's `PATH`
+/// may not hold it, and the setup script.
+fn sayNeedsRoot(w: *Writer, program: []const u8, dir: []const u8, gib: u64) Writer.Error!void {
+    try w.writeAll("growing a store is root's alone, and nothing was changed. Run one of:\n");
+    try w.print("  sudo {s} store grow {d} --data {s}\n", .{ program, gib, dir });
+    try w.print("  sudo " ++ setup_script ++ " grow {s} {d}G", .{ dir, gib });
+}
+
+/// `ravine store <request>` on the registered host `name`, over ssh: what it prints there is
+/// printed here as it comes, and its exit code is this command's.
+fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.StoreArgs) u8 {
+    var registry = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
+        error.OutOfMemory => return fail(world, "out of memory.", .failed),
+        error.Damaged, error.ReadFailed, error.NameTooLong => return fail(world, "the list of hosts, hosts.json in the data directory, could not be read.", .failed),
+    };
+    defer registry.deinit();
+    const h = registry.find(name) orelse return fail(world, "no host is registered under this name. ravine host list shows the hosts.", .refused);
+    var gib_buf: [24]u8 = undefined;
+    var command: [6][]const u8 = undefined;
+    command[0] = "ravine";
+    command[1] = "store";
+    var n: usize = 3;
+    switch (args.what) {
+        .status => command[2] = "status",
+        .grow => |gib| {
+            command[2] = "grow";
+            command[3] = std.fmt.bufPrint(&gib_buf, "{d}", .{gib}) catch |err| switch (err) {
+                error.NoSpaceLeft => return fail(world, "the size is not one a store has.", .failed),
+            };
+            n = 4;
+        },
+    }
+    if (h.remote_data_dir) |d| {
+        command[n] = "--data";
+        command[n + 1] = d;
+        n += 2;
+    }
+    const opts = calls.optionsFor(world, true);
+    const started = remote.spawn(opts.ssh_path, h.ssh_target, command[0..n], opts.ssh_connect_timeout_s) catch |err| switch (err) {
+        error.BadWord, error.SpawnFailed => return fail(world, "the ssh session to the host could not be started.", .engine_unreachable),
     };
     // What it prints is printed here, as it comes.
     var buf: [4096]u8 = undefined;
@@ -83,109 +236,9 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.StoreArgs) u8
     if (!wrote) return @backingInt(Exit.failed);
     return switch (ended) {
         // ssh's own failure, 255, is a host that did not answer.
-        .exited => |code| if (args.host != null and code == 255) fail(world, "the host does not answer over ssh.", .engine_unreachable) else code,
+        .exited => |code| if (code == 255) fail(world, "the host does not answer over ssh.", .engine_unreachable) else code,
         .signalled, .gone => fail(world, "the store's command was stopped before it ended.", .failed),
     };
-}
-
-/// A command that runs, or the exit code of one that was not started.
-const Session = union(enum) {
-    started: remote.Child,
-    ended: u8,
-};
-
-/// `ravine store <request>` on the registered host `name`, over ssh.
-fn onHost(world: *const World, data: []const u8, name: []const u8, request: []const []const u8) Session {
-    var registry = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
-        error.OutOfMemory => return .{ .ended = fail(world, "out of memory.", .failed) },
-        error.Damaged, error.ReadFailed, error.NameTooLong => return .{ .ended = fail(world, "the list of hosts, hosts.json in the data directory, could not be read.", .failed) },
-    };
-    defer registry.deinit();
-    const h = registry.find(name) orelse return .{ .ended = fail(world, "no host is registered under this name. ravine host list shows the hosts.", .refused) };
-    var command: [6][]const u8 = undefined;
-    command[0] = "ravine";
-    command[1] = "store";
-    var n: usize = 2;
-    for (request) |word| {
-        command[n] = word;
-        n += 1;
-    }
-    if (h.remote_data_dir) |d| {
-        command[n] = "--data";
-        command[n + 1] = d;
-        n += 2;
-    }
-    const opts = calls.optionsFor(world, true);
-    const child = remote.spawn(opts.ssh_path, h.ssh_target, command[0..n], opts.ssh_connect_timeout_s) catch |err| switch (err) {
-        error.BadWord, error.SpawnFailed => return .{ .ended = fail(world, "the ssh session to the host could not be started.", .engine_unreachable) },
-    };
-    return .{ .started = child };
-}
-
-/// The path of this program as the system names it, links resolved; null when it cannot say.
-fn selfPath(buf: *sys.PathBuf) ?[]const u8 {
-    var raw: sys.PathBuf = undefined;
-    if (sys.is_darwin) {
-        var size: u32 = raw.len;
-        if (std.c._NSGetExecutablePath(&raw, &size) != 0) return null;
-    } else {
-        const n = std.c.readlink("/proc/self/exe", &raw, raw.len);
-        if (n <= 0 or n >= raw.len) return null;
-        raw[@intCast(n)] = 0;
-    }
-    const given = std.mem.sliceTo(&raw, 0);
-    return sys.realpath(raw[0..given.len :0], buf) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => null,
-    };
-}
-
-/// The store program of this machine: the one the world names, or `ravine-store` beside this
-/// program. Null when there is none, or it is a file someone else could have changed.
-fn helperPath(world: *const World, buf: *sys.PathBuf) ?[:0]const u8 {
-    const path: [:0]const u8 = world.store_helper orelse blk: {
-        var self_buf: sys.PathBuf = undefined;
-        const self = selfPath(&self_buf) orelse return null;
-        const dir = std.fs.path.dirname(self) orelse return null;
-        break :blk sys.pathZ(buf, "{s}/{s}", .{ dir, helper_name }) catch |err| switch (err) {
-            error.NameTooLong => return null,
-        };
-    };
-    return if (ssh.proxy.trustedBinary(path)) path else null;
-}
-
-/// `ravine-store <request> --data <data>` on this machine.
-fn here(world: *const World, data: []const u8, request: []const []const u8) Session {
-    var path_buf: sys.PathBuf = undefined;
-    const path = helperPath(world, &path_buf) orelse {
-        const none = "this machine has no store file: " ++ helper_name ++ ", which a Linux host whose own filesystem cannot share blocks is set up with, is not installed beside ravine. A Mac, and a Linux host on XFS or Btrfs, share blocks themselves.";
-        if (request.len > 1) return .{ .ended = fail(world, none ++ " There is nothing to grow.", .refused) };
-        say: {
-            world.out.writeAll("This machine has no store file: " ++ helper_name ++ ", which a Linux host whose own filesystem cannot share blocks is set up with, is not installed beside ravine. A Mac, and a Linux host on XFS or Btrfs, share blocks themselves: the computers' disks are in the data directory.\n") catch break :say;
-            world.out.flush() catch break :say;
-        }
-        return .{ .ended = 0 };
-    };
-    // Each argument ended by a zero byte, in memory this call holds until the program runs.
-    var text: [sys.path_max + 64]u8 = undefined;
-    var argv: [6]?[*:0]const u8 = @splat(null);
-    var used: usize = 0;
-    var n: usize = 1;
-    argv[0] = path.ptr;
-    const tail = [_][]const u8{ "--data", std.mem.trimEnd(u8, data, "/") };
-    for ([_][]const []const u8{ request, &tail }) |part| {
-        for (part) |word| {
-            if (used + word.len + 1 > text.len) return .{ .ended = fail(world, "the data directory's path is too long.", .failed) };
-            @memcpy(text[used .. used + word.len], word);
-            text[used + word.len] = 0;
-            argv[n] = @ptrCast(text[used..].ptr);
-            used += word.len + 1;
-            n += 1;
-        }
-    }
-    const child = remote.run(path, @ptrCast(&argv)) catch |err| switch (err) {
-        error.SpawnFailed => return .{ .ended = fail(world, "the store's program could not be started.", .failed) },
-    };
-    return .{ .started = child };
 }
 
 /// Says `message` on standard error, and gives the exit code.
@@ -198,7 +251,6 @@ fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
 }
 
 const testing = std.testing;
-const Writer = std.Io.Writer;
 
 const Ran = struct {
     code: u8,
@@ -211,12 +263,12 @@ const Ran = struct {
     }
 };
 
-fn runStore(data: []const u8, args: parse.StoreArgs, helper: ?[:0]const u8, ssh_path: ?[:0]const u8) !Ran {
+fn runStore(data: []const u8, args: parse.StoreArgs, ssh_path: ?[:0]const u8) !Ran {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var err: Writer.Allocating = .init(testing.allocator);
     defer err.deinit();
-    var world: World = .{ .gpa = testing.allocator, .out = &out.writer, .err = &err.writer, .env = default_data.Env.process, .store_helper = helper };
+    var world: World = .{ .gpa = testing.allocator, .out = &out.writer, .err = &err.writer, .env = default_data.Env.process };
     if (ssh_path) |p| world.client.ssh_path = p;
     const code = run(&world, data, args);
     const o = try out.toOwnedSlice();
@@ -243,61 +295,136 @@ fn removeData(dir: [:0]const u8) void {
     sys.rmdir(dir) catch return;
 }
 
-fn script(dir: [:0]const u8, name: []const u8, body: []const u8, buf: *sys.PathBuf) ![:0]const u8 {
-    const path = try sys.pathZ(buf, "{s}/{s}", .{ dir, name });
-    const fd = try sys.open(path, .write_create);
-    defer sys.close(fd);
-    try sys.writeAll(fd, "#!/bin/sh\n");
-    try sys.writeAll(fd, body);
-    try sys.chmod(path, 0o700);
-    return path;
+fn textOf(bytes: []const u8) xfs.Text {
+    var t: xfs.Text = .{};
+    @memcpy(t.buf[0..bytes.len], bytes);
+    t.len = bytes.len;
+    return t;
 }
 
-test "on this machine the store's program is run with the request and the data directory, and its exit is the command's" {
+test "on this machine status says what the data directory is stored on, asked of the system itself" {
     var buf: sys.PathBuf = undefined;
     const data = try tmpData(&buf);
     defer removeData(data);
-    var helper_buf: sys.PathBuf = undefined;
-    const helper = try script(data, "ravine-store", "echo \"store $*\"\n[ \"$1\" = grow ] && exit 5\nexit 0\n", &helper_buf);
-    {
-        const ran = try runStore(data, .{ .what = .status }, helper, null);
+    // A slash after the directory names the same one.
+    var slash_buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ data, try sys.pathZ(&slash_buf, "{s}/", .{data}) }) |given| {
+        const ran = try runStore(given, .{ .what = .status }, null);
         defer ran.deinit();
         try testing.expectEqual(@as(u8, 0), ran.code);
-        var want: [sys.path_max + 64]u8 = undefined;
-        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "store status --data {s}\n", .{data}), ran.out);
+        try testing.expectEqualStrings("", ran.err);
+        var want_buf: [sys.path_max + 32]u8 = undefined;
+        try testing.expect(std.mem.startsWith(u8, ran.out, try std.fmt.bufPrint(&want_buf, "Data directory: {s}\nFile system: ", .{data})));
+        for ([_][]const u8{ ", mounted at /", "\nSize: ", " GiB free\n", "\nBlock sharing: ", "\nStore file: " }) |part| {
+            try testing.expect(std.mem.indexOf(u8, ran.out, part) != null);
+        }
+        if (sys.is_darwin) {
+            try testing.expect(std.mem.indexOf(u8, ran.out, "File system: apfs, ") != null);
+            try testing.expect(std.mem.indexOf(u8, ran.out, "Block sharing: yes.") != null);
+            try testing.expect(std.mem.indexOf(u8, ran.out, "Store file: none.") != null);
+        }
     }
-    {
-        const ran = try runStore(data, .{ .what = .{ .grow = 40 } }, helper, null);
-        defer ran.deinit();
-        try testing.expectEqual(@as(u8, 5), ran.code);
-        var want: [sys.path_max + 64]u8 = undefined;
-        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "store grow 40 --data {s}\n", .{data}), ran.out);
-    }
-    // A program others could have changed is not run: the machine has no store to grow.
-    try sys.chmod(helper, 0o722);
-    const ran = try runStore(data, .{ .what = .{ .grow = 40 } }, helper, null);
+    // A directory that is not there is said so, and nothing is printed of it.
+    const ran = try runStore("/nonexistent-ravine-data", .{ .what = .status }, null);
     defer ran.deinit();
-    try testing.expectEqual(@as(u8, 1), ran.code);
+    try testing.expectEqual(@as(u8, 2), ran.code);
     try testing.expectEqualStrings("", ran.out);
+    try testing.expect(std.mem.startsWith(u8, ran.err, "ravine store: the data directory is not there."));
 }
 
-test "a machine with no store program says it has no store file, and grows nothing" {
+test "status names a store file and says it grows, and says of ext4 that the engine does not start on it" {
+    var buf: [2048]u8 = undefined;
+    var store: xfs.Status = .{
+        .filesystem = .xfs,
+        .total_bytes = 64 * gib_bytes - (64 << 20),
+        .free_bytes = 51 * gib_bytes + gib_bytes / 4,
+        .mount_point = textOf("/home/u/.local/share/ravine"),
+        .source = textOf("/dev/loop7"),
+        .type_name = textOf("xfs"),
+        .backing_file = textOf("/home/u/.local/share/ravine.xfs"),
+    };
+    {
+        var w: Writer = .fixed(&buf);
+        try writeStatus(&w, "/home/u/.local/share/ravine", &store);
+        try testing.expectEqualStrings(
+            \\Data directory: /home/u/.local/share/ravine
+            \\File system: xfs, mounted at /home/u/.local/share/ravine from /dev/loop7
+            \\Size: 63.9 GiB, 51.2 GiB free
+            \\Block sharing: only if this XFS was made with reflink. The engine asks the file system when it starts, and does not start without it.
+            \\Store file: /home/u/.local/share/ravine.xfs
+            \\Growable: yes. ravine store grow <size-gib> makes it larger while computers run, as root.
+            \\
+        , w.buffered());
+    }
+    // The same file under another file system is no store this command grows.
+    store.filesystem = .btrfs;
+    store.type_name = textOf("btrfs");
+    {
+        var w: Writer = .fixed(&buf);
+        try writeStatus(&w, "/d", &store);
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), "Block sharing: yes.") != null);
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), "Growable: no.") != null);
+    }
+    const ext4: xfs.Status = .{ .filesystem = .ext4, .total_bytes = 2 * gib_bytes, .free_bytes = 0, .mount_point = textOf("/"), .source = textOf("/dev/sda6"), .type_name = textOf("ext4") };
+    var w: Writer = .fixed(&buf);
+    try writeStatus(&w, "/home/u/.local/share/ravine", &ext4);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "File system: ext4, mounted at / from /dev/sda6\nSize: 2.0 GiB, 0.0 GiB free\n") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Block sharing: no. The engine does not start on this file system: engine/scripts/linux-setup-xfs-store.sh init") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Store file: none.") != null);
+}
+
+test "a growth that is refused says why and what to run, with nothing changed" {
     var buf: sys.PathBuf = undefined;
     const data = try tmpData(&buf);
     defer removeData(data);
-    const none: [:0]const u8 = "/nonexistent/ravine-store";
-    {
-        const ran = try runStore(data, .{ .what = .status }, none, null);
-        defer ran.deinit();
-        try testing.expectEqual(@as(u8, 0), ran.code);
-        try testing.expect(std.mem.startsWith(u8, ran.out, "This machine has no store file"));
+    const Case = struct { err: xfs.GrowError, code: u8, says: []const u8 };
+    for ([_]Case{
+        .{ .err = error.NeedsRoot, .code = 1, .says = "ravine store: growing a store is root's alone, and nothing was changed. Run one of:\n  sudo /" },
+        .{ .err = error.NotLarger, .code = 1, .says = "ravine store: 80 GiB is not larger than the store, which holds " },
+        .{ .err = error.NotAStoreFile, .code = 1, .says = "ravine store: the data directory is not on a store file" },
+        .{ .err = error.Unsupported, .code = 1, .says = "ravine store: this machine has no store file" },
+        .{ .err = error.NoSpace, .code = 1, .says = "ravine store: the drive that holds the store's file has no room" },
+        .{ .err = error.ToolMissing, .code = 2, .says = "ravine store: losetup or xfs_growfs is not installed" },
+        .{ .err = error.Failed, .code = 2, .says = "ravine store: a step of the growth failed." },
+        .{ .err = error.NotFound, .code = 2, .says = "ravine store: the data directory is not there." },
+    }) |case| {
+        var out: Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err: Writer.Allocating = .init(testing.allocator);
+        defer err.deinit();
+        const world: World = .{ .gpa = testing.allocator, .out = &out.writer, .err = &err.writer, .env = default_data.Env.process };
+        try testing.expectEqual(case.code, growRefused(&world, data, 80, case.err));
+        try testing.expectEqualStrings("", out.written());
+        try testing.expect(std.mem.startsWith(u8, err.written(), case.says));
     }
-    const ran = try runStore(data, .{ .what = .{ .grow = 10 } }, none, null);
+    // The two commands that grow it as root name the size and the data directory.
+    var text: [1024]u8 = undefined;
+    var w: Writer = .fixed(&text);
+    try sayNeedsRoot(&w, "/usr/local/bin/ravine", "/home/u/.local/share/ravine", 80);
+    try testing.expectEqualStrings(
+        \\growing a store is root's alone, and nothing was changed. Run one of:
+        \\  sudo /usr/local/bin/ravine store grow 80 --data /home/u/.local/share/ravine
+        \\  sudo engine/scripts/linux-setup-xfs-store.sh grow /home/u/.local/share/ravine 80G
+    , w.buffered());
+    w = .fixed(&text);
+    try sayNotLarger(&w, 32, 64 * gib_bytes);
+    try testing.expectEqualStrings("32 GiB is not larger than the store, which holds 64.0 GiB. A store only grows, by 1 MiB at least: give its new size in GiB. Nothing was changed.", w.buffered());
+}
+
+test "a machine whose data directory is on no store file grows nothing, and says which it is" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+    const ran = try runStore(data, .{ .what = .{ .grow = 10 } }, null);
     defer ran.deinit();
     try testing.expectEqual(@as(u8, 1), ran.code);
     try testing.expectEqualStrings("", ran.out);
-    try testing.expect(std.mem.startsWith(u8, ran.err, "ravine store: this machine has no store file"));
-    try testing.expect(std.mem.endsWith(u8, ran.err, "There is nothing to grow.\n"));
+    // A Mac has no store file at all; a Linux machine's temporary files are on none.
+    const says = if (sys.is_darwin) "ravine store: this machine has no store file" else "ravine store: the data directory is not on a store file";
+    try testing.expect(std.mem.startsWith(u8, ran.err, says));
+    const gone = try runStore("/nonexistent-ravine-data", .{ .what = .{ .grow = 10 } }, null);
+    defer gone.deinit();
+    try testing.expectEqual(@as(u8, if (sys.is_darwin) 1 else 2), gone.code);
 }
 
 test "with --host the request is run as ravine store on that host, over ssh, with its data directory" {
@@ -312,19 +439,19 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
     var ssh_buf: sys.PathBuf = undefined;
     const fake = try remote.writeFakeSsh(data, "ssh", "echo \"$RAVINE_TARGET: $*\"\n[ \"$RAVINE_TARGET\" = mini ] && exit 255\nexit 0", &ssh_buf);
     {
-        const ran = try runStore(data, .{ .what = .{ .grow = 80 }, .host = "devbox" }, null, fake);
+        const ran = try runStore(data, .{ .what = .{ .grow = 80 }, .host = "devbox" }, fake);
         defer ran.deinit();
         try testing.expectEqual(@as(u8, 0), ran.code);
         try testing.expectEqualStrings("me@devbox: ravine store grow 80 --data /srv/ravine\n", ran.out);
     }
     {
         // A host ssh does not reach: said so, with the exit of a host that does not answer.
-        const ran = try runStore(data, .{ .what = .status, .host = "mini" }, null, fake);
+        const ran = try runStore(data, .{ .what = .status, .host = "mini" }, fake);
         defer ran.deinit();
         try testing.expectEqual(@as(u8, 3), ran.code);
         try testing.expect(std.mem.startsWith(u8, ran.err, "ravine store: the host does not answer over ssh."));
     }
-    const ran = try runStore(data, .{ .what = .status, .host = "nowhere" }, null, fake);
+    const ran = try runStore(data, .{ .what = .status, .host = "nowhere" }, fake);
     defer ran.deinit();
     try testing.expectEqual(@as(u8, 1), ran.code);
     try testing.expect(std.mem.startsWith(u8, ran.err, "ravine store: no host is registered under this name"));

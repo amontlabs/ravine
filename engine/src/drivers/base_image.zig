@@ -5,7 +5,9 @@
 //! Zero host tools beyond `ravine-helper` + bundled libkrun + guest kernel are required:
 //! - Resumable HTTPS download (`download.zig`) pinned by SHA-256 with mirror fallback
 //! - Pure-Zig qcow2 v3 -> whole-disk ext4 conversion + `/etc/fstab` edit (`storage.diskprep`)
-//! - Pure-Zig per-Mac Ed25519 keypair generation (`ssh_keygen.zig`)
+//! - Pure-Zig Ed25519 keypair generation (`ssh.keygen`), once for the machine: an image prepared
+//!   again signs in the key the machine has, and beside it the keys of the other machines the
+//!   user let in (`ssh.clients`)
 //! - Pure-Zig ISO 9660 + Rock Ridge + Joliet `cidata` seed builder embedding `guest-setup.sh`
 //!   (`seed_iso.zig`)
 //! - Offline `ravine-helper` prep boot monitored via pure-Zig SSH host-key handshake
@@ -19,7 +21,6 @@ const io = @import("io");
 const helper_daemon = @import("helper_daemon");
 const storage = @import("storage");
 const ssh = @import("ssh");
-const ssh_keygen = @import("ssh_keygen.zig");
 const seed_iso = @import("seed_iso.zig");
 const download = @import("download.zig");
 
@@ -221,7 +222,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     defer in_process_mutex.unlock();
 
     var lock_buf: sys.PathBuf = undefined;
-    const lock_path = sys.pathZ(&lock_buf, "{s}/prep.lock", .{base_dir}) catch return error.IoFailed;
+    const lock_path = sys.pathZ(&lock_buf, "{s}/{s}", .{ base_dir, ssh.clients.lock_name }) catch return error.IoFailed;
     var prep_lock = acquirePrepLock(lock_path) catch return error.IoFailed;
     defer prep_lock.release();
 
@@ -348,12 +349,26 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     sys.mkdirPrivate(prep_tmp) catch return error.IoFailed;
     errdefer removeTreeQuiet(gpa, prep_tmp, 4);
 
-    // Generate unique per-Mac Ed25519 SSH keypair inside `prep.tmp/`.
-    var keypair = ssh_keygen.generate(gpa, ssh_keygen.comment_default) catch |err| switch (err) {
+    // The machine's own Ed25519 SSH keypair, staged inside `prep.tmp/`: the one it has, which
+    // other machines may have let in, or a new one for a machine that has none.
+    var keypair = (ssh.clients.identity(gpa, base_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    }) orelse (ssh.keygen.generate(gpa, ssh.keygen.comment_default) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EntropyFailed, error.IdentityElement => return error.PrepFailed,
-    };
+    });
     defer keypair.deinit(gpa);
+
+    // The keys of the other machines the user let in. A list that does not read lets no one in
+    // by guesswork: the image is not prepared.
+    const client_keys = ssh.clients.authorized(gpa, base_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Damaged, error.Untrusted, error.ReadFailed, error.NameTooLong => {
+            writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "authorized_clients.pub beside the base image is not a list of SSH keys that only you can write.");
+            return error.PrepFailed;
+        },
+    };
+    defer gpa.free(client_keys);
 
     var prep_priv_buf: sys.PathBuf = undefined;
     const prep_priv = sys.pathZ(&prep_priv_buf, "{s}/id_ed25519", .{prep_tmp}) catch return error.IoFailed;
@@ -376,7 +391,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     var inst_hex_buf: [16]u8 = undefined;
     const inst_hex = formatHex8(&inst_hex_buf, inst_rnd);
 
-    const user_data = seed_iso.buildPrepUserData(gpa, keypair.public_line) catch |err| switch (err) {
+    const user_data = seed_iso.buildPrepUserData(gpa, keypair.public_line, client_keys) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidName, error.InvalidInput => return error.PrepFailed,
     };
@@ -945,6 +960,9 @@ const ext4_image = storage.image;
 const FakePrepHelper = struct {
     gpa: std.mem.Allocator,
     crash_early: bool = false,
+    /// The seed the last prep boot was given, kept when `keep_seed` is set; the test frees it.
+    keep_seed: bool = false,
+    seed: ?[]u8 = null,
     spawns: std.atomic.Value(u32) = .init(0),
     host_key: ssh.hostkey.Key = ssh.hostkey.key_prefix.* ++ @as([32]u8, @splat(0x7b)),
     state: std.atomic.Value(u8) = .init(0), // 0 = running, 1 = ok, 2 = failed
@@ -965,6 +983,10 @@ const FakePrepHelper = struct {
         // Verify seed.iso and disk.raw were staged by base_image.zig.
         if (!nonEmptyRegularFile(launch.seed_path)) return error.PrepFailed;
         if (!nonEmptyRegularFile(launch.disk_path)) return error.PrepFailed;
+        if (self.keep_seed) {
+            if (self.seed) |old| self.gpa.free(old);
+            self.seed = sys.readFileAlloc(self.gpa, launch.seed_path, 1 << 20) catch return error.PrepFailed;
+        }
         @memcpy(self.ssh_sock_buf[0..launch.ssh_sock.len], launch.ssh_sock);
         self.ssh_sock_buf[launch.ssh_sock.len] = 0;
         self.ssh_sock_len = launch.ssh_sock.len;
@@ -1453,6 +1475,85 @@ test "helper crash aborts prep without publishing disk.raw, and retry recovers f
     try ensureReady(gpa, cfg_ok);
     try testing.expect(nonEmptyRegularFile(disk_path));
     try testing.expectEqual(@as(u32, 1), srv.hits.load(.acquire));
+}
+
+test "an image prepared again signs in the key the machine has and the keys of the machines let in, and a list that does not read prepares none" {
+    const gpa = testing.allocator;
+    const ext4_bytes = try makeSyntheticExt4(gpa);
+    defer gpa.free(ext4_bytes);
+    const qcow2_bytes = try wrapInGptQcow2(gpa, ext4_bytes);
+    defer gpa.free(qcow2_bytes);
+    const qcow_hex = sha256Hex(qcow2_bytes);
+
+    const srv = try LocalHttpFixture.start(qcow2_bytes);
+    defer srv.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port});
+
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-bi-keys-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(dir);
+    defer removeTreeQuiet(gpa, dir, 5);
+    var disk_buf: sys.PathBuf = undefined;
+    const disk_path = try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir});
+
+    // The machine made its key before any image was prepared, and let another machine's in.
+    var own_buf: [ssh.clients.line_len]u8 = undefined;
+    const own = try ssh.clients.ensureIdentity(gpa, dir, &own_buf);
+    var private_buf: sys.PathBuf = undefined;
+    const private_path = try sys.pathZ(&private_buf, "{s}/{s}", .{ dir, ssh.clients.identity_name });
+    const private_before = try sys.readFileAlloc(gpa, private_path, 4096);
+    defer gpa.free(private_before);
+    var client = try ssh.keygen.generateFromSeed(gpa, @splat(9), 1, "laptop");
+    defer client.deinit(gpa);
+    var client_buf: [ssh.clients.line_len]u8 = undefined;
+    const client_line = ssh.clients.lineOf(&client_buf, client.public_line).?;
+
+    var fake: FakePrepHelper = .{ .gpa = gpa, .keep_seed = true };
+    defer if (fake.seed) |seed| gpa.free(seed);
+    const cfg: Config = .{
+        .base_disk_path = disk_path,
+        .helper_bin = "/fake/ravine-helper",
+        .kernel_path = "/fake/Image",
+        .spec = .{
+            .primary_url = url,
+            .mirror_url = null,
+            .sha256_hex = &qcow_hex,
+            .expected_bytes = qcow2_bytes.len,
+            .prepared_disk_bytes = ext4_bytes.len,
+            .allow_http_loopback = true,
+        },
+        .read_env_overrides = false,
+        .prep_timeout_ms = 10_000,
+        .shutdown_timeout_ms = 5_000,
+        .poll_ms = 20,
+        .prep_runner = fake.runner(),
+    };
+
+    // A list of keys that does not read lets no one in by guesswork: no image is prepared.
+    var list_buf: sys.PathBuf = undefined;
+    const list_path = try sys.pathZ(&list_buf, "{s}/{s}", .{ dir, ssh.clients.authorized_name });
+    try writePrivateFileFlushed(list_path, "ssh-rsa AAAA laptop\n", 0o600);
+    try testing.expectError(error.PrepFailed, ensureReady(gpa, cfg));
+    try testing.expect(!nonEmptyRegularFile(disk_path));
+    try testing.expectEqual(@as(u32, 0), fake.spawns.load(.acquire));
+    try sys.unlink(list_path);
+
+    try testing.expectEqual(ssh.clients.Authorized.added, try ssh.clients.authorize(gpa, dir, client.public_line));
+    try ensureReady(gpa, cfg);
+    try testing.expect(nonEmptyRegularFile(disk_path));
+
+    // The image's setup signs in both keys, and the machine's pair is the one it had.
+    var want_buf: [512]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "ssh_authorized_keys: [\"{s} ravine-base\", \"{s}\"]\n", .{ own, client_line });
+    try testing.expect(std.mem.indexOf(u8, fake.seed.?, want) != null);
+    const private_after = try sys.readFileAlloc(gpa, private_path, 4096);
+    defer gpa.free(private_after);
+    try testing.expectEqualStrings(private_before, private_after);
+    var after_buf: [ssh.clients.line_len]u8 = undefined;
+    try testing.expectEqualStrings(own, try ssh.clients.ensureIdentity(gpa, dir, &after_buf));
 }
 
 test "offline failure reports image name and size in status.json and never publishes disk.raw" {

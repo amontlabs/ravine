@@ -52,9 +52,6 @@ pub const World = struct {
     /// Standard output as a descriptor, for the commands that carry a connection on it and
     /// print nothing: `engine relay`, `proxy-vm` and `proxy`.
     stdout: sys.Fd = 1,
-    /// The program that shows and grows this machine's store, for `ravine store`; null for
-    /// `ravine-store` beside this program.
-    store_helper: ?[:0]const u8 = null,
     /// The current directory, which a relative `--dest-path` is taken from.
     cwd: ?[]const u8 = null,
     /// Set when the process is asked to stop: `engine follow` ends at its next look.
@@ -2104,7 +2101,7 @@ fn ruleOfLine(args: []const []const u8) !api.Rule {
     const req = parse.parse(args);
     return switch (req.what) {
         .run => |*p| try ruleOf(p),
-        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .recipe => error.TestUnexpectedResult,
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install, .relay, .proxy_vm, .host, .store, .ssh_entries, .recipe => error.TestUnexpectedResult,
     };
 }
 

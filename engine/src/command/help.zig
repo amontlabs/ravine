@@ -172,9 +172,14 @@ fn writeRavineHelp(w: *Writer) Error!void {
         \\machine reaches beside itself, each over ssh on a network of your own: no port is opened and
         \\nothing passes through anyone else. A computer of a host is named api.devbox, in ravine and in
         \\ssh; a name with no dot is always this machine's. Each host keeps its own secrets and record.
+        \\ravine host sync-ssh [<name>] sends a host this machine's public SSH key, which the host lets in
+        \\to its computers, and writes the SSH entries of the host's computers here, so that ssh
+        \\api.devbox reaches one; the private key stays on this machine. ravine ssh-install adds the
+        \\entries to your SSH settings.
         \\ravine store status and ravine store grow <size-gib> show and grow the store a Linux host
-        \\keeps its computers' disks in. ravine engine relay and ravine proxy-vm <computer> are run by
-        \\ssh on a host, for a ravine on another machine: they are not run by hand.
+        \\keeps its computers' disks in. ravine engine relay, ravine proxy-vm <computer>, ravine
+        \\ssh-entries and ravine host authorize-key are run by ssh on a host, for a ravine on another
+        \\machine: they are not run by hand.
         \\ravine recipe manages, preflights and builds recipes. Run ravine recipe --help for its actions.
         \\
     );
@@ -444,7 +449,8 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
         .host_conflict => try w.writeAll("The command line names two hosts. An action is carried out on one: the host --host names, or the one its computers are named with, as api.devbox."),
         .relay_usage => try w.writeAll("ravine engine relay takes only the data directory: ravine engine relay [--data <dir>]. ssh runs it on a host, for a ravine on another machine."),
         .proxy_vm_usage => try w.writeAll("ravine proxy-vm takes one computer id: ravine proxy-vm <computer> [--data <dir>]. ssh runs it on a host, for the ravine proxy of another machine."),
-        .host_usage => try w.writeAll("ravine host takes one of: ravine host add <name> <ssh-target> [--remote-data <dir>], ravine host list, ravine host remove <name>, ravine host status [<name>]; each with or without --data <dir>."),
+        .host_usage => try w.writeAll("ravine host takes one of: ravine host add <name> <ssh-target> [--remote-data <dir>], ravine host list, ravine host remove <name>, ravine host status [<name>], ravine host sync-ssh [<name>], ravine host authorize-key, which reads one public key from standard input; each with or without --data <dir>."),
+        .ssh_entries_usage => try w.writeAll("ravine ssh-entries takes only the data directory: ravine ssh-entries [--data <dir>]. ssh runs it on a host, for the ravine host sync-ssh of another machine."),
         .store_usage => try w.writeAll("ravine store takes one of: ravine store status [--host <name>], ravine store grow <size-gib> [--host <name>]; each with or without --data <dir>."),
         .recipe_usage => try w.writeAll("Wrong arguments for ravine recipe."),
     }
@@ -498,6 +504,8 @@ test "every problem is said in a sentence, and a word given to secrets add is ne
         &.{"host"},
         &.{ "host", "add", "devbox" },
         &.{ "store", "grow" },
+        &.{ "ssh-entries", "devbox" },
+        &.{ "host", "authorize-key", "ssh-ed25519" },
         &.{ "store", "status", "--host", "Dev" },
         &.{ "--label", "x", "checkpoints", "create", "1" },
         &.{ "checkpoints", "create", "1", "--label" },

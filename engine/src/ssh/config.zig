@@ -70,7 +70,8 @@ pub const RenderError = error{
     TooLarge,
 };
 
-const header =
+/// What every file of entries begins with, and all a file with no entry holds.
+pub const header =
     \\# Written by Ravine. Ravine rewrites this file whenever a computer is made, changed or removed:
     \\# a change made here is lost. Your own settings go in your SSH config, after the include.
     \\
