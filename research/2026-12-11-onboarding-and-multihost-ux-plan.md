@@ -454,18 +454,24 @@ changes is shown by driving the real app through LCU, started with
 
 ## 6. Recipe follow-ups (found during dogfooding)
 
-Two recipe-engine limitations hit immediately when setting up a Ravine dev recipe:
+Two recipe-engine mistakes hit immediately when setting up a Ravine dev recipe:
 
 1. **Stale hardcoded `nixpkgs` pin (`engine/src/recipes/nix.zig:32`):** `default_nixpkgs_rev` is
-   pinned to `b6018f87da91d19d0ab4cf979885689b469cdd41` (`release-25.11`, dated 30 June 2026),
-   which lacks `zig 0.17.1`, `nodejs_26`, `lychee 0.24.2`, and `omp` — all four of which are
-   already present on `nixpkgs-unstable` HEAD (checked 11 December 2026). Move the default pin to
-   a current `nixpkgs-unstable` commit and let a recipe/lock update its pin (`ravine recipe update`
-   or an explicit pin field) instead of requiring a new Ravine release.
-2. **Hardcoded `[agents]` list (`engine/src/recipes/catalog.zig:203-206`):** `catalog.Agent`
-   hardcodes only `claude-code` and `codex` (and their download URLs / build hosts in `nix.zig`),
-   even though `engine/src/core/` itself is harness-agnostic. Any other proprietary binary (such as
-   Antigravity `agy`, or any new coding agent) cannot be added without modifying Zig code. Propose
-   a decision updating `claude-code-fetched-by-recipe` / `recipe-format` to replace the hardcoded
-   vendor enum with a generic pinned-binary fetch section (`url`, per-arch `sha256`, binary/archive
-   extract) whose download host is still surfaced in the preflight plan for user approval.
+   hardcoded to `b6018f87da91d19d0ab4cf979885689b469cdd41` (`release-25.11`, dated 30 June 2026 —
+   copied from the initial disk/speed benchmark). Every package polarzero needed is already on
+   `nixpkgs-unstable` HEAD (verified 11 December 2026): `zig_0_17` (`0.17.1`), `nodejs_26`,
+   `lychee` (`0.24.2`), `omp`, `codex`, `claude-code` (`unfree`), and `antigravity-cli` (`agy`,
+   `unfree`). Move the default pin to a current `nixpkgs-unstable` commit and let recipes/locks
+   update their pin (`ravine recipe update` or an explicit pin field) instead of hardcoding one
+   commit in Zig.
+2. **Hardcoded `[agents]` enum (`engine/src/recipes/catalog.zig:203-206`):** `catalog.Agent`
+   hardcodes only `claude-code` and `codex` (with hardcoded URLs and build-VM allowlisted hosts in
+   `nix.zig`), even though `engine/src/core/` is harness-agnostic. Propose a decision replacing
+   the hardcoded vendor enum with:
+   - explicit per-package unfree opt-in (`allowUnfreePredicate` restricted to packages the recipe
+     explicitly names, surfaced in preflight alongside the build hosts it fetches from), so
+     `claude-code`, `antigravity-cli`, etc. work straight from `nixpkgs-unstable` with no
+     opinionated harness list in Zig; and
+   - an optional generic pinned-binary fetch table (`url`, per-arch `sha256`, binary/archive
+     extract) for anything absent from or newer than `nixpkgs` (e.g. `agy 1.5.28` when nixpkgs is
+     at `1.5.21`), still fixed-output verified and disclosed in preflight.
