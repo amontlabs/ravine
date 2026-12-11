@@ -18,6 +18,11 @@
 //!   fails the rename and stays as it was. What fails it before the rename, its item still in
 //!   the stage, answers 77: nothing was placed.
 //!
+//! A redirection that fails on a special built-in, as `:` and `exec` are, ends a POSIX shell at
+//! once with the shell's own status (dash, the `sh` of Ubuntu, answers 2), before the script can
+//! answer with its code. So the commit script makes its two marks with `true > file`, never
+//! `: > file`, and the lock's file is opened by `true` before `exec` holds it.
+//!
 //! Both hold `flock -w 30` on `~/.ravine/import/lock`, so that the scripts of a retry never run
 //! beside those of the try before, need GNU `mv`, and refuse a destination on another device
 //! than their folder: the commit must be one `rename(2)`. A computer without them answers 70.
@@ -64,6 +69,7 @@ const prelude =
     \\root="$HOME/.ravine/import"
     \\mkdir -p "$root" || exit 70
     \\if command -v flock >/dev/null 2>&1; then
+    \\  true >>"$root/lock" || exit 70
     \\  exec 9>"$root/lock" || exit 70
     \\  flock -w 30 9 || exit 70
     \\elif [ "$portable" != 1 ]; then
@@ -117,7 +123,7 @@ pub const stage_script = "[ $# -eq 4 ] || exit 70\n" ++ prelude ++
 pub const commit_script = "[ $# -eq 3 ] || exit 70\ntrap '' HUP\n" ++ prelude ++
     \\marked="$root/$1.$2.done"
     \\committing="$root/$1.$2.committing"
-    \\finish() { flush "$root"; : > "$marked" || exit 70; flush "$root"; rm -f "$committing"; rm -rf "$stage"; echo done; exit 0; }
+    \\finish() { flush "$root"; true > "$marked" || exit 70; flush "$root"; rm -f "$committing"; rm -rf "$stage"; echo done; exit 0; }
     \\hasitem() { [ -e "$stage/item" ] || [ -L "$stage/item" ]; }
     \\if [ -e "$marked" ]; then echo done; exit 0; fi
     \\if [ -e "$committing" ] && ! hasitem; then finish; fi
@@ -129,7 +135,7 @@ pub const commit_script = "[ $# -eq 3 ] || exit 70\ntrap '' HUP\n" ++ prelude ++
     \\if [ -e "$dest" ] || [ -L "$dest" ]; then exit 73; fi
     \\mkdir -p "$(dirname "$dest")" || exit 77
     \\samedevice || exit 77
-    \\: > "$committing" || exit 77
+    \\true > "$committing" || exit 77
     \\if [ "$portable" = 1 ]; then mv -n "$stage/item" "$dest"; else mv -n -T "$stage/item" "$dest"; fi
     \\if hasitem; then
     \\  rm -f "$committing"
@@ -989,6 +995,54 @@ test "files imported: a commit cut between rename and mark ends done on retry" {
     try fixture.eachGuest(hangUpBetweenRenameAndMark);
 }
 
+fn markNotWritten(b: *fixture.GuestBox) !void {
+    const archive = try smallArchive(testing.allocator, "z");
+    defer testing.allocator.free(archive);
+    const s = try b.step(.stage, &.{ "a1", "01", "app", "10" }, archive);
+    try testing.expectEqual(@as(u8, 0), s.code);
+    // What a hang-up between the rename and the mark leaves, in a folder that takes no new
+    // file: the commit finishes the rename and cannot write its `done`.
+    try b.shOk(": > .ravine/import/a1.01.committing && mv .ravine/import/a1.01.stage/item app && chmod 555 .ravine/import");
+    const c1 = try b.step(.commit, &.{ "a1", "01", "app" }, "");
+    try b.shOk("chmod 755 .ravine/import");
+    try testing.expectEqual(@as(u8, exit_internal), c1.code);
+    try testing.expect(!try b.exists(".ravine/import/a1.01.done"));
+    try testing.expect(try b.exists(".ravine/import/a1.01.committing"));
+    // Once the folder takes the mark, the same commit ends done.
+    const c2 = try b.step(.commit, &.{ "a1", "01", "app" }, "");
+    try testing.expectEqual(@as(u8, 0), c2.code);
+    try testing.expectEqualStrings("done\n", c2.answer());
+    try testing.expect(try b.exists("app/f"));
+    try testing.expect(try b.exists(".ravine/import/a1.01.done"));
+}
+
+test "files imported: a commit that cannot write its mark says so with its own code, and ends done once it can" {
+    try fixture.eachGuest(markNotWritten);
+}
+
+fn lockNotOpened(b: *fixture.GuestBox) !void {
+    // Only a computer with `flock` takes the lock: the portable run on a Mac holds none.
+    const has = try b.sh("command -v flock >/dev/null 2>&1");
+    defer testing.allocator.free(has.out);
+    if (has.code != 0) return;
+    const archive = try smallArchive(testing.allocator, "z");
+    defer testing.allocator.free(archive);
+    // A folder where the lock's file would be.
+    try b.shOk("mkdir -p .ravine/import/lock");
+    const s1 = try b.step(.stage, &.{ "a1", "01", "app", "10" }, archive);
+    try testing.expectEqual(@as(u8, exit_internal), s1.code);
+    try testing.expect(!try b.exists(".ravine/import/a1.01.stage"));
+    // Once the lock opens, the same stage is taken.
+    try b.shOk("rmdir .ravine/import/lock");
+    const s2 = try b.step(.stage, &.{ "a1", "01", "app", "10" }, archive);
+    try testing.expectEqual(@as(u8, 0), s2.code);
+    try testing.expect(try b.exists(".ravine/import/a1.01.stage/item/f"));
+}
+
+test "files imported: a lock that cannot be opened is said with the scripts' own code, and stages nothing" {
+    try fixture.eachGuest(lockNotOpened);
+}
+
 fn staleStages(b: *fixture.GuestBox) !void {
     const archive = try smallArchive(testing.allocator, "w");
     defer testing.allocator.free(archive);
@@ -1262,8 +1316,8 @@ test "the stage is flushed to the computer's disk before it says staged, and the
         }
     }.f;
     try testing.expect(before(stage_script, "flush \"$stage\"", "echo staged"));
-    try testing.expect(before(commit_script, "finish() { flush", ": > \"$marked\""));
-    try testing.expect(before(commit_script, ": > \"$marked\" || exit 70; flush", "echo done; exit 0; }"));
+    try testing.expect(before(commit_script, "finish() { flush", "true > \"$marked\""));
+    try testing.expect(before(commit_script, "true > \"$marked\" || exit 70; flush", "echo done; exit 0; }"));
 }
 
 fn refusedBeforeRename(b: *fixture.GuestBox) !void {
