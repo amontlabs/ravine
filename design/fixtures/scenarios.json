@@ -318,7 +318,7 @@
     {
       "id": "multi-host-fleet",
       "name": "Fleet · Hosts",
-      "description": "This Mac and a remote Linux host side by side: the host list beside the stage, the SSH command of a remote computer, the Hosts panel and the notice above a remote host's secrets.",
+      "description": "This Mac and a remote Linux host side by side. The Hosts panel shows one thing at a time: the list, one host, Add host or This Mac. Enable SSH is offered at the SSH chip of a computer, and Install CLI in SSH details and under This Mac.",
       "remote": {
         "name": "devbox",
         "sshTarget": "me@devbox",
@@ -339,40 +339,91 @@
       "sshCopy": { "computer": "api", "command": "ssh api.devbox" },
       "growStore": "ssh -t me@devbox ravine store grow",
       "rootDisclosure": "Root on devbox can read these secrets.",
-      "versions": { "local": "0.2.0", "localProtocol": 9, "remote": "0.2.0", "remoteProtocol": 9, "older": "0.1.4", "olderProtocol": 8 },
+      "versions": { "local": "0.2.0", "localProtocol": 9, "remote": "0.2.0", "remoteProtocol": 9, "older": "0.1.4", "olderProtocol": 8, "newer": "0.3.0", "newerProtocol": 10 },
       "devices": [
         { "id": "d1", "name": "MacBook Pro", "fingerprint": "SHA256:4kP9mR2xT8qL1nV6", "isThisMac": true, "synced": true, "failedComputer": null },
         { "id": "d2", "name": "Mac Studio", "fingerprint": "SHA256:9rT2pK7nM3wC4eB8", "isThisMac": false, "synced": true, "failedComputer": null },
         { "id": "d3", "name": "Old MacBook Air", "fingerprint": "SHA256:1bN7dF4sZ5yH9jK2", "isThisMac": false, "synced": false, "failedComputer": "worker" }
       ],
-      "addHostStates": [
-        { "id": "target", "label": "Target field" },
-        { "id": "checking", "label": "Checking" },
-        { "id": "plan-ready", "label": "Plan ready" },
-        { "id": "plan-root", "label": "Plan with root step" },
-        { "id": "sending", "label": "Sending" },
+      "views": [
+        { "id": "overview", "label": "Overview" },
+        { "id": "hosts", "label": "Hosts" },
+        { "id": "host", "label": "Host detail" },
+        { "id": "add", "label": "Add host" },
+        { "id": "mac", "label": "This Mac" },
+        { "id": "ssh", "label": "SSH chip" },
+        { "id": "secrets", "label": "Remote secrets" }
+      ],
+      "listStates": [
         { "id": "live", "label": "Live" },
-        { "id": "fail-hash", "label": "Failed · hash" },
-        { "id": "fail-start", "label": "Failed · service" },
-        { "id": "version-mismatch", "label": "Other version" },
-        { "id": "unreachable", "label": "Unreachable" }
+        { "id": "other-version", "label": "Other version" },
+        { "id": "offline", "label": "Offline" },
+        { "id": "never-seen", "label": "Never seen" },
+        { "id": "none", "label": "No remote host" }
+      ],
+      "hostStates": [
+        { "id": "live", "label": "Live" },
+        { "id": "delivery", "label": "Delivery failing" },
+        { "id": "revoke", "label": "Revoke" },
+        { "id": "update-ready", "label": "Update ready" },
+        { "id": "update-refused", "label": "Update refused" },
+        { "id": "updated", "label": "Updated" },
+        { "id": "host-newer", "label": "Host newer" },
+        { "id": "offline", "label": "Offline" },
+        { "id": "grow", "label": "Grow store" },
+        { "id": "remove", "label": "Remove" }
+      ],
+      "addHostStates": [
+        { "id": "target", "label": "Address", "step": 0 },
+        { "id": "checking", "label": "Checking", "step": 1 },
+        { "id": "plan-ready", "label": "Ready to install", "step": 1 },
+        { "id": "plan-root", "label": "Root step", "step": 1 },
+        { "id": "plan-installed", "label": "Already set up", "step": 1 },
+        { "id": "version-mismatch", "label": "Other version", "step": 1 },
+        { "id": "host-newer", "label": "Host newer", "step": 1 },
+        { "id": "unreachable", "label": "Unreachable", "step": 1 },
+        { "id": "sending", "label": "Installing", "step": 2 },
+        { "id": "fail-hash", "label": "Hash failed", "step": 2 },
+        { "id": "fail-start", "label": "Engine not started", "step": 2 },
+        { "id": "live", "label": "Live", "step": 3 }
       ],
       "sshStates": [
-        { "id": "first", "label": "Installed (first)" },
-        { "id": "absent", "label": "Absent" },
+        { "id": "first", "label": "Enabled" },
+        { "id": "absent", "label": "Not enabled" },
+        { "id": "done", "label": "Just enabled" },
         { "id": "misplaced", "label": "Misplaced" },
-        { "id": "refused-symlink", "label": "Refused · symlink" },
+        { "id": "refused-symlink", "label": "Refused · link" },
         { "id": "refused-not-yours", "label": "Refused · not yours" },
         { "id": "refused-writable", "label": "Refused · writable" },
-        { "id": "refused-collision", "label": "Refused · collision" },
-        { "id": "done", "label": "Done" }
+        { "id": "refused-collision", "label": "Refused · collision" }
       ],
       "cliStates": [
-        { "id": "absent", "label": "Absent" },
-        { "id": "linked", "label": "Linked" },
+        { "id": "absent", "label": "Not installed" },
+        { "id": "linked", "label": "Installed" },
         { "id": "file-in-way", "label": "File in the way" },
         { "id": "not-on-path", "label": "Not on PATH" }
       ],
+      "newHost": { "name": "gpu-box", "sshTarget": "me@gpu-box", "system": "Linux x86_64" },
+      "checks": [
+        { "id": "system", "what": "Linux x86_64", "found": "Ubuntu 26.04", "rootStep": null },
+        { "id": "kvm", "what": "/dev/kvm open to me", "found": "kvm group", "rootStep": "/dev/kvm is closed to me" },
+        { "id": "store", "what": "Store that shares data between forks", "found": "XFS reflink", "rootStep": null },
+        { "id": "linger", "what": "User services kept after sign-out", "found": "linger on", "rootStep": "User services stop when me signs out" }
+      ],
+      "installList": [
+        { "path": "~/.local/lib/ravine/0.2.0/ravine", "kind": "program" },
+        { "path": "~/.local/lib/ravine/0.2.0/ravine-engine", "kind": "program" },
+        { "path": "~/.local/lib/ravine/0.2.0/ravine-helper", "kind": "program" },
+        { "path": "~/.local/lib/ravine/0.2.0/runtime/", "kind": "VM runtime" },
+        { "path": "~/.local/bin/ravine", "kind": "link" },
+        { "path": "ravine-engine.service", "kind": "user service" }
+      ],
+      "sshInclude": [
+        "Include \"~/Library/Application Support/Ravine/ssh/config\"",
+        "Include \"~/Library/Application Support/Ravine/ssh/remote.conf\""
+      ],
+      "pathLine": "export PATH=\"$HOME/.local/bin:$PATH\"",
+      "uninstall": "ssh -t me@devbox ravine host uninstall",
       "rootCommand": "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'"
     }
   ]

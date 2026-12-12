@@ -1223,7 +1223,7 @@ window.RAVINE_SCENARIOS = Object.freeze({
     {
       "id": "multi-host-fleet",
       "name": "Fleet · Hosts",
-      "description": "This Mac and a remote Linux host side by side: the host list beside the stage, the SSH command of a remote computer, the Hosts panel and the notice above a remote host's secrets.",
+      "description": "This Mac and a remote Linux host side by side. The Hosts panel shows one thing at a time: the list, one host, Add host or This Mac. Enable SSH is offered at the SSH chip of a computer, and Install CLI in SSH details and under This Mac.",
       "remote": {
         "name": "devbox",
         "sshTarget": "me@devbox",
@@ -1287,7 +1287,9 @@ window.RAVINE_SCENARIOS = Object.freeze({
         "remote": "0.2.0",
         "remoteProtocol": 9,
         "older": "0.1.4",
-        "olderProtocol": 8
+        "olderProtocol": 8,
+        "newer": "0.3.0",
+        "newerProtocol": 10
       },
       "devices": [
         {
@@ -1315,56 +1317,174 @@ window.RAVINE_SCENARIOS = Object.freeze({
           "failedComputer": "worker"
         }
       ],
-      "addHostStates": [
+      "views": [
         {
-          "id": "target",
-          "label": "Target field"
+          "id": "overview",
+          "label": "Overview"
         },
         {
-          "id": "checking",
-          "label": "Checking"
+          "id": "hosts",
+          "label": "Hosts"
         },
         {
-          "id": "plan-ready",
-          "label": "Plan ready"
+          "id": "host",
+          "label": "Host detail"
         },
         {
-          "id": "plan-root",
-          "label": "Plan with root step"
+          "id": "add",
+          "label": "Add host"
         },
         {
-          "id": "sending",
-          "label": "Sending"
+          "id": "mac",
+          "label": "This Mac"
         },
+        {
+          "id": "ssh",
+          "label": "SSH chip"
+        },
+        {
+          "id": "secrets",
+          "label": "Remote secrets"
+        }
+      ],
+      "listStates": [
         {
           "id": "live",
           "label": "Live"
         },
         {
-          "id": "fail-hash",
-          "label": "Failed · hash"
-        },
-        {
-          "id": "fail-start",
-          "label": "Failed · service"
-        },
-        {
-          "id": "version-mismatch",
+          "id": "other-version",
           "label": "Other version"
         },
         {
+          "id": "offline",
+          "label": "Offline"
+        },
+        {
+          "id": "never-seen",
+          "label": "Never seen"
+        },
+        {
+          "id": "none",
+          "label": "No remote host"
+        }
+      ],
+      "hostStates": [
+        {
+          "id": "live",
+          "label": "Live"
+        },
+        {
+          "id": "delivery",
+          "label": "Delivery failing"
+        },
+        {
+          "id": "revoke",
+          "label": "Revoke"
+        },
+        {
+          "id": "update-ready",
+          "label": "Update ready"
+        },
+        {
+          "id": "update-refused",
+          "label": "Update refused"
+        },
+        {
+          "id": "updated",
+          "label": "Updated"
+        },
+        {
+          "id": "host-newer",
+          "label": "Host newer"
+        },
+        {
+          "id": "offline",
+          "label": "Offline"
+        },
+        {
+          "id": "grow",
+          "label": "Grow store"
+        },
+        {
+          "id": "remove",
+          "label": "Remove"
+        }
+      ],
+      "addHostStates": [
+        {
+          "id": "target",
+          "label": "Address",
+          "step": 0
+        },
+        {
+          "id": "checking",
+          "label": "Checking",
+          "step": 1
+        },
+        {
+          "id": "plan-ready",
+          "label": "Ready to install",
+          "step": 1
+        },
+        {
+          "id": "plan-root",
+          "label": "Root step",
+          "step": 1
+        },
+        {
+          "id": "plan-installed",
+          "label": "Already set up",
+          "step": 1
+        },
+        {
+          "id": "version-mismatch",
+          "label": "Other version",
+          "step": 1
+        },
+        {
+          "id": "host-newer",
+          "label": "Host newer",
+          "step": 1
+        },
+        {
           "id": "unreachable",
-          "label": "Unreachable"
+          "label": "Unreachable",
+          "step": 1
+        },
+        {
+          "id": "sending",
+          "label": "Installing",
+          "step": 2
+        },
+        {
+          "id": "fail-hash",
+          "label": "Hash failed",
+          "step": 2
+        },
+        {
+          "id": "fail-start",
+          "label": "Engine not started",
+          "step": 2
+        },
+        {
+          "id": "live",
+          "label": "Live",
+          "step": 3
         }
       ],
       "sshStates": [
         {
           "id": "first",
-          "label": "Installed (first)"
+          "label": "Enabled"
         },
         {
           "id": "absent",
-          "label": "Absent"
+          "label": "Not enabled"
+        },
+        {
+          "id": "done",
+          "label": "Just enabled"
         },
         {
           "id": "misplaced",
@@ -1372,7 +1492,7 @@ window.RAVINE_SCENARIOS = Object.freeze({
         },
         {
           "id": "refused-symlink",
-          "label": "Refused · symlink"
+          "label": "Refused · link"
         },
         {
           "id": "refused-not-yours",
@@ -1385,20 +1505,16 @@ window.RAVINE_SCENARIOS = Object.freeze({
         {
           "id": "refused-collision",
           "label": "Refused · collision"
-        },
-        {
-          "id": "done",
-          "label": "Done"
         }
       ],
       "cliStates": [
         {
           "id": "absent",
-          "label": "Absent"
+          "label": "Not installed"
         },
         {
           "id": "linked",
-          "label": "Linked"
+          "label": "Installed"
         },
         {
           "id": "file-in-way",
@@ -1409,6 +1525,69 @@ window.RAVINE_SCENARIOS = Object.freeze({
           "label": "Not on PATH"
         }
       ],
+      "newHost": {
+        "name": "gpu-box",
+        "sshTarget": "me@gpu-box",
+        "system": "Linux x86_64"
+      },
+      "checks": [
+        {
+          "id": "system",
+          "what": "Linux x86_64",
+          "found": "Ubuntu 26.04",
+          "rootStep": null
+        },
+        {
+          "id": "kvm",
+          "what": "/dev/kvm open to me",
+          "found": "kvm group",
+          "rootStep": "/dev/kvm is closed to me"
+        },
+        {
+          "id": "store",
+          "what": "Store that shares data between forks",
+          "found": "XFS reflink",
+          "rootStep": null
+        },
+        {
+          "id": "linger",
+          "what": "User services kept after sign-out",
+          "found": "linger on",
+          "rootStep": "User services stop when me signs out"
+        }
+      ],
+      "installList": [
+        {
+          "path": "~/.local/lib/ravine/0.2.0/ravine",
+          "kind": "program"
+        },
+        {
+          "path": "~/.local/lib/ravine/0.2.0/ravine-engine",
+          "kind": "program"
+        },
+        {
+          "path": "~/.local/lib/ravine/0.2.0/ravine-helper",
+          "kind": "program"
+        },
+        {
+          "path": "~/.local/lib/ravine/0.2.0/runtime/",
+          "kind": "VM runtime"
+        },
+        {
+          "path": "~/.local/bin/ravine",
+          "kind": "link"
+        },
+        {
+          "path": "ravine-engine.service",
+          "kind": "user service"
+        }
+      ],
+      "sshInclude": [
+        "Include \"~/Library/Application Support/Ravine/ssh/config\"",
+        "Include \"~/Library/Application Support/Ravine/ssh/remote.conf\""
+      ],
+      "pathLine": "export PATH=\"$HOME/.local/bin:$PATH\"",
+      "uninstall": "ssh -t me@devbox ravine host uninstall",
       "rootCommand": "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'"
     }
   ]
