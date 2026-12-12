@@ -1280,7 +1280,136 @@ window.RAVINE_SCENARIOS = Object.freeze({
         "command": "ssh api.devbox"
       },
       "growStore": "ssh -t me@devbox ravine store grow",
-      "rootDisclosure": "Root on devbox can read these secrets."
+      "rootDisclosure": "Root on devbox can read these secrets.",
+      "versions": {
+        "local": "0.2.0",
+        "localProtocol": 9,
+        "remote": "0.2.0",
+        "remoteProtocol": 9,
+        "older": "0.1.4",
+        "olderProtocol": 8
+      },
+      "devices": [
+        {
+          "id": "d1",
+          "name": "MacBook Pro",
+          "fingerprint": "SHA256:4kP9mR2xT8qL1nV6",
+          "isThisMac": true,
+          "synced": true,
+          "failedComputer": null
+        },
+        {
+          "id": "d2",
+          "name": "Mac Studio",
+          "fingerprint": "SHA256:9rT2pK7nM3wC4eB8",
+          "isThisMac": false,
+          "synced": true,
+          "failedComputer": null
+        },
+        {
+          "id": "d3",
+          "name": "Old MacBook Air",
+          "fingerprint": "SHA256:1bN7dF4sZ5yH9jK2",
+          "isThisMac": false,
+          "synced": false,
+          "failedComputer": "worker"
+        }
+      ],
+      "addHostStates": [
+        {
+          "id": "target",
+          "label": "Target field"
+        },
+        {
+          "id": "checking",
+          "label": "Checking"
+        },
+        {
+          "id": "plan-ready",
+          "label": "Plan ready"
+        },
+        {
+          "id": "plan-root",
+          "label": "Plan with root step"
+        },
+        {
+          "id": "sending",
+          "label": "Sending"
+        },
+        {
+          "id": "live",
+          "label": "Live"
+        },
+        {
+          "id": "fail-hash",
+          "label": "Failed · hash"
+        },
+        {
+          "id": "fail-start",
+          "label": "Failed · service"
+        },
+        {
+          "id": "version-mismatch",
+          "label": "Other version"
+        },
+        {
+          "id": "unreachable",
+          "label": "Unreachable"
+        }
+      ],
+      "sshStates": [
+        {
+          "id": "first",
+          "label": "Installed (first)"
+        },
+        {
+          "id": "absent",
+          "label": "Absent"
+        },
+        {
+          "id": "misplaced",
+          "label": "Misplaced"
+        },
+        {
+          "id": "refused-symlink",
+          "label": "Refused · symlink"
+        },
+        {
+          "id": "refused-not-yours",
+          "label": "Refused · not yours"
+        },
+        {
+          "id": "refused-writable",
+          "label": "Refused · writable"
+        },
+        {
+          "id": "refused-collision",
+          "label": "Refused · collision"
+        },
+        {
+          "id": "done",
+          "label": "Done"
+        }
+      ],
+      "cliStates": [
+        {
+          "id": "absent",
+          "label": "Absent"
+        },
+        {
+          "id": "linked",
+          "label": "Linked"
+        },
+        {
+          "id": "file-in-way",
+          "label": "File in the way"
+        },
+        {
+          "id": "not-on-path",
+          "label": "Not on PATH"
+        }
+      ],
+      "rootCommand": "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'"
     }
   ]
 });

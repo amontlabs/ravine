@@ -27,6 +27,7 @@ svg.i.s12{width:12px;height:12px}
 /* ---------- prototype harness (outside the Mac window) ---------- */
 #hz{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;padding:8px 16px 6px;font-size:11.5px;color:var(--stage-ink);user-select:none}
 #hz .g{display:flex;align-items:center;gap:1px;flex-wrap:nowrap}
+#hz #hz-fleet{flex-wrap:wrap;gap:4px 6px}
 #hz .g[hidden]{display:none}
 #hz .lb{font:500 9.5px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--stage-ink);opacity:.8;margin-right:6px}
 #hz .b{padding:3px 7px;border-radius:5px;color:var(--stage-ink);white-space:nowrap;transition:background var(--t-hover) var(--ease),color var(--t-hover) var(--ease)}
@@ -626,11 +627,14 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 .smk.paused{background:var(--amber)}
 .smk.stopped{background:none;box-shadow:inset 0 0 0 1.5px var(--ink3)}
 .wcount{height:18px;min-width:18px;display:inline-flex;align-items:center;justify-content:center;padding:0 6px;border-radius:9px;font:500 11px var(--sans);color:var(--amber);background:var(--amber-wash);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--amber) 35%,transparent);flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
-.hostsp{position:absolute;left:50%;top:64px;transform:translateX(-50%);width:min(440px,calc(100% - 40px));background:var(--e3);border-radius:10px;box-shadow:var(--spec),var(--pop);overflow:hidden;animation:palPop 140ms var(--ease)}
-.hostsp .hrw2{height:48px;display:flex;align-items:center;gap:8px;padding:0 14px;border-bottom:1px solid var(--line)}
+.hostsp{position:absolute;left:50%;top:52px;transform:translateX(-50%);width:min(540px,calc(100% - 32px));max-height:calc(100% - 76px);display:flex;flex-direction:column;background:var(--e3);border-radius:10px;box-shadow:var(--spec),var(--pop);overflow:hidden;animation:palPop 140ms var(--ease)}
+.hostsp .hbody{flex:1;min-height:0;overflow-y:auto}
+.hostsp .hrw2{min-height:48px;display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid var(--line)}
 .hostsp .hrw2 .tx{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
-.hostsp .hrw2 .tx b{font-size:12.5px;font-weight:600}
+.hostsp .hrw2 .tx .line1{display:flex;align-items:center;gap:6px;min-width:0}
+.hostsp .hrw2 .tx b{font-size:12.5px;font-weight:600;white-space:nowrap}
 .hostsp .hrw2 .tx .mono{font:11px var(--mono);color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hostsp .hdet{padding:10px 14px 12px;background:var(--e2);border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
 .hostsp .hadd{padding:14px;display:flex;flex-direction:column;gap:10px}
 .hostsp .hadd .sh{margin:0}
 .hostsp .hadd .row{display:flex;gap:8px;min-width:0}
@@ -639,10 +643,60 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 .hostsp .inp input{width:100%;min-width:0}
 .hostsp .inp.nm{flex:none;width:120px}
 .hostsp .hadd>.inp{flex:none}
-.hostsp .fbar2{display:flex;align-items:center;gap:8px;min-height:26px}
+.hostsp .fbar2{display:flex;align-items:center;gap:8px;min-height:26px;flex-wrap:wrap}
 .hostsp .fbar2 .ferr{margin:0;flex:1;min-width:0}
 .rootnote{display:flex;align-items:baseline;gap:7px;padding:8px 12px;margin:-12px -14px 12px;background:var(--amber-wash);font-size:12px;color:var(--ink)}
 .rootnote .i{color:var(--amber);flex:none;align-self:center}
+.hnote{display:flex;align-items:flex-start;gap:7px;padding:8px 10px;border-radius:6px;font-size:12px;line-height:1.4;color:var(--ink);background:var(--e0);box-shadow:inset 0 0 0 1px var(--line)}
+.hnote.amber{background:var(--amber-wash);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--amber) 35%,transparent)}
+.hnote.amber .i{color:var(--amber)}
+.hnote.bad{background:color-mix(in srgb,var(--bad) 12%,var(--e0));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bad) 35%,transparent)}
+.hnote.bad .i{color:var(--bad)}
+.hnote.ok{background:color-mix(in srgb,var(--emerald) 11%,var(--e0));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--emerald) 35%,transparent)}
+.hnote.ok .i{color:var(--emerald)}
+.hnote .i{flex:none;margin-top:2px}
+.hnote .ntx{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+.hnote .ntx b{font-weight:600}
+.hnote .ntx .sub{font-size:11.5px;color:var(--ink2)}
+.cmdbox{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;background:var(--e0);box-shadow:var(--recess);min-width:0}
+.cmdbox code{font:11.5px/1.4 var(--mono);color:var(--ink);flex:1;min-width:0;overflow-x:auto;white-space:nowrap;user-select:all}
+.chklist{display:flex;flex-direction:column;gap:4px}
+.chkrow{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink)}
+.chkrow .mk{width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.chkrow .mk.ok{color:var(--emerald)}
+.chkrow .mk.amber{color:var(--amber)}
+.chkrow .mk.bad{color:var(--bad)}
+.chkrow .mk.dim{color:var(--ink3)}
+.chkrow .m{margin-left:auto;font:11px var(--mono);color:var(--ink3);white-space:nowrap}
+.pbar{height:4px;border-radius:2px;background:var(--e0);overflow:hidden}
+.pbar i{display:block;height:100%;background:var(--clay);border-radius:2px}
+.devlist{display:flex;flex-direction:column;gap:4px}
+.devrow{display:flex;flex-direction:column;gap:6px;padding:6px 8px;border-radius:6px;background:var(--e3);box-shadow:inset 0 0 0 1px var(--line)}
+.devrow .top{display:flex;align-items:center;gap:8px;min-width:0}
+.devrow .dtx{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.devrow .dtx .d1{display:flex;align-items:center;gap:6px;min-width:0}
+.devrow .dtx b{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.devrow .dtx .mono{font:10.5px var(--mono);color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.devrow .dst{font:11px var(--mono);color:var(--emerald);white-space:nowrap}
+.devrow .dst.warn{color:var(--amber)}
+.revbox{display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--line)}
+.revbox .lim{font-size:11.5px;line-height:1.4;color:var(--ink2)}
+.revbox .acts{display:flex;align-items:center;justify-content:flex-end;gap:6px}
+.macfoot{padding:10px 14px;border-top:1px solid var(--line);background:var(--e2);display:flex;flex-direction:column;gap:6px}
+.macrow{display:flex;align-items:center;gap:8px;font-size:12px;min-width:0}
+.macrow .lb2{font-weight:600;color:var(--ink2);flex:none;width:44px}
+.macrow .st{flex:1;min-width:0;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.macrow .st.ok{color:var(--emerald)}
+.macrow .st.warn{color:var(--amber)}
+.macrow .st.bad{color:var(--bad)}
+.sshpill{height:24px;display:inline-flex;align-items:center;gap:5px;padding:0 8px;border-radius:6px;font:500 11.5px var(--sans);color:var(--amber);background:var(--amber-wash);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--amber) 35%,transparent);flex:none;white-space:nowrap}
+.sshpill:hover{background:color-mix(in srgb,var(--amber) 18%,transparent)}
+.sshpill.bad{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bad) 35%,transparent)}
+.sshpop{min-width:340px;max-width:440px;padding:12px;display:flex;flex-direction:column;gap:10px}
+.sshpop .kv dd{word-break:normal;overflow-wrap:break-word}
+.sshpop .sec{display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--line)}
+.sshpop .sec-hd{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sshpop .sec-hd .sh{margin:0}
 .toastless{display:none}
 
 @media (prefers-reduced-motion:reduce){
@@ -1240,7 +1294,7 @@ const S = {
   ov: { cross: null, hsel: null, hcol: false, hH: null, tags: [], q: '', shiftA: null, hov: null, conf: null, msg: null, stepIdx: -1 },
   ui: { menu: null, pal: null, confirm: null, expanded: new Set(), copied: null, linkMore: false },
   busy: {}, rec: { behindFrom: null, stopN: null },
-  fleet: { reach: 'live', host: 'local', panel: false, hosts: [], confirm: null, err: null, copied: null },
+  fleet: { reach: 'live', host: 'local', panel: false, hosts: [], confirm: null, err: null, copied: null, expanded: null, devices: [], revokeConfirm: null, addState: 'target', addTarget: 'me@gpu-box', addName: 'gpu-box', sshState: 'first', cliState: 'absent', updateMode: 'none', updated: false },
 };
 const comp = id => S.W.comps.get(id);
 const ws = cid => S.ws[cid] || (S.ws[cid] = {
@@ -2977,12 +3031,16 @@ function renderTitlebar() {
   }
   const c = comp(S.cid), peers = fleetPeers();
   const cw = copiedW('ssh');
+  const sshCmd = sshCommandForComp(c);
+  const sshActive = sshIsInstalled();
+  const sshChipLabel = sshActive ? 'ssh ' + c.ssh : 'ssh -F … ' + c.ssh;
   const ssh = cw ? `<button class="btn" style="${cw}" aria-live="polite">${ic('check')}<span>Copied</span></button>`
-    : `<button class="btn" data-act="ssh" ${c.state !== 'running' ? 'disabled' : ''} title="Copy the SSH command">${ic('term')}<span class="mono" style="font-size:12px">ssh ${esc(c.ssh)}</span>${ic('copy', 's12')}</button>`;
+    : `<button class="btn" data-act="ssh" ${c.state !== 'running' ? 'disabled' : ''} title="${esc(sshCmd)}">${ic('term')}<span class="mono" style="font-size:12px">${esc(sshChipLabel)}</span>${ic('copy', 's12')}</button>`;
+  const sshAction = S.sc === 12 && !sshActive ? sshEnablePillHTML() : '';
   const html = `${lights}${home}<span class="crumb">${ic('chevr', 's12')}</span>
     <button class="sw" data-act="switcher" aria-haspopup="menu" aria-expanded="${!!(S.ui.menu && S.ui.menu.kind === 'switcher')}" title="${esc(S.cid)} · ${esc(stateLine(c))} · Switch computer ⌥↑ ⌥↓">${apHTML(S.cid, G.aperture.sizesPt.titlebar)}<span class="nm">${esc(S.cid)}</span>${ic('chevd', 's12')}</button>
     ${peers.length ? `<button class="fleet" data-act="fleet" title="${peers.length} other computer${peers.length > 1 ? 's' : ''} need you">${'<i></i>'}${peers.length}<span class="w"> waiting</span></button>` : ''}
-    ${ssh}<span class="grow"></span>${healthPill()}${jumpBtn()}${keyb}`;
+    ${ssh}${sshAction}<span class="grow"></span>${healthPill()}${jumpBtn()}${keyb}`;
   // a new switcher canvas is drawn at once, so the aperture never blanks
   if (swapHTML(tb, html)) drawApsIn(tb);
 }
@@ -3390,7 +3448,7 @@ function menuHTML(m) {
     case 'fork': return `<div class="menu" role="dialog" aria-label="Fork ${esc(cid)} from #${m.cp}" style="min-width:280px;padding:12px"><div class="sh" style="margin-bottom:8px">Fork ${esc(cid)} from #${m.cp}</div><div class="addrow" style="margin:0"><label class="inp"><input id="forkName" value="${esc(cid + '-' + m.cp)}" autocomplete="off" spellcheck="false" aria-label="Name of the new computer"></label><button class="btn primary" data-act="fork-go" data-cp="${m.cp}" data-mut>${ic('fork')}Fork</button></div></div>`;
     case 'newcomp': return newcompHTML();
     case 'import': return importHTML(m.cid);
-    case 'ssh': { const ssh = 'ssh ' + c.ssh; return `<div class="menu" role="dialog" style="min-width:300px;padding:12px"><div class="sh" style="margin-bottom:10px">SSH · ${esc(cid)}</div>${kvRows([['alias', esc(c.ssh)], ['user', 'agent'], ['config', 'installed in ~/.ssh/config'], ['command', esc(ssh)]])}</div>`; }
+    case 'ssh': return sshDetailsPopHTML(c, cid);
   }
   return '';
 }
@@ -4200,10 +4258,23 @@ const ACT = {
   'fleet-comp': a => { if (S.fleet.host !== a.dataset.host) fleetSelect(a.dataset.host); openComputer(a.dataset.cid); },
   'fleet-panel': () => fleetPanel(!S.fleet.panel),
   'fleet-panel-close': () => fleetPanel(false),
-  'fleet-grow': a => { const h = S.fleet.hosts.find(x => x.name === a.dataset.host); if (!h) return; copyText(growCommand(h)); S.fleet.copied = h.name; renderHostsPanel(); },
+  'fleet-expand': a => { S.fleet.expanded = S.fleet.expanded === a.dataset.host ? null : a.dataset.host; S.fleet.revokeConfirm = null; renderHostsPanel(); },
+  'fleet-grow': a => { const h = S.fleet.hosts.find(x => x.name === a.dataset.host); if (!h) return; copyText(growCommand(h)); S.fleet.copied = 'grow:' + h.name; renderHostsPanel(); },
+  'fleet-copy-cmd': a => { copyText(a.dataset.cmd || ''); S.fleet.copied = a.dataset.key || 'cmd'; renderHostsPanel(); renderMenu({ soft: true }); },
   'fleet-remove-ask': a => { S.fleet.confirm = a.dataset.host; renderHostsPanel(); },
   'fleet-remove': a => fleetRemove(a.dataset.host),
   'fleet-add': () => fleetAdd(),
+  'fleet-add-state': a => { S.fleet.addState = a.dataset.state; S.fleet.err = null; renderHostsPanel(); syncHarness(); },
+  'fleet-check': () => fleetCheckHost(),
+  'fleet-install': () => fleetInstallHost(),
+  'fleet-revoke-ask': a => { S.fleet.revokeConfirm = a.dataset.dev; renderHostsPanel(); },
+  'fleet-revoke-cancel': () => { S.fleet.revokeConfirm = null; renderHostsPanel(); },
+  'fleet-revoke-ok': a => { S.fleet.devices = S.fleet.devices.filter(d => d.id !== a.dataset.dev); S.fleet.revokeConfirm = null; renderHostsPanel(); },
+  'fleet-update-run': () => { if (S.fleet.updateMode === 'stopped') { S.fleet.updated = true; S.fleet.updateMode = 'done'; renderHostsPanel(); syncHarness(); } },
+  'ssh-enable': () => { S.fleet.sshState = 'done'; renderTitlebar(); renderHostsPanel(); renderMenu({ soft: true }); syncHarness(); },
+  'ssh-pill': a => openMenu('ssh', a, { align: 'left', anchorSel: '#tb [data-act="ssh-pill"]' }),
+  'cli-install': () => { S.fleet.cliState = 'linked'; renderHostsPanel(); renderMenu({ soft: true }); syncHarness(); },
+  'cli-remove': () => { S.fleet.cliState = 'absent'; renderHostsPanel(); renderMenu({ soft: true }); syncHarness(); },
   palette: () => togglePalette(),
   'pal-close': () => closePalette(),
   secrets: () => { closeMenu(); openDock('secrets'); },
@@ -4218,8 +4289,8 @@ const ACT = {
   switcher: a => S.ui.menu && S.ui.menu.kind === 'switcher' ? closeMenu() : openMenu('switcher', a, { anchorSel: '#tb .sw' }),
   fleet: () => openMenu('switcher', $('#tb .sw'), { anchorSel: '#tb .sw' }),
   goto: a => openComputer(a.dataset.cid),
-  ssh: a => { const c = comp(S.cid); if (c.state !== 'running') return; copyText('ssh ' + c.ssh); flashCopied(a, 'ssh'); },
-  'ssh-copy': () => { const c = comp(S.cid); copyText('ssh ' + c.ssh); closeMenu(); const b = $('#tb [data-act="ssh"]'); b && flashCopied(b, 'ssh'); },
+  ssh: a => { const c = comp(S.cid); if (c.state !== 'running') return; copyText(sshCommandForComp(c)); flashCopied(a, 'ssh'); },
+  'ssh-copy': () => { const c = comp(S.cid); copyText(sshCommandForComp(c)); closeMenu(); const b = $('#tb [data-act="ssh"]'); b && flashCopied(b, 'ssh'); },
   'ssh-details': () => openMenu('ssh', $('#rcap [data-act="more"]'), { align: 'right', anchorSel: '#rcap [data-act="more"]' }),
   reconnect: () => { S.edge.disc = false; syncHarness(); renderAll(); },
   'cf-cancel': () => { S.ui.confirm = null; renderConfirm(); focusList(); },
@@ -4994,20 +5065,107 @@ const IMP_STATES = [['empty', 'Empty'], ['chosen', 'Chosen'], ['dest-bad', 'Bad 
   ['destination_exists', 'Exists'], ['source_changed', 'Changed'], ['source_unreadable', 'Unreadable'], ['import_too_large', 'Too large'], ['guest_disk_full', 'Disk full'], ['nothing_to_import', 'Nothing'], ['outcome_unknown', 'Unknown'], ['invalid_state', 'Did not run'], ['setup-failed', 'Setup failed'],
   ['newcomp', 'New · copy in'], ['newcomp-chain', 'New · copying']];
 
-// ---------- multi-host fleet ----------
+// ---------- multi-host fleet + onboarding ----------
 // `multi-host-fleet`: This Mac and the remote hosts of `{data}/hosts.json`, each with its own
 // engine. The window shows the selected host's computers and secrets; the host list beside the
 // stage names every host with its badge and the computers last seen on it.
+// Also draws Add Host (Entry C), Enable SSH, Install CLI (Entry E), and Hosts panel Devices +
+// Revoke (Entry B) + Update host (Entry D) for review before porting to Swift.
 const FLEET = () => SCENARIO('multi-host-fleet');
+const ONB = CP.onboarding;
 const HOST_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
-const SSH_TARGET_RE = /^[0-9A-Za-z._@:][0-9A-Za-z._@:-]{0,254}$/;
+// Matches engine/src/io/hosts.zig `validSshTarget`: host or user@host, no `:`, neither part
+// starting with `-` or `.`, 1..255 ASCII bytes of [A-Za-z0-9._-].
+const SSH_TARGET_RE = /^(?:[0-9A-Za-z_][0-9A-Za-z._-]*@)?[0-9A-Za-z_][0-9A-Za-z._-]*$/;
+const validSshTarget = s => s.length >= 1 && s.length <= 255 && SSH_TARGET_RE.test(s);
 const qualifiedName = (host, name) => host === 'local' ? name : name + '.' + host;
 const growCommand = h => 'ssh -t ' + h.sshTarget + ' ravine store grow';
 const rootNoteText = host => 'Root on ' + host + ' can read these secrets.';
+const fmtOnb = (tpl, vars) => Object.entries(vars).reduce((s, [k, v]) => s.replaceAll('{' + k + '}', String(v)), tpl);
 function fleetInit(n) {
-  const f = FLEET(), qp = new URLSearchParams(location.search).get('fr');
-  return { reach: n === 12 && f.reachability.some(r => r.id === qp) ? qp : 'live', host: 'local', panel: false,
-    hosts: n === 12 ? [{ name: f.remote.name, sshTarget: f.remote.sshTarget, platform: f.remote.platform }] : [], confirm: null, err: null, copied: null };
+  const f = FLEET(), q = new URLSearchParams(location.search);
+  const qp = q.get('fr'), fa = q.get('fa'), fs = q.get('fs'), fc = q.get('fc'), fu = q.get('fu'), frv = q.get('frv');
+  return {
+    reach: n === 12 && f.reachability.some(r => r.id === qp) ? qp : 'live',
+    host: 'local',
+    panel: false,
+    hosts: n === 12 ? [{ name: f.remote.name, sshTarget: f.remote.sshTarget, platform: f.remote.platform, os: 'linux', arch: 'x86_64' }] : [],
+    confirm: null,
+    err: null,
+    copied: null,
+    expanded: n === 12 ? f.remote.name : null,
+    devices: n === 12 ? f.devices.map(d => ({ ...d })) : [],
+    revokeConfirm: n === 12 && frv ? frv : null,
+    addState: n === 12 && f.addHostStates.some(s => s.id === fa) ? fa : 'target',
+    addTarget: 'me@gpu-box',
+    addName: 'gpu-box',
+    sshState: n === 12 && f.sshStates.some(s => s.id === fs) ? fs : 'first',
+    cliState: n === 12 && f.cliStates.some(s => s.id === fc) ? fc : 'absent',
+    updateMode: n === 12 && ['none', 'stopped', 'running', 'done'].includes(fu) ? fu : 'none',
+    updated: false,
+  };
+}
+function sshIsInstalled() {
+  if (S.sc !== 12) return true;
+  return S.fleet.sshState === 'first' || S.fleet.sshState === 'done';
+}
+function sshCommandForComp(c) {
+  if (!c) return '';
+  if (sshIsInstalled()) return 'ssh ' + c.ssh;
+  const conf = c.host === 'local'
+    ? '~/Library/Application Support/Ravine/ssh/config'
+    : '~/Library/Application Support/Ravine/ssh/remote.conf';
+  return 'ssh -F "' + conf + '" ' + c.ssh;
+}
+function sshEnablePillHTML() {
+  const st = S.fleet.sshState;
+  const refused = st.startsWith('refused-');
+  const label = st === 'absent' ? ONB.enableSsh : st === 'misplaced' ? 'SSH misplaced' : 'SSH refused';
+  return `<button class="sshpill${refused ? ' bad' : ''}" data-act="ssh-pill" title="${esc(label)}">${ic('warn', 's12')}<span>${esc(label)}</span></button>`;
+}
+function sshStateSummary(alias) {
+  const st = S.fleet.sshState;
+  if (st === 'first') return { kv: ONB.sshInstalled, tone: 'ok', text: '', act: null };
+  if (st === 'done') return { kv: ONB.sshInstalled, tone: 'ok', text: ONB.sshEnabledDetail, act: null };
+  if (st === 'absent') return { kv: ONB.sshAbsent, tone: 'amber', text: ONB.sshFallbackWhy, act: { act: 'ssh-enable', label: ONB.enableSsh, primary: true } };
+  if (st === 'misplaced') return { kv: ONB.sshMisplaced, tone: 'amber', text: ONB.sshMisplacedWhy, act: { act: 'ssh-enable', label: ONB.enableSshMoveTop, primary: true } };
+  if (st === 'refused-symlink') return { kv: ONB.sshAbsent, tone: 'bad', text: ONB.sshRefusedSymlink, act: null };
+  if (st === 'refused-not-yours') return { kv: ONB.sshAbsent, tone: 'bad', text: ONB.sshRefusedNotYours, act: null };
+  if (st === 'refused-writable') return { kv: ONB.sshAbsent, tone: 'bad', text: ONB.sshRefusedWritable, act: null };
+  if (st === 'refused-collision') return { kv: ONB.sshAbsent, tone: 'bad', text: fmtOnb(ONB.sshRefusedCollision, { alias }), act: null };
+  return { kv: ONB.sshInstalled, tone: 'ok', text: '', act: null };
+}
+function cliBlockHTML() {
+  const st = S.fleet.cliState;
+  const pathCmd = 'export PATH="$HOME/.local/bin:$PATH"';
+  if (st === 'absent') {
+    return `<div class="sec"><div class="sec-hd"><div class="sh">${esc(ONB.cliTitle)}</div><button class="btn sm" data-act="cli-install">${ic('term', 's12')}${esc(ONB.installCli)}</button></div>
+      <div style="font-size:11.5px;color:var(--ink3)">${esc(ONB.cliAbsent)} · puts a link in <span class="mono">~/.local/bin/ravine</span> with no password.</div></div>`;
+  }
+  if (st === 'linked') {
+    return `<div class="sec"><div class="sec-hd"><div class="sh">${esc(ONB.cliTitle)}</div><button class="btn ghost sm" data-act="cli-remove">${esc(ONB.cliRemove)}</button></div>
+      <div class="hnote ok">${ic('check', 's12')}<div class="ntx"><b>${esc(ONB.cliLinked)}</b><span class="sub mono">/Applications/Ravine.app/Contents/Helpers/ravine</span></div></div></div>`;
+  }
+  if (st === 'file-in-way') {
+    return `<div class="sec"><div class="sec-hd"><div class="sh">${esc(ONB.cliTitle)}</div></div>
+      <div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><span>${esc(ONB.cliFileInWay)}</span></div></div></div>`;
+  }
+  return `<div class="sec"><div class="sec-hd"><div class="sh">${esc(ONB.cliTitle)}</div><button class="btn ghost sm" data-act="cli-remove">${esc(ONB.cliRemove)}</button></div>
+    <div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><span>${esc(ONB.cliNotOnPath)}</span>
+      <div class="cmdbox"><code>${esc(pathCmd)}</code><button class="btn ghost sm" data-act="fleet-copy-cmd" data-key="path" data-cmd="${esc(pathCmd)}">${S.fleet.copied === 'path' ? 'Copied' : 'Copy'}</button></div></div></div></div>`;
+}
+function sshDetailsPopHTML(c, cid) {
+  const cmd = sshCommandForComp(c);
+  const user = c.host === 'local' ? 'agent' : 'ravine';
+  const info = S.sc === 12 ? sshStateSummary(c.ssh) : { kv: ONB.sshInstalled, tone: 'ok', text: '', act: null };
+  const sshNote = info.text ? `<div class="hnote ${info.tone}">${ic(info.tone === 'ok' ? 'check' : 'warn', 's12')}<div class="ntx"><span>${esc(info.text)}</span></div>${info.act ? `<button class="btn ${info.act.primary ? 'primary ' : ''}sm" data-act="${info.act.act}">${esc(info.act.label)}</button>` : ''}</div>` : '';
+  const cli = S.sc === 12 ? cliBlockHTML() : '';
+  return `<div class="menu sshpop" role="dialog" aria-label="SSH details for ${esc(cid)}">
+    <div class="sec-hd"><div class="sh">SSH · ${esc(cid)}</div></div>
+    ${kvRows([['alias', esc(c.ssh)], ['user', user], ['config', esc(info.kv)]])}
+    ${sshNote}
+    <div class="cmdbox"><code>${esc(cmd)}</code><button class="btn ghost sm" data-act="fleet-copy-cmd" data-key="sshpop" data-cmd="${esc(cmd)}">${ic(S.fleet.copied === 'sshpop' ? 'check' : 'copy', 's12')}${S.fleet.copied === 'sshpop' ? 'Copied' : 'Copy'}</button></div>
+    ${cli}</div>`;
 }
 // The computers of the remote host, set up as the local ones are.
 function fleetDefs() {
@@ -5087,20 +5245,145 @@ function fleetRootNote() {
   if (h && h.platform === 'mac') return '';
   return `<div class="rootnote" role="note" data-id="ravine.dock.secrets.rootDisclosure">${ic('warn', 's12')}<span>${esc(rootNoteText(S.fleet.host))}</span></div>`;
 }
+function hostUpdateHTML(h) {
+  const f = FLEET(), v = f.versions, m = S.fleet.updateMode;
+  if (m === 'none') return '';
+  if (m === 'done') {
+    return `<div class="hnote ok">${ic('check', 's12')}<div class="ntx"><b>${esc(fmtOnb(ONB.updateDone, { host: h.name, version: v.local }))}</b><span class="sub">Computers, checkpoints and secrets were kept.</span></div></div>`;
+  }
+  const mismatch = fmtOnb(ONB.hostVersionMismatch, { host: h.name, remoteVersion: v.older, remoteProto: v.olderProtocol, localVersion: v.local, localProto: v.localProtocol });
+  if (m === 'running') {
+    const refused = fmtOnb(ONB.updateRunningRefused, { computers: 'api, worker', host: h.name });
+    return `<div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><b>${esc(mismatch)}</b><span class="sub">${esc(refused)}</span></div><button class="btn sm" disabled>${esc(ONB.updateHost)}</button></div>`;
+  }
+  const ready = fmtOnb(ONB.updateReadyNote, { host: h.name, version: v.local });
+  return `<div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><b>${esc(mismatch)}</b><span class="sub">${esc(ready)}</span></div><button class="btn primary sm" data-act="fleet-update-run">${esc(ONB.updateHost)}</button></div>`;
+}
+function hostDevicesHTML(h) {
+  const rows = S.fleet.devices.map(d => {
+    const confirming = S.fleet.revokeConfirm === d.id;
+    const status = d.synced ? `<span class="dst">${esc(ONB.synced)}</span>`
+      : `<span class="dst warn">${esc(fmtOnb(ONB.deliveryFailed, { computer: d.failedComputer }))}</span>`;
+    const badge = d.isThisMac ? `<span class="og">${esc(ONB.thisMacBadge)}</span>` : '';
+    const revBtn = d.isThisMac ? '' : `<button class="btn ghost sm" data-act="fleet-revoke-ask" data-dev="${esc(d.id)}" ${confirming ? 'disabled' : ''}>${esc(ONB.revoke)}</button>`;
+    const revConfirm = confirming ? `<div class="revbox"><div class="lim">${esc(fmtOnb(ONB.revokeLimit, { host: h.name }))}</div>
+      <div class="acts"><button class="btn sm" data-act="fleet-revoke-cancel">Cancel</button><button class="btn danger sm" data-act="fleet-revoke-ok" data-dev="${esc(d.id)}">${esc(ONB.revoke)} key</button></div></div>` : '';
+    return `<div class="devrow"><div class="top"><div class="dtx"><div class="d1"><b>${esc(d.name)}</b>${badge}</div><span class="mono">${esc(d.fingerprint)}</span></div>${status}${revBtn}</div>${revConfirm}</div>`;
+  }).join('');
+  return `<div style="display:flex;flex-direction:column;gap:6px"><div class="sh" style="margin:0">${esc(ONB.devicesTitle)} · ${S.fleet.devices.length}</div><div class="devlist">${rows}</div></div>`;
+}
+function addHostBodyHTML() {
+  const f = FLEET(), st = S.fleet.addState, target = S.fleet.addTarget || 'me@gpu-box', name = S.fleet.addName || 'gpu-box', v = f.versions;
+  if (st === 'target') {
+    return `<div class="row"><label class="inp nm"><input id="hostName" placeholder="name" autocomplete="off" spellcheck="false" aria-label="Host name"></label><label class="inp"><input id="hostTarget" placeholder="user@devbox" autocomplete="off" spellcheck="false" aria-label="SSH destination"></label></div>
+      <label class="inp"><input id="hostDir" placeholder="Data folder on the host (optional)" autocomplete="off" spellcheck="false" aria-label="Data folder on the host"></label>
+      <div class="fbar2"><span class="ferr" id="hostErr" role="alert">${S.fleet.err ? esc(S.fleet.err) : ''}</span>
+        <button class="btn sm" data-act="fleet-check">${esc(ONB.checkHost)}</button>
+        <button class="btn primary sm" data-act="fleet-add" disabled>Add</button></div>`;
+  }
+  if (st === 'checking') {
+    return `<div class="hnote"><span class="spin" style="margin-top:2px"></span><div class="ntx"><b>${esc(ONB.checkingHost)}</b><span class="sub mono">${esc(target)}</span><span class="sub">${esc(ONB.checkingDetail)}</span></div></div>`;
+  }
+  if (st === 'plan-ready') {
+    return `<div class="chklist">
+        <div class="chkrow"><span class="mk ok">${ic('check', 's12')}</span><span>Linux x86_64</span><span class="m">${esc(target)}</span></div>
+        <div class="chkrow"><span class="mk ok">${ic('check', 's12')}</span><span>/dev/kvm readable</span><span class="m">kvm group</span></div>
+        <div class="chkrow"><span class="mk ok">${ic('check', 's12')}</span><span>Copy-on-write storage</span><span class="m">XFS reflink</span></div>
+        <div class="chkrow"><span class="mk ok">${ic('check', 's12')}</span><span>User systemd &amp; linger</span><span class="m">active</span></div>
+        <div class="chkrow"><span class="mk dim">${ic('plus', 's12')}</span><span>No Ravine installed yet</span><span class="m">will send ${esc(v.local)}</span></div>
+      </div>
+      <div class="hnote"><div class="ntx"><span>Sends <span class="mono">ravine</span>, <span class="mono">ravine-engine</span>, <span class="mono">ravine-helper</span> and the VM runtime from this Mac to <span class="mono">~/.local/lib/ravine/${esc(v.local)}</span>. Nothing runs as root; the host fetches nothing.</span></div></div>
+      <div class="fbar2"><button class="btn sm" data-act="fleet-add-state" data-state="target">Back</button><span class="grow"></span><button class="btn primary sm" data-act="fleet-install">${esc(ONB.installAndAdd)}</button></div>`;
+  }
+  if (st === 'plan-root') {
+    const cmd = f.rootCommand;
+    return `<div class="chklist">
+        <div class="chkrow"><span class="mk ok">${ic('check', 's12')}</span><span>Linux x86_64</span><span class="m">${esc(target)}</span></div>
+        <div class="chkrow"><span class="mk amber">${ic('warn', 's12')}</span><span>/dev/kvm permission denied</span><span class="m">root step</span></div>
+        <div class="chkrow"><span class="mk amber">${ic('warn', 's12')}</span><span>User systemd linger off</span><span class="m">root step</span></div>
+      </div>
+      <div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><b>${esc(fmtOnb(ONB.rootStepTitle, { target }))}</b>
+        <div class="cmdbox"><code>${esc(cmd)}</code><button class="btn ghost sm" data-act="fleet-copy-cmd" data-key="rootcmd" data-cmd="${esc(cmd)}">${S.fleet.copied === 'rootcmd' ? 'Copied' : 'Copy'}</button></div>
+        <span class="sub">${esc(ONB.rootStepWhy)}</span></div></div>
+      <div class="fbar2"><button class="btn sm" data-act="fleet-add-state" data-state="target">Back</button><span class="grow"></span>
+        <button class="btn sm" data-act="fleet-add-state" data-state="plan-ready">${esc(ONB.checkAgain)}</button>
+        <button class="btn primary sm" disabled>${esc(ONB.installAndAdd)}</button></div>`;
+  }
+  if (st === 'sending') {
+    return `<div style="display:flex;flex-direction:column;gap:8px">
+      <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px"><b>${esc(fmtOnb(ONB.sendingTitle, { host: name }))}</b><span class="mono" style="color:var(--ink3)">65%</span></div>
+      <div class="pbar"><i style="width:65%"></i></div>
+      <div class="chklist">
+        <div class="chkrow"><span class="mk ok">${ic('check', 's12')}</span><span>Sent ravine, ravine-engine, ravine-helper</span><span class="m">SHA-256 ok</span></div>
+        <div class="chkrow"><span class="mk"><span class="spin"></span></span><span>Sending VM runtime archive</span><span class="m">31 / 48 MB</span></div>
+        <div class="chkrow"><span class="mk dim">·</span><span style="color:var(--ink3)">Link ~/.local/bin and start user service</span></div>
+      </div></div>`;
+  }
+  if (st === 'live') {
+    return `<div class="hnote ok">${ic('check', 's12')}<div class="ntx"><b>${esc(fmtOnb(ONB.hostLiveTitle, { host: name }))}</b><span class="sub">${esc(ONB.hostLiveDetail)}</span></div></div>
+      <div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><span>${esc(rootNoteText(name))}</span></div></div>
+      <div class="fbar2"><span class="grow"></span><button class="btn primary sm" data-act="fleet-add-state" data-state="target">Done</button></div>`;
+  }
+  if (st === 'fail-hash') {
+    return `<div class="hnote bad">${ic('warn', 's12')}<div class="ntx"><b>Transfer failed · SHA-256 mismatch</b>
+      <span class="sub">The checksum of <span class="mono">ravine-helper</span> did not match after transfer. Nothing was made executable and nothing on ${esc(name)} was changed.</span></div></div>
+      <div class="fbar2"><button class="btn sm" data-act="fleet-add-state" data-state="target">Back</button><span class="grow"></span><button class="btn primary sm" data-act="fleet-add-state" data-state="sending">Try again</button></div>`;
+  }
+  if (st === 'fail-start') {
+    const jcmd = 'ssh ' + target + ' journalctl --user -u ravine-engine -n 40';
+    return `<div class="hnote bad">${ic('warn', 's12')}<div class="ntx"><b>User service did not start</b>
+      <span class="sub"><span class="mono">systemctl --user start ravine-engine</span> exited 1. Inspect the log on ${esc(name)}:</span>
+      <div class="cmdbox"><code>${esc(jcmd)}</code><button class="btn ghost sm" data-act="fleet-copy-cmd" data-key="jcmd" data-cmd="${esc(jcmd)}">${S.fleet.copied === 'jcmd' ? 'Copied' : 'Copy'}</button></div></div></div>
+      <div class="fbar2"><button class="btn sm" data-act="fleet-add-state" data-state="target">Back</button><span class="grow"></span><button class="btn primary sm" data-act="fleet-add-state" data-state="checking">${esc(ONB.checkAgain)}</button></div>`;
+  }
+  if (st === 'version-mismatch') {
+    const msg = fmtOnb(ONB.hostVersionMismatch, { host: name, remoteVersion: v.older, remoteProto: v.olderProtocol, localVersion: v.local, localProto: v.localProtocol });
+    return `<div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><b>${esc(msg)}</b>
+      <span class="sub">Nothing was installed or started. Update the host to ${esc(v.local)} once its computers are stopped.</span></div></div>
+      <div class="fbar2"><button class="btn sm" data-act="fleet-add-state" data-state="target">Back</button><span class="grow"></span><button class="btn primary sm" data-act="fleet-add-state" data-state="sending">${esc(ONB.updateHost)}</button></div>`;
+  }
+  return `<div class="hnote bad">${ic('warn', 's12')}<div class="ntx"><b>${esc(fmtOnb(ONB.hostUnreachable, { target }))}</b>
+    <span class="sub">${esc(fmtOnb(ONB.outsideRavineHint, { target }))}</span></div></div>
+    <div class="fbar2"><button class="btn sm" data-act="fleet-add-state" data-state="target">Back</button><span class="grow"></span><button class="btn primary sm" data-act="fleet-add-state" data-state="checking">${esc(ONB.checkAgain)}</button></div>`;
+}
+function macFootHTML() {
+  const ssh = sshStateSummary('api.devbox');
+  const sshClass = ssh.tone === 'ok' ? 'ok' : ssh.tone === 'bad' ? 'bad' : 'warn';
+  const sshText = ssh.text || ssh.kv;
+  const sshBtn = ssh.act ? `<button class="btn sm" data-act="${ssh.act.act}">${esc(ssh.act.label)}</button>` : '';
+  const cli = S.fleet.cliState;
+  const cliClass = cli === 'linked' ? 'ok' : cli === 'absent' ? '' : 'warn';
+  const cliText = cli === 'linked' ? ONB.cliLinked : cli === 'absent' ? ONB.cliAbsent : cli === 'file-in-way' ? ONB.cliFileInWay : ONB.cliNotOnPath;
+  const cliBtn = cli === 'absent' ? `<button class="btn sm" data-act="cli-install">${esc(ONB.installCli)}</button>`
+    : (cli === 'linked' || cli === 'not-on-path') ? `<button class="btn ghost sm" data-act="cli-remove">${esc(ONB.cliRemove)}</button>` : '';
+  return `<div class="macfoot">
+    <div class="macrow"><span class="lb2">SSH</span><span class="st ${sshClass}" title="${esc(sshText)}">${esc(sshText)}</span>${sshBtn}</div>
+    <div class="macrow"><span class="lb2">CLI</span><span class="st ${cliClass}" title="${esc(cliText)}">${esc(cliText)}</span>${cliBtn}</div>
+  </div>`;
+}
 function hostsPanelHTML() {
+  const f = FLEET(), v = f.versions;
   const rows = S.fleet.hosts.map(h => {
     const r = fleetReachOf(h.name), live = r.state === 'live', grow = growCommand(h), n = esc(h.name);
-    const growBtn = h.platform !== 'mac' ? `<button class="btn ghost icon sm" data-act="fleet-grow" data-host="${n}" title="Copy: ${esc(grow)}" aria-label="Copy: ${esc(grow)}">${ic(S.fleet.copied === h.name ? 'check' : 'disk')}</button>` : '';
+    const expanded = S.fleet.expanded === h.name;
+    const ver = S.fleet.updateMode === 'stopped' || S.fleet.updateMode === 'running' ? v.older : v.local;
+    const verTag = h.name === f.remote.name ? `<span class="og${ver !== v.local ? ' miss' : ''}">${esc(ver)}</span>` : '';
+    const growBtn = h.platform !== 'mac' ? `<button class="btn ghost icon sm" data-act="fleet-grow" data-host="${n}" title="Copy: ${esc(grow)}" aria-label="Copy: ${esc(grow)}">${ic(S.fleet.copied === 'grow:' + h.name ? 'check' : 'disk')}</button>` : '';
     const rm = S.fleet.confirm === h.name ? `<button class="btn danger sm" data-act="fleet-remove" data-host="${n}">Remove</button>`
       : `<button class="btn ghost icon sm" data-act="fleet-remove-ask" data-host="${n}" title="Remove ${n}" aria-label="Remove ${n}">${ic('minusc')}</button>`;
-    return `<div class="hrw2"><i class="cdot ${r.state}"></i><div class="tx"><b>${n}</b><span class="mono">${esc(h.sshTarget)}</span></div><span class="hbadge${live ? '' : ' off'}">${esc(hostBadge(r))}</span>${growBtn}${rm}</div>`;
+    const expBtn = `<button class="btn ghost sm" data-act="fleet-expand" data-host="${n}" aria-expanded="${expanded}">${ic(expanded ? 'chevd' : 'chevr', 's12')}${S.fleet.devices.length} devices</button>`;
+    const details = expanded ? `<div class="hdet">
+      ${h.platform !== 'mac' ? `<div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><span>${esc(rootNoteText(h.name))}</span></div></div>` : ''}
+      ${hostUpdateHTML(h)}
+      ${hostDevicesHTML(h)}
+    </div>` : '';
+    return `<div class="hrw2"><i class="cdot ${r.state}"></i><div class="tx"><div class="line1"><b>${n}</b>${verTag}</div><span class="mono">${esc(h.sshTarget)}${h.os ? ' · ' + esc(h.os) + ' ' + esc(h.arch || '') : ''}</span></div><span class="hbadge${live ? '' : ' off'}">${esc(hostBadge(r))}</span>${expBtn}${growBtn}${rm}</div>${details}`;
   }).join('');
   return `<div class="scrim" data-act="fleet-panel-close"></div><div class="hostsp" role="dialog" aria-label="Hosts">
-    <div class="ph"><span class="t">Hosts</span><button class="btn ghost icon sm" data-act="fleet-panel-close" title="Close" aria-label="Close">${ic('x')}</button></div>${rows}
-    <div class="hadd"><div class="sh">Add host</div>
-      <div class="row"><label class="inp nm"><input id="hostName" placeholder="name" autocomplete="off" spellcheck="false" aria-label="Host name"></label><label class="inp"><input id="hostTarget" placeholder="user@devbox" autocomplete="off" spellcheck="false" aria-label="SSH destination"></label></div>
-      <label class="inp"><input id="hostDir" placeholder="Data folder on the host (optional)" autocomplete="off" spellcheck="false" aria-label="Data folder on the host"></label>
-      <div class="fbar2"><span class="ferr" id="hostErr" role="alert">${S.fleet.err ? esc(S.fleet.err) : ''}</span><button class="btn primary sm" data-act="fleet-add" disabled>Add</button></div></div></div>`;
+    <div class="ph"><span class="t">Hosts</span><button class="btn ghost icon sm" data-act="fleet-panel-close" title="Close" aria-label="Close">${ic('x')}</button></div>
+    <div class="hbody">${rows}
+      <div class="hadd"><div class="sh">Add host</div>${addHostBodyHTML()}</div></div>
+    ${macFootHTML()}</div>`;
 }
 // Draws the panel again, keeping what the add form holds.
 function renderHostsPanel() {
@@ -5109,40 +5392,54 @@ function renderHostsPanel() {
   const keep = ['hostName', 'hostTarget', 'hostDir'].map(id => [id, $('#' + id)?.value || '']), focus = document.activeElement && document.activeElement.id;
   const host = old || document.createElement('div'); host.className = 'hostsp-host';
   host.innerHTML = hostsPanelHTML(); if (old) host.querySelector('.hostsp').style.animation = 'none'; else layer.appendChild(host);
-  for (const [id, v] of keep) $('#' + id).value = v;
-  $('[data-act="fleet-add"]').disabled = !keep[0][1].trim() || !keep[1][1].trim();
+  for (const [id, v] of keep) { const el = $('#' + id); if (el) el.value = v; }
+  const addBtn = $('[data-act="fleet-add"]');
+  if (addBtn) addBtn.disabled = !keep[0][1].trim() || !keep[1][1].trim();
   if (focus && /^host/.test(focus)) $('#' + focus)?.focus();
 }
 function fleetPanel(open) {
   S.fleet.panel = open; S.fleet.confirm = null; S.fleet.err = null; S.fleet.copied = null;
   renderHostsPanel(); renderFleetSide(); syncHarness();
-  if (open) later(0, () => $('#hostName')?.focus());
+  if (open && S.fleet.addState === 'target') later(0, () => $('#hostTarget')?.focus());
 }
 // `HostRegistry.validate`, worded as `HostRegistryError` words it.
 function hostProblem(name, target, dir) {
   if (name === 'local' || name === 'localhost') return name + ' names this Mac.';
   if (!HOST_NAME_RE.test(name)) return 'A host name is lowercase letters, digits and -, starting with a letter.';
-  if (!SSH_TARGET_RE.test(target)) return 'Not an SSH destination.';
+  if (!validSshTarget(target)) return 'Not an SSH destination.';
   if (dir && !(dir.length >= 2 && dir.startsWith('/') && !dir.endsWith('/') && !/[:\u0000-\u001f\u007f]/.test(dir) && dir.slice(1).split('/').every(p => p && p !== '.' && p !== '..'))) return 'Not an absolute path.';
   if (S.fleet.hosts.some(h => h.name === name)) return name + ' is already added.';
   return null;
 }
+function fleetCheckHost() {
+  const target = ($('#hostTarget')?.value || '').trim() || 'me@gpu-box';
+  const rawName = ($('#hostName')?.value || '').trim() || target.split('@').pop().split('.')[0].toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  if (!validSshTarget(target)) { S.fleet.err = 'Not an SSH destination.'; renderHostsPanel(); return; }
+  S.fleet.addTarget = target; S.fleet.addName = rawName; S.fleet.err = null;
+  S.fleet.addState = 'checking'; renderHostsPanel(); syncHarness();
+  later(650, () => { if (S.fleet.addState === 'checking') { S.fleet.addState = 'plan-ready'; renderHostsPanel(); syncHarness(); } });
+}
+function fleetInstallHost() {
+  S.fleet.addState = 'sending'; renderHostsPanel(); syncHarness();
+  later(850, () => { if (S.fleet.addState === 'sending') { S.fleet.addState = 'live'; renderHostsPanel(); syncHarness(); } });
+}
 function fleetAdd() {
-  const name = $('#hostName').value.trim(), target = $('#hostTarget').value.trim(), dir = $('#hostDir').value.trim();
+  const name = $('#hostName')?.value.trim() || '', target = $('#hostTarget')?.value.trim() || '', dir = $('#hostDir')?.value.trim() || '';
   if (!name || !target) return;
   const p = hostProblem(name, target, dir);
   if (p) { S.fleet.err = p; renderHostsPanel(); return; }
   S.fleet.hosts.push({ name, sshTarget: target, platform: null }); S.fleet.hosts.sort((a, b) => a.name < b.name ? -1 : 1);
   S.W.hostComps[name] = new Map(); S.W.hostOrder[name] = []; S.W.hostSecrets[name] = []; S.W.hostLinks[name] = [];
-  for (const id of ['hostName', 'hostTarget', 'hostDir']) $('#' + id).value = '';
+  for (const id of ['hostName', 'hostTarget', 'hostDir']) { const el = $('#' + id); if (el) el.value = ''; }
   renderHostsPanel(); renderFleetSide();
 }
 function fleetRemove(name) {
   S.fleet.hosts = S.fleet.hosts.filter(h => h.name !== name); S.fleet.confirm = null;
+  if (S.fleet.expanded === name) S.fleet.expanded = null;
   if (S.fleet.host === name) fleetSelect('local');
   renderAll(); renderHostsPanel();
 }
-// A harness view: the Hosts panel, or a remote computer with its secrets open.
+// A harness view: the Hosts panel, a remote computer with secrets open, or SSH details.
 function fleetHarness(v) {
   if (S.sc !== 12) return;
   const f = FLEET();
@@ -5150,7 +5447,14 @@ function fleetHarness(v) {
   if (v === 'secrets') {
     if (!S.fleet.hosts.some(h => h.name === f.remote.name)) return;
     fleetPanel(false); fleetSelect(f.remote.name); openComputer(f.sshCopy.computer); ws(f.sshCopy.computer).dock = 'secrets'; ws(f.sshCopy.computer).dockReturn = null;
+    renderAll(); syncHarness(); return;
+  }
+  if (v === 'ssh') {
+    if (!S.fleet.hosts.some(h => h.name === f.remote.name)) return;
+    fleetPanel(false); fleetSelect(f.remote.name); openComputer(f.sshCopy.computer);
     renderAll(); syncHarness();
+    const anchor = $('#tb [data-act="ssh-pill"]') || $('#tb [data-act="ssh"]');
+    openMenu('ssh', anchor, { align: 'left', anchorSel: anchor === $('#tb [data-act="ssh-pill"]') ? '#tb [data-act="ssh-pill"]' : '#tb [data-act="ssh"]' });
   }
 }
 
@@ -5175,7 +5479,14 @@ function syncHarness() {
   $('#hz-ports').hidden = S.sc !== 11;
   $('#hz-fleet').hidden = S.sc !== 12;
   $$('#hz [data-fr]').forEach(b => b.setAttribute('aria-pressed', b.dataset.fr === S.fleet.reach));
-  $$('#hz [data-fp]').forEach(b => b.setAttribute('aria-pressed', b.dataset.fp === 'panel' ? S.fleet.panel : S.view === 'computer' && S.fleet.host !== 'local' && ws(S.cid).dock === 'secrets'));
+  $$('#hz [data-fp]').forEach(b => b.setAttribute('aria-pressed',
+    b.dataset.fp === 'panel' ? S.fleet.panel
+      : b.dataset.fp === 'ssh' ? !!(S.ui.menu && S.ui.menu.kind === 'ssh')
+        : S.view === 'computer' && S.fleet.host !== 'local' && ws(S.cid).dock === 'secrets'));
+  if ($('#hz-fa')) $('#hz-fa').value = S.fleet.addState;
+  if ($('#hz-fs')) $('#hz-fs').value = S.fleet.sshState;
+  if ($('#hz-fc')) $('#hz-fc').value = S.fleet.cliState;
+  if ($('#hz-fu')) $('#hz-fu').value = S.fleet.updateMode;
   $$('#hz [data-pv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.pv === 'narrow' ? winEl().classList.contains('dockn') : S.cid === (PORTS_FIX().views.find(v => v.id === b.dataset.pv) || {}).computer && !!S.ui && S.pv === b.dataset.pv));
   $$('#hz [data-xv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.xv === 'refused' ? !!(S.ext.imp && S.ext.imp.state === 'refused') : S.ext.view === b.dataset.xv));
   $$('#hz [data-edge]').forEach(b => b.setAttribute('aria-pressed', !!S.edge[b.dataset.edge]));
@@ -5293,7 +5604,7 @@ function setBreakpoints(win, w) { win.classList.toggle('nar', w < 1120); win.cla
 function initHarness() {
   $('#hz-imp').insertAdjacentHTML('beforeend', IMP_STATES.map(([v, t]) => `<button class="b" data-iv="${v}">${t}</button>`).join(''));
   document.addEventListener('input', e => {
-    if (/^host(Name|Target|Dir)$/.test(e.target.id)) { S.fleet.err = null; const er = $('#hostErr'), go = $('[data-act="fleet-add"]'); if (er) er.textContent = ''; if (go) go.disabled = !$('#hostName').value.trim() || !$('#hostTarget').value.trim(); }
+    if (/^host(Name|Target|Dir)$/.test(e.target.id)) { S.fleet.err = null; const er = $('#hostErr'), go = $('[data-act="fleet-add"]'); if (er) er.textContent = ''; if (go) go.disabled = !($('#hostName')?.value.trim()) || !($('#hostTarget')?.value.trim()); }
     if (e.target.id === 'newName' && S.imp) S.imp.newName = e.target.value;
     if (e.target.id === 'impDest') {
       const d = impState().imp; d.dest = e.target.value; d.edited = !!d.dest; if (!d.edited && d.source) d.dest = baseName(d.source);
@@ -5302,8 +5613,20 @@ function initHarness() {
     }
   });
   document.addEventListener('keydown', e => { if (e.key === 'Enter' && /^host(Name|Target|Dir)$/.test(e.target.id)) { e.preventDefault(); fleetAdd(); } });
-  $('#hz-fleet').insertAdjacentHTML('beforeend', FLEET().reachability.map(r => `<button class="b" data-fr="${r.id}">${esc(r.label)}</button>`).join('')
-    + '<button class="b" data-fp="panel">Hosts panel</button><button class="b" data-fp="secrets">Remote secrets</button>');
+  const fl = FLEET();
+  $('#hz-fleet').insertAdjacentHTML('beforeend',
+    fl.reachability.map(r => `<button class="b" data-fr="${r.id}">${esc(r.label)}</button>`).join('')
+    + '<button class="b" data-fp="panel">Hosts panel</button>'
+    + '<button class="b" data-fp="secrets">Remote secrets</button>'
+    + '<button class="b" data-fp="ssh">SSH details</button>'
+    + '<select id="hz-fa" aria-label="Add host state" title="Add host state">' + fl.addHostStates.map(s => `<option value="${s.id}">Add: ${esc(s.label)}</option>`).join('') + '</select>'
+    + '<select id="hz-fs" aria-label="Enable SSH state" title="Enable SSH state">' + fl.sshStates.map(s => `<option value="${s.id}">SSH: ${esc(s.label)}</option>`).join('') + '</select>'
+    + '<select id="hz-fc" aria-label="Install CLI state" title="Install CLI state">' + fl.cliStates.map(s => `<option value="${s.id}">CLI: ${esc(s.label)}</option>`).join('') + '</select>'
+    + '<select id="hz-fu" aria-label="Update host state" title="Update host state"><option value="none">Update: current</option><option value="stopped">Update: ready (stopped)</option><option value="running">Update: refused (running)</option><option value="done">Update: done</option></select>');
+  $('#hz-fa').addEventListener('change', e => { S.fleet.addState = e.target.value; if (!S.fleet.panel) S.fleet.panel = true; renderHostsPanel(); renderFleetSide(); syncHarness(); });
+  $('#hz-fs').addEventListener('change', e => { S.fleet.sshState = e.target.value; renderTitlebar(); renderHostsPanel(); renderMenu({ soft: true }); syncHarness(); });
+  $('#hz-fc').addEventListener('change', e => { S.fleet.cliState = e.target.value; renderHostsPanel(); renderMenu({ soft: true }); syncHarness(); });
+  $('#hz-fu').addEventListener('change', e => { S.fleet.updateMode = e.target.value; if (!S.fleet.panel) S.fleet.panel = true; S.fleet.expanded = FLEET().remote.name; renderHostsPanel(); renderFleetSide(); syncHarness(); });
   $('#hz').addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.sc) setScenario(+b.dataset.sc);
@@ -5331,12 +5654,14 @@ function initHarness() {
 function boot() {
   readTheme(); spInit(); initHarness();
   setBreakpoints(winEl(), winEl().offsetWidth);
-  const sc = +(new URLSearchParams(location.search).get('sc') || 1), th = new URLSearchParams(location.search).get('theme');
+  const q = new URLSearchParams(location.search);
+  const sc = +(q.get('sc') || 1), th = q.get('theme'), sz = q.get('size');
   if (th === 'light' || th === 'dark') { S.theme = th; document.documentElement.dataset.theme = th; readTheme(); }
+  if (sz && ['fit', '1440x900', '1280x800', '960x680'].includes(sz)) { S.size = sz; $('#hz-size').value = sz; applySize(); }
   setScenario(sc >= 1 && sc <= 12 ? sc : 1);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { SP.statKey = ''; OV.statKey = ''; if (S.view === 'computer') spDraw(); else drawOverview(); });
 }
-window.RAVINE = { S, setScenario, fireBurst, fireDeny, fireGap, escUnwind, comp, ws, REC, AP, SP, OV, openReceipt, openComputer, lineageMarks, get VL() { return VL; } };
+window.RAVINE = { S, setScenario, fleetHarness, renderHostsPanel, renderTitlebar, renderAll, fireBurst, fireDeny, fireGap, escUnwind, comp, ws, REC, AP, SP, OV, openReceipt, openComputer, lineageMarks, get VL() { return VL; } };
 boot();
 </script>
 </body>
