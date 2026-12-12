@@ -13,7 +13,7 @@ You are running inside a Linux Ravine computer, so you cannot reach the devbox h
 Start with step 0: write the five plan entries of section 2 as files, run `plan check`, and show polarzero each one for a verdict. Do not code steps 3 to 7 before their entry is taken.
 Steps 1 and 2 are fixes on taken features and can start at once: reproduce each bug in a test first (section 3).
 Draw Add Host, Enable SSH, Install CLI and the Hosts panel's Revoke in design/workbench before any Swift (guides/interface.md), and wait for polarzero's look.
-Also review section 6 (recipe follow-ups: updating the stale nixpkgs pin to nixpkgs-unstable and replacing the hardcoded [agents] list in engine/src/recipes/catalog.zig with generic pinned URL+SHA-256 fetches).
+Scope boundary: stay out of `plan/recipes/`, `engine/src/recipes/`, and `engine/src/command/recipe.zig` — those are owned by the parallel plan in `research/2026-12-11-recipes-model-a-and-tools-plan.md`.
 ```
 
 ### Running on the MacBook Pro (full Xcode + `ssh devbox` access)
@@ -24,6 +24,7 @@ Start with step 0: write the five plan entries of section 2 as files, run `plan 
 Steps 1 and 2 are fixes on taken features and can start at once: make each bug fail in a test or trace first (section 3).
 Draw Add Host, Enable SSH, Install CLI and the Hosts panel's Revoke in design/workbench before any Swift (guides/interface.md), and wait for polarzero's look.
 Every claim marked "unverified" in the file is an inference from code: measure it on the devbox host before fixing it.
+Scope boundary: stay out of `plan/recipes/`, `engine/src/recipes/`, and `engine/src/command/recipe.zig` — those are owned by the parallel plan in `research/2026-12-11-recipes-model-a-and-tools-plan.md`.
 ```
 
 ## 1. Goal and UX contract
@@ -452,26 +453,6 @@ changes is shown by driving the real app through LCU, started with
   not here.
 - `linux-server-host` holds no `built` date; entries C and D cannot be marked built before it.
 
-## 6. Recipe follow-ups (found during dogfooding)
+## 6. Related parallel plan
 
-Two recipe-engine mistakes hit immediately when setting up a Ravine dev recipe:
-
-1. **Stale hardcoded `nixpkgs` pin (`engine/src/recipes/nix.zig:32`):** `default_nixpkgs_rev` is
-   hardcoded to `b6018f87da91d19d0ab4cf979885689b469cdd41` (`release-25.11`, dated 30 June 2026 —
-   copied from the initial disk/speed benchmark). Every package polarzero needed is already on
-   `nixpkgs-unstable` HEAD (verified 11 December 2026): `zig_0_17` (`0.17.1`), `nodejs_26`,
-   `lychee` (`0.24.2`), `omp`, `codex`, `claude-code` (`unfree`), and `antigravity-cli` (`agy`,
-   `unfree`). Move the default pin to a current `nixpkgs-unstable` commit and let recipes/locks
-   update their pin (`ravine recipe update` or an explicit pin field) instead of hardcoding one
-   commit in Zig.
-2. **Hardcoded `[agents]` enum (`engine/src/recipes/catalog.zig:203-206`):** `catalog.Agent`
-   hardcodes only `claude-code` and `codex` (with hardcoded URLs and build-VM allowlisted hosts in
-   `nix.zig`), even though `engine/src/core/` is harness-agnostic. Propose a decision replacing
-   the hardcoded vendor enum with:
-   - explicit per-package unfree opt-in (`allowUnfreePredicate` restricted to packages the recipe
-     explicitly names, surfaced in preflight alongside the build hosts it fetches from), so
-     `claude-code`, `antigravity-cli`, etc. work straight from `nixpkgs-unstable` with no
-     opinionated harness list in Zig; and
-   - an optional generic pinned-binary fetch table (`url`, per-arch `sha256`, binary/archive
-     extract) for anything absent from or newer than `nixpkgs` (e.g. `agy 1.5.28` when nixpkgs is
-     at `1.5.21`), still fixed-output verified and disclosed in preflight.
+Recipe engine follow-ups (Model A reproducibility boundary, `nixpkgs-unstable` lock + `ravine recipe update`, and replacing hardcoded `[agents]` in `engine/src/recipes/catalog.zig` with generic `[tools]`) live in their own independent plan at `research/2026-12-11-recipes-model-a-and-tools-plan.md` so both plans can run in parallel without overlapping edits.
