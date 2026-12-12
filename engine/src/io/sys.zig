@@ -480,6 +480,18 @@ pub fn lockExclusive(fd: Fd) LockError!void {
     }
 }
 
+/// Takes the one exclusive lock on `fd`, waiting until any holder releases it.
+pub fn lockExclusiveWait(fd: Fd) error{LockFailed}!void {
+    while (true) {
+        const rc = c.flock(fd, c.LOCK.EX);
+        if (rc == 0) return;
+        switch (errnoOf(rc)) {
+            .INTR => continue,
+            else => return error.LockFailed,
+        }
+    }
+}
+
 /// Reads a whole file, of at most `max` bytes.
 pub fn readFileAlloc(gpa: std.mem.Allocator, path: [:0]const u8, max: usize) ReadFileError![]u8 {
     return real.readFileAlloc(gpa, path, max);

@@ -171,6 +171,8 @@ final class FakeEngine: @unchecked Sendable {
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
     /// Matcher opinions injected by tests, keyed by computer id.
     var opinionsByComputer: [UInt64: [MatcherOpinion]] = [:]
+    /// SSH info answers injected by tests, keyed by computer id.
+    var sshInfoByComputer: [UInt64: SshInfo] = [:]
     /// The extensions the engine holds, apart from where they are installed. Guarded by `cond`.
     var extensionStore = FakeExtensionStore()
     /// Every extension call of a client, in order, with what it confirmed: `install:<c>:<id>:<digest>`.
@@ -1695,7 +1697,10 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
         try engine.mutate(self) { e throws(RavineError) in try e.lifecycle(computer, .drop) }
     }
     func computersSshInfo(computer: UInt64) throws(RavineError) -> SshInfo {
-        try engine.read(self, key: "ssh:\(computer)") { _ throws(RavineError) in throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp") }
+        try engine.read(self, key: "ssh:\(computer)") { e throws(RavineError) in
+            if let info = e.sshInfoByComputer[computer] { return info }
+            throw .failed(.notSupportedInMvp, message: "not_supported_in_mvp")
+        }
     }
 
     func networkSetMode(computer: UInt64, mode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {

@@ -430,6 +430,7 @@ private struct TopBar: View {
     @State private var sshCopied = false
     @State private var sshCopyToken: UInt64 = 0
     @Environment(\.palette) private var palette
+    @Environment(\.fleet) private var fleetStore
     @Environment(\.fleetHost) private var fleetHost
 
     nonisolated static var defaultLeadingInset: CGFloat {
@@ -526,8 +527,10 @@ private struct TopBar: View {
     }
 
     private func sshCopyButton(computer: FleetComputerSummary, alias: String) -> some View {
-        // `ssh api` on this Mac, `ssh api.devbox` for a computer of host `devbox`.
-        let command = "ssh \(fleetHost.host.qualifiedName(alias))"
+        // `ssh api` on this Mac, `ssh api.devbox` for a computer of host `devbox`, or `-F` when
+        // this Mac's `~/.ssh/config` does not include the entries file yet.
+        let command = fleetStore?.sshCommandFor(host: fleetHost.host, bareAlias: alias)
+            ?? "ssh \(fleetHost.host.qualifiedName(alias))"
         let disabled = computer.state != .running
         return WidthLockedCopyButton(
             copied: sshCopied,

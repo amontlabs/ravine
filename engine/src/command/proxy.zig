@@ -52,6 +52,7 @@ pub fn run(world: *const World, data_arg: ?[]const u8, computer: parse.ProxyArgs
             .host = h.name,
             .target = h.ssh_target,
             .remote_data = h.remote_data_dir,
+            .remote_ravine = h.remote_ravine_path,
             .ssh_path = world.client.ssh_path,
             .connect_timeout_s = world.client.ssh_connect_timeout_s,
         };

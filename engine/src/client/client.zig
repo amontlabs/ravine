@@ -97,6 +97,8 @@ pub const Target = union(enum) {
         target: []const u8,
         /// The engine's data directory there (`io.hosts.validRemoteData`); null for the default one.
         remote_data: ?[]const u8 = null,
+        /// The `ravine` binary's absolute path there (`io.hosts.validRemoteData`); null runs bare `ravine`.
+        remote_ravine: ?[]const u8 = null,
     };
 };
 
@@ -109,6 +111,9 @@ const Route = union(enum) {
         data: [host_words.remote_data_max]u8,
         /// 0 for the default data directory of the other machine.
         data_len: usize,
+        ravine: [host_words.remote_data_max]u8,
+        /// 0 for bare `ravine` on PATH.
+        ravine_len: usize,
     },
 
     /// Holds `target`. A target or a data directory that ssh or the other machine's shell would
@@ -121,12 +126,17 @@ const Route = union(enum) {
             },
             .ssh => |s| {
                 if (!host_words.validSshTarget(s.target)) return error.EngineUnreachable;
-                self.* = .{ .ssh = .{ .target = undefined, .target_len = s.target.len, .data = undefined, .data_len = 0 } };
+                self.* = .{ .ssh = .{ .target = undefined, .target_len = s.target.len, .data = undefined, .data_len = 0, .ravine = undefined, .ravine_len = 0 } };
                 @memcpy(self.ssh.target[0..s.target.len], s.target);
                 if (s.remote_data) |d| {
                     if (!host_words.validRemoteData(d)) return error.EngineUnreachable;
                     @memcpy(self.ssh.data[0..d.len], d);
                     self.ssh.data_len = d.len;
+                }
+                if (s.remote_ravine) |p| {
+                    if (!host_words.validRemoteData(p)) return error.EngineUnreachable;
+                    @memcpy(self.ssh.ravine[0..p.len], p);
+                    self.ssh.ravine_len = p.len;
                 }
             },
         }
@@ -197,8 +207,8 @@ const Conn = struct {
     }
 
     /// The words `ravine engine relay` is run with on the other machine.
-    fn relayCommand(buf: *[5][]const u8, data: []const u8) []const []const u8 {
-        buf[0..3].* = .{ "ravine", "engine", "relay" };
+    fn relayCommand(buf: *[5][]const u8, ravine: []const u8, data: []const u8) []const []const u8 {
+        buf[0..3].* = .{ if (ravine.len == 0) "ravine" else ravine, "engine", "relay" };
         if (data.len == 0) return buf[0..3];
         buf[3] = "--data";
         buf[4] = data;
@@ -218,7 +228,7 @@ const Conn = struct {
             },
             .ssh => |*s| blk: {
                 var words: [5][]const u8 = undefined;
-                const started = remote.spawn(opts.ssh_path, s.target[0..s.target_len], relayCommand(&words, s.data[0..s.data_len]), opts.ssh_connect_timeout_s) catch |err| switch (err) {
+                const started = remote.spawn(opts.ssh_path, s.target[0..s.target_len], relayCommand(&words, s.ravine[0..s.ravine_len], s.data[0..s.data_len]), opts.ssh_connect_timeout_s) catch |err| switch (err) {
                     error.BadWord, error.SpawnFailed => return error.EngineUnreachable,
                 };
                 session = started.pid;
@@ -2996,13 +3006,24 @@ test "a target or a data directory ssh or a shell would read as more than a word
         .{ .target = "devbox", .remote_data = "/srv/ravine; id" },
         .{ .target = "devbox", .remote_data = "$(id)" },
         .{ .target = "devbox", .remote_data = "--help" },
+        .{ .target = "devbox", .remote_ravine = "/bin/ravine; id" },
+        .{ .target = "devbox", .remote_ravine = "relative/ravine" },
     };
     for (hostile) |t| {
-        try testing.expectError(error.EngineUnreachable, Client.connectSsh(testing.allocator, t.target, t.remote_data, opts));
+        try testing.expectError(error.EngineUnreachable, Client.openAt(testing.allocator, .{ .ssh = t }, opts));
         try testing.expectError(error.EngineUnreachable, ReadClient.openAt(testing.allocator, .{ .ssh = t }, opts));
         try testing.expectError(error.EngineUnreachable, Follower.createAt(testing.allocator, .{ .ssh = t }, opts));
     }
     try testing.expectError(error.NotFound, sys.stat(ran));
+    // A valid remote_ravine_path is passed to ssh as the first word of the remote command.
+    var cmd_buf: [5][]const u8 = undefined;
+    const words = Conn.relayCommand(&cmd_buf, "/home/u/.local/bin/ravine", "/srv/ravine");
+    try testing.expectEqual(@as(usize, 5), words.len);
+    try testing.expectEqualStrings("/home/u/.local/bin/ravine", words[0]);
+    try testing.expectEqualStrings("engine", words[1]);
+    try testing.expectEqualStrings("relay", words[2]);
+    try testing.expectEqualStrings("--data", words[3]);
+    try testing.expectEqualStrings("/srv/ravine", words[4]);
     // The stand-in itself runs when the words are ones a session takes: the test tells the two apart.
     try testing.expectError(error.EngineUnreachable, Client.connectSsh(testing.allocator, "devbox", "/srv/ravine", opts));
     _ = try sys.stat(ran);

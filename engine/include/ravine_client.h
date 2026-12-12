@@ -315,6 +315,9 @@ RavineStatus ravine_client_open(RavineStr data_dir, RavineClient *out);
  * is RAVINE_INVALID_ARGUMENT, and nothing is run. A machine that does not answer, or has no
  * engine, is engine_unreachable. The handle is used and closed as any other. */
 RavineStatus ravine_client_open_ssh(RavineStr ssh_target, RavineStr remote_data_dir, RavineClient *out);
+/* Like ravine_client_open_ssh, with an optional absolute path to the `ravine` binary on the host
+ * ({ NULL, 0 } runs bare `ravine` on PATH). */
+RavineStatus ravine_client_open_ssh_at(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr remote_ravine_path, RavineClient *out);
 RavineStatus ravine_client_close(RavineClient client);
 
 /* engine */
@@ -548,6 +551,31 @@ RavineStatus ravine_extensions_install(RavineClient client, uint64_t computer, R
 RavineStatus ravine_extensions_enable(RavineClient client, uint64_t computer, RavineStr id, RavineStr shown_digest, RavineAccepted *out);
 RavineStatus ravine_extensions_disable(RavineClient client, uint64_t computer, RavineStr id, RavineAccepted *out);
 RavineStatus ravine_extensions_remove(RavineClient client, RavineStr id, RavineAccepted *out);
+
+/* ssh include state. Reads the user's SSH config file on this machine (or $HOME/.ssh/config when
+ * user_ssh_config is empty) with no engine, no handle and no ravine_client_init. Checks where
+ * Include "<data_dir>/ssh/config" and Include "<data_dir>/ssh/remote.conf" stand. On RAVINE_OK,
+ * out_json holds {"v":9,"local":"first"|"misplaced"|"absent","remote":"first"|"misplaced"|"absent",
+ * "error":null|"<reason>","local_config_path":"...","remote_config_path":"..."}. A safety or read
+ * refusal (such as not_regular on a symlink, not_yours, writable_by_others, too_large) is reported
+ * inside out_json under "error" with both states "absent". */
+RavineStatus ravine_ssh_include_state(RavineStr data_dir, RavineStr user_ssh_config, RavineBuf *out_json);
+
+/* host ssh sync & cleanup & platform probe. Need no engine, no handle and no ravine_client_init.
+ * ravine_host_sync_ssh shares the exact implementation of `ravine host sync-ssh <host>`: it ensures
+ * this machine's SSH identity, sends its public key to the host, reads `ssh-entries`, stores pinned
+ * host keys and rewrites `{data_dir}/ssh/remote.conf` using `ravine_path` for ProxyCommand.
+ * user_ssh_config may be empty to check $HOME/.ssh/config. On RAVINE_OK, out_json holds
+ * {"v":9,"ok":bool,"computers":N,"pinned":N,"entries":N,"error":null|"<tag>","message":null|"..."}.
+ * AliasCollision and UserConfigUnsafe are reported with ok=false and never swallowed. */
+RavineStatus ravine_host_sync_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
+/* Removes kept SSH entries for host_name and rewrites `{data_dir}/ssh/remote.conf` for the remaining
+ * hosts in hosts.json. On RAVINE_OK, out_json holds {"v":9,"ok":bool,"entries":N,"error":null|"<tag>",
+ * "message":null|"..."}. */
+RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
+/* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
+ * returns {"v":9,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
+RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, RavineBuf *out_json);
 
 #ifdef __cplusplus
 }

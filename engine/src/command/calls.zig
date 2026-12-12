@@ -144,7 +144,7 @@ pub fn loadHosts(gpa: std.mem.Allocator, data: []const u8) error{OutOfMemory}!un
 
 /// Where the engine of the registered host `h` is.
 pub fn targetOf(h: *const fleet.Host) client_mod.Target {
-    return .{ .ssh = .{ .target = h.ssh_target, .remote_data = h.remote_data_dir } };
+    return .{ .ssh = .{ .target = h.ssh_target, .remote_data = h.remote_data_dir, .remote_ravine = h.remote_ravine_path } };
 }
 
 /// Carries out the action `parsed` asks for: on the engine whose data is at `data`, when `host`

@@ -36,6 +36,7 @@ pub const Reach = struct {
 /// The helpers of the computers of one data directory.
 pub const Helpers = struct {
     data_dir: []const u8,
+    timeout_ms: i32 = answer_ms,
 
     pub fn reach(self: *const Helpers) Reach {
         return .{ .ctx = self, .connect_fn = connect };
@@ -54,7 +55,7 @@ pub const Helpers = struct {
         socket.sendAll(sock, request) catch |err| switch (err) {
             error.SendFailed => return error.Unreachable,
         };
-        const ready = socket.pollReadable(sock, answer_ms) catch |err| switch (err) {
+        const ready = socket.pollReadable(sock, self.timeout_ms) catch |err| switch (err) {
             error.PollFailed, error.InvalidTimeout => return error.Unreachable,
         };
         if (!ready) return error.Unreachable;

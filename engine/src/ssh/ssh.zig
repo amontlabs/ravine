@@ -18,6 +18,7 @@ pub const hostkey = @import("hostkey.zig");
 pub const keygen = @import("keygen.zig");
 pub const clients = @import("clients.zig");
 pub const fleet = @import("fleet.zig");
+pub const sync = @import("sync.zig");
 
 const std = @import("std");
 const sys = @import("io").sys;
@@ -143,4 +144,5 @@ test {
     _ = keygen;
     _ = clients;
     _ = fleet;
+    _ = sync;
 }

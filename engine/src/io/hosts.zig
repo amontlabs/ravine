@@ -13,6 +13,9 @@ const sys = @import("sys.zig");
 
 /// The file of the list, in the data directory.
 pub const file_name = "hosts.json";
+/// The lock file beside `hosts.json`, held exclusively around load-modify-save by both `ravine`
+/// and the Mac app so concurrent writers never overwrite one another's changes.
+pub const lock_file_name = ".hosts.json.lock";
 /// The name this machine has in a list of hosts. No host is registered under it.
 pub const local_name = "local";
 
@@ -93,6 +96,8 @@ pub const Host = struct {
     ssh_target: []const u8,
     /// The engine's data directory on the host; null for the default one there.
     remote_data_dir: ?[]const u8 = null,
+    /// The `ravine` program's absolute path on the host; null runs bare `ravine` on PATH.
+    remote_ravine_path: ?[]const u8 = null,
     added_at_ns: i64,
     /// When the host's engine last answered; null when it never did.
     last_seen_ns: ?i64 = null,
@@ -103,6 +108,7 @@ pub const Host = struct {
     pub fn valid(h: *const Host) bool {
         if (!validName(h.name) or !validSshTarget(h.ssh_target)) return false;
         if (h.remote_data_dir) |d| if (!validRemoteData(d)) return false;
+        if (h.remote_ravine_path) |p| if (!validRemoteData(p)) return false;
         if (h.arch) |a| if (!validMeta(a)) return false;
         if (h.os) |o| if (!validMeta(o)) return false;
         return true;
@@ -139,6 +145,33 @@ pub const AddError = error{ Invalid, Duplicate, Full, OutOfMemory };
 
 pub const SaveError = error{ WriteFailed, NameTooLong, OutOfMemory };
 
+/// Exclusive advisory lock on `{data}/.hosts.json.lock`, serializing read-modify-write across
+/// `ravine` and the Mac app. Released on `release` (or when the process ends).
+pub const Lock = struct {
+    fd: sys.Fd,
+
+    pub fn acquire(data: []const u8) error{ WriteFailed, NameTooLong }!Lock {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try sys.pathZ(&dir_buf, "{s}", .{std.mem.trimEnd(u8, data, "/")});
+        try sys.mkdirPrivate(dir);
+        var lock_buf: sys.PathBuf = undefined;
+        const lock_path = try sys.pathZ(&lock_buf, "{s}/{s}", .{ dir, lock_file_name });
+        const fd = sys.open(lock_path, .read_write_create) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        errdefer sys.close(fd);
+        sys.lockExclusiveWait(fd) catch |err| switch (err) {
+            error.LockFailed => return error.WriteFailed,
+        };
+        return .{ .fd = fd };
+    }
+
+    pub fn release(self: Lock) void {
+        sys.close(self.fd);
+    }
+};
+
 /// The file as it is written.
 const File = struct {
     v: u32,
@@ -172,23 +205,84 @@ pub const Registry = struct {
             error.TooLarge => return error.Damaged,
             error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.ReadFailed => return error.ReadFailed,
         };
-        const file = std.json.parseFromSliceLeaky(File, a, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        // Parsed through `std.json.Value` rather than generic struct deserialization so
+        // `libravine_client.a` does not pull in `f128` compiler-rt symbols from `sliceToInt`.
+        const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.Damaged,
             error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return error.Damaged,
             error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return error.Damaged,
         };
-        if (file.v != form or file.hosts.len > hosts_max) return error.Damaged;
-        for (file.hosts, 0..) |*h, i| {
+        const obj = switch (root) {
+            .object => |o| o,
+            .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
+        };
+        const version = try reqInt(obj, "v");
+        if (version != form) return error.Damaged;
+        const list_val = obj.get("hosts") orelse return error.Damaged;
+        const items = switch (list_val) {
+            .array => |arr| arr.items,
+            .null, .bool, .integer, .float, .number_string, .string, .object => return error.Damaged,
+        };
+        if (items.len > hosts_max) return error.Damaged;
+        for (items) |item| {
+            const h_obj = switch (item) {
+                .object => |o| o,
+                .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
+            };
+            const h: Host = .{
+                .name = try reqStr(h_obj, "name"),
+                .ssh_target = try reqStr(h_obj, "ssh_target"),
+                .remote_data_dir = try optStr(h_obj, "remote_data_dir"),
+                .remote_ravine_path = try optStr(h_obj, "remote_ravine_path"),
+                .added_at_ns = try reqInt(h_obj, "added_at_ns"),
+                .last_seen_ns = try optInt(h_obj, "last_seen_ns"),
+                .arch = try optStr(h_obj, "arch"),
+                .os = try optStr(h_obj, "os"),
+            };
             // A host the file names twice, or by a word ssh would read as more than a host, is
             // none this list holds: nothing of the file is used.
             if (!h.valid()) return error.Damaged;
-            for (file.hosts[0..i]) |*earlier| {
+            for (self.hosts.items) |*earlier| {
                 if (std.mem.eql(u8, earlier.name, h.name)) return error.Damaged;
             }
+            try self.hosts.append(a, h);
         }
-        try self.hosts.appendSlice(a, file.hosts);
         return self;
+    }
+
+    fn reqStr(obj: std.json.ObjectMap, key: []const u8) error{Damaged}![]const u8 {
+        const val = obj.get(key) orelse return error.Damaged;
+        return switch (val) {
+            .string => |s| s,
+            .null, .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
+        };
+    }
+
+    fn optStr(obj: std.json.ObjectMap, key: []const u8) error{Damaged}!?[]const u8 {
+        const val = obj.get(key) orelse return null;
+        return switch (val) {
+            .null => null,
+            .string => |s| s,
+            .bool, .integer, .float, .number_string, .array, .object => error.Damaged,
+        };
+    }
+
+    fn reqInt(obj: std.json.ObjectMap, key: []const u8) error{Damaged}!i64 {
+        const val = obj.get(key) orelse return error.Damaged;
+        return switch (val) {
+            .integer => |n| n,
+            .null, .bool, .float, .number_string, .string, .array, .object => error.Damaged,
+        };
+    }
+
+    fn optInt(obj: std.json.ObjectMap, key: []const u8) error{Damaged}!?i64 {
+        const val = obj.get(key) orelse return null;
+        return switch (val) {
+            .null => null,
+            .integer => |n| n,
+            .bool, .float, .number_string, .string, .array, .object => error.Damaged,
+        };
     }
 
     pub fn find(self: *const Registry, name: []const u8) ?*Host {
@@ -208,6 +302,7 @@ pub const Registry = struct {
         copy.name = try a.dupe(u8, host.name);
         copy.ssh_target = try a.dupe(u8, host.ssh_target);
         if (host.remote_data_dir) |d| copy.remote_data_dir = try a.dupe(u8, d);
+        if (host.remote_ravine_path) |p| copy.remote_ravine_path = try a.dupe(u8, p);
         if (host.arch) |t| copy.arch = try a.dupe(u8, t);
         if (host.os) |t| copy.os = try a.dupe(u8, t);
         try self.hosts.append(a, copy);
@@ -428,8 +523,62 @@ test "a file that is no list, or names a host ssh would misread, is refused whol
         try testing.expectEqualStrings(text, kept);
     }
     // A field this version does not know is passed over: a later version's file still reads.
-    try sys.writeFileAtomic(dir, file_name, "{\"v\":1,\"later\":true,\"hosts\":[{\"name\":\"devbox\",\"ssh_target\":\"h\",\"added_at_ns\":1,\"color\":\"red\"}]}");
+    try sys.writeFileAtomic(dir, file_name, "{\"v\":1,\"later\":true,\"hosts\":[{\"name\":\"devbox\",\"ssh_target\":\"h\",\"remote_ravine_path\":\"/home/u/.local/bin/ravine\",\"added_at_ns\":1,\"color\":\"red\"}]}");
     var reg = try Registry.load(testing.allocator, dir);
     defer reg.deinit();
     try testing.expectEqualStrings("h", reg.find("devbox").?.ssh_target);
+    try testing.expectEqualStrings("/home/u/.local/bin/ravine", reg.find("devbox").?.remote_ravine_path.?);
+    // A hostile remote_ravine_path is refused whole like remote_data_dir.
+    try sys.writeFileAtomic(dir, file_name, "{\"v\":1,\"hosts\":[{\"name\":\"devbox\",\"ssh_target\":\"h\",\"remote_ravine_path\":\"/a;id\",\"added_at_ns\":1}]}");
+    try testing.expectError(error.Damaged, Registry.load(testing.allocator, dir));
+}
+
+test "the lock serializes concurrent load-modify-save writers so no added host is lost" {
+    var buf: sys.PathBuf = undefined;
+    const dir = try testDir(&buf);
+    defer removeDir(dir);
+    const Worker = struct {
+        data: []const u8,
+        prefix: []const u8,
+        failed: bool = false,
+
+        fn run(self: *@This()) void {
+            var name_buf: [16]u8 = undefined;
+            for (0..8) |i| {
+                const name = std.fmt.bufPrint(&name_buf, "{s}-{d}", .{ self.prefix, i }) catch {
+                    self.failed = true;
+                    return;
+                };
+                const lock = Lock.acquire(self.data) catch {
+                    self.failed = true;
+                    return;
+                };
+                defer lock.release();
+                var reg = Registry.load(testing.allocator, self.data) catch {
+                    self.failed = true;
+                    return;
+                };
+                defer reg.deinit();
+                reg.add(.{ .name = name, .ssh_target = "h", .added_at_ns = @intCast(i + 1) }) catch {
+                    self.failed = true;
+                    return;
+                };
+                reg.save(testing.allocator, self.data) catch {
+                    self.failed = true;
+                    return;
+                };
+            }
+        }
+    };
+    var a: Worker = .{ .data = dir, .prefix = "alpha" };
+    var b: Worker = .{ .data = dir, .prefix = "beta" };
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{&a});
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{&b});
+    t1.join();
+    t2.join();
+    try testing.expect(!a.failed);
+    try testing.expect(!b.failed);
+    var final = try Registry.load(testing.allocator, dir);
+    defer final.deinit();
+    try testing.expectEqual(@as(usize, 16), final.hosts.items.len);
 }

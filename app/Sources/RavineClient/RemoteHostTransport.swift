@@ -8,24 +8,35 @@ public struct SSHEndpoint: Hashable, Sendable {
     public let sshTarget: String
     /// An absolute path on the remote host; nil reads the remote engine's own default.
     public let remoteDataDir: String?
+    /// An absolute path to the `ravine` binary on the remote host; nil runs bare `ravine`.
+    public let remoteRavinePath: String?
 
-    public init(sshTarget: String, remoteDataDir: String? = nil) {
+    public init(sshTarget: String, remoteDataDir: String? = nil, remoteRavinePath: String? = nil) {
         self.sshTarget = sshTarget
         self.remoteDataDir = remoteDataDir
+        self.remoteRavinePath = remoteRavinePath
     }
 
     /// Longest destination taken, in bytes.
     public static let targetMax = 255
 
-    /// A destination `ssh` cannot read as an option or as more than one word: 1 to 255 bytes of
-    /// ASCII letters, digits, `.`, `_`, `-`, `@` and `:` (an IPv6 literal), not starting with `-`.
+    /// What `ssh` is given to reach a host (`engine/src/io/hosts.zig` `validSshTarget`): `host` or
+    /// `user@host`, 1 to 255 bytes total, each part non-empty, not starting with `-` or `.`, and
+    /// holding only ASCII letters, digits, `.`, `_` and `-` (no `:`, space, quote or wildcard).
     public static func validTarget(_ s: String) -> Bool {
         let bytes = Array(s.utf8)
-        guard !bytes.isEmpty, bytes.count <= targetMax, bytes[0] != UInt8(ascii: "-") else { return false }
-        return bytes.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
-                || b == UInt8(ascii: ".") || b == UInt8(ascii: "_") || b == UInt8(ascii: "-")
-                || b == UInt8(ascii: "@") || b == UInt8(ascii: ":")
+        guard !bytes.isEmpty, bytes.count <= targetMax else { return false }
+        let at = UInt8(ascii: "@")
+        let dash = UInt8(ascii: "-")
+        let dot = UInt8(ascii: ".")
+        let parts = bytes.split(separator: at, omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return false }
+        return parts.allSatisfy { part in
+            guard let first = part.first, first != dash, first != dot else { return false }
+            return part.allSatisfy { b in
+                (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+                    || b == dot || b == UInt8(ascii: "_") || b == dash
+            }
         }
     }
 
@@ -62,7 +73,10 @@ public protocol RemoteHostTransport: AnyObject, Sendable {
 public enum RavineSSHNative {
     public typealias Open = @Sendable (SSHEndpoint) throws(RavineError) -> any RavineClientProtocol
     public static let open: Open? = { (endpoint: SSHEndpoint) throws(RavineError) -> any RavineClientProtocol in
-        LiveRavineClient(handle: try RavineClientHandle.openSSH(sshTarget: endpoint.sshTarget, remoteDataDir: endpoint.remoteDataDir))
+        LiveRavineClient(handle: try RavineClientHandle.openSSH(
+            sshTarget: endpoint.sshTarget,
+            remoteDataDir: endpoint.remoteDataDir,
+            remoteRavinePath: endpoint.remoteRavinePath))
     }
 }
 
@@ -133,6 +147,7 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     private var probed: (platform: RemotePlatform, dataDir: String)?
+    private var probedArch: String?
     private var stopped = false
 
     public init(
@@ -150,6 +165,10 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
         lock.withLock { probed?.platform }
     }
 
+    public var remoteArch: String? {
+        lock.withLock { probedArch }
+    }
+
     var localSocket: String { (relayDirectory as NSString).appendingPathComponent("run/engine.sock") }
 
     public func open() throws(RavineError) -> any RavineClientProtocol {
@@ -159,7 +178,22 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
         if let dir = endpoint.remoteDataDir, !SSHEndpoint.validRemoteDataDir(dir) {
             throw .failed(.invalidArgument, message: "remote data dir")
         }
-        if let native { return try native(endpoint) }
+        if let path = endpoint.remoteRavinePath, !SSHEndpoint.validRemoteDataDir(path) {
+            throw .failed(.invalidArgument, message: "remote ravine path")
+        }
+        if let native {
+            let client = try native(endpoint)
+            if lock.withLock({ probed == nil }) {
+                if let answer = try? probeHostPlatform(sshTarget: endpoint.sshTarget, sshPath: sshPath),
+                   let platform = answer.platform {
+                    lock.withLock {
+                        probed = (platform, endpoint.remoteDataDir ?? "")
+                        probedArch = answer.arch
+                    }
+                }
+            }
+            return client
+        }
         guard localSocket.utf8.count <= SSHRelayCommand.socketPathMax else {
             throw .failed(.invalidArgument, message: "relay socket path too long")
         }

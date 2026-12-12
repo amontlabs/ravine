@@ -276,6 +276,8 @@ pub const RemoteHop = struct {
     target: []const u8,
     /// The engine's data directory there; null for the default one.
     remote_data: ?[]const u8 = null,
+    /// The `ravine` binary's absolute path there; null runs bare `ravine` on PATH.
+    remote_ravine: ?[]const u8 = null,
     ssh_path: [:0]const u8 = remote.ssh_default,
     connect_timeout_s: u16 = 10,
     /// The session, while one runs.
@@ -287,11 +289,12 @@ pub const RemoteHop = struct {
     /// Starts the session, and returns this end of it.
     fn open(self: *RemoteHop, computer: u64) remote.SpawnError!Fd {
         self.asked = true;
+        if (self.remote_ravine) |p| if (!io.hosts.validRemoteData(p)) return error.BadWord;
         var id_buf: [24]u8 = undefined;
         const id = std.fmt.bufPrint(&id_buf, "{d}", .{computer}) catch |err| switch (err) {
             error.NoSpaceLeft => return error.BadWord,
         };
-        var words: [5][]const u8 = .{ "ravine", "proxy-vm", id, "--data", "" };
+        var words: [5][]const u8 = .{ self.remote_ravine orelse "ravine", "proxy-vm", id, "--data", "" };
         const command: []const []const u8 = if (self.remote_data) |d| blk: {
             words[4] = d;
             break :blk &words;
@@ -807,6 +810,22 @@ test "a connection to a computer of another host is checked against that host's 
         const ran = (try setup.ranWith()) orelse return error.TestUnexpectedResult;
         defer testing.allocator.free(ran);
         try testing.expectEqualStrings("me@devbox.example ravine proxy-vm 7 --data /srv/ravine\n", ran);
+        for ([_]Fd{ in[0], out[0], out[1] }) |fd| sys.close(fd);
+    }
+    // A host registered with an absolute ravine path runs it instead of bare ravine.
+    {
+        var storage: [32][]const u8 = undefined;
+        const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+        var hop = setup.hop();
+        hop.remote_data = "/srv/ravine";
+        hop.remote_ravine = "/home/u/.local/bin/ravine";
+        const in = try pipeFds();
+        const out = try pipeFds();
+        sys.close(in[1]);
+        try testing.expect(serveRemote(testing.allocator, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) == null);
+        const ran = (try setup.ranWith()) orelse return error.TestUnexpectedResult;
+        defer testing.allocator.free(ran);
+        try testing.expectEqualStrings("me@devbox.example /home/u/.local/bin/ravine proxy-vm 7 --data /srv/ravine\n", ran);
         for ([_]Fd{ in[0], out[0], out[1] }) |fd| sys.close(fd);
     }
     // A target ssh would read as an option starts nothing.

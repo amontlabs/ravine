@@ -17,6 +17,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
+const ssh = @import("ssh");
 const client_mod = @import("client");
 const calls = @import("calls.zig");
 const host_ssh = @import("host_ssh.zig");
@@ -27,6 +28,7 @@ const api = engine.api;
 const sys = io.sys;
 const hosts = io.hosts;
 const remote = io.remote;
+const ssh_sync = ssh.sync;
 const default_data = io.default_data;
 const Exit = table.Exit;
 const World = calls.World;
@@ -46,7 +48,7 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
     const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
         error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
     }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
-    switch (args) {
+    const needs_lock = switch (args) {
         // Run on a host, which need hold no list of hosts of its own.
         .authorize_key => {
             const code = host_ssh.authorizeKey(world, data) catch |err| switch (err) {
@@ -57,8 +59,13 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
             };
             return code;
         },
-        .add, .list, .remove, .status, .sync_ssh => {},
-    }
+        .add, .remove => true,
+        .list, .status, .sync_ssh => false,
+    };
+    const lock: ?hosts.Lock = if (needs_lock) hosts.Lock.acquire(data) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
+    } else null;
+    defer if (lock) |l| l.release();
     var registry = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
         error.OutOfMemory => return fail(world, "out of memory.", .failed),
         error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
@@ -168,54 +175,10 @@ fn list(world: *const World, registry: *const hosts.Registry) Writer.Error!u8 {
     return 0;
 }
 
-/// What a host says it is: the first two words of `uname -sm`, in lowercase.
-const Uname = struct {
-    os_buf: [hosts.meta_max]u8 = undefined,
-    os_len: usize = 0,
-    arch_buf: [hosts.meta_max]u8 = undefined,
-    arch_len: usize = 0,
-
-    fn os(self: *const Uname) ?[]const u8 {
-        return if (self.os_len == 0) null else self.os_buf[0..self.os_len];
-    }
-
-    fn arch(self: *const Uname) ?[]const u8 {
-        return if (self.arch_len == 0) null else self.arch_buf[0..self.arch_len];
-    }
-
-    /// Keeps `word` in lowercase; a word longer than the list keeps is not kept.
-    fn keep(buf: *[hosts.meta_max]u8, word: []const u8) usize {
-        if (word.len > buf.len) return 0;
-        for (word, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
-        return word.len;
-    }
-};
-
 /// Runs `uname -sm` on the host over ssh. Null when ssh reaches no host, or is refused by it.
-fn probeSsh(world: *const World, h: *const hosts.Host) ?Uname {
+fn probeSsh(world: *const World, h: *const hosts.Host) ?ssh_sync.Uname {
     const opts = calls.optionsFor(world, true);
-    const session = remote.spawn(opts.ssh_path, h.ssh_target, &.{ "uname", "-sm" }, opts.ssh_connect_timeout_s) catch |err| switch (err) {
-        error.BadWord, error.SpawnFailed => return null,
-    };
-    var said: [128]u8 = undefined;
-    var filled: usize = 0;
-    while (filled < said.len) {
-        const got = sys.readSome(session.fd, said[filled..]) catch |err| switch (err) {
-            error.ReadFailed => break,
-        };
-        if (got == 0) break;
-        filled += got;
-    }
-    sys.close(session.fd);
-    switch (remote.wait(session.pid)) {
-        .exited => |code| if (code != 0) return null,
-        .signalled, .gone => return null,
-    }
-    var out: Uname = .{};
-    var words = std.mem.tokenizeAny(u8, said[0..filled], " \t\r\n");
-    if (words.next()) |first| out.os_len = Uname.keep(&out.os_buf, first);
-    if (words.next()) |second| out.arch_len = Uname.keep(&out.arch_buf, second);
-    return out;
+    return ssh_sync.probePlatform(.{ .ssh_path = opts.ssh_path, .connect_timeout_s = opts.ssh_connect_timeout_s }, h.ssh_target);
 }
 
 /// What the engine of a host answered.
@@ -256,8 +219,14 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
         try w.writeAll("No host is registered: every computer is this machine's.\n");
         return 0;
     }
+    const SeenUpdate = struct {
+        name: []const u8,
+        now_ns: i64,
+        uname: ssh_sync.Uname,
+    };
+    var updates: [hosts.hosts_max]SeenUpdate = undefined;
+    var update_len: usize = 0;
     var down: usize = 0;
-    var seen_any = false;
     for (registry.hosts.items) |*h| {
         if (only) |name| {
             if (!std.mem.eql(u8, h.name, name)) continue;
@@ -274,8 +243,10 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
                 const now = sys.tryWallNs() catch |err| switch (err) {
                     error.ClockFailed => continue,
                 };
-                try registry.seen(h.name, now, uname.os(), uname.arch());
-                seen_any = true;
+                if (update_len < updates.len) {
+                    updates[update_len] = .{ .name = h.name, .now_ns = now, .uname = uname };
+                    update_len += 1;
+                }
             },
             .failed => |err| {
                 down += 1;
@@ -293,10 +264,22 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
         }
     }
     try w.flush();
-    // What the hosts said is kept, to show while one does not answer. A list that cannot be
-    // written leaves what was just printed true.
-    if (seen_any) {
-        if (save(world, data, registry)) |code| return code;
+    // What the hosts said is kept under the hosts lock by reloading and merging, so a concurrent
+    // add or remove during the SSH probes is never overwritten.
+    if (update_len > 0) {
+        const lock = hosts.Lock.acquire(data) catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
+        };
+        defer lock.release();
+        var fresh = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged, error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+        };
+        defer fresh.deinit();
+        for (updates[0..update_len]) |*u| {
+            try fresh.seen(u.name, u.now_ns, u.uname.os(), u.uname.arch());
+        }
+        if (save(world, data, &fresh)) |code| return code;
     }
     return if (down == 0) 0 else @backingInt(Exit.engine_unreachable);
 }

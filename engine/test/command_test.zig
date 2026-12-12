@@ -1385,6 +1385,84 @@ test "ssh-entries lists each computer ssh reaches with the user in it and its pi
     }
 }
 
+test "ssh-entries pins the host key of a running computer whose helper answers" {
+    const key = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    var tmp = try support.TmpDir.make("cmd-entries-pin");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    var driver = mock.driver();
+    driver.ssh_info_fn = SshReach.info;
+    driver.ssh_alias_fn = SshReach.alias;
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    const d = tmp.path();
+
+    // Set up and start `api` (id 1); leave `stopped-box` (id 2) stopped. Neither has known_hosts yet.
+    for ([_][]const u8{ "api", "stopped-box" }) |name| {
+        const made = try runIn(d, &.{ "computers", "setup", name, "open" }, .{});
+        defer made.deinit();
+        try made.expectCode(0);
+    }
+    try support.waitIdle(d);
+    {
+        const started = try runIn(d, &.{ "computers", "start", "api" }, .{});
+        defer started.deinit();
+        try started.expectCode(0);
+    }
+    try support.waitIdle(d);
+
+    // Fake helper on h/0000000000000001.sock: on `{"connect":{"port":22}}`, writes known_hosts
+    // (as managed.zig:1066 does) and answers so the caller proceeds to read the pinned key.
+    var dir_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&dir_buf, "{s}/h", .{d}));
+    var sock_buf: [io.socket.path_len_max + 1]u8 = undefined;
+    const sock_path = try io.socket.helperSocketPath(&sock_buf, d, 1);
+    const listen_fd = try io.socket.listen(sock_path);
+    const PinHelper = struct {
+        listen_fd: sys.Fd,
+        data_dir: []const u8,
+        pinned_key: []const u8,
+        got_connect: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const ready = io.socket.pollReadable(self.listen_fd, 2_000) catch return;
+            if (!ready) return;
+            const conn = (io.socket.acceptNext(self.listen_fd) catch return) orelse return;
+            defer sys.close(conn);
+            var req: [64]u8 = undefined;
+            const n = sys.readSome(conn, &req) catch return;
+            if (std.mem.eql(u8, req[0..n], "{\"connect\":{\"port\":22}}\n")) {
+                self.got_connect.store(true, .release);
+                var pbuf: sys.PathBuf = undefined;
+                for ([_][]const u8{ "computers", "computers/c-0000000000000001", "computers/c-0000000000000001/ssh" }) |sub| {
+                    sys.mkdirPrivate(sys.pathZ(&pbuf, "{s}/{s}", .{ self.data_dir, sub }) catch return) catch return;
+                }
+                const ssh_dir = sys.pathZ(&pbuf, "{s}/computers/c-0000000000000001/ssh", .{self.data_dir}) catch return;
+                var line_buf: [256]u8 = undefined;
+                const line = std.fmt.bufPrint(&line_buf, "ravine-1 ssh-ed25519 {s}\n", .{self.pinned_key}) catch return;
+                sys.writeFileAtomic(ssh_dir, "known_hosts", line) catch return;
+            }
+            sys.writeAll(conn, "x") catch {};
+        }
+    };
+    var helper: PinHelper = .{ .listen_fd = listen_fd, .data_dir = d, .pinned_key = key };
+    const thread = try std.Thread.spawn(.{}, PinHelper.run, .{&helper});
+    defer {
+        thread.join();
+        sys.close(listen_fd);
+    }
+
+    const ran = try runArgs(&.{ "ssh-entries", "--data", d }, .{});
+    defer ran.deinit();
+    try ran.expectCode(0);
+    try testing.expectEqualStrings("", ran.err);
+    try testing.expect(helper.got_connect.load(.acquire));
+    try testing.expectEqualStrings(
+        "ravine-ssh-entries 1\n1 api ravine " ++ key ++ "\n2 stopped-box ravine -\n",
+        ran.out,
+    );
+}
+
 test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
     var tmp = try support.TmpDir.make("cmd-exit");
     defer tmp.remove();

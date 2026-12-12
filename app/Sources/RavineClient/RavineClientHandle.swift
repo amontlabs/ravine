@@ -53,17 +53,29 @@ public final class RavineClientHandle: @unchecked Sendable {
     }
 
     /// Connects to a remote engine over an SSH stdio relay (`reaching-a-host`) and opens a session.
-    /// `remoteDataDir` is nil for the remote engine's default data directory.
-    public static func openSSH(sshTarget: String, remoteDataDir: String?) throws(RavineError) -> RavineClientHandle {
+    /// `remoteDataDir` is nil for the remote engine's default data directory; `remoteRavinePath`
+    /// is nil to run bare `ravine` on PATH.
+    public static func openSSH(
+        sshTarget: String,
+        remoteDataDir: String?,
+        remoteRavinePath: String? = nil
+    ) throws(RavineError) -> RavineClientHandle {
         try RavineLibrary.withActiveCall { () throws(RavineError) -> RavineClientHandle in
             var raw: UInt64 = 0
+            let empty = RavineStr(ptr: nil, len: 0)
             let status: RavineStatus = withRavineStr(sshTarget) { target in
-                if let remoteDataDir {
-                    return withRavineStr(remoteDataDir) { dir in
-                        ravine_client_open_ssh(target, dir, &raw)
+                let withData: (RavineStr) -> RavineStatus = { dir in
+                    if let remoteRavinePath {
+                        return withRavineStr(remoteRavinePath) { ravine in
+                            ravine_client_open_ssh_at(target, dir, ravine, &raw)
+                        }
                     }
+                    return ravine_client_open_ssh_at(target, dir, empty, &raw)
                 }
-                return ravine_client_open_ssh(target, RavineStr(ptr: nil, len: 0), &raw)
+                if let remoteDataDir {
+                    return withRavineStr(remoteDataDir, withData)
+                }
+                return withData(empty)
             }
             RavineLibrary.afterCall()
             try checkStatus(status)

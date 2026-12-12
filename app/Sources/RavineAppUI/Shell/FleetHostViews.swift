@@ -263,45 +263,64 @@ struct HostsPanel: View {
 
     private func hostRow(_ host: HostEntry) -> some View {
         let reach = fleet.reachability(of: host.id)
-        return HStack(spacing: 8) {
-            ConnectionDot(connection: reach.connectionMark)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: host.name)
-                    .font(.ravine(.small, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                Text(verbatim: host.sshTarget)
+        let syncError = fleet.sshSyncErrors[host.id]
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                ConnectionDot(connection: reach.connectionMark)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: host.name)
+                        .font(.ravine(.small, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                    Text(verbatim: host.sshTarget)
+                        .font(.ravineMono(.caption))
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Text(reach.badge())
                     .font(.ravineMono(.caption))
-                    .foregroundStyle(palette.ink3)
+                    .foregroundStyle(reach.isLive ? palette.ink3 : palette.crimsonText)
                     .lineLimit(1)
+                if fleet.platform(of: host.id) != .mac, let grow = fleet.storeGrowCommand(for: host.id) {
+                    IconButton(
+                        symbol: copiedGrow == host.name ? "checkmark" : "externaldrive.badge.plus",
+                        title: "Copy: \(grow)", compact: true
+                    ) {
+                        Clipboard.copy(grow)
+                        copiedGrow = host.name
+                    }
+                    .accessibilityIdentifier(RavineAccessibilityID.panelHostsGrowStore)
+                }
+                if confirmingRemoval == host.name {
+                    ActionButton(title: "Remove", role: .destructive, size: .compact, isBusy: removing == host.name) {
+                        remove(host.name)
+                    }
+                } else {
+                    IconButton(symbol: "minus.circle", title: "Remove \(host.name)", compact: true) {
+                        confirmingRemoval = host.name
+                    }
+                    .accessibilityIdentifier(RavineAccessibilityID.panelHostsRemove)
+                }
             }
-            Spacer(minLength: 6)
-            Text(reach.badge())
-                .font(.ravineMono(.caption))
-                .foregroundStyle(reach.isLive ? palette.ink3 : palette.crimsonText)
-                .lineLimit(1)
-            if fleet.platform(of: host.id) != .mac, let grow = fleet.storeGrowCommand(for: host.id) {
-                IconButton(
-                    symbol: copiedGrow == host.name ? "checkmark" : "externaldrive.badge.plus",
-                    title: "Copy: \(grow)", compact: true
-                ) {
-                    Clipboard.copy(grow)
-                    copiedGrow = host.name
+            .padding(.horizontal, 14)
+            .frame(height: 48)
+            if let syncError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.amberText)
+                        .accessibilityHidden(true)
+                    Text(verbatim: syncError)
+                        .font(.ravine(.caption))
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .accessibilityIdentifier(RavineAccessibilityID.panelHostsGrowStore)
-            }
-            if confirmingRemoval == host.name {
-                ActionButton(title: "Remove", role: .destructive, size: .compact, isBusy: removing == host.name) {
-                    remove(host.name)
-                }
-            } else {
-                IconButton(symbol: "minus.circle", title: "Remove \(host.name)", compact: true) {
-                    confirmingRemoval = host.name
-                }
-                .accessibilityIdentifier(RavineAccessibilityID.panelHostsRemove)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.amberWash)
             }
         }
-        .padding(.horizontal, 14)
-        .frame(height: 48)
     }
 
     private var addForm: some View {

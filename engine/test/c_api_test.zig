@@ -2295,6 +2295,8 @@ const exported = [_][]const u8{
     "ravine_extensions_disable",       "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",
     "ravine_computers_import",         "ravine_computers_setup_with_copy_in", "ravine_network_grant_service",   "ravine_network_revoke_service",
     "ravine_network_add_service_rule", "ravine_ports_grant",                  "ravine_ports_revoke",            "ravine_client_open_ssh",
+    "ravine_client_open_ssh_at",       "ravine_ssh_include_state",            "ravine_host_sync_ssh",           "ravine_host_drop_ssh",
+    "ravine_host_platform",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2319,7 +2321,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 76), exported.len);
+    try testing.expectEqual(@as(usize, 81), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2596,6 +2598,9 @@ fn everyFunction() !void {
         defer gpa.free(direct);
         try testing.expectEqualStrings(direct, through);
         try expectOk(ravine.ravine_client_close(over_ssh));
+        try expectOk(lib("ravine_client_open_ssh_at")(str("me@devbox"), str(data), str("/home/u/.local/bin/ravine"), &over_ssh));
+        try expectOk(ravine.ravine_client_close(over_ssh));
+        try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh_at(str("devbox"), str(""), str("/a;id"), &over_ssh));
         // A host that does not answer is the engine not reached, and hands out no handle.
         var none_open: ravine.RavineClient = 7;
         try expectCode(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_client_open_ssh(str("down"), str(""), &none_open));
@@ -3297,6 +3302,27 @@ fn everyFunction() !void {
         defer _ = lib("ravine_buf_free")(&manifest_out);
         try checkManifestAnswer(shipped, bufText(&manifest_out));
     }
+    {
+        var inc_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        var cfg_buf: sys.PathBuf = undefined;
+        const missing_cfg = try sys.pathZ(&cfg_buf, "{s}/no-ssh-config", .{data});
+        try expectOk(lib("ravine_ssh_include_state")(str(data), str(missing_cfg), &inc_out));
+        defer _ = lib("ravine_buf_free")(&inc_out);
+        try expectHolds(bufText(&inc_out), "\"local\":\"absent\",\"remote\":\"absent\",\"error\":null");
+        var sync_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_host_sync_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &sync_out));
+        defer _ = lib("ravine_buf_free")(&sync_out);
+        try expectHolds(bufText(&sync_out), "\"ok\":false");
+        try expectHolds(bufText(&sync_out), "\"error\":\"unknown_host\"");
+        var drop_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_host_drop_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &drop_out));
+        defer _ = lib("ravine_buf_free")(&drop_out);
+        try expectHolds(bufText(&drop_out), "\"ok\":true");
+        var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
+        defer _ = lib("ravine_buf_free")(&plat_out);
+        try expectHolds(bufText(&plat_out), "\"ok\":false");
+    }
 
     try expectOk(lib("ravine_client_close")(a));
     open = false;
@@ -3921,5 +3947,155 @@ test "planted: a buffer of ravine_extension_manifest_read left unfreed is caught
     try testing.expectError(error.TestUnexpectedResult, expectNoLooseBuffers());
     planting = false;
     try expectOk(ravine.ravine_buf_free(&out));
+    try expectNoLooseBuffers();
+}
+
+test "ravine_ssh_include_state reports local and remote include states and safety refusals without a started library" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    var td = try support.TmpDir.make("c-ssh-inc");
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/data", .{td.path()});
+    try sys.mkdirPrivate(data);
+    var real_buf: [sys.path_max]u8 = undefined;
+    const real_data = try sys.realpath(data, &real_buf);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/ssh_config", .{td.path()});
+
+    // Absent file.
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_state(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"local\":\"absent\",\"remote\":\"absent\",\"error\":null");
+    }
+
+    // Both includes installed at the top of the file.
+    var both_buf: [1024]u8 = undefined;
+    const both = try std.fmt.bufPrint(&both_buf, "Include \"{s}/ssh/config\"\nInclude \"{s}/ssh/remote.conf\"\nHost prod\n", .{ real_data, real_data });
+    try sys.writeFileAtomic(td.path(), "ssh_config", both);
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_state(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"local\":\"first\",\"remote\":\"first\",\"error\":null");
+    }
+
+    // Remote include misplaced inside a Host block.
+    const misplaced = try std.fmt.bufPrint(&both_buf, "Include \"{s}/ssh/config\"\nHost prod\n  Include \"{s}/ssh/remote.conf\"\n", .{ real_data, real_data });
+    try sys.writeFileAtomic(td.path(), "ssh_config", misplaced);
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_state(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"local\":\"first\",\"remote\":\"misplaced\",\"error\":null");
+    }
+
+    // Writable by others is reported under error without failing the call.
+    try sys.chmod(cfg, 0o666);
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_state(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"local\":\"absent\",\"remote\":\"absent\",\"error\":\"writable_by_others\"");
+    }
+
+    // NULL out and empty data_dir are refused with invalid_argument.
+    {
+        var st = ravine.ravine_ssh_include_state(str(data), str(cfg), null);
+        try testing.expectEqual(@backingInt(ravine.Code.invalid_argument), st.code);
+        try expectOk(ravine.ravine_buf_free(&st.message));
+    }
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        var st = ravine.ravine_ssh_include_state(str(""), str(cfg), &out);
+        try testing.expectEqual(@backingInt(ravine.Code.invalid_argument), st.code);
+        try expectOk(ravine.ravine_buf_free(&st.message));
+    }
+    try expectNoLooseBuffers();
+}
+
+test "ravine_host_sync_ssh, ravine_host_drop_ssh and ravine_host_platform work without a started library and surface AliasCollision" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+
+    var tmp = try support.TmpDir.make("c-host-sync");
+    defer tmp.remove();
+    const root = tmp.path();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/data", .{root});
+    try sys.mkdirPrivate(data);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/ssh-config", .{root});
+    try sys.writeFileAtomic(root, "ssh-config", "");
+
+    // Register host devbox with a custom remote_ravine_path.
+    const key = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    try sys.writeFileAtomic(data, io.hosts.file_name,
+        \\{"v":1,"hosts":[{"name":"devbox","ssh_target":"me@devbox","remote_data_dir":"/srv/ravine","remote_ravine_path":"/home/u/.local/bin/ravine","added_at_ns":1}]}
+        \\
+    );
+    var body_buf: [1024]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf,
+        \\if [ "$1" = uname ]; then echo "Darwin arm64"; exit 0; fi
+        \\if [ "$1" != /home/u/.local/bin/ravine ]; then exit 127; fi
+        \\case "$2" in
+        \\  host) IFS= read -r k; echo "Let the key in." ;;
+        \\  ssh-entries) printf 'ravine-ssh-entries 1\n3 api ravine {s}\n' ;;
+        \\  *) exit 2 ;;
+        \\esac
+    , .{key});
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake = try io.remote.writeFakeSsh(root, "ssh", body, &ssh_buf);
+    ravine.useSsh(fake);
+    defer ravine.useSsh(null);
+
+    // 1. Platform probe returns darwin/arm64.
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_host_platform(str("me@devbox"), str(fake), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"ok\":true,\"os\":\"darwin\",\"arch\":\"arm64\"");
+    }
+
+    // 2. Sync writes remote.conf with Host api.devbox and bundled ravine path.
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_host_sync_ssh(str(data), str("devbox"), str("/Applications/Ravine.app/Contents/Helpers/ravine"), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"ok\":true,\"computers\":1,\"pinned\":1,\"entries\":1,\"error\":null");
+        var conf_buf: sys.PathBuf = undefined;
+        const conf = try sys.readFileAlloc(gpa, try sys.pathZ(&conf_buf, "{s}/ssh/remote.conf", .{data}), 1 << 16);
+        defer gpa.free(conf);
+        try expectHolds(conf, "\nHost api.devbox\n");
+        try expectHolds(conf, "ProxyCommand \"/Applications/Ravine.app/Contents/Helpers/ravine\" proxy 3 --host devbox");
+    }
+
+    // 3. AliasCollision in user's SSH config is surfaced visibly and never swallowed.
+    try sys.writeFileAtomic(root, "ssh-config", "Host api.devbox\n  HostName 10.0.0.9\n");
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_host_sync_ssh(str(data), str("devbox"), str("/Applications/Ravine.app/Contents/Helpers/ravine"), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"ok\":false");
+        try expectHolds(bufText(&out), "\"error\":\"alias_collision\"");
+    }
+
+    // 4. Drop removes ssh/remote/devbox and drops Host api.devbox from remote.conf.
+    try sys.writeFileAtomic(root, "ssh-config", "");
+    try sys.writeFileAtomic(data, io.hosts.file_name, "{\"v\":1,\"hosts\":[]}\n");
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_host_drop_ssh(str(data), str("devbox"), str("/Applications/Ravine.app/Contents/Helpers/ravine"), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"ok\":true,\"entries\":0,\"error\":null");
+        var conf_buf: sys.PathBuf = undefined;
+        const conf = try sys.readFileAlloc(gpa, try sys.pathZ(&conf_buf, "{s}/ssh/remote.conf", .{data}), 1 << 16);
+        defer gpa.free(conf);
+        try testing.expect(std.mem.indexOf(u8, conf, "Host api.devbox") == null);
+        var kept_buf: sys.PathBuf = undefined;
+        try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&kept_buf, "{s}/ssh/remote/devbox", .{data})));
+    }
     try expectNoLooseBuffers();
 }

@@ -6,6 +6,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
+const ssh = @import("ssh");
 const client_mod = @import("client");
 /// Data-only extensions, read by `ravine_extension_manifest_read`; public for its tests, which
 /// hold its answers to the manifests Ravine ships and to every refusal.
@@ -106,14 +107,14 @@ const Entry = struct {
 const Where = union(enum) {
     /// The data directory of an engine on this machine.
     local: []u8,
-    /// The ssh target of another machine, and the engine's data directory there, if not the
-    /// default one.
-    ssh: struct { target: []u8, remote_data: ?[]u8 },
+    /// The ssh target of another machine, the engine's data directory there, and optional absolute
+    /// `ravine` binary path there.
+    ssh: struct { target: []u8, remote_data: ?[]u8, remote_ravine: ?[]u8 },
 
     fn target(self: *const Where) client_mod.Target {
         return switch (self.*) {
             .local => |data| .{ .local = data },
-            .ssh => |s| .{ .ssh = .{ .target = s.target, .remote_data = s.remote_data } },
+            .ssh => |s| .{ .ssh = .{ .target = s.target, .remote_data = s.remote_data, .remote_ravine = s.remote_ravine } },
         };
     }
 
@@ -123,6 +124,7 @@ const Where = union(enum) {
             .ssh => |s| {
                 gpa.free(s.target);
                 if (s.remote_data) |d| gpa.free(d);
+                if (s.remote_ravine) |p| gpa.free(p);
             },
         }
     }
@@ -544,6 +546,10 @@ pub export fn ravine_client_open(data_dir: RavineStr, out: ?*RavineClient) Ravin
 }
 
 pub export fn ravine_client_open_ssh(ssh_target: RavineStr, remote_data_dir: RavineStr, out: ?*RavineClient) RavineStatus {
+    return ravine_client_open_ssh_at(ssh_target, remote_data_dir, .{ .ptr = null, .len = 0 }, out);
+}
+
+pub export fn ravine_client_open_ssh_at(ssh_target: RavineStr, remote_data_dir: RavineStr, remote_ravine_path: RavineStr, out: ?*RavineClient) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = 0;
     const target = strOf(ssh_target) orelse return invalidArg("ssh_target");
@@ -552,6 +558,8 @@ pub export fn ravine_client_open_ssh(ssh_target: RavineStr, remote_data_dir: Rav
     if (!io.hosts.validSshTarget(target)) return invalidArg("ssh_target is not host or user@host");
     const remote_data = strOf(remote_data_dir) orelse return invalidArg("remote_data_dir");
     if (remote_data.len != 0 and !io.hosts.validRemoteData(remote_data)) return invalidArg("remote_data_dir is not a plain absolute path");
+    const remote_ravine = strOf(remote_ravine_path) orelse return invalidArg("remote_ravine_path");
+    if (remote_ravine.len != 0 and !io.hosts.validRemoteData(remote_ravine)) return invalidArg("remote_ravine_path is not a plain absolute path");
     g.mutex.lock();
     const usable = g.initialized and !g.shutting_down;
     const gpa = g.gpa;
@@ -568,7 +576,14 @@ pub export fn ravine_client_open_ssh(ssh_target: RavineStr, remote_data_dir: Rav
             return noMemory();
         },
     };
-    return openAt(gpa, epoch, .{ .ssh = .{ .target = target_copy, .remote_data = data_copy } }, o);
+    const ravine_copy: ?[]u8 = if (remote_ravine.len == 0) null else gpa.dupe(u8, remote_ravine) catch |err| switch (err) {
+        error.OutOfMemory => {
+            if (data_copy) |d| gpa.free(d);
+            gpa.free(target_copy);
+            return noMemory();
+        },
+    };
+    return openAt(gpa, epoch, .{ .ssh = .{ .target = target_copy, .remote_data = data_copy, .remote_ravine = ravine_copy } }, o);
 }
 
 /// Connects to the engine at `where`, whose texts it takes, and hands out its handle in `o`. A
@@ -1914,6 +1929,487 @@ pub export fn ravine_extension_manifest_read(manifest_json: RavineStr, out_json:
             return .{ .code = @intCast(@backingInt(api.ErrorCode.invalid_input)), .message = message };
         },
     }
+}
+
+/// Reports where this machine's SSH settings (`user_ssh_config`, or `$HOME/.ssh/config` when
+/// empty) include `{data_dir}/ssh/config` and `{data_dir}/ssh/remote.conf`. Needs no engine,
+/// no handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
+pub export fn ravine_ssh_include_state(data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+    const raw_data = strOf(data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir");
+    if (raw_data.len == 0) return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is empty");
+    const raw_cfg = strOf(user_ssh_config) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "user_ssh_config");
+
+    const trimmed = std.mem.trimEnd(u8, raw_data, "/");
+    var given_buf: sys.PathBuf = undefined;
+    var real_buf: [sys.path_max]u8 = undefined;
+    const data_path: []const u8 = if (sys.pathZ(&given_buf, "{s}", .{trimmed})) |given|
+        sys.realpath(given, &real_buf) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => trimmed,
+        }
+    else |err| switch (err) {
+        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
+    };
+
+    var local_buf: sys.PathBuf = undefined;
+    const local_path = sys.pathZ(&local_buf, "{s}/ssh/config", .{data_path}) catch |err| switch (err) {
+        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
+    };
+    var remote_buf: sys.PathBuf = undefined;
+    const remote_path = sys.pathZ(&remote_buf, "{s}/ssh/{s}", .{ data_path, ssh.fleet.conf_name }) catch |err| switch (err) {
+        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
+    };
+
+    var cfg_buf: sys.PathBuf = undefined;
+    var local_state: ssh.include.State = .absent;
+    var remote_state: ssh.include.State = .absent;
+    var err_name: ?[]const u8 = null;
+
+    const cfg_z: ?[:0]const u8 = if (raw_cfg.len > 0)
+        sys.pathZ(&cfg_buf, "{s}", .{raw_cfg}) catch |err| switch (err) {
+            error.NameTooLong => blk: {
+                err_name = "name_too_long";
+                break :blk null;
+            },
+        }
+    else if (io.default_data.Env.process.get("HOME")) |home|
+        sys.pathZ(&cfg_buf, "{s}/.ssh/config", .{home}) catch |err| switch (err) {
+            error.NameTooLong => blk: {
+                err_name = "name_too_long";
+                break :blk null;
+            },
+        }
+    else
+        null;
+
+    if (cfg_z) |cfg| {
+        if (ssh.include.pairState(gpa, cfg, local_path, remote_path)) |pair| {
+            local_state = pair.local;
+            remote_state = pair.remote;
+            // On macOS, callers may pass a symlinked path (such as /var/... or /tmp/...) that
+            // differs from realpath (/private/...): if either entry wasn't matched on realpath,
+            // also check the un-resolved path written by `ravine ssh-install --data`.
+            if (!std.mem.eql(u8, data_path, trimmed)) {
+                var raw_local_buf: sys.PathBuf = undefined;
+                var raw_remote_buf: sys.PathBuf = undefined;
+                const raw_local_opt: ?[:0]const u8 = sys.pathZ(&raw_local_buf, "{s}/ssh/config", .{trimmed}) catch |err| switch (err) {
+                    error.NameTooLong => null,
+                };
+                const raw_remote_opt: ?[:0]const u8 = sys.pathZ(&raw_remote_buf, "{s}/ssh/{s}", .{ trimmed, ssh.fleet.conf_name }) catch |err| switch (err) {
+                    error.NameTooLong => null,
+                };
+                if (raw_local_opt) |rl| if (raw_remote_opt) |rr| {
+                    if (ssh.include.pairState(gpa, cfg, rl, rr)) |alt| {
+                        local_state = betterIncludeState(local_state, alt.local);
+                        remote_state = betterIncludeState(remote_state, alt.remote);
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+                        error.BadPath, error.NotRegular, error.NotYours, error.WritableByOthers, error.TooLarge, error.Busy, error.AliasCollision, error.ReadFailed, error.WriteFailed, error.NameTooLong => {},
+                    }
+                };
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+            error.BadPath => err_name = "bad_path",
+            error.NotRegular => err_name = "not_regular",
+            error.NotYours => err_name = "not_yours",
+            error.WritableByOthers => err_name = "writable_by_others",
+            error.TooLarge => err_name = "too_large",
+            error.Busy => err_name = "busy",
+            error.AliasCollision => err_name = "alias_collision",
+            error.ReadFailed => err_name = "read_failed",
+            error.WriteFailed => err_name = "write_failed",
+            error.NameTooLong => err_name = "name_too_long",
+        }
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writeSshIncludeJson(&jw, local_state, remote_state, err_name, local_path, remote_path) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn betterIncludeState(a: ssh.include.State, b: ssh.include.State) ssh.include.State {
+    return switch (a) {
+        .first => .first,
+        .misplaced => switch (b) {
+            .first => .first,
+            .misplaced, .absent => .misplaced,
+        },
+        .absent => b,
+    };
+}
+
+fn writeSshIncludeJson(
+    jw: *json.Stringify,
+    local_state: ssh.include.State,
+    remote_state: ssh.include.State,
+    err_name: ?[]const u8,
+    local_path: []const u8,
+    remote_path: []const u8,
+) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("local");
+    try jw.write(@tagName(local_state));
+    try jw.objectField("remote");
+    try jw.write(@tagName(remote_state));
+    try jw.objectField("error");
+    try jw.write(err_name);
+    try jw.objectField("local_config_path");
+    try jw.write(local_path);
+    try jw.objectField("remote_config_path");
+    try jw.write(remote_path);
+    try jw.endObject();
+}
+
+/// Resolves the user SSH config path: `raw_cfg` if non-empty, else `$HOME/.ssh/config`.
+fn resolveUserSshConfig(buf: *sys.PathBuf, raw_cfg: []const u8) error{NameTooLong}!?[:0]const u8 {
+    if (raw_cfg.len > 0) return try sys.pathZ(buf, "{s}", .{raw_cfg});
+    const home = io.default_data.Env.process.get("HOME") orelse return null;
+    return try sys.pathZ(buf, "{s}/.ssh/config", .{home});
+}
+
+const ConfWriteOutcome = struct {
+    entries: usize = 0,
+    err_tag: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+};
+
+fn writeRemoteConfOutcome(
+    gpa: std.mem.Allocator,
+    real_data: []const u8,
+    registry: *const io.hosts.Registry,
+    skip_host: ?[]const u8,
+    ravine_path: []const u8,
+    user_cfg: ?[:0]const u8,
+) error{OutOfMemory}!ConfWriteOutcome {
+    const written = ssh.sync.writeRemoteConf(gpa, real_data, registry, skip_host, ravine_path, user_cfg) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AliasCollision => .{ .err_tag = "alias_collision", .message = "A Host line of your SSH settings names one of these computers: the entries were not written. Rename the host there or the computer." },
+        error.UserConfigUnsafe => .{ .err_tag = "user_config_unsafe", .message = "Your SSH settings could not be read as yours alone to write, so the entries were not written." },
+        error.TooManyEntries => .{ .err_tag = "too_many_entries", .message = "The hosts hold more computers than one file of entries takes: the entries were not written." },
+        error.BadAlias, error.BadUser, error.BadPath, error.DuplicateAlias, error.BadComputer, error.TooLarge => .{ .err_tag = "bad_entries", .message = "What is kept of the hosts' computers is not what SSH entries are written from: the entries were not written." },
+        error.WriteFailed, error.NameTooLong => .{ .err_tag = "write_failed", .message = "ssh/remote.conf could not be written in the data directory." },
+    };
+    return .{ .entries = written.entries };
+}
+
+fn finishSyncJson(
+    gpa: std.mem.Allocator,
+    o: *RavineBuf,
+    is_ok: bool,
+    computers: usize,
+    pinned: usize,
+    entries: usize,
+    err_tag: ?[]const u8,
+    message: ?[]const u8,
+) RavineStatus {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writeSyncJson(&jw, is_ok, computers, pinned, entries, err_tag, message) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn writeSyncJson(
+    jw: *json.Stringify,
+    is_ok: bool,
+    computers: usize,
+    pinned: usize,
+    entries: usize,
+    err_tag: ?[]const u8,
+    message: ?[]const u8,
+) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("ok");
+    try jw.write(is_ok);
+    try jw.objectField("computers");
+    try jw.write(computers);
+    try jw.objectField("pinned");
+    try jw.write(pinned);
+    try jw.objectField("entries");
+    try jw.write(entries);
+    try jw.objectField("error");
+    try jw.write(err_tag);
+    try jw.objectField("message");
+    try jw.write(message);
+    try jw.endObject();
+}
+
+pub export fn ravine_host_sync_ssh(
+    data_dir: RavineStr,
+    host_name: RavineStr,
+    ravine_path: RavineStr,
+    user_ssh_config: RavineStr,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+    const raw_data = strOf(data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir");
+    if (raw_data.len == 0) return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is empty");
+    const host = strOf(host_name) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "host_name");
+    if (!io.hosts.validName(host)) return looseFail(gpa, @backingInt(Code.invalid_argument), "host_name is invalid");
+    const ravine_p = strOf(ravine_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ravine_path");
+    if (!ssh.names.validPath(ravine_p)) return looseFail(gpa, @backingInt(Code.invalid_argument), "ravine_path is invalid");
+    const raw_cfg = strOf(user_ssh_config) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "user_ssh_config");
+
+    const trimmed = std.mem.trimEnd(u8, raw_data, "/");
+    var given_buf: sys.PathBuf = undefined;
+    const given = sys.pathZ(&given_buf, "{s}", .{trimmed}) catch |err| switch (err) {
+        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
+    };
+    var real_buf: [sys.path_max]u8 = undefined;
+    const real_data = sys.realpath(given, &real_buf) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return finishSyncJson(gpa, o, false, 0, 0, 0, "data_dir_unreadable", "The data directory could not be read."),
+    };
+    if (!ssh.names.validPath(real_data)) return finishSyncJson(gpa, o, false, 0, 0, 0, "bad_path", "The data directory path holds a character SSH settings cannot quote.");
+
+    var cfg_buf: sys.PathBuf = undefined;
+    const user_cfg = resolveUserSshConfig(&cfg_buf, raw_cfg) catch |err| switch (err) {
+        error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "bad_path", "The path of your SSH settings is too long."),
+    };
+
+    var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        error.Damaged, error.ReadFailed, error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "hosts_unreadable", "hosts.json in the data directory could not be read."),
+    };
+    defer registry.deinit();
+    const h = registry.find(host) orelse return finishSyncJson(gpa, o, false, 0, 0, 0, "unknown_host", "No host is registered under this name.");
+
+    var key_buf: [ssh.clients.line_len + 1]u8 = undefined;
+    const key_line = ssh.sync.ensureIdentityLine(gpa, real_data, &key_buf) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        error.Busy => return finishSyncJson(gpa, o, false, 0, 0, 0, "busy", "This Mac is preparing its base image, which makes its SSH key."),
+        error.Damaged => return finishSyncJson(gpa, o, false, 0, 0, 0, "damaged_key", "base/id_ed25519 has no readable public half beside it."),
+        error.EntropyFailed => return finishSyncJson(gpa, o, false, 0, 0, 0, "entropy_failed", "The system gave no randomness to make this Mac's SSH key."),
+        error.WriteFailed, error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "write_failed", "This Mac's SSH key could not be written in base/."),
+    };
+
+    const opts = clientOptions();
+    const synced = ssh.sync.syncHost(gpa, .{ .ssh_path = opts.ssh_path, .connect_timeout_s = opts.ssh_connect_timeout_s }, real_data, h, key_line) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    var computers: usize = 0;
+    var pinned: usize = 0;
+    var host_err: ?[]const u8 = null;
+    var host_msg: ?[]const u8 = null;
+    switch (synced) {
+        .done => |done| {
+            gpa.free(done.authorize_text);
+            computers = done.kept.computers;
+            pinned = done.kept.pinned;
+        },
+        .spawn_failed => {
+            host_err = "spawn_failed";
+            host_msg = "The SSH session to the host could not be started.";
+        },
+        .unreachable_host => {
+            host_err = "unreachable";
+            host_msg = "The host did not answer over SSH or refused your key.";
+        },
+        .authorize_failed => {
+            host_err = "authorize_failed";
+            host_msg = "ravine on the host did not let this Mac's key in.";
+        },
+        .entries_failed => {
+            host_err = "entries_failed";
+            host_msg = "ravine on the host did not list its computers.";
+        },
+        .unknown_form => {
+            host_err = "unknown_form";
+            host_msg = "ravine on the host listed computers in a form this version does not read.";
+        },
+        .damaged_listing => {
+            host_err = "damaged_listing";
+            host_msg = "What the host printed is not a valid list of computers.";
+        },
+        .write_failed => {
+            host_err = "write_failed";
+            host_msg = "Could not keep what the host listed under ssh/remote/.";
+        },
+    }
+
+    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, null, ravine_p, user_cfg) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    if (conf.err_tag) |tag| {
+        return finishSyncJson(gpa, o, false, computers, pinned, 0, tag, conf.message);
+    }
+    if (host_err) |tag| {
+        return finishSyncJson(gpa, o, false, computers, pinned, conf.entries, tag, host_msg);
+    }
+    return finishSyncJson(gpa, o, true, computers, pinned, conf.entries, null, null);
+}
+
+fn finishDropJson(
+    gpa: std.mem.Allocator,
+    o: *RavineBuf,
+    is_ok: bool,
+    entries: usize,
+    err_tag: ?[]const u8,
+    message: ?[]const u8,
+) RavineStatus {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writeDropJson(&jw, is_ok, entries, err_tag, message) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn writeDropJson(
+    jw: *json.Stringify,
+    is_ok: bool,
+    entries: usize,
+    err_tag: ?[]const u8,
+    message: ?[]const u8,
+) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("ok");
+    try jw.write(is_ok);
+    try jw.objectField("entries");
+    try jw.write(entries);
+    try jw.objectField("error");
+    try jw.write(err_tag);
+    try jw.objectField("message");
+    try jw.write(message);
+    try jw.endObject();
+}
+
+fn pathExists(path: [:0]const u8) bool {
+    _ = sys.stat(path) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
+    };
+    return true;
+}
+
+pub export fn ravine_host_drop_ssh(
+    data_dir: RavineStr,
+    host_name: RavineStr,
+    ravine_path: RavineStr,
+    user_ssh_config: RavineStr,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+    const raw_data = strOf(data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir");
+    if (raw_data.len == 0) return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is empty");
+    const host = strOf(host_name) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "host_name");
+    if (!io.hosts.validName(host)) return looseFail(gpa, @backingInt(Code.invalid_argument), "host_name is invalid");
+    const ravine_p = strOf(ravine_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ravine_path");
+    if (!ssh.names.validPath(ravine_p)) return looseFail(gpa, @backingInt(Code.invalid_argument), "ravine_path is invalid");
+    const raw_cfg = strOf(user_ssh_config) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "user_ssh_config");
+
+    const trimmed = std.mem.trimEnd(u8, raw_data, "/");
+    var given_buf: sys.PathBuf = undefined;
+    const given = sys.pathZ(&given_buf, "{s}", .{trimmed}) catch |err| switch (err) {
+        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
+    };
+    var real_buf: [sys.path_max]u8 = undefined;
+    const real_data = sys.realpath(given, &real_buf) catch |err| switch (err) {
+        error.NotFound => return finishDropJson(gpa, o, true, 0, null, null),
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return finishDropJson(gpa, o, false, 0, "data_dir_unreadable", "The data directory could not be read."),
+    };
+    if (!ssh.names.validPath(real_data)) return finishDropJson(gpa, o, false, 0, "bad_path", "The data directory path holds a character SSH settings cannot quote.");
+
+    var kept_buf: sys.PathBuf = undefined;
+    const had_kept = if (sys.pathZ(&kept_buf, "{s}/ssh/remote/{s}", .{ real_data, host })) |p| pathExists(p) else |err| switch (err) {
+        error.NameTooLong => false,
+    };
+    var conf_buf: sys.PathBuf = undefined;
+    const had_conf = if (sys.pathZ(&conf_buf, "{s}/ssh/{s}", .{ real_data, ssh.fleet.conf_name })) |p| pathExists(p) else |err| switch (err) {
+        error.NameTooLong => false,
+    };
+
+    ssh.fleet.forget(gpa, real_data, host) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        error.BadHost, error.WriteFailed, error.ReadFailed, error.NameTooLong => return finishDropJson(gpa, o, false, 0, "write_failed", "What was kept of the host in ssh/remote/ could not be removed."),
+    };
+    if (!had_kept and !had_conf) return finishDropJson(gpa, o, true, 0, null, null);
+
+    var cfg_buf: sys.PathBuf = undefined;
+    const user_cfg = resolveUserSshConfig(&cfg_buf, raw_cfg) catch |err| switch (err) {
+        error.NameTooLong => return finishDropJson(gpa, o, false, 0, "bad_path", "The path of your SSH settings is too long."),
+    };
+    var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        error.Damaged, error.ReadFailed, error.NameTooLong => return finishDropJson(gpa, o, false, 0, "hosts_unreadable", "hosts.json in the data directory could not be read."),
+    };
+    defer registry.deinit();
+    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, host, ravine_p, user_cfg) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    if (conf.err_tag) |tag| {
+        return finishDropJson(gpa, o, false, 0, tag, conf.message);
+    }
+    return finishDropJson(gpa, o, true, conf.entries, null, null);
+}
+
+pub export fn ravine_host_platform(ssh_target: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+    const target = strOf(ssh_target) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target");
+    if (!io.hosts.validSshTarget(target)) return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target is not host or user@host");
+    const raw_ssh = strOf(ssh_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path");
+
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_z: [:0]const u8 = if (raw_ssh.len > 0)
+        sys.pathZ(&ssh_buf, "{s}", .{raw_ssh}) catch |err| switch (err) {
+            error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path is too long"),
+        }
+    else
+        clientOptions().ssh_path;
+
+    const probed = ssh.sync.probePlatform(.{ .ssh_path = ssh_z, .connect_timeout_s = 10 }, target);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writePlatformJson(&jw, probed) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn writePlatformJson(jw: *json.Stringify, probed: ?ssh.sync.Uname) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("ok");
+    try jw.write(probed != null);
+    try jw.objectField("os");
+    try jw.write(if (probed) |*u| u.os() else null);
+    try jw.objectField("arch");
+    try jw.write(if (probed) |*u| u.arch() else null);
+    try jw.endObject();
 }
 
 // ---------------------------------------------------------------------------------------------

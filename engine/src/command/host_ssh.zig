@@ -36,6 +36,7 @@ const hosts = io.hosts;
 const remote = io.remote;
 const fleet = ssh.fleet;
 const clients = ssh.clients;
+const ssh_sync = ssh.sync;
 const Exit = table.Exit;
 const World = calls.World;
 const Writer = std.Io.Writer;
@@ -138,82 +139,8 @@ const Place = struct {
     }
 };
 
-/// What a command run on a host printed, and how it ended.
-const Said = struct {
-    text: []u8,
-    /// Whether it printed more than was read: what was read is then no whole answer.
-    cut: bool,
-    /// Whether it was given its whole input.
-    sent: bool,
-    ended: remote.Ended,
-};
-
-/// Runs `command` on the host `h` over ssh, gives it `input` on its standard input, and reads
-/// what it prints, `max` bytes of it at most. Null when the session could not be started.
-fn runOn(world: *const World, h: *const hosts.Host, command: []const []const u8, input: []const u8, max: usize) error{OutOfMemory}!?Said {
-    const opts = calls.optionsFor(world, true);
-    const session = remote.spawn(opts.ssh_path, h.ssh_target, command, opts.ssh_connect_timeout_s) catch |err| switch (err) {
-        error.BadWord, error.SpawnFailed => return null,
-    };
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(world.gpa);
-    var cut = false;
-    // A session that ended before it read its input says so by how it ended.
-    var sent = true;
-    if (input.len > 0) sys.writeAll(session.fd, input) catch |err| switch (err) {
-        error.WriteFailed => sent = false,
-    };
-    var buf: [4096]u8 = undefined;
-    while (sent) {
-        const got = sys.readSome(session.fd, &buf) catch |err| switch (err) {
-            error.ReadFailed => break,
-        };
-        if (got == 0) break;
-        const room = max - text.items.len;
-        if (got > room) cut = true;
-        text.appendSlice(world.gpa, buf[0..@min(got, room)]) catch |err| switch (err) {
-            error.OutOfMemory => {
-                sys.close(session.fd);
-                remote.reap(session.pid);
-                return error.OutOfMemory;
-            },
-        };
-    }
-    sys.close(session.fd);
-    const ended = remote.wait(session.pid);
-    return .{ .text = try text.toOwnedSlice(world.gpa), .cut = cut, .sent = sent, .ended = ended };
-}
-
 /// How a command run on a host went.
-const Went = enum { done, unreachable_host, failed };
-
-fn wentOf(said: *const Said) Went {
-    return switch (said.ended) {
-        // ssh's own failure, 255, is a host that did not answer.
-        .exited => |code| switch (code) {
-            0 => if (said.cut or !said.sent) .failed else .done,
-            255 => .unreachable_host,
-            1...254 => .failed,
-        },
-        .signalled, .gone => .failed,
-    };
-}
-
-/// The words of `ravine <words...> [--data <dir>]` as run on `h`, in `out`.
-fn commandOn(out: *[6][]const u8, h: *const hosts.Host, words: []const []const u8) []const []const u8 {
-    out[0] = "ravine";
-    var n: usize = 1;
-    for (words) |word| {
-        out[n] = word;
-        n += 1;
-    }
-    if (h.remote_data_dir) |d| {
-        out[n] = "--data";
-        out[n + 1] = d;
-        n += 2;
-    }
-    return out[0..n];
-}
+const Went = ssh_sync.Went;
 
 /// Writes what a host said, each line after the host's name, with nothing a terminal would
 /// read as more than text.
@@ -240,20 +167,14 @@ pub fn syncSsh(world: *const World, data: []const u8, registry: *const hosts.Reg
     if (place.find(world, data)) |why| return fail(world, why, .failed);
 
     // This machine's public key: the only half that is sent.
-    var base_buf: sys.PathBuf = undefined;
-    const base = sys.pathZ(&base_buf, "{s}/base", .{place.data}) catch |err| switch (err) {
-        error.NameTooLong => return fail(world, "the data directory's path is too long.", .failed),
-    };
     var key_buf: [clients.line_len + 1]u8 = undefined;
-    const key = clients.ensureIdentity(world.gpa, base, key_buf[0..clients.line_len]) catch |err| switch (err) {
+    const key_line = ssh_sync.ensureIdentityLine(world.gpa, place.data, &key_buf) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Busy => return fail(world, "this machine is preparing its base image, which makes its SSH key: nothing was sent. Run this again once the image is ready.", .refused),
         error.Damaged => return fail(world, "base/id_ed25519 in the data directory, this machine's SSH key, has no public half beside it that reads: it is left as it is, and nothing was sent.", .failed),
         error.EntropyFailed => return fail(world, "the system gave no randomness to make this machine's SSH key from.", .failed),
         error.WriteFailed, error.NameTooLong => return fail(world, "this machine's SSH key could not be written in base/ of the data directory.", .failed),
     };
-    key_buf[key.len] = '\n';
-    const key_line = key_buf[0 .. key.len + 1];
 
     var down: usize = 0;
     var failed: usize = 0;
@@ -278,68 +199,52 @@ pub fn syncSsh(world: *const World, data: []const u8, registry: *const hosts.Reg
 /// Has this machine's key let in on `h`, and keeps what `h` lists of its computers.
 fn syncOne(world: *const World, place: *const Place, h: *const hosts.Host, key_line: []const u8) (Writer.Error || error{OutOfMemory})!Went {
     const w = world.out;
-    var words: [6][]const u8 = undefined;
-    {
-        const said = try runOn(world, h, commandOn(&words, h, &.{ "host", "authorize-key" }), key_line, 4096) orelse {
+    const c_opts = calls.optionsFor(world, true);
+    const run_opts: ssh_sync.RunOpts = .{ .ssh_path = c_opts.ssh_path, .connect_timeout_s = c_opts.ssh_connect_timeout_s };
+    switch (try ssh_sync.syncHost(world.gpa, run_opts, place.data, h, key_line)) {
+        .done => |done| {
+            defer world.gpa.free(done.authorize_text);
+            try sayOf(w, h.name, done.authorize_text);
+            try w.print("{s}: {d} computer{s}, {d} with an SSH entry.", .{ h.name, done.kept.computers, if (done.kept.computers == 1) "" else "s", done.kept.pinned });
+            if (done.kept.pinned < done.kept.computers) try w.writeAll(" A computer has an entry once the host has pinned its host key, at its first SSH connection there: connect to it on the host, then run this again.");
+            try w.writeAll("\n");
+            return .done;
+        },
+        .spawn_failed => {
             try w.print("{s}: the ssh session to it could not be started.\n", .{h.name});
             return .unreachable_host;
-        };
-        defer world.gpa.free(said.text);
-        switch (wentOf(&said)) {
-            .done => try sayOf(w, h.name, said.text),
-            .unreachable_host => {
-                try w.print("{s}: unreachable. ssh {s} did not answer, or refused your key.\n", .{ h.name, h.ssh_target });
-                return .unreachable_host;
-            },
-            .failed => {
-                try w.print("{s}: its ravine did not let this machine's key in. Have ravine on the PATH ssh gives a command there, at this version or a later one.\n", .{h.name});
-                return .failed;
-            },
-        }
-    }
-    const said = try runOn(world, h, commandOn(&words, h, &.{"ssh-entries"}), "", fleet.listing_max) orelse {
-        try w.print("{s}: the ssh session to it could not be started.\n", .{h.name});
-        return .unreachable_host;
-    };
-    defer world.gpa.free(said.text);
-    switch (wentOf(&said)) {
-        .done => {},
+        },
         .unreachable_host => {
             try w.print("{s}: unreachable. ssh {s} did not answer, or refused your key.\n", .{ h.name, h.ssh_target });
             return .unreachable_host;
         },
-        .failed => {
+        .authorize_failed => {
+            try w.print("{s}: its ravine did not let this machine's key in. Have ravine on the PATH ssh gives a command there, at this version or a later one.\n", .{h.name});
+            return .failed;
+        },
+        .entries_failed => {
             try w.print("{s}: its ravine did not list its computers. ravine host status {s} says whether its engine answers.\n", .{ h.name, h.name });
             return .failed;
         },
-    }
-    const kept = fleet.keep(world.gpa, place.data, h.name, said.text) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.UnknownForm => {
+        .unknown_form => {
             try w.print("{s}: its ravine lists its computers in a form this one does not read: update Ravine on one of the two.\n", .{h.name});
             return .failed;
         },
-        error.Damaged, error.TooMany => {
+        .damaged_listing => {
             try w.print("{s}: what it printed is no list of its computers: nothing of it is kept.\n", .{h.name});
             return .failed;
         },
-        error.BadHost, error.WriteFailed, error.ReadFailed, error.NameTooLong => {
+        .write_failed => {
             try w.print("{s}: what it listed could not be written in ssh/remote/ of the data directory.\n", .{h.name});
             return .failed;
         },
-    };
-    try w.print("{s}: {d} computer{s}, {d} with an SSH entry.", .{ h.name, kept.computers, if (kept.computers == 1) "" else "s", kept.pinned });
-    if (kept.pinned < kept.computers) try w.writeAll(" A computer has an entry once the host has pinned its host key, at its first SSH connection there: connect to it on the host, then run this again.");
-    try w.writeAll("\n");
-    return .done;
+    }
 }
 
 /// Writes `remote.conf` from what is kept of the hosts of `registry`; the exit code when it
 /// could not.
 fn writeEntries(world: *const World, place: *const Place, registry: *const hosts.Registry) ?u8 {
-    var names: [hosts.hosts_max][]const u8 = undefined;
-    for (registry.hosts.items, 0..) |*h, i| names[i] = h.name;
-    const written = fleet.writeConf(world.gpa, place.data, names[0..registry.hosts.items.len], place.ravine, place.user_config) catch |err| switch (err) {
+    const written = ssh_sync.writeRemoteConf(world.gpa, place.data, registry, null, place.ravine, place.user_config) catch |err| switch (err) {
         error.OutOfMemory => return fail(world, "out of memory.", .failed),
         error.AliasCollision => return fail(world, "a Host line of your SSH settings names one of these computers, as api.devbox: the entries were not written. Rename the host there or the computer.", .refused),
         error.UserConfigUnsafe => return fail(world, "your SSH settings could not be read as yours alone to write, so no computer's name was checked against them: the entries were not written.", .refused),
@@ -356,16 +261,23 @@ fn writeEntries(world: *const World, place: *const Place, registry: *const hosts
 
 /// Says how ssh comes to read the entries, when the user's settings do not include them yet.
 fn sayWhereEntriesAre(world: *const World, place: *const Place) Writer.Error!void {
+    var local_buf: sys.PathBuf = undefined;
+    const local_conf = sys.pathZ(&local_buf, "{s}/ssh/config", .{place.data}) catch |err| switch (err) {
+        error.NameTooLong => return,
+    };
     var conf_buf: sys.PathBuf = undefined;
     const conf = sys.pathZ(&conf_buf, "{s}/ssh/{s}", .{ place.data, fleet.conf_name }) catch |err| switch (err) {
         error.NameTooLong => return,
     };
-    const included = if (place.user_config) |cfg| switch (ssh.include.state(world.gpa, cfg, conf) catch |err| switch (err) {
-        // Settings that cannot be read include nothing this command can say.
-        error.BadPath, error.NotRegular, error.NotYours, error.WritableByOthers, error.TooLarge, error.Busy, error.AliasCollision, error.OutOfMemory, error.ReadFailed, error.WriteFailed, error.NameTooLong => .absent,
-    }) {
-        .first, .misplaced => true,
-        .absent => false,
+    const included = if (place.user_config) |cfg| blk: {
+        const pair = ssh.include.pairState(world.gpa, cfg, local_conf, conf) catch |err| switch (err) {
+            // Settings that cannot be read include nothing this command can say.
+            error.BadPath, error.NotRegular, error.NotYours, error.WritableByOthers, error.TooLarge, error.Busy, error.AliasCollision, error.OutOfMemory, error.ReadFailed, error.WriteFailed, error.NameTooLong => break :blk false,
+        };
+        break :blk switch (pair.remote) {
+            .first => true,
+            .absent, .misplaced => false,
+        };
     } else false;
     if (included) return;
     try world.out.print("Your SSH settings do not include them yet: ravine ssh-install adds them. Until then: ssh -F \"{s}\" <computer>.<host>\n", .{conf});
@@ -717,4 +629,50 @@ test "authorize-key lets in the one public key standard input holds, and says wh
     const refused = try runHost("/nonexistent-ravine-data", .authorize_key, .{ .stdin = none });
     defer refused.deinit();
     try testing.expectEqual(@as(u8, 2), refused.code);
+}
+
+test "sync-ssh uses the host's configured remote_ravine_path when bare ravine is not on PATH" {
+    var root_buf: sys.PathBuf = undefined;
+    const root = try tmpRoot(&root_buf);
+    defer removeTree(root, 0);
+    var dirs: [3]sys.PathBuf = undefined;
+    const data = try subDir(&dirs[0], root, "data");
+    const home = try subDir(&dirs[1], root, "home");
+    const on_host = try subDir(&dirs[2], root, "devbox");
+
+    try sys.writeFileAtomic(data, hosts.file_name,
+        \\{"v":1,"hosts":[{"name":"devbox","ssh_target":"me@devbox","remote_data_dir":"/srv/ravine","remote_ravine_path":"/home/u/.local/bin/ravine","added_at_ns":1}]}
+        \\
+    );
+    var pair = try ssh.keygen.generateFromSeed(testing.allocator, @splat(8), 1, "");
+    defer pair.deinit(testing.allocator);
+    const host_key = clients.keyOf(pair.public_line).?;
+    var listing_buf: [512]u8 = undefined;
+    try sys.writeFileAtomic(on_host, "listing", try std.fmt.bufPrint(&listing_buf, fleet.form_line ++ "\n3 api ravine {s}\n", .{host_key}));
+
+    // Fake ssh that knows no bare `ravine` on PATH (exit 127), only the full remote_ravine_path.
+    var body_buf: [2048]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf,
+        \\if [ "$1" = ravine ]; then exit 127; fi
+        \\if [ "$1" != /home/u/.local/bin/ravine ]; then exit 2; fi
+        \\echo "$*" >> "{0s}/asked"
+        \\case "$2" in
+        \\  host) IFS= read -r key; echo "Let the key in." ;;
+        \\  ssh-entries) cat "{0s}/listing" ;;
+        \\  *) exit 2 ;;
+        \\esac
+    , .{on_host});
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake = try remote.writeFakeSsh(root, "ssh", body, &ssh_buf);
+
+    const ran = try runHost(data, .{ .sync_ssh = "devbox" }, .{ .home = home, .ssh_path = fake });
+    defer ran.deinit();
+    try testing.expectEqual(@as(u8, 0), ran.code);
+    try testing.expectEqualStrings("", ran.err);
+    const asked = try readAll(on_host, "asked");
+    defer testing.allocator.free(asked);
+    try testing.expectEqualStrings(
+        "/home/u/.local/bin/ravine host authorize-key --data /srv/ravine\n/home/u/.local/bin/ravine ssh-entries --data /srv/ravine\n",
+        asked,
+    );
 }

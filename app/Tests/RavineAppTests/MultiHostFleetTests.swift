@@ -79,6 +79,7 @@ final class FleetHarness {
                     clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
                     followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
             },
+            userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
             nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
     }
 
@@ -151,7 +152,7 @@ final class FleetHarness {
         for key in ["\"v\"", "\"hosts\"", "\"name\"", "\"ssh_target\"", "\"remote_data_dir\"", "\"added_at_ns\"", "\"last_seen_ns\""] {
             #expect(text.contains(key), "\(key)")
         }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["hosts.json"])
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == ["hosts.json", ".hosts.json.lock"])
         let mode = try FileManager.default.attributesOfItem(atPath: registry.fileURL.path)[.posixPermissions] as? Int
         #expect(mode == 0o600)
 
@@ -237,7 +238,7 @@ final class FleetHarness {
             sshPath: "/usr/bin/false")
         #expect(throws: RavineError.failed(.invalidArgument, message: "ssh target")) { _ = try transport.open() }
         #expect(SSHEndpoint.validTarget("user@devbox.tail1234.ts.net"))
-        #expect(SSHEndpoint.validTarget("fe80::1"))
+        #expect(!SSHEndpoint.validTarget("fe80::1"))
         #expect(!SSHEndpoint.validTarget("a b") && !SSHEndpoint.validTarget("") && !SSHEndpoint.validTarget("a\nb"))
     }
 
@@ -450,6 +451,280 @@ final class FleetHarness {
         #expect(h.fleet.secretsReadableByHostRoot(host) == (scenario.rootDisclosure != nil))
         #expect(!h.fleet.secretsReadableByHostRoot(.local))
         await h.cleanUp()
+    }
+
+    @Test func remoteWorkspaceCopiesAndDisplaysThisMacsSshCommandNeverTheRemoteHosts() async throws {
+        let h = try FleetHarness()
+        let remote = h.remote()
+        h.fleet.start()
+        try await h.settle(.local, h.localEngine, "this Mac live")
+        try await h.settle(devbox, remote, "devbox live")
+
+        try await h.run(.setUpComputer(name: "api", networkMode: .limited), on: devbox, remote)
+        let remoteId = try #require(remote.currentState.computers.first?.id)
+        try await h.run(.start(computer: remoteId), on: devbox, remote)
+
+        // The remote Linux host reports its own local fallback command (with a Linux path and no `.devbox`).
+        remote.sshInfoByComputer[remoteId] = Wire.decode(SshInfo.self, [
+            "ssh_alias": "api",
+            "user": "ravine",
+            "config_installed": false,
+            "ssh_command": #"ssh -F "/home/u/.local/share/ravine/ssh/config" api"#,
+        ])
+        let remoteStore = h.store(devbox)
+        _ = await remoteStore.loadSshInfo(computer: remoteId)
+        let row = try #require(remoteStore.projection?.computer(remoteId))
+
+        let presented = SpineSshPresentation.resolve(
+            store: remoteStore, computer: row, fleet: h.fleet, host: devbox)
+        #expect(presented.alias == "api.devbox")
+        #expect(presented.copyCommand == "ssh api.devbox")
+        #expect(presented.command == "ssh api.devbox")
+        #expect(presented.configText == "installed in ~/.ssh/config")
+        #expect(!presented.command.contains("/home/u/"))
+        #expect(presented.user == "ravine")
+        #expect(h.fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
+        await h.cleanUp()
+    }
+
+    @Test func sshCommandReflectsThisMacsIncludeStateViaLibRavineClient() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-sshinc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let dataDir = folder.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        let realData = dataDir.path
+        let userCfg = folder.appendingPathComponent("ssh_config")
+
+        // 1. No ~/.ssh/config yet: both local and remote fall back to `ssh -F "<this Mac's file>"`.
+        let localEngine = FakeEngine()
+        let remoteEngine = FakeEngine()
+        let registry = HostRegistry(dataDirectory: dataDir.path)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox"), nowNs: 1)
+        let localStore = RavineStore(
+            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
+            followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+        let fleet = FleetStore(
+            local: localStore,
+            registry: registry,
+            transportFactory: { entry in
+                FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux)
+            },
+            storeFactory: { _, transport in
+                RavineStore(
+                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
+                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+            },
+            dataDirectory: dataDir.path,
+            userSshConfig: userCfg.path,
+            sshIncludeReader: {
+                (try? readLocalSshIncludeState(dataDirectory: dataDir.path, userSshConfig: userCfg.path))
+                    ?? .absent(dataDirectory: dataDir.path)
+            },
+            hostSshSyncer: { _ in HostSshSyncResult(ok: true) })
+        fleet.start()
+        defer { Task { await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while !(fleet.store(for: .local)?.connectionState == .live && fleet.store(for: devbox)?.connectionState == .live) {
+            if clock.now > deadline { throw TimedOut(description: "stores live") }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        _ = fleet.submit(.setUpComputer(name: "api", networkMode: .limited), on: .local)
+        _ = fleet.submit(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
+        while localEngine.runningOps.isEmpty || remoteEngine.runningOps.isEmpty {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        localEngine.finishAll()
+        remoteEngine.finishAll()
+        while fleet.store(for: .local)?.projection?.computers.isEmpty != false
+            || fleet.store(for: devbox)?.projection?.computers.isEmpty != false
+        {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        let localId = try #require(localEngine.currentState.computers.first?.id)
+        let remoteId = try #require(remoteEngine.currentState.computers.first?.id)
+        remoteEngine.sshInfoByComputer[remoteId] = Wire.decode(SshInfo.self, [
+            "ssh_alias": "api",
+            "user": "ravine",
+            "config_installed": true,
+            "ssh_command": #"ssh -F "/home/polarzero/.local/share/ravine/ssh/config" api"#,
+        ])
+        let remoteStore = try #require(fleet.store(for: devbox))
+        _ = await remoteStore.loadSshInfo(computer: remoteId)
+        let remoteRow = try #require(remoteStore.projection?.computer(remoteId))
+
+        // Absent in this Mac's ~/.ssh/config, even though remote engine says config_installed: true!
+        let wantRemoteFallback = #"ssh -F "\#(realData)/ssh/remote.conf" api.devbox"#
+        let wantLocalFallback = #"ssh -F "\#(realData)/ssh/config" api"#
+        #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteFallback)
+        #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == wantLocalFallback)
+        let absentPresented = SpineSshPresentation.resolve(
+            store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
+        #expect(absentPresented.alias == "api.devbox")
+        #expect(absentPresented.configText == "not installed")
+        #expect(absentPresented.command == wantRemoteFallback)
+        #expect(absentPresented.copyCommand == wantRemoteFallback)
+        #expect(!absentPresented.command.contains("/home/polarzero/"))
+
+        // 2. Install both Include lines at the top of this Mac's ssh_config: bare `ssh api.devbox`.
+        let installedText = """
+            Include "\(realData)/ssh/config"
+            Include "\(realData)/ssh/remote.conf"
+            Host prod
+              User me
+            """
+        try Data(installedText.utf8).write(to: userCfg)
+        fleet.refreshLocalSshInclude()
+        #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == "ssh api.devbox")
+        #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == "ssh api")
+        let installedPresented = SpineSshPresentation.resolve(
+            store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
+        #expect(installedPresented.configText == "installed in ~/.ssh/config")
+        #expect(installedPresented.command == "ssh api.devbox")
+        #expect(installedPresented.copyCommand == "ssh api.devbox")
+
+        // 3. Remote Include misplaced inside a Host block: falls back to -F and says misplaced.
+        let misplacedText = """
+            Include "\(realData)/ssh/config"
+            Host prod
+              Include "\(realData)/ssh/remote.conf"
+            """
+        try Data(misplacedText.utf8).write(to: userCfg)
+        fleet.refreshLocalSshInclude()
+        #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteFallback)
+        let misplacedPresented = SpineSshPresentation.resolve(
+            store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
+        #expect(misplacedPresented.configText == "misplaced in ~/.ssh/config")
+        #expect(misplacedPresented.command == wantRemoteFallback)
+    }
+
+    @Test func removingAHostDropsItsBlocksFromRemoteConf() async throws {
+        let h = try FleetHarness()
+        let sshDir = h.folder.appendingPathComponent("ssh")
+        let keptDir = sshDir.appendingPathComponent("remote/devbox")
+        try FileManager.default.createDirectory(at: keptDir, withIntermediateDirectories: true)
+        let remoteConf = sshDir.appendingPathComponent("remote.conf")
+        try Data("ravine-ssh-entries 1\n3 api ravine AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n".utf8)
+            .write(to: keptDir.appendingPathComponent("entries"))
+        try Data("# Written by Ravine.\n\nHost api.devbox\n  User ravine\n".utf8).write(to: remoteConf)
+
+        try await h.fleet.removeHost("devbox")
+
+        let after = try String(contentsOf: remoteConf, encoding: .utf8)
+        #expect(!after.contains("Host api.devbox"))
+        #expect(!FileManager.default.fileExists(atPath: keptDir.path))
+        await h.cleanUp()
+    }
+
+    @Test func nativeRelayTransportLearnsRemoteMacPlatformWhenLive() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-plat-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // A fake ssh script that answers `Darwin arm64` for `uname -sm`.
+        let fakeSsh = folder.appendingPathComponent("fake-ssh")
+        try Data("#!/bin/sh\necho 'Darwin arm64'\n".utf8).write(to: fakeSsh)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeSsh.path)
+
+        let fakeEngine = FakeEngine()
+        let transport = SSHRelayTransport(
+            endpoint: SSHEndpoint(sshTarget: "me@mini"),
+            relayDirectory: folder.appendingPathComponent("r/mini").path,
+            native: { _ throws(RavineError) -> any RavineClientProtocol in try fakeEngine.connect() },
+            sshPath: fakeSsh.path)
+        _ = try transport.open()
+        #expect(transport.remotePlatform == RemotePlatform.mac)
+    }
+
+    @Test func sshTargetValidationMatchesEngineHostsRuleWithoutColons() {
+        #expect(SSHEndpoint.validTarget("devbox"))
+        #expect(SSHEndpoint.validTarget("me@devbox.tail1234.ts.net"))
+        #expect(!SSHEndpoint.validTarget("fe80::1"))
+        #expect(!SSHEndpoint.validTarget("devbox:22"))
+        #expect(!SSHEndpoint.validTarget("ssh://me@host:22"))
+        #expect(!SSHEndpoint.validTarget(".hidden"))
+        #expect(!SSHEndpoint.validTarget("me@.hidden"))
+        #expect(!SSHEndpoint.validTarget("a@b@c"))
+        #expect(!SSHEndpoint.validTarget("me@"))
+        #expect(!SSHEndpoint.validTarget("@host"))
+    }
+
+    @Test func fleetAutoSyncsOnLiveAndComputerChangeAndSurfacesAliasCollision() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-autosync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", remoteRavinePath: "/home/u/.local/bin/ravine"), nowNs: 1)
+        let loaded = try registry.load()
+        #expect(loaded.first?.remoteRavinePath == "/home/u/.local/bin/ravine")
+
+        let localEngine = FakeEngine()
+        let remoteEngine = FakeEngine()
+        final class SyncCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [String] = []
+            var nextResult = HostSshSyncResult(ok: true, computers: 1, pinned: 1, entries: 1)
+            func record(_ host: String) -> HostSshSyncResult {
+                lock.withLock {
+                    calls.append(host)
+                    return nextResult
+                }
+            }
+            func setResult(_ r: HostSshSyncResult) { lock.withLock { nextResult = r } }
+            var count: Int { lock.withLock { calls.count } }
+        }
+        let counter = SyncCounter()
+        let fleet = FleetStore(
+            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() }),
+            registry: registry,
+            transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
+            storeFactory: { _, transport in
+                RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() })
+            },
+            hostSshSyncer: { host in counter.record(host) },
+            hostSshDropper: { _ in HostSshDropResult(ok: true, entries: 0) })
+        fleet.start()
+        defer { Task { @MainActor in await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        // Wait until devbox is live and initial SSH sync runs.
+        let deadline1 = ContinuousClock.now + .seconds(5)
+        while (!fleet.reachability(of: devbox).isLive || counter.count < 1), ContinuousClock.now < deadline1 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(counter.count >= 1)
+        #expect(fleet.sshSyncErrors[devbox] == nil)
+
+        // When a computer is added on devbox, sync triggers again and surfaces AliasCollision.
+        let before = counter.count
+        counter.setResult(HostSshSyncResult(
+            ok: false, error: "alias_collision",
+            message: "A Host line of your SSH settings names one of these computers: the entries were not written."))
+        _ = fleet.submit(.setUpComputer(name: "api", networkMode: .limited), on: devbox)
+        let deadline2 = ContinuousClock.now + .seconds(5)
+        while (counter.count <= before || fleet.sshSyncErrors[devbox] == nil), ContinuousClock.now < deadline2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(counter.count > before)
+        #expect(fleet.sshSyncErrors[devbox]?.contains("Host line") == true)
+    }
+
+    @Test func hostRegistryFileLockSerializesConcurrentWriters() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-lock-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for i in 0..<12 {
+                group.addTask {
+                    try registry.add(HostEntry(name: "host-\(i)", sshTarget: "me@host-\(i)"), nowNs: Int64(i + 1))
+                }
+            }
+            try await group.waitForAll()
+        }
+        let entries = try registry.load()
+        #expect(entries.count == 12)
     }
 
     struct FleetScenarios: Decodable {

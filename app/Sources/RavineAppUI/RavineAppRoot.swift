@@ -65,7 +65,8 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         let data = launcher.config.dataDirectory
         self.fleet = FleetStore(
             local: store, registry: HostRegistry(dataDirectory: data),
-            transportFactory: FleetStore.sshTransports(dataDirectory: data))
+            transportFactory: FleetStore.sshTransports(dataDirectory: data),
+            dataDirectory: data)
         super.init()
     }
 

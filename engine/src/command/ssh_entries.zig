@@ -36,6 +36,17 @@ const Writer = std.Io.Writer;
 
 /// The largest `known_hosts` of a computer that is read: one line of it is Ravine's.
 const known_hosts_max = 4096;
+/// How long `ssh-entries` waits for a running computer's helper to pin its host key on connect.
+const pin_timeout_ms: i32 = 3_000;
+
+const ListedItem = struct {
+    id: u64,
+    running: bool,
+
+    fn lessThan(_: void, a: ListedItem, b: ListedItem) bool {
+        return a.id < b.id;
+    }
+};
 
 /// Carries out `ravine ssh-entries`, and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8) u8 {
@@ -76,12 +87,20 @@ fn list(world: *const World, data: []const u8, w: *Writer) ListError!void {
         .refused => return error.Refused,
         .other => return error.ProtocolViolation,
     };
-    var ids: [@FieldType(api.ComputerList, "rows").capacity]u64 = undefined;
-    for (rows, 0..) |*row, i| ids[i] = @backingInt(row.id);
-    std.mem.sort(u64, ids[0..rows.len], {}, std.sort.asc(u64));
+    var items: [@FieldType(api.ComputerList, "rows").capacity]ListedItem = undefined;
+    for (rows, 0..) |*row, i| {
+        const running = switch (row.state) {
+            .running => true,
+            .setting_up, .stopped, .starting, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => false,
+        };
+        items[i] = .{ .id = @backingInt(row.id), .running = running };
+    }
+    std.mem.sort(ListedItem, items[0..rows.len], {}, ListedItem.lessThan);
+    const helpers: ssh.reach.Helpers = .{ .data_dir = data, .timeout_ms = pin_timeout_ms };
 
     try w.writeAll(fleet.form_line ++ "\n");
-    for (ids[0..rows.len]) |id| {
+    for (items[0..rows.len]) |item| {
+        const id = item.id;
         const info_reply = try rc.readReply(&.{ .computers = .{ .ssh_info = .{ .computer = @fromBackingInt(@intCast(id)) } } });
         defer world.gpa.destroy(info_reply);
         const info = switch (client_mod.replyAs(.computers_ssh_info, info_reply)) {
@@ -94,7 +113,18 @@ fn list(world: *const World, data: []const u8, w: *Writer) ListError!void {
         const user = info.user.slice();
         if (!ssh.names.validAlias(name) or !ssh.names.validUser(user)) continue;
         var key_buf: [known_hosts_max]u8 = undefined;
-        try fleet.writeLine(w, .{ .id = id, .name = name, .user = user, .key = pinnedKey(&key_buf, data, id) });
+        var key = pinnedKey(&key_buf, data, id);
+        if (key == null and item.running) {
+            // A running computer with no pinned key yet (such as a fresh fork): trigger the
+            // helper's host-key pin on port 22, close the descriptor immediately, and re-read.
+            if (helpers.reach().connect(id)) |fd| {
+                sys.close(fd);
+            } else |err| switch (err) {
+                error.Unreachable, error.Refused => {},
+            }
+            key = pinnedKey(&key_buf, data, id);
+        }
+        try fleet.writeLine(w, .{ .id = id, .name = name, .user = user, .key = key });
     }
 }
 

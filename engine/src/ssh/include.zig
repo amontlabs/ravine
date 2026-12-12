@@ -61,22 +61,30 @@ pub fn lineOf(buf: *[line_max]u8, include_path: []const u8) error{BadPath}![]con
 
 /// What `text` says of `line`: the first line that is neither blank nor a comment decides.
 pub fn stateIn(text: []const u8, line: []const u8) State {
-    var seen_first = false;
+    return stateAmong(text, line, &.{line});
+}
+
+/// What `text` says of `line` when every line in `leading` may stand ahead of it at the top of
+/// the file before any other setting (for example, `Include ".../ssh/config"` followed by
+/// `Include ".../ssh/remote.conf"`). Any other non-blank, non-comment line ahead of `line` makes
+/// it `.misplaced`.
+pub fn stateAmong(text: []const u8, line: []const u8, leading: []const []const u8) State {
+    var other_before = false;
     var found = false;
-    var first = false;
+    var at_top = false;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         const l = std.mem.trim(u8, raw, " \t\r");
         if (l.len == 0 or l[0] == '#') continue;
-        const is_ours = std.mem.eql(u8, l, line);
-        if (!seen_first) {
-            seen_first = true;
-            first = is_ours;
+        if (std.mem.eql(u8, l, line)) {
+            if (!found and !other_before) at_top = true;
+            found = true;
+            continue;
         }
-        if (is_ours) found = true;
+        if (!isAny(l, leading)) other_before = true;
     }
     if (!found) return .absent;
-    return if (first) .first else .misplaced;
+    return if (at_top) .first else .misplaced;
 }
 
 /// The most include lines installed at once.
@@ -197,6 +205,29 @@ pub fn state(gpa: std.mem.Allocator, config: [:0]const u8, include_path: []const
     const loaded = (try readConfig(gpa, config, .look)) orelse return .absent;
     defer gpa.free(loaded.text);
     return stateIn(loaded.text, line);
+}
+
+/// Where Ravine's local and remote include lines stand in the user's SSH settings file `config`.
+pub const PairState = struct {
+    local: State,
+    remote: State,
+};
+
+/// Reads `config` once and reports where both `local_path` (`{data}/ssh/config`) and
+/// `remote_path` (`{data}/ssh/remote.conf`) stand. Both are `.first` when they appear at the top
+/// of the file in either order with only blank lines or comments before or between them.
+pub fn pairState(gpa: std.mem.Allocator, config: [:0]const u8, local_path: []const u8, remote_path: []const u8) Error!PairState {
+    var local_buf: [line_max]u8 = undefined;
+    const local_line = try lineOf(&local_buf, local_path);
+    var remote_buf: [line_max]u8 = undefined;
+    const remote_line = try lineOf(&remote_buf, remote_path);
+    const loaded = (try readConfig(gpa, config, .look)) orelse return .{ .local = .absent, .remote = .absent };
+    defer gpa.free(loaded.text);
+    const leading = [_][]const u8{ local_line, remote_line };
+    return .{
+        .local = stateAmong(loaded.text, local_line, &leading),
+        .remote = stateAmong(loaded.text, remote_line, &leading),
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -502,6 +533,31 @@ test "the line is found first only when no other setting stands before it" {
     try testing.expectEqual(State.absent, stateIn("# " ++ inc_line ++ "\n", inc_line));
     // Another path is another line.
     try testing.expectEqual(State.absent, stateIn("Include \"/other\"\n", inc_line));
+}
+
+test "pairState reports both local and remote includes as first when they lead the file" {
+    var td = try testdir.make();
+    defer td.remove();
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(dir);
+    var file_buf: sys.PathBuf = undefined;
+    const file = try sys.pathZ(&file_buf, "{s}/config", .{dir});
+
+    const local = "/Users/me/Library/Application Support/Ravine/ssh/config";
+    const remote = "/Users/me/Library/Application Support/Ravine/ssh/remote.conf";
+    try testing.expectEqual(PairState{ .local = .absent, .remote = .absent }, try pairState(testing.allocator, file, local, remote));
+
+    try testing.expect(try installAll(testing.allocator, dir, "config", &.{ local, remote }, &.{}));
+    try testing.expectEqual(PairState{ .local = .first, .remote = .first }, try pairState(testing.allocator, file, local, remote));
+
+    // Only the local include installed: remote is absent.
+    try writeFile(file, "Include \"" ++ local ++ "\"\nHost prod\n", 0o600);
+    try testing.expectEqual(PairState{ .local = .first, .remote = .absent }, try pairState(testing.allocator, file, local, remote));
+
+    // Remote include placed inside a Host block is misplaced, not active.
+    try writeFile(file, "Include \"" ++ local ++ "\"\nHost prod\n  Include \"" ++ remote ++ "\"\n", 0o600);
+    try testing.expectEqual(PairState{ .local = .first, .remote = .misplaced }, try pairState(testing.allocator, file, local, remote));
 }
 
 test "the include line is put first and every other byte stays" {

@@ -1,5 +1,9 @@
+import Darwin
 import Foundation
 import RavineClient
+
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 /// Which host's engine something belongs to: this Mac's, or a registered remote host's by name
 /// (`multi-host-fleet`).
@@ -45,6 +49,7 @@ public struct HostEntry: Hashable, Sendable, Codable {
     public var name: String
     public var sshTarget: String
     public var remoteDataDir: String?
+    public var remoteRavinePath: String?
     public var addedAtNs: Int64?
     public var lastSeenNs: Int64?
     public var arch: String?
@@ -54,6 +59,7 @@ public struct HostEntry: Hashable, Sendable, Codable {
         case name
         case sshTarget = "ssh_target"
         case remoteDataDir = "remote_data_dir"
+        case remoteRavinePath = "remote_ravine_path"
         case addedAtNs = "added_at_ns"
         case lastSeenNs = "last_seen_ns"
         case arch
@@ -64,6 +70,7 @@ public struct HostEntry: Hashable, Sendable, Codable {
         name: String,
         sshTarget: String,
         remoteDataDir: String? = nil,
+        remoteRavinePath: String? = nil,
         addedAtNs: Int64? = nil,
         lastSeenNs: Int64? = nil,
         arch: String? = nil,
@@ -72,6 +79,7 @@ public struct HostEntry: Hashable, Sendable, Codable {
         self.name = name
         self.sshTarget = sshTarget
         self.remoteDataDir = remoteDataDir
+        self.remoteRavinePath = remoteRavinePath
         self.addedAtNs = addedAtNs
         self.lastSeenNs = lastSeenNs
         self.arch = arch
@@ -83,6 +91,7 @@ public struct HostEntry: Hashable, Sendable, Codable {
         try container.encode(name, forKey: .name)
         try container.encode(sshTarget, forKey: .sshTarget)
         try container.encode(remoteDataDir, forKey: .remoteDataDir)
+        try container.encodeIfPresent(remoteRavinePath, forKey: .remoteRavinePath)
         try container.encode(addedAtNs ?? 0, forKey: .addedAtNs)
         try container.encode(lastSeenNs, forKey: .lastSeenNs)
         try container.encode(arch, forKey: .arch)
@@ -90,7 +99,18 @@ public struct HostEntry: Hashable, Sendable, Codable {
     }
 
     public var id: HostID { .remote(name) }
-    public var endpoint: SSHEndpoint { SSHEndpoint(sshTarget: sshTarget, remoteDataDir: remoteDataDir) }
+    public var endpoint: SSHEndpoint {
+        SSHEndpoint(sshTarget: sshTarget, remoteDataDir: remoteDataDir, remoteRavinePath: remoteRavinePath)
+    }
+
+    public var cachedPlatform: RemotePlatform? {
+        guard let os else { return nil }
+        switch os.lowercased() {
+        case "linux": return .linux
+        case "darwin", "mac": return .mac
+        default: return .other
+        }
+    }
 }
 
 /// Why a host cannot be registered.
@@ -152,6 +172,7 @@ public struct HostRegistry: Sendable {
         guard validName(entry.name) else { throw .invalidName(entry.name) }
         guard SSHEndpoint.validTarget(entry.sshTarget) else { throw .invalidSSHTarget(entry.sshTarget) }
         if let dir = entry.remoteDataDir, !SSHEndpoint.validRemoteDataDir(dir) { throw .invalidRemoteDataDir(dir) }
+        if let path = entry.remoteRavinePath, !SSHEndpoint.validRemoteDataDir(path) { throw .invalidRemoteDataDir(path) }
     }
 
     private struct File: Codable {
@@ -204,33 +225,68 @@ public struct HostRegistry: Sendable {
         }
     }
 
+    /// Holds an exclusive advisory lock on `{dir}/.hosts.json.lock`, shared with `ravine`
+    /// (`engine/src/io/hosts.zig`), so concurrent load-modify-save cycles never overwrite one another.
+    private func withFileLock<T>(_ body: () throws(HostRegistryError) -> T) throws(HostRegistryError) -> T {
+        let dir = fileURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            throw .writeFailed(error.localizedDescription)
+        }
+        let lockPath = dir.appendingPathComponent(".hosts.json.lock").path
+        let fd = Darwin.open(lockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw .writeFailed("lock open") }
+        defer { _ = Darwin.close(fd) }
+        while true {
+            if posixFlock(fd, LOCK_EX) == 0 { break }
+            if errno == EINTR { continue }
+            throw .writeFailed("lock")
+        }
+        return try body()
+    }
+
     /// Registers `entry`, stamped `addedAtNs` when it has none.
     @discardableResult
     public func add(_ entry: HostEntry, nowNs: Int64) throws(HostRegistryError) -> [HostEntry] {
         try Self.validate(entry)
-        var hosts = try load()
-        if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
-        var stamped = entry
-        if stamped.addedAtNs == nil { stamped.addedAtNs = nowNs }
-        hosts.append(stamped)
-        try save(hosts)
-        return try load()
+        return try withFileLock { () throws(HostRegistryError) -> [HostEntry] in
+            var hosts = try load()
+            if hosts.contains(where: { $0.name == entry.name }) { throw .duplicate(entry.name) }
+            var stamped = entry
+            if stamped.addedAtNs == nil { stamped.addedAtNs = nowNs }
+            hosts.append(stamped)
+            try save(hosts)
+            return try load()
+        }
     }
 
     @discardableResult
     public func remove(name: String) throws(HostRegistryError) -> [HostEntry] {
-        var hosts = try load()
-        guard let index = hosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
-        hosts.remove(at: index)
-        try save(hosts)
-        return hosts
+        try withFileLock { () throws(HostRegistryError) -> [HostEntry] in
+            var hosts = try load()
+            guard let index = hosts.firstIndex(where: { $0.name == name }) else { throw .unknown(name) }
+            hosts.remove(at: index)
+            try save(hosts)
+            return hosts
+        }
     }
 
-    /// Records that `name` was reached at `nowNs`. An unknown host is left alone.
-    public func noteSeen(name: String, nowNs: Int64) throws(HostRegistryError) {
-        var hosts = try load()
-        guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
-        hosts[index].lastSeenNs = nowNs
-        try save(hosts)
+    /// Records that `name` was reached at `nowNs`, and optionally its OS/architecture.
+    /// An unknown host is left alone.
+    public func noteSeen(
+        name: String,
+        nowNs: Int64,
+        os: String? = nil,
+        arch: String? = nil
+    ) throws(HostRegistryError) {
+        try withFileLock { () throws(HostRegistryError) -> Void in
+            var hosts = try load()
+            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+            hosts[index].lastSeenNs = nowNs
+            if let os { hosts[index].os = os }
+            if let arch { hosts[index].arch = arch }
+            try save(hosts)
+        }
     }
 }
