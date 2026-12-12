@@ -1,0 +1,46 @@
+{
+  "name": "The ravine command installed from the app",
+  "what": "Where the app shows a command to run, Install CLI puts `ravine` on your PATH with one click, as a link in `~/.local/bin` to the program inside Ravine.app. It asks for no password, and says when that folder is not on your PATH.",
+  "needs": [
+    "mac-app",
+    "ravine-command"
+  ],
+  "scenarios": [
+    {
+      "id": "install-cli-links-the-bundled-command",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli"
+      ],
+      "given": "A Mac with Ravine.app and no `ravine` on the PATH.",
+      "when": "The user presses Install CLI.",
+      "then": [
+        {
+          "id": "link-points-into-the-app",
+          "check": "`~/.local/bin/ravine` is a link to `Contents/Helpers/ravine` of the running app."
+        }
+      ]
+    },
+    {
+      "id": "install-cli-never-replaces-a-file-of-yours",
+      "kind": "failure",
+      "surfaces": [
+        "app"
+      ],
+      "given": "`~/.local/bin/ravine` is a regular file, or a link to something outside Ravine.app.",
+      "when": "The user presses Install CLI.",
+      "contrast": "With no file there, the link is made.",
+      "then": [
+        {
+          "id": "left-as-it-is",
+          "check": "The file is left as it is and the app names it."
+        }
+      ]
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "No taken entry covers writing outside Ravine's data directory for the command."
+  }
+}

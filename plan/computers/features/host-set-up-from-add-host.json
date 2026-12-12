@@ -1,0 +1,70 @@
+{
+  "name": "A Linux host set up from Add Host",
+  "what": "Add Host reads the server over SSH and shows a plan: what is ready, what Ravine will install, and what only you can do. On your yes, the Mac app sends the Linux programs it was built with and the VM runtime over that SSH session, the host checks each against its hash, and `ravine host prepare` installs them for your user and starts the engine. Nothing is downloaded by the host. A step that needs root is one command shown for you to run.",
+  "needs": [
+    "linux-server-host",
+    "reaching-a-host",
+    "mac-app",
+    "ravine-command"
+  ],
+  "scenarios": [
+    {
+      "id": "fresh-server-becomes-a-live-host",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine"
+      ],
+      "given": "An x86_64 Ubuntu server with /dev/kvm open to the user, a store that shares blocks, and no Ravine on it.",
+      "when": "The user adds it in the app and accepts the plan.",
+      "then": [
+        {
+          "id": "plan-shown-before-any-change",
+          "check": "The check changes nothing on the server, and the plan lists every file and service the setup will add."
+        },
+        {
+          "id": "host-goes-live",
+          "check": "The host is listed Live, running the same protocol version as the Mac app."
+        }
+      ]
+    },
+    {
+      "id": "setup-refuses-a-payload-whose-hash-differs",
+      "kind": "failure",
+      "surfaces": [
+        "cli"
+      ],
+      "given": "A program or runtime archive whose bytes differ from the hash the Mac app holds.",
+      "when": "`ravine host prepare` receives it.",
+      "contrast": "The same payload with matching bytes is installed and the engine starts.",
+      "then": [
+        {
+          "id": "nothing-installed",
+          "check": "Nothing is installed or started, and the mismatch is named."
+        }
+      ]
+    },
+    {
+      "id": "setup-names-what-only-you-can-do",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "cli"
+      ],
+      "given": "A server whose user cannot open /dev/kvm, or whose store shares no blocks.",
+      "when": "The user adds it in the app.",
+      "contrast": "A server with both shows a plan with nothing left for the user.",
+      "then": [
+        {
+          "id": "root-step-is-a-command",
+          "check": "The plan shows the one command to run as root and installs nothing until the check passes again."
+        }
+      ]
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Today the host is set up by hand from a comment in `engine/scripts/ravine-engine.service`, and the app registers a host it cannot tell is ready."
+  }
+}

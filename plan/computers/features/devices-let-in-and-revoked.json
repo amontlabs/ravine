@@ -1,0 +1,58 @@
+{
+  "name": "Devices let in to a host, and revoked",
+  "what": "Each device you let in to a host reaches every computer of it, including the ones made before. The Hosts panel lists the devices a host lets in, and Revoke takes one off: its key signs in to no computer of that host any more.",
+  "needs": [
+    "client-keys-delivered-by-the-host",
+    "main-on-several-devices"
+  ],
+  "scenarios": [
+    {
+      "id": "second-device-reaches-a-computer-made-before-it",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine",
+        "guest"
+      ],
+      "given": "A host with a running computer made from a base image prepared before a second device was let in.",
+      "when": "The second device is let in and opens SSH to that computer.",
+      "then": [
+        {
+          "id": "signs-in-without-a-new-image",
+          "check": "The second device's key signs in to the existing computer, with no base image prepared again and no restart."
+        },
+        {
+          "id": "first-device-unchanged",
+          "check": "The first device still signs in."
+        }
+      ]
+    },
+    {
+      "id": "revoked-device-is-refused-by-every-computer",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine",
+        "guest"
+      ],
+      "given": "Two devices let in to a host with one running and one stopped computer.",
+      "when": "One device is revoked, then tries SSH to the running computer, and to the stopped one once started.",
+      "contrast": "The device that was not revoked signs in to both.",
+      "then": [
+        {
+          "id": "refused-on-running",
+          "check": "The revoked key is refused by the running computer at its next connection."
+        },
+        {
+          "id": "refused-after-start",
+          "check": "The revoked key is refused by the stopped computer after it starts."
+        }
+      ]
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Without it a second Mac cannot use the computers that already exist, which is what `main-on-several-devices` promises."
+  }
+}

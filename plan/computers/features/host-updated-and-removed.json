@@ -1,0 +1,70 @@
+{
+  "name": "A host updated, and Ravine taken off it",
+  "what": "When a host runs another version than your Mac app, the Hosts panel says so and Update host sends the matching programs the way setup did. `ravine host uninstall`, run on the host, removes what setup installed: the service, the programs and the runtime. It leaves the data directory unless you ask, and says what it left.",
+  "needs": [
+    "host-set-up-from-add-host"
+  ],
+  "scenarios": [
+    {
+      "id": "host-of-another-version-is-updated",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine"
+      ],
+      "given": "A live host whose engine speaks an older protocol than the Mac app.",
+      "when": "The user presses Update host.",
+      "then": [
+        {
+          "id": "computers-kept",
+          "check": "The host's computers, checkpoints and secrets are as they were."
+        },
+        {
+          "id": "versions-match",
+          "check": "The host is Live at the Mac app's version."
+        }
+      ]
+    },
+    {
+      "id": "update-refused-while-it-would-stop-work",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "cli"
+      ],
+      "given": "A host with a computer running.",
+      "when": "Update host is asked.",
+      "contrast": "With every computer stopped, the update runs.",
+      "then": [
+        {
+          "id": "nothing-replaced",
+          "check": "No program is replaced, and the running computers are named."
+        }
+      ]
+    },
+    {
+      "id": "uninstall-removes-only-what-setup-installed",
+      "kind": "use",
+      "surfaces": [
+        "cli"
+      ],
+      "given": "A host set up by `ravine host prepare`.",
+      "when": "`ravine host uninstall` runs there.",
+      "then": [
+        {
+          "id": "installed-files-gone",
+          "check": "Every file and service on the setup's install list is removed, and nothing else."
+        },
+        {
+          "id": "data-kept-and-named",
+          "check": "The data directory is kept and its path printed."
+        }
+      ]
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "A host that cannot be updated drifts from the app and stops answering (`VersionUnsupported`), and what Ravine installs it must be able to remove."
+  }
+}
