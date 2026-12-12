@@ -1,0 +1,12 @@
+{
+  "asks": "When does a recipe's lock change?",
+  "answer": "Only when you ask. `ravine recipe update <recipe>` resolves the lock again: the newest commit of nixpkgs, and the newest version of every package and tool the recipe does not pin. `ravine recipe update <recipe> <tool>` moves that one tool and nothing else. Ravine shows what would change, old version beside new, and writes the new lock after your yes. Adding a recipe again after editing it resolves only the lines that changed. Nothing else moves a lock: not a build, not a new computer, not time. A pin the new lock cannot satisfy refuses the update and names the line; the old lock stays.",
+  "needs": [
+    "nix-under-recipes-v2",
+    "tools-fetched-by-recipe"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "You decide the day versions move, and you see the change before it is made."
+  }
+}

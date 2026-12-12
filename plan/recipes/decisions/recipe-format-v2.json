@@ -1,0 +1,14 @@
+{
+  "asks": "In which format is a recipe written?",
+  "answer": "A recipe is a short file in TOML. It names the system, the pieces it includes (once `recipes-of-pieces` is built), its packages, its tools, and the rules, secrets, channels and resources its computer needs. A package is written by its nixpkgs attribute, a tool by a name of its own, and each takes either an exact version, which pins it, or `latest`, which follows the newest when the recipe's lock is updated. The format is Ravine's own, in the shape devbox and Flox use for the same job, so that a person reads a recipe in a minute and a model writes one correctly. Before making or starting a computer, Ravine runs a fail-closed preflight plan that lists the exact versions and checksums the lock holds, every host the build reaches and which tool asks for it, and every requested host, secret, channel and resource, for your yes. It names any line it cannot use, and refuses to start if a required capability cannot be satisfied.",
+  "needs": [
+    "recipe-pieces"
+  ],
+  "replaces": [
+    "recipe-format"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "The recipe says what you want in words you would use, and the plan shows exactly what that became before anything is built."
+  }
+}

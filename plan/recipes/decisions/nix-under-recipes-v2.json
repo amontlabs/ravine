@@ -1,0 +1,14 @@
+{
+  "asks": "Is Nix the base of recipes?",
+  "answer": "Ravine builds each recipe with Nix. A recipe has a lock: one commit of `nixpkgs-unstable`, the exact version of every package and tool, and a checksum for every tool, so the same recipe and lock make the same computer again. Ravine fixes no commit of nixpkgs of its own. A user does not write Nix: a recipe names packages, tools and pieces, and Ravine turns it into Nix, as devbox and Flox do. A package nixpkgs marks unfree is refused by name: such a program is written as a tool. Ravine builds a recipe inside an isolated, secret-free blank computer made for the build, never on the host, with Nix evaluated in pure mode. That computer reaches only Nix's own sources and the hosts of the recipe's tools, each shown in the preflight plan. Whoever writes a new piece may use Nix inside it. What Nix cannot describe, Ravine does as steps of its own. If Nix cannot build a recipe, no computer is made, and Ravine shows the package that failed and why.",
+  "needs": [
+    "recipe-pieces"
+  ],
+  "replaces": [
+    "nix-under-recipes"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "A commit fixed in the engine goes stale with every release of every package; a lock per recipe stays exact and can move."
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "asks": "When a recipe's lock moves, what happens to the computers already made from it?",
+  "answer": "Nothing. A computer keeps what the lock held when it was made, and Ravine never changes the programs inside a computer after that. Ravine shows which lock a computer was made from and whether its recipe has moved since. To catch up, you make a new computer from the recipe, or you update a tool inside the computer yourself. In a computer, `~/.local/bin` comes before the recipe's programs, so what you or a tool's own updater installs there is what runs, and it is only on that computer.",
+  "needs": [
+    "recipe-lock-moves-on-update"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "It needs no new way into a running computer, and a tool's own updater already does the job for the programs that change most."
+  }
+}

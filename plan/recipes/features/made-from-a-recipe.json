@@ -1,16 +1,18 @@
 {
   "name": "A computer made from a recipe",
-  "what": "A Linux computer starts blank, as a bare Ubuntu machine, and its recipe says what goes in it. Ravine makes the whole working Linux computer from the recipe: a pinned Ubuntu base system, then a layer built by Nix inside an isolated, secret-free blank computer (with coding agents fetched by pinned version and checksum), cached once per host and cloned with fresh machine identity for every new computer. When creating a computer on a remote host, the recipe and its version lock travel with the create call. Ravine keeps the recipe as a property of the computer, not as a folder in one of your repositories. macOS computers made from a recipe live in `macos-made-from-a-recipe`.",
+  "what": "A Linux computer starts blank, as a bare Ubuntu machine, and its recipe says what goes in it. Ravine makes the whole working Linux computer from the recipe: a pinned Ubuntu base system, then a layer built by Nix inside an isolated, secret-free blank computer (with tools fetched from their vendor at the version and checksum the recipe's lock holds), cached once per host and cloned with fresh machine identity for every new computer. When creating a computer on a remote host, the recipe and its version lock travel with the create call. Ravine keeps the recipe as a property of the computer, not as a folder in one of your repositories. macOS computers made from a recipe live in `macos-made-from-a-recipe`.",
   "needs": [
     "blank-computer",
     "what-a-recipe-sets-up",
     "recipe-stored-by-ravine",
     "no-project-folder",
-    "nix-under-recipes",
+    "nix-under-recipes-v2",
     "recipe-shape",
-    "recipe-format",
+    "recipe-format-v2",
     "nix-store-shared",
-    "claude-code-fetched-by-recipe",
+    "tools-fetched-by-recipe",
+    "recipe-lock-moves-on-update",
+    "computer-keeps-its-lock",
     "meanings-for-recipes",
     "computer-image",
     "computers-linux-main-on-a-mac",
@@ -26,7 +28,7 @@
         "helper",
         "guest"
       ],
-      "given": "A valid Ravine TOML recipe naming Linux packages, resources, and allowed hosts.",
+      "given": "A valid Ravine TOML recipe naming Linux packages, tools, resources, and allowed hosts.",
       "when": "The user registers the recipe, approves the preflight plan, and creates two computers from it.",
       "then": [
         {
@@ -40,27 +42,75 @@
       ]
     },
     {
-      "id": "recipe-preflight-refuses-unknown-capability-or-bad-checksum",
+      "id": "recipe-preflight-refuses-unknown-capability-or-unfree-package",
       "kind": "failure",
       "surfaces": [
         "cli",
         "engine"
       ],
-      "given": "A TOML recipe with an unsupported capability, unknown key, or mismatched coding-agent SHA-256 checksum.",
-      "when": "The user runs recipe preflight or attempts to create a computer from the recipe.",
-      "contrast": "A valid recipe with matching checksums passes preflight and builds cleanly.",
+      "given": "A TOML recipe with an unsupported capability, an unknown key, an `[agents]` section, a tool whose address is not a plain https address of a public host, or a package nixpkgs marks unfree.",
+      "when": "The user runs recipe preflight or attempts to add the recipe.",
+      "contrast": "A valid recipe with free packages and well-formed tools passes preflight.",
       "then": [
         {
           "id": "refused-fail-closed",
-          "check": "Ravine fails closed, names the offending line or checksum mismatch, and creates no computer."
+          "check": "Ravine fails closed, names the offending line, and writes no lock and creates no computer."
         }
+      ]
+    },
+    {
+      "id": "tool-download-differs-from-the-lock",
+      "kind": "failure",
+      "surfaces": [
+        "cli",
+        "engine",
+        "helper"
       ],
-      "at": "engine/src/recipes/builder_test.zig::recipe-preflight-refuses-unknown-capability-or-bad-checksum"
+      "given": "A registered recipe whose lock holds a tool's SHA-256, and a vendor address that now serves other bytes for that version.",
+      "when": "The user builds the recipe.",
+      "contrast": "With the bytes the lock names, the same build ends with a kept disk.",
+      "then": [
+        {
+          "id": "no-disk-kept",
+          "check": "The build fails at the fetch, no disk enters the cache and no computer is made."
+        },
+        {
+          "id": "names-the-tool",
+          "check": "Ravine names the tool and says its download does not match the lock."
+        },
+        {
+          "id": "lock-unchanged",
+          "check": "The lock is byte for byte what it was."
+        }
+      ]
+    },
+    {
+      "id": "lock-moves-only-on-update",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A registered recipe with one tool at `latest` and one pinned, a computer made from it, and a vendor that has since released a newer version of both.",
+      "when": "The user builds the recipe again, then runs `ravine recipe update`, approves, and makes a second computer.",
+      "then": [
+        {
+          "id": "build-does-not-move-the-lock",
+          "check": "Building again changes nothing in the lock and reuses the kept disk."
+        },
+        {
+          "id": "update-moves-latest-only",
+          "check": "After the update the lock holds the newer version and checksums of the `latest` tool; the pinned tool is unchanged."
+        },
+        {
+          "id": "old-computer-untouched",
+          "check": "The first computer still holds the old version; the second holds the new one."
+        }
+      ]
     }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Tasks that start ready, Linux computers beside main and the list of what is only on a computer all need computers made from a text you can read."
-  },
-  "verdict": "take"
+  }
 }
