@@ -9,5 +9,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Every computer's sshd is reachable only through `ssh <server> ravine proxy-vm`, so SSH login to the server is already the authority. A server CA lets a second Mac reach existing computers with zero guest writes and removes per-device key lists and misleading in-app revoke buttons."
-  }
+  },
+  "verdict": "take"
 }
