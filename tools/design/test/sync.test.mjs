@@ -65,6 +65,12 @@ test('buildOutputs rejects mismatched dark/light color keys and invalid gate ang
     geom.aperture.gateAnglesDeg.limited = 120;
     fs.writeFileSync(geomPath, JSON.stringify(geom));
     assert.throws(() => buildOutputs(dir), /Invalid aperture gate angles/);
+
+    copyDesignInto(dir);
+    const badOv = JSON.parse(fs.readFileSync(geomPath, 'utf8'));
+    badOv.overviewTimeline.railOffsetPt = badOv.overviewTimeline.laneHeightPt;
+    fs.writeFileSync(geomPath, JSON.stringify(badOv));
+    assert.throws(() => buildOutputs(dir), /Invalid overviewTimeline geometry/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

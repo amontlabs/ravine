@@ -2675,7 +2675,10 @@ function fadeCue(el) { if (el) el.classList.toggle('more-b', el.scrollHeight - e
    Overview: the branching peer timeline above, the linked History below.
    ============================================================================================ */
 const OV = { lanes: [], t0: 0, t1: 0, w: 0, stat: null, statKey: '', hov: null };
-const LANE_H = G.overviewTimeline.laneHeightPt;
+const OV_G = G.overviewTimeline;
+const LANE_H = OV_G.laneHeightPt;
+const OV_RAIL = OV_G.railOffsetPt;
+const OV_MAX_RIDGE_BINS = 4096;
 function ovLanes() {
   const kids = new Map(), roots = [];
   for (const id of S.W.order) { const c = comp(id), p = c.parent && comp(c.parent.cid) ? c.parent.cid : null; if (p) { if (!kids.has(p)) kids.set(p, []); kids.get(p).push(id); } else roots.push(id); }
@@ -2791,8 +2794,8 @@ function ovLocal(e) { const r = $('#lnc').getBoundingClientRect(), k = r.width /
 function ovHit(p) {
   const i = Math.floor(p.y / LANE_H), L = OV.lanes[i]; if (!L) return null;
   const y0 = i * LANE_H;
-  if (L.c && p.y - y0 < 18) {
-    let best = null, bd = 5;
+  if (L.c && p.y - y0 >= OV_G.checkpointHitMinYPt) {
+    let best = null, bd = 6;
     for (const mk of L.c.cps) { const d = Math.abs(ovX(mk.t) - p.x); if (d <= bd) { bd = d; best = mk; } }
     if (best) return { mk: best, cid: L.id, lane: L };
   }
@@ -2813,14 +2816,15 @@ function drawOverview(overlayOnly) {
   x.drawImage(OV.stat, 0, 0, W, Hh);
   // NOW in neutral ink
   const nx = Math.round(ovX(S.W.now)); x.fillStyle = TC.ink; x.globalAlpha = .35; x.fillRect(nx, 0, 1, Hh); x.globalAlpha = 1;
-  if (OV.hit && OV.hit.mk) { const mx = ovX(OV.hit.mk.t), i = lanes.findIndex(L => L.id === OV.hit.cid); x.strokeStyle = TC.ink; x.lineWidth = 1; x.beginPath(); x.arc(mx, i * LANE_H + 10.5, 5, 0, Math.PI * 2); x.stroke(); }
-  if (S.ov.shiftA) { const L = lanes.findIndex(l => l.id === S.ov.shiftA.cid), mk = comp(S.ov.shiftA.cid)?.cps.find(m => m.n === S.ov.shiftA.n); if (mk && L >= 0) { x.strokeStyle = TC.clay; x.lineWidth = 1.5; x.beginPath(); x.arc(ovX(mk.t), L * LANE_H + 10.5, 5.5, 0, Math.PI * 2); x.stroke(); } }
+  const markY = OV_RAIL + 5.5;
+  if (OV.hit && OV.hit.mk) { const mx = ovX(OV.hit.mk.t), i = lanes.findIndex(L => L.id === OV.hit.cid); x.strokeStyle = TC.ink; x.lineWidth = 1; x.beginPath(); x.arc(mx, i * LANE_H + markY, 5, 0, Math.PI * 2); x.stroke(); }
+  if (S.ov.shiftA) { const L = lanes.findIndex(l => l.id === S.ov.shiftA.cid), mk = comp(S.ov.shiftA.cid)?.cps.find(m => m.n === S.ov.shiftA.n); if (mk && L >= 0) { x.strokeStyle = TC.clay; x.lineWidth = 1.5; x.beginPath(); x.arc(ovX(mk.t), L * LANE_H + markY, 5.5, 0, Math.PI * 2); x.stroke(); } }
   // the History crosshair, in clay
   const cr = S.ov.cross;
   if (cr) {
     const cx = Math.round(ovX(cr.t)), i = lanes.findIndex(L => L.id === cr.cid);
     x.fillStyle = TC.clay; x.fillRect(cx, 0, 1, Hh);
-    if (i >= 0) { x.strokeStyle = TC.clay; x.lineWidth = 1.5; x.fillStyle = TC.e1; x.beginPath(); x.arc(cx + .5, i * LANE_H + 14.5, 3.5, 0, Math.PI * 2); x.fill(); x.stroke(); }
+    if (i >= 0) { x.strokeStyle = TC.clay; x.lineWidth = 1.5; x.fillStyle = TC.e1; x.beginPath(); x.arc(cx + .5, i * LANE_H + OV_RAIL + .5, 3.5, 0, Math.PI * 2); x.fill(); x.stroke(); }
   }
   drawAxis(ax, W, dpr);
 }
@@ -2856,82 +2860,387 @@ function drawAxis(ax, W, dpr) {
     x.fillStyle = TC.clay; x.fillRect(Math.round(cx), 20, 1, h - 20);
   }
 }
+// Continuous density-based activity ridge profile for one Overview lane: local histogram
+// smoothed with a triangular kernel, normalized and lifted above the baseline.
+function ovRidgeProfile(left, right, bins, maxH) {
+  const n = bins.length;
+  if (right - left < 3 || n < 2 || maxH <= 0) return null;
+  let maxBin = 0;
+  for (let i = 0; i < n; i++) if (bins[i] > maxBin) maxBin = bins[i];
+  if (maxBin === 0) return null;
+  const r = OV_G.ridgeSmoothRadius, denom = (r + 1) * (r + 1);
+  const sw = OV_G.ridgeSmoothWeight, rw = 1 - sw;
+  const raw = new Float64Array(n);
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    let v = 0;
+    const lo = Math.max(0, i - r), hi = Math.min(n - 1, i + r);
+    for (let k = lo; k <= hi; k++) v += bins[k] * (r + 1 - Math.abs(k - i)) / denom;
+    const h = (v * sw + bins[i] * rw) / maxBin;
+    raw[i] = h;
+    if (h > peak) peak = h;
+  }
+  const largest = Math.max(OV_G.ridgePeakFloor, peak);
+  const xs = new Float64Array(n), heights = new Float64Array(n);
+  const step = (right - left) / (n - 1);
+  for (let i = 0; i < n; i++) {
+    xs[i] = left + i * step;
+    heights[i] = raw[i] > 0 ? maxH * Math.pow(raw[i] / largest, OV_G.ridgeExponent) : 0;
+  }
+  return { xs, heights };
+}
+// Smooth horizontal-tangent S-curve connecting a parent checkpoint on its baseline to a fork's baseline.
+function ovForkCurve(fx, fy, tx, ty, childEndX) {
+  const maxElbow = OV_G.forkMaxElbowPt;
+  const joinX = Math.max(tx, fx);
+  const dx = joinX - fx;
+  let curveEndX, endX;
+  if (dx >= 10) {
+    curveEndX = fx + Math.min(maxElbow, dx);
+    endX = joinX;
+  } else {
+    const span = Math.max(dx, childEndX - fx);
+    const drop = span >= 3 ? Math.min(14, span) : Math.max(0, dx);
+    curveEndX = fx + drop;
+    endX = Math.max(joinX, curveEndX);
+  }
+  const cSpan = curveEndX - fx;
+  return { fx, fy, cp1x: fx + cSpan * 0.65, cp2x: fx + cSpan * 0.35, curveEndX, endX, ty, railStartX: Math.max(joinX, curveEndX) };
+}
+function traceForkCurve(x, f) {
+  x.beginPath();
+  x.moveTo(f.fx, f.fy);
+  x.bezierCurveTo(f.cp1x, f.fy, f.cp2x, f.ty, f.curveEndX, f.ty);
+  if (f.endX > f.curveEndX) x.lineTo(f.endX, f.ty);
+}
+// X coordinate where a fork S-curve crosses vertical position y (null if y is outside [fy, ty]).
+function forkCrossX(f, y) {
+  const lo = Math.min(f.fy, f.ty), hi = Math.max(f.fy, f.ty);
+  if (y <= lo || y >= hi || hi - lo < 1) return null;
+  const u = (y - f.fy) / (f.ty - f.fy);
+  let a = 0, b = 1;
+  for (let i = 0; i < 12; i++) {
+    const m = (a + b) * 0.5;
+    if (m * m * (3 - 2 * m) < u) a = m; else b = m;
+  }
+  const t = (a + b) * 0.5, mt = 1 - t;
+  return mt * mt * mt * f.fx + 3 * mt * mt * t * f.cp1x + 3 * mt * t * t * f.cp2x + t * t * t * f.curveEndX;
+}
+function ovLaneAlpha(state) {
+  return state === 'stopped' ? 0.50 : state === 'paused' ? 0.67 : state === 'notObserved' ? 0.55 : 0.94;
+}
 function ovStatic(W, Hh, dpr) {
   if (!OV.stat) OV.stat = document.createElement('canvas');
   OV.stat.width = Math.round(W * dpr); OV.stat.height = Math.round(Hh * dpr);
   const x = OV.stat.getContext('2d'); x.setTransform(dpr, 0, 0, dpr, 0, 0); x.clearRect(0, 0, W, Hh);
   const lanes = OV.lanes, idx = new Map(lanes.map((L, i) => [L.id, i]));
   const mono = getComputedStyle(document.body).getPropertyValue('--mono');
-  x.fillStyle = TC.line; for (let i = 1; i < lanes.length; i++) x.fillRect(0, i * LANE_H - .5, W, 1);
-  // fork elbows first, in the faint line colour, so the lanes they pass draw over them
-  lanes.forEach((L, i) => {
-    const ry = i * LANE_H + 16, from = L.g ? L.g.from : L.c.parent;
-    if (!from || !idx.has(from.cid)) return;
-    const p = comp(from.cid), mk = p && p.cps.find(m => m.n === (L.g ? from.cp : from.cp));
-    if (mk) elbow(x, ovX(mk.t), idx.get(from.cid) * LANE_H + 16.5, ovX(L.g ? L.g.t0 : L.c.start), ry + .5, !!L.g);
-  });
-  lanes.forEach((L, i) => {
-    const y0 = i * LANE_H, ry = y0 + 16;
+  const nowX = ovX(S.W.now), maxRidgeH = OV_RAIL - OV_G.ridgeTopInsetPt;
+
+  // 1. Horizontal 1px lane dividers
+  x.fillStyle = TC.line;
+  for (let i = 1; i < lanes.length; i++) x.fillRect(0, i * LANE_H - .5, W, 1);
+
+  // Precompute lane bounds, activity profiles, gaps, refused columns and fork curves.
+  const laneMeta = new Array(lanes.length);
+  const forks = [];
+  const forkSourceCps = new Map();
+  for (let i = 0; i < lanes.length; i++) {
+    const L = lanes[i], y0 = i * LANE_H, ry = y0 + OV_RAIL + .5;
     if (L.g) {
-      const g = L.g, a = ovX(g.t0), b = ovX(S.W.now);
-      x.strokeStyle = TC.ink3; x.setLineDash([3, 3]); x.lineWidth = 1; x.beginPath(); x.moveTo(a, ry + .5); x.lineTo(b, ry + .5); x.stroke(); x.setLineDash([]);
-      x.strokeRect(a + .5, y0 + 20.5, Math.max(4, b - a), 19);
-      return;
+      const a = ovX(L.g.t0), endX = Math.max(a + 4, nowX);
+      laneMeta[i] = { isGhost: true, y0, ry, a, endX, fork: null };
+    } else {
+      const c = L.c, a = ovX(c.start), endT = c.end || S.W.now, b = ovX(endT);
+      const railEnd = (c.state === 'stopped' || c.state === 'paused') ? Math.max(b, Math.min(nowX - 8, a + 10)) : b;
+      const leftT = Math.max(OV.t0, c.start), rightT = Math.min(OV.t1, endT);
+      const leftX = ovX(leftT), rightX = ovX(rightT);
+      const gaps = [], deniedXs = [], reportXs = [], unreadableXs = [], controlXs = [];
+      let profile = null;
+      if (rightX - leftX >= 3 && rightT > leftT) {
+        const n = Math.min(OV_MAX_RIDGE_BINS, Math.max(2, Math.ceil((rightX - leftX) / OV_G.ridgeBinWidthPt)));
+        const bins = new Uint32Array(n);
+        const deniedBin = new Uint8Array(n);
+        const invSpan = n / (rightX - leftX);
+        const knotX = col => leftX + col * (rightX - leftX) / (n - 1);
+        for (const l of c.lines) {
+          if (l.is === 'gap') {
+            if (l.t >= OV.t0 && l.t <= OV.t1) gaps.push(l.t);
+            continue;
+          }
+          const lx = ovX(l.t);
+          if (l.is === 'unreadable') {
+            if (l.t >= OV.t0 && l.t <= OV.t1) unreadableXs.push(lx);
+            continue;
+          }
+          if (l.st === 4 || l.is === 'report') {
+            if (l.t >= OV.t0 && l.t <= OV.t1) reportXs.push(lx);
+            continue;
+          }
+          if (l.k === 'control') {
+            if (l.f.action !== 'checkpoint' && l.t >= OV.t0 && l.t <= OV.t1) controlXs.push(lx);
+            continue;
+          }
+          if (l.st >= 0 && l.st <= 3 && lx >= leftX && lx <= rightX) {
+            const bi = Math.min(n - 1, Math.floor((lx - leftX) * invSpan));
+            if (l.st === 3 && l.f.denied) {
+              if (!deniedBin[bi]) { deniedBin[bi] = 1; bins[bi]++; deniedXs.push(knotX(bi)); }
+            } else {
+              bins[bi]++;
+            }
+          }
+        }
+        profile = ovRidgeProfile(leftX, rightX, bins, maxRidgeH);
+      } else {
+        for (const l of c.lines) {
+          if (l.t < OV.t0 || l.t > OV.t1) continue;
+          if (l.is === 'gap') gaps.push(l.t);
+          else if (l.is === 'unreadable') unreadableXs.push(ovX(l.t));
+          else if (l.st === 4 || l.is === 'report') reportXs.push(ovX(l.t));
+          else if (l.k === 'control' && l.f.action !== 'checkpoint') controlXs.push(ovX(l.t));
+          else if (l.st === 3 && l.f.denied) deniedXs.push(ovX(l.t));
+        }
+      }
+      laneMeta[i] = { isGhost: false, y0, ry, a, b, railEnd, leftX, rightX, profile, gaps, deniedXs, reportXs, unreadableXs, controlXs, fork: null };
     }
-    const c = L.c, a = ovX(c.start), endT = c.end || S.W.now, b = ovX(endT);
-    // rail
-    x.fillStyle = TC.ink3; x.globalAlpha = .7; x.fillRect(a, ry, b - a, 1); x.globalAlpha = 1;
-    // grain
-    const ncol = Math.ceil(W / 2) + 1, cnt = new Uint16Array(5 * ncol), den = new Uint8Array(ncol), ctl = new Uint8Array(ncol), gaps = [];
-    for (const l of c.lines) {
-      const col = (ovX(l.t) / 2) | 0; if (col < 0 || col >= ncol) continue;
-      if (l.st >= 0) { if (l.st === 3 && l.f.denied) den[col] = 1; else if (cnt[l.st * ncol + col] < 60000) cnt[l.st * ncol + col]++; }
-      else if (l.is === 'gap') gaps.push(l.t); else if (l.k === 'control' && l.f.action !== 'checkpoint') ctl[col] = 1;
-    }
-    x.fillStyle = TC.ink;
-    const dim = c.state === 'stopped' ? .45 : c.state === 'paused' ? .6 : .8;
-    for (let st = 0; st < 4; st++) {
-      const yc = y0 + 21 + st * 4 + 1.5; x.globalAlpha = dim; x.beginPath();
-      for (let col = 0; col < ncol; col++) { const n = cnt[st * ncol + col]; if (!n) continue; const h = n === 1 ? 1 : n <= 3 ? 2 : 3; x.rect(col * 2, yc - h / 2, 1, h); }
-      x.fill();
-    }
-    { const yc = y0 + 21 + 16 + 1.5; x.globalAlpha = dim; x.beginPath(); for (let col = 0; col < ncol; col++) if (cnt[4 * ncol + col]) x.rect(col * 2, yc, 1, 1); x.fill(); }
-    x.globalAlpha = 1; x.fillStyle = TC.carmine; x.beginPath();
-    { const yc = y0 + 21 + 12 + 1.5; for (let col = 0; col < ncol; col++) if (den[col]) { x.rect(col * 2 - 1, yc - 1, 3, 1); x.rect(col * 2 - 1, yc + 1, 3, 1); } }
+  }
+  for (let i = 0; i < lanes.length; i++) {
+    const L = lanes[i], meta = laneMeta[i];
+    const from = L.g ? L.g.from : L.c.parent;
+    if (!from || !idx.has(from.cid)) continue;
+    const pIdx = idx.get(from.cid), p = comp(from.cid), mk = p && p.cps.find(m => m.n === from.cp);
+    if (!mk) continue;
+    const curve = ovForkCurve(ovX(mk.t), pIdx * LANE_H + OV_RAIL + .5, meta.a, meta.ry, meta.isGhost ? meta.endX : meta.railEnd);
+    curve.dashed = !!L.g;
+    forks.push(curve);
+    meta.fork = curve;
+    let set = forkSourceCps.get(from.cid);
+    if (!set) forkSourceCps.set(from.cid, set = new Set());
+    set.add(mk.n);
+  }
+
+  // 2. Continuous activity ridges (translucent body fill + nested topographic contours)
+  x.lineJoin = 'round'; x.lineCap = 'round';
+  for (let i = 0; i < lanes.length; i++) {
+    const L = lanes[i], meta = laneMeta[i];
+    if (meta.isGhost || !meta.profile) continue;
+    const { xs, heights } = meta.profile;
+    const n = xs.length, ry = meta.ry, laneAlpha = ovLaneAlpha(L.c.state);
+    x.fillStyle = TC.ink2;
+    x.globalAlpha = OV_G.ridgeFillOpacity * laneAlpha;
+    x.beginPath();
+    x.moveTo(meta.leftX, ry);
+    for (let j = 0; j < n; j++) x.lineTo(xs[j], ry - heights[j]);
+    x.lineTo(meta.rightX, ry);
+    x.closePath();
     x.fill();
-    x.fillStyle = TC.ink3; x.beginPath(); for (let col = 0; col < ncol; col++) if (ctl[col]) x.rect(col * 2, ry + 1, 1, 3); x.fill();
-    for (const t of gaps) { const gx = Math.round(ovX(t)); x.fillStyle = TC.amber; for (let y = y0 + 4; y < y0 + 44; y += 4) x.fillRect(gx, y, 1, 2); }
-    // ends
-    if (c.state === 'stopped') { x.strokeStyle = TC.ink2; x.lineWidth = 1; x.strokeRect(Math.round(b) + .5, ry - 2.5, 5, 5); }
-    else if (c.state === 'paused') { x.fillStyle = TC.ink2; x.fillRect(Math.round(b) + 2, ry - 3, 1, 7); x.fillRect(Math.round(b) + 5, ry - 3, 1, 7); }
-    if (S.W.links.some(k => k.cid === c.id)) { x.fillStyle = TC.amber; x.beginPath(); x.arc(ovX(S.W.now) + 12, ry + .5, 3, 0, Math.PI * 2); x.fill(); }
-    // restores, dotted
+
+    x.strokeStyle = TC.ink2;
+    x.lineWidth = OV_G.ridgeStrokeWidthPt;
+    for (let ci = 0; ci < OV_G.ridgeContourCount; ci++) {
+      const k = 1 - ci / OV_G.ridgeContourCount;
+      const op = ci === 0 ? OV_G.ridgeCrestOpacity : OV_G.ridgeInnerBaseOpacity + ci * OV_G.ridgeInnerStepOpacity;
+      x.globalAlpha = op * laneAlpha;
+      x.beginPath();
+      let open = false;
+      for (let j = 0; j < n - 1; j++) {
+        if (heights[j] === 0 && heights[j + 1] === 0) { open = false; continue; }
+        if (!open) { x.moveTo(xs[j], ry - heights[j] * k); open = true; }
+        x.lineTo(xs[j + 1], ry - heights[j + 1] * k);
+      }
+      x.stroke();
+    }
+  }
+  x.globalAlpha = 1;
+
+  // 3. Fork branching curve knockout halo (transparent clear so e2 row hover shines through)
+  if (forks.length) {
+    x.save();
+    x.globalCompositeOperation = 'destination-out';
+    x.strokeStyle = '#000';
+    x.lineWidth = OV_G.forkHaloWidthPt;
+    x.lineCap = 'butt';
+    x.lineJoin = 'round';
+    for (const f of forks) { traceForkCurve(x, f); x.stroke(); }
+    x.restore();
+  }
+
+  // 4. Baseline rails & ghost lane outlines
+  for (let i = 0; i < lanes.length; i++) {
+    const L = lanes[i], meta = laneMeta[i];
+    if (meta.isGhost) {
+      x.save();
+      x.strokeStyle = TC.ink3; x.setLineDash([3, 3]); x.lineWidth = 1;
+      x.beginPath(); x.moveTo(meta.a, meta.ry); x.lineTo(meta.endX, meta.ry); x.stroke();
+      x.strokeRect(meta.a + .5, meta.y0 + 11.5, Math.max(4, meta.endX - meta.a), OV_RAIL - 11.5);
+      x.restore();
+      continue;
+    }
+    const railStart = meta.fork ? Math.min(meta.railEnd, meta.fork.railStartX) : meta.a;
+    if (!meta.fork || meta.railEnd > railStart) {
+      x.save();
+      x.strokeStyle = TC.ink2;
+      x.globalAlpha = ovLaneAlpha(L.c.state);
+      x.lineWidth = OV_G.railStrokeWidthPt;
+      x.lineCap = 'butt';
+      x.beginPath();
+      x.moveTo(railStart, meta.ry);
+      x.lineTo(meta.fork ? meta.railEnd : Math.max(railStart + 1, meta.railEnd), meta.ry);
+      x.stroke();
+      x.restore();
+    }
+  }
+
+  // 5. Clear branching lines on top of baselines
+  if (forks.length) {
+    x.save();
+    x.strokeStyle = TC.ink3;
+    x.lineWidth = OV_G.forkStrokeWidthPt;
+    x.lineCap = 'round';
+    x.lineJoin = 'round';
+    for (const f of forks) {
+      x.globalAlpha = f.dashed ? 0.72 : 0.85;
+      x.setLineDash(f.dashed ? [3, 3] : []);
+      traceForkCurve(x, f);
+      x.stroke();
+    }
+    x.restore();
+  }
+
+  // 6. Per-lane restore arcs, gaps, refused hosts, end caps, waiting dots, checkpoints & #N labels
+  for (let i = 0; i < lanes.length; i++) {
+    const L = lanes[i], meta = laneMeta[i];
+    if (meta.isGhost) continue;
+    const c = L.c, y0 = meta.y0, ry = meta.ry;
+
+    // Restores, dotted Bezier curving cleanly inside the lane above the baseline
     for (const l of c.lines) if (l.k === 'control' && l.f.action === 'restore') {
       const to = c.cps.find(m => m.n === l.f.checkpoint) || lineageMarks(c.id).find(m => m.n === l.f.checkpoint); if (!to) continue;
-      const xa = ovX(l.t), xb = ovX(to.t); x.strokeStyle = TC.ink2; x.lineWidth = 1; x.setLineDash([1.5, 2]);
-      x.beginPath(); x.moveTo(xa, ry - 1); x.bezierCurveTo(xa, y0 - 1, xb, y0 - 1, xb, ry - 1); x.stroke(); x.setLineDash([]);
+      const xa = ovX(l.t), xb = ovX(to.t);
+      x.save(); x.strokeStyle = TC.ink2; x.lineWidth = 1; x.setLineDash([1.5, 2]);
+      x.beginPath(); x.moveTo(xa, ry - 1); x.bezierCurveTo(xa, y0 + 6, xb, y0 + 6, xb, ry - 1); x.stroke();
+      x.restore();
     }
-    // stems and labels
-    x.font = '500 9.5px ' + mono; const placed = [];
-    const cps = c.cps.slice().sort((p, q) => (p.trigger === 'asked' ? 0 : 1) - (q.trigger === 'asked' ? 0 : 1) || q.t - p.t);
+
+    // Record gaps: vertical dashed amber cutting through ridge and baseline
+    if (meta.gaps.length) {
+      x.save(); x.strokeStyle = TC.amber; x.lineWidth = 1.5; x.setLineDash([2, 2]);
+      x.beginPath();
+      for (const t of meta.gaps) { const gx = Math.round(ovX(t)) + .5; x.moveTo(gx, y0 + 4); x.lineTo(gx, y0 + LANE_H - 4); }
+      x.stroke();
+      x.restore();
+    }
+
+    // Control ticks hanging below baseline (1×3 ink3, coalesced within 3pt)
+    if (meta.controlXs.length) {
+      meta.controlXs.sort((u, v) => u - v);
+      x.save(); x.fillStyle = TC.ink3; x.globalAlpha = 0.7;
+      x.beginPath();
+      let lastX = -1e9;
+      for (const cx of meta.controlXs) {
+        if (cx - lastX < 3) continue;
+        lastX = cx;
+        x.rect(Math.round(cx), y0 + OV_RAIL + 1, 1, 3);
+      }
+      x.fill();
+      x.restore();
+    }
+
+    // Unverified reports: dotted specks below baseline, never raising the fact ridge
+    if (meta.reportXs.length) {
+      meta.reportXs.sort((u, v) => u - v);
+      x.save(); x.fillStyle = TC.ink2; x.globalAlpha = 0.85;
+      x.beginPath();
+      let lastX = -1e9;
+      for (const rx of meta.reportXs) {
+        if (rx - lastX < 3) continue;
+        lastX = rx;
+        const px = Math.round(rx);
+        x.rect(px, y0 + OV_RAIL + 2, 1, 1);
+        x.rect(px, y0 + OV_RAIL + 4, 1, 1);
+      }
+      x.fill();
+      x.restore();
+    }
+
+    // Unreadable lines: hollow tick on baseline, never raising the fact ridge
+    if (meta.unreadableXs.length) {
+      meta.unreadableXs.sort((u, v) => u - v);
+      x.save(); x.strokeStyle = TC.ink2; x.lineWidth = 1; x.globalAlpha = 0.9;
+      let lastX = -1e9;
+      for (const ux of meta.unreadableXs) {
+        if (ux - lastX < 4) continue;
+        lastX = ux;
+        x.strokeRect(Math.round(ux) - .5, ry - 2, 2, 4);
+      }
+      x.restore();
+    }
+
+    // Refused host contacts: compact carmine ticks along the baseline (coalesced within 4pt)
+    if (meta.deniedXs.length) {
+      meta.deniedXs.sort((u, v) => u - v);
+      x.save(); x.strokeStyle = TC.carmine; x.lineWidth = 1.5;
+      x.beginPath();
+      let lastX = -1e9;
+      for (const dx of meta.deniedXs) {
+        if (dx - lastX < 4) continue;
+        lastX = dx;
+        const rx = Math.round(dx) + .5;
+        x.moveTo(rx, ry - 4.5); x.lineTo(rx, ry + 2.5);
+      }
+      x.stroke();
+      x.restore();
+    }
+
+    // End caps & waiting link dot centered on the baseline
+    if (c.state === 'stopped') { x.strokeStyle = TC.ink2; x.lineWidth = 1; x.strokeRect(Math.round(meta.railEnd) + .5, ry - 2.5, 5, 5); }
+    else if (c.state === 'paused') { x.fillStyle = TC.ink2; x.fillRect(Math.round(meta.railEnd) + 2, y0 + OV_RAIL - 3, 1, 7); x.fillRect(Math.round(meta.railEnd) + 5, y0 + OV_RAIL - 3, 1, 7); }
+    if (S.W.links.some(k => k.cid === c.id)) { x.fillStyle = TC.amber; x.beginPath(); x.arc(nowX + 12, ry, 3, 0, Math.PI * 2); x.fill(); }
+
+    // Checkpoints hanging cleanly below the baseline
     for (const mk of c.cps) {
       const sx = Math.round(ovX(mk.t));
-      if (mk.trigger === 'asked') { x.fillStyle = TC.ink; x.fillRect(sx - 1, y0 + 5, 2, 9); }
-      else if (mk.trigger === 'scheduled') { x.fillStyle = TC.ink2; x.fillRect(sx, y0 + 9, 1, 5); }
-      else { x.strokeStyle = TC.ink2; x.lineWidth = 1; x.beginPath(); x.arc(sx + .5, y0 + 10.5, 3, 0, Math.PI * 2); x.stroke(); }
+      if (mk.trigger === 'asked') { x.fillStyle = TC.ink; x.fillRect(sx - 1, y0 + OV_RAIL + 1, 2, 8); }
+      else if (mk.trigger === 'scheduled') { x.fillStyle = TC.ink2; x.fillRect(sx, y0 + OV_RAIL + 1, 1, 5); }
+      else { x.strokeStyle = TC.ink2; x.lineWidth = 1; x.beginPath(); x.arc(sx + .5, y0 + OV_RAIL + 5.5, 3, 0, Math.PI * 2); x.stroke(); }
     }
-    for (const mk of cps) {
-      const sx = Math.round(ovX(mk.t)), s = '#' + mk.n, tw = x.measureText(s).width, r0 = sx + 3, r1 = r0 + tw;
-      if (r1 > W - 2 || placed.some(p => r0 < p[1] + 6 && r1 > p[0] - 6)) continue;
-      placed.push([r0, r1]); x.fillStyle = mk.trigger === 'asked' ? TC.ink2 : TC.ink3; x.fillText(s, r0, y0 + 11);
+
+    // Collision-thinned #N markers below the baseline, steering clear of stems & crossing forks
+    const labelY = y0 + OV_RAIL + 7.5;
+    const blocks = c.cps.map(mk => {
+      const sx = Math.round(ovX(mk.t));
+      const isRing = mk.trigger === 'before_restore' || mk.trigger === 'before_drop';
+      return isRing ? [sx - 3, sx + 4, mk.n] : [sx - 1.5, sx + 1.5, mk.n];
+    });
+    for (const f of forks) {
+      const cx = forkCrossX(f, labelY);
+      if (cx != null) blocks.push([cx - 3.5, cx + 3.5, -1]);
     }
-  });
-}
-function elbow(x, fx, fy, tx, ty, dashed) {
-  const r = 6, dir = ty > fy ? 1 : -1;
-  x.strokeStyle = TC.line2; x.lineWidth = 1; if (dashed) x.setLineDash([3, 3]);
-  x.beginPath(); x.moveTo(Math.round(fx) + .5, fy); x.lineTo(Math.round(fx) + .5, ty - dir * r);
-  x.arcTo(Math.round(fx) + .5, ty, Math.round(fx) + .5 + r, ty, r); x.lineTo(tx, ty); x.stroke(); x.setLineDash([]);
+    const sources = forkSourceCps.get(c.id);
+    const ordered = c.cps.slice().sort((p, q) => (p.trigger === 'asked' ? 0 : 1) - (q.trigger === 'asked' ? 0 : 1) || q.t - p.t);
+    const placed = [];
+    x.save();
+    x.font = '500 9.5px ' + mono;
+    x.textBaseline = 'middle';
+    for (const mk of ordered) {
+      const sx = Math.round(ovX(mk.t)), s = '#' + mk.n, tw = x.measureText(s).width;
+      const isRing = mk.trigger === 'before_restore' || mk.trigger === 'before_drop';
+      const off = isRing ? 5 : 3;
+      const cands = sources && sources.has(mk.n) ? [sx - off - tw, sx + off] : [sx + off, sx - off - tw];
+      const r0 = cands.find(left => {
+        const right = left + tw;
+        if (left < 2 || right > W - 2) return false;
+        if (placed.some(p => left < p[1] + 6 && right > p[0] - 6)) return false;
+        if (blocks.some(b => b[2] !== mk.n && left < b[1] + 1 && right > b[0] - 1)) return false;
+        return true;
+      });
+      if (r0 == null) continue;
+      placed.push([r0, r0 + tw]);
+      x.fillStyle = mk.trigger === 'asked' ? TC.ink2 : TC.ink3;
+      x.fillText(s, r0, labelY);
+    }
+    x.restore();
+  }
 }
 
 // ---------- History ----------

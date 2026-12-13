@@ -53,9 +53,24 @@
   },
   "overviewTimeline": {
     "laneHeightPt": 48,
-    "railOffsetPt": 16,
-    "grainTopOffsetPt": 21,
-    "grainStratumPitchPt": 4
+    "railOffsetPt": 33,
+    "ridgeTopInsetPt": 5,
+    "ridgeBinWidthPt": 1.9,
+    "ridgeSmoothRadius": 5,
+    "ridgeSmoothWeight": 0.79,
+    "ridgePeakFloor": 0.4,
+    "ridgeExponent": 0.86,
+    "ridgeContourCount": 8,
+    "ridgeFillOpacity": 0.09,
+    "ridgeCrestOpacity": 0.96,
+    "ridgeInnerBaseOpacity": 0.32,
+    "ridgeInnerStepOpacity": 0.056,
+    "ridgeStrokeWidthPt": 0.92,
+    "railStrokeWidthPt": 1.25,
+    "forkHaloWidthPt": 4.5,
+    "forkStrokeWidthPt": 1.35,
+    "forkMaxElbowPt": 18,
+    "checkpointHitMinYPt": 27
   },
   "epistemicRail": {
     "columnWidthPt": 12,

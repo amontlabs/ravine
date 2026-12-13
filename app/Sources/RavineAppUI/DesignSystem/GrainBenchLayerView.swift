@@ -7,8 +7,7 @@ import SwiftUI
 
 // The grain bench: a computer's record as five strata of density marks (Model, Tool, File,
 // Host, Report) along a time axis, with the overlays drawn over it (a receipt's calipers, the
-// timing needle, History's crosshair and the neutral `NOW` rule). Overview's lanes and the
-// workspace's spine draw it alike.
+// timing needle, History's crosshair and the neutral `NOW` rule) for the workspace's spine.
 //
 // Each stratum is one offscreen `CGImage` on a layer of its own, so a lens that emphasizes one
 // stratum only sets the opacity of the five layers and draws nothing again. The overlays are
@@ -136,14 +135,6 @@ struct GrainBenchStyle: Equatable, Sendable {
     static let spine = GrainBenchStyle(
         strataTop: DesignGeometry.GrainBench.strataTop, pitch: DesignGeometry.GrainBench.stratumPitch,
         barHeights: [2, 3, 4], bandBottom: DesignGeometry.GrainBench.scaleTop)
-
-    /// An Overview lane: five strata at 4pt below the computer's line at `strataTop`. The line
-    /// already marks gaps, so the lane draws none of its own.
-    static func lane(strataTop: CGFloat, height: CGFloat) -> GrainBenchStyle {
-        GrainBenchStyle(
-            strataTop: strataTop, pitch: DesignGeometry.OverviewTimeline.grainStratumPitch, barHeights: [1, 2, 3],
-            bandBottom: height, drawsGapTicks: false, ownAlpha: 0.8)
-    }
 
     /// How much of the bench the lens leaves at full strength: all of it for Record, the
     /// strata it reads for the others.
