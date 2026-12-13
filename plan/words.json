@@ -232,5 +232,13 @@
   {
     "word": "piece",
     "means": "A text that adds one thing to a computer, such as an agent program or a tool. A recipe includes pieces, and a piece makes no computer by itself."
+  },
+  {
+    "word": "server",
+    "means": "Another machine that runs Ravine and holds computers, reached over SSH."
+  },
+  {
+    "word": "host",
+    "means": "A network address a computer reaches through its boundary, such as api.anthropic.com."
   }
 ]

@@ -4,20 +4,13 @@
   "needs": [
     "multi-host-fleet"
   ],
-  "sets": [
-    {
-      "in": "words",
-      "word": "server",
-      "means": "Another machine that runs Ravine and holds computers, reached over SSH."
-    },
-    {
-      "in": "words",
-      "word": "host",
-      "means": "A network address a computer reaches through its boundary, such as api.anthropic.com."
-    }
+  "adds": [
+    "server",
+    "host"
   ],
   "suggest": {
     "verdict": "take",
     "why": "Boundary's host is already frozen in rules, records and wire protocol v9; naming remote compute boxes Server removes the duplicate 'Hosts' / 'Add host' UI labels without colliding with 'virtual machine'."
-  }
+  },
+  "verdict": "take"
 }
