@@ -7,5 +7,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Computers stay predictable until you choose to update, while intentional installs inside a computer still override the recipe locally."
-  }
+  },
+  "verdict": "take"
 }
