@@ -56,7 +56,8 @@
           "id": "refused-fail-closed",
           "check": "Ravine fails closed, names the offending line or package, and writes no lock and creates no computer."
         }
-      ]
+      ],
+      "at": "engine/src/recipes/builder_test.zig::recipe-preflight-refuses-unknown-capability-or-bad-package"
     },
     {
       "id": "package-download-differs-from-the-lock",
@@ -106,7 +107,8 @@
           "id": "old-computer-untouched",
           "check": "The first computer still holds the old versions; the second holds the new ones."
         }
-      ]
+      ],
+      "at": "engine/src/recipes/builder_test.zig::lock-moves-only-on-update"
     }
   ],
   "suggest": {
