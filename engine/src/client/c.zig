@@ -4,6 +4,7 @@
 //! own status. The root of `libravine_client`.
 
 const std = @import("std");
+const build_info = @import("build_info");
 const engine = @import("engine");
 const io = @import("io");
 const ssh = @import("ssh");
@@ -11,6 +12,7 @@ const client_mod = @import("client");
 /// Data-only extensions, read by `ravine_extension_manifest_read`; public for its tests, which
 /// hold its answers to the manifests Ravine ships and to every refusal.
 pub const extensions = @import("extensions");
+pub const build_version: []const u8 = build_info.version;
 
 const api = engine.api;
 const sys = io.sys;
@@ -629,6 +631,66 @@ pub export fn ravine_client_close(h: RavineClient) RavineStatus {
     const kv = g.handles.fetchRemove(h) orelse return unknownHandleLocked(h);
     closeEntry(kv.value);
     return ok();
+}
+
+/// Returns the protocol version negotiated on a live client handle, or 0 if the handle is
+/// invalid, closed, or the library is not initialized.
+pub export fn ravine_client_protocol_version(h: RavineClient) u16 {
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse {
+        _ = ravine_buf_free(&st.message);
+        return 0;
+    };
+    defer release(e);
+    lockCall(e) catch |err| switch (err) {
+        error.HandleClosed => return 0,
+    };
+    defer e.call_mutex.unlock();
+    return e.client.negotiatedVersion();
+}
+
+fn minProtocolVersion() u16 {
+    var min_v: u16 = api.version;
+    for (api.versions_read) |v| {
+        if (v < min_v) min_v = v;
+    }
+    return min_v;
+}
+
+/// Reports the built Ravine version and supported protocol versions. Needs no engine, no handle
+/// and no `ravine_client_init`: its buffers are loose ones (`Loose`).
+pub export fn ravine_version_info(out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writeVersionInfoJson(&jw) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn writeVersionInfoJson(jw: *json.Stringify) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("version");
+    try jw.write(build_info.version);
+    try jw.objectField("protocol");
+    try jw.write(api.version);
+    try jw.objectField("min_protocol");
+    try jw.write(minProtocolVersion());
+    try jw.objectField("versions");
+    try jw.beginArray();
+    for (api.versions_read) |v| try jw.write(v);
+    try jw.endArray();
+    try jw.endObject();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1931,10 +1993,58 @@ pub export fn ravine_extension_manifest_read(manifest_json: RavineStr, out_json:
     }
 }
 
-/// Reports where this machine's SSH settings (`user_ssh_config`, or `$HOME/.ssh/config` when
-/// empty) include `{data_dir}/ssh/config` and `{data_dir}/ssh/remote.conf`. Needs no engine,
-/// no handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
-pub export fn ravine_ssh_include_state(data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+const IncludeCheckError = error{
+    BadPath,
+    NotRegular,
+    NotYours,
+    WritableByOthers,
+    TooLarge,
+    Busy,
+    AliasCollision,
+    ReadFailed,
+    WriteFailed,
+    NameTooLong,
+};
+
+fn includeErrorName(err: IncludeCheckError) []const u8 {
+    return switch (err) {
+        error.BadPath => "bad_path",
+        error.NotRegular => "not_regular",
+        error.NotYours => "not_yours",
+        error.WritableByOthers => "writable_by_others",
+        error.TooLarge => "too_large",
+        error.Busy => "busy",
+        error.AliasCollision => "alias_collision",
+        error.ReadFailed => "read_failed",
+        error.WriteFailed => "write_failed",
+        error.NameTooLong => "name_too_long",
+    };
+}
+
+fn sshIncludeStateStr(s: ssh.include.State) []const u8 {
+    return switch (s) {
+        .absent => "absent",
+        .first => "first",
+        .misplaced => "misplaced",
+    };
+}
+
+fn isSymlinkPath(path: [:0]const u8) bool {
+    const info = sys.stat(path) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
+    };
+    return switch (info.kind) {
+        .symlink => true,
+        .file, .directory, .socket, .other => false,
+    };
+}
+
+const IncludeOp = enum { state, install, uninstall };
+
+/// Shared implementation for `ravine_ssh_include_state`, `ravine_ssh_include_install`, and
+/// `ravine_ssh_include_uninstall`. Needs no engine, no handle and no `ravine_client_init`: its
+/// buffers are loose ones (`Loose`).
+fn sshIncludeOp(op: IncludeOp, data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
     const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
     o.* = empty_buf;
@@ -1961,80 +2071,161 @@ pub export fn ravine_ssh_include_state(data_dir: RavineStr, user_ssh_config: Rav
     const remote_path = sys.pathZ(&remote_buf, "{s}/ssh/{s}", .{ data_path, ssh.fleet.conf_name }) catch |err| switch (err) {
         error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
     };
+    var ravine_buf: sys.PathBuf = undefined;
+    const ravine_conf_path = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ data_path, ssh.include.ravine_conf_name }) catch |err| switch (err) {
+        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
+    };
+    var line_buf: [ssh.include.line_max]u8 = undefined;
+    var err_name: ?[]const u8 = null;
+    const include_line: []const u8 = ssh.include.lineOf(&line_buf, ravine_conf_path) catch |err| switch (err) {
+        error.BadPath => blk: {
+            err_name = "bad_path";
+            break :blk "";
+        },
+    };
 
     var cfg_buf: sys.PathBuf = undefined;
+    const cfg_z: ?[:0]const u8 = resolveUserSshConfig(&cfg_buf, raw_cfg) catch |err| switch (err) {
+        error.NameTooLong => blk: {
+            err_name = "name_too_long";
+            break :blk null;
+        },
+    };
+
+    var overall_state: ssh.include.State = .absent;
     var local_state: ssh.include.State = .absent;
     var remote_state: ssh.include.State = .absent;
-    var err_name: ?[]const u8 = null;
-
-    const cfg_z: ?[:0]const u8 = if (raw_cfg.len > 0)
-        sys.pathZ(&cfg_buf, "{s}", .{raw_cfg}) catch |err| switch (err) {
-            error.NameTooLong => blk: {
-                err_name = "name_too_long";
-                break :blk null;
-            },
-        }
-    else if (io.default_data.Env.process.get("HOME")) |home|
-        sys.pathZ(&cfg_buf, "{s}/.ssh/config", .{home}) catch |err| switch (err) {
-            error.NameTooLong => blk: {
-                err_name = "name_too_long";
-                break :blk null;
-            },
-        }
-    else
-        null;
+    var is_symlink = false;
+    var changed = false;
 
     if (cfg_z) |cfg| {
-        if (ssh.include.pairState(gpa, cfg, local_path, remote_path)) |pair| {
-            local_state = pair.local;
-            remote_state = pair.remote;
-            // On macOS, callers may pass a symlinked path (such as /var/... or /tmp/...) that
-            // differs from realpath (/private/...): if either entry wasn't matched on realpath,
-            // also check the un-resolved path written by `ravine ssh-install --data`.
-            if (!std.mem.eql(u8, data_path, trimmed)) {
-                var raw_local_buf: sys.PathBuf = undefined;
-                var raw_remote_buf: sys.PathBuf = undefined;
-                const raw_local_opt: ?[:0]const u8 = sys.pathZ(&raw_local_buf, "{s}/ssh/config", .{trimmed}) catch |err| switch (err) {
-                    error.NameTooLong => null,
-                };
-                const raw_remote_opt: ?[:0]const u8 = sys.pathZ(&raw_remote_buf, "{s}/ssh/{s}", .{ trimmed, ssh.fleet.conf_name }) catch |err| switch (err) {
-                    error.NameTooLong => null,
-                };
-                if (raw_local_opt) |rl| if (raw_remote_opt) |rr| {
-                    if (ssh.include.pairState(gpa, cfg, rl, rr)) |alt| {
+        is_symlink = isSymlinkPath(cfg);
+        switch (op) {
+            .state => {},
+            .install => {
+                if (ssh.include.installRavine(gpa, cfg, data_path)) |did_change| {
+                    changed = did_change;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+                    error.NotRegular => err_name = if (is_symlink) "symlink" else "not_regular",
+                    error.BadPath,
+                    error.NotYours,
+                    error.WritableByOthers,
+                    error.TooLarge,
+                    error.Busy,
+                    error.AliasCollision,
+                    error.ReadFailed,
+                    error.WriteFailed,
+                    error.NameTooLong,
+                    => |e| err_name = includeErrorName(e),
+                }
+            },
+            .uninstall => {
+                if (ssh.include.uninstallRavine(gpa, cfg, data_path)) |did_change| {
+                    changed = did_change;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+                    error.NotRegular => err_name = if (is_symlink) "symlink" else "not_regular",
+                    error.BadPath,
+                    error.NotYours,
+                    error.WritableByOthers,
+                    error.TooLarge,
+                    error.Busy,
+                    error.AliasCollision,
+                    error.ReadFailed,
+                    error.WriteFailed,
+                    error.NameTooLong,
+                    => |e| err_name = includeErrorName(e),
+                }
+            },
+        }
+
+        const should_inspect = switch (op) {
+            .state => err_name == null,
+            .install, .uninstall => err_name == null or is_symlink,
+        };
+        if (should_inspect) {
+            if (ssh.include.ravineState(gpa, cfg, data_path)) |st_val| {
+                var rstate = st_val;
+                defer rstate.deinit(gpa);
+                overall_state = rstate.state;
+                local_state = rstate.local;
+                remote_state = rstate.remote;
+                is_symlink = rstate.is_symlink;
+                // On macOS, callers may pass a symlinked path (such as /var/... or /tmp/...) that
+                // differs from realpath (/private/...): if not already .first on realpath, also
+                // check the un-resolved path written by `ravine ssh-install --data`.
+                if (!std.mem.eql(u8, data_path, trimmed)) {
+                    if (ssh.include.ravineState(gpa, cfg, trimmed)) |alt_val| {
+                        var alt = alt_val;
+                        defer alt.deinit(gpa);
+                        overall_state = betterIncludeState(overall_state, alt.state);
                         local_state = betterIncludeState(local_state, alt.local);
                         remote_state = betterIncludeState(remote_state, alt.remote);
                     } else |err| switch (err) {
                         error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
                         error.BadPath, error.NotRegular, error.NotYours, error.WritableByOthers, error.TooLarge, error.Busy, error.AliasCollision, error.ReadFailed, error.WriteFailed, error.NameTooLong => {},
                     }
-                };
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+                error.BadPath,
+                error.NotRegular,
+                error.NotYours,
+                error.WritableByOthers,
+                error.TooLarge,
+                error.Busy,
+                error.AliasCollision,
+                error.ReadFailed,
+                error.WriteFailed,
+                error.NameTooLong,
+                => |e| if (err_name == null) {
+                    err_name = includeErrorName(e);
+                },
             }
-        } else |err| switch (err) {
-            error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-            error.BadPath => err_name = "bad_path",
-            error.NotRegular => err_name = "not_regular",
-            error.NotYours => err_name = "not_yours",
-            error.WritableByOthers => err_name = "writable_by_others",
-            error.TooLarge => err_name = "too_large",
-            error.Busy => err_name = "busy",
-            error.AliasCollision => err_name = "alias_collision",
-            error.ReadFailed => err_name = "read_failed",
-            error.WriteFailed => err_name = "write_failed",
-            error.NameTooLong => err_name = "name_too_long",
         }
+    } else switch (op) {
+        .state => {},
+        .install, .uninstall => if (err_name == null) {
+            err_name = "bad_path";
+        },
     }
+
+    const with_changed: ?bool = switch (op) {
+        .state => null,
+        .install, .uninstall => changed,
+    };
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeSshIncludeJson(&jw, local_state, remote_state, err_name, local_path, remote_path) catch |err| switch (err) {
+    writeSshIncludeJson(&jw, with_changed, overall_state, is_symlink, include_line, ravine_conf_path, local_state, remote_state, err_name, local_path, remote_path) catch |err| switch (err) {
         error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
     };
     o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
         error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
     };
     return ok();
+}
+
+/// Reports where this machine's SSH settings (`user_ssh_config`, or `$HOME/.ssh/config` when
+/// empty) include `{data_dir}/ssh/ravine.conf` (and legacy `config` + `remote.conf`). Needs no
+/// engine, no handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
+pub export fn ravine_ssh_include_state(data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    return sshIncludeOp(.state, data_dir, user_ssh_config, out_json);
+}
+
+/// Installs `Include "{data_dir}/ssh/ravine.conf"` at the top of `user_ssh_config` (or
+/// `$HOME/.ssh/config` when empty), ensuring `{data_dir}/ssh/ravine.conf` exists. If the config
+/// is a symlink, leaves it untouched and returns `RAVINE_OK` with `"is_symlink":true,"error":"symlink"`.
+pub export fn ravine_ssh_include_install(data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    return sshIncludeOp(.install, data_dir, user_ssh_config, out_json);
+}
+
+/// Removes Ravine's include lines from `user_ssh_config` (or `$HOME/.ssh/config` when empty). If
+/// the config is a symlink, leaves it untouched and returns `RAVINE_OK` with `"is_symlink":true,"error":"symlink"`.
+pub export fn ravine_ssh_include_uninstall(data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    return sshIncludeOp(.uninstall, data_dir, user_ssh_config, out_json);
 }
 
 fn betterIncludeState(a: ssh.include.State, b: ssh.include.State) ssh.include.State {
@@ -2050,6 +2241,11 @@ fn betterIncludeState(a: ssh.include.State, b: ssh.include.State) ssh.include.St
 
 fn writeSshIncludeJson(
     jw: *json.Stringify,
+    changed: ?bool,
+    overall_state: ssh.include.State,
+    is_symlink: bool,
+    include_line: []const u8,
+    ravine_conf_path: []const u8,
     local_state: ssh.include.State,
     remote_state: ssh.include.State,
     err_name: ?[]const u8,
@@ -2059,10 +2255,22 @@ fn writeSshIncludeJson(
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(json.form_version);
+    if (changed) |c| {
+        try jw.objectField("changed");
+        try jw.write(c);
+    }
+    try jw.objectField("state");
+    try jw.write(sshIncludeStateStr(overall_state));
+    try jw.objectField("is_symlink");
+    try jw.write(is_symlink);
+    try jw.objectField("include_line");
+    try jw.write(include_line);
+    try jw.objectField("ravine_conf_path");
+    try jw.write(ravine_conf_path);
     try jw.objectField("local");
-    try jw.write(@tagName(local_state));
+    try jw.write(sshIncludeStateStr(local_state));
     try jw.objectField("remote");
-    try jw.write(@tagName(remote_state));
+    try jw.write(sshIncludeStateStr(remote_state));
     try jw.objectField("error");
     try jw.write(err_name);
     try jw.objectField("local_config_path");
@@ -2070,6 +2278,131 @@ fn writeSshIncludeJson(
     try jw.objectField("remote_config_path");
     try jw.write(remote_path);
     try jw.endObject();
+}
+
+const CliLinkOp = enum { state, install, remove };
+
+fn cliLinkStatusStr(s: io.cli_link.Status) []const u8 {
+    return switch (s) {
+        .absent => "absent",
+        .linked => "linked",
+        .file_in_way => "file_in_way",
+    };
+}
+
+fn failCliLinkError(gpa: std.mem.Allocator, err: io.cli_link.Error) RavineStatus {
+    return switch (err) {
+        error.InvalidAppPath => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_app_path"),
+        error.InvalidHomeDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_home_dir"),
+        error.AccessDenied => looseFail(gpa, @backingInt(api.ErrorCode.not_allowed), "access_denied"),
+        error.NameTooLong => looseFail(gpa, @backingInt(Code.invalid_argument), "name_too_long"),
+        error.ReadFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "read_failed"),
+        error.WriteFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "write_failed"),
+        error.OutOfMemory => looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+}
+
+fn cliLinkOp(
+    op: CliLinkOp,
+    app_ravine_path: RavineStr,
+    path_env: RavineStr,
+    home_dir: RavineStr,
+    include_macos_standard_dirs: bool,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+
+    const app_path = strOf(app_ravine_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "app_ravine_path");
+    const opt_path_env: ?[]const u8 = if (path_env.ptr) |p|
+        p[0..path_env.len]
+    else if (path_env.len != 0)
+        return looseFail(gpa, @backingInt(Code.invalid_argument), "path_env")
+    else
+        null;
+    const raw_home = strOf(home_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "home_dir");
+    const resolved_home: []const u8 = if (raw_home.len > 0)
+        raw_home
+    else
+        sys.getenv("HOME") orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_home_dir");
+
+    const opts: io.cli_link.Options = .{
+        .app_ravine_path = app_path,
+        .path_env = opt_path_env,
+        .home_dir = resolved_home,
+        .include_macos_standard_dirs = include_macos_standard_dirs,
+    };
+
+    var st: io.cli_link.State = switch (op) {
+        .state => io.cli_link.state(gpa, opts) catch |err| return failCliLinkError(gpa, err),
+        .install => io.cli_link.install(gpa, opts) catch |err| return failCliLinkError(gpa, err),
+        .remove => io.cli_link.remove(gpa, opts) catch |err| return failCliLinkError(gpa, err),
+    };
+    defer st.deinit(gpa);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writeCliLinkJson(&jw, &st) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn writeCliLinkJson(jw: *json.Stringify, st: *const io.cli_link.State) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("status");
+    try jw.write(cliLinkStatusStr(st.status));
+    try jw.objectField("link_path");
+    try jw.write(st.link_path);
+    try jw.objectField("target_path");
+    try jw.write(st.target_path);
+    try jw.objectField("dir_on_path");
+    try jw.write(st.dir_on_path);
+    try jw.endObject();
+}
+
+/// Inspects candidate PATH directories for a `ravine` CLI symlink. Needs no engine, no handle and
+/// no `ravine_client_init`: its buffers are loose ones (`Loose`).
+pub export fn ravine_cli_link_state(
+    app_ravine_path: RavineStr,
+    path_env: RavineStr,
+    home_dir: RavineStr,
+    include_macos_standard_dirs: bool,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    return cliLinkOp(.state, app_ravine_path, path_env, home_dir, include_macos_standard_dirs, out_json);
+}
+
+/// Links `ravine` to `app_ravine_path` in the highest-priority user-writable PATH directory (or
+/// `~/.local/bin`), leaving regular files and foreign symlinks untouched. Needs no engine, no
+/// handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
+pub export fn ravine_cli_link_install(
+    app_ravine_path: RavineStr,
+    path_env: RavineStr,
+    home_dir: RavineStr,
+    include_macos_standard_dirs: bool,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    return cliLinkOp(.install, app_ravine_path, path_env, home_dir, include_macos_standard_dirs, out_json);
+}
+
+/// Removes a Ravine-owned `ravine` symlink, leaving regular files and foreign symlinks untouched.
+/// Needs no engine, no handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
+pub export fn ravine_cli_link_remove(
+    app_ravine_path: RavineStr,
+    path_env: RavineStr,
+    home_dir: RavineStr,
+    include_macos_standard_dirs: bool,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    return cliLinkOp(.remove, app_ravine_path, path_env, home_dir, include_macos_standard_dirs, out_json);
 }
 
 /// Resolves the user SSH config path: `raw_cfg` if non-empty, else `$HOME/.ssh/config`.
@@ -2097,8 +2430,8 @@ fn writeRemoteConfOutcome(
         error.OutOfMemory => error.OutOfMemory,
         error.AliasCollision => .{ .err_tag = "alias_collision", .message = "A Host line of your SSH settings names one of these computers: the entries were not written. Rename the host there or the computer." },
         error.UserConfigUnsafe => .{ .err_tag = "user_config_unsafe", .message = "Your SSH settings could not be read as yours alone to write, so the entries were not written." },
-        error.TooManyEntries => .{ .err_tag = "too_many_entries", .message = "The hosts hold more computers than one file of entries takes: the entries were not written." },
-        error.BadAlias, error.BadUser, error.BadPath, error.DuplicateAlias, error.BadComputer, error.TooLarge => .{ .err_tag = "bad_entries", .message = "What is kept of the hosts' computers is not what SSH entries are written from: the entries were not written." },
+        error.TooManyEntries => .{ .err_tag = "too_many_entries", .message = "The servers hold more computers than one file of entries takes: the entries were not written." },
+        error.BadAlias, error.BadUser, error.BadPath, error.DuplicateAlias, error.BadComputer, error.TooLarge => .{ .err_tag = "bad_entries", .message = "What is kept of the servers' computers is not what SSH entries are written from: the entries were not written." },
         error.WriteFailed, error.NameTooLong => .{ .err_tag = "write_failed", .message = "ssh/remote.conf could not be written in the data directory." },
     };
     return .{ .entries = written.entries };
@@ -2113,11 +2446,12 @@ fn finishSyncJson(
     entries: usize,
     err_tag: ?[]const u8,
     message: ?[]const u8,
+    cert_signed: bool,
 ) RavineStatus {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeSyncJson(&jw, is_ok, computers, pinned, entries, err_tag, message) catch |err| switch (err) {
+    writeSyncJson(&jw, is_ok, computers, pinned, entries, err_tag, message, cert_signed) catch |err| switch (err) {
         error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
     };
     o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
@@ -2134,6 +2468,7 @@ fn writeSyncJson(
     entries: usize,
     err_tag: ?[]const u8,
     message: ?[]const u8,
+    cert_signed: bool,
 ) std.Io.Writer.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -2150,6 +2485,8 @@ fn writeSyncJson(
     try jw.write(err_tag);
     try jw.objectField("message");
     try jw.write(message);
+    try jw.objectField("cert_signed");
+    try jw.write(cert_signed);
     try jw.endObject();
 }
 
@@ -2178,29 +2515,29 @@ pub export fn ravine_host_sync_ssh(
     };
     var real_buf: [sys.path_max]u8 = undefined;
     const real_data = sys.realpath(given, &real_buf) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return finishSyncJson(gpa, o, false, 0, 0, 0, "data_dir_unreadable", "The data directory could not be read."),
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return finishSyncJson(gpa, o, false, 0, 0, 0, "data_dir_unreadable", "The data directory could not be read.", false),
     };
-    if (!ssh.names.validPath(real_data)) return finishSyncJson(gpa, o, false, 0, 0, 0, "bad_path", "The data directory path holds a character SSH settings cannot quote.");
+    if (!ssh.names.validPath(real_data)) return finishSyncJson(gpa, o, false, 0, 0, 0, "bad_path", "The data directory path holds a character SSH settings cannot quote.", false);
 
     var cfg_buf: sys.PathBuf = undefined;
     const user_cfg = resolveUserSshConfig(&cfg_buf, raw_cfg) catch |err| switch (err) {
-        error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "bad_path", "The path of your SSH settings is too long."),
+        error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "bad_path", "The path of your SSH settings is too long.", false),
     };
 
     var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
         error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-        error.Damaged, error.ReadFailed, error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "hosts_unreadable", "hosts.json in the data directory could not be read."),
+        error.Damaged, error.ReadFailed, error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "hosts_unreadable", "hosts.json in the data directory could not be read.", false),
     };
     defer registry.deinit();
-    const h = registry.find(host) orelse return finishSyncJson(gpa, o, false, 0, 0, 0, "unknown_host", "No host is registered under this name.");
+    const h = registry.find(host) orelse return finishSyncJson(gpa, o, false, 0, 0, 0, "unknown_host", "No server is registered under this name.", false);
 
     var key_buf: [ssh.clients.line_len + 1]u8 = undefined;
     const key_line = ssh.sync.ensureIdentityLine(gpa, real_data, &key_buf) catch |err| switch (err) {
         error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-        error.Busy => return finishSyncJson(gpa, o, false, 0, 0, 0, "busy", "This Mac is preparing its base image, which makes its SSH key."),
-        error.Damaged => return finishSyncJson(gpa, o, false, 0, 0, 0, "damaged_key", "base/id_ed25519 has no readable public half beside it."),
-        error.EntropyFailed => return finishSyncJson(gpa, o, false, 0, 0, 0, "entropy_failed", "The system gave no randomness to make this Mac's SSH key."),
-        error.WriteFailed, error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "write_failed", "This Mac's SSH key could not be written in base/."),
+        error.Busy => return finishSyncJson(gpa, o, false, 0, 0, 0, "busy", "This Mac is preparing its base image, which makes its SSH key.", false),
+        error.Damaged => return finishSyncJson(gpa, o, false, 0, 0, 0, "damaged_key", "base/id_ed25519 has no readable public half beside it.", false),
+        error.EntropyFailed => return finishSyncJson(gpa, o, false, 0, 0, 0, "entropy_failed", "The system gave no randomness to make this Mac's SSH key.", false),
+        error.WriteFailed, error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "write_failed", "This Mac's SSH key could not be written in base/.", false),
     };
 
     const opts = clientOptions();
@@ -2209,6 +2546,7 @@ pub export fn ravine_host_sync_ssh(
     };
     var computers: usize = 0;
     var pinned: usize = 0;
+    var cert_signed = false;
     var host_err: ?[]const u8 = null;
     var host_msg: ?[]const u8 = null;
     switch (synced) {
@@ -2216,34 +2554,35 @@ pub export fn ravine_host_sync_ssh(
             gpa.free(done.authorize_text);
             computers = done.kept.computers;
             pinned = done.kept.pinned;
+            cert_signed = done.cert_signed;
         },
         .spawn_failed => {
             host_err = "spawn_failed";
-            host_msg = "The SSH session to the host could not be started.";
+            host_msg = "The SSH session to the server could not be started.";
         },
         .unreachable_host => {
             host_err = "unreachable";
-            host_msg = "The host did not answer over SSH or refused your key.";
+            host_msg = "The server did not answer over SSH or refused your key.";
         },
         .authorize_failed => {
             host_err = "authorize_failed";
-            host_msg = "ravine on the host did not let this Mac's key in.";
+            host_msg = "ravine on the server did not sign or authorize this Mac's key.";
         },
         .entries_failed => {
             host_err = "entries_failed";
-            host_msg = "ravine on the host did not list its computers.";
+            host_msg = "ravine on the server did not list its computers.";
         },
         .unknown_form => {
             host_err = "unknown_form";
-            host_msg = "ravine on the host listed computers in a form this version does not read.";
+            host_msg = "ravine on the server listed computers in a form this version does not read.";
         },
         .damaged_listing => {
             host_err = "damaged_listing";
-            host_msg = "What the host printed is not a valid list of computers.";
+            host_msg = "What the server printed is not a valid list of computers.";
         },
         .write_failed => {
             host_err = "write_failed";
-            host_msg = "Could not keep what the host listed under ssh/remote/.";
+            host_msg = "Could not keep what the server listed under ssh/remote/.";
         },
     }
 
@@ -2251,12 +2590,12 @@ pub export fn ravine_host_sync_ssh(
         error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
     };
     if (conf.err_tag) |tag| {
-        return finishSyncJson(gpa, o, false, computers, pinned, 0, tag, conf.message);
+        return finishSyncJson(gpa, o, false, computers, pinned, 0, tag, conf.message, cert_signed);
     }
     if (host_err) |tag| {
-        return finishSyncJson(gpa, o, false, computers, pinned, conf.entries, tag, host_msg);
+        return finishSyncJson(gpa, o, false, computers, pinned, conf.entries, tag, host_msg, cert_signed);
     }
-    return finishSyncJson(gpa, o, true, computers, pinned, conf.entries, null, null);
+    return finishSyncJson(gpa, o, true, computers, pinned, conf.entries, null, null, cert_signed);
 }
 
 fn finishDropJson(
@@ -2409,6 +2748,323 @@ fn writePlatformJson(jw: *json.Stringify, probed: ?ssh.sync.Uname) std.Io.Writer
     try jw.write(if (probed) |*u| u.os() else null);
     try jw.objectField("arch");
     try jw.write(if (probed) |*u| u.arch() else null);
+    try jw.endObject();
+}
+
+pub const RavineProgressCb = *const fn (ctx: ?*anyopaque, phase: [*c]const u8, bytes_sent: u64, bytes_total: u64) callconv(.c) void;
+
+const InstallProgressBridge = struct {
+    cb: RavineProgressCb,
+    ctx: ?*anyopaque,
+
+    fn onProgress(raw_ctx: ?*anyopaque, phase: io.server_setup.InstallPhase, bytes_sent: u64, bytes_total: u64) void {
+        const self: *const InstallProgressBridge = @ptrCast(@alignCast(raw_ctx orelse return));
+        const phase_z: [*:0]const u8 = switch (phase) {
+            .programs => "programs",
+            .runtime => "runtime",
+            .service => "service",
+        };
+        self.cb(self.ctx, phase_z, bytes_sent, bytes_total);
+    }
+};
+
+fn serverCheckOutcomeStr(o: io.server_setup.Outcome) []const u8 {
+    return switch (o) {
+        .unreachable_host => "unreachable",
+        .root_needed => "root_needed",
+        .ready => "ready",
+        .installed => "installed",
+        .older_installed => "older_installed",
+        .newer_installed => "newer_installed",
+        .unsupported_platform => "unsupported_platform",
+    };
+}
+
+fn serverPlatformStr(p: io.server_setup.Platform) []const u8 {
+    return switch (p) {
+        .linux => "linux",
+        .mac => "mac",
+        .other => "other",
+    };
+}
+
+fn serverInstallOutcomeStr(o: io.server_setup.InstallOutcome) []const u8 {
+    return switch (o) {
+        .ok => "ok",
+        .hash_mismatch => "hash_mismatch",
+        .service_start_failed => "service_start_failed",
+        .unreachable_host => "unreachable",
+        .failed => "failed",
+    };
+}
+
+fn serverUninstallOutcomeStr(o: io.server_setup.UninstallOutcome) []const u8 {
+    return switch (o) {
+        .ok => "ok",
+        .unreachable_host => "unreachable",
+        .failed => "failed",
+    };
+}
+
+fn failServerCheckError(gpa: std.mem.Allocator, err: io.server_setup.CheckError) RavineStatus {
+    return switch (err) {
+        error.InvalidTarget => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_target"),
+        error.InvalidDataDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_data_dir"),
+        error.InvalidVersion => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_version"),
+        error.NameTooLong => looseFail(gpa, @backingInt(Code.invalid_argument), "name_too_long"),
+        error.OutOfMemory => looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+}
+
+fn failServerInstallError(gpa: std.mem.Allocator, err: io.server_setup.InstallError) RavineStatus {
+    return switch (err) {
+        error.InvalidTarget => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_target"),
+        error.InvalidDataDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_data_dir"),
+        error.InvalidVersion => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_version"),
+        error.InvalidBundle => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_bundle"),
+        error.MissingBundleFile => looseFail(gpa, @backingInt(Code.invalid_argument), "missing_bundle_file"),
+        error.BundleReadFailed => looseFail(gpa, @backingInt(api.ErrorCode.source_unreadable), "bundle_read_failed"),
+        error.NameTooLong => looseFail(gpa, @backingInt(Code.invalid_argument), "name_too_long"),
+        error.OutOfMemory => looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+}
+
+fn failServerUninstallError(gpa: std.mem.Allocator, err: io.server_setup.UninstallError) RavineStatus {
+    return switch (err) {
+        error.InvalidTarget => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_target"),
+        error.InvalidDataDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_data_dir"),
+        error.InvalidHomeDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_home_dir"),
+        error.NameTooLong => looseFail(gpa, @backingInt(Code.invalid_argument), "name_too_long"),
+        error.WriteFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "write_failed"),
+        error.OutOfMemory => looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+}
+
+/// Probes a remote server over SSH without writing anything on the host. Needs no engine, no
+/// handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
+pub export fn ravine_server_check(
+    ssh_target: RavineStr,
+    remote_data_dir: RavineStr,
+    local_version: RavineStr,
+    ssh_path: RavineStr,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+
+    const target = strOf(ssh_target) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target");
+    const raw_data = strOf(remote_data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "remote_data_dir");
+    const raw_ver = strOf(local_version) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "local_version");
+    const raw_ssh = strOf(ssh_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path");
+
+    const ver = if (raw_ver.len > 0) raw_ver else build_info.version;
+    const ssh_bin: []const u8 = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path;
+
+    var res = io.server_setup.checkServer(gpa, .{
+        .ssh_target = target,
+        .remote_data_dir = if (raw_data.len > 0) raw_data else null,
+        .local_version = ver,
+        .local_protocol = api.version,
+        .min_protocol = minProtocolVersion(),
+        .ssh_path = ssh_bin,
+    }) catch |err| return failServerCheckError(gpa, err);
+    defer res.deinit(gpa);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writeServerCheckJson(&jw, &res) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn writeServerCheckJson(jw: *json.Stringify, res: *const io.server_setup.CheckResult) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("outcome");
+    try jw.write(serverCheckOutcomeStr(res.outcome));
+    try jw.objectField("platform");
+    try jw.write(serverPlatformStr(res.platform));
+    try jw.objectField("os");
+    try jw.write(res.os_name);
+    try jw.objectField("arch");
+    try jw.write(res.arch);
+    try jw.objectField("distro");
+    try jw.write(res.distro);
+    try jw.objectField("home_dir");
+    try jw.write(res.home_dir);
+    try jw.objectField("data_dir");
+    try jw.write(res.data_dir);
+    try jw.objectField("kvm_ok");
+    try jw.write(res.kvm_ok);
+    try jw.objectField("kvm_detail");
+    try jw.write(res.kvm_detail);
+    try jw.objectField("cow_ok");
+    try jw.write(res.cow_ok);
+    try jw.objectField("cow_detail");
+    try jw.write(res.cow_detail);
+    try jw.objectField("linger_ok");
+    try jw.write(res.linger_ok);
+    try jw.objectField("linger_detail");
+    try jw.write(res.linger_detail);
+    try jw.objectField("installed_version");
+    try jw.write(res.installed_version);
+    try jw.objectField("installed_protocol");
+    try jw.write(res.installed_protocol);
+    try jw.objectField("installed_ravine_path");
+    try jw.write(res.installed_ravine_path);
+    try jw.objectField("service_active");
+    try jw.write(res.service_active);
+    try jw.objectField("lib_dir_exists");
+    try jw.write(res.lib_dir_exists);
+    try jw.objectField("root_command");
+    try jw.write(res.root_command);
+    try jw.objectField("install_paths");
+    try jw.beginObject();
+    try jw.objectField("lib_dir");
+    try jw.write(res.install_paths.lib_dir);
+    try jw.objectField("bin_link");
+    try jw.write(res.install_paths.bin_link);
+    try jw.objectField("service_unit");
+    try jw.write(res.install_paths.service_unit);
+    try jw.endObject();
+    try jw.endObject();
+}
+
+/// Pushes and verifies all 6 bundled server files over SSH, installs into the user-owned fixed
+/// paths, and starts the systemd user service. Needs no engine, no handle and no
+/// `ravine_client_init`: its buffers are loose ones (`Loose`).
+pub export fn ravine_server_install(
+    ssh_target: RavineStr,
+    remote_data_dir: RavineStr,
+    version: RavineStr,
+    bundle_dir: RavineStr,
+    ssh_path: RavineStr,
+    progress_cb: ?RavineProgressCb,
+    progress_ctx: ?*anyopaque,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+
+    const target = strOf(ssh_target) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target");
+    const raw_data = strOf(remote_data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "remote_data_dir");
+    const raw_ver = strOf(version) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "version");
+    const bundle = strOf(bundle_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "bundle_dir");
+    const raw_ssh = strOf(ssh_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path");
+
+    const ver = if (raw_ver.len > 0) raw_ver else build_info.version;
+    const ssh_bin: []const u8 = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path;
+
+    var bridge: InstallProgressBridge = undefined;
+    var progress_fn: ?io.server_setup.ProgressFn = null;
+    var progress_arg: ?*anyopaque = null;
+    if (progress_cb) |cb| {
+        bridge = .{ .cb = cb, .ctx = progress_ctx };
+        progress_fn = InstallProgressBridge.onProgress;
+        progress_arg = &bridge;
+    }
+
+    var res = io.server_setup.installServer(gpa, .{
+        .ssh_target = target,
+        .remote_data_dir = if (raw_data.len > 0) raw_data else null,
+        .version = ver,
+        .bundle_dir = bundle,
+        .ssh_path = ssh_bin,
+        .progress_fn = progress_fn,
+        .progress_ctx = progress_arg,
+    }) catch |err| return failServerInstallError(gpa, err);
+    defer res.deinit(gpa);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writeServerInstallJson(&jw, &res) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn writeServerInstallJson(jw: *json.Stringify, res: *const io.server_setup.InstallResult) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("outcome");
+    try jw.write(serverInstallOutcomeStr(res.outcome));
+    try jw.objectField("remote_ravine_path");
+    try jw.write(res.remote_ravine_path);
+    try jw.objectField("remote_data_dir");
+    try jw.write(res.remote_data_dir);
+    try jw.objectField("failed_file");
+    try jw.write(res.failed_file);
+    try jw.objectField("journal_command");
+    try jw.write(res.journal_command);
+    try jw.objectField("detail");
+    try jw.write(res.detail);
+    try jw.endObject();
+}
+
+/// Removes Ravine's user-owned install paths on a remote Linux server over SSH without sudo,
+/// leaving `remote_data_dir` untouched. Needs no engine, no handle and no `ravine_client_init`:
+/// its buffers are loose ones (`Loose`).
+pub export fn ravine_server_uninstall(
+    ssh_target: RavineStr,
+    remote_data_dir: RavineStr,
+    ssh_path: RavineStr,
+    out_json: ?*RavineBuf,
+) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+
+    const target = strOf(ssh_target) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target");
+    const raw_data = strOf(remote_data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "remote_data_dir");
+    const raw_ssh = strOf(ssh_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path");
+    const ssh_bin: []const u8 = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path;
+
+    var res = io.server_setup.uninstallServer(gpa, .{
+        .ssh_target = target,
+        .remote_data_dir = if (raw_data.len > 0) raw_data else null,
+        .ssh_path = ssh_bin,
+    }) catch |err| return failServerUninstallError(gpa, err);
+    defer res.deinit(gpa);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    writeServerUninstallJson(&jw, &res) catch |err| switch (err) {
+        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    return ok();
+}
+
+fn writeServerUninstallJson(jw: *json.Stringify, res: *const io.server_setup.UninstallResult) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("outcome");
+    try jw.write(serverUninstallOutcomeStr(res.outcome));
+    try jw.objectField("kept_data_dir");
+    try jw.write(res.kept_data_dir);
+    try jw.objectField("removed_service");
+    try jw.write(res.removed_service);
+    try jw.objectField("removed_bin");
+    try jw.write(res.removed_bin);
+    try jw.objectField("removed_lib");
+    try jw.write(res.removed_lib);
     try jw.endObject();
 }
 

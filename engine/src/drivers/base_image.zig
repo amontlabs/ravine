@@ -370,6 +370,17 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     };
     defer gpa.free(client_keys);
 
+    // The server's OpenSSH user CA (`user_ca` + `user_ca.pub`), created once under `prep.lock`
+    // and never overwritten; its public key is trusted by every computer built from this image.
+    var user_ca = ssh.cert.ensureCaInBaseLocked(gpa, base_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy, error.Damaged, error.Untrusted, error.EntropyFailed, error.ReadFailed, error.WriteFailed, error.NameTooLong => {
+            writeStatus(base_dir, .failed, 0, spec.expected_bytes, spec.display_name, "user_ca beside the base image is damaged or could not be created.");
+            return error.PrepFailed;
+        },
+    };
+    defer user_ca.deinit(gpa);
+
     var prep_priv_buf: sys.PathBuf = undefined;
     const prep_priv = sys.pathZ(&prep_priv_buf, "{s}/id_ed25519", .{prep_tmp}) catch return error.IoFailed;
     var prep_pub_buf: sys.PathBuf = undefined;
@@ -391,7 +402,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     var inst_hex_buf: [16]u8 = undefined;
     const inst_hex = formatHex8(&inst_hex_buf, inst_rnd);
 
-    const user_data = seed_iso.buildPrepUserData(gpa, keypair.public_line, client_keys) catch |err| switch (err) {
+    const user_data = seed_iso.buildPrepUserData(gpa, keypair.public_line, client_keys, user_ca.public_line) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidName, error.InvalidInput => return error.PrepFailed,
     };
@@ -1400,10 +1411,17 @@ test "ensureReady downloads, converts, preps offline, publishes keys before disk
     try testing.expectEqual(@as(u32, 1), srv.hits.load(.acquire));
     try testing.expectEqual(@as(u32, 1), fake.spawns.load(.acquire));
 
-    // Verify disk.raw, id_ed25519, ssh_host_ed25519_key.pub and status.json are all published.
+    // Verify disk.raw, id_ed25519, user_ca, user_ca.pub, ssh_host_ed25519_key.pub and status.json are all published.
     try testing.expect(nonEmptyRegularFile(disk_path));
     var priv_buf: sys.PathBuf = undefined;
     try testing.expect(nonEmptyRegularFile(try sys.pathZ(&priv_buf, "{s}/id_ed25519", .{dir})));
+    var ca_priv_buf: sys.PathBuf = undefined;
+    const ca_priv_path = try sys.pathZ(&ca_priv_buf, "{s}/{s}", .{ dir, ssh.cert.ca_private_name });
+    try testing.expect(nonEmptyRegularFile(ca_priv_path));
+    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(ca_priv_path)).mode & 0o777);
+    var ca_pub_buf: sys.PathBuf = undefined;
+    const ca_pub_path = try sys.pathZ(&ca_pub_buf, "{s}/{s}", .{ dir, ssh.cert.ca_public_name });
+    try testing.expect(nonEmptyRegularFile(ca_pub_path));
     var host_buf: sys.PathBuf = undefined;
     const host_pub_path = try sys.pathZ(&host_buf, "{s}/ssh_host_ed25519_key.pub", .{dir});
     const host_pub = try sys.readFileAlloc(gpa, host_pub_path, 4096);
@@ -1499,13 +1517,19 @@ test "an image prepared again signs in the key the machine has and the keys of t
     var disk_buf: sys.PathBuf = undefined;
     const disk_path = try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir});
 
-    // The machine made its key before any image was prepared, and let another machine's in.
+    // The machine made its key and user CA before any image was prepared, and let another machine's in.
     var own_buf: [ssh.clients.line_len]u8 = undefined;
     const own = try ssh.clients.ensureIdentity(gpa, dir, &own_buf);
     var private_buf: sys.PathBuf = undefined;
     const private_path = try sys.pathZ(&private_buf, "{s}/{s}", .{ dir, ssh.clients.identity_name });
     const private_before = try sys.readFileAlloc(gpa, private_path, 4096);
     defer gpa.free(private_before);
+    var existing_ca = try ssh.cert.ensureCaInBaseLocked(gpa, dir);
+    defer existing_ca.deinit(gpa);
+    var ca_priv_buf: sys.PathBuf = undefined;
+    const ca_priv_path = try sys.pathZ(&ca_priv_buf, "{s}/{s}", .{ dir, ssh.cert.ca_private_name });
+    const ca_priv_before = try sys.readFileAlloc(gpa, ca_priv_path, 4096);
+    defer gpa.free(ca_priv_before);
     var client = try ssh.keygen.generateFromSeed(gpa, @splat(9), 1, "laptop");
     defer client.deinit(gpa);
     var client_buf: [ssh.clients.line_len]u8 = undefined;
@@ -1545,13 +1569,20 @@ test "an image prepared again signs in the key the machine has and the keys of t
     try ensureReady(gpa, cfg);
     try testing.expect(nonEmptyRegularFile(disk_path));
 
-    // The image's setup signs in both keys, and the machine's pair is the one it had.
+    // The image's setup signs in both keys, embeds TrustedUserCAKeys with the existing CA, and
+    // leaves both existing private keys untouched.
     var want_buf: [512]u8 = undefined;
     const want = try std.fmt.bufPrint(&want_buf, "ssh_authorized_keys: [\"{s} ravine-base\", \"{s}\"]\n", .{ own, client_line });
     try testing.expect(std.mem.indexOf(u8, fake.seed.?, want) != null);
+    try testing.expect(std.mem.indexOf(u8, fake.seed.?, "/etc/ssh/ravine_user_ca.pub") != null);
+    try testing.expect(std.mem.indexOf(u8, fake.seed.?, "TrustedUserCAKeys /etc/ssh/ravine_user_ca.pub") != null);
+    try testing.expect(std.mem.indexOf(u8, fake.seed.?, std.mem.trimEnd(u8, existing_ca.public_line, "\n")) != null);
     const private_after = try sys.readFileAlloc(gpa, private_path, 4096);
     defer gpa.free(private_after);
     try testing.expectEqualStrings(private_before, private_after);
+    const ca_priv_after = try sys.readFileAlloc(gpa, ca_priv_path, 4096);
+    defer gpa.free(ca_priv_after);
+    try testing.expectEqualStrings(ca_priv_before, ca_priv_after);
     var after_buf: [ssh.clients.line_len]u8 = undefined;
     try testing.expectEqualStrings(own, try ssh.clients.ensureIdentity(gpa, dir, &after_buf));
 }

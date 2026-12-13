@@ -29,15 +29,16 @@ pub const SeedFile = struct {
 
 /// Builds the cloud-init `#cloud-config` `user-data` for the offline base-disk prep boot.
 ///
-/// The image signs in `ssh_pubkey_line`, the machine's own key, and each line of
-/// `client_lines`, the keys of the other machines the user let in (`ssh.clients.authorized`):
-/// one OpenSSH public key a line, with no blank line between them.
+/// The image signs in `ssh_pubkey_line`, the machine's own key, each line of `client_lines`, the
+/// keys of the other machines the user let in (`ssh.clients.authorized`), and when
+/// `ca_pubkey_line` is present, trusts that OpenSSH user CA (`TrustedUserCAKeys
+/// /etc/ssh/ravine_user_ca.pub`).
 ///
 /// Crucially, `sshd-vsock.socket` is enabled ONLY at the end of `runcmd`, AFTER `resize_rootfs`,
 /// `guest-setup.sh`, and the `/dev/vda` whole-disk write-refusal layout verification have all
 /// succeeded. The host can therefore treat the guest's SSH host-key handshake on `ssh.sock` as
 /// proof that preparation succeeded and capture the exact host key without invoking `ssh`.
-pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8, client_lines: []const u8) Error![]u8 {
+pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8, client_lines: []const u8, ca_pubkey_line: ?[]const u8) Error![]u8 {
     const pubkey = std.mem.trim(u8, ssh_pubkey_line, " \t\r\n");
     try checkKeyLine(pubkey);
     const clients = std.mem.trimEnd(u8, client_lines, "\n");
@@ -45,6 +46,12 @@ pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8, cl
         var lines = std.mem.splitScalar(u8, clients, '\n');
         while (lines.next()) |line| try checkKeyLine(line);
     }
+    const ca_pub: ?[]const u8 = if (ca_pubkey_line) |raw_ca| blk: {
+        const trimmed = std.mem.trim(u8, raw_ca, " \t\r\n");
+        try checkKeyLine(trimmed);
+        if (!std.mem.startsWith(u8, trimmed, "ssh-ed25519 ")) return error.InvalidInput;
+        break :blk trimmed;
+    } else null;
 
     const b64_len = std.base64.standard.Encoder.calcSize(guest_setup_sh.len);
     const b64 = try gpa.alloc(u8, b64_len);
@@ -89,6 +96,21 @@ pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8, cl
         \\      [Service]
         \\      ExecStart=-/usr/sbin/sshd -i
         \\      StandardInput=socket
+        \\
+    );
+    if (ca_pub) |ca| {
+        try out.appendSlice(gpa, "  - path: /etc/ssh/ravine_user_ca.pub\n    permissions: \"0644\"\n    content: |\n      ");
+        try out.appendSlice(gpa, ca);
+        try out.appendSlice(gpa,
+            \\
+            \\  - path: /etc/ssh/sshd_config.d/99-ravine-ca.conf
+            \\    permissions: "0644"
+            \\    content: |
+            \\      TrustedUserCAKeys /etc/ssh/ravine_user_ca.pub
+            \\
+        );
+    }
+    try out.appendSlice(gpa,
         \\  - path: /run/ravine-guest-setup.sh
         \\    permissions: "0700"
         \\    encoding: b64
@@ -507,7 +529,7 @@ const testing = std.testing;
 
 test "cidata ISO 9660 image carries valid PVD, Joliet SVD, Rock Ridge NM entries and exact payloads" {
     const gpa = testing.allocator;
-    const ud = try buildPrepUserData(gpa, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey ravine-base\n", "");
+    const ud = try buildPrepUserData(gpa, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey ravine-base\n", "", null);
     defer gpa.free(ud);
     const md = try buildPrepMetaData(gpa, "0123456789abcdef");
     defer gpa.free(md);
@@ -585,17 +607,26 @@ test "the image signs in the machine's own key and each key of another machine l
     const gpa = testing.allocator;
     const own = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwnKey ravine-base\n";
     {
-        const ud = try buildPrepUserData(gpa, own, "");
+        const ud = try buildPrepUserData(gpa, own, "", null);
         defer gpa.free(ud);
         try testing.expect(std.mem.indexOf(u8, ud, "    ssh_authorized_keys: [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwnKey ravine-base\"]\n") != null);
+        try testing.expect(std.mem.indexOf(u8, ud, "/etc/ssh/ravine_user_ca.pub") == null);
+        try testing.expect(std.mem.indexOf(u8, ud, "TrustedUserCAKeys") == null);
     }
     {
-        const ud = try buildPrepUserData(gpa, own, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMac\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMini\n");
+        const ud = try buildPrepUserData(gpa, own, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMac\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMini\n", null);
         defer gpa.free(ud);
         try testing.expect(std.mem.indexOf(u8, ud, "    ssh_authorized_keys: [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwnKey ravine-base\", \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMac\", \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMini\"]\n") != null);
         // The keys are the only users' keys of the setup, and the rest of it is as without them.
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ud, "ssh_authorized_keys"));
         try testing.expect(std.mem.indexOf(u8, ud, "\nssh_pwauth: false\n") != null);
+    }
+    {
+        const ca = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICaKey ravine-user-ca\n";
+        const ud = try buildPrepUserData(gpa, own, "", ca);
+        defer gpa.free(ud);
+        try testing.expect(std.mem.indexOf(u8, ud, "  - path: /etc/ssh/ravine_user_ca.pub\n    permissions: \"0644\"\n    content: |\n      ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICaKey ravine-user-ca\n") != null);
+        try testing.expect(std.mem.indexOf(u8, ud, "  - path: /etc/ssh/sshd_config.d/99-ravine-ca.conf\n    permissions: \"0644\"\n    content: |\n      TrustedUserCAKeys /etc/ssh/ravine_user_ca.pub\n") != null);
     }
     for ([_][]const u8{
         "ssh-ed25519 AAAA\"]\nruncmd: [evil]",
@@ -603,9 +634,16 @@ test "the image signs in the machine's own key and each key of another machine l
         "ssh-ed25519 AAAA\n\nssh-ed25519 BBBB",
         "ssh-ed25519 AAAA\tx",
         "ssh-ed25519 AAAA\r",
-    }) |hostile| try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, own, hostile));
-    try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, "", ""));
-    try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, "ssh-ed25519 AAAA\"", ""));
+    }) |hostile| try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, own, hostile, null));
+    for ([_][]const u8{
+        "",
+        "ssh-rsa AAAA ravine-user-ca",
+        "ssh-ed25519 AAAA\nssh-ed25519 BBBB",
+        "ssh-ed25519 AAAA\"",
+        "ssh-ed25519 AAAA\\",
+    }) |hostile_ca| try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, own, "", hostile_ca));
+    try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, "", "", null));
+    try testing.expectError(error.InvalidInput, buildPrepUserData(gpa, "ssh-ed25519 AAAA\"", "", null));
 }
 
 test "the guest setup writes the forwarder of the Mac's granted ports and its hardened unit, and enables the unit" {

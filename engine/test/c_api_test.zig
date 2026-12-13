@@ -2295,8 +2295,10 @@ const exported = [_][]const u8{
     "ravine_extensions_disable",       "ravine_extensions_remove",            "ravine_panels_list",             "ravine_panels_show",
     "ravine_computers_import",         "ravine_computers_setup_with_copy_in", "ravine_network_grant_service",   "ravine_network_revoke_service",
     "ravine_network_add_service_rule", "ravine_ports_grant",                  "ravine_ports_revoke",            "ravine_client_open_ssh",
-    "ravine_client_open_ssh_at",       "ravine_ssh_include_state",            "ravine_host_sync_ssh",           "ravine_host_drop_ssh",
-    "ravine_host_platform",
+    "ravine_client_open_ssh_at",       "ravine_client_protocol_version",      "ravine_version_info",            "ravine_ssh_include_state",
+    "ravine_ssh_include_install",      "ravine_ssh_include_uninstall",        "ravine_cli_link_state",          "ravine_cli_link_install",
+    "ravine_cli_link_remove",          "ravine_host_sync_ssh",                "ravine_host_drop_ssh",           "ravine_host_platform",
+    "ravine_server_check",             "ravine_server_install",               "ravine_server_uninstall",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2321,7 +2323,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 81), exported.len);
+    try testing.expectEqual(@as(usize, 91), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2394,6 +2396,7 @@ test "every function the library exports has the type the header declares" {
     try testing.expect(comptime !sameToC(*ravine.RavineBuf, [*c]const h.RavineBuf));
     try testing.expect(comptime !sameToC(ravine.RavineOptI64, h.RavineOptU64));
     try testing.expect(comptime sameToC(ravine.RavineRecordPageFn, h.RavineRecordPageFn));
+    try testing.expect(comptime sameToC(ravine.RavineProgressCb, h.RavineProgressCb));
     try testing.expect(comptime !sameToC(*const fn ([*c]const u8, u32, ?*anyopaque) callconv(.c) void, h.RavineRecordPageFn));
 }
 
@@ -3303,12 +3306,52 @@ fn everyFunction() !void {
         try checkManifestAnswer(shipped, bufText(&manifest_out));
     }
     {
+        try testing.expectEqual(@as(u16, api.version), lib("ravine_client_protocol_version")(a));
+        var ver_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_version_info")(&ver_out));
+        defer _ = lib("ravine_buf_free")(&ver_out);
+        try expectHolds(bufText(&ver_out), "\"protocol\":9");
+
         var inc_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
         var cfg_buf: sys.PathBuf = undefined;
         const missing_cfg = try sys.pathZ(&cfg_buf, "{s}/no-ssh-config", .{data});
         try expectOk(lib("ravine_ssh_include_state")(str(data), str(missing_cfg), &inc_out));
         defer _ = lib("ravine_buf_free")(&inc_out);
         try expectHolds(bufText(&inc_out), "\"local\":\"absent\",\"remote\":\"absent\",\"error\":null");
+
+        var inc_cfg_buf: sys.PathBuf = undefined;
+        const tmp_ssh_cfg = try sys.pathZ(&inc_cfg_buf, "{s}/tmp-ssh-config", .{data});
+        var inc_inst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_ssh_include_install")(str(data), str(tmp_ssh_cfg), &inc_inst_out));
+        defer _ = lib("ravine_buf_free")(&inc_inst_out);
+        try expectHolds(bufText(&inc_inst_out), "\"state\":\"first\"");
+        var inc_un_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_ssh_include_uninstall")(str(data), str(tmp_ssh_cfg), &inc_un_out));
+        defer _ = lib("ravine_buf_free")(&inc_un_out);
+        try expectHolds(bufText(&inc_un_out), "\"state\":\"absent\"");
+
+        var cli_home_buf: sys.PathBuf = undefined;
+        const cli_home = try sys.pathZ(&cli_home_buf, "{s}/cli-home", .{data});
+        try sys.mkdirPrivate(cli_home);
+        var cli_bin_buf: sys.PathBuf = undefined;
+        const cli_bin = try sys.pathZ(&cli_bin_buf, "{s}/cli-bin", .{data});
+        try sys.mkdirPrivate(cli_bin);
+        try sys.writeFileAtomic(data, "fake-ravine", "#!/bin/sh\necho ok\n");
+        var fake_app_buf: sys.PathBuf = undefined;
+        const fake_app = try sys.pathZ(&fake_app_buf, "{s}/fake-ravine", .{data});
+        var cli_st_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_cli_link_state")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_st_out));
+        defer _ = lib("ravine_buf_free")(&cli_st_out);
+        try expectHolds(bufText(&cli_st_out), "\"status\":\"absent\"");
+        var cli_in_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_cli_link_install")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_in_out));
+        defer _ = lib("ravine_buf_free")(&cli_in_out);
+        try expectHolds(bufText(&cli_in_out), "\"status\":\"linked\"");
+        var cli_rm_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_cli_link_remove")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_rm_out));
+        defer _ = lib("ravine_buf_free")(&cli_rm_out);
+        try expectHolds(bufText(&cli_rm_out), "\"status\":\"absent\"");
+
         var sync_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
         try expectOk(lib("ravine_host_sync_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &sync_out));
         defer _ = lib("ravine_buf_free")(&sync_out);
@@ -3322,6 +3365,21 @@ fn everyFunction() !void {
         try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
         defer _ = lib("ravine_buf_free")(&plat_out);
         try expectHolds(bufText(&plat_out), "\"ok\":false");
+
+        var chk_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_server_check")(str("me@devbox"), no_str, no_str, str("/usr/bin/false"), &chk_out));
+        defer _ = lib("ravine_buf_free")(&chk_out);
+        try expectHolds(bufText(&chk_out), "\"outcome\":\"unreachable\"");
+        var inst_bundle_buf: sys.PathBuf = undefined;
+        const inst_bundle = try makeServerFakeBundle(data, &inst_bundle_buf);
+        var inst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_server_install")(str("me@devbox"), no_str, str("0.2.0"), str(inst_bundle), str("/usr/bin/false"), null, null, &inst_out));
+        defer _ = lib("ravine_buf_free")(&inst_out);
+        try expectHolds(bufText(&inst_out), "\"outcome\":\"failed\"");
+        var uninst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_server_uninstall")(str("me@devbox"), no_str, str("/usr/bin/false"), &uninst_out));
+        defer _ = lib("ravine_buf_free")(&uninst_out);
+        try expectHolds(bufText(&uninst_out), "\"outcome\":\"failed\"");
     }
 
     try expectOk(lib("ravine_client_close")(a));
@@ -4043,7 +4101,7 @@ test "ravine_host_sync_ssh, ravine_host_drop_ssh and ravine_host_platform work w
         \\case "$2" in
         \\  host) IFS= read -r k; echo "Let the key in." ;;
         \\  ssh-entries) printf 'ravine-ssh-entries 1\n3 api ravine {s}\n' ;;
-        \\  *) exit 2 ;;
+        \\  *) echo "ravine: There is no group \`$2\`." >&2; exit 2 ;;
         \\esac
     , .{key});
     var ssh_buf: sys.PathBuf = undefined;
@@ -4065,6 +4123,7 @@ test "ravine_host_sync_ssh, ravine_host_drop_ssh and ravine_host_platform work w
         try expectOk(ravine.ravine_host_sync_ssh(str(data), str("devbox"), str("/Applications/Ravine.app/Contents/Helpers/ravine"), str(cfg), &out));
         defer _ = ravine.ravine_buf_free(&out);
         try expectHolds(bufText(&out), "\"ok\":true,\"computers\":1,\"pinned\":1,\"entries\":1,\"error\":null");
+        try expectHolds(bufText(&out), "\"cert_signed\":false");
         var conf_buf: sys.PathBuf = undefined;
         const conf = try sys.readFileAlloc(gpa, try sys.pathZ(&conf_buf, "{s}/ssh/remote.conf", .{data}), 1 << 16);
         defer gpa.free(conf);
@@ -4096,6 +4155,464 @@ test "ravine_host_sync_ssh, ravine_host_drop_ssh and ravine_host_platform work w
         try testing.expect(std.mem.indexOf(u8, conf, "Host api.devbox") == null);
         var kept_buf: sys.PathBuf = undefined;
         try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&kept_buf, "{s}/ssh/remote/devbox", .{data})));
+    }
+    try expectNoLooseBuffers();
+}
+
+fn makeServerFakeBundle(root: [:0]const u8, buf: *sys.PathBuf) ![:0]const u8 {
+    const bundle = try sys.pathZ(buf, "{s}/server-bundle", .{root});
+    try sys.mkdirPrivate(bundle);
+    try sys.writeFileAtomic(bundle, "ravine", "#!/bin/sh\necho 'ravine 0.2.0, protocol 9'\n");
+    try sys.writeFileAtomic(bundle, "ravine-engine", "ELF_FAKE_RAVINE_ENGINE_BINARY_PAYLOAD_0123456789");
+    try sys.writeFileAtomic(bundle, "ravine-helper", "ELF_FAKE_RAVINE_HELPER_BINARY_PAYLOAD_ABCDEFGHIJ");
+    try sys.writeFileAtomic(bundle, "libkrun.so", "ELF_FAKE_LIBKRUN_SHARED_OBJECT_PAYLOAD_KLMNOPQRST");
+    try sys.writeFileAtomic(bundle, "gvproxy", "ELF_FAKE_GVPROXY_BINARY_PAYLOAD_UVWXYZ0123456789");
+    try sys.writeFileAtomic(bundle, "vmlinux", "ELF_FAKE_VMLINUX_KERNEL_IMAGE_PAYLOAD_9876543210");
+    return bundle;
+}
+
+fn writeExecutableFile(dir: [:0]const u8, name: []const u8, body: []const u8, buf: *sys.PathBuf) ![:0]const u8 {
+    const path = try sys.pathZ(buf, "{s}/{s}", .{ dir, name });
+    const fd = try sys.open(path, .write_create);
+    defer sys.close(fd);
+    try sys.writeAll(fd, body);
+    try sys.chmod(path, 0o755);
+    return path;
+}
+
+test "ravine_version_info and ravine_client_protocol_version work and free cleanly" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_version_info(&out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqual(@as(i64, io.json.form_version), obj.get("v").?.integer);
+        try testing.expectEqualStrings(ravine.build_version, obj.get("version").?.string);
+        try testing.expectEqual(@as(i64, api.version), obj.get("protocol").?.integer);
+        try testing.expectEqual(@as(i64, 8), obj.get("min_protocol").?.integer);
+        const versions = obj.get("versions").?.array.items;
+        try testing.expectEqual(@as(usize, 2), versions.len);
+        try testing.expectEqual(@as(i64, 8), versions[0].integer);
+        try testing.expectEqual(@as(i64, 9), versions[1].integer);
+    }
+
+    // NULL out_json is refused with invalid_argument.
+    {
+        var st = ravine.ravine_version_info(null);
+        try testing.expectEqual(@backingInt(ravine.Code.invalid_argument), st.code);
+        try expectOk(ravine.ravine_buf_free(&st.message));
+    }
+
+    // Uninitialized / invalid / closed handle returns 0 for ravine_client_protocol_version.
+    try testing.expectEqual(@as(u16, 0), ravine.ravine_client_protocol_version(1));
+    try begin();
+    defer endChecked();
+    try testing.expectEqual(@as(u16, 0), ravine.ravine_client_protocol_version(0));
+    try testing.expectEqual(@as(u16, 0), ravine.ravine_client_protocol_version(9999));
+
+    var tmp = try support.TmpDir.make("c-proto-ver");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var handle: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &handle));
+    try testing.expectEqual(@as(u16, api.version), ravine.ravine_client_protocol_version(handle));
+    try expectOk(ravine.ravine_client_close(handle));
+    try testing.expectEqual(@as(u16, 0), ravine.ravine_client_protocol_version(handle));
+    stopped = true;
+    try r.stop(gpa);
+    try expectNoLooseBuffers();
+}
+
+test "ravine_ssh_include_install, state and uninstall manage ravine.conf and detect symlinks without modifying them" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+
+    var td = try support.TmpDir.make("c-ssh-inc-rw");
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/data", .{td.path()});
+    try sys.mkdirPrivate(data);
+    var real_buf: [sys.path_max]u8 = undefined;
+    const real_data = try sys.realpath(data, &real_buf);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/ssh_config", .{td.path()});
+
+    const original = "# user header\nHost prod\n  HostName 10.0.0.5\n";
+    try sys.writeFileAtomic(td.path(), "ssh_config", original);
+
+    // 1. Install creates ssh/ravine.conf and puts single Include line at top of ssh_config.
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_install(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expect(obj.get("changed").?.bool);
+        try testing.expectEqualStrings("first", obj.get("state").?.string);
+        try testing.expect(!obj.get("is_symlink").?.bool);
+        try testing.expectEqualStrings("first", obj.get("local").?.string);
+        try testing.expectEqualStrings("first", obj.get("remote").?.string);
+        try testing.expect(obj.get("error").? == .null);
+
+        var want_conf_buf: sys.PathBuf = undefined;
+        const want_conf = try sys.pathZ(&want_conf_buf, "{s}/ssh/ravine.conf", .{real_data});
+        try testing.expectEqualStrings(want_conf, obj.get("ravine_conf_path").?.string);
+
+        var want_line_buf: [1200]u8 = undefined;
+        const want_line = try std.fmt.bufPrint(&want_line_buf, "Include \"{s}\"", .{want_conf});
+        try testing.expectEqualStrings(want_line, obj.get("include_line").?.string);
+
+        const cfg_bytes = try sys.readFileAlloc(gpa, cfg, 1 << 16);
+        defer gpa.free(cfg_bytes);
+        try expectHolds(cfg_bytes, want_line);
+        try expectHolds(cfg_bytes, original);
+
+        const conf_bytes = try sys.readFileAlloc(gpa, want_conf, 1 << 16);
+        defer gpa.free(conf_bytes);
+        try expectHolds(conf_bytes, "/ssh/config\"");
+        try expectHolds(conf_bytes, "/ssh/remote.conf\"");
+    }
+
+    // 2. Second install is idempotent (changed: false).
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_install(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"changed\":false");
+        try expectHolds(bufText(&out), "\"state\":\"first\"");
+    }
+
+    // 3. State reports unified and backward-compatible fields.
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_state(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"state\":\"first\",\"is_symlink\":false");
+        try expectHolds(bufText(&out), "\"local\":\"first\",\"remote\":\"first\",\"error\":null");
+    }
+
+    // 4. Uninstall restores original bytes cleanly.
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_uninstall(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"changed\":true");
+        try expectHolds(bufText(&out), "\"state\":\"absent\"");
+        const cfg_bytes = try sys.readFileAlloc(gpa, cfg, 1 << 16);
+        defer gpa.free(cfg_bytes);
+        try testing.expectEqualStrings(original, cfg_bytes);
+    }
+
+    // 5. Symlinked SSH config is refused without modifying symlink or target, returning RAVINE_OK + is_symlink:true.
+    try sys.unlink(cfg);
+    var dotfiles_buf: sys.PathBuf = undefined;
+    const dotfiles = try sys.pathZ(&dotfiles_buf, "{s}/dotfiles_ssh_config", .{td.path()});
+    try sys.writeFileAtomic(td.path(), "dotfiles_ssh_config", original);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(dotfiles.ptr, cfg.ptr));
+
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_install(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expect(!obj.get("changed").?.bool);
+        try testing.expect(obj.get("is_symlink").?.bool);
+        try testing.expectEqualStrings("absent", obj.get("state").?.string);
+        try testing.expectEqualStrings("symlink", obj.get("error").?.string);
+        try testing.expect(obj.get("include_line").?.string.len > 0);
+        try testing.expect(obj.get("ravine_conf_path").?.string.len > 0);
+        // Symlink and target remain intact.
+        try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(cfg)).kind);
+        const target_bytes = try sys.readFileAlloc(gpa, dotfiles, 1 << 16);
+        defer gpa.free(target_bytes);
+        try testing.expectEqualStrings(original, target_bytes);
+    }
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_ssh_include_uninstall(str(data), str(cfg), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"changed\":false");
+        try expectHolds(bufText(&out), "\"is_symlink\":true");
+        try expectHolds(bufText(&out), "\"error\":\"symlink\"");
+    }
+    try expectNoLooseBuffers();
+}
+
+test "ravine_cli_link_state, install and remove manage Ravine symlinks and leave foreign files intact" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+
+    var td = try support.TmpDir.make("c-cli-link");
+    defer td.remove();
+    const root = td.path();
+
+    var home_buf: sys.PathBuf = undefined;
+    const home = try sys.pathZ(&home_buf, "{s}/home", .{root});
+    try sys.mkdirPrivate(home);
+
+    var bin_buf: sys.PathBuf = undefined;
+    const bin = try sys.pathZ(&bin_buf, "{s}/bin", .{root});
+    try sys.mkdirPrivate(bin);
+
+    var app_dir_buf: sys.PathBuf = undefined;
+    const app_dir = try sys.pathZ(&app_dir_buf, "{s}/Ravine.app", .{root});
+    try sys.mkdirPrivate(app_dir);
+    var contents_buf: sys.PathBuf = undefined;
+    const contents_dir = try sys.pathZ(&contents_buf, "{s}/Contents", .{app_dir});
+    try sys.mkdirPrivate(contents_dir);
+    var helpers_buf: sys.PathBuf = undefined;
+    const helpers_dir = try sys.pathZ(&helpers_buf, "{s}/Helpers", .{contents_dir});
+    try sys.mkdirPrivate(helpers_dir);
+    var app_bin_buf: sys.PathBuf = undefined;
+    const app_bin = try writeExecutableFile(helpers_dir, "ravine", "#!/bin/sh\necho ravine 0.2.0\n", &app_bin_buf);
+
+    var link_buf: sys.PathBuf = undefined;
+    const link = try sys.pathZ(&link_buf, "{s}/ravine", .{bin});
+
+    // 1. Regular file in the way: file_in_way, left untouched.
+    try sys.writeFileAtomic(bin, "ravine", "foreign-binary");
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_cli_link_install(str(app_bin), str(bin), str(home), false, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"status\":\"file_in_way\"");
+        try expectHolds(bufText(&out), "\"target_path\":null");
+        try expectHolds(bufText(&out), "\"dir_on_path\":true");
+        const bytes = try sys.readFileAlloc(gpa, link, 128);
+        defer gpa.free(bytes);
+        try testing.expectEqualStrings("foreign-binary", bytes);
+    }
+
+    // 2. Foreign symlink in the way: file_in_way with target_path, left untouched.
+    try sys.unlink(link);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink("/usr/local/bin/other-tool", link.ptr));
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_cli_link_install(str(app_bin), str(bin), str(home), false, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"status\":\"file_in_way\"");
+        try expectHolds(bufText(&out), "\"target_path\":\"/usr/local/bin/other-tool\"");
+        var rm_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_cli_link_remove(str(app_bin), str(bin), str(home), false, &rm_out));
+        defer _ = ravine.ravine_buf_free(&rm_out);
+        try expectHolds(bufText(&rm_out), "\"status\":\"file_in_way\"");
+    }
+
+    // 3. Contrast: once foreign symlink is removed, install links cleanly and remove unlinks cleanly.
+    try sys.unlink(link);
+    {
+        var st_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_cli_link_state(str(app_bin), str(bin), str(home), false, &st_out));
+        defer _ = ravine.ravine_buf_free(&st_out);
+        try expectHolds(bufText(&st_out), "\"status\":\"absent\"");
+
+        var in_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_cli_link_install(str(app_bin), str(bin), str(home), false, &in_out));
+        defer _ = ravine.ravine_buf_free(&in_out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&in_out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqualStrings("linked", obj.get("status").?.string);
+        try testing.expectEqualStrings(link, obj.get("link_path").?.string);
+        try testing.expectEqualStrings(app_bin, obj.get("target_path").?.string);
+        try testing.expect(obj.get("dir_on_path").?.bool);
+
+        var rm_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_cli_link_remove(str(app_bin), str(bin), str(home), false, &rm_out));
+        defer _ = ravine.ravine_buf_free(&rm_out);
+        try expectHolds(bufText(&rm_out), "\"status\":\"absent\"");
+        try testing.expectError(error.NotFound, sys.stat(link));
+    }
+
+    // 4. Empty home_dir (`{ "", 0 }` and `{ NULL, 0 }`) both fall back to $HOME.
+    if (sys.getenv("HOME") != null) {
+        for ([_]ravine.RavineStr{ str(""), no_str }) |empty_home| {
+            var st_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+            try expectOk(ravine.ravine_cli_link_state(str(app_bin), str(bin), empty_home, false, &st_out));
+            defer _ = ravine.ravine_buf_free(&st_out);
+            try expectHolds(bufText(&st_out), "\"status\":\"absent\"");
+        }
+    }
+    try expectNoLooseBuffers();
+}
+
+const CProgressLog = struct {
+    saw_programs: bool = false,
+    saw_runtime: bool = false,
+    saw_service: bool = false,
+    bad_phase: bool = false,
+    programs_done: u64 = 0,
+    programs_total: u64 = 0,
+    runtime_done: u64 = 0,
+    runtime_total: u64 = 0,
+    service_done: u64 = 0,
+
+    fn onProgress(ctx: ?*anyopaque, phase_c: [*c]const u8, bytes_sent: u64, bytes_total: u64) callconv(.c) void {
+        const self: *CProgressLog = @ptrCast(@alignCast(ctx.?));
+        const phase = std.mem.span(phase_c);
+        if (std.mem.eql(u8, phase, "programs")) {
+            self.saw_programs = true;
+            self.programs_done = bytes_sent;
+            self.programs_total = bytes_total;
+        } else if (std.mem.eql(u8, phase, "runtime")) {
+            self.saw_runtime = true;
+            self.runtime_done = bytes_sent;
+            self.runtime_total = bytes_total;
+        } else if (std.mem.eql(u8, phase, "service")) {
+            self.saw_service = true;
+            self.service_done = bytes_sent;
+        } else {
+            self.bad_phase = true;
+        }
+    }
+};
+
+test "ravine_server_check, install and uninstall work against fake ssh scripts" {
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+
+    var td = try support.TmpDir.make("c-srv-setup");
+    defer td.remove();
+    const root = td.path();
+
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try makeServerFakeBundle(root, &bundle_buf);
+
+    var fake_home_buf: sys.PathBuf = undefined;
+    const fake_home = try sys.pathZ(&fake_home_buf, "{s}/home", .{root});
+    try sys.mkdirPrivate(fake_home);
+
+    var fake_bin_buf: sys.PathBuf = undefined;
+    const fake_bin = try sys.pathZ(&fake_bin_buf, "{s}/bin", .{root});
+    try sys.mkdirPrivate(fake_bin);
+
+    // 1. Check: root_needed when kvm/linger missing.
+    {
+        const body =
+            \\cat >/dev/null
+            \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=denied\ncow_state=ok\ncow_detail=XFS reflink\nlinger_state=off\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
+        ;
+        var ssh_buf: sys.PathBuf = undefined;
+        const fake_ssh = try io.remote.writeFakeSsh(root, "ssh-root", body, &ssh_buf);
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_server_check(str("me@gpu-box"), no_str, str("0.2.0"), str(fake_ssh), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqualStrings("root_needed", obj.get("outcome").?.string);
+        try testing.expectEqualStrings("linux", obj.get("platform").?.string);
+        try testing.expect(!obj.get("kvm_ok").?.bool);
+        try testing.expect(obj.get("cow_ok").?.bool);
+        try testing.expect(!obj.get("linger_ok").?.bool);
+        try testing.expect(obj.get("root_command").?.string.len > 0);
+        const paths = obj.get("install_paths").?.object;
+        try testing.expectEqualStrings("~/.local/lib/ravine/0.2.0/", paths.get("lib_dir").?.string);
+        try testing.expectEqualStrings("~/.local/bin/ravine", paths.get("bin_link").?.string);
+        try testing.expectEqualStrings("~/.config/systemd/user/ravine-engine.service", paths.get("service_unit").?.string);
+    }
+
+    // 2. Check: invalid ssh_target is refused before running ssh.
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        var st = ravine.ravine_server_check(str("-oProxyCommand=bad"), no_str, no_str, str("/usr/bin/false"), &out);
+        try testing.expectEqual(@backingInt(ravine.Code.invalid_argument), st.code);
+        try expectOk(ravine.ravine_buf_free(&st.message));
+    }
+
+    // 3. Install with progress callback succeeds, then uninstall leaves kept_data_dir untouched.
+    var sc_path_buf: sys.PathBuf = undefined;
+    _ = try writeExecutableFile(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n", &sc_path_buf);
+
+    var ssh_body_buf: [512]u8 = undefined;
+    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake_ssh = try io.remote.writeFakeSsh(root, "ssh-exec", ssh_body, &ssh_buf);
+
+    {
+        var progress: CProgressLog = .{};
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_server_install(str("me@gpu-box"), no_str, str("0.2.0"), str(bundle), str(fake_ssh), CProgressLog.onProgress, &progress, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqualStrings("ok", obj.get("outcome").?.string);
+        try testing.expect(!progress.bad_phase);
+        try testing.expect(progress.saw_programs and progress.programs_done == progress.programs_total);
+        try testing.expect(progress.saw_runtime and progress.runtime_done == progress.runtime_total);
+        try testing.expect(progress.saw_service and progress.service_done == 1);
+    }
+
+    // Create sentinel in data dir before uninstall.
+    var share_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&share_buf, "{s}/.local/share", .{fake_home}));
+    var data_buf: sys.PathBuf = undefined;
+    const srv_data = try sys.pathZ(&data_buf, "{s}/.local/share/ravine", .{fake_home});
+    try sys.mkdirPrivate(srv_data);
+    try sys.writeFileAtomic(srv_data, "sentinel.txt", "keep-data-intact");
+
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_server_uninstall(str("me@gpu-box"), no_str, str(fake_ssh), &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&out), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqualStrings("ok", obj.get("outcome").?.string);
+        try testing.expect(obj.get("removed_service").?.bool);
+        try testing.expect(obj.get("removed_bin").?.bool);
+        try testing.expect(obj.get("removed_lib").?.bool);
+        try testing.expectEqualStrings(srv_data, obj.get("kept_data_dir").?.string);
+
+        var sen_buf: sys.PathBuf = undefined;
+        const sen = try sys.readFileAlloc(gpa, try sys.pathZ(&sen_buf, "{s}/sentinel.txt", .{srv_data}), 128);
+        defer gpa.free(sen);
+        try testing.expectEqualStrings("keep-data-intact", sen);
+    }
+
+    // 4. Tampered transfer triggers hash_mismatch before chmod +x.
+    var tamper_bin_buf: sys.PathBuf = undefined;
+    const tamper_bin = try sys.pathZ(&tamper_bin_buf, "{s}/tamper-bin", .{root});
+    try sys.mkdirPrivate(tamper_bin);
+    var tamper_sc_buf: sys.PathBuf = undefined;
+    _ = try writeExecutableFile(tamper_bin, "systemctl", "#!/bin/sh\nexit 0\n", &tamper_sc_buf);
+    var tamper_tar_buf: sys.PathBuf = undefined;
+    _ = try writeExecutableFile(tamper_bin, "tar",
+        \\#!/bin/sh
+        \\STAGE=""
+        \\prev=""
+        \\for arg in "$@"; do
+        \\  if [ "$prev" = "-C" ]; then STAGE="$arg"; fi
+        \\  prev="$arg"
+        \\done
+        \\if [ -x /usr/bin/tar ]; then TAR=/usr/bin/tar; else TAR=/bin/tar; fi
+        \\"$TAR" "$@" || exit $?
+        \\if [ -n "$STAGE" ] && [ -f "$STAGE/ravine-helper" ]; then
+        \\  printf 'X' | dd of="$STAGE/ravine-helper" bs=1 seek=0 count=1 conv=notrunc 2>/dev/null
+        \\fi
+    , &tamper_tar_buf);
+    var tamper_ssh_body_buf: [512]u8 = undefined;
+    const tamper_ssh_body = try std.fmt.bufPrint(&tamper_ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, tamper_bin });
+    var tamper_ssh_buf: sys.PathBuf = undefined;
+    const tamper_ssh = try io.remote.writeFakeSsh(root, "ssh-tamper", tamper_ssh_body, &tamper_ssh_buf);
+    {
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(ravine.ravine_server_install(str("me@gpu-box"), no_str, str("0.2.0"), str(bundle), str(tamper_ssh), null, null, &out));
+        defer _ = ravine.ravine_buf_free(&out);
+        try expectHolds(bufText(&out), "\"outcome\":\"hash_mismatch\"");
+        try expectHolds(bufText(&out), "\"failed_file\":\"ravine-helper\"");
     }
     try expectNoLooseBuffers();
 }

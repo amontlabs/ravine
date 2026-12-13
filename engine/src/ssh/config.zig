@@ -36,6 +36,8 @@ pub const Entry = struct {
     /// The private key ssh signs in with: this computer's own, or for a computer of another
     /// machine this Mac's (`{data}/base/id_ed25519`), which never leaves it.
     identity_file: []const u8,
+    /// Optional OpenSSH user certificate file (`id_ed25519-cert.pub`) paired with `identity_file`.
+    certificate_file: ?[]const u8 = null,
     /// The computer's own `known_hosts` file, which pins its host key.
     known_hosts_file: []const u8,
     /// The computer's id on its machine, which `ravine proxy` is given.
@@ -71,11 +73,7 @@ pub const RenderError = error{
 };
 
 /// What every file of entries begins with, and all a file with no entry holds.
-pub const header =
-    \\# Written by Ravine. Ravine rewrites this file whenever a computer is made, changed or removed:
-    \\# a change made here is lost. Your own settings go in your SSH config, after the include.
-    \\
-;
+pub const header = include.managed_header;
 
 /// The options each block sets, after `IgnoreUnknown`, which lets an ssh that has not got
 /// `EnableEscapeCommandline` (before 9.2) read the block: the proxy then refuses what such an ssh
@@ -121,6 +119,7 @@ pub fn render(out: []u8, opts: Options, entries: []const Entry) RenderError![]co
         if (!e.aliasValid()) return error.BadAlias;
         if (!names.validUser(e.user)) return error.BadUser;
         if (!names.validPath(e.identity_file) or !names.validPath(e.known_hosts_file)) return error.BadPath;
+        if (e.certificate_file) |cf| if (!names.validPath(cf)) return error.BadPath;
         if (e.computer == 0) return error.BadComputer;
         for (entries[0..i]) |earlier| {
             if (std.ascii.eqlIgnoreCase(earlier.alias, e.alias)) return error.DuplicateAlias;
@@ -140,6 +139,7 @@ fn write(w: *Writer, opts: Options, entries: []const Entry) Writer.Error!void {
         try w.print("  User {s}\n", .{e.user});
         try w.print("  HostKeyAlias ravine-{d}\n", .{e.computer});
         try w.print("  IdentityFile \"{s}\"\n", .{e.identity_file});
+        if (e.certificate_file) |cf| try w.print("  CertificateFile \"{s}\"\n", .{cf});
         try w.print("  UserKnownHostsFile \"{s}\"\n", .{e.known_hosts_file});
         for (fixed_options) |line| try w.print("  {s}\n", .{line});
         try w.print("  ProxyCommand \"{s}\" proxy {d}", .{ opts.ravine, e.computer });
@@ -328,6 +328,12 @@ test "a hostile name never reaches the file" {
     e = sample("main", 1);
     e.known_hosts_file = "/a/%h/known";
     try testing.expectError(error.BadPath, render(&buf, sample_ravine, &.{e}));
+    e = sample("main", 1);
+    e.certificate_file = "/a\"\n  ProxyCommand evil";
+    try testing.expectError(error.BadPath, render(&buf, sample_ravine, &.{e}));
+    e = sample("main", 1);
+    e.certificate_file = "relative-cert.pub";
+    try testing.expectError(error.BadPath, render(&buf, sample_ravine, &.{e}));
     try testing.expectError(error.BadPath, render(&buf, .{ .ravine = "/bin/ravine $(id)" }, &.{sample("main", 1)}));
     try testing.expectError(error.BadPath, render(&buf, .{ .ravine = "ravine" }, &.{sample("main", 1)}));
     try testing.expectError(error.BadPath, render(&buf, .{ .ravine = "/bin/ravine", .data_dir = "/d\" --x \"" }, &.{sample("main", 1)}));
@@ -440,4 +446,19 @@ test "the entries are written when the user's settings are a link, and the names
     try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(cfg)).kind);
     var file_buf: sys.PathBuf = undefined;
     _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/ravine.conf", .{dir}));
+}
+
+test "a block with CertificateFile writes it right after IdentityFile, and omits it when null" {
+    var buf: [4096]u8 = undefined;
+    const plain_text = try render(&buf, sample_ravine, &.{remoteSample("api.devbox", "devbox", 3)});
+    try testing.expect(std.mem.indexOf(u8, plain_text, "CertificateFile") == null);
+
+    var with_cert = remoteSample("api.devbox", "devbox", 3);
+    with_cert.certificate_file = "/Users/me/Library/Application Support/Ravine/ssh/remote/devbox/id_ed25519-cert.pub";
+    const text = try render(&buf, sample_ravine, &.{with_cert});
+    const want =
+        "  IdentityFile \"/Users/me/Library/Application Support/Ravine/base/id_ed25519\"\n" ++
+        "  CertificateFile \"/Users/me/Library/Application Support/Ravine/ssh/remote/devbox/id_ed25519-cert.pub\"\n" ++
+        "  UserKnownHostsFile \"/Users/me/Library/Application Support/Ravine/hosts/devbox/computers/3/known_hosts\"\n";
+    try testing.expect(std.mem.indexOf(u8, text, want) != null);
 }

@@ -56,6 +56,13 @@ pub const Child = struct {
     pid: Pid,
 };
 
+/// A session that runs with its standard error captured on a separate pipe.
+pub const ChildWithStderr = struct {
+    fd: Fd,
+    stderr_fd: Fd,
+    pid: Pid,
+};
+
 /// Whether the remote shell reads `word` as that one word and nothing else: letters, digits,
 /// `.`, `_`, `-`, `/` and `=`.
 pub fn safeWord(word: []const u8) bool {
@@ -124,6 +131,19 @@ pub fn spawn(ssh_path: [:0]const u8, target: []const u8, command: []const []cons
     return run(ssh_path, @ptrCast(&argv.ptrs));
 }
 
+/// Like `spawn`, but redirects the child's standard error to a separate pipe so the caller can
+/// inspect diagnostic output without mixing it into standard output.
+pub fn spawnWithStderr(ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) SpawnError!ChildWithStderr {
+    var words: [argv_max][]const u8 = undefined;
+    var timeout_buf: [32]u8 = undefined;
+    const args = try arguments(&words, target, command, connect_timeout_s, &timeout_buf);
+    var argv: Argv = .{};
+    try argv.push(ssh_path);
+    for (args) |a| try argv.push(a);
+
+    return runWithStderr(ssh_path, @ptrCast(&argv.ptrs));
+}
+
 /// Runs the program at `path` with `argv`, its standard input and output one end of a socket
 /// pair, and returns the other end. No shell reads `argv`.
 pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!Child {
@@ -152,6 +172,59 @@ pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFa
     if (pid == 0) child(ends[1], path, argv);
     sys.close(ends[1]);
     return .{ .fd = ends[0], .pid = pid };
+}
+
+/// Runs the program at `path` with `argv`, its standard input and output one end of a socket
+/// pair and its standard error on a separate pipe. No shell reads `argv`.
+pub fn runWithStderr(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!ChildWithStderr {
+    var ends: [2]Fd = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends) != 0) return error.SpawnFailed;
+    var err_pipe: [2]Fd = undefined;
+    if (c.pipe(&err_pipe) != 0) {
+        sys.close(ends[0]);
+        sys.close(ends[1]);
+        return error.SpawnFailed;
+    }
+    for ([_]Fd{ ends[0], ends[1], err_pipe[0], err_pipe[1] }) |fd| {
+        if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
+            sys.close(ends[0]);
+            sys.close(ends[1]);
+            sys.close(err_pipe[0]);
+            sys.close(err_pipe[1]);
+            return error.SpawnFailed;
+        }
+    }
+    if (sys.is_darwin) {
+        const one: c_int = 1;
+        _ = c.setsockopt(ends[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    const pid = c.fork();
+    if (pid < 0) {
+        sys.close(ends[0]);
+        sys.close(ends[1]);
+        sys.close(err_pipe[0]);
+        sys.close(err_pipe[1]);
+        return error.SpawnFailed;
+    }
+    if (pid == 0) childWithStderr(ends[1], err_pipe[1], path, argv);
+    sys.close(ends[1]);
+    sys.close(err_pipe[1]);
+    return .{ .fd = ends[0], .stderr_fd = err_pipe[0], .pid = pid };
+}
+
+/// In the child: the socket as input and output, `err_end` as standard error, no other
+/// descriptor, then ssh. Only calls that are safe between `fork` and `exec`.
+fn childWithStderr(end: Fd, err_end: Fd, path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) noreturn {
+    var err_src = err_end;
+    if (err_src == 0 or err_src == 1) {
+        err_src = c.fcntl(err_src, c.F.DUPFD, @as(c_int, 3));
+        if (err_src < 0) c._exit(126);
+    }
+    if (c.dup2(end, 0) < 0 or c.dup2(end, 1) < 0 or c.dup2(err_src, 2) < 0) c._exit(126);
+    var fd: Fd = 3;
+    while (fd < 1024) : (fd += 1) _ = c.close(fd);
+    _ = c.execve(path.ptr, argv, c.environ);
+    c._exit(127);
 }
 
 /// In the child: the socket as input and output, this process's error output kept, no other
@@ -325,6 +398,33 @@ test "a session that ends by itself gives its exit code" {
     sys.close(session.fd);
     switch (wait(session.pid)) {
         .exited => |code| try testing.expectEqual(@as(u8, 7), code),
+        .signalled, .gone => return error.TestUnexpectedResult,
+    }
+}
+
+test "spawnWithStderr separates child stdout and stderr cleanly" {
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-remote-err-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(dir);
+    var path_buf: sys.PathBuf = undefined;
+    const fake = try writeFakeSsh(dir, "ssh", "printf 'out-line\\n'; printf 'err-line\\n' >&2; exit 2", &path_buf);
+    defer {
+        sys.unlink(fake) catch {};
+        sys.rmdir(dir) catch {};
+    }
+    const session = try spawnWithStderr(fake, "devbox", &.{"ravine"}, 5);
+    var out_buf: [64]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    const out_n = try sys.readFull(session.fd, &out_buf);
+    const err_n = try sys.readFull(session.stderr_fd, &err_buf);
+    try testing.expectEqualStrings("out-line\n", out_buf[0..out_n]);
+    try testing.expectEqualStrings("err-line\n", err_buf[0..err_n]);
+    sys.close(session.fd);
+    sys.close(session.stderr_fd);
+    switch (wait(session.pid)) {
+        .exited => |code| try testing.expectEqual(@as(u8, 2), code),
         .signalled, .gone => return error.TestUnexpectedResult,
     }
 }

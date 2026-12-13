@@ -361,18 +361,50 @@ pub const RecipeArgs = union(enum) {
     stamp: struct { name: []const u8, dir: []const u8, disk_mib: ?u64 },
 };
 
-/// What `ravine host` is given.
+/// What `ravine server` (alias `ravine host`) is given.
 pub const HostArgs = union(enum) {
-    add: struct { name: []const u8, ssh_target: []const u8, remote_data: ?[]const u8 },
+    add: struct {
+        name: []const u8,
+        ssh_target: []const u8,
+        remote_data: ?[]const u8,
+        remote_ravine: ?[]const u8 = null,
+    },
     list,
     remove: []const u8,
-    /// One host, or every one when none is named.
+    /// One server, or every one when none is named.
     status: ?[]const u8,
     /// Lets the public key read from standard input sign in to this machine's computers.
     authorize_key,
-    /// Has this machine's key let in on a host, and writes the SSH entries of its computers:
-    /// one host, or every one when none is named.
+    /// Signs this machine's key with the server's CA and writes the SSH entries of its computers:
+    /// one server, or every one when none is named.
     sync_ssh: ?[]const u8,
+    /// On a server: signs one `ssh-ed25519` public key from standard input with the server's CA.
+    sign_key,
+    /// Checks a remote server's readiness over SSH.
+    check: struct {
+        ssh_target: []const u8,
+        remote_data: ?[]const u8 = null,
+        ssh_path: ?[]const u8 = null,
+    },
+    /// Checks, pushes verified binaries/runtime, starts service, registers server, and signs key.
+    setup: struct {
+        name: []const u8,
+        ssh_target: []const u8,
+        bundle: []const u8,
+        remote_data: ?[]const u8 = null,
+        ssh_path: ?[]const u8 = null,
+    },
+    /// Updates a registered server in place without stopping computers.
+    update: struct {
+        name: []const u8,
+        bundle: []const u8,
+        ssh_path: ?[]const u8 = null,
+    },
+    /// Uninstalls Ravine from a registered server or from this machine (`--local`).
+    uninstall: union(enum) {
+        remote: struct { name: []const u8, ssh_path: ?[]const u8 = null },
+        local: struct { remote_data: ?[]const u8 = null },
+    },
 };
 
 /// What `ravine store` is given.
@@ -633,7 +665,7 @@ fn parseProxy(args: []const []const u8) Request {
             if (value.len == 0 or req.data != null) bad = true else req.data = value;
             continue;
         }
-        if (flagValue(args, &i, "--host")) |value| {
+        if (flagValue(args, &i, "--server") orelse flagValue(args, &i, "--host")) |value| {
             if (!fleet.validName(value) or given.host != null) bad = true else given.host = value;
             continue;
         }
@@ -721,7 +753,7 @@ fn hostWords(args: []const []const u8, req: *Request, comptime takes: struct { r
             }
         }
         if (takes.host) {
-            if (flagValue(args, &i, "--host")) |value| {
+            if (flagValue(args, &i, "--server") orelse flagValue(args, &i, "--host")) |value| {
                 if (value.len == 0 or out.host != null) out.bad = true else out.host = value;
                 continue;
             }
@@ -736,24 +768,137 @@ fn hostWords(args: []const []const u8, req: *Request, comptime takes: struct { r
     return out;
 }
 
-/// `ravine host add <name> <ssh_target> [--remote-data <dir>]`, `ravine host list`, `ravine host
-/// remove <name>`, `ravine host status [<name>]`, `ravine host sync-ssh [<name>]` and `ravine host
-/// authorize-key`, each with or without `--data`: the arguments after `host`. A name or a target that is none a host takes is said by the command,
-/// which says what one is.
+/// The words of a `ravine server` / `ravine host` command and its flags.
+const ServerWords = struct {
+    words: [3][]const u8 = undefined,
+    len: usize = 0,
+    remote_data: ?[]const u8 = null,
+    remote_ravine: ?[]const u8 = null,
+    bundle: ?[]const u8 = null,
+    ssh_path: ?[]const u8 = null,
+    local: bool = false,
+    help: bool = false,
+    bad: bool = false,
+};
+
+fn takeServerFlagValue(args: []const []const u8, i: *usize, inline_value: ?[]const u8, slot: *?[]const u8, bad: *bool) void {
+    const value = inline_value orelse blk: {
+        if (i.* + 1 == args.len) break :blk "";
+        i.* += 1;
+        break :blk args[i.*];
+    };
+    if (value.len == 0 or slot.* != null) bad.* = true else slot.* = value;
+}
+
+fn serverWords(args: []const []const u8, req: *Request) ServerWords {
+    var out: ServerWords = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            out.help = true;
+            continue;
+        }
+        if (isFlag(a)) {
+            const name, const inline_value = splitFlag(a);
+            if (sameName(name, "data")) {
+                takeServerFlagValue(args, &i, inline_value, &req.data, &out.bad);
+                continue;
+            }
+            if (sameName(name, "remote_data")) {
+                takeServerFlagValue(args, &i, inline_value, &out.remote_data, &out.bad);
+                continue;
+            }
+            if (sameName(name, "remote_ravine")) {
+                takeServerFlagValue(args, &i, inline_value, &out.remote_ravine, &out.bad);
+                continue;
+            }
+            if (sameName(name, "bundle")) {
+                takeServerFlagValue(args, &i, inline_value, &out.bundle, &out.bad);
+                continue;
+            }
+            if (sameName(name, "ssh_path")) {
+                takeServerFlagValue(args, &i, inline_value, &out.ssh_path, &out.bad);
+                continue;
+            }
+            if (sameName(name, "local")) {
+                if (inline_value != null or out.local) out.bad = true else out.local = true;
+                continue;
+            }
+            out.bad = true;
+            continue;
+        }
+        if (out.len == out.words.len) {
+            out.bad = true;
+            continue;
+        }
+        out.words[out.len] = a;
+        out.len += 1;
+    }
+    return out;
+}
+
+/// `ravine server ...` (alias `ravine host ...`): server management, readiness checks, setup,
+/// in-place updates, uninstall, CA key signing, and SSH sync.
 fn parseHost(args: []const []const u8) Request {
     var req: Request = .{ .json = false, .data = null, .what = .version };
     const usage: What = .{ .usage = .{ .scope = .{}, .problem = .host_usage } };
-    const got = hostWords(args, &req, .{ .remote_data = true });
+    const got = serverWords(args, &req);
     if (got.help) return withWhat(req, .{ .help = .{} });
     if (got.bad or got.len == 0) return withWhat(req, usage);
     const action = got.words[0];
     const rest = got.words[1..got.len];
     if (std.mem.eql(u8, action, "add")) {
-        if (rest.len != 2) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .add = .{ .name = rest[0], .ssh_target = rest[1], .remote_data = got.remote_data } } });
+        if (rest.len != 2 or got.bundle != null or got.ssh_path != null or got.local) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .add = .{
+            .name = rest[0],
+            .ssh_target = rest[1],
+            .remote_data = got.remote_data,
+            .remote_ravine = got.remote_ravine,
+        } } });
     }
-    // Only `add` takes the host's data directory.
-    if (got.remote_data != null) return withWhat(req, usage);
+    if (got.remote_ravine != null) return withWhat(req, usage);
+    if (std.mem.eql(u8, action, "check")) {
+        if (rest.len != 1 or got.bundle != null or got.local) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .check = .{
+            .ssh_target = rest[0],
+            .remote_data = got.remote_data,
+            .ssh_path = got.ssh_path,
+        } } });
+    }
+    if (std.mem.eql(u8, action, "setup") or std.mem.eql(u8, action, "install")) {
+        const bundle = got.bundle orelse return withWhat(req, usage);
+        if (rest.len != 2 or got.local) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .setup = .{
+            .name = rest[0],
+            .ssh_target = rest[1],
+            .bundle = bundle,
+            .remote_data = got.remote_data,
+            .ssh_path = got.ssh_path,
+        } } });
+    }
+    if (std.mem.eql(u8, action, "update")) {
+        const bundle = got.bundle orelse return withWhat(req, usage);
+        if (rest.len != 1 or got.remote_data != null or got.local) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .update = .{
+            .name = rest[0],
+            .bundle = bundle,
+            .ssh_path = got.ssh_path,
+        } } });
+    }
+    if (std.mem.eql(u8, action, "uninstall")) {
+        if (got.bundle != null) return withWhat(req, usage);
+        if (got.local) {
+            if (rest.len != 0 or got.ssh_path != null) return withWhat(req, usage);
+            return withWhat(req, .{ .host = .{ .uninstall = .{ .local = .{ .remote_data = got.remote_data } } } });
+        }
+        if (rest.len != 1 or got.remote_data != null) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .{ .uninstall = .{ .remote = .{
+            .name = rest[0],
+            .ssh_path = got.ssh_path,
+        } } } });
+    }
+    if (got.remote_data != null or got.bundle != null or got.ssh_path != null or got.local) return withWhat(req, usage);
     if (std.mem.eql(u8, action, "list")) {
         if (rest.len != 0) return withWhat(req, usage);
         return withWhat(req, .{ .host = .list });
@@ -769,6 +914,10 @@ fn parseHost(args: []const []const u8) Request {
     if (sameName(action, "sync_ssh")) {
         if (rest.len > 1) return withWhat(req, usage);
         return withWhat(req, .{ .host = .{ .sync_ssh = if (rest.len == 1) rest[0] else null } });
+    }
+    if (sameName(action, "sign_key")) {
+        if (rest.len != 0) return withWhat(req, usage);
+        return withWhat(req, .{ .host = .sign_key });
     }
     if (sameName(action, "authorize_key")) {
         if (rest.len != 0) return withWhat(req, usage);
@@ -978,7 +1127,7 @@ pub fn parse(args: []const []const u8) Request {
     if (args.len > 0 and sameName(args[0], "ssh_install")) return parseSshInstall(args[1..]);
     if (args.len > 0 and sameName(args[0], "proxy_vm")) return parseProxyVm(args[1..]);
     if (args.len > 0 and sameName(args[0], "ssh_entries")) return parseSshEntries(args[1..]);
-    if (args.len > 0 and std.mem.eql(u8, args[0], "host")) return parseHost(args[1..]);
+    if (args.len > 0 and (std.mem.eql(u8, args[0], "server") or std.mem.eql(u8, args[0], "host"))) return parseHost(args[1..]);
     if (args.len > 0 and std.mem.eql(u8, args[0], "store")) return parseStore(args[1..]);
     if (args.len > 1 and std.mem.eql(u8, args[0], "engine") and std.mem.eql(u8, args[1], "relay")) return parseRelay(args[2..]);
     var req: Request = .{ .json = false, .data = null, .what = .version };
@@ -1033,17 +1182,18 @@ pub fn parse(args: []const []const u8) Request {
                 }
                 continue;
             }
-            // The host a command is carried out on, a flag of every command; but after an
-            // action that has a flag of that name, `secrets add`, the word is the action's own.
-            const own_host = if (spec) |action_spec| flagNamed(action_spec, name) != null else false;
-            if (sameName(name, "host") and !own_host) {
+            // The server a command is carried out on, a flag of every command (`--server` or
+            // `--host`); but after an action that has a flag of that name, `secrets add --host`,
+            // the word is the action's own.
+            const own_flag = if (spec) |action_spec| flagNamed(action_spec, name) != null else false;
+            if ((sameName(name, "host") or sameName(name, "server")) and !own_flag) {
                 const value = inline_value orelse blk: {
                     if (i + 1 == args.len) break :blk null;
                     i += 1;
                     break :blk args[i];
                 };
                 const v = value orelse {
-                    problem = problem orelse .{ .global_value = "host" };
+                    problem = problem orelse .{ .global_value = if (sameName(name, "server")) "server" else "host" };
                     continue;
                 };
                 if (!std.mem.eql(u8, v, fleet.local_name) and !fleet.validName(v)) {
@@ -1853,4 +2003,62 @@ test "ravine host and ravine store take their actions and words, and nothing els
         &.{ "ssh-entries", "--data" },
         &.{ "ssh-entries", "--data", "/a", "--data", "/b" },
     }) |args| try testing.expectEqual(Problem.ssh_entries_usage, try problemOf(args));
+}
+
+test "ravine server primary group and --server alias work across onboarding subcommands, proxy, store, and API commands" {
+    try testing.expect(parse(&.{ "server", "list" }).what.host == .list);
+    try testing.expect(parse(&.{ "server", "sign-key", "--data", "/srv/ravine" }).what.host == .sign_key);
+    try testing.expect(parse(&.{ "server", "sign_key" }).what.host == .sign_key);
+    try testing.expect(parse(&.{ "host", "sign-key" }).what.host == .sign_key);
+    try testing.expectEqualStrings("/usr/local/bin/ravine", parse(&.{ "server", "add", "devbox", "me@devbox", "--remote-ravine", "/usr/local/bin/ravine" }).what.host.add.remote_ravine.?);
+
+    const chk = parse(&.{ "server", "check", "me@devbox", "--remote-data", "/srv/ravine", "--ssh-path", "/usr/bin/ssh" }).what.host.check;
+    try testing.expectEqualStrings("me@devbox", chk.ssh_target);
+    try testing.expectEqualStrings("/srv/ravine", chk.remote_data.?);
+    try testing.expectEqualStrings("/usr/bin/ssh", chk.ssh_path.?);
+
+    const setup = parse(&.{ "server", "setup", "devbox", "me@devbox", "--bundle", "/tmp/bundle", "--remote-data=/srv/ravine", "--data", "/d" });
+    try testing.expectEqualStrings("/d", setup.data.?);
+    try testing.expectEqualStrings("devbox", setup.what.host.setup.name);
+    try testing.expectEqualStrings("me@devbox", setup.what.host.setup.ssh_target);
+    try testing.expectEqualStrings("/tmp/bundle", setup.what.host.setup.bundle);
+    try testing.expectEqualStrings("/srv/ravine", setup.what.host.setup.remote_data.?);
+    try testing.expectEqualStrings("devbox", parse(&.{ "server", "install", "devbox", "me@devbox", "--bundle", "/tmp/bundle" }).what.host.setup.name);
+
+    const upd = parse(&.{ "server", "update", "devbox", "--bundle", "/tmp/bundle", "--ssh-path", "/tmp/ssh" }).what.host.update;
+    try testing.expectEqualStrings("devbox", upd.name);
+    try testing.expectEqualStrings("/tmp/bundle", upd.bundle);
+    try testing.expectEqualStrings("/tmp/ssh", upd.ssh_path.?);
+
+    const uninst = parse(&.{ "server", "uninstall", "devbox", "--ssh-path", "/tmp/ssh" }).what.host.uninstall.remote;
+    try testing.expectEqualStrings("devbox", uninst.name);
+    try testing.expectEqualStrings("/tmp/ssh", uninst.ssh_path.?);
+
+    const uninst_local = parse(&.{ "server", "uninstall", "--local", "--remote-data", "/srv/ravine" }).what.host.uninstall.local;
+    try testing.expectEqualStrings("/srv/ravine", uninst_local.remote_data.?);
+
+    for ([_][]const []const u8{
+        &.{"server"},
+        &.{ "server", "check" },
+        &.{ "server", "check", "a", "b" },
+        &.{ "server", "check", "me@devbox", "--bundle", "/tmp/b" },
+        &.{ "server", "setup", "devbox", "me@devbox" },
+        &.{ "server", "setup", "devbox", "--bundle", "/tmp/b" },
+        &.{ "server", "update", "devbox" },
+        &.{ "server", "update", "devbox", "--bundle", "/tmp/b", "--remote-data", "/srv" },
+        &.{ "server", "uninstall" },
+        &.{ "server", "uninstall", "--local", "devbox" },
+        &.{ "server", "uninstall", "--local", "--ssh-path", "/tmp/ssh" },
+        &.{ "server", "uninstall", "devbox", "--remote-data", "/srv" },
+        &.{ "server", "sign-key", "extra" },
+    }) |args| try testing.expectEqual(Problem.host_usage, try problemOf(args));
+
+    // `--server` works on API commands, `secrets add` (distinct from Boundary's `--host`), `proxy`, and `store`.
+    try testing.expectEqualStrings("devbox", parse(&.{ "computers", "list", "--server", "devbox" }).host.?);
+    try testing.expectEqualStrings("devbox", parse(&.{ "computers", "list", "--server=devbox" }).host.?);
+    try testing.expectEqualStrings("devbox", parse(&.{ "secrets", "add", "gh", "--server", "devbox", "--host", "api.github.com", "--value-stdin" }).host.?);
+    try testing.expectEqual(Problem.host_conflict, try problemOf(&.{ "computers", "list", "--server", "devbox", "--host", "mini" }));
+    try testing.expectEqualStrings("devbox", parse(&.{ "proxy", "7", "--server", "devbox" }).what.proxy.host.?);
+    try testing.expectEqualStrings("devbox", parse(&.{ "store", "status", "--server", "devbox" }).what.store.host.?);
+    try testing.expect(parse(&.{ "store", "status", "--server=local" }).what.store.host == null);
 }

@@ -74,6 +74,8 @@ pub const Store = struct {
     /// record gives events it writes again after a stop.
     last_wall_ns: i64 = 0,
     dropped_torn_tail: bool = false,
+    /// True when startup replayed an older saved state or log slot format and upgraded it on disk.
+    migrated: bool = false,
 
     /// Caller-owned `state` and `state_buf` (`state_buf.len == codec.state_size_max`), for
     /// simulators and tests that reopen the store thousands of times without repeatedly mapping
@@ -298,6 +300,7 @@ pub const Store = struct {
         self.slots = result.applied;
         self.replayed = result.applied;
         self.dropped_torn_tail = result.dropped_torn_tail;
+        self.migrated = result.migrated;
         self.last_wall_ns = try self.ops.wallNs();
         if (result.applied > 0) {
             if (codec.decodeSlotHeader(slices[result.applied - 1])) |slot| {
@@ -864,4 +867,205 @@ test "a new store's last wall time is the time it started" {
     defer store.deinit();
     try testing.expectEqual(@as(usize, 0), store.replayed);
     try testing.expectEqual(sim.wall_ns, store.last_wall_ns);
+}
+
+noinline fn applyValidatedRaw(state: *core.State, raw: *const core.input.Raw, out: *core.Outputs) !void {
+    const in = try core.input.validate(raw);
+    try core.apply(state, &in, out);
+}
+
+noinline fn encodeValidatedSlotV6(raw: *const core.input.Raw, slot: codec.Slot, out: *[slot_size]u8) !void {
+    const in = try core.input.validate(raw);
+    @memset(out, 0);
+    _ = try codec.encodeSlotV6(slot, &in.body, out);
+}
+
+noinline fn encodeSealed(req: *const engine.api.SealedRequest, buf: []u8) ![]u8 {
+    return engine.api.encodeToBuffer(engine.api.SealedRequest, req, buf);
+}
+
+test "a v11 saved state and v6 log slot migrate cleanly to v12 on disk while v13 and layout 2 fail closed" {
+    const api = engine.api;
+    const ids = core.ids;
+
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+
+    // Seed a real state with a computer, checkpoint, secret metadata, and history via Store + core.
+    const history_id: ids.HistoryId = blk: {
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        var store = try Store.open(testing.allocator, &dir, 100);
+        defer store.deinit();
+        const hid = store.state.history;
+
+        const out = try testing.allocator.create(core.Outputs);
+        defer testing.allocator.destroy(out);
+        const req_buf = try testing.allocator.create(api.SealedRequest);
+        defer testing.allocator.destroy(req_buf);
+        const call_buf = try testing.allocator.alloc(u8, 4096);
+        defer testing.allocator.free(call_buf);
+        const raw_buf = try testing.allocator.create(core.input.Raw);
+        defer testing.allocator.destroy(raw_buf);
+
+        raw_buf.* = .{ .frame = .{
+            .origin = .host,
+            .header = .{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(""), .session = 0, .number = 0 },
+            .sealed = "",
+        } };
+        try applyValidatedRaw(store.state, raw_buf, out);
+        const sess = store.state.sessions.items[0].id;
+
+        var req_num: u64 = 1;
+        req_buf.* = .{
+            .history = hid,
+            .call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("box"), .network_mode = .limited } } },
+        };
+        const setup_bytes = try encodeSealed(req_buf, call_buf);
+        raw_buf.* = .{ .frame = .{
+            .origin = .host,
+            .header = .{ .version = api.version, .kind = .request, .body_size = @intCast(setup_bytes.len), .body_crc = api.crc32c(setup_bytes), .session = ids.raw(sess), .number = req_num },
+            .sealed = setup_bytes,
+        } };
+        req_num += 1;
+        try applyValidatedRaw(store.state, raw_buf, out);
+        const comp_id = store.state.computers.items[0].id;
+        raw_buf.* = .{ .driver = .{ .effect = out.effects.items[0].id, .op = out.effects.items[0].op, .outcome = .ok } };
+        try applyValidatedRaw(store.state, raw_buf, out);
+
+        // Add a secret (metadata + digest in core state).
+        req_buf.* = .{
+            .history = hid,
+            .call = .{ .secrets = .{ .add = .{
+                .name = try api.SecretName.init("api-key"),
+                .allowed_hosts = blk_h: {
+                    var hs: api.SecretHosts = .{};
+                    try hs.append(try api.Host.init("api.example.com"));
+                    break :blk_h hs;
+                },
+                .value_digest = @splat(0x42),
+            } } },
+        };
+        const sec_bytes = try encodeSealed(req_buf, call_buf);
+        raw_buf.* = .{ .frame = .{
+            .origin = .host,
+            .header = .{ .version = api.version, .kind = .request, .body_size = @intCast(sec_bytes.len), .body_crc = api.crc32c(sec_bytes), .session = ids.raw(sess), .number = req_num },
+            .sealed = sec_bytes,
+        } };
+        req_num += 1;
+        try applyValidatedRaw(store.state, raw_buf, out);
+
+        // Create and finish a checkpoint on `box`.
+        req_buf.* = .{
+            .history = hid,
+            .call = .{ .checkpoints = .{ .create = .{ .computer = comp_id, .label = try api.Label.init("before-upgrade") } } },
+        };
+        const ck_bytes = try encodeSealed(req_buf, call_buf);
+        raw_buf.* = .{ .frame = .{
+            .origin = .host,
+            .header = .{ .version = api.version, .kind = .request, .body_size = @intCast(ck_bytes.len), .body_crc = api.crc32c(ck_bytes), .session = ids.raw(sess), .number = req_num },
+            .sealed = ck_bytes,
+        } };
+        req_num += 1;
+        try applyValidatedRaw(store.state, raw_buf, out);
+        raw_buf.* = .{ .driver = .{ .effect = out.effects.items[0].id, .op = out.effects.items[0].op, .outcome = .ok } };
+        try applyValidatedRaw(store.state, raw_buf, out);
+
+        // Persist this state as a genuine v11 save (save 5) in state.a, remove state.b, and
+        // write one genuine v6 log slot after save 5 (allowing a host on `box`).
+        const v11_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+        defer testing.allocator.free(v11_buf);
+        const v11_bytes = try codec.encodeStateV11(store.state, 5, v11_buf);
+
+        req_buf.* = .{
+            .history = hid,
+            .call = .{ .network = .{ .allow_host = .{ .computer = comp_id, .host = try api.Host.init("migrated.example") } } },
+        };
+        const allow_bytes = try encodeSealed(req_buf, call_buf);
+        raw_buf.* = .{ .frame = .{
+            .origin = .host,
+            .header = .{ .version = api.version, .kind = .request, .body_size = @intCast(allow_bytes.len), .body_crc = api.crc32c(allow_bytes), .session = ids.raw(sess), .number = req_num },
+            .sealed = allow_bytes,
+        } };
+        const v6_slot_buf = try testing.allocator.create([slot_size]u8);
+        defer testing.allocator.destroy(v6_slot_buf);
+        try encodeValidatedSlotV6(raw_buf, .{
+            .input = store.state.last_input + 1,
+            .save = 5,
+            .history = hid,
+            .wall_ns = 9_999,
+            .awake_ns = 1_111,
+        }, v6_slot_buf);
+
+        try ops.writeFileAtomic("/data/engine", "state.a", v11_bytes);
+        try ops.unlink("/data/engine/state.b");
+        try ops.writeFileAtomic("/data/engine", "log", v6_slot_buf);
+        break :blk hid;
+    };
+
+    // Reopen Store: must decode v11 + replay v6 slot, report migrated == true, preserve all state,
+    // and atomically persist a v12 checkpoint to state.b!
+    const expected_event_seq: u64 = blk: {
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        var store = try Store.open(testing.allocator, &dir, 100);
+        defer store.deinit();
+
+        try testing.expect(store.migrated);
+        try testing.expectEqual(@as(usize, 1), store.replayed);
+        try testing.expectEqual(history_id, store.state.history);
+        try testing.expectEqual(@as(u16, 1), store.state.computers.len);
+        try testing.expectEqualStrings("box", store.state.computers.items[0].name.slice());
+        try testing.expect(store.state.computers.items[0].last_checkpoint != null);
+        try testing.expectEqual(@as(u16, 1), store.state.secrets.len);
+        try testing.expectEqualStrings("api-key", store.state.secrets.items[0].name.slice());
+        try testing.expectEqual(@as(u16, 1), store.state.operations.len);
+        try store.state.check();
+
+        // Confirm the freshly persisted checkpoint (state.b, save 6) is written in v12!
+        const persisted = sim.contents("/data/engine/state.b").?;
+        try testing.expectEqual(codec.state_format_version, std.mem.readInt(u16, persisted[8..10], .little));
+        try testing.expectEqual(@as(u64, 6), std.mem.readInt(u64, persisted[64..72], .little));
+        break :blk store.state.ring.last;
+    };
+
+    // Reopen a second time: loads the v12 checkpoint directly (`migrated == false`), preserving everything.
+    {
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        var store = try Store.open(testing.allocator, &dir, 100);
+        defer store.deinit();
+
+        try testing.expect(!store.migrated);
+        try testing.expectEqual(history_id, store.state.history);
+        try testing.expectEqual(expected_event_seq, store.state.ring.last);
+        try testing.expectEqual(@as(u16, 1), store.state.computers.len);
+        try testing.expectEqual(@as(u16, 1), store.state.secrets.len);
+        try testing.expect(store.state.computers.items[0].last_checkpoint != null);
+    }
+
+    // Newer state format (v13) with valid checksum fails closed with error.VersionUnsupported.
+    {
+        const latest = try testing.allocator.dupe(u8, sim.contents("/data/engine/state.a").?);
+        defer testing.allocator.free(latest);
+        std.mem.writeInt(u16, latest[8..10], 13, .little);
+        codec.resealState(latest);
+        try ops.writeFileAtomic("/data/engine", "state.a", latest);
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        if (Store.open(testing.allocator, &dir, 100)) |opened| {
+            var unexpected = opened;
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.VersionUnsupported, err);
+    }
+
+    // Newer data directory layout ("ravine-data 2\n") fails closed with error.VersionUnsupported.
+    try ops.writeFileAtomic("/data", "LAYOUT", "ravine-data 2\n");
+    if (datadir.openWithSys(&ops, "/data")) |opened| {
+        var unexpected = opened;
+        unexpected.release();
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.VersionUnsupported, err);
 }

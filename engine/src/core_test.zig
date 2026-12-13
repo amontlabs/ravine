@@ -1022,17 +1022,24 @@ test "a slot or a state of another format is refused by name, and damage is neve
     newer = log.slots[0];
     std.mem.writeInt(u16, newer[32..34], 8, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
-    // Formats 1 to 6, the layouts of before: refused by name, never read as damage. Format 3
-    // had no rules that name a tool or an extension, no held tool, and no extension parts;
-    // format 4 no import and no copy-in; format 5 no calls on services, no service or field
-    // rules and no held service; format 6 no calls on ports reached from your Mac and no
-    // listeners.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6 }) |older| {
+    // Formats 1 to 5, the layouts before v6: refused by name, never read as damage.
+    for ([_]u16{ 1, 2, 3, 4, 5 }) |older| {
         var old_slot = log.slots[0];
         std.mem.writeInt(u16, old_slot[32..34], older, .little);
         codec.resealSlot(old_slot[0..slot.len]);
         try testing.expectError(error.VersionUnsupported, codec.decodeSlot(old_slot[0..slot.len], &body));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{old_slot[0..slot.len]}));
+    }
+    // Format 6 is accepted and replays cleanly (migrated == true) for v6-compatible inputs.
+    {
+        var v6_slot = log.slots[0];
+        std.mem.writeInt(u16, v6_slot[32..34], 6, .little);
+        codec.resealSlot(v6_slot[0..slot.len]);
+        const decoded_slot = try codec.decodeSlot(v6_slot[0..slot.len], &body);
+        try testing.expectEqual(@as(u16, 6), decoded_slot.format_version);
+        const rep = try codec.replay(.none, back, saved, &.{v6_slot[0..slot.len]});
+        try testing.expect(rep.migrated);
+        try testing.expectEqual(@as(usize, 1), rep.applied);
     }
     // Reserved bytes set, with the checksum made: damage.
     var reserved = log.slots[0];
@@ -1055,16 +1062,27 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    // Formats 1 to 11, the layouts of before: refused by name, never read as damage. Format 2
-    // held a role on each computer, format 3 events that did not name their computer, and
-    // format 4 no helper generation, policy number or secret digest, format 6 no read hosts,
-    // format 7 no rules or asks, format 8 no extensions, panels or tool rules, format 9 no
-    // import or copy-in, format 10 no services, and format 11 no listeners or pre-grants.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }) |older| {
+    // Formats 1 to 10, the layouts before v11: refused by name, never read as damage.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
+    }
+    // A v12 body merely stamped with format 11 fails as StateDamaged; a genuine v11 encoding
+    // decodes cleanly with format_version == 11 and migrates in replay.
+    std.mem.writeInt(u16, state_copy[8..10], 11, .little);
+    codec.resealState(state_copy);
+    try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
+    {
+        const v11_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+        defer testing.allocator.free(v11_buf);
+        const v11 = try codec.encodeStateV11(h.state, 1, v11_buf);
+        const dec = try codec.decodeState(v11, back);
+        try testing.expectEqual(@as(u16, 11), dec.format_version);
+        const rep = try codec.replay(.none, back, v11, &.{});
+        try testing.expect(rep.migrated);
+        try back.check();
     }
     std.mem.writeInt(u16, state_copy[8..10], 12, .little);
     state_copy[12] = 1;
@@ -1181,10 +1199,12 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 10 }) |other| {
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 10 }) |other| {
         raw.frame.header.version = other;
         try testing.expectError(error.VersionUnsupported, input.validate(&raw));
     }
+    raw.frame.header.version = 8;
+    _ = try input.validate(&raw);
     // A frame whose checksum fails never gets sealed.
     var bad_crc = header(.request, 1, 1, start_bytes);
     bad_crc.body_crc +%= 1;

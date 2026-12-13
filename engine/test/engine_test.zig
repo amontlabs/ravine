@@ -306,13 +306,8 @@ test "a record ahead of the engine's log stops the start" {
 }
 
 test "a saved state of a later or an earlier format is refused by name" {
-    // 2 is the layout of before computers were peers, which held a role; 3 is the one whose
-    // events did not name their computer; 4 the one with no helper generation, policy number or
-    // secret digest; 5 the one with no mark, holder or port time; 6 the one with no read hosts;
-    // 7 the one with no rules or asks; 8 the one with no extensions, panels or tool rules; 9
-    // the one with no import or copy-in; 10 the one with no services; 11 the one with no
-    // listeners or pre-grants; 13 is a later one.
-    for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13 }) |format| {
+    // 2..10 are older formats before v11; 13 is a later format. Format 11 is migrated on load.
+    for ([_]u16{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 13 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();
@@ -1177,4 +1172,246 @@ test "engine.stop enforces idle, managed-by-app, force, and pinned-history invar
         defer gpa.destroy(st);
         try testing.expect(std.meta.activeTag(st.*) == .engine_status);
     }
+}
+
+test "Hello.versions negotiates highest shared version across live clients and followers, and fails closed on breaking versions" {
+    var tmp = try support.TmpDir.make("eng-hello-ver");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    defer r.stop(gpa) catch {};
+
+    // 1. Default client offering [8, 9] negotiates 9.
+    const cl9 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 8, 9 } });
+    defer cl9.close();
+    try testing.expectEqual(@as(u16, 9), cl9.negotiatedVersion());
+    {
+        const st9 = try cl9.readReply(&.{ .engine = .status });
+        defer gpa.destroy(st9);
+        try testing.expectEqual(@as(u16, 9), st9.engine_status.version);
+    }
+    const created = try accepted(try cl9.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("srv"), .network_mode = .limited } } }));
+    const comp = created.computer.computer;
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl9.call(&.{ .computers = .{ .start = .{ .computer = comp } } }));
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl9.call(&.{ .ports = .{ .open = .{ .computer = comp, .guest_port = 3000, .kind = .forward } } }));
+    try support.waitIdle(tmp.path());
+
+    // 2. Older client offering [7, 8] negotiates 8 (highest shared) and stays Live across reads, snapshot, ports.list, mutations, and Follower.
+    const cl8 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 7, 8 } });
+    defer cl8.close();
+    try testing.expectEqual(@as(u16, 8), cl8.negotiatedVersion());
+    {
+        const st8 = try cl8.readReply(&.{ .engine = .status });
+        defer gpa.destroy(st8);
+        try testing.expectEqual(@as(u16, 8), st8.engine_status.version);
+        try testing.expectEqual(@as(u16, 1), st8.engine_status.computers_count);
+    }
+    {
+        const snap8 = (try cl8.snapshot()).ok;
+        defer gpa.destroy(snap8);
+        try testing.expectEqual(@as(u16, 1), snap8.computers.len);
+        try testing.expectEqualStrings("srv", snap8.computers.items[0].name.slice());
+        try testing.expectEqual(@as(u16, 1), snap8.ports.len);
+        try testing.expectEqual(api.PortGrantedBy.you, snap8.ports.items[0].granted_by);
+    }
+    {
+        const list8 = try cl8.readReply(&.{ .computers = .list });
+        defer gpa.destroy(list8);
+        try testing.expectEqual(@as(u16, 1), list8.computers_list.rows.len);
+    }
+    {
+        const ports8 = try cl8.readReply(&.{ .ports = .{ .list = .{ .computer = comp } } });
+        defer gpa.destroy(ports8);
+        try testing.expectEqual(@as(u16, 1), ports8.ports_list.rows.len);
+        try testing.expectEqual(@as(u16, 0), ports8.ports_list.listeners.len);
+        try testing.expectEqual(@as(u16, 0), ports8.ports_list.grants.len);
+    }
+    // v8 client can also follow events live (and cleanly resyncs when a v9 client emits a v9-only event!).
+    const f8 = try client_mod.Follower.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 7, 8 } });
+    defer f8.close();
+    try testing.expectEqual(@as(u16, 8), f8.negotiatedVersion());
+    try testing.expectEqual(@as(u16, 1), f8.view().computers.len);
+
+    _ = try accepted(try cl8.call(&.{ .network = .{ .allow_host = .{ .computer = comp, .host = try api.Host.init("v8.example") } } }));
+    try support.waitIdle(tmp.path());
+    var saw_host = false;
+    for (0..20) |_| {
+        _ = try f8.poll(200);
+        if (f8.view().computers.items[0].hosts.len > 0) {
+            saw_host = true;
+            break;
+        }
+    }
+    try testing.expect(saw_host);
+
+    // v9 client issues a v9-only ports.grant event -> v8 follower receives resync and stays live without ProtocolViolation!
+    _ = try accepted(try cl9.call(&.{ .ports = .{ .grant = .{ .computer = comp, .first = 4000, .last = 4010 } } }));
+    var resynced = false;
+    for (0..20) |_| {
+        switch (try f8.poll(200)) {
+            .resynced => {
+                resynced = true;
+                break;
+            },
+            .events, .none => {},
+        }
+    }
+    try testing.expect(resynced);
+    try testing.expectEqual(@as(u16, 1), f8.view().computers.len);
+
+    // v8 client attempting a v9-only mutation is refused cleanly with version_unsupported.
+    const refused = try cl8.call(&.{ .ports = .{ .grant = .{ .computer = comp, .first = 5000, .last = 5010 } } });
+    try testing.expectEqual(api.Reply{ .refused = .version_unsupported }, refused);
+
+    // 3. Non-overlapping breaking versions ([7], [10]) fail closed with error.VersionUnsupported.
+    try testing.expectError(error.VersionUnsupported, client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{7} }));
+    try testing.expectError(error.VersionUnsupported, client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{10} }));
+    try testing.expectError(error.VersionUnsupported, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{10} }));
+}
+
+test "engine boots cleanly on a genuine v11 state file and upgrades it to v12 while preserving computers, checkpoints, history, and secrets" {
+    var tmp = try support.TmpDir.make("eng-v11-mig");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const opts: loop.Options = .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock };
+
+    // Create a computer, checkpoint, and secret on a live engine, then save its state in genuine v11 format.
+    var saved_history: api.HistoryId = undefined;
+    var saved_event_seq: u64 = 0;
+    {
+        const r = try support.Running.start(gpa, opts);
+        const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
+        defer cl.close();
+        saved_history = cl.history();
+        const created = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("prod"), .network_mode = .limited } } }));
+        try support.waitIdle(tmp.path());
+        _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = created.computer.computer, .label = try api.Label.init("snap-1") } } }));
+        try support.waitIdle(tmp.path());
+        var hosts: api.SecretHosts = .{};
+        try hosts.append(try api.Host.init("api.example.com"));
+        _ = try accepted(try cl.call(&.{ .secrets = .{ .add = .{
+            .name = try api.SecretName.init("token"),
+            .allowed_hosts = hosts,
+            .value = try api.SecretValue.init("super-secret-value"),
+        } } }));
+        saved_event_seq = r.engine.state().ring.last;
+
+        const v11_buf = try gpa.alloc(u8, core.codec.state_size_max);
+        defer gpa.free(v11_buf);
+        const v11 = try core.codec.encodeStateV11(r.engine.state(), 10, v11_buf);
+        try r.stop(gpa);
+
+        // Replace state.a with genuine v11 save, remove state.b, and clear log so next boot loads v11.
+        var pbuf: sys.PathBuf = undefined;
+        try sys.writeFileAtomic(try tmp.sub(&pbuf, "engine"), "state.a", v11);
+        sys.unlink(try tmp.sub(&pbuf, "engine/state.b")) catch |err| switch (err) {
+            error.WriteFailed => return err,
+        };
+        try sys.writeFileAtomic(try tmp.sub(&pbuf, "engine"), "log", "");
+    }
+
+    // Boot Engine on the v11 state file: migrates to v12 and keeps everything intact!
+    {
+        const r = try support.Running.start(gpa, opts);
+        defer r.stop(gpa) catch {};
+        const cl = try client_mod.ReadClient.open(gpa, tmp.path(), .{ .retries = 0 });
+        defer cl.close();
+        try testing.expectEqual(saved_history, cl.history());
+        const st = try cl.readReply(&.{ .engine = .status });
+        defer gpa.destroy(st);
+        try testing.expectEqual(saved_event_seq, @backingInt(st.engine_status.event_seq));
+        try testing.expectEqual(@as(u16, 1), st.engine_status.computers_count);
+        const snap = (try cl.snapshot()).ok;
+        defer gpa.destroy(snap);
+        try testing.expectEqual(@as(u16, 1), snap.computers.len);
+        try testing.expectEqualStrings("prod", snap.computers.items[0].name.slice());
+        try testing.expect(snap.computers.items[0].last_checkpoint != null);
+        try testing.expectEqual(@as(u16, 1), snap.secrets.len);
+        try testing.expectEqualStrings("token", snap.secrets.items[0].name.slice());
+
+        // Verify the upgraded checkpoint persisted to state.b is format 12.
+        var pbuf: sys.PathBuf = undefined;
+        const migrated = try sys.readFileAlloc(gpa, try tmp.sub(&pbuf, "engine/state.b"), core.codec.state_size_max);
+        defer gpa.free(migrated);
+        try testing.expectEqual(core.codec.state_format_version, std.mem.readInt(u16, migrated[8..10], .little));
+    }
+}
+
+test "protocol v8 follower stays live without ProtocolViolation across preview port open, state transitions, and close" {
+    var tmp = try support.TmpDir.make("eng-v8-preview");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    defer r.stop(gpa) catch {};
+
+    const cl9 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 8, 9 } });
+    defer cl9.close();
+    const created = try accepted(try cl9.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("web"), .network_mode = .limited } } }));
+    const comp = created.computer.computer;
+    try support.waitIdle(tmp.path());
+    _ = try accepted(try cl9.call(&.{ .computers = .{ .start = .{ .computer = comp } } }));
+    try support.waitIdle(tmp.path());
+
+    const f8 = try client_mod.Follower.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 7, 8 } });
+    defer f8.close();
+    try testing.expectEqual(@as(u16, 8), f8.negotiatedVersion());
+
+    // Hold driver completions so each preview port lifecycle transition (port_opening ->
+    // port_state(.open) -> port_state(.closing) -> port_closed) reaches the v8 follower separately.
+    mock.mutex.lock();
+    mock.mode = .hold;
+    mock.mutex.unlock();
+
+    const waitResync = struct {
+        fn run(f: *client_mod.Follower) !void {
+            for (0..40) |_| {
+                switch (try f.poll(200)) {
+                    .resynced => return,
+                    .events, .none => {},
+                }
+            }
+            return error.TestUnexpectedResult;
+        }
+    }.run;
+
+    // 1. Open preview port -> emits .port_opening(.preview) -> v8 follower resyncs (omitting preview row).
+    const opened = try accepted(try cl9.call(&.{ .ports = .{ .open = .{ .computer = comp, .guest_port = 0, .kind = .preview } } }));
+    const preview_port = opened.port.port;
+    try waitResync(f8);
+    try testing.expectEqual(@as(u16, 0), f8.view().ports.len);
+
+    // 2. Driver finishes open_port -> emits .port_state(preview_port, .open) -> must resync, never ProtocolViolation!
+    try testing.expectEqual(@as(usize, 1), mock.release(.ok));
+    try support.waitIdle(tmp.path());
+    try waitResync(f8);
+    try testing.expectEqual(@as(u16, 0), f8.view().ports.len);
+
+    // 3. Close preview port -> emits .port_state(preview_port, .closing) -> must resync, never ProtocolViolation!
+    _ = try accepted(try cl9.call(&.{ .ports = .{ .close = .{ .port = preview_port } } }));
+    try waitResync(f8);
+    try testing.expectEqual(@as(u16, 0), f8.view().ports.len);
+
+    // 4. Driver finishes close_port -> emits .port_closed(preview_port) (row already removed from state.ports) -> must resync!
+    try testing.expectEqual(@as(usize, 1), mock.release(.ok));
+    try support.waitIdle(tmp.path());
+    try waitResync(f8);
+    try testing.expectEqual(@as(u16, 0), f8.view().ports.len);
+
+    // 5. A normal .forward port still delivers live .events to the v8 follower without error.
+    mock.mutex.lock();
+    mock.mode = .complete;
+    mock.mutex.unlock();
+    const fwd = try accepted(try cl9.call(&.{ .ports = .{ .open = .{ .computer = comp, .guest_port = 3000, .kind = .forward } } }));
+    try support.waitIdle(tmp.path());
+    var saw_open = false;
+    for (0..40) |_| {
+        _ = try f8.poll(200);
+        if (f8.view().ports.len == 1 and f8.view().ports.items[0].id == fwd.port.port and f8.view().ports.items[0].state == .open) {
+            saw_open = true;
+            break;
+        }
+    }
+    try testing.expect(saw_open);
 }

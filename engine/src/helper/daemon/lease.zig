@@ -16,11 +16,13 @@
 //!   unlisted hosts.
 //!
 //! Version 1, before the read hosts, had a zero byte where the read host count is; version 2
-//! had no rules; version 3 had rules that matched no tool; version 4 had no services and no rule
-//! that named one. `decode` refuses each as an
-//! unsupported version (`BadVersion`), as it does any version but this one: nothing here reads
-//! them or rewrites them. A helper waiting for its lock stops with that error; a
-//! running helper that rereads it keeps the policy it applies.
+//! had no rules; version 3 had rules that matched no tool. `decode` refuses versions below
+//! `min_version_read` as `BadVersion`, and versions above `version` as `VersionNewer` (after
+//! checking the CRC-32 so torn or corrupt files still fail with `BadChecksum`). Version 4 (no
+//! services and no service/field rules, at most `rules_max_v4` rules) is read and, via
+//! `encodeForVersion`, written for running helpers adopted across an in-place engine upgrade.
+//! A helper waiting for its lock stops on a version it does not read; a running helper that
+//! rereads one keeps the policy it applies.
 //!
 //! A start being given up is recorded by its fence: `run = false` with the start's effect in
 //! `fence_effect`, written and flushed before the engine reads the lock (rule 10). The fence is
@@ -38,6 +40,11 @@ pub const file_name = "lease";
 
 pub const magic = "RAVNLEAS".*;
 pub const version: u16 = 5;
+/// The oldest lease version `decode` reads, for adopting running helpers across an in-place
+/// upgrade without stopping their computers (`server-updated-and-uninstalled`).
+pub const min_version_read: u16 = 4;
+/// Every lease version `decode` reads, oldest first.
+pub const versions_read = [_]u16{ 4, 5 };
 
 /// Hosts a limited computer may reach, at most; and hosts whose traffic is read, at most: as many
 /// as the engine allows a computer of each.
@@ -50,6 +57,8 @@ pub const secrets_max = 32;
 /// Rules one computer holds, at most (`allow-hold-or-deny`); and the longest of each of a
 /// rule's texts. The boundary checks its own bounds against these.
 pub const rules_max = 64;
+/// The rule limit in lease version 4, before service rules doubled `rules_max`.
+pub const rules_max_v4 = 32;
 pub const rule_id_max = 64;
 pub const rule_method_max = 16;
 pub const rule_path_max = 256;
@@ -593,6 +602,9 @@ pub fn newer(a: *const Policy, b: *const Policy) *const Policy {
 }
 
 pub const Lease = struct {
+    /// The wire format version this lease was decoded from (or targets when written for an
+    /// adopted older helper). Defaults to the current `version`.
+    lease_version: u16 = version,
     /// The computer's id: random, 64 bits, never 0, never given twice (rule 11, A3).
     computer: u64,
     /// The helper generation the lease names. A generation is started at most once.
@@ -640,9 +652,27 @@ pub fn isDead(lock_free: bool, lease_run: bool, giving_up: bool) bool {
     return lock_free or (!lease_run and !giving_up);
 }
 
-pub const DecodeError = error{ Truncated, BadMagic, BadVersion, BadChecksum, BadField, TooLong };
+pub const DecodeError = error{ Truncated, BadMagic, BadVersion, VersionNewer, BadChecksum, BadField, TooLong };
+pub const EncodeVersionError = error{ HelperUpgradeRequired, BadVersion };
 
-/// Encodes `l` into `buf`, which holds `encoded_max` bytes.
+/// Whether `p` can be represented in lease format `target_version`. Version 4 carries no granted
+/// services, no service or body-field rules, and at most `rules_max_v4` rules.
+pub fn supportsPolicyVersion(p: *const Policy, target_version: u16) bool {
+    return switch (target_version) {
+        version => true,
+        4 => blk: {
+            if (p.services.len > 0) break :blk false;
+            if (p.rules.len > rules_max_v4) break :blk false;
+            for (p.rules.slice()) |*r| {
+                if (r.service != 0 or r.field_op != null) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+/// Encodes `l` into `buf`, which holds `encoded_max` bytes, in the current lease format.
 pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
     var w: usize = 0;
     put(buf, &w, &magic);
@@ -667,6 +697,89 @@ pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
     for (l.secrets[0..l.secret_count]) |s| putInt(u64, buf, &w, s);
     putInt(u32, buf, &w, std.hash.Crc32.hash(buf[0..w]));
     return buf[0..w];
+}
+
+/// Encodes `l` into `buf` in lease format `target_version`. Returns `error.HelperUpgradeRequired`
+/// when `target_version` cannot carry `l.policy` (for example, granted services or service rules
+/// on a version 4 helper), and `error.BadVersion` for any unsupported version.
+pub fn encodeForVersion(l: *const Lease, buf: *[encoded_max]u8, target_version: u16) EncodeVersionError![]const u8 {
+    return switch (target_version) {
+        version => encode(l, buf),
+        4 => encodeV4(l, buf),
+        else => error.BadVersion,
+    };
+}
+
+fn encodeV4(l: *const Lease, buf: *[encoded_max]u8) EncodeVersionError![]const u8 {
+    if (!supportsPolicyVersion(&l.policy, 4)) return error.HelperUpgradeRequired;
+    var w: usize = 0;
+    put(buf, &w, &magic);
+    putInt(u16, buf, &w, 4);
+    putInt(u16, buf, &w, @as(u16, @intFromBool(l.run)) | (@as(u16, @intFromBool(l.policy.ask_unlisted)) << 1));
+    putInt(u64, buf, &w, l.computer);
+    putInt(u64, buf, &w, l.generation);
+    putInt(u64, buf, &w, l.effect);
+    putInt(u64, buf, &w, l.fence_effect);
+    putInt(u64, buf, &w, l.disk);
+    putInt(u64, buf, &w, l.policy.epoch);
+    putInt(u8, buf, &w, @backingInt(l.policy.mode));
+    putInt(u8, buf, &w, l.policy.hosts.len);
+    putInt(u8, buf, &w, l.secret_count);
+    putInt(u8, buf, &w, l.policy.read_hosts.len);
+    putHosts(buf, &w, &l.policy.hosts);
+    putHosts(buf, &w, &l.policy.read_hosts);
+    putInt(u8, buf, &w, l.policy.rules.len);
+    for (l.policy.rules.slice()) |*r| putRuleV4(buf, &w, r);
+    for (l.secrets[0..l.secret_count]) |s| putInt(u64, buf, &w, s);
+    putInt(u32, buf, &w, std.hash.Crc32.hash(buf[0..w]));
+    return buf[0..w];
+}
+
+/// A version 4 rule: action, id, host, method, path, reason, tool match, and tool kind (no
+/// service port or body-field match).
+fn putRuleV4(buf: []u8, w: *usize, r: *const Rule) void {
+    putInt(u8, buf, w, @backingInt(r.action));
+    putInt(u8, buf, w, r.id_len);
+    put(buf, w, r.id());
+    putInt(u8, buf, w, r.host_len);
+    put(buf, w, r.host());
+    putInt(u8, buf, w, r.method_len);
+    put(buf, w, r.method());
+    putInt(u16, buf, w, r.path_len);
+    put(buf, w, r.path());
+    putInt(u8, buf, w, r.reason_len);
+    put(buf, w, r.reason());
+    putInt(u8, buf, w, @backingInt(r.tool));
+    putInt(u8, buf, w, r.tool_kind_len);
+    put(buf, w, r.toolKind());
+}
+
+fn takeRuleV4(r: *Reader) DecodeError!Rule {
+    const action: RuleAction = switch (try r.int(u8)) {
+        1 => .allow,
+        2 => .hold,
+        3 => .deny,
+        else => return error.BadField,
+    };
+    const id_text = try r.take(try r.int(u8));
+    const host_text = try r.take(try r.int(u8));
+    const method_text = try r.take(try r.int(u8));
+    const path_text = try r.take(try r.int(u16));
+    const reason_text = try r.take(try r.int(u8));
+    const tool: ToolMatch = switch (try r.int(u8)) {
+        1 => .none,
+        2 => .any,
+        3 => .equals,
+        4 => .versioned_prefix,
+        else => return error.BadField,
+    };
+    const kind_text = try r.take(try r.int(u8));
+    const plain = Rule.init(action, id_text, host_text, method_text, path_text, reason_text) catch |err| switch (err) {
+        error.BadRule => return error.BadField,
+    };
+    return plain.withTool(tool, kind_text) catch |err| switch (err) {
+        error.BadRule => error.BadField,
+    };
 }
 
 /// A service: its port (u16), its grant's id (u64), its label as its length (u8) and bytes.
@@ -809,8 +922,9 @@ const Reader = struct {
     }
 };
 
-/// Decodes a lease. Any byte out of place is an error: a lease the helper cannot read whole is
-/// one it does not run under.
+/// Decodes a lease. Checks magic, header length, and CRC-32 before checking the version so
+/// torn or corrupted files fail with `Truncated`/`BadChecksum`, unsupported newer versions fail
+/// with `VersionNewer`, and unsupported older versions fail with `BadVersion`.
 pub fn decode(bytes: []const u8) DecodeError!Lease {
     if (bytes.len > encoded_max) return error.TooLong;
     if (bytes.len < 4) return error.Truncated;
@@ -818,11 +932,13 @@ pub fn decode(bytes: []const u8) DecodeError!Lease {
     const sum = std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little);
     var r: Reader = .{ .bytes = body };
     if (!std.mem.eql(u8, try r.take(8), &magic)) return error.BadMagic;
-    if (try r.int(u16) != version) return error.BadVersion;
+    const lease_ver = try r.int(u16);
     if (std.hash.Crc32.hash(body) != sum) return error.BadChecksum;
+    if (lease_ver > version) return error.VersionNewer;
+    if (lease_ver < min_version_read) return error.BadVersion;
     const flags = try r.int(u16);
     if (flags > 3) return error.BadField;
-    var l: Lease = .{ .computer = try r.int(u64) };
+    var l: Lease = .{ .lease_version = lease_ver, .computer = try r.int(u64) };
     if (l.computer == 0) return error.BadField;
     l.run = flags & 1 != 0;
     l.policy.ask_unlisted = flags & 2 != 0;
@@ -844,20 +960,23 @@ pub fn decode(bytes: []const u8) DecodeError!Lease {
     try takeHosts(&r, host_count, &l.policy.hosts);
     try takeHosts(&r, read_count, &l.policy.read_hosts);
     const rule_count = try r.int(u8);
-    if (rule_count > rules_max) return error.BadField;
+    const max_rules: u8 = if (lease_ver == 4) rules_max_v4 else rules_max;
+    if (rule_count > max_rules) return error.BadField;
     for (0..rule_count) |_| {
-        const rule = try takeRule(&r);
+        const rule = if (lease_ver == 4) try takeRuleV4(&r) else try takeRule(&r);
         // A rule given twice is a lease the engine never writes.
         if (l.policy.rules.has(&rule)) return error.BadField;
         l.policy.rules.add(rule) catch return error.BadField;
     }
-    const service_count = try r.int(u8);
-    if (service_count > services_max) return error.BadField;
-    for (0..service_count) |_| {
-        const sv = try takeService(&r);
-        // Two services on one port is a lease the engine never writes.
-        if (l.policy.services.byPort(sv.port) != null) return error.BadField;
-        l.policy.services.add(sv) catch return error.BadField;
+    if (lease_ver >= 5) {
+        const service_count = try r.int(u8);
+        if (service_count > services_max) return error.BadField;
+        for (0..service_count) |_| {
+            const sv = try takeService(&r);
+            // Two services on one port is a lease the engine never writes.
+            if (l.policy.services.byPort(sv.port) != null) return error.BadField;
+            l.policy.services.add(sv) catch return error.BadField;
+        }
     }
     var i: usize = 0;
     while (i < secret_count) : (i += 1) {
@@ -884,12 +1003,20 @@ fn takeHosts(r: *Reader, count: u8, hosts: *Hosts) DecodeError!void {
 }
 
 pub const WriteError = sys.WriteError || error{NameTooLong};
+pub const WriteVersionError = WriteError || EncodeVersionError;
 pub const ReadError = sys.OpenError || sys.ReadError || DecodeError;
 
 /// Writes the lease into `dir` durably: once this returns, a power cut keeps it.
 pub fn write(dir: [:0]const u8, l: *const Lease) WriteError!void {
     var buf: [encoded_max]u8 = undefined;
     try sys.writeFileAtomic(dir, file_name, encode(l, &buf));
+}
+
+/// Writes `l` into `dir` durably in lease format `target_version`.
+pub fn writeForVersion(dir: [:0]const u8, l: *const Lease, target_version: u16) WriteVersionError!void {
+    var buf: [encoded_max]u8 = undefined;
+    const bytes = try encodeForVersion(l, &buf, target_version);
+    try sys.writeFileAtomic(dir, file_name, bytes);
 }
 
 /// Reads the lease of `dir`.
@@ -1119,17 +1246,25 @@ test "the narrowest of two random policies lets through and reads exactly what b
     }
 }
 
-test "a version 1, 2 or 3 lease is refused, and so are too many or bad read hosts" {
+test "a version 1, 2 or 3 lease is refused, a newer version fails with VersionNewer after CRC, and bad read hosts are refused" {
     var l = try sampleLease();
     var buf: [encoded_max]u8 = undefined;
     var bytes = buf[0..encode(&l, &buf).len];
-    // The same lease, said to be an older version, with its checksum made right: version 4 had
-    // no services and no service rule.
-    for ([_]u16{ 1, 2, 3, 4 }) |old| {
+    // Versions below `min_version_read` are refused as `BadVersion` once their CRC passes.
+    for ([_]u16{ 1, 2, 3 }) |old| {
         std.mem.writeInt(u16, bytes[8..10], old, .little);
         std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
         try testing.expectError(error.BadVersion, decode(bytes));
     }
+    // A v5 body merely stamped with version 4 has the extra v5 service_count byte and fails as BadField.
+    std.mem.writeInt(u16, bytes[8..10], 4, .little);
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
+    try testing.expectError(error.BadField, decode(bytes));
+    // A future version with a valid CRC fails with VersionNewer; with a corrupt CRC it fails with BadChecksum.
+    std.mem.writeInt(u16, bytes[8..10], 99, .little);
+    try testing.expectError(error.BadChecksum, decode(bytes));
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
+    try testing.expectError(error.VersionNewer, decode(bytes));
 
     // The read host count byte follows the mode and the two other counts.
     const count_at = 8 + 2 + 2 + 8 * 6 + 3;
@@ -1402,4 +1537,62 @@ test "the narrowest of two policies, one closed, keeps their service rules as it
             try testing.expectEqual(@as(u8, 0), n.hosts.len + n.read_hosts.len);
         }
     }
+}
+
+test "a version 4 lease decodes with lease_version 4, encodes back to v4 for compatible policies, and refuses v5-only features with HelperUpgradeRequired" {
+    var l = try sampleLease();
+    l.policy.ask_unlisted = true;
+    const req = try Rule.init(.hold, "charges", "api.example.com", "POST", "/v1/charges", "money moves");
+    const tool = try (try Rule.init(.deny, "no-fetch", "api.example.com", "", "", "no fetch")).withTool(.versioned_prefix, "web_fetch_");
+    try l.policy.rules.add(req);
+    try l.policy.rules.add(tool);
+
+    var buf4: [encoded_max]u8 = undefined;
+    const bytes4 = try encodeForVersion(&l, &buf4, 4);
+    try testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, bytes4[8..10], .little));
+    // Version 4 omits the 1-byte service count and the 3-byte (service u16 + field_op u8) suffix on each rule.
+    var buf5: [encoded_max]u8 = undefined;
+    const bytes5 = encode(&l, &buf5);
+    try testing.expectEqual(bytes5.len - 1 - 2 * 3, bytes4.len);
+
+    const decoded = try decode(bytes4);
+    try testing.expectEqual(@as(u16, 4), decoded.lease_version);
+    try testing.expectEqual(l.computer, decoded.computer);
+    try testing.expectEqual(l.generation, decoded.generation);
+    try testing.expectEqual(l.run, decoded.run);
+    try testing.expectEqual(l.effect, decoded.effect);
+    try testing.expectEqual(l.fence_effect, decoded.fence_effect);
+    try testing.expectEqual(l.disk, decoded.disk);
+    try testing.expectEqual(l.policy.epoch, decoded.policy.epoch);
+    try testing.expect(samePayload(&decoded.policy, &l.policy));
+    try testing.expectEqual(@as(u8, 0), decoded.policy.services.len);
+    try testing.expectEqual(@as(u8, 2), decoded.secret_count);
+    try testing.expect(decoded.attaches(11) and decoded.attaches(12));
+
+    // A granted service cannot be encoded into v4.
+    var with_service = l;
+    try with_service.policy.services.add(try Service.init(11434, 7, "ollama"));
+    try testing.expect(!supportsPolicyVersion(&with_service.policy, 4));
+    try testing.expectError(error.HelperUpgradeRequired, encodeForVersion(&with_service, &buf4, 4));
+
+    // A service rule cannot be encoded into v4.
+    var with_svc_rule = l;
+    try with_svc_rule.policy.rules.add(try Rule.initService(.deny, "no-pull", 11434, "POST", "/api/pull", "no pulls"));
+    try testing.expect(!supportsPolicyVersion(&with_svc_rule.policy, 4));
+    try testing.expectError(error.HelperUpgradeRequired, encodeForVersion(&with_svc_rule, &buf4, 4));
+
+    // More than rules_max_v4 rules cannot be encoded into v4.
+    var many_rules: Lease = .{ .computer = 9, .generation = 1, .run = true };
+    many_rules.policy = .{ .epoch = 2, .mode = .limited };
+    var id_buf: [16]u8 = undefined;
+    for (0..rules_max_v4 + 1) |k| {
+        const rid = try std.fmt.bufPrint(&id_buf, "r-{d}", .{k});
+        try many_rules.policy.rules.add(try Rule.init(.deny, rid, "a.example", "", "", ""));
+    }
+    try testing.expect(!supportsPolicyVersion(&many_rules.policy, 4));
+    try testing.expectError(error.HelperUpgradeRequired, encodeForVersion(&many_rules, &buf4, 4));
+
+    // Unsupported target versions return BadVersion.
+    try testing.expectError(error.BadVersion, encodeForVersion(&l, &buf4, 3));
+    try testing.expectError(error.BadVersion, encodeForVersion(&l, &buf4, 99));
 }

@@ -35,6 +35,7 @@ const names = @import("names.zig");
 const config = @import("config.zig");
 const hostkey = @import("hostkey.zig");
 const clients = @import("clients.zig");
+const cert = @import("cert.zig");
 
 const sys = io.sys;
 const hosts = io.hosts;
@@ -42,6 +43,8 @@ const Writer = std.Io.Writer;
 
 /// The file of the entries, in `{data}/ssh`.
 pub const conf_name = "remote.conf";
+/// Per-server client SSH certificate stored under `{data}/ssh/remote/<host>/`.
+pub const cert_name = "id_ed25519-cert.pub";
 /// The directory of what the hosts said, in `{data}/ssh`.
 const dir_name = "remote";
 const entries_name = "entries";
@@ -128,10 +131,64 @@ pub const Kept = struct {
 };
 
 pub const KeepError = ListError || error{ BadHost, WriteFailed, ReadFailed, NameTooLong, OutOfMemory };
+pub const CertError = error{ BadHost, BadCert, WriteFailed, NameTooLong, OutOfMemory };
 
 /// `{data}/ssh/remote/<host>` in `buf`.
 fn hostDir(buf: *sys.PathBuf, data: []const u8, host: []const u8) error{NameTooLong}![:0]const u8 {
-    return sys.pathZ(buf, "{s}/ssh/{s}/{s}", .{ data, dir_name, host });
+    return sys.pathZ(buf, "{s}/ssh/{s}/{s}", .{ std.mem.trimEnd(u8, data, "/"), dir_name, host });
+}
+
+/// Atomically writes a verified client SSH certificate for `host_name` to
+/// `{data_dir}/ssh/remote/<host_name>/id_ed25519-cert.pub` with mode `0o600`.
+pub fn saveCert(gpa: std.mem.Allocator, data_dir: []const u8, host_name: []const u8, cert_line: []const u8) CertError!void {
+    if (!hosts.validName(host_name)) return error.BadHost;
+    var trimmed = cert_line;
+    if (std.mem.endsWith(u8, trimmed, "\n")) trimmed = trimmed[0 .. trimmed.len - 1];
+    if (std.mem.endsWith(u8, trimmed, "\r")) trimmed = trimmed[0 .. trimmed.len - 1];
+    if (trimmed.len == 0 or trimmed.len > cert.cert_line_max) return error.BadCert;
+    if (!std.mem.startsWith(u8, trimmed, cert.cert_type_name ++ " ")) return error.BadCert;
+    for (trimmed) |ch| {
+        if (ch < 0x20 or ch > 0x7e) return error.BadCert;
+    }
+
+    const base_data = std.mem.trimEnd(u8, data_dir, "/");
+    var path_buf: sys.PathBuf = undefined;
+    for ([_][]const u8{ "ssh", "ssh/" ++ dir_name }) |sub| {
+        try sys.mkdirPrivate(sys.pathZ(&path_buf, "{s}/{s}", .{ base_data, sub }) catch return error.NameTooLong);
+    }
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try hostDir(&dir_buf, base_data, host_name);
+    try sys.mkdirPrivate(dir);
+
+    const normalized = try std.mem.concat(gpa, u8, &.{ trimmed, "\n" });
+    defer gpa.free(normalized);
+    try sys.writeFileAtomic(dir, cert_name, normalized);
+}
+
+/// Removes `{data_dir}/ssh/remote/<host_name>/id_ed25519-cert.pub` if present. A missing file
+/// or directory is ignored.
+pub fn removeCert(data_dir: []const u8, host_name: []const u8) error{ BadHost, WriteFailed, NameTooLong }!void {
+    if (!hosts.validName(host_name)) return error.BadHost;
+    const base_data = std.mem.trimEnd(u8, data_dir, "/");
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/ssh/{s}/{s}/{s}", .{ base_data, dir_name, host_name, cert_name });
+    try sys.unlink(path);
+}
+
+/// Returns `{data_dir}/ssh/remote/<host_name>/id_ed25519-cert.pub` in `buf` when a regular,
+/// non-empty, user-owned certificate file exists there; null otherwise.
+pub fn certPathIfPresent(buf: *sys.PathBuf, data_dir: []const u8, host_name: []const u8) error{ BadHost, NameTooLong }!?[:0]const u8 {
+    if (!hosts.validName(host_name)) return error.BadHost;
+    const base_data = std.mem.trimEnd(u8, data_dir, "/");
+    const path = try sys.pathZ(buf, "{s}/ssh/{s}/{s}/{s}", .{ base_data, dir_name, host_name, cert_name });
+    const info = sys.stat(path) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return null,
+        error.NameTooLong => return error.NameTooLong,
+    };
+    return switch (info.kind) {
+        .file => if (info.size > 0 and info.uid == sys.geteuid() and info.mode & 0o022 == 0) path else null,
+        .directory, .socket, .symlink, .other => null,
+    };
 }
 
 /// The id a pinned key's file is named for (`<id>.known_hosts`); null for any other name.
@@ -212,8 +269,8 @@ pub fn forget(gpa: std.mem.Allocator, data: []const u8, host: []const u8) error{
     };
     defer sys.freeNames(gpa, found);
     for (found) |file_name| {
-        // Only what `keep` writes there, and the new file a write cut short left.
-        if (pinnedId(file_name) == null and !std.mem.eql(u8, file_name, entries_name) and !sys.isNewFileName(file_name)) continue;
+        // Only what `keep` and `saveCert` write there, and the new file a write cut short left.
+        if (pinnedId(file_name) == null and !std.mem.eql(u8, file_name, entries_name) and !std.mem.eql(u8, file_name, cert_name) and !sys.isNewFileName(file_name)) continue;
         var file_buf: sys.PathBuf = undefined;
         try sys.unlink(sys.pathZ(&file_buf, "{s}/{s}", .{ dir, file_name }) catch return error.NameTooLong);
     }
@@ -271,6 +328,11 @@ pub fn writeConf(gpa: std.mem.Allocator, data: []const u8, host_names: []const [
                 continue;
             },
         } orelse continue;
+        var cert_buf: sys.PathBuf = undefined;
+        const cert_file: ?[]const u8 = if (certPathIfPresent(&cert_buf, data, host) catch |err| switch (err) {
+            error.BadHost => return error.BadAlias,
+            error.NameTooLong => return error.NameTooLong,
+        }) |p| try arena.dupe(u8, p) else null;
         for (listed) |e| {
             if (e.key == null) continue;
             if (entries.items.len == config.entries_max) return error.TooManyEntries;
@@ -279,6 +341,7 @@ pub fn writeConf(gpa: std.mem.Allocator, data: []const u8, host_names: []const [
                 .host = host,
                 .user = e.user,
                 .identity_file = identity,
+                .certificate_file = cert_file,
                 .known_hosts_file = try std.fmt.allocPrint(arena, "{s}/ssh/{s}/{s}/{d}" ++ known_hosts_suffix, .{ data, dir_name, host, e.id }),
                 .computer = e.id,
             });
@@ -537,4 +600,60 @@ test "a file of no entry is made once for the include to name, and one that is t
     const conf = try readAll(ssh_dir, conf_name);
     defer testing.allocator.free(conf);
     try testing.expectEqualStrings("Host api.devbox\n", conf);
+}
+
+test "saveCert stores 0600 per-server cert, writeConf emits CertificateFile, and forget cleans it up" {
+    const gpa = testing.allocator;
+    var td = try testdir.make();
+    defer td.remove();
+    const data = td.path();
+
+    var api_buf: [hostkey.b64_len]u8 = undefined;
+    const api_key = try testKey(&api_buf, 3);
+    var mini_buf: [hostkey.b64_len]u8 = undefined;
+    const mini_key = try testKey(&mini_buf, 4);
+    var said_buf: [256]u8 = undefined;
+    _ = try keep(gpa, data, "devbox", try std.fmt.bufPrint(&said_buf, form_line ++ "\n3 api ravine {s}\n", .{api_key}));
+    _ = try keep(gpa, data, "mini", try std.fmt.bufPrint(&said_buf, form_line ++ "\n7 web ravine {s}\n", .{mini_key}));
+
+    var ca_data_buf: sys.PathBuf = undefined;
+    const ca_data = try sys.pathZ(&ca_data_buf, "{s}/ca-host", .{td.path()});
+    var subject = try keygen.generateFromSeed(gpa, @splat(0x41), 1, "mac-b");
+    defer subject.deinit(gpa);
+    const signed = try cert.signUserKey(gpa, ca_data, subject.public_line);
+    defer gpa.free(signed);
+
+    // No cert before saveCert.
+    var pbuf: sys.PathBuf = undefined;
+    try testing.expectEqual(@as(?[:0]const u8, null), try certPathIfPresent(&pbuf, data, "devbox"));
+
+    try saveCert(gpa, data, "devbox", signed);
+    const saved_path = (try certPathIfPresent(&pbuf, data, "devbox")).?;
+    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(saved_path)).mode & 0o777);
+    var mini_pbuf: sys.PathBuf = undefined;
+    try testing.expectEqual(@as(?[:0]const u8, null), try certPathIfPresent(&mini_pbuf, data, "mini"));
+
+    // writeConf emits CertificateFile for devbox entries and omits it for mini entries.
+    _ = try writeConf(gpa, data, &.{ "devbox", "mini" }, "/usr/local/bin/ravine", null);
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{data});
+    const conf = try readAll(ssh_dir, conf_name);
+    defer gpa.free(conf);
+    const devbox_at = std.mem.indexOf(u8, conf, "\nHost api.devbox\n").?;
+    const mini_at = std.mem.indexOf(u8, conf, "\nHost web.mini\n").?;
+    const devbox_block = conf[devbox_at..mini_at];
+    const mini_block = conf[mini_at..];
+    var want_cert_buf: [1024]u8 = undefined;
+    const want_cert = try std.fmt.bufPrint(&want_cert_buf, "  CertificateFile \"{s}\"\n", .{saved_path});
+    try testing.expect(std.mem.indexOf(u8, devbox_block, want_cert) != null);
+    try testing.expect(std.mem.indexOf(u8, mini_block, "CertificateFile") == null);
+
+    // Bad cert input is refused.
+    try testing.expectError(error.BadCert, saveCert(gpa, data, "devbox", "not-a-cert\n"));
+    try testing.expectError(error.BadHost, saveCert(gpa, data, "../evil", signed));
+
+    // forget removes id_ed25519-cert.pub along with entries and known_hosts and deletes the dir.
+    try forget(gpa, data, "devbox");
+    var dir_buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try hostDir(&dir_buf, data, "devbox")));
 }

@@ -368,6 +368,9 @@ fn makeModules(
     header: *std.Build.Module,
     native: Native,
 ) [modules.len]*std.Build.Module {
+    const build_info = b.addOptions();
+    build_info.addOption([]const u8, "version", package.version);
+    const build_info_mod = build_info.createModule();
     var made: [modules.len]*std.Build.Module = undefined;
     for (modules, 0..) |m, i| {
         if (std.mem.eql(u8, m.name, "engine")) {
@@ -417,10 +420,8 @@ fn makeModules(
                 mod.addAnonymousImport(f.embed, .{ .root_source_file = b.path(b.fmt("../extensions/{s}/{s}", .{ f.ext, f.file })) });
             }
         }
-        if (std.mem.eql(u8, m.name, "command")) {
-            const info = b.addOptions();
-            info.addOption([]const u8, "version", package.version);
-            mod.addOptions("build_info", info);
+        if (std.mem.eql(u8, m.name, "command") or std.mem.eql(u8, m.name, "ravine_client")) {
+            mod.addImport("build_info", build_info_mod);
         }
         made[i] = mod;
     }

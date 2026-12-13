@@ -1,24 +1,24 @@
-//! `ravine host add|list|remove|status`: the hosts this machine reaches beside itself
-//! (`multi-host-fleet`), kept in `hosts.json` of the data directory. A host is another machine of
-//! the user's, a Linux server or a Mac that stays on, reached over ssh on a network of their own
-//! (`reaching-a-host`). Registering one changes nothing on it: its engine, its secrets and its
-//! record stay its own, and this machine only learns where it is.
+//! `ravine server` (backward-compatible alias `ravine host`): managing remote Ravine servers
+//! (`word-server`, `multi-host-fleet`, `server-ssh-certificate-authority`,
+//! `server-set-up-from-add-server`, `server-updated-and-uninstalled`), kept in `hosts.json` of
+//! the data directory.
 //!
-//! `ravine host sync-ssh` and `ravine host authorize-key`, which make `ssh api.devbox` reach a
-//! host's computer, are in `host_ssh.zig`. `sync-ssh` is the one command here that changes
-//! something on a host: the host lets this machine's public key in.
+//! Includes:
+//! - `check`: read-only SSH readiness check (OS/arch, /dev/kvm, CoW storage, user linger, version)
+//! - `setup` (`install`): check + verified SHA-256 push install + systemd user service + CA cert sync
+//! - `update`: verified in-place update without stopping running computers + SSH re-sync
+//! - `uninstall`: non-root removal of the 3 fixed install paths (`--local` or remote `<name>`)
+//! - `add`, `list`, `remove`, `status`, `sync-ssh`, `sign-key`, `authorize-key`
 //!
 //! Like `ravine proxy`, these are setup commands of this machine, not actions of the API: they
 //! take no `--json`, print plain text, and say what went wrong on standard error.
-//!
-//! Each exits 0 when done; 1 when what was asked is refused, a name taken or not registered; 3
-//! when `status` found a host that does not answer; 2 for any other failure.
 
 const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const ssh = @import("ssh");
 const client_mod = @import("client");
+const build_info = @import("build_info");
 const calls = @import("calls.zig");
 const host_ssh = @import("host_ssh.zig");
 const parse = @import("parse.zig");
@@ -28,6 +28,7 @@ const api = engine.api;
 const sys = io.sys;
 const hosts = io.hosts;
 const remote = io.remote;
+const server_setup = io.server_setup;
 const ssh_sync = ssh.sync;
 const default_data = io.default_data;
 const Exit = table.Exit;
@@ -42,14 +43,41 @@ pub const secrets_disclosure =
     \\
 ;
 
-/// Carries out `ravine host ...`, and returns its exit code.
+/// Carries out `ravine server ...` (alias `ravine host ...`), and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 {
+    switch (args) {
+        .check => |c| {
+            const code = checkServerCmd(world, c.ssh_target, c.remote_data, c.ssh_path) catch |err| switch (err) {
+                error.WriteFailed => @backingInt(Exit.failed),
+                error.OutOfMemory => fail(world, "out of memory.", .failed),
+            };
+            world.out.flush() catch |err| switch (err) {
+                error.WriteFailed => return @backingInt(Exit.failed),
+            };
+            return code;
+        },
+        .uninstall => |u| switch (u) {
+            .local => |l| {
+                const code = uninstallLocalCmd(world, l.remote_data) catch |err| switch (err) {
+                    error.WriteFailed => @backingInt(Exit.failed),
+                    error.OutOfMemory => fail(world, "out of memory.", .failed),
+                };
+                world.out.flush() catch |err| switch (err) {
+                    error.WriteFailed => return @backingInt(Exit.failed),
+                };
+                return code;
+            },
+            .remote => {},
+        },
+        .add, .list, .remove, .status, .authorize_key, .sync_ssh, .sign_key, .setup, .update => {},
+    }
+
     var data_buf: sys.PathBuf = undefined;
     const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
         error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
     }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
-    const needs_lock = switch (args) {
-        // Run on a host, which need hold no list of hosts of its own.
+
+    switch (args) {
         .authorize_key => {
             const code = host_ssh.authorizeKey(world, data) catch |err| switch (err) {
                 error.WriteFailed => @backingInt(Exit.failed),
@@ -59,8 +87,22 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
             };
             return code;
         },
+        .sign_key => {
+            const code = host_ssh.signKey(world, data) catch |err| switch (err) {
+                error.WriteFailed => @backingInt(Exit.failed),
+            };
+            world.out.flush() catch |err| switch (err) {
+                error.WriteFailed => return @backingInt(Exit.failed),
+            };
+            return code;
+        },
+        .add, .list, .remove, .status, .sync_ssh, .check, .setup, .update, .uninstall => {},
+    }
+
+    const needs_lock = switch (args) {
         .add, .remove => true,
-        .list, .status, .sync_ssh => false,
+        .list, .status, .sync_ssh, .setup, .update, .uninstall => false,
+        .authorize_key, .sign_key, .check => false,
     };
     const lock: ?hosts.Lock = if (needs_lock) hosts.Lock.acquire(data) catch |err| switch (err) {
         error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
@@ -84,26 +126,43 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
 
 fn act(world: *const World, data: []const u8, registry: *hosts.Registry, args: parse.HostArgs) (Writer.Error || error{OutOfMemory})!u8 {
     return switch (args) {
-        .add => |a| add(world, data, registry, a.name, a.ssh_target, a.remote_data),
+        .add => |a| add(world, data, registry, a.name, a.ssh_target, a.remote_data, a.remote_ravine),
         .list => list(world, registry),
         .remove => |name| remove(world, data, registry, name),
         .status => |name| status(world, data, registry, name),
         .sync_ssh => |name| host_ssh.syncSsh(world, data, registry, name),
-        // `run` carries it out before the list of hosts is read.
+        .setup => |s| setupServer(world, data, registry, s.name, s.ssh_target, s.bundle, s.remote_data, s.ssh_path),
+        .update => |u| updateServer(world, data, registry, u.name, u.bundle, u.ssh_path),
+        .uninstall => |u| switch (u) {
+            .remote => |r| uninstallRemoteServer(world, data, registry, r.name, r.ssh_path),
+            .local => |l| uninstallLocalCmd(world, l.remote_data),
+        },
+        // `run` carries these out before hosts.json is read.
         .authorize_key => host_ssh.authorizeKey(world, data),
+        .sign_key => host_ssh.signKey(world, data),
+        .check => |c| checkServerCmd(world, c.ssh_target, c.remote_data, c.ssh_path),
     };
 }
 
-fn add(world: *const World, data: []const u8, registry: *hosts.Registry, name: []const u8, target: []const u8, remote_data: ?[]const u8) (Writer.Error || error{OutOfMemory})!u8 {
+fn add(world: *const World, data: []const u8, registry: *hosts.Registry, name: []const u8, target: []const u8, remote_data: ?[]const u8, remote_ravine: ?[]const u8) (Writer.Error || error{OutOfMemory})!u8 {
     if (!hosts.validName(name)) return fail(world, "a host's name is 1 to 32 lowercase letters, digits and -, starting with a letter, and never local or localhost, which name this machine.", .refused);
     if (!hosts.validSshTarget(target)) return fail(world, "the ssh target is what ssh is given to reach the host, host or user@host: letters, digits, ., _ and -. A port or another option of the host goes in your SSH settings, under that name.", .refused);
     if (remote_data) |d| {
         if (!hosts.validRemoteData(d)) return fail(world, "--remote-data is the engine's data directory on the host: an absolute path of letters, digits, ., _, - and /.", .refused);
     }
+    if (remote_ravine) |p| {
+        if (!hosts.validRemoteData(p)) return fail(world, "--remote-ravine is the ravine program's path on the host: an absolute path of letters, digits, ., _, - and /.", .refused);
+    }
     const now = sys.tryWallNs() catch |err| switch (err) {
         error.ClockFailed => return fail(world, "the clock could not be read.", .failed),
     };
-    registry.add(.{ .name = name, .ssh_target = target, .remote_data_dir = remote_data, .added_at_ns = now }) catch |err| switch (err) {
+    registry.add(.{
+        .name = name,
+        .ssh_target = target,
+        .remote_data_dir = remote_data,
+        .remote_ravine_path = remote_ravine,
+        .added_at_ns = now,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Held to the same words above.
         error.Invalid => return fail(world, "the host's name, target or data directory is none a host takes.", .refused),
@@ -236,7 +295,7 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
             try w.print("{s}: unreachable. ssh {s} did not answer, or refused your key.\n", .{ h.name, h.ssh_target });
             continue;
         };
-        try w.print("{s}: ssh answers ({s} {s}). ", .{ h.name, uname.os() orelse "unknown", uname.arch() orelse "unknown" });
+        try w.print("{s}: ssh answers ({f} {f}). ", .{ h.name, safeText(uname.os() orelse "unknown"), safeText(uname.arch() orelse "unknown") });
         switch (try probeEngine(world, h)) {
             .ok => |e| {
                 try w.print("Its engine answers: protocol {d}, {d} computer{s}.\n", .{ e.version, e.computers, if (e.computers == 1) "" else "s" });
@@ -291,6 +350,431 @@ fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
         world.err.flush() catch break :say;
     }
     return @backingInt(exit);
+}
+
+fn worldWithSshPath(world: *const World, ssh_path_arg: ?[]const u8, buf: *sys.PathBuf) ?World {
+    var out = world.*;
+    if (ssh_path_arg) |p| {
+        const z = sys.pathZ(buf, "{s}", .{p}) catch |err| switch (err) {
+            error.NameTooLong => return null,
+        };
+        out.client.ssh_path = z;
+    }
+    return out;
+}
+
+/// Formats remote-origin text as printable ASCII (replacing bytes `< 0x20` or `>= 0x7f` with `?`)
+/// so terminal control sequences from a remote host never reach stdout or stderr.
+const SafeText = struct {
+    text: []const u8,
+
+    pub fn format(self: SafeText, w: *Writer) Writer.Error!void {
+        for (self.text) |ch| {
+            try w.writeByte(if (ch < 0x20 or ch >= 0x7f) '?' else ch);
+        }
+    }
+};
+
+fn safeText(text: []const u8) SafeText {
+    return .{ .text = text };
+}
+
+fn lowerMetaBuf(buf: *[hosts.meta_max]u8, raw: []const u8) ?[]const u8 {
+    if (raw.len == 0 or raw.len > buf.len) return null;
+    for (raw, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+    const s = buf[0..raw.len];
+    return if (hosts.validMeta(s)) s else null;
+}
+
+fn runCheck(world: *const World, ssh_target: []const u8, remote_data: ?[]const u8, ssh_path: []const u8) error{OutOfMemory}!union(enum) {
+    ok: server_setup.CheckResult,
+    failed: u8,
+} {
+    const res = server_setup.checkServer(world.gpa, .{
+        .ssh_target = ssh_target,
+        .remote_data_dir = remote_data,
+        .local_version = build_info.version,
+        .local_protocol = api.version,
+        .ssh_path = ssh_path,
+        .connect_timeout_s = world.client.ssh_connect_timeout_s,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidTarget => return .{ .failed = fail(world, "the ssh target is what ssh is given to reach the server, host or user@host: letters, digits, ., _ and -.", .refused) },
+        error.InvalidDataDir => return .{ .failed = fail(world, "--remote-data is the engine's data directory on the server: an absolute path of letters, digits, ., _, - and /.", .refused) },
+        error.InvalidVersion => return .{ .failed = fail(world, "this ravine build does not carry a valid version string.", .failed) },
+        error.NameTooLong => return .{ .failed = fail(world, "the ssh path is too long.", .failed) },
+    };
+    return .{ .ok = res };
+}
+
+fn checkServerCmd(world: *const World, ssh_target: []const u8, remote_data: ?[]const u8, ssh_path_arg: ?[]const u8) (Writer.Error || error{OutOfMemory})!u8 {
+    var ssh_buf: sys.PathBuf = undefined;
+    const w_opts = worldWithSshPath(world, ssh_path_arg, &ssh_buf) orelse return fail(world, "the --ssh-path is too long.", .failed);
+    var res = switch (try runCheck(world, ssh_target, remote_data, w_opts.client.ssh_path)) {
+        .ok => |r| r,
+        .failed => |code| return code,
+    };
+    defer res.deinit(world.gpa);
+
+    const w = world.out;
+    try w.print("Outcome: {s}\n", .{@tagName(res.outcome)});
+    switch (res.outcome) {
+        .unreachable_host => {
+            try w.print("Target: {s}\n", .{ssh_target});
+            return @backingInt(Exit.engine_unreachable);
+        },
+        .ready, .installed, .older_installed, .newer_installed, .root_needed, .unsupported_platform => {},
+    }
+    try w.print("System: {f} {f} ({f})\n", .{
+        safeText(if (res.os_name.len > 0) res.os_name else "unknown"),
+        safeText(if (res.arch.len > 0) res.arch else "unknown"),
+        safeText(if (res.distro.len > 0) res.distro else "unknown"),
+    });
+    if (res.data_dir.len > 0) try w.print("Data directory: {f}\n", .{safeText(res.data_dir)});
+    try w.print("/dev/kvm: {s} ({f})\n", .{ if (res.kvm_ok) "ok" else "not ready", safeText(res.kvm_detail) });
+    try w.print("Copy-on-write storage: {s} ({f})\n", .{ if (res.cow_ok) "ok" else "not ready", safeText(res.cow_detail) });
+    try w.print("User systemd linger: {s} ({f})\n", .{ if (res.linger_ok) "ok" else "not ready", safeText(res.linger_detail) });
+    if (res.installed_version) |ver| {
+        try w.print("Installed version: {f}", .{safeText(ver)});
+        if (res.installed_protocol) |proto| try w.print(" (protocol {d})", .{proto});
+        if (res.installed_ravine_path) |p| try w.print(" at {f}", .{safeText(p)});
+        try w.writeAll("\n");
+    } else {
+        try w.writeAll("Installed version: none\n");
+    }
+    try w.print("Service: {s}\n", .{if (res.service_active) "active" else "inactive"});
+    try w.print("Install paths:\n  {s}\n  {s}\n  {s}\n", .{
+        res.install_paths.lib_dir,
+        res.install_paths.bin_link,
+        res.install_paths.service_unit,
+    });
+    if (res.root_command) |cmd| {
+        try w.print("Root command required before setup:\n  {s}\n", .{cmd});
+    }
+    switch (res.outcome) {
+        .newer_installed => try w.writeAll("The server runs a newer Ravine than this machine: update Ravine on this Mac (servers are never downgraded).\n"),
+        .unsupported_platform => try w.writeAll("This server platform or architecture is not supported (requires Linux x86_64).\n"),
+        .ready, .installed, .older_installed, .root_needed, .unreachable_host => {},
+    }
+    return switch (res.outcome) {
+        .ready, .installed, .older_installed => 0,
+        .root_needed, .newer_installed, .unsupported_platform => @backingInt(Exit.refused),
+        .unreachable_host => @backingInt(Exit.engine_unreachable),
+    };
+}
+
+fn runInstall(
+    world: *const World,
+    ssh_target: []const u8,
+    remote_data: ?[]const u8,
+    bundle: []const u8,
+    ssh_path: []const u8,
+) error{OutOfMemory}!union(enum) {
+    ok: server_setup.InstallResult,
+    failed: u8,
+} {
+    var res = server_setup.installServer(world.gpa, .{
+        .ssh_target = ssh_target,
+        .remote_data_dir = remote_data,
+        .version = build_info.version,
+        .bundle_dir = bundle,
+        .ssh_path = ssh_path,
+        .connect_timeout_s = world.client.ssh_connect_timeout_s,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidTarget => return .{ .failed = fail(world, "the ssh target is invalid.", .refused) },
+        error.InvalidDataDir => return .{ .failed = fail(world, "--remote-data is invalid.", .refused) },
+        error.InvalidVersion => return .{ .failed = fail(world, "this ravine build does not carry a valid version string.", .failed) },
+        error.InvalidBundle => return .{ .failed = fail(world, "--bundle is not a valid bundle directory.", .failed) },
+        error.MissingBundleFile => return .{ .failed = fail(world, "--bundle is missing one of the 6 required payload files (ravine, ravine-engine, ravine-helper, libkrun.so, gvproxy, vmlinux).", .failed) },
+        error.BundleReadFailed => return .{ .failed = fail(world, "could not read one of the payload files from --bundle.", .failed) },
+        error.NameTooLong => return .{ .failed = fail(world, "a bundle or ssh path is too long.", .failed) },
+    };
+    switch (res.outcome) {
+        .ok => return .{ .ok = res },
+        .unreachable_host => {
+            res.deinit(world.gpa);
+            return .{ .failed = fail(world, "the server is unreachable over ssh.", .engine_unreachable) };
+        },
+        .hash_mismatch => {
+            const fname = res.failed_file orelse "unknown file";
+            say: {
+                world.err.print("ravine host: SHA-256 verification failed for {f}; nothing was installed.\n", .{safeText(fname)}) catch break :say;
+                world.err.flush() catch break :say;
+            }
+            res.deinit(world.gpa);
+            return .{ .failed = @backingInt(Exit.failed) };
+        },
+        .service_start_failed => {
+            const journal = res.journal_command orelse "journalctl --user -u ravine-engine -n 40";
+            say: {
+                world.err.print("ravine host: ravine-engine service failed to start. Check logs with:\n  {f}\n", .{safeText(journal)}) catch break :say;
+                world.err.flush() catch break :say;
+            }
+            res.deinit(world.gpa);
+            return .{ .failed = @backingInt(Exit.failed) };
+        },
+        .failed => {
+            say: {
+                if (res.detail) |d| {
+                    world.err.print("ravine host: server install failed ({f}).\n", .{safeText(d)}) catch break :say;
+                } else {
+                    world.err.writeAll("ravine host: server install failed.\n") catch break :say;
+                }
+                world.err.flush() catch break :say;
+            }
+            res.deinit(world.gpa);
+            return .{ .failed = @backingInt(Exit.failed) };
+        },
+    }
+}
+
+fn setupServer(
+    world: *const World,
+    data: []const u8,
+    registry: *const hosts.Registry,
+    name: []const u8,
+    ssh_target: []const u8,
+    bundle: []const u8,
+    remote_data: ?[]const u8,
+    ssh_path_arg: ?[]const u8,
+) (Writer.Error || error{OutOfMemory})!u8 {
+    if (!hosts.validName(name)) return fail(world, "a server's name is 1 to 32 lowercase letters, digits and -, starting with a letter, and never local or localhost, which name this machine.", .refused);
+    if (!hosts.validSshTarget(ssh_target)) return fail(world, "the ssh target is what ssh is given to reach the server, host or user@host: letters, digits, ., _ and -.", .refused);
+    if (remote_data) |d| {
+        if (!hosts.validRemoteData(d)) return fail(world, "--remote-data is the engine's data directory on the server: an absolute path of letters, digits, ., _, - and /.", .refused);
+    }
+    if (bundle.len == 0) return fail(world, "--bundle must name a directory.", .refused);
+    if (registry.find(name) != null) return fail(world, "a server is already registered under this name: ravine server remove takes it out first.", .refused);
+
+    var ssh_buf: sys.PathBuf = undefined;
+    const sync_world = worldWithSshPath(world, ssh_path_arg, &ssh_buf) orelse return fail(world, "the --ssh-path is too long.", .failed);
+
+    var check_res = switch (try runCheck(world, ssh_target, remote_data, sync_world.client.ssh_path)) {
+        .ok => |r| r,
+        .failed => |code| return code,
+    };
+    defer check_res.deinit(world.gpa);
+
+    var installed_now = false;
+    var install_res: ?server_setup.InstallResult = null;
+    defer if (install_res) |*ir| ir.deinit(world.gpa);
+
+    switch (check_res.outcome) {
+        .unreachable_host => return fail(world, "the server is unreachable over ssh.", .engine_unreachable),
+        .unsupported_platform => return fail(world, "the server's platform or architecture is not supported (requires Linux x86_64).", .refused),
+        .root_needed => {
+            say: {
+                if (check_res.root_command) |cmd| {
+                    world.err.print("ravine host: root prerequisites are missing on the server; nothing was installed. Run:\n  {s}\n", .{cmd}) catch break :say;
+                } else {
+                    world.err.writeAll("ravine host: root prerequisites are missing on the server; nothing was installed.\n") catch break :say;
+                }
+                world.err.flush() catch break :say;
+            }
+            return @backingInt(Exit.refused);
+        },
+        .newer_installed => {
+            say: {
+                world.err.print(
+                    "ravine host: the server runs a newer Ravine ({f}) than this machine ({s}): update Ravine on this Mac. Servers are never downgraded.\n",
+                    .{ safeText(check_res.installed_version orelse "newer"), build_info.version },
+                ) catch break :say;
+                world.err.flush() catch break :say;
+            }
+            return @backingInt(Exit.refused);
+        },
+        .ready, .older_installed => {
+            install_res = switch (try runInstall(world, ssh_target, remote_data, bundle, sync_world.client.ssh_path)) {
+                .ok => |ir| ir,
+                .failed => |code| return code,
+            };
+            installed_now = true;
+        },
+        .installed => {},
+    }
+
+    const raw_ravine_path: ?[]const u8 = if (install_res) |*ir|
+        ir.remote_ravine_path orelse check_res.installed_ravine_path
+    else
+        check_res.installed_ravine_path;
+    const remote_ravine_path: ?[]const u8 = if (raw_ravine_path) |p|
+        (if (hosts.validRemoteData(p)) p else null)
+    else
+        null;
+
+    var os_buf: [hosts.meta_max]u8 = undefined;
+    var arch_buf: [hosts.meta_max]u8 = undefined;
+    const os_val = lowerMetaBuf(&os_buf, check_res.os_name);
+    const arch_val = lowerMetaBuf(&arch_buf, check_res.arch);
+
+    const now = sys.tryWallNs() catch |err| switch (err) {
+        error.ClockFailed => return fail(world, "the clock could not be read.", .failed),
+    };
+
+    const lock = hosts.Lock.acquire(data) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
+    };
+    defer lock.release();
+    var fresh = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
+        error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+    };
+    defer fresh.deinit();
+    fresh.add(.{
+        .name = name,
+        .ssh_target = ssh_target,
+        .remote_data_dir = remote_data,
+        .remote_ravine_path = remote_ravine_path,
+        .added_at_ns = now,
+        .os = os_val,
+        .arch = arch_val,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => return fail(world, "the server's name, target or data directory is invalid.", .refused),
+        error.Duplicate => return fail(world, "a server is already registered under this name: ravine server remove takes it out first.", .refused),
+        error.Full => return fail(world, "the list of servers is full.", .refused),
+    };
+    if (save(world, data, &fresh)) |code| return code;
+
+    if (installed_now) {
+        try world.out.print("Installed Ravine {s} on {s} ({s}, {s}, {s}) and registered server {s}.\n", .{
+            build_info.version,
+            ssh_target,
+            check_res.install_paths.lib_dir,
+            check_res.install_paths.bin_link,
+            check_res.install_paths.service_unit,
+            name,
+        });
+    } else {
+        try world.out.print("Server {s} already runs Ravine {f}; registered as {s}.\n", .{
+            ssh_target,
+            safeText(check_res.installed_version orelse build_info.version),
+            name,
+        });
+    }
+
+    const sync_code = try host_ssh.syncSsh(&sync_world, data, &fresh, name);
+    try world.out.writeAll("\n");
+    try world.out.writeAll(secrets_disclosure);
+    return sync_code;
+}
+
+fn updateServer(
+    world: *const World,
+    data: []const u8,
+    registry: *const hosts.Registry,
+    name: []const u8,
+    bundle: []const u8,
+    ssh_path_arg: ?[]const u8,
+) (Writer.Error || error{OutOfMemory})!u8 {
+    if (bundle.len == 0) return fail(world, "--bundle must name a directory.", .refused);
+    const h = registry.find(name) orelse return fail(world, "no host is registered under this name. ravine host list shows the hosts.", .refused);
+
+    var ssh_buf: sys.PathBuf = undefined;
+    const sync_world = worldWithSshPath(world, ssh_path_arg, &ssh_buf) orelse return fail(world, "the --ssh-path is too long.", .failed);
+
+    var install_res = switch (try runInstall(world, h.ssh_target, h.remote_data_dir, bundle, sync_world.client.ssh_path)) {
+        .ok => |ir| ir,
+        .failed => |code| return code,
+    };
+    defer install_res.deinit(world.gpa);
+
+    const lock = hosts.Lock.acquire(data) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
+    };
+    defer lock.release();
+    var fresh = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
+        error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+    };
+    defer fresh.deinit();
+    if (fresh.find(name)) |fh| {
+        if (install_res.remote_ravine_path) |p| {
+            if (hosts.validRemoteData(p)) {
+                fh.remote_ravine_path = try fresh.arena.allocator().dupe(u8, p);
+            }
+        }
+        if (save(world, data, &fresh)) |code| return code;
+    }
+
+    try world.out.print("Updated server {s} in place to Ravine {s} without stopping running computers.\n", .{ name, build_info.version });
+    return host_ssh.syncSsh(&sync_world, data, &fresh, name);
+}
+
+fn uninstallRemoteServer(
+    world: *const World,
+    data: []const u8,
+    registry: *const hosts.Registry,
+    name: []const u8,
+    ssh_path_arg: ?[]const u8,
+) (Writer.Error || error{OutOfMemory})!u8 {
+    const h = registry.find(name) orelse return fail(world, "no host is registered under this name. ravine host list shows the hosts.", .refused);
+    var ssh_buf: sys.PathBuf = undefined;
+    const w_opts = worldWithSshPath(world, ssh_path_arg, &ssh_buf) orelse return fail(world, "the --ssh-path is too long.", .failed);
+
+    var res = server_setup.uninstallServer(world.gpa, .{
+        .ssh_target = h.ssh_target,
+        .remote_data_dir = h.remote_data_dir,
+        .ssh_path = w_opts.client.ssh_path,
+        .connect_timeout_s = w_opts.client.ssh_connect_timeout_s,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidTarget => return fail(world, "the server's ssh target is invalid.", .refused),
+        error.InvalidDataDir => return fail(world, "the server's remote data directory is invalid.", .refused),
+        error.InvalidHomeDir => return fail(world, "the server's home directory is invalid.", .failed),
+        error.NameTooLong => return fail(world, "the ssh path is too long.", .failed),
+        error.WriteFailed => return fail(world, "uninstall could not remove files on the server.", .failed),
+    };
+    defer res.deinit(world.gpa);
+
+    switch (res.outcome) {
+        .unreachable_host => return fail(world, "the server is unreachable over ssh; nothing was uninstalled.", .engine_unreachable),
+        .failed => return fail(world, "uninstall failed on the server.", .failed),
+        .ok => {},
+    }
+
+    const lock = hosts.Lock.acquire(data) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
+    };
+    defer lock.release();
+    var fresh = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
+        error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+    };
+    defer fresh.deinit();
+    _ = fresh.remove(name);
+    if (save(world, data, &fresh)) |code| return code;
+
+    try writeUninstallReport(world.out, &res, h.remote_data_dir);
+    try world.out.print("Removed server {s} from this machine's list.\n", .{name});
+    if (host_ssh.dropHost(world, data, &fresh, name)) |code| return code;
+    return 0;
+}
+
+fn uninstallLocalCmd(world: *const World, remote_data: ?[]const u8) (Writer.Error || error{OutOfMemory})!u8 {
+    const home = world.env.get("HOME") orelse return fail(world, "HOME is not set: cannot locate ~/.local/lib/ravine, ~/.local/bin/ravine, or ~/.config/systemd/user/ravine-engine.service.", .failed);
+    var res = server_setup.uninstallLocal(world.gpa, home, remote_data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidHomeDir => return fail(world, "HOME is not a valid absolute directory.", .failed),
+        error.InvalidDataDir => return fail(world, "--remote-data is invalid: an absolute path of letters, digits, ., _, - and /.", .refused),
+        error.InvalidTarget => return fail(world, "invalid target.", .failed),
+        error.NameTooLong => return fail(world, "a path is too long.", .failed),
+        error.WriteFailed => return fail(world, "could not remove one of the installed paths.", .failed),
+    };
+    defer res.deinit(world.gpa);
+    try writeUninstallReport(world.out, &res, remote_data);
+    return 0;
+}
+
+fn writeUninstallReport(w: *Writer, res: *const server_setup.UninstallResult, fallback_data: ?[]const u8) Writer.Error!void {
+    try w.print("Removed ~/.config/systemd/user/ravine-engine.service: {s}\n", .{if (res.removed_service) "yes" else "not present"});
+    try w.print("Removed ~/.local/bin/ravine: {s}\n", .{if (res.removed_bin) "yes" else "not present"});
+    try w.print("Removed ~/.local/lib/ravine/: {s}\n", .{if (res.removed_lib) "yes" else "not present"});
+    try w.print("Data directory kept untouched: {f}\n", .{safeText(res.kept_data_dir orelse fallback_data orelse "~/.local/share/ravine")});
 }
 
 const testing = std.testing;
@@ -452,4 +936,102 @@ test "status says a host ssh does not reach is unreachable, and one with no engi
     var reg = try hosts.Registry.load(testing.allocator, data);
     defer reg.deinit();
     try testing.expectEqual(@as(?i64, null), reg.find("devbox").?.last_seen_ns);
+}
+
+test "remote-origin strings from server_setup are sanitized before printing to stdout or stderr" {
+    var buf: sys.PathBuf = undefined;
+    const data = try tmpData(&buf);
+    defer removeData(data);
+
+    // 1. server check with ANSI ESC sequences in remote fields -> no raw 0x1b on stdout.
+    var check_ssh_buf: sys.PathBuf = undefined;
+    const check_ssh = try remote.writeFakeSsh(
+        data,
+        "ssh-ansi-check",
+        \\cat >/dev/null
+        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=\033[31mEvilOS\033[0m\nhome=/home/me\ndata_dir=/home/me/\033[31mdata\nkvm_state=ok\ncow_state=ok\ncow_detail=\033[31mBtrfs\nlinger_state=on\nravine_path=/home/me/\033[31mbin/ravine\nravine_version=ravine 0.0.0, protocol 9\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n'
+    ,
+        &check_ssh_buf,
+    );
+    {
+        const ran = try runHost(data, .{ .check = .{ .ssh_target = "me@evil", .remote_data = null, .ssh_path = check_ssh } }, null);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 0), ran.code);
+        try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, ran.out, 0x1b));
+        try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, ran.err, 0x1b));
+        try testing.expect(std.mem.indexOf(u8, ran.out, "?[31mEvilOS?[0m") != null);
+        try testing.expect(std.mem.indexOf(u8, ran.out, "/home/me/?[31mdata") != null);
+        try testing.expect(std.mem.indexOf(u8, ran.out, "?[31mBtrfs") != null);
+        try testing.expect(std.mem.indexOf(u8, ran.out, "/home/me/?[31mbin/ravine") != null);
+    }
+
+    // 2. server update hitting RAVINE_ERR and RAVINE_HASH_MISMATCH with ANSI ESC -> no raw 0x1b on stderr.
+    {
+        const added = try runHost(data, .{ .add = .{ .name = "evil", .ssh_target = "me@evil", .remote_data = null } }, null);
+        defer added.deinit();
+        try testing.expectEqual(@as(u8, 0), added.code);
+    }
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmpData(&bundle_buf);
+    defer removeData(bundle);
+    for ([_][]const u8{ "ravine", "ravine-engine", "ravine-helper", "libkrun.so", "gvproxy", "vmlinux" }) |fname| {
+        try sys.writeFileAtomic(bundle, fname, "payload");
+    }
+
+    var err_ssh_buf: sys.PathBuf = undefined;
+    const err_ssh = try remote.writeFakeSsh(
+        data,
+        "ssh-ansi-err",
+        "printf 'RAVINE_ERR \\033[31mbad_detail\\n'\nexit 1",
+        &err_ssh_buf,
+    );
+    {
+        const ran = try runHost(data, .{ .update = .{ .name = "evil", .bundle = bundle, .ssh_path = err_ssh } }, null);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 2), ran.code);
+        try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, ran.out, 0x1b));
+        try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, ran.err, 0x1b));
+        try testing.expect(std.mem.indexOf(u8, ran.err, "?[31mbad_detail") != null);
+    }
+
+    var hash_ssh_buf: sys.PathBuf = undefined;
+    const hash_ssh = try remote.writeFakeSsh(
+        data,
+        "ssh-ansi-hash",
+        \\printf 'RAVINE_READY\n'
+        \\while IFS= read -r line; do
+        \\  if [ "$line" = "END" ]; then break; fi
+        \\done
+        \\printf 'RAVINE_STREAM\n'
+        \\cat >/dev/null
+        \\printf 'RAVINE_HASH_MISMATCH \033[31mravine-helper\n'
+        \\exit 1
+    ,
+        &hash_ssh_buf,
+    );
+    {
+        const ran = try runHost(data, .{ .update = .{ .name = "evil", .bundle = bundle, .ssh_path = hash_ssh } }, null);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 2), ran.code);
+        try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, ran.out, 0x1b));
+        try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, ran.err, 0x1b));
+        try testing.expect(std.mem.indexOf(u8, ran.err, "?[31mravine-helper") != null);
+    }
+
+    // 3. server uninstall returning ANSI ESC in DATA= -> no raw 0x1b on stdout.
+    var un_ssh_buf: sys.PathBuf = undefined;
+    const un_ssh = try remote.writeFakeSsh(
+        data,
+        "ssh-ansi-uninst",
+        "cat >/dev/null\nprintf 'RAVINE_UNINSTALLED\\nDATA=/home/me/\\033[31mdata\\nREMOVED_SERVICE=1\\nREMOVED_BIN=1\\nREMOVED_LIB=1\\n'",
+        &un_ssh_buf,
+    );
+    {
+        const ran = try runHost(data, .{ .uninstall = .{ .remote = .{ .name = "evil", .ssh_path = un_ssh } } }, null);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 0), ran.code);
+        try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, ran.out, 0x1b));
+        try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, ran.err, 0x1b));
+        try testing.expect(std.mem.indexOf(u8, ran.out, "/home/me/?[31mdata") != null);
+    }
 }

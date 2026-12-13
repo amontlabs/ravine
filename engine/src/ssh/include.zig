@@ -21,6 +21,25 @@ pub const config_max = 1 << 20;
 /// The longest line of `Include`: its keyword, a space, and a path between quotes.
 pub const line_max = names.path_max + 16;
 
+/// Single-file Ravine SSH include written under `{data}/ssh/ravine.conf`.
+pub const ravine_conf_name = "ravine.conf";
+pub const local_conf_name = "config";
+pub const remote_conf_name = "remote.conf";
+pub const ravine_conf_header = "# Managed by Ravine. Do not edit.\n";
+/// Header written into empty managed entry files (`ssh/config` and `ssh/remote.conf`).
+pub const managed_header =
+    \\# Written by Ravine. Ravine rewrites this file whenever a computer is made, changed or removed:
+    \\# a change made here is lost. Your own settings go in your SSH config, after the include.
+    \\
+;
+
+pub const EnsureError = error{
+    BadPath,
+    WriteFailed,
+    NameTooLong,
+    OutOfMemory,
+};
+
 pub const Error = error{
     /// The path of the include file is not one `names.zig` takes.
     BadPath,
@@ -227,6 +246,162 @@ pub fn pairState(gpa: std.mem.Allocator, config: [:0]const u8, local_path: []con
     return .{
         .local = stateAmong(loaded.text, local_line, &leading),
         .remote = stateAmong(loaded.text, remote_line, &leading),
+    };
+}
+
+/// Unified Ravine SSH include status (`ravine.conf` or legacy `config` + `remote.conf`).
+pub const RavineState = struct {
+    state: State,
+    /// True when the user's SSH config path itself is a symlink (checked via `lstat`).
+    is_symlink: bool,
+    /// The single `Include "<data>/ssh/ravine.conf"` line to add or paste; owned by caller.
+    include_line: []u8,
+    /// Absolute path `<data>/ssh/ravine.conf`; owned by caller.
+    ravine_conf_path: []u8,
+    /// Effective state of local entries (`.first` when `ravine.conf` is `.first`).
+    local: State,
+    /// Effective state of remote entries (`.first` when `ravine.conf` is `.first`).
+    remote: State,
+
+    pub fn deinit(self: *RavineState, gpa: std.mem.Allocator) void {
+        gpa.free(self.include_line);
+        gpa.free(self.ravine_conf_path);
+    }
+};
+
+fn betterState(a: State, b: State) State {
+    return switch (a) {
+        .first => .first,
+        .misplaced => switch (b) {
+            .first => .first,
+            .misplaced, .absent => .misplaced,
+        },
+        .absent => b,
+    };
+}
+
+fn countExactLine(text: []const u8, line: []const u8) usize {
+    var n: usize = 0;
+    var all = std.mem.splitScalar(u8, text, '\n');
+    while (all.next()) |raw| {
+        if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r"), line)) n += 1;
+    }
+    return n;
+}
+
+/// Ensures `{data_dir}/ssh/config` and `{data_dir}/ssh/remote.conf` exist (with the managed header
+/// when missing) and atomically writes `{data_dir}/ssh/ravine.conf` including both.
+pub fn ensureRavineConf(gpa: std.mem.Allocator, data_dir: []const u8) EnsureError!void {
+    const trimmed = std.mem.trimEnd(u8, data_dir, "/");
+    var local_buf: sys.PathBuf = undefined;
+    const local_path = sys.pathZ(&local_buf, "{s}/ssh/{s}", .{ trimmed, local_conf_name }) catch return error.NameTooLong;
+    var remote_buf: sys.PathBuf = undefined;
+    const remote_path = sys.pathZ(&remote_buf, "{s}/ssh/{s}", .{ trimmed, remote_conf_name }) catch return error.NameTooLong;
+    var ravine_buf: sys.PathBuf = undefined;
+    const ravine_path = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ trimmed, ravine_conf_name }) catch return error.NameTooLong;
+
+    if (!names.validPath(local_path) or !names.validPath(remote_path) or !names.validPath(ravine_path)) {
+        return error.BadPath;
+    }
+
+    var data_buf: sys.PathBuf = undefined;
+    const data_z = sys.pathZ(&data_buf, "{s}", .{trimmed}) catch return error.NameTooLong;
+    sys.mkdirPrivate(data_z) catch return error.WriteFailed;
+    var ssh_dir_buf: sys.PathBuf = undefined;
+    const ssh_dir = sys.pathZ(&ssh_dir_buf, "{s}/ssh", .{trimmed}) catch return error.NameTooLong;
+    sys.mkdirPrivate(ssh_dir) catch return error.WriteFailed;
+
+    switch (try sys.writeFileNew(ssh_dir, local_conf_name, managed_header)) {
+        .written, .kept => {},
+    }
+    switch (try sys.writeFileNew(ssh_dir, remote_conf_name, managed_header)) {
+        .written, .kept => {},
+    }
+
+    const body = try std.fmt.allocPrint(
+        gpa,
+        ravine_conf_header ++ "Include \"{s}\"\nInclude \"{s}\"\n",
+        .{ local_path, remote_path },
+    );
+    defer gpa.free(body);
+    try sys.writeFileAtomic(ssh_dir, ravine_conf_name, body);
+}
+
+/// Checks whether `user_ssh_config` is a symlink (`lstat`) and where Ravine's include stands:
+/// single-line `Include "<data>/ssh/ravine.conf"` or legacy two-line `config` + `remote.conf`.
+pub fn ravineState(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data_dir: []const u8) Error!RavineState {
+    const trimmed = std.mem.trimEnd(u8, data_dir, "/");
+    var ravine_path_buf: sys.PathBuf = undefined;
+    const ravine_path = sys.pathZ(&ravine_path_buf, "{s}/ssh/{s}", .{ trimmed, ravine_conf_name }) catch return error.NameTooLong;
+    var local_path_buf: sys.PathBuf = undefined;
+    const local_path = sys.pathZ(&local_path_buf, "{s}/ssh/{s}", .{ trimmed, local_conf_name }) catch return error.NameTooLong;
+    var remote_path_buf: sys.PathBuf = undefined;
+    const remote_path = sys.pathZ(&remote_path_buf, "{s}/ssh/{s}", .{ trimmed, remote_conf_name }) catch return error.NameTooLong;
+
+    var ravine_line_buf: [line_max]u8 = undefined;
+    const ravine_line = try lineOf(&ravine_line_buf, ravine_path);
+    var local_line_buf: [line_max]u8 = undefined;
+    const local_line = try lineOf(&local_line_buf, local_path);
+    var remote_line_buf: [line_max]u8 = undefined;
+    const remote_line = try lineOf(&remote_line_buf, remote_path);
+
+    const is_symlink: bool = if (sys.stat(user_ssh_config)) |info| switch (info.kind) {
+        .symlink => true,
+        .file, .directory, .socket, .other => false,
+    } else |err| switch (err) {
+        error.NotFound => false,
+        error.NameTooLong => return error.NameTooLong,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+    };
+
+    const include_line_copy = try gpa.dupe(u8, ravine_line);
+    errdefer gpa.free(include_line_copy);
+    const ravine_conf_copy = try gpa.dupe(u8, ravine_path);
+    errdefer gpa.free(ravine_conf_copy);
+
+    const loaded = (try readConfig(gpa, user_ssh_config, .look)) orelse return .{
+        .state = .absent,
+        .is_symlink = is_symlink,
+        .include_line = include_line_copy,
+        .ravine_conf_path = ravine_conf_copy,
+        .local = .absent,
+        .remote = .absent,
+    };
+    defer gpa.free(loaded.text);
+
+    const leading = [_][]const u8{ ravine_line, local_line, remote_line };
+    const r_state = stateAmong(loaded.text, ravine_line, &leading);
+    const l_state = stateAmong(loaded.text, local_line, &leading);
+    const rem_state = stateAmong(loaded.text, remote_line, &leading);
+
+    if (r_state == .first or (l_state == .first and rem_state == .first)) {
+        return .{
+            .state = .first,
+            .is_symlink = is_symlink,
+            .include_line = include_line_copy,
+            .ravine_conf_path = ravine_conf_copy,
+            .local = .first,
+            .remote = .first,
+        };
+    }
+    if (r_state == .misplaced) {
+        return .{
+            .state = .misplaced,
+            .is_symlink = is_symlink,
+            .include_line = include_line_copy,
+            .ravine_conf_path = ravine_conf_copy,
+            .local = betterState(l_state, .misplaced),
+            .remote = betterState(rem_state, .misplaced),
+        };
+    }
+    const combined: State = if (l_state == .misplaced or rem_state == .misplaced) .misplaced else .absent;
+    return .{
+        .state = combined,
+        .is_symlink = is_symlink,
+        .include_line = include_line_copy,
+        .ravine_conf_path = ravine_conf_copy,
+        .local = l_state,
+        .remote = rem_state,
     };
 }
 
@@ -503,6 +678,119 @@ pub fn uninstallAll(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: 
     };
     try replaceKeeping(ssh_dir, config_name, out.written(), loaded.mode & 0o644);
     return true;
+}
+
+/// Splits a full SSH config path into its directory and file name.
+fn splitConfigPath(dir_buf: *sys.PathBuf, user_ssh_config: [:0]const u8) Error!struct { dir: [:0]const u8, name: []const u8 } {
+    const dir_slice = std.fs.path.dirname(user_ssh_config) orelse return error.BadPath;
+    const name = std.fs.path.basename(user_ssh_config);
+    if (!names.validFileName(name)) return error.BadPath;
+    const dir = sys.pathZ(dir_buf, "{s}", .{dir_slice}) catch return error.NameTooLong;
+    return .{ .dir = dir, .name = name };
+}
+
+/// Appends every non-wildcard, non-negated alias from `Host` lines in a managed Ravine SSH
+/// config file (`{data}/ssh/config` or `{data}/ssh/remote.conf`) to `out`. Slices point into
+/// `managed_text`, which must outlive `out`.
+fn collectManagedAliases(gpa: std.mem.Allocator, out: *std.ArrayList([]const u8), managed_text: []const u8) error{OutOfMemory}!void {
+    var lines = std.mem.splitScalar(u8, managed_text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var it: LineWords = .{ .rest = line };
+        const keyword = it.next() orelse continue;
+        if (!std.ascii.eqlIgnoreCase(keyword, "host")) continue;
+        while (it.next()) |item| {
+            if (item.len == 0 or item[0] == '!' or std.mem.eql(u8, item, "*")) continue;
+            try out.append(gpa, item);
+        }
+    }
+}
+
+/// Ensures `{data_dir}/ssh/ravine.conf` (plus `config` and `remote.conf`), installs ONE line
+/// `Include "<data_dir>/ssh/ravine.conf"` at the top of `user_ssh_config`, and removes any
+/// redundant legacy `config` / `remote.conf` include lines for the same `data_dir` in the same
+/// atomic rewrite. Refuses symlinks with `error.NotRegular`, and refuses with
+/// `error.AliasCollision` when a `Host` or `Match host` line in `user_ssh_config` collides with
+/// a managed computer alias in `{data_dir}/ssh/config` or `{data_dir}/ssh/remote.conf`. Returns
+/// whether the file changed.
+pub fn installRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data_dir: []const u8) Error!bool {
+    var dir_buf: sys.PathBuf = undefined;
+    const split = try splitConfigPath(&dir_buf, user_ssh_config);
+
+    const trimmed = std.mem.trimEnd(u8, data_dir, "/");
+    var ravine_path_buf: sys.PathBuf = undefined;
+    const ravine_path = sys.pathZ(&ravine_path_buf, "{s}/ssh/{s}", .{ trimmed, ravine_conf_name }) catch return error.NameTooLong;
+    var local_path_buf: sys.PathBuf = undefined;
+    const local_path = sys.pathZ(&local_path_buf, "{s}/ssh/{s}", .{ trimmed, local_conf_name }) catch return error.NameTooLong;
+    var remote_path_buf: sys.PathBuf = undefined;
+    const remote_path = sys.pathZ(&remote_path_buf, "{s}/ssh/{s}", .{ trimmed, remote_conf_name }) catch return error.NameTooLong;
+
+    var ravine_line_buf: [line_max]u8 = undefined;
+    const ravine_line = try lineOf(&ravine_line_buf, ravine_path);
+    var local_line_buf: [line_max]u8 = undefined;
+    const local_line = try lineOf(&local_line_buf, local_path);
+    var remote_line_buf: [line_max]u8 = undefined;
+    const remote_line = try lineOf(&remote_line_buf, remote_path);
+
+    try ensureRavineConf(gpa, data_dir);
+
+    sys.mkdirPrivate(split.dir) catch |err| switch (err) {
+        error.WriteFailed => return error.WriteFailed,
+    };
+    var lock = try Lock.take(split.dir);
+    defer lock.release();
+
+    const loaded = try readConfig(gpa, user_ssh_config, .rewrite);
+    defer if (loaded) |l| gpa.free(l.text);
+    const text: []const u8 = if (loaded) |l| l.text else "";
+
+    // Check managed computer aliases from `{data}/ssh/config` and `{data}/ssh/remote.conf`
+    // against `user_ssh_config` before rewriting, so installing the include never shadows a
+    // user's existing `Host` block.
+    const local_loaded = try readConfig(gpa, local_path, .look);
+    defer if (local_loaded) |l| gpa.free(l.text);
+    const remote_loaded = try readConfig(gpa, remote_path, .look);
+    defer if (remote_loaded) |l| gpa.free(l.text);
+    var managed_aliases: std.ArrayList([]const u8) = .empty;
+    defer managed_aliases.deinit(gpa);
+    if (local_loaded) |l| try collectManagedAliases(gpa, &managed_aliases, l.text);
+    if (remote_loaded) |l| try collectManagedAliases(gpa, &managed_aliases, l.text);
+    if (findCollision(text, managed_aliases.items) != null) return error.AliasCollision;
+
+    const legacy = [_][]const u8{ local_line, remote_line };
+    if (leads(text, &.{ravine_line}) and countExactLine(text, ravine_line) == 1 and !holdsAny(text, &legacy)) {
+        return false;
+    }
+
+    const all_managed = [_][]const u8{ ravine_line, local_line, remote_line };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    out.writer.print("{s}\n", .{ravine_line}) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    copyWithout(&out.writer, text, &all_managed) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    try replaceKeeping(split.dir, split.name, out.written(), if (loaded) |l| l.mode & 0o644 else 0o600);
+    return true;
+}
+
+/// Removes `Include "<data_dir>/ssh/ravine.conf"` and any legacy `config` / `remote.conf` include
+/// lines for `data_dir` from `user_ssh_config`. Refuses symlinks with `error.NotRegular`.
+pub fn uninstallRavine(gpa: std.mem.Allocator, user_ssh_config: [:0]const u8, data_dir: []const u8) Error!bool {
+    var dir_buf: sys.PathBuf = undefined;
+    const split = try splitConfigPath(&dir_buf, user_ssh_config);
+
+    const trimmed = std.mem.trimEnd(u8, data_dir, "/");
+    var ravine_path_buf: sys.PathBuf = undefined;
+    const ravine_path = sys.pathZ(&ravine_path_buf, "{s}/ssh/{s}", .{ trimmed, ravine_conf_name }) catch return error.NameTooLong;
+    var local_path_buf: sys.PathBuf = undefined;
+    const local_path = sys.pathZ(&local_path_buf, "{s}/ssh/{s}", .{ trimmed, local_conf_name }) catch return error.NameTooLong;
+    var remote_path_buf: sys.PathBuf = undefined;
+    const remote_path = sys.pathZ(&remote_path_buf, "{s}/ssh/{s}", .{ trimmed, remote_conf_name }) catch return error.NameTooLong;
+
+    return uninstallAll(gpa, split.dir, split.name, &.{ ravine_path, local_path, remote_path });
 }
 
 const testing = std.testing;
@@ -924,4 +1212,242 @@ test "two include lines are put first in their order, added to one already there
     try testing.expectError(error.BadPath, installAll(testing.allocator, dir, "config", &.{}, &.{}));
     try testing.expectError(error.BadPath, installAll(testing.allocator, dir, "config", &.{ inc, inc }, &.{}));
     try testing.expectError(error.BadPath, uninstallAll(testing.allocator, dir, "config", &@as([includes_max + 1][]const u8, @splat(inc))));
+}
+
+test "ensureRavineConf creates config, remote.conf and ravine.conf without clobbering existing entries" {
+    var td = try testdir.make();
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/Application Support/Ravine", .{td.path()});
+    var parent_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&parent_buf, "{s}/Application Support", .{td.path()}));
+
+    try ensureRavineConf(testing.allocator, data);
+
+    var local_buf: sys.PathBuf = undefined;
+    const local_path = try sys.pathZ(&local_buf, "{s}/ssh/config", .{data});
+    var remote_buf: sys.PathBuf = undefined;
+    const remote_path = try sys.pathZ(&remote_buf, "{s}/ssh/remote.conf", .{data});
+    var ravine_buf: sys.PathBuf = undefined;
+    const ravine_path = try sys.pathZ(&ravine_buf, "{s}/ssh/ravine.conf", .{data});
+
+    const local_text = try readAll(local_path);
+    defer testing.allocator.free(local_text);
+    try testing.expectEqualStrings(managed_header, local_text);
+    const remote_text = try readAll(remote_path);
+    defer testing.allocator.free(remote_text);
+    try testing.expectEqualStrings(managed_header, remote_text);
+
+    const ravine_text = try readAll(ravine_path);
+    defer testing.allocator.free(ravine_text);
+    const want_ravine = try std.fmt.allocPrint(
+        testing.allocator,
+        ravine_conf_header ++ "Include \"{s}\"\nInclude \"{s}\"\n",
+        .{ local_path, remote_path },
+    );
+    defer testing.allocator.free(want_ravine);
+    try testing.expectEqualStrings(want_ravine, ravine_text);
+
+    // Existing local and remote entries are preserved across subsequent ensureRavineConf calls.
+    try writeFile(local_path, "Host main\n  User ravine\n", 0o600);
+    try writeFile(remote_path, "Host api.devbox\n  User ravine\n", 0o600);
+    try ensureRavineConf(testing.allocator, data);
+    const local_after = try readAll(local_path);
+    defer testing.allocator.free(local_after);
+    try testing.expectEqualStrings("Host main\n  User ravine\n", local_after);
+    const remote_after = try readAll(remote_path);
+    defer testing.allocator.free(remote_after);
+    try testing.expectEqualStrings("Host api.devbox\n  User ravine\n", remote_after);
+
+    // Hostile data_dir is refused before creating anything.
+    try testing.expectError(error.BadPath, ensureRavineConf(testing.allocator, "relative/data"));
+}
+
+test "installRavine installs one ravine.conf line, migrates legacy two-line configs, and uninstallRavine removes all" {
+    var td = try testdir.make();
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/data", .{td.path()});
+    var ssh_dir_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_dir_buf, "{s}/.ssh", .{td.path()});
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{ssh_dir});
+
+    // Absent before install.
+    {
+        var st = try ravineState(testing.allocator, cfg, data);
+        defer st.deinit(testing.allocator);
+        try testing.expectEqual(State.absent, st.state);
+        try testing.expectEqual(State.absent, st.local);
+        try testing.expectEqual(State.absent, st.remote);
+        try testing.expect(!st.is_symlink);
+    }
+
+    // Fresh install adds ONE include line and creates ravine.conf.
+    try testing.expect(try installRavine(testing.allocator, cfg, data));
+    try testing.expect(!try installRavine(testing.allocator, cfg, data));
+    {
+        var st = try ravineState(testing.allocator, cfg, data);
+        defer st.deinit(testing.allocator);
+        try testing.expectEqual(State.first, st.state);
+        try testing.expectEqual(State.first, st.local);
+        try testing.expectEqual(State.first, st.remote);
+        try testing.expect(!st.is_symlink);
+        const got = try readAll(cfg);
+        defer testing.allocator.free(got);
+        const want = try std.fmt.allocPrint(testing.allocator, "{s}\n", .{st.include_line});
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, got);
+    }
+
+    // Legacy two-line install still reports `.first` in ravineState for backward compatibility,
+    // and installRavine atomically replaces both legacy lines with the single ravine.conf line.
+    const legacy_text = try std.fmt.allocPrint(
+        testing.allocator,
+        "Include \"{s}/ssh/config\"\nInclude \"{s}/ssh/remote.conf\"\nHost prod\n  User deploy\n",
+        .{ data, data },
+    );
+    defer testing.allocator.free(legacy_text);
+    try writeFile(cfg, legacy_text, 0o600);
+    {
+        var st = try ravineState(testing.allocator, cfg, data);
+        defer st.deinit(testing.allocator);
+        try testing.expectEqual(State.first, st.state);
+        try testing.expectEqual(State.first, st.local);
+        try testing.expectEqual(State.first, st.remote);
+    }
+    try testing.expect(try installRavine(testing.allocator, cfg, data));
+    {
+        const got = try readAll(cfg);
+        defer testing.allocator.free(got);
+        const want = try std.fmt.allocPrint(
+            testing.allocator,
+            "Include \"{s}/ssh/ravine.conf\"\nHost prod\n  User deploy\n",
+            .{data},
+        );
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, got);
+    }
+
+    // uninstallRavine removes ravine.conf and any legacy lines, keeping user lines intact.
+    try testing.expect(try uninstallRavine(testing.allocator, cfg, data));
+    {
+        const got = try readAll(cfg);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("Host prod\n  User deploy\n", got);
+    }
+    try testing.expect(!try uninstallRavine(testing.allocator, cfg, data));
+
+    // Legacy two-line config is also cleaned up completely by uninstallRavine.
+    try writeFile(cfg, legacy_text, 0o600);
+    try testing.expect(try uninstallRavine(testing.allocator, cfg, data));
+    {
+        const got = try readAll(cfg);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("Host prod\n  User deploy\n", got);
+    }
+}
+
+test "ravineState detects symlinked ~/.ssh/config and installRavine refuses rewrite without touching target" {
+    var td = try testdir.make();
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/data", .{td.path()});
+    var ssh_dir_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(ssh_dir);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{ssh_dir});
+    var target_buf: sys.PathBuf = undefined;
+    const target = try sys.pathZ(&target_buf, "{s}/dotfiles-ssh-config", .{td.path()});
+
+    try writeFile(target, "Host prod\n  User ops\n", 0o600);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(target.ptr, cfg.ptr));
+
+    {
+        var st = try ravineState(testing.allocator, cfg, data);
+        defer st.deinit(testing.allocator);
+        try testing.expect(st.is_symlink);
+        try testing.expectEqual(State.absent, st.state);
+        try testing.expect(std.mem.startsWith(u8, st.include_line, "Include \""));
+        try testing.expect(std.mem.endsWith(u8, st.ravine_conf_path, "/ssh/ravine.conf"));
+    }
+
+    // Refuses to rewrite symlink, leaves symlink and target completely untouched.
+    try testing.expectError(error.NotRegular, installRavine(testing.allocator, cfg, data));
+    try testing.expectError(error.NotRegular, uninstallRavine(testing.allocator, cfg, data));
+    try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(cfg)).kind);
+    {
+        const got = try readAll(target);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("Host prod\n  User ops\n", got);
+    }
+
+    // Once user pastes the single include line into their dotfiles target, ravineState sees `.first` with `is_symlink = true`.
+    {
+        var st = try ravineState(testing.allocator, cfg, data);
+        defer st.deinit(testing.allocator);
+        const updated = try std.fmt.allocPrint(testing.allocator, "{s}\nHost prod\n  User ops\n", .{st.include_line});
+        defer testing.allocator.free(updated);
+        try writeFile(target, updated, 0o600);
+    }
+    {
+        var st = try ravineState(testing.allocator, cfg, data);
+        defer st.deinit(testing.allocator);
+        try testing.expect(st.is_symlink);
+        try testing.expectEqual(State.first, st.state);
+        try testing.expectEqual(State.first, st.local);
+        try testing.expectEqual(State.first, st.remote);
+    }
+}
+
+test "installRavine refuses with AliasCollision when user config collides with managed local or remote computer alias" {
+    var td = try testdir.make();
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/data", .{td.path()});
+    var ssh_dir_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_dir_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(ssh_dir);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{ssh_dir});
+
+    try ensureRavineConf(testing.allocator, data);
+    var local_buf: sys.PathBuf = undefined;
+    const local_path = try sys.pathZ(&local_buf, "{s}/ssh/{s}", .{ data, local_conf_name });
+    var remote_buf: sys.PathBuf = undefined;
+    const remote_path = try sys.pathZ(&remote_buf, "{s}/ssh/{s}", .{ data, remote_conf_name });
+
+    // 1. Collision against local computer alias in `{data}/ssh/config`.
+    try writeFile(local_path, managed_header ++ "\nHost main\n  User ravine\n", 0o600);
+    const user_local_conflict = "Host main\n  HostName 10.0.0.10\n";
+    try writeFile(cfg, user_local_conflict, 0o600);
+    try testing.expectError(error.AliasCollision, installRavine(testing.allocator, cfg, data));
+    {
+        const after = try readAll(cfg);
+        defer testing.allocator.free(after);
+        try testing.expectEqualStrings(user_local_conflict, after);
+    }
+
+    // 2. Collision against remote computer alias in `{data}/ssh/remote.conf`.
+    try writeFile(local_path, managed_header, 0o600);
+    try writeFile(remote_path, managed_header ++ "\nHost api.devbox\n  User ravine\n", 0o600);
+    const user_remote_conflict = "Host api.devbox\n  HostName 10.0.0.20\n";
+    try writeFile(cfg, user_remote_conflict, 0o600);
+    try testing.expectError(error.AliasCollision, installRavine(testing.allocator, cfg, data));
+    {
+        const after = try readAll(cfg);
+        defer testing.allocator.free(after);
+        try testing.expectEqualStrings(user_remote_conflict, after);
+    }
+
+    // 3. Contrast: non-colliding user Host block succeeds and preserves user config.
+    const user_ok = "Host prod\n  HostName 10.0.0.30\n";
+    try writeFile(cfg, user_ok, 0o600);
+    try testing.expect(try installRavine(testing.allocator, cfg, data));
+    {
+        const after = try readAll(cfg);
+        defer testing.allocator.free(after);
+        try testing.expect(std.mem.endsWith(u8, after, user_ok));
+    }
 }

@@ -184,6 +184,9 @@ const Conn = struct {
     /// The nonce the connection's `welcome` gave, and the peer's audit token read before it was
     /// sent: every later message echoes the one and comes from the other.
     challenge: ?io.peer_auth.Challenge = null,
+    /// The protocol version negotiated during `hello`; used to frame all replies/events on this
+    /// connection and validated against every subsequent incoming frame.
+    negotiated_version: u16 = api.version,
 
     fn live(c: *const Conn) bool {
         return c.fd >= 0;
@@ -234,6 +237,171 @@ pub const Engine = struct {
     /// Why the store was not read at start, when it was not: the engine runs with the
     /// extensions it ships alone, and refuses imports and removals.
     store_refused: ?[]const u8 = null,
+    /// Tracks `.preview` port IDs (active and recently closed while in the ring) so protocol v8
+    /// followers never receive `.port_state` / `.port_closed` for a `.preview` port omitted from
+    /// v8 snapshots.
+    preview_ports: PreviewTracker = .{},
+
+    const PreviewTracker = struct {
+        const closed_cap = core.limits.ports * 2;
+
+        const Closed = struct {
+            port: api.PortId = @fromBackingInt(0),
+            seq: u64 = 0,
+        };
+
+        initialized: bool = false,
+        active: [core.limits.ports]api.PortId = @splat(@fromBackingInt(0)),
+        active_len: usize = 0,
+        closed: [closed_cap]Closed = @splat(.{}),
+        closed_len: usize = 0,
+        evicted_seq: u64 = 0,
+        synced_seq: u64 = 0,
+
+        fn isPreview(kind: api.PortKind) bool {
+            return switch (kind) {
+                .preview => true,
+                .forward, .oneshot_callback => false,
+            };
+        }
+
+        fn portExists(st: *const core.State, port: api.PortId) bool {
+            for (st.ports.constSlice()) |*p| {
+                if (p.id == port) return true;
+            }
+            return false;
+        }
+
+        fn isPreviewInState(st: *const core.State, port: api.PortId) bool {
+            for (st.ports.constSlice()) |*p| {
+                if (p.id == port) return isPreview(p.kind);
+            }
+            return false;
+        }
+
+        fn addActive(self: *PreviewTracker, port: api.PortId) void {
+            for (self.active[0..self.active_len]) |p| {
+                if (p == port) return;
+            }
+            if (self.active_len < self.active.len) {
+                self.active[self.active_len] = port;
+                self.active_len += 1;
+            }
+        }
+
+        fn removeActive(self: *PreviewTracker, port: api.PortId) bool {
+            for (self.active[0..self.active_len], 0..) |p, i| {
+                if (p == port) {
+                    self.active_len -= 1;
+                    self.active[i] = self.active[self.active_len];
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        fn pruneClosed(self: *PreviewTracker, oldest: u64) void {
+            var i: usize = 0;
+            while (i < self.closed_len) {
+                if (self.closed[i].seq < oldest) {
+                    self.closed_len -= 1;
+                    self.closed[i] = self.closed[self.closed_len];
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        fn addClosed(self: *PreviewTracker, port: api.PortId, seq: u64, oldest: u64) void {
+            for (self.closed[0..self.closed_len]) |*entry| {
+                if (entry.port == port) {
+                    entry.seq = @max(entry.seq, seq);
+                    return;
+                }
+            }
+            if (self.closed_len == self.closed.len) self.pruneClosed(oldest);
+            if (self.closed_len == self.closed.len) {
+                var drop: usize = 0;
+                for (self.closed[1..self.closed_len], 1..) |entry, i| {
+                    if (entry.seq < self.closed[drop].seq) drop = i;
+                }
+                self.evicted_seq = @max(self.evicted_seq, self.closed[drop].seq);
+                self.closed[drop] = .{ .port = port, .seq = seq };
+                return;
+            }
+            self.closed[self.closed_len] = .{ .port = port, .seq = seq };
+            self.closed_len += 1;
+        }
+
+        fn syncFromState(self: *PreviewTracker, st: *const core.State) void {
+            self.active_len = 0;
+            self.closed_len = 0;
+            self.evicted_seq = 0;
+            if (st.ring.last > 0) {
+                const oldest = st.ring.oldest();
+                var seq = oldest;
+                while (seq <= st.ring.last) : (seq += 1) {
+                    const rec = st.ring.get(seq) orelse continue;
+                    switch (rec.event) {
+                        .port_opening => |*p| if (isPreview(p.kind)) self.addActive(p.id),
+                        .port_closed => |e| {
+                            if (self.removeActive(e.port)) {
+                                self.addClosed(e.port, seq, oldest);
+                            } else if (!portExists(st, e.port)) {
+                                self.evicted_seq = @max(self.evicted_seq, seq);
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            }
+            for (st.ports.constSlice()) |*p| {
+                if (isPreview(p.kind)) self.addActive(p.id);
+            }
+            self.synced_seq = st.ring.last;
+            self.initialized = true;
+        }
+
+        fn sync(self: *PreviewTracker, st: *const core.State) void {
+            if (!self.initialized or st.ring.last < self.synced_seq) {
+                self.syncFromState(st);
+                return;
+            }
+            if (st.ring.last == self.synced_seq) {
+                for (st.ports.constSlice()) |*p| {
+                    if (isPreview(p.kind)) self.addActive(p.id);
+                }
+                return;
+            }
+            const oldest = st.ring.oldest();
+            if (self.synced_seq + 1 < oldest) {
+                self.syncFromState(st);
+                return;
+            }
+            var seq = self.synced_seq + 1;
+            while (seq <= st.ring.last) : (seq += 1) {
+                const rec = st.ring.get(seq) orelse continue;
+                switch (rec.event) {
+                    .port_opening => |*p| if (isPreview(p.kind)) self.addActive(p.id),
+                    .port_closed => |e| if (self.removeActive(e.port)) self.addClosed(e.port, seq, oldest),
+                    else => {},
+                }
+            }
+            self.pruneClosed(oldest);
+            self.synced_seq = st.ring.last;
+        }
+
+        fn hidesPort(self: *const PreviewTracker, st: *const core.State, port: api.PortId, seq: u64) bool {
+            if (isPreviewInState(st, port)) return true;
+            for (self.active[0..self.active_len]) |p| {
+                if (p == port) return true;
+            }
+            for (self.closed[0..self.closed_len]) |entry| {
+                if (entry.port == port) return true;
+            }
+            return seq <= self.evicted_seq;
+        }
+    };
 
     /// Opens the data directory, loads and replays the state, and listens on the socket.
     pub fn start(gpa: std.mem.Allocator, opts: Options) StartError!*Engine {
@@ -262,6 +430,8 @@ pub const Engine = struct {
         self.now_ns = 0;
         self.accept_paused_until = null;
         self.indexes = .empty;
+        self.preview_ports = .{};
+        self.preview_ports.sync(self.rt.store.state);
         try self.loadExtensions();
         errdefer self.closeExtensions();
 
@@ -718,7 +888,7 @@ pub const Engine = struct {
     }
 
     fn send(self: *Engine, c: *Conn, comptime kind: api.Kind, session: u64, number: u64, value: *const api.Body(kind)) void {
-        self.queue(c, socket.encodeMessage(self.out_buf, kind, session, number, &socket.no_nonce, value));
+        self.queue(c, socket.encodeMessageVersioned(self.out_buf, c.negotiated_version, kind, session, number, &socket.no_nonce, value));
     }
 
     /// Tells the peer why it is being closed, and closes it.
@@ -811,6 +981,7 @@ pub const Engine = struct {
             self.stats.add(.refused_peers, 1);
             return self.closeWith(c, .unauthenticated);
         }
+        if (msg.header.version != c.negotiated_version) return self.closeWith(c, .version_unsupported);
         switch (msg.header.kind) {
             .register, .request => try self.call(c, &msg),
             .read => self.read(c, &msg),
@@ -862,7 +1033,8 @@ pub const Engine = struct {
         socket.decodeBody(.hello, msg, &h) catch |err| switch (err) {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.closeWith(c, .invalid_input),
         };
-        if (std.mem.indexOfScalar(u16, h.versions.constSlice(), api.version) == null) return self.closeWith(c, .version_unsupported);
+        const chosen = api.negotiateVersion(h.versions.constSlice()) orelse return self.closeWith(c, .version_unsupported);
+        c.negotiated_version = chosen;
         // The peer's token is read before the nonce is sent; a peer the kernel gives no token
         // of is not welcomed.
         const token = self.opts.peer_auth.token(c.fd) orelse {
@@ -874,7 +1046,7 @@ pub const Engine = struct {
             error.EntropyFailed => return self.closeWith(c, .engine_unreachable),
         };
         const w: api.Welcome = .{
-            .version = api.version,
+            .version = chosen,
             .history = self.rt.store.state.history,
             .last_event = self.rt.store.state.lastEvent(),
             .nonce = if (c.challenge) |ch| ch.nonce else return,
@@ -1331,8 +1503,34 @@ pub const Engine = struct {
             .request => true,
             .register, .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => false,
         };
+        if (is_request and c.negotiated_version == 8 and requestIsV9Only(msg.body)) {
+            return self.callRefused(c, msg, .version_unsupported);
+        }
         if (is_request and try self.extensionCall(c, msg)) return;
         try self.rt.call(self.opts.origin, msg.header, msg.body, CallSink{ .engine = self, .c = c, .msg = msg });
+    }
+
+    /// Whether a raw encoded `api.Request` body names a v9-only mutation (`ports.grant`,
+    /// `ports.revoke`, or `ports.open` with `.preview`).
+    fn requestIsV9Only(body: []const u8) bool {
+        // `api.Request` is `history: u128` (16 bytes), `group: u8` (byte 16), `action: u8` (byte 17).
+        if (body.len < 18) return false;
+        const group = std.enums.fromInt(api.Group, body[16]) orelse return false;
+        switch (group) {
+            .ports => {},
+            .engine, .computers, .network, .secrets, .checkpoints, .links, .record, .receipts, .extensions, .panels => return false,
+        }
+        const action = std.enums.fromInt(std.meta.Tag(api.PortsMutation), body[17]) orelse return false;
+        return switch (action) {
+            .grant, .revoke => true,
+            .close => false,
+            .open => blk: {
+                // `PortOpen`: `computer: u64` (8), `guest_port: u16` (2), `kind: u8` (byte 28).
+                if (body.len <= 28) break :blk false;
+                const kind = std.enums.fromInt(api.PortKind, body[28]) orelse break :blk false;
+                break :blk !api.portKindIsV8(kind);
+            },
+        };
     }
 
     /// What leaves the engine for a call: its answer to the connection it came on, then its
@@ -1386,6 +1584,7 @@ pub const Engine = struct {
     fn publish(self: *Engine, outputs: *const core.Outputs) void {
         // Only the computers the engine holds keep a place for their helpers' exits.
         self.tellSinkLive();
+        self.preview_ports.sync(self.rt.store.state);
         for (&self.conns) |*c| {
             if (c.live() and c.follow != null) self.pushEvents(c);
         }
@@ -1482,9 +1681,21 @@ pub const Engine = struct {
         self.closeConn(victim.?);
     }
 
+    /// Whether event record `rec` is valid to stream directly to a protocol v8 follower: `eventIsV8`
+    /// plus excluding `.port_state` and `.port_closed` for `.preview` ports omitted from v8 snapshots.
+    fn eventIsV8ForState(self: *const Engine, st: *const core.State, rec: *const api.EventRecord) bool {
+        if (!api.eventIsV8(&rec.event)) return false;
+        return switch (rec.event) {
+            .port_state => |e| !self.preview_ports.hidesPort(st, e.port, @backingInt(rec.seq)),
+            .port_closed => |e| !self.preview_ports.hidesPort(st, e.port, @backingInt(rec.seq)),
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .operation_started, .operation_finished, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => true,
+        };
+    }
+
     /// Sends a follower every flushed event after its number, or `resync`.
     fn pushEvents(self: *Engine, c: *Conn) void {
         const st = self.rt.store.state;
+        self.preview_ports.sync(st);
         while (c.follow) |*f| {
             switch (core.events.read(.none, &st.ring, st.history, f.history, @fromBackingInt(f.after), self.batch)) {
                 .resync => {
@@ -1497,6 +1708,21 @@ pub const Engine = struct {
                 .events => {
                     const records = self.batch.constSlice();
                     if (records.len == 0) return;
+                    if (c.negotiated_version < api.version) {
+                        for (records) |*r| {
+                            if (!self.eventIsV8ForState(st, r)) {
+                                // A v9-only event (including .port_state / .port_closed of a
+                                // .preview port omitted from v8 snapshots) cannot be encoded for a
+                                // v8 follower without a seq gap or UnknownRow; resync so the
+                                // follower fetches a fresh v8 snapshot at the current seq and
+                                // continues live.
+                                const body: api.Resync = .{ .history = st.history, .last_event = st.lastEvent() };
+                                c.follow = null;
+                                self.send(c, .resync, 0, 0, &body);
+                                return;
+                            }
+                        }
+                    }
                     var at: usize = 0;
                     while (at < records.len) {
                         const n = @min(records.len - at, api.events_per_message_max);
@@ -1505,7 +1731,14 @@ pub const Engine = struct {
                             // `n` is at most the message's capacity.
                             error.Full => break,
                         };
-                        self.send(c, .events, 0, 0, &msg);
+                        if (c.negotiated_version == 8) {
+                            const body = api.encodeEventsV8(&msg, self.out_buf[api.header_size..]) catch |err| switch (err) {
+                                error.NoSpace => return self.closeConn(c),
+                            };
+                            self.queue(c, socket.encodeRawVersioned(self.out_buf, c.negotiated_version, .events, 0, 0, &socket.no_nonce, body.len));
+                        } else {
+                            self.send(c, .events, 0, 0, &msg);
+                        }
                         if (!c.live()) return;
                         at += n;
                     }
@@ -1545,14 +1778,17 @@ pub const Engine = struct {
         // A read of another history would page through rows that are not this history's.
         if (self.read_request.history != self.rt.store.state.history) return self.readRefused(c, msg, .session_evicted);
         const call_value = &self.read_request.call;
-        const how = self.answer(call_value) catch |err| switch (err) {
+        const how = self.answerFor(call_value, c.negotiated_version) catch |err| switch (err) {
             error.OutOfMemory => return self.closeOutOfMemory(c),
         };
         switch (how) {
             .reply => self.sendReply(c, msg),
             .snapshot => {
                 self.projection.fill(self.rt.store.state);
-                const bytes = self.encodedAlloc(core.projection.Projection, self.projection) catch |err| switch (err) {
+                const bytes = (if (c.negotiated_version == 8)
+                    self.encodedProjectionV8(self.projection)
+                else
+                    self.encodedAlloc(core.projection.Projection, self.projection)) catch |err| switch (err) {
                     error.OutOfMemory => return self.closeOutOfMemory(c),
                 };
                 defer self.gpa.free(bytes);
@@ -1582,6 +1818,13 @@ pub const Engine = struct {
     }
 
     fn sendReply(self: *Engine, c: *Conn, msg: *const socket.Message) void {
+        if (c.negotiated_version == 8) {
+            const body = api.encodeReplyBodyV8(self.reply, self.out_buf[api.header_size..]) catch |err| switch (err) {
+                error.NoSpace => return self.closeConn(c),
+            };
+            self.queue(c, socket.encodeRawVersioned(self.out_buf, c.negotiated_version, .reply, msg.header.session, msg.header.number, &socket.no_nonce, body.len));
+            return;
+        }
         self.send(c, .reply, msg.header.session, msg.header.number, self.reply);
     }
 
@@ -1600,6 +1843,15 @@ pub const Engine = struct {
         defer self.gpa.free(buf);
         const bytes = api.encodeToBuffer(T, value, buf) catch |err| switch (err) {
             // The buffer holds the largest encoding of `T`.
+            error.NoSpace => return error.OutOfMemory,
+        };
+        return self.gpa.dupe(u8, bytes);
+    }
+
+    fn encodedProjectionV8(self: *Engine, value: *const core.projection.Projection) error{OutOfMemory}![]u8 {
+        const buf = try self.gpa.alloc(u8, comptime api.maxEncodedSize(core.projection.Projection));
+        defer self.gpa.free(buf);
+        const bytes = core.codec.encodeProjectionV8(value, buf) catch |err| switch (err) {
             error.NoSpace => return error.OutOfMemory,
         };
         return self.gpa.dupe(u8, bytes);
@@ -1668,6 +1920,10 @@ pub const Engine = struct {
     }
 
     fn answer(self: *Engine, call_value: *const api.ReadCall) error{OutOfMemory}!Answered {
+        return self.answerFor(call_value, api.version);
+    }
+
+    fn answerFor(self: *Engine, call_value: *const api.ReadCall, negotiated_version: u16) error{OutOfMemory}!Answered {
         const st = self.rt.store.state;
         switch (call_value.*) {
             .engine => |e| switch (e) {
@@ -1676,7 +1932,7 @@ pub const Engine = struct {
                     const acked: core.ids.EventSeq = @fromBackingInt(recording.Recording.lastEngineEvent(&self.rt.recording.engine_scope));
                     const rec_state: api.RecorderState = if (@backingInt(acked) < @backingInt(last_event)) .behind else .running;
                     self.reply.* = .{ .read = .{ .engine_status = .{
-                        .version = api.version,
+                        .version = negotiated_version,
                         .history = st.history,
                         .event_seq = last_event,
                         .recorder_acked_seq = acked,
@@ -4210,6 +4466,7 @@ fn openForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !HostCa
     e.now_ns = 0;
     e.accept_paused_until = null;
     e.indexes = .empty;
+    e.preview_ports = .{};
     e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = ops };
     e.reply = try setup_gpa.create(api.ReplyBody);
     errdefer setup_gpa.destroy(e.reply);
@@ -6200,4 +6457,167 @@ test "a store whose directory does not sync: an import it keeps is answered impo
     e.registry.store.?.sync_dir = failingDirSync;
     try e.letGo("acme");
     try std.testing.expect(e.registry.find("acme") == null);
+}
+
+test "hello negotiates highest shared version in Hello.versions, enforces negotiated version on later frames, and refuses non-overlapping versions" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    e.stats = .{};
+    e.stop_requested = .init(false);
+    e.conns = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    e.read_request = try gpa.create(api.Read);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.out_buf);
+        gpa.destroy(e.read_request);
+        gpa.destroy(e.reply);
+    }
+    const peer_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(peer_buf);
+
+    // Case 1: client offers [7, 8] with header version 8 -> negotiates 8 and replies with Welcome v8.
+    {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer sys.close(fds[1]);
+        const in_buf = try gpa.create(socket.FrameBuf);
+        var c: Conn = .{ .fd = fds[0], .in = in_buf };
+        defer e.closeConn(&c);
+        try socket.setNonBlocking(c.fd);
+
+        var h: api.Hello = .{ .versions = .{}, .role = .command };
+        try h.versions.append(7);
+        try h.versions.append(8);
+        try socket.sendMessageVersioned(fds[1], peer_buf, 8, .hello, 0, 0, &socket.no_nonce, &h);
+        try e.onReadable(&c);
+        try std.testing.expect(c.live());
+        try std.testing.expect(c.ready);
+        try std.testing.expectEqual(@as(u16, 8), c.negotiated_version);
+
+        var count: u64 = 0;
+        const got = socket.readFrame(fds[1], peer_buf, &count);
+        try std.testing.expectEqual(@as(u16, 8), got.message.header.version);
+        var w: api.Welcome = undefined;
+        try socket.decodeBody(.welcome, &got.message, &w);
+        try std.testing.expectEqual(@as(u16, 8), w.version);
+
+        // A post-handshake frame sent with mismatched version 9 is refused with version_unsupported and closed.
+        const rcall: api.ReadCall = .{ .engine = .status };
+        const rbody = try api.encodeRead(w.history, &rcall, peer_buf[api.header_size..]);
+        try socket.sendRawVersioned(fds[1], peer_buf, 9, .read, 0, 0, &w.nonce, rbody.len);
+        try e.onReadable(&c);
+        try std.testing.expect(!c.live());
+        const err_got = socket.readFrame(fds[1], peer_buf, &count);
+        var em: api.ErrorMsg = undefined;
+        try socket.decodeBody(.error_msg, &err_got.message, &em);
+        try std.testing.expectEqual(api.ErrorCode.version_unsupported, em.code);
+    }
+
+    // Case 2: client offers [8, 9] with header version 9 -> negotiates 9.
+    {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer sys.close(fds[1]);
+        const in_buf = try gpa.create(socket.FrameBuf);
+        var c: Conn = .{ .fd = fds[0], .in = in_buf };
+        defer e.closeConn(&c);
+        try socket.setNonBlocking(c.fd);
+
+        var h: api.Hello = .{ .versions = .{}, .role = .command };
+        try h.versions.append(8);
+        try h.versions.append(9);
+        try socket.sendMessageVersioned(fds[1], peer_buf, 9, .hello, 0, 0, &socket.no_nonce, &h);
+        try e.onReadable(&c);
+        try std.testing.expectEqual(@as(u16, 9), c.negotiated_version);
+        var count: u64 = 0;
+        const got = socket.readFrame(fds[1], peer_buf, &count);
+        var w: api.Welcome = undefined;
+        try socket.decodeBody(.welcome, &got.message, &w);
+        try std.testing.expectEqual(@as(u16, 9), w.version);
+    }
+
+    // Case 3: non-overlapping [7] or [10] fails closed with ErrorMsg.version_unsupported.
+    for ([_]u16{ 7, 10 }) |bad_ver| {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer sys.close(fds[1]);
+        const in_buf = try gpa.create(socket.FrameBuf);
+        var c: Conn = .{ .fd = fds[0], .in = in_buf };
+        defer e.closeConn(&c);
+        try socket.setNonBlocking(c.fd);
+
+        var h: api.Hello = .{ .versions = .{}, .role = .command };
+        try h.versions.append(bad_ver);
+        try socket.sendMessageVersioned(fds[1], peer_buf, bad_ver, .hello, 0, 0, &socket.no_nonce, &h);
+        try e.onReadable(&c);
+        try std.testing.expect(!c.live());
+        var count: u64 = 0;
+        const got = socket.readFrame(fds[1], peer_buf, &count);
+        var em: api.ErrorMsg = undefined;
+        try socket.decodeBody(.error_msg, &got.message, &em);
+        try std.testing.expectEqual(api.ErrorCode.version_unsupported, em.code);
+    }
+}
+
+test "hello frames post-negotiation error_msg with chosen protocol version for v8 clients" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    e.stats = .{};
+    e.stop_requested = .init(false);
+    e.conns = @splat(.{});
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    e.read_request = try gpa.create(api.Read);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.out_buf);
+        gpa.destroy(e.read_request);
+        gpa.destroy(e.reply);
+    }
+    const peer_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(peer_buf);
+
+    // Force Challenge.begin to fail with EntropyFailed after version negotiation succeeds.
+    const failRandom = struct {
+        fn f(_: *anyopaque, _: []u8) sys.EntropyError!void {
+            return error.EntropyFailed;
+        }
+    }.f;
+    var fail_vt = ops.vtable.*;
+    fail_vt.randomBytes = failRandom;
+    const fail_ops: sys.Sys = .{ .ctx = ops.ctx, .vtable = &fail_vt };
+    e.ops = &fail_ops;
+
+    var fds: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer sys.close(fds[1]);
+    const in_buf = try gpa.create(socket.FrameBuf);
+    var c: Conn = .{ .fd = fds[0], .in = in_buf };
+    defer e.closeConn(&c);
+    try socket.setNonBlocking(c.fd);
+
+    var h: api.Hello = .{ .versions = .{}, .role = .command };
+    try h.versions.append(7);
+    try h.versions.append(8);
+    try socket.sendMessageVersioned(fds[1], peer_buf, 8, .hello, 0, 0, &socket.no_nonce, &h);
+    try e.onReadable(&c);
+    try std.testing.expect(!c.live());
+    var count: u64 = 0;
+    const got = socket.readFrame(fds[1], peer_buf, &count);
+    try std.testing.expectEqual(@as(u16, 8), got.message.header.version);
+    var em: api.ErrorMsg = undefined;
+    try socket.decodeBody(.error_msg, &got.message, &em);
+    try std.testing.expectEqual(api.ErrorCode.engine_unreachable, em.code);
 }
