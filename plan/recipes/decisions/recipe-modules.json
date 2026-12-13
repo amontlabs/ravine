@@ -4,22 +4,12 @@
   "replaces": [
     "recipe-pieces"
   ],
-  "sets": [
-    {
-      "in": "words",
-      "word": "module",
-      "means": "A text that adds one thing to a computer, such as an agent program or computer use. A recipe includes modules, and a module makes no computer by itself.",
-      "not": [
-        "piece",
-        "preset"
-      ]
-    }
-  ],
-  "removes": [
-    "piece"
+  "adds": [
+    "module"
   ],
   "suggest": {
     "verdict": "take",
     "why": "Module is the standard term for a composable configuration block, without colliding with preset or the vague word piece."
-  }
+  },
+  "verdict": "take"
 }
