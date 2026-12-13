@@ -74,5 +74,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Replaces manual binary copying and hand-editing engine/scripts/ravine-engine.service with a read-only check, verified push from the signed Mac app, and instant second-Mac onboarding via the server CA."
-  }
+  },
+  "verdict": "take"
 }
