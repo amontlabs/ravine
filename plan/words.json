@@ -233,8 +233,7 @@
     "word": "module",
     "means": "A text that adds one thing to a computer, such as an agent program or computer use. A recipe includes modules, and a module makes no computer by itself.",
     "not": [
-      "piece",
-      "preset"
+      "piece"
     ]
   },
   {
@@ -251,9 +250,6 @@
   },
   {
     "word": "package",
-    "means": "One program a recipe adds to a computer, at a version.",
-    "not": [
-      "tool"
-    ]
+    "means": "One program a recipe adds to a computer, at a version."
   }
 ]
