@@ -1407,9 +1407,14 @@ private struct SpineSshDetailsPopover: View {
                 kvRow("config", configText)
                 kvRow("command", cmd)
             }
+
+            if let fleet, !fleet.localSshInclude.isEnabled {
+                Hairline()
+                SshEnableSection(fleet: fleet)
+            }
         }
         .padding(12)
-        .frame(minWidth: 300, alignment: .leading)
+        .frame(minWidth: 320, maxWidth: 380, alignment: .leading)
         .background(palette.e3)
         .environment(\.colorScheme, palette.isDark ? .dark : .light)
         .task(id: computer.id) {

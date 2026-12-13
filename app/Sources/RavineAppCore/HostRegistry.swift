@@ -126,12 +126,12 @@ public enum HostRegistryError: Error, Equatable, Sendable, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidName: "A host name is lowercase letters, digits and -, starting with a letter."
+        case .invalidName: "A server name is lowercase letters, digits and -, starting with a letter."
         case .reservedName(let n): "\(n) names this Mac."
         case .invalidSSHTarget: "Not an SSH destination."
         case .invalidRemoteDataDir: "Not an absolute path."
         case .duplicate(let n): "\(n) is already added."
-        case .unknown(let n): "No host \(n)."
+        case .unknown(let n): "No server \(n)."
         case .unreadable(let why): "hosts.json is unreadable: \(why)"
         case .writeFailed(let why): "hosts.json was not written: \(why)"
         }
@@ -165,6 +165,24 @@ public struct HostRegistry: Sendable {
     }
 
     public static let reservedNames: Set<String> = ["local", "localhost"]
+
+    /// Infers a server name from an SSH destination (`me@devbox.tail.ts.net` -> `devbox`).
+    public static func inferName(from target: String) -> String {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostPart = trimmed.split(separator: "@", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+        let firstPart = hostPart.split(separator: ".", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        let lower = firstPart.lowercased()
+        let mapped = String(lower.unicodeScalars.map { scalar in
+            let v = scalar.value
+            let ok = (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) || v == 0x2D
+            return ok ? Character(scalar) : "-"
+        })
+        let stripped = mapped.drop { ch in
+            guard let ascii = ch.asciiValue else { return true }
+            return ascii < 0x61 || ascii > 0x7A
+        }
+        return String(stripped.prefix(nameMax))
+    }
 
     /// The entry as given when it may be registered.
     public static func validate(_ entry: HostEntry) throws(HostRegistryError) {
@@ -284,8 +302,20 @@ public struct HostRegistry: Sendable {
             var hosts = try load()
             guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
             hosts[index].lastSeenNs = nowNs
-            if let os { hosts[index].os = os }
+            if let os, hosts[index].os?.lowercased() != os.lowercased() { hosts[index].os = os }
             if let arch { hosts[index].arch = arch }
+            try save(hosts)
+        }
+    }
+
+    /// Updates `remoteRavinePath` for `name` in `hosts.json` under the registry lock.
+    /// An unknown host is left alone.
+    public func updateRemoteRavinePath(name: String, path: String) throws(HostRegistryError) {
+        guard SSHEndpoint.validRemoteDataDir(path) else { throw .invalidRemoteDataDir(path) }
+        try withFileLock { () throws(HostRegistryError) -> Void in
+            var hosts = try load()
+            guard let index = hosts.firstIndex(where: { $0.name == name }) else { return }
+            hosts[index].remoteRavinePath = path
             try save(hosts)
         }
     }

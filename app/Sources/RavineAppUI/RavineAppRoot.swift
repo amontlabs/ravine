@@ -468,7 +468,14 @@ private struct RavineCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Computer…") { show(.newComputer) }
                 .keyboardShortcut("n", modifiers: .command)
-            Button("Hosts…") { show(.hosts) }
+            Button("\(DesignCopy.Onboarding.hostsTitle)…") {
+                if shell.panel == .hosts, shell.serversRoute == .list, RavineMainWindow.current?.isVisible == true {
+                    shell.close(.hosts)
+                } else {
+                    shell.openServers(.list)
+                    RavineMainWindow.bringForward(openWindow)
+                }
+            }
         }
 
         CommandGroup(after: .toolbar) {

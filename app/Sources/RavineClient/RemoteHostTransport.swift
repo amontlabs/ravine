@@ -40,18 +40,34 @@ public struct SSHEndpoint: Hashable, Sendable {
         }
     }
 
-    /// A remote data directory `ssh -L` can name: absolute, with no empty, `.` or `..` part, and
-    /// no `:` (the separator of a forward), newline or other control character.
+    /// The data directory (or binary path) on a remote host (`engine/src/io/hosts.zig`
+    /// `validRemoteData`): 2 to 512 bytes, starts with `/`, no trailing `/`, each segment
+    /// non-empty, not `.` or `..`, not starting with `-`, and holding only ASCII `[A-Za-z0-9._-]`.
     public static func validRemoteDataDir(_ s: String) -> Bool {
-        guard s.utf8.count >= 2, s.utf8.count <= 512, s.hasPrefix("/"), !s.hasSuffix("/") else { return false }
-        if s.unicodeScalars.contains(where: { $0 == ":" || $0.value < 0x20 || $0.value == 0x7F }) { return false }
-        return s.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-            .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+        let bytes = Array(s.utf8)
+        guard bytes.count >= 2, bytes.count <= 512,
+              bytes.first == UInt8(ascii: "/"), bytes.last != UInt8(ascii: "/")
+        else { return false }
+        let slash = UInt8(ascii: "/")
+        let dash = UInt8(ascii: "-")
+        let dot = UInt8(ascii: ".")
+        let underscore = UInt8(ascii: "_")
+        for part in bytes.dropFirst().split(separator: slash, omittingEmptySubsequences: false) {
+            guard let first = part.first, first != dash else { return false }
+            if part.count == 1 && first == dot { return false }
+            if part.count == 2 && first == dot && part[part.index(after: part.startIndex)] == dot { return false }
+            let validChars = part.allSatisfy { b in
+                (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+                    || b == dot || b == underscore || b == dash
+            }
+            if !validChars { return false }
+        }
+        return true
     }
 }
 
 /// The operating system a remote engine runs on, as the host reports it.
-public enum RemotePlatform: String, Hashable, Sendable {
+public enum RemotePlatform: String, Hashable, Sendable, Codable {
     case linux
     case mac
     case other
@@ -116,16 +132,24 @@ public enum SSHRelayCommand {
     }
 
     /// The probe's answer: the remote system and the data directory, or nil when it is not two
-    /// lines whose second is a path a relay can name.
+    /// lines whose second is a path a relay can name. Allows spaces in macOS's default
+    /// `Application Support` path while still forbidding `:`, control bytes, and relative segments.
     public static func parseProbe(_ output: String) -> (platform: RemotePlatform, dataDir: String)? {
         let lines = output.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-        guard lines.count == 2, SSHEndpoint.validRemoteDataDir(lines[1]) else { return nil }
+        guard lines.count == 2, validProbeDataDir(lines[1]) else { return nil }
         let platform: RemotePlatform = switch lines[0] {
         case "Linux": .linux
         case "Darwin": .mac
         default: .other
         }
         return (platform, lines[1])
+    }
+
+    private static func validProbeDataDir(_ s: String) -> Bool {
+        guard s.utf8.count >= 2, s.utf8.count <= 512, s.hasPrefix("/"), !s.hasSuffix("/") else { return false }
+        if s.unicodeScalars.contains(where: { $0 == ":" || $0.value < 0x20 || $0.value == 0x7F }) { return false }
+        return s.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
     /// The longest Unix socket path, in bytes, as `sockaddr_un` holds it.

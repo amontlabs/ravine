@@ -277,7 +277,8 @@ LCU finds the app's controls by their accessibility identifiers:
 | `ravine.topBar.connection` | The top bar's connection status |
 | `ravine.topBar.switcher` | The top bar's computer switcher button |
 | `ravine.topBar.waiting` | The top bar's waiting button for other computers |
-| `ravine.topBar.sshCopy` | The top bar's SSH copy button |
+| `ravine.topBar.sshCopy` | The top bar's SSH copy or SSH setup button |
+| `ravine.topBar.sshPopover` | The top bar's SSH setup popover when SSH is not yet enabled |
 | `ravine.dock.secrets` | The secrets dock |
 | `ravine.dock.boundary` | The boundary dock |
 | `ravine.panel.secrets.add` | The secrets dock's add button |
@@ -293,14 +294,30 @@ LCU finds the app's controls by their accessibility identifiers:
 | `ravine.panel.newComputer.cancel` | The new computer panel's cancel button |
 | `ravine.panel.newComputer.create` | The new computer panel's create button |
 | `ravine.panel.newComputer.progress` | The new computer panel's base Linux image setup progress |
-| `ravine.panel.newComputer.hostPicker` | The new computer panel's host choice, shown once a remote host is added |
-| `ravine.panel.hosts` | The hosts panel (File, Hosts…): add and remove remote hosts |
-| `ravine.panel.hosts.nameField` | The new host's name field |
-| `ravine.panel.hosts.targetField` | The new host's SSH destination field |
-| `ravine.panel.hosts.add` | The button that adds the host |
-| `ravine.panel.hosts.growStore` | The button that copies `ssh -t <host> ravine store grow` |
-| `ravine.hosts.sidebar` | The list of hosts and their computers beside the stage, once a remote host is added |
-| `ravine.dock.secrets.rootDisclosure` | The line above a remote host's secrets saying its root can read them |
+| `ravine.panel.newComputer.hostPicker` | The new computer panel's server choice, shown once a remote server is added |
+| `ravine.panel.hosts` | The servers panel (File, Servers…) |
+| `ravine.panel.hosts.close` | The servers panel's close button |
+| `ravine.panel.hosts.back` | The servers panel's back button (`< Servers`) |
+| `ravine.panel.hosts.thisMac` | The `This Mac` row in the servers panel |
+| `ravine.panel.hosts.addServer` | The `+ Add server` button in the servers panel list |
+| `ravine.panel.hosts.nameField` | The new server's name field |
+| `ravine.panel.hosts.targetField` | The new server's SSH destination field |
+| `ravine.panel.hosts.dataDirField` | The new server's remote data folder field |
+| `ravine.panel.hosts.add` | The `Check` button on the Add server address step |
+| `ravine.panel.hosts.installAndAdd` | The `Install and add`, `Add server`, or `Update and add` button |
+| `ravine.panel.hosts.checkAgain` | The `Check again` button in the Add server flow |
+| `ravine.panel.hosts.openHost` | The `Open <server>` button after a server becomes live |
+| `ravine.panel.hosts.remove` | The `Remove server` button on a server's detail view |
+| `ravine.panel.hosts.removeFromMac` | The `Remove from this Mac` button in the remove confirmation |
+| `ravine.panel.hosts.uninstall` | The `Uninstall and remove` button in the remove confirmation |
+| `ravine.panel.hosts.growStore` | The `Grow store` button on a Linux server's detail view |
+| `ravine.panel.hosts.enableSsh` | The `Enable SSH` button under `This Mac` |
+| `ravine.panel.hosts.disableSsh` | The `Turn off` SSH button under `This Mac` |
+| `ravine.panel.hosts.installCli` | The `Install CLI` button under `This Mac` |
+| `ravine.panel.hosts.removeCli` | The `Remove link` CLI button under `This Mac` |
+| `ravine.hosts.sidebar` | The list of servers and their computers beside the stage, once a remote server is added |
+| `ravine.hosts.sidebar.manage` | The `Servers` button at the bottom of the servers sidebar |
+| `ravine.dock.secrets.rootDisclosure` | The line above a remote server's secrets saying its root can read them |
 | `ravine.panel.jumpTo` | The jump to panel |
 | `ravine.panel.jumpTo.field` | The jump to panel's search field |
 | `ravine.switcher.list` | The list of the computer switcher |

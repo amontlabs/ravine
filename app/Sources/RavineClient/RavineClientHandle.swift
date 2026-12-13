@@ -104,6 +104,12 @@ public final class RavineClientHandle: @unchecked Sendable {
         return true
     }
 
+    /// The protocol version negotiated on this handle, or `0` if closed or uninitialized.
+    public func protocolVersion() -> UInt16 {
+        guard let raw = try? openRaw() else { return 0 }
+        return (try? RavineLibrary.withActiveCall { ravine_client_protocol_version(raw) }) ?? 0
+    }
+
     /// Closes the handle, once. A call while another close runs waits for it.
     public func close() {
         cond.lock()

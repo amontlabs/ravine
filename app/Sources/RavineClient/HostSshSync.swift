@@ -9,6 +9,28 @@ public struct HostSshSyncResult: Equatable, Sendable, Decodable {
     public let entries: Int
     public let error: String?
     public let message: String?
+    public let certSigned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case computers
+        case pinned
+        case entries
+        case error
+        case message
+        case certSigned = "cert_signed"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        computers = try c.decode(Int.self, forKey: .computers)
+        pinned = try c.decode(Int.self, forKey: .pinned)
+        entries = try c.decode(Int.self, forKey: .entries)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        message = try c.decodeIfPresent(String.self, forKey: .message)
+        certSigned = try c.decodeIfPresent(Bool.self, forKey: .certSigned) ?? false
+    }
 
     public init(
         ok: Bool,
@@ -16,7 +38,8 @@ public struct HostSshSyncResult: Equatable, Sendable, Decodable {
         pinned: Int = 0,
         entries: Int = 0,
         error: String? = nil,
-        message: String? = nil
+        message: String? = nil,
+        certSigned: Bool = false
     ) {
         self.ok = ok
         self.computers = computers
@@ -24,6 +47,7 @@ public struct HostSshSyncResult: Equatable, Sendable, Decodable {
         self.entries = entries
         self.error = error
         self.message = message
+        self.certSigned = certSigned
     }
 }
 

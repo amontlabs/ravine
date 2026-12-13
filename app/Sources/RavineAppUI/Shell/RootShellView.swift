@@ -226,14 +226,14 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
             NewComputerPanel(store: store, fleet: fleet) { shell.close(.newComputer) }
                 .transition(PanelFade())
         case .jumpTo:
-            JumpToPalette(store: store, shell: shell)
+            JumpToPalette(store: store, shell: shell, fleet: fleet)
                 .transition(PanelFade())
         case .extensions:
             ExtensionsPanel(store: store, computer: store.activeComputerId) { shell.close(.extensions) }
                 .transition(PanelFade())
         case .hosts:
             if let fleet {
-                HostsPanel(fleet: fleet) { shell.close(.hosts) }
+                HostsPanel(fleet: fleet, shell: shell) { shell.close(.hosts) }
                     .transition(PanelFade())
             }
         case nil:
@@ -429,6 +429,7 @@ private struct TopBar: View {
 
     @State private var sshCopied = false
     @State private var sshCopyToken: UInt64 = 0
+    @State private var sshPopoverOpen = false
     @Environment(\.palette) private var palette
     @Environment(\.fleet) private var fleetStore
     @Environment(\.fleetHost) private var fleetHost
@@ -478,6 +479,7 @@ private struct TopBar: View {
         .accessibilityLabel("Top bar")
         .onChange(of: activeId) { _, _ in
             sshCopied = false
+            sshPopoverOpen = false
         }
         .task(id: SshRead(computer: activeId, connected: store.connectionState.isLive)) {
             if let activeId, active?.sshAlias == nil, store.connectionState.isLive {
@@ -527,41 +529,64 @@ private struct TopBar: View {
     }
 
     private func sshCopyButton(computer: FleetComputerSummary, alias: String) -> some View {
-        // `ssh api` on this Mac, `ssh api.devbox` for a computer of host `devbox`, or `-F` when
-        // this Mac's `~/.ssh/config` does not include the entries file yet.
-        let command = fleetStore?.sshCommandFor(host: fleetHost.host, bareAlias: alias)
-            ?? "ssh \(fleetHost.host.qualifiedName(alias))"
-        let disabled = computer.state != .running
-        return WidthLockedCopyButton(
-            copied: sshCopied,
-            help: disabled ? "Computer is not running" : "Copy the SSH command",
-            accessibilityTitle: "Copy SSH command, \(command)",
-            accessibilityID: RavineAccessibilityID.topBarSshCopy,
-            isDisabled: disabled,
-            style: .machined
-        ) {
-            Clipboard.copy(command)
-            sshCopied = true
-            sshCopyToken &+= 1
-        } idleContent: {
-            HStack(spacing: 6) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.ink2)
-                    .accessibilityHidden(true)
-                Text(verbatim: command)
-                    .font(RavineFonts.monoFont(size: 12, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(palette.ink3)
-                    .accessibilityHidden(true)
+        // `ssh api` on this Mac, `ssh api.devbox` for a computer of a remote server.
+        // Enabled, a click copies the short command; until then, a click opens SSH details.
+        let shortCommand = "ssh \(fleetHost.host.qualifiedName(alias))"
+        let sshEnabled = fleetStore?.localSshInclude.isEnabled ?? true
+        let showsPopoverMode = fleetStore != nil && !sshEnabled
+        let command = fleetStore?.sshCommandFor(host: fleetHost.host, bareAlias: alias) ?? shortCommand
+        let copyDisabled = !showsPopoverMode && computer.state != .running
+
+        return HStack(spacing: 0) {
+            WidthLockedCopyButton(
+                copied: !showsPopoverMode && sshCopied,
+                help: showsPopoverMode
+                    ? DesignCopy.Onboarding.enableSsh
+                    : (copyDisabled ? "Computer is not running" : "Copy the SSH command"),
+                accessibilityTitle: showsPopoverMode
+                    ? "\(DesignCopy.Onboarding.sshDetails), \(shortCommand)"
+                    : "Copy SSH command, \(command)",
+                accessibilityID: RavineAccessibilityID.topBarSshCopy,
+                isDisabled: copyDisabled,
+                active: showsPopoverMode && sshPopoverOpen,
+                style: .machined
+            ) {
+                if showsPopoverMode {
+                    sshPopoverOpen.toggle()
+                } else {
+                    Clipboard.copy(command)
+                    sshCopied = true
+                    sshCopyToken &+= 1
+                }
+            } idleContent: {
+                HStack(spacing: 6) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.ink2)
+                        .accessibilityHidden(true)
+                    Text(verbatim: showsPopoverMode ? shortCommand : command)
+                        .font(RavineFonts.monoFont(size: 12, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: showsPopoverMode ? "chevron.down" : "doc.on.doc")
+                        .font(.system(size: showsPopoverMode ? 9.5 : 10.5, weight: showsPopoverMode ? .semibold : .medium))
+                        .foregroundStyle(palette.ink3)
+                        .accessibilityHidden(true)
+                }
             }
         }
         .id(computer.id)
         .tracedTopBarFrame(RavineAccessibilityID.topBarSshCopy)
+        .popover(isPresented: $sshPopoverOpen, arrowEdge: .bottom) {
+            if let fleetStore {
+                TopBarSshPopover(
+                    fleet: fleetStore,
+                    computerName: computer.name,
+                    shortCommand: shortCommand,
+                    fallbackCommand: fleetStore.sshCommandFor(host: fleetHost.host, bareAlias: alias))
+            }
+        }
     }
 
     @ViewBuilder
@@ -653,6 +678,40 @@ private struct TopBar: View {
     private func openOverview() {
         shell.close()
         store.showOverview()
+    }
+}
+
+private struct TopBarSshPopover: View {
+    let fleet: FleetStore
+    let computerName: String
+    let shortCommand: String
+    let fallbackCommand: String
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(verbatim: "\(DesignCopy.Onboarding.sshTitle) · \(computerName)")
+                .font(RavineFonts.font(size: 10, weight: .medium))
+                .textCase(.uppercase)
+                .tracking(0.9)
+                .foregroundStyle(palette.ink3)
+                .accessibilityAddTraits(.isHeader)
+
+            SshEnableSection(
+                fleet: fleet,
+                enabledCommand: shortCommand,
+                fallbackCommand: fallbackCommand)
+        }
+        .padding(12)
+        .frame(width: 340, alignment: .leading)
+        .background(palette.e3)
+        .environment(\.colorScheme, palette.isDark ? .dark : .light)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(RavineAccessibilityID.topBarSshPopover)
+        .onAppear {
+            fleet.refreshLocalSshInclude()
+        }
     }
 }
 

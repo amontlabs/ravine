@@ -80,6 +80,13 @@ final class FleetHarness {
                     followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
             },
             userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
+            cliLinkReader: {
+                LocalCliLinkState(
+                    status: .absent,
+                    linkPath: "/opt/homebrew/bin/ravine",
+                    targetPath: nil,
+                    dirOnPath: false)
+            },
             nowNs: { Int64(Date().timeIntervalSince1970 * 1_000_000_000) })
     }
 
@@ -196,6 +203,30 @@ final class FleetHarness {
         #expect(throws: HostRegistryError.invalidRemoteDataDir("/srv/a:b")) {
             try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/srv/a:b"))
         }
+        #expect(throws: HostRegistryError.invalidRemoteDataDir("/srv/my data")) {
+            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/srv/my data"))
+        }
+        #expect(throws: HostRegistryError.invalidRemoteDataDir("/srv/-flag")) {
+            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/srv/-flag"))
+        }
+        #expect(throws: HostRegistryError.invalidRemoteDataDir("/-leading")) {
+            try HostRegistry.validate(HostEntry(name: "devbox", sshTarget: "devbox", remoteDataDir: "/-leading"))
+        }
+        // Matches engine/src/io/hosts.zig:validRemoteData character-for-character.
+        #expect(SSHEndpoint.validRemoteDataDir("/home/me/.local/share/ravine"))
+        #expect(SSHEndpoint.validRemoteDataDir("/srv/a_b-1.2"))
+        #expect(SSHEndpoint.validRemoteDataDir("/a"))
+        #expect(!SSHEndpoint.validRemoteDataDir(""))
+        #expect(!SSHEndpoint.validRemoteDataDir("/"))
+        #expect(!SSHEndpoint.validRemoteDataDir("/srv/"))
+        #expect(!SSHEndpoint.validRemoteDataDir("/srv//ravine"))
+        #expect(!SSHEndpoint.validRemoteDataDir("/srv/./ravine"))
+        #expect(!SSHEndpoint.validRemoteDataDir("/srv/../ravine"))
+        #expect(!SSHEndpoint.validRemoteDataDir("/Users/me/Application Support/Ravine"))
+        #expect(!SSHEndpoint.validRemoteDataDir("/srv/-opt"))
+        #expect(!SSHEndpoint.validRemoteDataDir("/srv/café"))
+        #expect(!SSHEndpoint.validRemoteDataDir("/" + String(repeating: "a", count: 512)))
+        #expect(SSHEndpoint.validRemoteDataDir("/" + String(repeating: "a", count: 511)))
     }
 
     @Test func computersAreBareHereAndNameDotHostOnAHost() {
@@ -556,17 +587,28 @@ final class FleetHarness {
         let remoteRow = try #require(remoteStore.projection?.computer(remoteId))
 
         // Absent in this Mac's ~/.ssh/config, even though remote engine says config_installed: true!
-        let wantRemoteFallback = #"ssh -F "\#(realData)/ssh/remote.conf" api.devbox"#
-        let wantLocalFallback = #"ssh -F "\#(realData)/ssh/config" api"#
-        #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteFallback)
-        #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == wantLocalFallback)
+        // Before `ravine.conf` exists on disk, each host falls back to its own managed file
+        // (`ssh/config` or `ssh/remote.conf`), matching `helper.zig:449-456`.
+        let wantRemoteLegacyFallback = #"ssh -F "\#(realData)/ssh/remote.conf" api.devbox"#
+        let wantLocalLegacyFallback = #"ssh -F "\#(realData)/ssh/config" api"#
+        #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteLegacyFallback)
+        #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == wantLocalLegacyFallback)
         let absentPresented = SpineSshPresentation.resolve(
             store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
         #expect(absentPresented.alias == "api.devbox")
         #expect(absentPresented.configText == "not installed")
-        #expect(absentPresented.command == wantRemoteFallback)
-        #expect(absentPresented.copyCommand == wantRemoteFallback)
+        #expect(absentPresented.command == wantRemoteLegacyFallback)
+        #expect(absentPresented.copyCommand == wantRemoteLegacyFallback)
         #expect(!absentPresented.command.contains("/home/polarzero/"))
+
+        // Once `ravine.conf` exists on disk, fallback prefers `ravine.conf` for both local and remote.
+        let sshDir = dataDir.appendingPathComponent("ssh")
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        try Data("# Managed by Ravine.\n".utf8).write(to: sshDir.appendingPathComponent("ravine.conf"))
+        let wantRemoteFallback = #"ssh -F "\#(realData)/ssh/ravine.conf" api.devbox"#
+        let wantLocalFallback = #"ssh -F "\#(realData)/ssh/ravine.conf" api"#
+        #expect(fleet.sshCommand(FleetComputerRef(host: devbox, computer: remoteId)) == wantRemoteFallback)
+        #expect(fleet.sshCommand(FleetComputerRef(host: .local, computer: localId)) == wantLocalFallback)
 
         // 2. Install both Include lines at the top of this Mac's ssh_config: bare `ssh api.devbox`.
         let installedText = """
@@ -585,7 +627,8 @@ final class FleetHarness {
         #expect(installedPresented.command == "ssh api.devbox")
         #expect(installedPresented.copyCommand == "ssh api.devbox")
 
-        // 3. Remote Include misplaced inside a Host block: falls back to -F and says misplaced.
+        // 3. Remote Include misplaced inside a Host block: unified state is misplaced, so both
+        // local and remote fall back to -F and report misplaced (configText agrees with command).
         let misplacedText = """
             Include "\(realData)/ssh/config"
             Host prod
@@ -598,6 +641,10 @@ final class FleetHarness {
             store: remoteStore, computer: remoteRow, fleet: fleet, host: devbox)
         #expect(misplacedPresented.configText == "misplaced in ~/.ssh/config")
         #expect(misplacedPresented.command == wantRemoteFallback)
+        let localMisplaced = fleet.sshDetails(FleetComputerRef(host: .local, computer: localId), computerName: "api", sshInfo: nil)
+        #expect(!localMisplaced.installed)
+        #expect(localMisplaced.configText == "misplaced in ~/.ssh/config")
+        #expect(localMisplaced.command == wantLocalFallback)
     }
 
     @Test func removingAHostDropsItsBlocksFromRemoteConf() async throws {
@@ -725,6 +772,911 @@ final class FleetHarness {
         }
         let entries = try registry.load()
         #expect(entries.count == 12)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // word-server, Add server, in-place update, uninstall, Enable SSH & Install CLI
+    // -----------------------------------------------------------------------------------------
+
+    @Test func wordServerErrorsAndInferredNames() {
+        #expect(
+            HostRegistryError.invalidName("Bad").errorDescription
+                == "A server name is lowercase letters, digits and -, starting with a letter.")
+        #expect(HostRegistryError.duplicate("devbox").errorDescription == "devbox is already added.")
+        #expect(HostRegistryError.unknown("devbox").errorDescription == "No server devbox.")
+
+        #expect(HostRegistry.inferName(from: "me@gpu-box.tail1234.ts.net") == "gpu-box")
+        #expect(HostRegistry.inferName(from: "devbox") == "devbox")
+        #expect(HostRegistry.inferName(from: "123box.local") == "box")
+        #expect(HostRegistry.inferName(from: "--My_Host.example") == "my-host")
+        #expect(HostRegistry.inferName(from: "999") == "")
+        #expect(HostRegistry.inferName(from: "me@") == "")
+        #expect(HostRegistry.inferName(from: "") == "")
+        #expect(HostRegistry.inferName(from: String(repeating: "a", count: 40)).count == 32)
+    }
+
+    @Test func addServerCheckMapsOutcomesAndRefusesInvalidOrRootMissingServers() async throws {
+        let h = try FleetHarness(remotes: [:], registered: [])
+        defer { Task { await h.cleanUp() } }
+
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var next: Result<ServerCheckResult, RavineError> = .success(ServerCheckResult(outcome: .ready))
+            var calls = 0
+            func run() throws(RavineError) -> ServerCheckResult {
+                let current = lock.withLock {
+                    calls += 1
+                    return next
+                }
+                switch current {
+                case .success(let r): return r
+                case .failure(let e): throw e
+                }
+            }
+            func set(_ r: Result<ServerCheckResult, RavineError>) { lock.withLock { next = r } }
+            var callCount: Int { lock.withLock { calls } }
+        }
+        let box = Box()
+        let fleet = FleetStore(
+            local: h.store(.local),
+            registry: h.registry,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            serverChecker: { _, _, _ throws(RavineError) in try box.run() },
+            localVersion: "0.2.0")
+
+        // Validation error never invokes serverChecker.
+        let bad = await fleet.checkServerForAdd(target: "bad target", name: nil, remoteDataDir: nil)
+        #expect(bad == .target)
+        #expect(fleet.addServerError != nil)
+        #expect(box.callCount == 0)
+
+        let ready = ServerCheckResult(outcome: .ready, platform: .linux, distro: "Ubuntu 26.04")
+        box.set(.success(ready))
+        #expect(await fleet.checkServerForAdd(target: "me@gpu-box.tail.ts.net", name: nil, remoteDataDir: nil) == .planReady(ready))
+        #expect(fleet.addServerError == nil)
+
+        let rootCheck = ServerCheckResult(
+            outcome: .rootNeeded,
+            kvmOk: false,
+            lingerOk: false,
+            rootCommand: "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'")
+        box.set(.success(rootCheck))
+        let rootStage = await fleet.checkServerForAdd(target: "me@gpu-box", name: "gpu-box", remoteDataDir: nil)
+        #expect(rootStage == .planRoot(rootCheck))
+        #expect(fleet.remoteHosts.isEmpty, "rootNeeded installs and adds nothing")
+
+        let installed = ServerCheckResult(
+            outcome: .installed,
+            installedVersion: "0.2.0",
+            installedProtocol: 9,
+            installedRavinePath: "/home/me/.local/bin/ravine")
+        box.set(.success(installed))
+        #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .planInstalled(installed))
+
+        let older = ServerCheckResult(
+            outcome: .olderInstalled,
+            installedVersion: "0.1.4",
+            installedProtocol: 8,
+            installedRavinePath: "/home/me/.local/bin/ravine")
+        box.set(.success(older))
+        #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .versionMismatch(older))
+
+        let newer = ServerCheckResult(
+            outcome: .newerInstalled,
+            installedVersion: "0.3.0",
+            installedProtocol: 10)
+        box.set(.success(newer))
+        #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .serverNewer(newer))
+
+        box.set(.success(ServerCheckResult(outcome: .unreachable)))
+        #expect(await fleet.checkServerForAdd(target: "me@gpu-box", name: nil, remoteDataDir: nil) == .unreachable(target: "me@gpu-box"))
+
+        // Unsupported platform gets its own stage instead of overloading .unreachable.
+        box.set(.success(ServerCheckResult(outcome: .unsupportedPlatform, platform: .other, os: "Linux", arch: "aarch64")))
+        #expect(
+            await fleet.checkServerForAdd(target: "me@arm-box", name: nil, remoteDataDir: nil)
+                == .unsupportedPlatform(os: "Linux", arch: "aarch64"))
+
+        // Remote Mac with older but protocol-compatible Ravine routes to .planInstalled (no Linux push).
+        let olderMac = ServerCheckResult(
+            outcome: .olderInstalled,
+            platform: .mac,
+            os: "Darwin",
+            arch: "arm64",
+            installedVersion: "0.1.9",
+            installedProtocol: 8,
+            installedRavinePath: "/opt/homebrew/bin/ravine")
+        box.set(.success(olderMac))
+        #expect(await fleet.checkServerForAdd(target: "me@mini", name: "mini", remoteDataDir: nil) == .planInstalled(olderMac))
+
+        // Remote Mac with incompatible older protocol refuses Linux push via .failInstall.
+        let ancientMac = ServerCheckResult(
+            outcome: .olderInstalled,
+            platform: .mac,
+            os: "Darwin",
+            arch: "arm64",
+            installedVersion: "0.0.1",
+            installedProtocol: 3)
+        box.set(.success(ancientMac))
+        let ancientStage = await fleet.checkServerForAdd(target: "me@mini", name: "mini", remoteDataDir: nil)
+        guard case .failInstall(let ancientTitle, _) = ancientStage else {
+            Issue.record("expected .failInstall for incompatible Mac protocol, got \(ancientStage)")
+            await fleet.stopRemoteHosts()
+            await fleet.local.stop()
+            return
+        }
+        #expect(ancientTitle.contains("mini"))
+
+        await fleet.stopRemoteHosts()
+        await fleet.local.stop()
+    }
+
+    @Test func addAlreadyInstalledServerSkipsInstallAndSignsCaKey() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-installed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let registry = HostRegistry(dataDirectory: folder.path)
+        let localEngine = FakeEngine()
+        let remoteEngine = FakeEngine()
+
+        final class Tracker: @unchecked Sendable {
+            let lock = NSLock()
+            var installCalls = 0
+            var syncedHosts: [String] = []
+        }
+        let tracker = Tracker()
+
+        let fleet = FleetStore(
+            local: RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
+                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            registry: registry,
+            transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
+            storeFactory: { _, transport in
+                RavineStore(
+                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
+                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+            },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            hostSshSyncer: { hostName in
+                tracker.lock.withLock { tracker.syncedHosts.append(hostName) }
+                return HostSshSyncResult(ok: true, computers: 2, pinned: 1, entries: 2, certSigned: true)
+            },
+            serverInstaller: { _, _, _, _, _ throws(RavineError) in
+                tracker.lock.withLock { tracker.installCalls += 1 }
+                return ServerInstallResult(outcome: .ok)
+            },
+            localVersion: "0.2.0")
+        fleet.start()
+        defer { Task { @MainActor in await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        let check = ServerCheckResult(
+            outcome: .installed,
+            platform: .linux,
+            os: "Linux",
+            arch: "x86_64",
+            installedVersion: "0.2.0",
+            installedProtocol: 9,
+            installedRavinePath: "/home/me/.local/bin/ravine")
+        try await fleet.addAlreadyInstalledServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: check)
+
+        #expect(tracker.lock.withLock { tracker.installCalls } == 0)
+        #expect(tracker.lock.withLock { tracker.syncedHosts.contains("gpu-box") })
+        let saved = try #require(try registry.load().first { $0.name == "gpu-box" })
+        #expect(saved.remoteRavinePath == "/home/me/.local/bin/ravine")
+        #expect(saved.os == "Linux")
+        #expect(saved.arch == "x86_64")
+        #expect(fleet.addServerStage == .live(serverName: "gpu-box"))
+        #expect(fleet.remoteVersions[.remote("gpu-box")] == "0.2.0")
+    }
+
+    @Test func installAndAddServerReportsProgressHandlesFailuresAndRegistersLiveServer() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-installadd-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let registry = HostRegistry(dataDirectory: folder.path)
+        let localEngine = FakeEngine()
+        let remoteEngine = FakeEngine()
+
+        final class InstallStub: @unchecked Sendable {
+            let lock = NSLock()
+            var nextResult = ServerInstallResult(outcome: .hashMismatch, failedFile: "gvproxy")
+            var synced: [String] = []
+        }
+        let stub = InstallStub()
+
+        let fleet = FleetStore(
+            local: RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
+                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            registry: registry,
+            transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
+            storeFactory: { _, transport in
+                RavineStore(
+                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
+                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+            },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            hostSshSyncer: { hostName in
+                stub.lock.withLock { stub.synced.append(hostName) }
+                return HostSshSyncResult(ok: true, computers: 0, pinned: 0, entries: 0, certSigned: true)
+            },
+            serverInstaller: { _, _, _, _, onProgress throws(RavineError) in
+                onProgress(ServerInstallProgress(phase: .programs, bytesSent: 100, bytesTotal: 200))
+                onProgress(ServerInstallProgress(phase: .runtime, bytesSent: 400, bytesTotal: 400))
+                onProgress(ServerInstallProgress(phase: .service, bytesSent: 0, bytesTotal: 1))
+                return stub.lock.withLock { stub.nextResult }
+            },
+            localVersion: "0.2.0")
+        fleet.start()
+        defer { Task { @MainActor in await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        let ready = ServerCheckResult(outcome: .ready, platform: .linux, os: "Linux", arch: "x86_64")
+
+        // 1. Hash mismatch leaves nothing in hosts.json.
+        let hashStage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
+        #expect(hashStage == .failHash(file: "gvproxy"))
+        #expect(try registry.load().isEmpty)
+
+        // 2. Service start failure surfaces journal command and leaves nothing in hosts.json.
+        stub.lock.withLock {
+            stub.nextResult = ServerInstallResult(
+                outcome: .serviceStartFailed,
+                journalCommand: "ssh me@gpu-box journalctl --user -u ravine-engine -n 40")
+        }
+        let startStage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
+        #expect(startStage == .failStart(journalCommand: "ssh me@gpu-box journalctl --user -u ravine-engine -n 40"))
+        #expect(try registry.load().isEmpty)
+
+        // 2b. Generic install failure (`file_in_way`, `tar_failed`) routes to .failInstall with the real reason.
+        stub.lock.withLock {
+            stub.nextResult = ServerInstallResult(outcome: .failed, detail: "file_in_way")
+        }
+        let failInstallStage = await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
+        guard case .failInstall(let failTitle, let failDetail) = failInstallStage else {
+            Issue.record("expected .failInstall for file_in_way, got \(failInstallStage)")
+            return
+        }
+        #expect(failTitle.contains("File in the way"))
+        #expect(failDetail.contains("~/.local/bin/ravine"))
+        #expect(try registry.load().isEmpty)
+
+        // 2c. Missing Linux bundle without custom installer routes to .failInstall (not .failStart).
+        let noBundleFleet = FleetStore(
+            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            bundleDirectoryProvider: { nil },
+            localVersion: "0.2.0")
+        let noBundleStage = await noBundleFleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
+        guard case .failInstall(let nbTitle, _) = noBundleStage else {
+            Issue.record("expected .failInstall for missing bundle, got \(noBundleStage)")
+            return
+        }
+        #expect(nbTitle.contains("not bundled"))
+
+        // 3. Success reports progress, registers host, syncs CA key, and connects live.
+        stub.lock.withLock {
+            stub.nextResult = ServerInstallResult(
+                outcome: .ok,
+                remoteRavinePath: "/home/me/.local/bin/ravine",
+                remoteDataDir: "/home/me/.local/share/ravine")
+        }
+        var seenPhases: [ServerInstallPhase] = []
+        let okStage = await fleet.installAndAddServer(
+            name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready
+        ) { progress in
+            seenPhases.append(progress.phase)
+        }
+        #expect(okStage == .live(serverName: "gpu-box"))
+        #expect(seenPhases.contains(.programs))
+        #expect(seenPhases.contains(.runtime))
+        #expect(seenPhases.contains(.service))
+        let saved = try #require(try registry.load().first { $0.name == "gpu-box" })
+        #expect(saved.remoteRavinePath == "/home/me/.local/bin/ravine")
+        #expect(stub.lock.withLock { stub.synced.contains("gpu-box") })
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while fleet.reachability(of: .remote("gpu-box")) != .live, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(fleet.reachability(of: .remote("gpu-box")) == .live)
+    }
+
+    @Test func inPlaceUpdateKeepsComputersUpAndBreakingVersionPromptsMacUpdate() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-update-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try registry.add(HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux"), nowNs: 1)
+        let localEngine = FakeEngine()
+        let remoteEngine = FakeEngine()
+
+        final class UpdateControl: @unchecked Sendable {
+            let lock = NSLock()
+            var didEnterUpdate = false
+            let releaseUpdate = DispatchSemaphore(value: 0)
+            var checkCount = 0
+            var installCount = 0
+            var syncCount = 0
+            var throwVersionUnsupported = false
+            var nextCheck = ServerCheckResult(
+                outcome: .olderInstalled,
+                platform: .linux,
+                installedVersion: "0.1.4",
+                installedProtocol: 8)
+        }
+        let ctrl = UpdateControl()
+
+        let fleet = FleetStore(
+            local: RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
+                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            registry: registry,
+            transportFactory: { entry in
+                FakeOpenTransport(endpoint: entry.endpoint, platform: .linux) { () throws(RavineError) in
+                    if ctrl.lock.withLock({ ctrl.throwVersionUnsupported }) {
+                        throw .failed(.versionUnsupported, message: "version_unsupported")
+                    }
+                    return try remoteEngine.connect()
+                }
+            },
+            storeFactory: { _, transport in
+                RavineStore(
+                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
+                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+            },
+            dataDirectory: folder.path,
+            userSshConfig: folder.appendingPathComponent("user_ssh_config").path,
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            hostSshSyncer: { _ in
+                ctrl.lock.withLock { ctrl.syncCount += 1 }
+                return HostSshSyncResult(ok: true, certSigned: true)
+            },
+            serverChecker: { _, _, _ throws(RavineError) in
+                ctrl.lock.withLock {
+                    ctrl.checkCount += 1
+                    return ctrl.nextCheck
+                }
+            },
+            serverInstaller: { _, _, _, _, _ throws(RavineError) in
+                ctrl.lock.withLock {
+                    ctrl.installCount += 1
+                    ctrl.didEnterUpdate = true
+                }
+                ctrl.releaseUpdate.wait()
+                return ServerInstallResult(outcome: .ok, remoteRavinePath: "/home/me/.local/bin/ravine")
+            },
+            localVersion: "0.2.0")
+        fleet.start()
+        defer { Task { @MainActor in await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        // Wait until auto-update enters serverInstaller while devbox shows Updating….
+        let deadlineEnter = ContinuousClock.now + .seconds(5)
+        while !ctrl.lock.withLock({ ctrl.didEnterUpdate }), ContinuousClock.now < deadlineEnter {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(ctrl.lock.withLock { ctrl.didEnterUpdate })
+        let deadlineUpdating = ContinuousClock.now + .seconds(5)
+        while fleet.reachability(of: devbox).badge() != "Updating…", ContinuousClock.now < deadlineUpdating {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(fleet.reachability(of: devbox) == .updating(from: "0.1.4", to: "0.2.0"))
+        #expect(fleet.reachability(of: devbox).badge() == "Updating…")
+        #expect(!fleet.canAct(on: devbox))
+
+        // Start a computer on the remote engine before update finishes; it stays running across update.
+        let setupOp = fleet.store(for: devbox)?.submit(.setUpComputer(name: "api", networkMode: .limited))
+        _ = setupOp
+        remoteEngine.autoFinish = true
+        let syncsBeforeRelease = ctrl.lock.withLock { ctrl.syncCount }
+        ctrl.releaseUpdate.signal()
+
+        let deadlineLive = ContinuousClock.now + .seconds(5)
+        while !(fleet.reachability(of: devbox) == .live && fleet.remoteVersions[devbox] == "0.2.0"),
+              ContinuousClock.now < deadlineLive
+        {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(fleet.reachability(of: devbox) == .live)
+        #expect(fleet.remoteVersions[devbox] == "0.2.0")
+        // C1: remoteRavinePath returned by installer is persisted into hosts.json.
+        #expect(try registry.load().first?.remoteRavinePath == "/home/me/.local/bin/ravine")
+        let deadlineSync = ContinuousClock.now + .seconds(5)
+        while ctrl.lock.withLock({ ctrl.syncCount }) <= syncsBeforeRelease, ContinuousClock.now < deadlineSync {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(ctrl.lock.withLock { ctrl.syncCount } > syncsBeforeRelease)
+
+        // Breaking protocol bump on server (Case A: probe cannot read remote version):
+        // clears stale localVersion (never `0.2.0 → 0.2.0`), keeps amber notice, never downgrades,
+        // and sshCommandFor keeps working.
+        let installsBeforeBreak = ctrl.lock.withLock { ctrl.installCount }
+        let checksBeforeBreak = ctrl.lock.withLock { ctrl.checkCount }
+        ctrl.lock.withLock {
+            ctrl.nextCheck = ServerCheckResult(outcome: .unreachable)
+            ctrl.throwVersionUnsupported = true
+        }
+        remoteEngine.crash()
+        let deadlineMacUpdate = ContinuousClock.now + .seconds(5)
+        while fleet.reachability(of: devbox) != .updateMacApp(localVersion: "0.2.0", remoteVersion: nil),
+              ContinuousClock.now < deadlineMacUpdate
+        {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(fleet.reachability(of: devbox) == .updateMacApp(localVersion: "0.2.0", remoteVersion: nil))
+        #expect(fleet.reachability(of: devbox).badge() == "Update Mac app")
+        #expect(
+            OnboardingCopy.updateMacAppNote(hostName: "devbox", localVersion: "0.2.0", remoteVersion: nil)
+                == "Update Ravine on this Mac (0.2.0 → newer). ssh still works.")
+        #expect(!fleet.canAct(on: devbox))
+        #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "never downgrades server")
+        #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api").contains("api.devbox"))
+        // Wait briefly across reconnect ticks to verify one-shot probe does not spam.
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(ctrl.lock.withLock { ctrl.checkCount } == checksBeforeBreak + 1)
+
+        // Case B: reconnect live briefly, then hit breaking version where one-shot probe discovers "0.3.0".
+        ctrl.lock.withLock { ctrl.throwVersionUnsupported = false }
+        remoteEngine.restart()
+        let deadlineBackLive = ContinuousClock.now + .seconds(5)
+        while fleet.reachability(of: devbox) != .live, ContinuousClock.now < deadlineBackLive {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let checksBeforeProbe3 = ctrl.lock.withLock { ctrl.checkCount }
+        ctrl.lock.withLock {
+            ctrl.nextCheck = ServerCheckResult(
+                outcome: .newerInstalled,
+                platform: .linux,
+                installedVersion: "0.3.0",
+                installedProtocol: 10)
+            ctrl.throwVersionUnsupported = true
+        }
+        remoteEngine.crash()
+        let deadlineProbed = ContinuousClock.now + .seconds(5)
+        while fleet.reachability(of: devbox) != .updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0"),
+              ContinuousClock.now < deadlineProbed
+        {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(fleet.reachability(of: devbox) == .updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0"))
+        #expect(fleet.remoteVersions[devbox] == "0.3.0")
+        #expect(
+            OnboardingCopy.updateMacAppNote(hostName: "devbox", localVersion: "0.2.0", remoteVersion: "0.3.0")
+                == "Update Ravine on this Mac (0.2.0 → 0.3.0). ssh still works.")
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(ctrl.lock.withLock { ctrl.checkCount } == checksBeforeProbe3 + 1, "one-shot probe does not spam")
+        #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "still never downgrades server")
+    }
+
+    @Test func disconnectReconnectAfterAutoUpdateDoesNotTriggerSecondAutoUpdateLoop() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-autolatch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let registry = HostRegistry(dataDirectory: folder.path)
+        try registry.add(HostEntry(name: "okbox", sshTarget: "me@okbox", arch: "x86_64", os: "Linux"), nowNs: 1)
+        try registry.add(HostEntry(name: "failbox", sshTarget: "me@failbox", arch: "x86_64", os: "Linux"), nowNs: 2)
+
+        let localEngine = FakeEngine()
+        let okEngine = FakeEngine()
+        let failEngine = FakeEngine()
+
+        final class LatchStub: @unchecked Sendable {
+            let lock = NSLock()
+            var checkCounts: [String: Int] = [:]
+            var installCounts: [String: Int] = [:]
+            var failboxOutcome: ServerInstallOutcome = .failed
+        }
+        let stub = LatchStub()
+
+        let fleet = FleetStore(
+            local: RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
+                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            registry: registry,
+            transportFactory: { entry in
+                let engine = entry.name == "okbox" ? okEngine : failEngine
+                return FakeRemoteTransport(endpoint: entry.endpoint, engine: engine, platform: .linux)
+            },
+            storeFactory: { _, transport in
+                RavineStore(
+                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
+                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+            },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            serverChecker: { target, _, _ throws(RavineError) in
+                stub.lock.withLock { stub.checkCounts[target, default: 0] += 1 }
+                return ServerCheckResult(outcome: .olderInstalled, platform: .linux, installedVersion: "0.1.4", installedProtocol: 8)
+            },
+            serverInstaller: { target, _, _, _, _ throws(RavineError) in
+                let outcome: ServerInstallOutcome = stub.lock.withLock {
+                    stub.installCounts[target, default: 0] += 1
+                    return target == "me@okbox" ? .ok : stub.failboxOutcome
+                }
+                return ServerInstallResult(
+                    outcome: outcome,
+                    remoteRavinePath: outcome == .ok ? "/home/me/.local/bin/ravine" : nil)
+            },
+            localVersion: "0.2.0")
+        fleet.start()
+        defer { Task { @MainActor in await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        // Wait for both hosts to complete their initial auto-update attempt and settle live.
+        let deadline1 = ContinuousClock.now + .seconds(5)
+        while !(stub.lock.withLock({ stub.installCounts["me@okbox"] == 1 && stub.installCounts["me@failbox"] == 1 })
+                && fleet.reachability(of: .remote("okbox")) == .live
+                && fleet.reachability(of: .remote("failbox")) == .live),
+              ContinuousClock.now < deadline1
+        {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(stub.lock.withLock { stub.installCounts["me@okbox"] } == 1)
+        #expect(stub.lock.withLock { stub.installCounts["me@failbox"] } == 1)
+        #expect(try registry.load().first { $0.name == "okbox" }?.remoteRavinePath == "/home/me/.local/bin/ravine")
+
+        // Disconnect and reconnect BOTH hosts twice: neither completed nor failed auto-update may loop!
+        for _ in 0..<2 {
+            okEngine.crash()
+            failEngine.crash()
+            let offDeadline = ContinuousClock.now + .seconds(5)
+            while (fleet.reachability(of: .remote("okbox")).isLive || fleet.reachability(of: .remote("failbox")).isLive),
+                  ContinuousClock.now < offDeadline
+            {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            okEngine.restart()
+            failEngine.restart()
+            let onDeadline = ContinuousClock.now + .seconds(5)
+            while !(fleet.reachability(of: .remote("okbox")) == .live && fleet.reachability(of: .remote("failbox")) == .live),
+                  ContinuousClock.now < onDeadline
+            {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        #expect(stub.lock.withLock { stub.checkCounts["me@okbox"] } == 1)
+        #expect(stub.lock.withLock { stub.installCounts["me@okbox"] } == 1)
+        #expect(stub.lock.withLock { stub.checkCounts["me@failbox"] } == 1)
+        #expect(stub.lock.withLock { stub.installCounts["me@failbox"] } == 1)
+
+        // Manual updateServer explicitly bypasses the auto-update latch.
+        stub.lock.withLock { stub.failboxOutcome = .ok }
+        await fleet.updateServer("failbox")
+        #expect(stub.lock.withLock { stub.installCounts["me@failbox"] } == 2)
+        #expect(try registry.load().first { $0.name == "failbox" }?.remoteRavinePath == "/home/me/.local/bin/ravine")
+    }
+
+    @Test func cancellingOrResettingDuringInstallPreventsRegistrationAndLateProgressClobber() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-c2-gen-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let registry = HostRegistry(dataDirectory: folder.path)
+        let localEngine = FakeEngine()
+
+        final class Gate: @unchecked Sendable {
+            let lock = NSLock()
+            var didEnter = false
+            let release = DispatchSemaphore(value: 0)
+            var syncCalls = 0
+            var savedProgress: (@Sendable (ServerInstallProgress) -> Void)?
+        }
+        let gate = Gate()
+
+        let fleet = FleetStore(
+            local: RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
+                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            registry: registry,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            hostSshSyncer: { _ in
+                gate.lock.withLock { gate.syncCalls += 1 }
+                return HostSshSyncResult(ok: true)
+            },
+            serverInstaller: { _, _, _, _, onProgress throws(RavineError) in
+                gate.lock.withLock {
+                    gate.savedProgress = onProgress
+                    gate.didEnter = true
+                }
+                onProgress(ServerInstallProgress(phase: .programs, bytesSent: 50, bytesTotal: 100))
+                gate.release.wait()
+                // Emit a late progress update right before returning .ok.
+                onProgress(ServerInstallProgress(phase: .runtime, bytesSent: 90, bytesTotal: 100))
+                return ServerInstallResult(outcome: .ok, remoteRavinePath: "/home/me/.local/bin/ravine")
+            },
+            localVersion: "0.2.0")
+        defer { Task { @MainActor in await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        let ready = ServerCheckResult(outcome: .ready, platform: .linux, os: "Linux", arch: "x86_64")
+        let installTask = Task { @MainActor in
+            await fleet.installAndAddServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: ready)
+        }
+
+        // Wait until installer is executing on the background thread.
+        let enterDeadline = ContinuousClock.now + .seconds(5)
+        while !gate.lock.withLock({ gate.didEnter }), ContinuousClock.now < enterDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(gate.lock.withLock { gate.didEnter })
+        guard case .sending = fleet.addServerStage else {
+            Issue.record("expected .sending while installer is blocked, got \(fleet.addServerStage)")
+            gate.release.signal()
+            return
+        }
+
+        // User cancels/resets while install is in flight.
+        fleet.resetAddServer()
+        installTask.cancel()
+        #expect(fleet.addServerStage == .target)
+
+        // Release installer so late progress fires and .ok returns.
+        gate.release.signal()
+        _ = await installTask.value
+        // Fire another late progress callback directly to prove generation/stage guard holds.
+        gate.lock.withLock { gate.savedProgress }?(ServerInstallProgress(phase: .service, bytesSent: 1, bytesTotal: 1))
+        try await Task.sleep(for: .milliseconds(30))
+
+        #expect(fleet.addServerStage == .target, "late progress or completion must never clobber .target")
+        #expect(fleet.remoteHosts.isEmpty, "cancelled install must not register host in memory")
+        #expect(try registry.load().isEmpty, "cancelled install must not mutate hosts.json")
+        #expect(gate.lock.withLock { gate.syncCalls } == 0, "cancelled install must not run SSH sync")
+    }
+
+    @Test func runSshSyncNowCoalescesWithInFlightSyncTask() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-synccoal-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        final class SyncGate: @unchecked Sendable {
+            let lock = NSLock()
+            var inFlight = 0
+            var maxConcurrent = 0
+            var totalCalls = 0
+        }
+        let gate = SyncGate()
+        let localEngine = FakeEngine()
+        let remoteEngine = FakeEngine()
+
+        let fleet = FleetStore(
+            local: RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
+                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            registry: HostRegistry(dataDirectory: folder.path),
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: remoteEngine, platform: .linux) },
+            storeFactory: { _, transport in
+                RavineStore(
+                    clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try transport.open() },
+                    followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff)
+            },
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            hostSshSyncer: { _ in
+                gate.lock.withLock {
+                    gate.totalCalls += 1
+                    gate.inFlight += 1
+                    gate.maxConcurrent = max(gate.maxConcurrent, gate.inFlight)
+                }
+                Thread.sleep(forTimeInterval: 0.04)
+                gate.lock.withLock { gate.inFlight -= 1 }
+                return HostSshSyncResult(ok: true, certSigned: true)
+            },
+            localVersion: "0.2.0")
+        fleet.start()
+        defer { Task { @MainActor in await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        let check = ServerCheckResult(outcome: .installed, platform: .linux, installedVersion: "0.2.0", installedProtocol: 9)
+        try await fleet.addAlreadyInstalledServer(name: "gpu-box", target: "me@gpu-box", remoteDataDir: nil, check: check)
+        try await Task.sleep(for: .milliseconds(80))
+
+        #expect(gate.lock.withLock { gate.totalCalls } >= 1)
+        #expect(gate.lock.withLock { gate.maxConcurrent } == 1, "runSshSyncNow must never overlap with scheduleSshSync")
+    }
+
+    @Test func uninstallAndRemoveHostDropsRegistryAndReturnsKeptDataDir() async throws {
+        let h = try FleetHarness()
+        defer { Task { await h.cleanUp() } }
+
+        let sshDir = h.folder.appendingPathComponent("ssh")
+        try FileManager.default.createDirectory(at: sshDir.appendingPathComponent("remote/devbox"), withIntermediateDirectories: true)
+        let remoteConf = sshDir.appendingPathComponent("remote.conf")
+        try Data("# Written by Ravine.\n\nHost api.devbox\n  User ravine\n".utf8).write(to: remoteConf)
+
+        final class UninstStub: @unchecked Sendable {
+            let lock = NSLock()
+            var next = ServerUninstallResult(outcome: .unreachable)
+            var calledTargets: [String] = []
+        }
+        let stub = UninstStub()
+        let remoteEngine = h.remote()
+        let fleet = FleetStore(
+            local: RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() },
+                followTimeoutMs: 25, reconnectBackoff: FleetHarness.backoff),
+            registry: h.registry,
+            transportFactory: { entry in FakeRemoteTransport(endpoint: entry.endpoint, engine: remoteEngine, platform: .linux) },
+            dataDirectory: h.folder.path,
+            userSshConfig: h.folder.appendingPathComponent("user_ssh_config").path,
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", targetPath: nil, dirOnPath: false) },
+            serverUninstaller: { target, _ throws(RavineError) in
+                stub.lock.withLock {
+                    stub.calledTargets.append(target)
+                    return stub.next
+                }
+            })
+        defer { Task { @MainActor in await fleet.stopRemoteHosts(); await fleet.local.stop() } }
+
+        // Failure contrast: unreachable uninstall keeps devbox registered.
+        let failed = try await fleet.uninstallAndRemoveHost("devbox")
+        #expect(failed.outcome == .unreachable)
+        #expect(try h.registry.load().map(\.name) == ["devbox"])
+
+        stub.lock.withLock {
+            stub.next = ServerUninstallResult(
+                outcome: .ok,
+                keptDataDir: "/home/me/.local/share/ravine",
+                removedService: true,
+                removedBin: true,
+                removedLib: true)
+        }
+        let removed = try await fleet.uninstallAndRemoveHost("devbox")
+        #expect(removed.outcome == .ok)
+        #expect(removed.keptDataDir == "/home/me/.local/share/ravine")
+        #expect(stub.lock.withLock { stub.calledTargets == ["me@devbox", "me@devbox"] })
+        #expect(try h.registry.load().isEmpty)
+        #expect(fleet.remoteHosts.isEmpty)
+        let afterConf = try String(contentsOf: remoteConf, encoding: .utf8)
+        #expect(!afterConf.contains("Host api.devbox"))
+    }
+
+    @Test func enableDisableLocalSshAndCliLinkWorkThroughFleetStore() throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-thismac-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let dataDir = root.appendingPathComponent("data")
+        let binDir = root.appendingPathComponent("bin")
+        let homeDir = root.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: homeDir, withIntermediateDirectories: true)
+
+        let userCfg = root.appendingPathComponent("ssh_config")
+        try Data("Host personal\n  User me\n".utf8).write(to: userCfg)
+
+        let appRavine = root.appendingPathComponent("Ravine.app/Contents/Helpers/ravine")
+        try FileManager.default.createDirectory(at: appRavine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: appRavine)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: appRavine.path)
+
+        let fleet = FleetStore(
+            local: RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try FakeEngine().connect() }),
+            registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            dataDirectory: dataDir.path,
+            userSshConfig: userCfg.path,
+            cliLinkReader: {
+                (try? readCliLinkState(appRavinePath: appRavine.path, pathEnv: binDir.path, homeDir: homeDir.path, includeMacosStandardDirs: false))
+                    ?? LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true)
+            },
+            cliLinkInstaller: {
+                (try? installCliLink(appRavinePath: appRavine.path, pathEnv: binDir.path, homeDir: homeDir.path, includeMacosStandardDirs: false))
+                    ?? LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true)
+            },
+            cliLinkRemover: {
+                (try? removeCliLink(appRavinePath: appRavine.path, pathEnv: binDir.path, homeDir: homeDir.path, includeMacosStandardDirs: false))
+                    ?? LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true)
+            })
+
+        // Before enabling SSH, `ravine.conf` does not exist yet so local falls back to `ssh/config`
+        // and remote falls back to `ssh/remote.conf` (matching `helper.zig:449-456`).
+        #expect(!fleet.localSshInclude.isEnabled)
+        #expect(fleet.sshCommandFor(host: .local, bareAlias: "api").contains("ssh/config"))
+        #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api").contains("ssh/remote.conf"))
+
+        let enabled = fleet.enableLocalSsh()
+        #expect(enabled.isEnabled)
+        #expect(fleet.localSshInclude.isEnabled)
+        #expect(fleet.sshCommandFor(host: .local, bareAlias: "api") == "ssh api")
+        #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api") == "ssh api.devbox")
+
+        // After enabling once, `ravine.conf` exists on disk, so disabling falls back to `ravine.conf`.
+        let disabled = fleet.disableLocalSsh()
+        #expect(!disabled.isEnabled)
+        #expect(!fleet.localSshInclude.isEnabled)
+        #expect(fleet.sshCommandFor(host: .local, bareAlias: "api").contains("ravine.conf"))
+        #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api").contains("ravine.conf"))
+
+        // Symlink ~/.ssh/config surfaces needsManualEdit and leaves target untouched.
+        let dotfile = root.appendingPathComponent("dotfiles_config")
+        try Data("Host work\n  User alice\n".utf8).write(to: dotfile)
+        let symCfg = root.appendingPathComponent("sym_config")
+        try FileManager.default.createSymbolicLink(atPath: symCfg.path, withDestinationPath: dotfile.path)
+        let symFleet = FleetStore(
+            local: fleet.local,
+            registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            dataDirectory: dataDir.path,
+            userSshConfig: symCfg.path,
+            cliLinkReader: { LocalCliLinkState(status: .absent, linkPath: binDir.appendingPathComponent("ravine").path, targetPath: nil, dirOnPath: true) })
+        let symEnable = symFleet.enableLocalSsh()
+        #expect(symEnable.isSymlink)
+        #expect(symEnable.needsManualEdit)
+        let symDetails = symFleet.sshDetails(FleetComputerRef(host: devbox, computer: 1), computerName: "api", sshInfo: nil)
+        #expect(symDetails.configText == "~/.ssh/config is a symlink")
+        #expect(symDetails.command.contains("ravine.conf"))
+
+        // CLI link: install, remove, and fileInWay contrast.
+        #expect(fleet.cliLinkState.status == .absent)
+        let linked = fleet.installCliLink()
+        #expect(linked.status == .linked)
+        #expect(fleet.cliLinkState.targetPath == appRavine.path)
+        let removedCli = fleet.removeCliLink()
+        #expect(removedCli.status == .absent)
+
+        let existing = binDir.appendingPathComponent("ravine")
+        try Data("existing-cli".utf8).write(to: existing)
+        let blocked = fleet.installCliLink()
+        #expect(blocked.status == .fileInWay)
+        #expect(try String(contentsOf: existing, encoding: .utf8) == "existing-cli")
+
+        // Bundle directory discovery requires all 6 payload files.
+        let bundleDir = root.appendingPathComponent("linux_x86_64")
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        #expect(FleetStore.defaultLinuxBundleDirectory(environment: ["RAVINE_LINUX_BUNDLE_DIR": bundleDir.path]) == nil)
+        for name in ["ravine", "ravine-engine", "ravine-helper", "libkrun.so", "gvproxy", "vmlinux"] {
+            try Data("x".utf8).write(to: bundleDir.appendingPathComponent(name))
+        }
+        #expect(FleetStore.defaultLinuxBundleDirectory(environment: ["RAVINE_LINUX_BUNDLE_DIR": bundleDir.path])?.path == bundleDir.path)
+
+        // M1: Throwing CLI link ops preserve existing cliLinkState and surface localSetupError.
+        let existingCli = LocalCliLinkState(
+            status: .linked,
+            linkPath: "/usr/local/bin/ravine",
+            targetPath: appRavine.path,
+            dirOnPath: true)
+        let throwingFleet = FleetStore(
+            local: fleet.local,
+            registry: nil,
+            transportFactory: { FakeRemoteTransport(endpoint: $0.endpoint, engine: FakeEngine(), platform: .linux) },
+            dataDirectory: dataDir.path,
+            userSshConfig: userCfg.path,
+            cliLinkReader: { existingCli },
+            ravineProgramPath: "")
+        #expect(throwingFleet.cliLinkState == existingCli)
+        let afterFailedInstall = throwingFleet.installCliLink()
+        #expect(afterFailedInstall == existingCli)
+        #expect(throwingFleet.cliLinkState == existingCli)
+        #expect(throwingFleet.localSetupError != nil)
+
+        // L6: resolvedHomeDirectory falls back to NSHomeDirectory() when HOME is absent or empty.
+        #expect(FleetStore.resolvedHomeDirectory(environment: [:]) == NSHomeDirectory())
+        #expect(FleetStore.resolvedHomeDirectory(environment: ["HOME": ""]) == NSHomeDirectory())
+        #expect(FleetStore.resolvedHomeDirectory(environment: ["HOME": "/Users/custom"]) == "/Users/custom")
+    }
+
+    private final class FakeOpenTransport: RemoteHostTransport, @unchecked Sendable {
+        let endpoint: SSHEndpoint
+        let remotePlatform: RemotePlatform?
+        private let opener: @Sendable () throws(RavineError) -> any RavineClientProtocol
+
+        init(
+            endpoint: SSHEndpoint,
+            platform: RemotePlatform?,
+            opener: @escaping @Sendable () throws(RavineError) -> any RavineClientProtocol
+        ) {
+            self.endpoint = endpoint
+            self.remotePlatform = platform
+            self.opener = opener
+        }
+
+        func open() throws(RavineError) -> any RavineClientProtocol { try opener() }
+        func shutDown() {}
     }
 
     struct FleetScenarios: Decodable {

@@ -6,16 +6,23 @@ import RavineClient
 public enum HostReachability: Equatable, Sendable {
     case live
     case connecting
+    /// Server is being updated in place to match this Mac's release.
+    case updating(from: String?, to: String)
+    /// Server speaks a breaking newer protocol than this Mac app.
+    case updateMacApp(localVersion: String, remoteVersion: String?)
     /// Not reached; `lastSeenNs` is when it last was, if ever.
     case offline(lastSeenNs: Int64?)
 
     public var isLive: Bool { self == .live }
 
-    /// The host's badge: `Live`, `Connecting` or `Offline · last seen 14:32`.
+    /// The host's badge: `Live`, `Connecting`, `Updating…`, `Update Mac app`,
+    /// or `Offline · last seen 14:32`.
     public func badge(timeZone: TimeZone = .current) -> String {
         switch self {
         case .live: return "Live"
         case .connecting: return "Connecting"
+        case .updating: return "Updating…"
+        case .updateMacApp: return "Update Mac app"
         case .offline(nil): return "Offline"
         case .offline(let ns?):
             var calendar = Calendar(identifier: .gregorian)
@@ -35,6 +42,31 @@ public enum HostReachability: Equatable, Sendable {
         case .disconnected: self = .offline(lastSeenNs: lastSeenNs)
         }
     }
+}
+
+/// How a remote server's Ravine release stands relative to this Mac app.
+public enum ServerVersionState: Equatable, Sendable {
+    case same
+    case updating(from: String?, to: String)
+    case newer(remoteVersion: String?)
+}
+
+/// Where the Add server flow stands (`server-set-up-from-add-server`).
+public enum AddServerStage: Equatable, Sendable {
+    case target
+    case checking(target: String)
+    case planReady(ServerCheckResult)
+    case planRoot(ServerCheckResult)
+    case planInstalled(ServerCheckResult)
+    case versionMismatch(ServerCheckResult)
+    case serverNewer(ServerCheckResult)
+    case unsupportedPlatform(os: String, arch: String)
+    case unreachable(target: String)
+    case sending(ServerInstallProgress)
+    case failHash(file: String)
+    case failStart(journalCommand: String)
+    case failInstall(title: String, detail: String)
+    case live(serverName: String)
 }
 
 /// A computer of one host.
@@ -113,10 +145,39 @@ public final class FleetStore {
     public typealias TransportFactory = @Sendable (HostEntry) -> any RemoteHostTransport
     public typealias StoreFactory = @MainActor (HostEntry, any RemoteHostTransport) -> RavineStore
     public typealias SshIncludeReader = @Sendable () -> LocalSshIncludeState
+    public typealias CliLinkReader = @Sendable () -> LocalCliLinkState
     public typealias HostSshSyncer = @Sendable (_ hostName: String) -> HostSshSyncResult
     public typealias HostSshDropper = @Sendable (_ hostName: String) -> HostSshDropResult
+    public typealias ServerChecker = @Sendable (
+        _ sshTarget: String,
+        _ remoteDataDir: String?,
+        _ localVersion: String
+    ) throws(RavineError) -> ServerCheckResult
+    public typealias ServerInstaller = @Sendable (
+        _ sshTarget: String,
+        _ remoteDataDir: String?,
+        _ version: String,
+        _ bundleDirectory: String,
+        _ onProgress: @escaping @Sendable (ServerInstallProgress) -> Void
+    ) throws(RavineError) -> ServerInstallResult
+    public typealias ServerUninstaller = @Sendable (
+        _ sshTarget: String,
+        _ remoteDataDir: String?
+    ) throws(RavineError) -> ServerUninstallResult
+    public typealias BundleDirectoryProvider = @Sendable () -> URL?
+
+    private nonisolated static let linuxPayloadFiles = [
+        "ravine",
+        "ravine-engine",
+        "ravine-helper",
+        "libkrun.so",
+        "gvproxy",
+        "vmlinux",
+    ]
 
     public let local: RavineStore
+    /// This Mac app's Ravine release version.
+    public private(set) var localVersion: String
     /// The registered remote hosts, by name.
     public private(set) var remoteHosts: [HostEntry] = []
     private var remoteStores: [String: RavineStore] = [:]
@@ -125,32 +186,160 @@ public final class FleetStore {
     public private(set) var lastSeenNs: [HostID: Int64] = [:]
     /// Observed remote platforms so views re-render as soon as a host reports its OS.
     public private(set) var observedPlatforms: [HostID: RemotePlatform] = [:]
+    /// Observed Ravine versions of remote servers.
+    public private(set) var remoteVersions: [HostID: String] = [:]
+    /// Version/update status per remote server.
+    public private(set) var serverUpdateState: [HostID: ServerVersionState] = [:]
     /// The last failure to read or write `hosts.json`.
     public private(set) var registryError: HostRegistryError?
     /// Last SSH sync error per remote host (such as AliasCollision or unreadable user SSH config).
     public private(set) var sshSyncErrors: [HostID: String] = [:]
     /// Whether this Mac's `~/.ssh/config` includes Ravine's local and remote SSH entry files.
     public private(set) var localSshInclude: LocalSshIncludeState
+    /// Where the `ravine` command symlink stands on this Mac's `PATH`.
+    public private(set) var cliLinkState: LocalCliLinkState
+    /// Last failure when updating local SSH include or CLI link state on this Mac.
+    public private(set) var localSetupError: String?
+    /// Current stage of the Add server flow.
+    public private(set) var addServerStage: AddServerStage = .target
+    /// Validation or setup failure message for the Add server flow.
+    public private(set) var addServerError: String?
+    /// Persisted Add server wizard draft fields, cleared by `resetAddServer()`.
+    public var addServerTarget: String = ""
+    public var addServerName: String = ""
+    public var addServerDataDir: String = ""
+    public var addServerShowOptions: Bool = false
+    /// Most recent server check result kept for retries (e.g. after SHA-256 mismatch) and copy.
+    public private(set) var addServerLastCheck: ServerCheckResult?
+    /// True while an Add server submission (adding or installing) is in flight.
+    public private(set) var addServerSubmitting: Bool = false
+
+    private typealias SshIncludeOp = @Sendable () -> Result<LocalSshIncludeState, RavineError>
+    private typealias CliLinkOp = @Sendable () -> Result<LocalCliLinkState, RavineError>
 
     @ObservationIgnored private var transports: [String: any RemoteHostTransport] = [:]
     @ObservationIgnored private let registry: HostRegistry?
     @ObservationIgnored private let transportFactory: TransportFactory
     @ObservationIgnored private let storeFactory: StoreFactory
-    @ObservationIgnored private let sshIncludeReader: SshIncludeReader
+    @ObservationIgnored private let sshIncludeReaderOp: SshIncludeOp
+    @ObservationIgnored private let sshIncludeInstallerOp: SshIncludeOp
+    @ObservationIgnored private let sshIncludeUninstallerOp: SshIncludeOp
+    @ObservationIgnored private let cliLinkReaderOp: CliLinkOp
+    @ObservationIgnored private let cliLinkInstallerOp: CliLinkOp
+    @ObservationIgnored private let cliLinkRemoverOp: CliLinkOp
     @ObservationIgnored private let hostSshSyncer: HostSshSyncer?
     @ObservationIgnored private let hostSshDropper: HostSshDropper?
+    @ObservationIgnored private let serverChecker: ServerChecker
+    @ObservationIgnored private let serverInstaller: ServerInstaller
+    @ObservationIgnored private let serverUninstaller: ServerUninstaller
+    @ObservationIgnored private let bundleDirectoryProvider: BundleDirectoryProvider
+    @ObservationIgnored private let hasCustomServerChecker: Bool
+    @ObservationIgnored private let hasCustomServerInstaller: Bool
     @ObservationIgnored private let nowNs: @Sendable () -> Int64
     @ObservationIgnored private var started = false
     @ObservationIgnored private var syncTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var syncDirty: Set<String> = []
+    @ObservationIgnored private var updateTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var attemptedAutoUpdateVersions: [String: String] = [:]
+    @ObservationIgnored private var probedNewerVersionHosts: Set<String> = []
+    @ObservationIgnored private var versionProbeTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var addServerGeneration: UInt64 = 0
+
+    /// Resolves the current user's home directory, falling back to `NSHomeDirectory()` when
+    /// `HOME` is absent or empty (e.g. Finder-launched app bundles).
+    public nonisolated static func resolvedHomeDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
+    }
+
+    /// Path of the `ravine` binary inside `Ravine.app` (`Contents/Helpers/ravine`).
+    public static func defaultAppRavinePath(bundle: Bundle = .main) -> String {
+        bundle.bundleURL.appendingPathComponent("Contents/Helpers/ravine").path
+    }
 
     /// Path of the `ravine` binary written into managed SSH ProxyCommand entries.
     public static func defaultRavineProgramPath() -> String {
-        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ravine").path
+        let bundled = defaultAppRavinePath()
         if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
-        let homeBin = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/ravine").path
+        let homeBin = (resolvedHomeDirectory() as NSString).appendingPathComponent(".local/bin/ravine")
         if FileManager.default.isExecutableFile(atPath: homeBin) { return homeBin }
         return "/usr/local/bin/ravine"
+    }
+
+    /// Locates the directory holding all 6 bundled Linux x86_64 server payload files, if present.
+    public nonisolated static func defaultLinuxBundleDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundle: Bundle = .main
+    ) -> URL? {
+        var candidates: [URL] = []
+        if let envDir = environment["RAVINE_LINUX_BUNDLE_DIR"], !envDir.isEmpty {
+            candidates.append(URL(fileURLWithPath: envDir, isDirectory: true))
+        }
+        if let resourceDir = bundle.resourceURL {
+            candidates.append(resourceDir.appendingPathComponent("linux_x86_64", isDirectory: true))
+        }
+        let fm = FileManager.default
+        for dir in candidates {
+            let allPresent = linuxPayloadFiles.allSatisfy { file in
+                fm.fileExists(atPath: dir.appendingPathComponent(file).path)
+            }
+            if allPresent { return dir }
+        }
+        return nil
+    }
+
+    /// Locates the directory holding all 6 bundled Linux x86_64 server payload files, if present.
+    public func defaultLinuxBundleDirectory() -> URL? {
+        bundleDirectoryProvider()
+    }
+
+    private nonisolated static func defaultServerChecker(
+        target: String,
+        remoteDataDir: String?,
+        version: String
+    ) throws(RavineError) -> ServerCheckResult {
+        try checkServer(sshTarget: target, remoteDataDir: remoteDataDir, localVersion: version)
+    }
+
+    private nonisolated static func defaultServerInstaller(
+        target: String,
+        remoteDataDir: String?,
+        version: String,
+        bundleDir: String,
+        onProgress: @escaping @Sendable (ServerInstallProgress) -> Void
+    ) throws(RavineError) -> ServerInstallResult {
+        try installServer(
+            sshTarget: target,
+            remoteDataDir: remoteDataDir,
+            version: version,
+            bundleDirectory: bundleDir,
+            onProgress: onProgress)
+    }
+
+    private nonisolated static func defaultServerUninstaller(
+        target: String,
+        remoteDataDir: String?
+    ) throws(RavineError) -> ServerUninstallResult {
+        try uninstallServer(sshTarget: target, remoteDataDir: remoteDataDir)
+    }
+
+    private static func stripBuildSuffix(_ version: String) -> String {
+        String(version.split(separator: "+", maxSplits: 1).first ?? Substring(version))
+    }
+
+    private static func resolveLocalVersion(override: String?) -> String {
+        if let override, !override.isEmpty { return override }
+        if let version = try? readRavineVersionInfo().version, !version.isEmpty {
+            return stripBuildSuffix(version)
+        }
+        if Bundle.main.bundleIdentifier?.hasPrefix("com.amontlabs.ravine") == true,
+           let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !bundleVersion.isEmpty
+        {
+            return stripBuildSuffix(bundleVersion)
+        }
+        return "0.0.0"
     }
 
     public init(
@@ -161,26 +350,153 @@ public final class FleetStore {
         dataDirectory: String? = nil,
         userSshConfig: String? = nil,
         sshIncludeReader: SshIncludeReader? = nil,
+        sshIncludeInstaller: SshIncludeReader? = nil,
+        sshIncludeUninstaller: SshIncludeReader? = nil,
+        cliLinkReader: CliLinkReader? = nil,
+        cliLinkInstaller: CliLinkReader? = nil,
+        cliLinkRemover: CliLinkReader? = nil,
         hostSshSyncer: HostSshSyncer? = nil,
         hostSshDropper: HostSshDropper? = nil,
+        serverChecker: ServerChecker? = nil,
+        serverInstaller: ServerInstaller? = nil,
+        serverUninstaller: ServerUninstaller? = nil,
+        bundleDirectoryProvider: BundleDirectoryProvider? = nil,
         ravineProgramPath: String? = nil,
+        localVersion: String? = nil,
         nowNs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) }
     ) {
         self.local = local
+        self.localVersion = Self.resolveLocalVersion(override: localVersion)
         self.registry = registry
         self.transportFactory = transportFactory
         self.storeFactory = storeFactory
         let resolvedData = dataDirectory ?? registry?.fileURL.deletingLastPathComponent().path
+        let resolvedHome = Self.resolvedHomeDirectory()
+        let resolvedUserSshConfig = userSshConfig
+            ?? (resolvedHome as NSString).appendingPathComponent(".ssh/config")
         let ravinePath = ravineProgramPath ?? Self.defaultRavineProgramPath()
-        let reader: SshIncludeReader = sshIncludeReader ?? {
-            if let dataDirectory {
-                return (try? readLocalSshIncludeState(dataDirectory: dataDirectory, userSshConfig: userSshConfig))
-                    ?? .absent(dataDirectory: dataDirectory)
+        let appRavinePath = ravineProgramPath ?? Self.defaultAppRavinePath()
+
+        let sshReaderOp: SshIncludeOp
+        if let sshIncludeReader {
+            sshReaderOp = { .success(sshIncludeReader()) }
+        } else if let dataDirectory {
+            sshReaderOp = {
+                do throws(RavineError) {
+                    return .success(try readLocalSshIncludeState(
+                        dataDirectory: dataDirectory,
+                        userSshConfig: resolvedUserSshConfig))
+                } catch {
+                    return .failure(error)
+                }
             }
-            return .installed(dataDirectory: resolvedData ?? "")
+        } else {
+            let fallbackData = resolvedData ?? ""
+            sshReaderOp = { .success(.installed(dataDirectory: fallbackData)) }
         }
-        self.sshIncludeReader = reader
-        self.localSshInclude = reader()
+        self.sshIncludeReaderOp = sshReaderOp
+
+        let initialSshResult = sshReaderOp()
+        var initialSetupError: String?
+        switch initialSshResult {
+        case .success(let state):
+            self.localSshInclude = state
+        case .failure(let error):
+            self.localSshInclude = .absent(dataDirectory: resolvedData ?? "")
+            initialSetupError = error.userMessage
+        }
+
+        if let sshIncludeInstaller {
+            self.sshIncludeInstallerOp = { .success(sshIncludeInstaller()) }
+        } else if let dataDirectory {
+            self.sshIncludeInstallerOp = {
+                do throws(RavineError) {
+                    return .success(try installLocalSshInclude(
+                        dataDirectory: dataDirectory,
+                        userSshConfig: resolvedUserSshConfig))
+                } catch {
+                    return .failure(error)
+                }
+            }
+        } else {
+            let fallbackData = resolvedData ?? ""
+            self.sshIncludeInstallerOp = { .success(.installed(dataDirectory: fallbackData)) }
+        }
+
+        if let sshIncludeUninstaller {
+            self.sshIncludeUninstallerOp = { .success(sshIncludeUninstaller()) }
+        } else if let dataDirectory {
+            self.sshIncludeUninstallerOp = {
+                do throws(RavineError) {
+                    return .success(try uninstallLocalSshInclude(
+                        dataDirectory: dataDirectory,
+                        userSshConfig: resolvedUserSshConfig))
+                } catch {
+                    return .failure(error)
+                }
+            }
+        } else {
+            let fallbackData = resolvedData ?? ""
+            self.sshIncludeUninstallerOp = { .success(.absent(dataDirectory: fallbackData)) }
+        }
+
+        let fallbackCliState = LocalCliLinkState(
+            status: .absent,
+            linkPath: "/opt/homebrew/bin/ravine",
+            targetPath: nil,
+            dirOnPath: false)
+        let cliReaderOp: CliLinkOp
+        if let cliLinkReader {
+            cliReaderOp = { .success(cliLinkReader()) }
+        } else {
+            cliReaderOp = {
+                do throws(RavineError) {
+                    return .success(try RavineClient.readCliLinkState(
+                        appRavinePath: appRavinePath,
+                        homeDir: resolvedHome))
+                } catch {
+                    return .failure(error)
+                }
+            }
+        }
+        self.cliLinkReaderOp = cliReaderOp
+        switch cliReaderOp() {
+        case .success(let state):
+            self.cliLinkState = state
+        case .failure(let error):
+            self.cliLinkState = fallbackCliState
+            if initialSetupError == nil { initialSetupError = error.userMessage }
+        }
+
+        if let cliLinkInstaller {
+            self.cliLinkInstallerOp = { .success(cliLinkInstaller()) }
+        } else {
+            self.cliLinkInstallerOp = {
+                do throws(RavineError) {
+                    return .success(try RavineClient.installCliLink(
+                        appRavinePath: appRavinePath,
+                        homeDir: resolvedHome))
+                } catch {
+                    return .failure(error)
+                }
+            }
+        }
+
+        if let cliLinkRemover {
+            self.cliLinkRemoverOp = { .success(cliLinkRemover()) }
+        } else {
+            self.cliLinkRemoverOp = {
+                do throws(RavineError) {
+                    return .success(try RavineClient.removeCliLink(
+                        appRavinePath: appRavinePath,
+                        homeDir: resolvedHome))
+                } catch {
+                    return .failure(error)
+                }
+            }
+        }
+        self.localSetupError = initialSetupError
+
         // Sync spawns SSH to the remote host, so enable the default live syncer only when an
         // explicit dataDirectory was given (the app and integration tests) or a syncer was passed.
         if let hostSshSyncer {
@@ -192,7 +508,7 @@ public final class FleetStore {
                         dataDirectory: dataDirectory,
                         hostName: hostName,
                         ravinePath: ravinePath,
-                        userSshConfig: userSshConfig)
+                        userSshConfig: resolvedUserSshConfig)
                 } catch let error as RavineError {
                     return HostSshSyncResult(ok: false, error: "sync_failed", message: error.userMessage)
                 } catch {
@@ -213,7 +529,7 @@ public final class FleetStore {
                         dataDirectory: resolvedData,
                         hostName: hostName,
                         ravinePath: ravinePath,
-                        userSshConfig: userSshConfig)
+                        userSshConfig: resolvedUserSshConfig)
                 } catch let error as RavineError {
                     return HostSshDropResult(ok: false, error: "drop_failed", message: error.userMessage)
                 } catch {
@@ -223,6 +539,30 @@ public final class FleetStore {
         } else {
             self.hostSshDropper = nil
         }
+
+        self.hasCustomServerChecker = serverChecker != nil
+        self.hasCustomServerInstaller = serverInstaller != nil
+        if let serverChecker {
+            self.serverChecker = serverChecker
+        } else {
+            self.serverChecker = FleetStore.defaultServerChecker
+        }
+        if let serverInstaller {
+            self.serverInstaller = serverInstaller
+        } else {
+            self.serverInstaller = FleetStore.defaultServerInstaller
+        }
+        if let serverUninstaller {
+            self.serverUninstaller = serverUninstaller
+        } else {
+            self.serverUninstaller = FleetStore.defaultServerUninstaller
+        }
+        if let bundleDirectoryProvider {
+            self.bundleDirectoryProvider = bundleDirectoryProvider
+        } else {
+            self.bundleDirectoryProvider = { FleetStore.defaultLinuxBundleDirectory() }
+        }
+
         self.nowNs = nowNs
         observe(local, as: .local)
         if let registry {
@@ -275,8 +615,28 @@ public final class FleetStore {
     }
 
     public func reachability(of host: HostID) -> HostReachability {
+        if case .updating(let from, let to) = serverUpdateState[host] {
+            return .updating(from: from, to: to)
+        }
         guard let store = store(for: host) else { return .offline(lastSeenNs: nil) }
+        if case .disconnected(let error) = store.connectionState {
+            if let error, Self.isVersionUnsupportedError(error) {
+                let remote = remoteVersions[host].flatMap { $0 != localVersion ? $0 : nil }
+                return .updateMacApp(localVersion: localVersion, remoteVersion: remote)
+            }
+            if case .newer(let remoteVersion) = serverUpdateState[host] {
+                let remote = remoteVersion.flatMap { $0 != localVersion ? $0 : nil }
+                return .updateMacApp(localVersion: localVersion, remoteVersion: remote)
+            }
+        }
         return HostReachability(store.connectionState, lastSeenNs: lastSeenNs[host] ?? entry(for: host)?.lastSeenNs)
+    }
+
+    private static func isVersionUnsupportedError(_ error: RavineError) -> Bool {
+        switch error {
+        case .failed(.versionUnsupported, _), .unsupportedVersion: true
+        default: false
+        }
     }
 
     /// Whether an action may be sent to `host` now.
@@ -332,8 +692,14 @@ public final class FleetStore {
         let host = HostID.remote(name)
         syncTasks.removeValue(forKey: name)?.cancel()
         syncDirty.remove(name)
+        updateTasks.removeValue(forKey: name)?.cancel()
+        attemptedAutoUpdateVersions.removeValue(forKey: name)
+        versionProbeTasks.removeValue(forKey: name)?.cancel()
+        probedNewerVersionHosts.remove(name)
         sshSyncErrors[host] = nil
         observedPlatforms[host] = nil
+        remoteVersions[host] = nil
+        serverUpdateState[host] = nil
         if selectedHost == host { selectedHost = .local }
         remoteHosts.remove(at: index)
         lastSeenNs[host] = nil
@@ -344,6 +710,41 @@ public final class FleetStore {
         }
         await store?.stop()
         transport?.shutDown()
+    }
+
+    /// Uninstalls Ravine's three user-owned paths on `name` over SSH (keeping its data folder),
+    /// then removes it from `hosts.json` and drops its kept SSH entries when uninstall succeeds.
+    public func uninstallAndRemoveHost(_ name: String) async throws -> ServerUninstallResult {
+        guard let hostEntry = entry(for: .remote(name)) else { throw HostRegistryError.unknown(name) }
+        let uninstaller = serverUninstaller
+        let target = hostEntry.sshTarget
+        let dataDir = hostEntry.remoteDataDir
+        let result = try await runDetached { () throws(RavineError) -> ServerUninstallResult in
+            try uninstaller(target, dataDir)
+        }
+        if result.outcome == .ok {
+            try await removeHost(name)
+        }
+        return result
+    }
+
+    private func runDetached<T: Sendable>(
+        _ work: @escaping @Sendable () throws(RavineError) -> T
+    ) async throws(RavineError) -> T {
+        let task = Task.detached(priority: .utility) { () -> Result<T, RavineError> in
+            do {
+                return .success(try work())
+            } catch let error as RavineError {
+                return .failure(error)
+            } catch {
+                return .failure(.failed(.protocolViolation, message: error.localizedDescription))
+            }
+        }
+        let outcome = await task.value
+        switch outcome {
+        case .success(let value): return value
+        case .failure(let error): throw error
+        }
     }
 
     private func attach(_ entry: HostEntry) {
@@ -378,11 +779,31 @@ public final class FleetStore {
                 self.refreshPlatform(for: host)
                 self.noteSeen(host)
             }
+            if case .disconnected(let error) = state, let error, Self.isVersionUnsupportedError(error) {
+                let alreadyNewer: String? = if case .newer(let probed) = self.serverUpdateState[host] {
+                    probed.flatMap { $0 != self.localVersion ? $0 : nil }
+                } else {
+                    nil
+                }
+                if alreadyNewer == nil {
+                    self.remoteVersions[host] = nil
+                }
+                self.serverUpdateState[host] = .newer(remoteVersion: alreadyNewer)
+                if case .remote(let name) = host, alreadyNewer == nil {
+                    self.scheduleNewerVersionProbeIfNeeded(for: name)
+                }
+            }
             if state.isLive, !wasLive, case .remote(let name) = host {
+                self.probedNewerVersionHosts.remove(name)
+                self.versionProbeTasks.removeValue(forKey: name)?.cancel()
+                if case .newer = self.serverUpdateState[host] {
+                    self.serverUpdateState[host] = .same
+                }
                 if let p = store.projection {
                     lastComputers = p.computers.map { ComputerSyncKey(id: $0.id, name: $0.name, state: $0.state) }
                 }
                 self.scheduleSshSync(for: name)
+                self.scheduleAutoUpdateCheckIfNeeded(for: name)
             }
             wasLive = state.isLive
         }
@@ -438,6 +859,562 @@ public final class FleetStore {
         }
     }
 
+    private func runSshSyncNow(for hostName: String) async {
+        guard hostSshSyncer != nil, remoteStores[hostName] != nil else { return }
+        if let existing = syncTasks[hostName] {
+            await existing.value
+            return
+        }
+        scheduleSshSync(for: hostName)
+        if let task = syncTasks[hostName] {
+            await task.value
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Server setup, in-place update, SSH include and CLI link
+    // -----------------------------------------------------------------------------------------
+
+    /// Resets the Add server flow back to the target entry step. When `clearDraft` is true (the
+    /// default), clears persisted draft inputs and check state too.
+    public func resetAddServer(clearDraft: Bool = true) {
+        addServerGeneration &+= 1
+        addServerError = nil
+        addServerStage = .target
+        addServerSubmitting = false
+        if clearDraft {
+            addServerTarget = ""
+            addServerName = ""
+            addServerDataDir = ""
+            addServerShowOptions = false
+            addServerLastCheck = nil
+        }
+    }
+
+    private static func isProtocolCompatible(_ installedProtocol: UInt16?) -> Bool {
+        guard let installedProtocol else { return true }
+        if let info = try? readRavineVersionInfo() {
+            return info.versions.contains(installedProtocol)
+                || (installedProtocol >= info.minProtocol && installedProtocol <= info.protocolVersion)
+        }
+        return (8...9).contains(installedProtocol)
+    }
+
+    private static func installFailureCopy(hostName: String, detail: String?) -> (title: String, detail: String) {
+        switch detail {
+        case "file_in_way":
+            return (
+                "File in the way on \(hostName)",
+                "An existing file is in the way on \(hostName). Move or remove ~/.local/bin/ravine or ~/.local/lib/ravine and try again."
+            )
+        case "tar_failed":
+            return (
+                "Could not unpack files on \(hostName)",
+                "Unpacking the server files failed on \(hostName). Check free disk space and permissions in ~/.local."
+            )
+        case "bad_manifest", "truncated_manifest":
+            return (
+                "Incomplete install manifest",
+                "The server received an incomplete manifest. Try installing again."
+            )
+        case "missing_args":
+            return (
+                "Install failed on \(hostName)",
+                "Install arguments were missing. Try installing again."
+            )
+        case let reason? where !reason.isEmpty:
+            return ("Install failed on \(hostName)", reason)
+        default:
+            return ("Install failed on \(hostName)", "Install failed on \(hostName).")
+        }
+    }
+
+    private func validateAddInputs(
+        target: String,
+        name: String?,
+        remoteDataDir: String?
+    ) -> Result<HostEntry, HostRegistryError> {
+        let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (trimmedName?.isEmpty == false ? trimmedName! : HostRegistry.inferName(from: trimmedTarget))
+        let trimmedDir = remoteDataDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDir = (trimmedDir?.isEmpty == false ? trimmedDir : nil)
+        let candidate = HostEntry(name: resolvedName, sshTarget: trimmedTarget, remoteDataDir: resolvedDir)
+        do {
+            try HostRegistry.validate(candidate)
+            if remoteHosts.contains(where: { $0.name == resolvedName }) {
+                throw HostRegistryError.duplicate(resolvedName)
+            }
+            return .success(candidate)
+        } catch let error as HostRegistryError {
+            return .failure(error)
+        } catch {
+            return .failure(.writeFailed(error.localizedDescription))
+        }
+    }
+
+    /// Probes a remote server over SSH without changing anything on it, and moves `addServerStage`
+    /// to the matching plan or error step.
+    @discardableResult
+    public func checkServerForAdd(
+        target: String,
+        name: String?,
+        remoteDataDir: String?
+    ) async -> AddServerStage {
+        addServerGeneration &+= 1
+        let gen = addServerGeneration
+
+        let candidate: HostEntry
+        switch validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir) {
+        case .success(let entry):
+            candidate = entry
+        case .failure(let error):
+            addServerError = error.errorDescription
+            addServerStage = .target
+            return .target
+        }
+
+        addServerError = nil
+        addServerStage = .checking(target: candidate.sshTarget)
+
+        let checker = serverChecker
+        let version = localVersion
+        let result: ServerCheckResult
+        do {
+            result = try await runDetached { () throws(RavineError) -> ServerCheckResult in
+                try checker(candidate.sshTarget, candidate.remoteDataDir, version)
+            }
+        } catch {
+            guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+            addServerError = error.userMessage
+            addServerStage = .unreachable(target: candidate.sshTarget)
+            return addServerStage
+        }
+
+        guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+
+        let stage: AddServerStage
+        switch result.outcome {
+        case .ready:
+            addServerLastCheck = result
+            stage = .planReady(result)
+        case .rootNeeded:
+            addServerLastCheck = result
+            stage = .planRoot(result)
+        case .installed:
+            addServerLastCheck = result
+            stage = .planInstalled(result)
+        case .olderInstalled:
+            addServerLastCheck = result
+            if result.platform == .mac {
+                if Self.isProtocolCompatible(result.installedProtocol) {
+                    stage = .planInstalled(result)
+                } else {
+                    let ver = result.installedVersion ?? "an older version"
+                    stage = .failInstall(
+                        title: "\(candidate.name) runs Ravine \(ver)",
+                        detail: "Update Ravine on \(candidate.name) to \(version), then check again.")
+                }
+            } else {
+                stage = .versionMismatch(result)
+            }
+        case .newerInstalled:
+            addServerLastCheck = result
+            stage = .serverNewer(result)
+        case .unreachable:
+            stage = .unreachable(target: candidate.sshTarget)
+        case .unsupportedPlatform:
+            stage = .unsupportedPlatform(os: result.os, arch: result.arch)
+        }
+        addServerStage = stage
+        return stage
+    }
+
+    /// Pushes and verifies the bundled Linux server files if needed, registers the server in
+    /// `hosts.json`, and signs this Mac's SSH key with the server's CA.
+    @discardableResult
+    public func installAndAddServer(
+        name: String,
+        target: String,
+        remoteDataDir: String?,
+        check: ServerCheckResult,
+        onProgress: @MainActor @escaping (ServerInstallProgress) -> Void = { _ in }
+    ) async -> AddServerStage {
+        addServerGeneration &+= 1
+        let gen = addServerGeneration
+        addServerSubmitting = true
+        defer {
+            if addServerGeneration == gen {
+                addServerSubmitting = false
+            }
+        }
+
+        let candidate: HostEntry
+        switch validateAddInputs(target: target, name: name, remoteDataDir: remoteDataDir) {
+        case .success(let entry):
+            candidate = entry
+        case .failure(let error):
+            addServerError = error.errorDescription
+            addServerStage = .target
+            return .target
+        }
+        let resolvedName = candidate.name
+        let trimmedTarget = candidate.sshTarget
+        let resolvedDir = candidate.remoteDataDir
+        addServerLastCheck = check
+
+        let skipsLinuxInstall = check.outcome == .installed
+            || (check.platform == .mac && check.outcome == .olderInstalled && Self.isProtocolCompatible(check.installedProtocol))
+        if skipsLinuxInstall {
+            do {
+                try await addAlreadyInstalledServer(
+                    name: resolvedName,
+                    target: trimmedTarget,
+                    remoteDataDir: resolvedDir,
+                    check: check,
+                    generation: gen)
+                return addServerStage
+            } catch let error as HostRegistryError {
+                guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+                addServerError = error.errorDescription
+                addServerStage = .target
+                return .target
+            } catch {
+                guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+                addServerError = error.localizedDescription
+                addServerStage = .target
+                return .target
+            }
+        }
+
+        if check.platform == .mac {
+            let title = "Update Ravine on \(resolvedName)"
+            let detail = "Automatic install supports Linux x86_64 servers. Update Ravine on \(resolvedName), then check again."
+            addServerError = detail
+            addServerStage = .failInstall(title: title, detail: detail)
+            return addServerStage
+        }
+
+        let bundleURL = bundleDirectoryProvider()
+        if bundleURL == nil && !hasCustomServerInstaller {
+            let title = "Linux server files not bundled"
+            let detail = "This build of Ravine does not include the Linux x86_64 server bundle."
+            addServerError = detail
+            addServerStage = .failInstall(title: title, detail: detail)
+            return addServerStage
+        }
+
+        addServerError = nil
+        let initial = ServerInstallProgress(phase: .programs, bytesSent: 0, bytesTotal: 0)
+        addServerStage = .sending(initial)
+        onProgress(initial)
+
+        let installer = serverInstaller
+        let version = localVersion
+        let bundlePath = bundleURL?.path ?? ""
+        let reportProgress: @Sendable (ServerInstallProgress) -> Void = { [weak self] progress in
+            Task { @MainActor [weak self] in
+                guard let self, self.addServerGeneration == gen, case .sending = self.addServerStage else { return }
+                self.addServerStage = .sending(progress)
+                onProgress(progress)
+            }
+        }
+        let result: ServerInstallResult
+        do {
+            result = try await runDetached { () throws(RavineError) -> ServerInstallResult in
+                try installer(trimmedTarget, resolvedDir, version, bundlePath, reportProgress)
+            }
+        } catch {
+            guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+            addServerError = error.userMessage
+            addServerStage = .unreachable(target: trimmedTarget)
+            return addServerStage
+        }
+
+        guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+
+        switch result.outcome {
+        case .ok:
+            let entry = HostEntry(
+                name: resolvedName,
+                sshTarget: trimmedTarget,
+                remoteDataDir: resolvedDir,
+                remoteRavinePath: result.remoteRavinePath ?? check.installedRavinePath,
+                arch: check.arch.isEmpty ? nil : check.arch,
+                os: check.os.isEmpty ? nil : check.os)
+            do {
+                try addHost(entry)
+            } catch {
+                addServerError = error.errorDescription
+                addServerStage = .target
+                return .target
+            }
+            let host = HostID.remote(resolvedName)
+            remoteVersions[host] = version
+            serverUpdateState[host] = .same
+            attemptedAutoUpdateVersions[resolvedName] = version
+            await runSshSyncNow(for: resolvedName)
+            guard !Task.isCancelled, addServerGeneration == gen else { return addServerStage }
+            addServerStage = .live(serverName: resolvedName)
+            return addServerStage
+
+        case .hashMismatch:
+            let file = result.failedFile ?? "unknown"
+            addServerStage = .failHash(file: file)
+            return addServerStage
+
+        case .serviceStartFailed:
+            let cmd = result.journalCommand ?? "journalctl --user -u ravine-engine -n 50 --no-pager"
+            addServerStage = .failStart(journalCommand: cmd)
+            return addServerStage
+
+        case .unreachable:
+            addServerError = result.detail
+            addServerStage = .unreachable(target: trimmedTarget)
+            return addServerStage
+
+        case .failed:
+            let (title, detail) = Self.installFailureCopy(hostName: resolvedName, detail: result.detail)
+            addServerError = detail
+            addServerStage = .failInstall(title: title, detail: detail)
+            return addServerStage
+        }
+    }
+
+    /// Registers a server that already has Ravine installed, skipping binary upload and signing
+    /// this Mac's SSH key with the server's CA.
+    public func addAlreadyInstalledServer(
+        name: String,
+        target: String,
+        remoteDataDir: String?,
+        check: ServerCheckResult
+    ) async throws {
+        addServerGeneration &+= 1
+        let gen = addServerGeneration
+        addServerSubmitting = true
+        defer {
+            if addServerGeneration == gen {
+                addServerSubmitting = false
+            }
+        }
+        try await addAlreadyInstalledServer(
+            name: name,
+            target: target,
+            remoteDataDir: remoteDataDir,
+            check: check,
+            generation: gen)
+    }
+
+    private func addAlreadyInstalledServer(
+        name: String,
+        target: String,
+        remoteDataDir: String?,
+        check: ServerCheckResult,
+        generation gen: UInt64
+    ) async throws {
+        let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmedName.isEmpty ? HostRegistry.inferName(from: trimmedTarget) : trimmedName
+        let trimmedDir = remoteDataDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDir = (trimmedDir?.isEmpty == false ? trimmedDir : nil)
+
+        addServerLastCheck = check
+        let entry = HostEntry(
+            name: resolvedName,
+            sshTarget: trimmedTarget,
+            remoteDataDir: resolvedDir,
+            remoteRavinePath: check.installedRavinePath,
+            arch: check.arch.isEmpty ? nil : check.arch,
+            os: check.os.isEmpty ? nil : check.os)
+        try addHost(entry)
+        let host = HostID.remote(resolvedName)
+        if let installed = check.installedVersion {
+            remoteVersions[host] = installed
+        }
+        serverUpdateState[host] = .same
+        await runSshSyncNow(for: resolvedName)
+        guard !Task.isCancelled, addServerGeneration == gen else { return }
+        addServerStage = .live(serverName: resolvedName)
+    }
+
+    private func scheduleNewerVersionProbeIfNeeded(for hostName: String) {
+        let host = HostID.remote(hostName)
+        guard !probedNewerVersionHosts.contains(hostName), versionProbeTasks[hostName] == nil else { return }
+        guard hasCustomServerChecker || transports[hostName] is SSHRelayTransport else { return }
+        guard let hostEntry = entry(for: host) else { return }
+        probedNewerVersionHosts.insert(hostName)
+
+        let checker = serverChecker
+        let version = localVersion
+        versionProbeTasks[hostName] = Task { @MainActor [weak self] in
+            defer { self?.versionProbeTasks.removeValue(forKey: hostName) }
+            let check = await Task.detached(priority: .utility) {
+                try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version)
+            }.value
+            guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil else { return }
+            guard case .newer = self.serverUpdateState[host] else { return }
+            if let check, check.outcome == .newerInstalled,
+               let installed = check.installedVersion, !installed.isEmpty, installed != self.localVersion
+            {
+                self.remoteVersions[host] = installed
+                self.serverUpdateState[host] = .newer(remoteVersion: installed)
+            }
+        }
+    }
+
+    private func scheduleAutoUpdateCheckIfNeeded(for hostName: String) {
+        let host = HostID.remote(hostName)
+        guard platform(of: host) != .mac else { return }
+        let version = localVersion
+        guard attemptedAutoUpdateVersions[hostName] != version, updateTasks[hostName] == nil else { return }
+        guard hasCustomServerChecker || bundleDirectoryProvider() != nil else { return }
+        guard let hostEntry = entry(for: host) else { return }
+        attemptedAutoUpdateVersions[hostName] = version
+
+        let checker = serverChecker
+        updateTasks[hostName] = Task { @MainActor [weak self] in
+            defer { self?.updateTasks.removeValue(forKey: hostName) }
+            let check = await Task.detached(priority: .utility) {
+                try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version)
+            }.value
+            guard !Task.isCancelled, let self, let check, self.remoteStores[hostName] != nil else { return }
+            if let installed = check.installedVersion {
+                self.remoteVersions[host] = installed
+            }
+            if check.outcome == .olderInstalled, check.platform == .linux {
+                await self.performInPlaceUpdate(hostName: hostName, entry: hostEntry, fromVersion: check.installedVersion)
+            }
+        }
+    }
+
+    /// Updates a registered Linux server in place to match `localVersion` while keeping running
+    /// computers up, then reconnects and refreshes SSH sync. Explicitly bypasses the per-host
+    /// auto-update latch when invoked manually.
+    public func updateServer(_ name: String) async {
+        let host = HostID.remote(name)
+        guard let hostEntry = entry(for: host) else { return }
+        if let existing = updateTasks[name] {
+            await existing.value
+            return
+        }
+        attemptedAutoUpdateVersions[name] = localVersion
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performInPlaceUpdate(
+                hostName: name,
+                entry: hostEntry,
+                fromVersion: self.remoteVersions[host])
+        }
+        updateTasks[name] = task
+        await task.value
+        updateTasks.removeValue(forKey: name)
+    }
+
+    private func performInPlaceUpdate(hostName: String, entry hostEntry: HostEntry, fromVersion: String?) async {
+        let bundleURL = bundleDirectoryProvider()
+        guard bundleURL != nil || hasCustomServerInstaller else { return }
+
+        let host = HostID.remote(hostName)
+        let targetVersion = localVersion
+        serverUpdateState[host] = .updating(from: fromVersion, to: targetVersion)
+
+        let installer = serverInstaller
+        let bundlePath = bundleURL?.path ?? ""
+        let result = await Task.detached(priority: .utility) {
+            try? installer(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion, bundlePath) { _ in }
+        }.value
+
+        guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
+        if result?.outcome == .ok {
+            if let newPath = result?.remoteRavinePath, !newPath.isEmpty {
+                if let idx = remoteHosts.firstIndex(where: { $0.name == hostName }),
+                   remoteHosts[idx].remoteRavinePath != newPath
+                {
+                    remoteHosts[idx].remoteRavinePath = newPath
+                }
+                if let registry {
+                    do {
+                        try registry.updateRemoteRavinePath(name: hostName, path: newPath)
+                    } catch {
+                        registryError = error
+                    }
+                }
+            }
+            remoteVersions[host] = targetVersion
+            serverUpdateState[host] = .same
+            remoteStores[hostName]?.reconnectNow()
+            scheduleSshSync(for: hostName)
+        } else {
+            serverUpdateState[host] = .same
+        }
+    }
+
+    /// Adds Ravine's single `Include` line to `~/.ssh/config` and refreshes `localSshInclude`.
+    @discardableResult
+    public func enableLocalSsh() -> LocalSshIncludeState {
+        switch sshIncludeInstallerOp() {
+        case .success(let next):
+            localSshInclude = next
+            localSetupError = nil
+            return next
+        case .failure(let error):
+            localSetupError = error.userMessage
+            return localSshInclude
+        }
+    }
+
+    /// Removes Ravine's `Include` lines from `~/.ssh/config` and refreshes `localSshInclude`.
+    @discardableResult
+    public func disableLocalSsh() -> LocalSshIncludeState {
+        switch sshIncludeUninstallerOp() {
+        case .success(let next):
+            localSshInclude = next
+            localSetupError = nil
+            return next
+        case .failure(let error):
+            localSetupError = error.userMessage
+            return localSshInclude
+        }
+    }
+
+    /// Re-reads where the `ravine` command symlink stands on this Mac's `PATH`.
+    public func refreshCliLinkState() {
+        switch cliLinkReaderOp() {
+        case .success(let next):
+            cliLinkState = next
+        case .failure(let error):
+            localSetupError = error.userMessage
+        }
+    }
+
+    /// Installs the `ravine` symlink on `PATH` pointing to `Contents/Helpers/ravine`.
+    @discardableResult
+    public func installCliLink() -> LocalCliLinkState {
+        switch cliLinkInstallerOp() {
+        case .success(let next):
+            cliLinkState = next
+            localSetupError = nil
+            return next
+        case .failure(let error):
+            localSetupError = error.userMessage
+            return cliLinkState
+        }
+    }
+
+    /// Removes a Ravine-owned `ravine` symlink on `PATH`.
+    @discardableResult
+    public func removeCliLink() -> LocalCliLinkState {
+        switch cliLinkRemoverOp() {
+        case .success(let next):
+            cliLinkState = next
+            localSetupError = nil
+            return next
+        case .failure(let error):
+            localSetupError = error.userMessage
+            return cliLinkState
+        }
+    }
+
     private func noteSeen(_ host: HostID) {
         let now = nowNs()
         lastSeenNs[host] = now
@@ -463,13 +1440,19 @@ public final class FleetStore {
     public func start() {
         started = true
         refreshLocalSshInclude()
+        refreshCliLinkState()
         local.start()
         for host in remoteHosts { remoteStores[host.name]?.start() }
     }
 
     /// Re-reads whether this Mac's `~/.ssh/config` includes Ravine's SSH entries files.
     public func refreshLocalSshInclude() {
-        localSshInclude = sshIncludeReader()
+        switch sshIncludeReaderOp() {
+        case .success(let next):
+            localSshInclude = next
+        case .failure(let error):
+            localSetupError = error.userMessage
+        }
     }
 
     /// Stops following the remote hosts and ends their relays. This Mac's store is left to its
@@ -479,6 +1462,12 @@ public final class FleetStore {
         for (_, task) in syncTasks { task.cancel() }
         syncTasks.removeAll()
         syncDirty.removeAll()
+        for (_, task) in updateTasks { task.cancel() }
+        updateTasks.removeAll()
+        attemptedAutoUpdateVersions.removeAll()
+        for (_, task) in versionProbeTasks { task.cancel() }
+        versionProbeTasks.removeAll()
+        probedNewerVersionHosts.removeAll()
         for host in remoteHosts {
             await remoteStores[host.name]?.stop()
             transports[host.name]?.shutDown()
@@ -542,14 +1531,16 @@ public final class FleetStore {
     /// Formats the SSH command for `bareAlias` on `host` using this Mac's include state.
     public func sshCommandFor(host: HostID, bareAlias: String) -> String {
         let qualified = host.qualifiedName(bareAlias)
-        switch host {
-        case .local:
-            if localSshInclude.localInstalled { return "ssh \(qualified)" }
-            return "ssh -F \"\(localSshInclude.localConfigPath)\" \(qualified)"
-        case .remote:
-            if localSshInclude.remoteInstalled { return "ssh \(qualified)" }
-            return "ssh -F \"\(localSshInclude.remoteConfigPath)\" \(qualified)"
-        }
+        if localSshInclude.isEnabled { return "ssh \(qualified)" }
+        let ravineConf = localSshInclude.ravineConfPath
+        var isDir: ObjCBool = false
+        let hasRavineConf = !ravineConf.isEmpty
+            && FileManager.default.fileExists(atPath: ravineConf, isDirectory: &isDir)
+            && !isDir.boolValue
+        let confPath = hasRavineConf
+            ? ravineConf
+            : (host.isRemote ? localSshInclude.remoteConfigPath : localSshInclude.localConfigPath)
+        return "ssh -F \"\(confPath)\" \(qualified)"
     }
 
     /// The SSH details shown in the workspace More menu and SSH details popover for a computer.
@@ -558,17 +1549,20 @@ public final class FleetStore {
         let bareAlias = sshInfo?.sshAlias ?? computerName
         let qualified = ref.host.qualifiedName(bareAlias)
         let user = sshInfo?.user ?? "agent"
-        let state = ref.host.isRemote ? localSshInclude.remote : localSshInclude.local
-        let installed = ref.host.isRemote ? localSshInclude.remoteInstalled : localSshInclude.localInstalled
-        let configText: String = if let err = localSshInclude.error {
+        let installed = localSshInclude.isEnabled
+        let configText: String = if installed {
+            "installed in ~/.ssh/config"
+        } else if let err = localSshInclude.error {
             switch err {
-            case "not_regular": "~/.ssh/config is a symlink"
+            case "not_regular", "symlink": "~/.ssh/config is a symlink"
             case "not_yours": "~/.ssh/config is owned by another user"
             case "writable_by_others": "~/.ssh/config is writable by others"
             default: "not installed"
             }
+        } else if localSshInclude.needsManualEdit {
+            "~/.ssh/config is a symlink"
         } else {
-            switch state {
+            switch localSshInclude.state {
             case .first: "installed in ~/.ssh/config"
             case .misplaced: "misplaced in ~/.ssh/config"
             case .absent: "not installed"

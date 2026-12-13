@@ -171,6 +171,27 @@ fi
 if [[ -f "$opt_kernel" ]]; then
   cp "$opt_kernel" "$bundle/Contents/Resources/Image"
 fi
+# Optional Linux x86_64 server payload (staged in app/.linux-x86_64-out/).
+# Skip cleanly when absent (like app/.vm-out/ in debug mode) so debug builds do not fail without
+# Linux binaries; when present and complete, copy as non-executable (0644) data resources so
+# macOS codesigning seals them cleanly in Contents/Resources/linux_x86_64/.
+linux_x86_64_out="$app/.linux-x86_64-out"
+if [[ -d "$linux_x86_64_out" ]]; then
+  linux_payload=(ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux)
+  linux_missing=()
+  for f in "${linux_payload[@]}"; do
+    [[ -f "$linux_x86_64_out/$f" ]] || linux_missing+=("$f")
+  done
+  if [[ ${#linux_missing[@]} -eq 0 ]]; then
+    mkdir -p "$bundle/Contents/Resources/linux_x86_64"
+    for f in "${linux_payload[@]}"; do
+      cp "$linux_x86_64_out/$f" "$bundle/Contents/Resources/linux_x86_64/$f"
+      chmod 0644 "$bundle/Contents/Resources/linux_x86_64/$f"
+    done
+  else
+    echo "bundle-app.sh: note: skipping $linux_x86_64_out (missing: ${linux_missing[*]})" >&2
+  fi
+fi
 # Never bundle an ~800 MB Ubuntu disk.raw in release builds; ravine-engine downloads and prepares
 # <data>/base/disk.raw on first Linux computer setup. Debug builds allow an explicit opt-in via
 # RAVINE_BUNDLE_BASE_DISK for offline development, including sibling SSH base keys when present.

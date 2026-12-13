@@ -181,7 +181,7 @@ struct NewComputerPanel: View {
         VStack(alignment: .leading, spacing: 14) {
             if hostChoices.count > 1 {
                 VStack(alignment: .leading, spacing: 6) {
-                    SectionHeader("Host")
+                    SectionHeader("Server")
                     SegmentedGhostControl(options: hostChoices, active: pickedHost, title: \.displayName) { pickedHost = $0 }
                         .disabled(busy)
                         .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerHostPicker)

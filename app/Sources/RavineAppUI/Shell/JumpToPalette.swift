@@ -33,6 +33,7 @@ private struct JumpItem: Identifiable {
 struct JumpToPalette: View {
     let store: RavineStore
     let shell: ShellState
+    var fleet: FleetStore? = nil
 
     @State private var query = ""
     @State private var pickedId: String?
@@ -41,6 +42,9 @@ struct JumpToPalette: View {
     @FocusState private var fieldFocused: Bool
 
     @Environment(\.palette) private var palette
+    @Environment(\.fleet) private var envFleet
+
+    private var resolvedFleet: FleetStore? { fleet ?? envFleet }
 
     static let width: CGFloat = 560
     static let topInset: CGFloat = 64
@@ -74,6 +78,8 @@ struct JumpToPalette: View {
         .onAppear {
             fieldFocused = true
             loadCheckpoints()
+            resolvedFleet?.refreshLocalSshInclude()
+            resolvedFleet?.refreshCliLinkState()
             shell.registerInlineOverlayEscape(for: .panel(.jumpTo)) { cancelConfirmationIfNeeded() }
             AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: true)
         }
@@ -528,6 +534,9 @@ struct JumpToPalette: View {
         ) {
             shell.open(.extensions)
         })
+        if let resolvedFleet {
+            out += Self.serverGoToItems(fleet: resolvedFleet, shell: shell)
+        }
 
         // 2. Computers
         for computer in store.fleetSummary.computers {
@@ -601,6 +610,66 @@ struct JumpToPalette: View {
             })
         }
         return out
+    }
+
+    struct ServerGoToSpec: Equatable {
+        let id: String
+        let title: String
+        let detail: String?
+        let route: ServersPanelRoute
+    }
+
+    @MainActor
+    static func serverGoToSpecs(fleet: FleetStore) -> [ServerGoToSpec] {
+        var specs: [ServerGoToSpec] = [
+            ServerGoToSpec(
+                id: "servers-list",
+                title: DesignCopy.Onboarding.hostsTitle,
+                detail: nil,
+                route: .list),
+            ServerGoToSpec(
+                id: "servers-add",
+                title: DesignCopy.Onboarding.addHost,
+                detail: nil,
+                route: .add),
+            ServerGoToSpec(
+                id: "servers-this-mac",
+                title: DesignCopy.Onboarding.thisMac,
+                detail: nil,
+                route: .thisMac),
+        ]
+        if !fleet.localSshInclude.isEnabled {
+            specs.append(ServerGoToSpec(
+                id: "servers-enable-ssh",
+                title: DesignCopy.Onboarding.enableSsh,
+                detail: DesignCopy.Onboarding.thisMac,
+                route: .thisMac))
+        }
+        if fleet.cliLinkState.status != .linked {
+            specs.append(ServerGoToSpec(
+                id: "servers-install-cli",
+                title: DesignCopy.Onboarding.installCli,
+                detail: DesignCopy.Onboarding.thisMac,
+                route: .thisMac))
+        }
+        return specs
+    }
+
+    @MainActor
+    private static func serverGoToItems(fleet: FleetStore, shell: ShellState) -> [JumpItem] {
+        serverGoToSpecs(fleet: fleet).map { spec in
+            JumpItem(
+                id: spec.id,
+                title: spec.title,
+                section: .goTo,
+                detail: spec.detail
+            ) {
+                if spec.route == .add, case .live = fleet.addServerStage {
+                    fleet.resetAddServer()
+                }
+                shell.openServers(spec.route)
+            }
+        }
     }
 
     private func actions(on computer: ComputerRow, live: Bool) -> [JumpItem] {
