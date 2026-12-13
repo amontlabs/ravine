@@ -12,5 +12,6 @@
   "suggest": {
     "verdict": "take",
     "why": "One package model covers free nixpkgs, proprietary nixpkgs with reviewed hashes, and direct GitHub or https releases, with no vendor list hardcoded in the engine."
-  }
+  },
+  "verdict": "take"
 }
