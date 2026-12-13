@@ -1,8 +1,0 @@
-{
-  "asks": "How does a device let in after a computer was made come to sign in to it?",
-  "answer": "The host's engine holds the list of devices let in, and gives it to each computer when the computer starts and when the list changes. A base image no longer fixes the list. A device taken off the list is refused by every running computer at its next connection, and by a stopped one from its next start. Revoking a device does not close the host to it: whoever can still reach the host over SSH can let a key in again, and Ravine says so where it offers Revoke.",
-  "needs": [
-    "main-on-several-devices",
-    "computer-reached-over-ssh"
-  ]
-}

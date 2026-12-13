@@ -1,0 +1,87 @@
+{
+  "name": "A server updated in place, and uninstalled from the app",
+  "what": "Connecting from a newer Mac updates an older server in place without stopping running computers: the new engine adopts running helpers through backward-compatible lease reading and migrates stored state formats. Compatible wire protocol versions negotiate through Hello.versions so mixed-version Macs sharing a server keep working; a breaking protocol bump refuses cleanly on the older Mac app with a prompt to update while terminal ssh stays working. Remove server offers either Remove from this Mac (leaving Ravine and its computers on the server) or Uninstall and remove, which removes the three fixed user-owned install paths over SSH without sudo while keeping and naming the data folder.",
+  "needs": [
+    "server-set-up-from-add-server"
+  ],
+  "scenarios": [
+    {
+      "id": "older-server-updated-in-place-with-computers-running",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine"
+      ],
+      "given": "A server running an older Ravine version with an active computer and an open SSH session.",
+      "when": "A newer Mac connects to the server.",
+      "then": [
+        {
+          "id": "computers-stay-running",
+          "check": "The new programs are pushed and verified, ravine-engine restarts in place, and running computers and SSH sessions stay up."
+        },
+        {
+          "id": "state-and-secrets-kept",
+          "check": "Stored state migrates cleanly; computers, checkpoints and secrets are kept."
+        }
+      ]
+    },
+    {
+      "id": "mixed-version-macs-work-until-breaking-change",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "engine"
+      ],
+      "given": "A server updated to a newer compatible release, and a second Mac running an older app speaking an overlapping protocol version in Hello.versions.",
+      "when": "The older Mac connects to the server.",
+      "then": [
+        {
+          "id": "negotiates-compatible-version",
+          "check": "The engine negotiates the highest shared protocol version and the older Mac stays Live."
+        }
+      ]
+    },
+    {
+      "id": "older-mac-blocked-cleanly-on-breaking-version",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "engine"
+      ],
+      "given": "A server upgraded past a breaking protocol version that an older Mac app does not speak.",
+      "when": "The older Mac connects to the server.",
+      "contrast": "A Mac speaking an overlapping protocol version connects and stays Live.",
+      "then": [
+        {
+          "id": "prompts-mac-update-ssh-works",
+          "check": "The app refuses the incompatible engine with a prompt to update Ravine on this Mac (never offering to downgrade the server), while ssh <name>.<server> keeps working in the terminal."
+        }
+      ]
+    },
+    {
+      "id": "uninstall-from-app-removes-only-installed-paths",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli"
+      ],
+      "given": "A Linux server set up by Add server.",
+      "when": "The user chooses Uninstall and remove in Remove server (or runs ravine server uninstall).",
+      "then": [
+        {
+          "id": "installed-paths-removed",
+          "check": "The user systemd service is stopped and removed along with ~/.local/lib/ravine and ~/.local/bin/ravine, using no sudo."
+        },
+        {
+          "id": "data-kept-and-named",
+          "check": "The data folder is left untouched and its path is shown; the server is removed from this Mac."
+        }
+      ]
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Eliminates update lockouts on servers with running agents, lets teammates on adjacent app releases share servers cleanly while failing closed on breaking protocol changes, and makes non-root uninstall a one-click action."
+  }
+}

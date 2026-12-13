@@ -1,0 +1,13 @@
+{
+  "asks": "How does another Mac sign in to computers already made on a server?",
+  "answer": "The server's SSH key acts as an OpenSSH certificate authority trusted by its base image (`TrustedUserCAKeys`). When a Mac adds or syncs the server over SSH, the server signs that Mac's public key into a certificate (`CertificateFile`, no expiry, stripping agent, X11 and user-rc forwarding). Every computer trusts its server, so another Mac reaches running and stopped computers immediately without editing files inside them. SSH access to the server is the single access boundary: removing a lost Mac's key from the server's `~/.ssh/authorized_keys` cuts off its engine, secrets and computers at once.",
+  "needs": [
+    "main-on-several-devices",
+    "computer-reached-over-ssh",
+    "word-server"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Every computer's sshd is reachable only through `ssh <server> ravine proxy-vm`, so SSH login to the server is already the authority. A server CA lets a second Mac reach existing computers with zero guest writes and removes per-device key lists and misleading in-app revoke buttons."
+  }
+}

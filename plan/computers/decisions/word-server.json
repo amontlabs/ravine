@@ -1,0 +1,23 @@
+{
+  "asks": "What word names another machine running Ravine, so it does not collide with a network host in Boundary?",
+  "answer": "Server. Boundary keeps host for network addresses such as api.anthropic.com, which is already in rules, the protocol and the record. Another machine that runs Ravine and holds computers is a server, while the local Mac stays This Mac.",
+  "needs": [
+    "multi-host-fleet"
+  ],
+  "sets": [
+    {
+      "in": "words",
+      "word": "server",
+      "means": "Another machine that runs Ravine and holds computers, reached over SSH."
+    },
+    {
+      "in": "words",
+      "word": "host",
+      "means": "A network address a computer reaches through its boundary, such as api.anthropic.com."
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Boundary's host is already frozen in rules, records and wire protocol v9; naming remote compute boxes Server removes the duplicate 'Hosts' / 'Add host' UI labels without colliding with 'virtual machine'."
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "name": "A Linux server set up from Add server",
+  "what": "Add server runs a read-only check over SSH (OS/arch, /dev/kvm, copy-on-write storage, user systemd linger, installed Ravine version). If root is needed (such as adding the user to kvm or enabling linger), Ravine shows one command to run as root and installs nothing until the check passes. When ready, the Mac pushes its bundled Linux programs and VM runtime over SSH to three fixed paths under ~/.local, verifies SHA-256 before making anything executable, starts the user service, and signs this Mac's SSH key with the server's CA so ssh reaches every computer immediately. The server downloads nothing and nothing runs as root.",
+  "needs": [
+    "multi-host-fleet",
+    "linux-server-host",
+    "server-ssh-certificate-authority"
+  ],
+  "scenarios": [
+    {
+      "id": "fresh-linux-server-set-up-from-add-server",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine"
+      ],
+      "given": "A fresh Ubuntu x86_64 server reachable over SSH whose user can open /dev/kvm, has copy-on-write storage and user systemd linger enabled, and has no Ravine installed.",
+      "when": "The user enters user@server in Add server, reviews the check, and presses Install and add.",
+      "then": [
+        {
+          "id": "programs-and-runtime-verified",
+          "check": "Bundled Linux programs and VM runtime are transferred over SSH, SHA-256 verified before chmod +x, and placed in the three fixed paths under ~/.local."
+        },
+        {
+          "id": "server-is-live",
+          "check": "The user systemd service is active and the server is Live in the app."
+        },
+        {
+          "id": "no-root-no-downloads",
+          "check": "No command ran as root and the server fetched nothing from the network."
+        }
+      ]
+    },
+    {
+      "id": "second-mac-reaches-existing-computers",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine"
+      ],
+      "given": "A Linux server with a running computer and a stopped computer already made from Mac A.",
+      "when": "Mac B adds the same server in Add server.",
+      "then": [
+        {
+          "id": "skips-install-signs-key",
+          "check": "Setup sees Ravine is already installed, signs Mac B's public key with the server's CA, and writes CertificateFile into Mac B's remote.conf."
+        },
+        {
+          "id": "reaches-existing-computers",
+          "check": "Mac B signs in to the running computer immediately and to the stopped computer once started, with no base image rebuild."
+        }
+      ]
+    },
+    {
+      "id": "setup-names-what-only-root-can-do",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "cli"
+      ],
+      "given": "A Linux server whose user cannot open /dev/kvm or whose user systemd linger is off.",
+      "when": "The user checks the server in Add server.",
+      "contrast": "A server passing all checks offers Install and add with no root command.",
+      "then": [
+        {
+          "id": "root-command-shown-nothing-installed",
+          "check": "Add server shows the single command to run as root and installs nothing until Check again passes."
+        }
+      ]
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Replaces manual binary copying and hand-editing engine/scripts/ravine-engine.service with a read-only check, verified push from the signed Mac app, and instant second-Mac onboarding via the server CA."
+  }
+}

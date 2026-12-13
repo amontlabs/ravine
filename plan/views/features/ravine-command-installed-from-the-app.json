@@ -1,6 +1,6 @@
 {
   "name": "The ravine command installed from the app",
-  "what": "Where the app shows a command to run, Install CLI puts `ravine` on your PATH with one click, as a link in `~/.local/bin` to the program inside Ravine.app. It asks for no password, and says when that folder is not on your PATH.",
+  "what": "Install CLI (under This Mac and Command Palette) links `ravine` into a user-writable directory already on your PATH (such as /opt/homebrew/bin or /usr/local/bin, falling back to ~/.local/bin) pointing to Contents/Helpers/ravine inside Ravine.app. No password, never replaces a file you already own, and stays out of first-run onboarding.",
   "needs": [
     "mac-app",
     "ravine-command"
@@ -13,12 +13,12 @@
         "app",
         "cli"
       ],
-      "given": "A Mac with Ravine.app and no `ravine` on the PATH.",
-      "when": "The user presses Install CLI.",
+      "given": "A Mac with Ravine.app and no `ravine` on PATH.",
+      "when": "The user clicks Install CLI under This Mac or in Command Palette.",
       "then": [
         {
           "id": "link-points-into-the-app",
-          "check": "`~/.local/bin/ravine` is a link to `Contents/Helpers/ravine` of the running app."
+          "check": "The created symlink in the chosen user-writable PATH directory points to Contents/Helpers/ravine of the running app."
         }
       ]
     },
@@ -28,19 +28,19 @@
       "surfaces": [
         "app"
       ],
-      "given": "`~/.local/bin/ravine` is a regular file, or a link to something outside Ravine.app.",
-      "when": "The user presses Install CLI.",
-      "contrast": "With no file there, the link is made.",
+      "given": "A regular file, or a symlink outside Ravine.app, already exists at the target path.",
+      "when": "The user clicks Install CLI.",
+      "contrast": "With no file at the target path, the symlink is created.",
       "then": [
         {
           "id": "left-as-it-is",
-          "check": "The file is left as it is and the app names it."
+          "check": "The existing file is untouched and the app names its path."
         }
       ]
     }
   ],
   "suggest": {
     "verdict": "take",
-    "why": "No taken entry covers writing outside Ravine's data directory for the command."
+    "why": "Keeps CLI linking optional and out of onboarding while avoiding the default macOS ~/.local/bin PATH trap whenever a user-writable PATH directory like /opt/homebrew/bin exists."
   }
 }
