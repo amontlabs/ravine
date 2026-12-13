@@ -4313,9 +4313,14 @@ const ACT = {
   'fleet-opts': () => { S.fleet.add.opts = !S.fleet.add.opts; renderHostsPanel(); later(0, () => $(S.fleet.add.opts ? '#hostName' : '#hostTarget')?.focus()); },
   'fleet-copy-cmd': a => { copyText(a.dataset.cmd || ''); fleetCopied(a.dataset.key || 'cmd'); },
   'fleet-grow': () => { S.fleet.growOpen = !S.fleet.growOpen; S.fleet.removeAsk = null; renderHostsPanel(); fleetToEnd(); syncHarness(); },
-  'fleet-remove-ask': a => { S.fleet.removeAsk = a.dataset.host; S.fleet.growOpen = false; renderHostsPanel(); fleetToEnd(); syncHarness(); },
-  'fleet-remove-cancel': () => { S.fleet.removeAsk = null; renderHostsPanel(); syncHarness(); },
+  'fleet-remove-ask': a => { S.fleet.removeAsk = a.dataset.host; S.fleet.uninstalling = false; S.fleet.growOpen = false; renderHostsPanel(); fleetToEnd(); syncHarness(); },
+  'fleet-remove-cancel': () => { S.fleet.removeAsk = null; S.fleet.uninstalling = false; renderHostsPanel(); syncHarness(); },
   'fleet-remove': a => fleetRemove(a.dataset.host),
+  'fleet-uninstall': a => {
+    const n = a.dataset.host;
+    S.fleet.uninstalling = true; renderHostsPanel();
+    later(900, () => { if (S.fleet.uninstalling && S.fleet.removeAsk === n) { S.fleet.uninstalling = false; fleetRemove(n); } });
+  },
   'fleet-check': () => fleetCheckHost(),
   'fleet-install': () => fleetSetAdd('sending'),
   'fleet-add-state': a => fleetSetAdd(a.dataset.state),
@@ -5270,7 +5275,7 @@ const fleetWaiting = (host, cid) => { const c = S.W.hostComps[host].get(cid); re
 function fleetGroupHTML(host, name, target) {
   const r = fleetReachOf(host), live = r.state === 'live', badge = hostBadge(r), sel = S.fleet.host === host;
   const ids = sel ? S.W.order : (S.W.hostOrder[host] || []);
-  const head = `<button class="fh${sel && S.view === 'overview' ? ' act' : ''}" data-act="fleet-host" data-host="${esc(host)}" title="${esc(target ? 'ssh ' + target : name)}" aria-label="${esc(name + ', ' + badge)}"><i class="cdot ${r.state}"></i><span class="nm">${esc(name)}</span><span class="grow"></span><span class="hbadge${live ? '' : r.id === 'version' ? ' ver' : ' off'}">&lrm;${esc(badge)}&lrm;</span></button>`;
+  const head = `<button class="fh${sel && S.view === 'overview' ? ' act' : ''}" data-act="fleet-host" data-host="${esc(host)}" title="${esc(target ? 'ssh ' + target : name)}" aria-label="${esc(name + ', ' + badge)}"><i class="cdot ${r.state}"></i><span class="nm">${esc(name)}</span><span class="grow"></span><span class="hbadge${live ? '' : (r.id === 'version' || r.id === 'updating') ? ' ver' : ' off'}">&lrm;${esc(badge)}&lrm;</span></button>`;
   const rows = ids.map(cid => {
     const c = S.W.hostComps[host].get(cid), q = qualifiedName(host, cid), n = fleetWaiting(host, cid), mk = c.state === 'running' ? '' : c.state === 'paused' ? 'paused' : 'stopped';
     return `<button class="fc${sel && S.view === 'computer' && S.cid === cid ? ' act' : ''}${live ? '' : ' off'}" data-act="fleet-comp" data-host="${esc(host)}" data-cid="${esc(cid)}" title="${esc(q)}" aria-label="${esc(live ? q : q + ', host offline')}"><i class="smk ${mk}"></i><span class="nm">${esc(cid)}</span><span class="grow"></span>${n > 0 ? `<span class="wcount">${n}</span>` : ''}</button>`;
@@ -5336,10 +5341,11 @@ function hostDetailHTML(h) {
     <dt>${esc(ONB.rowAccess)}</dt><dd class="sans">${esc(fmtOnb(ONB.accessNote, { target: h.sshTarget }))}</dd></dl>`;
   const down = r.state === 'offline' ? `<div class="swhy">${esc(fmtOnb(ONB.outsideRavineHint, { target: h.sshTarget }))}</div>` : '';
   const grow = linux && S.fleet.growOpen ? `<div class="hsec"><div class="sh">${esc(ONB.growStore)}</div><div class="swhy">${esc(ONB.growStoreWhy)}</div>${cmdBoxHTML(growCommand(h), 'grow')}</div>` : '';
-  const asking = S.fleet.removeAsk === n;
-  const remove = asking ? `<div class="hsec cf"><b>${esc(fmtOnb(ONB.removeHostAsk, { host: n }))}</b><div class="swhy">${esc(fmtOnb(ONB.removeHostWhy, { host: n }))}</div>
-    ${linux ? discHTML('uninstall', fmtOnb(ONB.removeHostUninstall, { host: n }), '', `<div class="swhy">${esc(ONB.removeHostUninstallWhy)}</div>` + cmdBoxHTML('ssh -t ' + h.sshTarget + ' ravine server uninstall', 'uninstall')) : ''}</div>` : '';
-  const foot = asking ? `<span class="grow"></span><button class="btn sm" data-act="fleet-remove-cancel">${esc(ONB.cancel)}</button><button class="btn danger sm" data-act="fleet-remove" data-host="${esc(n)}">${esc(ONB.remove)}</button>`
+  const asking = S.fleet.removeAsk === n, busy = S.fleet.uninstalling;
+  const remove = asking ? `<div class="hsec cf">${busy ? `<div class="phd"><span class="mk"><span class="spin"></span></span><div class="tx"><b>${esc(fmtOnb(ONB.uninstalling, { host: n }))}</b></div></div>`
+    : `<b>${esc(fmtOnb(ONB.removeHostAsk, { host: n }))}</b><div class="swhy">${esc(fmtOnb(ONB.removeHostWhy, { host: n }))}</div>`}</div>` : '';
+  const foot = asking ? (busy ? `<span class="grow"></span>`
+    : `<button class="btn ghost sm" data-act="fleet-remove-cancel">${esc(ONB.cancel)}</button><span class="grow"></span><button class="btn sm" data-act="fleet-remove" data-host="${esc(n)}">${esc(ONB.removeFromMac)}</button>${linux ? `<button class="btn danger sm" data-act="fleet-uninstall" data-host="${esc(n)}">${esc(ONB.removeAndUninstall)}</button>` : ''}`)
     : `${linux ? `<button class="btn ghost sm" data-act="fleet-grow" aria-pressed="${S.fleet.growOpen}">${ic('disk', 's12')}${esc(ONB.growStore)}</button>` : ''}<span class="grow"></span><button class="btn ghost sm" data-act="fleet-remove-ask" data-host="${esc(n)}">${esc(ONB.removeHost)}</button>`;
   return `${panelHeadHTML(n)}<div class="hbody"><div class="hsec">${kv}${down}${hostUpdateHTML(h)}</div>${grow}${remove}</div><div class="hfoot">${foot}</div>`;
 }
@@ -5380,22 +5386,22 @@ function addHostHTML() {
       <div class="fld"><label class="lb" for="hostDir">${esc(ONB.dataFolderField)}</label><label class="inp"><input id="hostDir" value="${esc(A.dir)}" placeholder="${esc(ONB.dataFolderPlaceholder)}" autocomplete="off" spellcheck="false"></label></div>` : ''}`;
     foot = `${S.fleet.err ? `<span class="ferr" id="hostErr" role="alert">${esc(S.fleet.err)}</span>` : `<span class="hint" id="hostErr">${esc(ONB.checkChangesNothing)}</span>`}<button class="btn primary sm" data-act="fleet-check" ${target ? '' : 'disabled'}>${esc(ONB.checkHost)}</button>`;
   } else if (st === 'checking') {
-    body = planHeadHTML('wait', fmtOnb(ONB.checkingHost, { target }), ONB.checkingDetail);
+    body = planHeadHTML('wait', fmtOnb(ONB.checkingHost, { target }));
     foot = `<span class="hint">${esc(ONB.checkChangesNothing)}</span>${go(ONB.cancel, 'target', false)}`;
   } else if (st === 'plan-ready') {
-    body = planHeadHTML('ok', fmtOnb(ONB.planReadyTitle, { host, version: v.local }), ONB.planReadyDetail) + `<div class="discs">${planChecksHTML(false)}${planAddsHTML()}</div>`;
+    body = planHeadHTML('ok', fmtOnb(ONB.planReadyTitle, { host }), fmtOnb(ONB.planReadyDetail, { host, version: v.local })) + `<div class="discs">${planChecksHTML(false)}${planAddsHTML()}</div>`;
     foot = edit + `<button class="btn primary sm" data-act="fleet-install">${esc(ONB.installAndAdd)}</button>`;
   } else if (st === 'plan-root') {
-    body = planHeadHTML('amber', fmtOnb(ONB.rootStepTitle, { host }), ONB.rootStepWhy) + cmdBoxHTML(f.rootCommand, 'rootcmd', true) + `<div class="discs">${planChecksHTML(true)}</div>`;
+    body = planHeadHTML('amber', fmtOnb(ONB.rootStepTitle, { host }), fmtOnb(ONB.rootStepWhy, { host })) + cmdBoxHTML(f.rootCommand, 'rootcmd', true) + `<div class="discs">${planChecksHTML(true)}</div>`;
     foot = edit + go(ONB.checkAgain, 'checking');
   } else if (st === 'plan-installed') {
-    body = planHeadHTML('ok', fmtOnb(ONB.planInstalledTitle, { host, version: v.local }), fmtOnb(ONB.planInstalledDetail, { host }));
+    body = planHeadHTML('ok', fmtOnb(ONB.planInstalledTitle, { host, version: v.local }), ONB.planInstalledDetail);
     foot = edit + go(ONB.addHostOnly, 'live');
   } else if (st === 'version-mismatch') {
     body = planHeadHTML('amber', fmtOnb(ONB.planOtherVersionTitle, { host, remoteVersion: v.older }), fmtOnb(ONB.planOtherVersionDetail, { host, localVersion: v.local }));
     foot = edit + `<button class="btn primary sm" data-act="fleet-install">${esc(ONB.updateAndAdd)}</button>`;
   } else if (st === 'host-newer') {
-    body = planHeadHTML('amber', fmtOnb(ONB.planNewerTitle, { host }), fmtOnb(ONB.hostNewer, { host, remoteVersion: v.newer, localVersion: v.local }));
+    body = planHeadHTML('amber', fmtOnb(ONB.planNewerTitle, { host, remoteVersion: v.newer }), fmtOnb(ONB.hostNewer, { host, remoteVersion: v.newer, localVersion: v.local }));
     foot = edit + go(ONB.checkAgain, 'checking', false);
   } else if (st === 'unreachable') {
     body = planHeadHTML('bad', fmtOnb(ONB.hostUnreachable, { target }), fmtOnb(ONB.outsideRavineHint, { target }));
@@ -5411,10 +5417,10 @@ function addHostHTML() {
     body = planHeadHTML('bad', ONB.failHashTitle, fmtOnb(ONB.failHashDetail, { file: 'ravine-helper', host }));
     foot = edit + `<button class="btn primary sm" data-act="fleet-install">${esc(ONB.tryAgain)}</button>`;
   } else if (st === 'fail-start') {
-    body = planHeadHTML('bad', fmtOnb(ONB.failStartTitle, { host }), ONB.failStartDetail) + cmdBoxHTML('ssh ' + target + ' journalctl --user -u ravine-engine -n 40', 'jcmd', true);
+    body = planHeadHTML('bad', fmtOnb(ONB.failStartTitle, { host }), fmtOnb(ONB.failStartDetail, { host })) + cmdBoxHTML('ssh ' + target + ' journalctl --user -u ravine-engine -n 40', 'jcmd', true);
     foot = edit + go(ONB.checkAgain, 'checking');
   } else {
-    body = planHeadHTML('ok', fmtOnb(ONB.hostLiveTitle, { host }), fmtOnb(ONB.hostLiveDetail, { host }), fmtOnb(ONB.secretsRootNew, { host }));
+    body = planHeadHTML('ok', fmtOnb(ONB.hostLiveTitle, { host }), fmtOnb(ONB.hostLiveDetail, { host }));
     foot = `<span class="grow"></span><button class="btn sm" data-act="fleet-add-done">${esc(ONB.done)}</button><button class="btn primary sm" data-act="fleet-open-host" data-host="${esc(host)}">${esc(fmtOnb(ONB.openHost, { host }))}</button>`;
   }
   return `${panelHeadHTML(ONB.addHost)}${addStepsHTML(step)}<div class="hbody"><div class="hsec" style="gap:12px">${body}</div></div><div class="hfoot">${foot}</div>`;

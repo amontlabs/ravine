@@ -1473,21 +1473,21 @@ window.RAVINE_SCENARIOS = Object.freeze({
         },
         {
           "id": "kvm",
-          "what": "/dev/kvm open to me",
+          "what": "/dev/kvm readable",
           "found": "kvm group",
-          "rootStep": "/dev/kvm is closed to me"
+          "rootStep": "/dev/kvm permission denied"
         },
         {
           "id": "store",
-          "what": "Store that shares data between forks",
+          "what": "Copy-on-write storage",
           "found": "XFS reflink",
           "rootStep": null
         },
         {
           "id": "linger",
-          "what": "User services kept after sign-out",
-          "found": "linger on",
-          "rootStep": "User services stop when me signs out"
+          "what": "User systemd linger",
+          "found": "on",
+          "rootStep": "User linger off"
         }
       ],
       "installList": [
@@ -1507,7 +1507,6 @@ window.RAVINE_SCENARIOS = Object.freeze({
       "sshInclude": [
         "Include \"~/Library/Application Support/Ravine/ssh/ravine.conf\""
       ],
-      "uninstall": "ssh -t me@devbox ravine server uninstall",
       "rootCommand": "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'"
     }
   ]

@@ -391,9 +391,9 @@
       "newHost": { "name": "gpu-box", "sshTarget": "me@gpu-box", "system": "Linux x86_64" },
       "checks": [
         { "id": "system", "what": "Linux x86_64", "found": "Ubuntu 26.04", "rootStep": null },
-        { "id": "kvm", "what": "/dev/kvm open to me", "found": "kvm group", "rootStep": "/dev/kvm is closed to me" },
-        { "id": "store", "what": "Store that shares data between forks", "found": "XFS reflink", "rootStep": null },
-        { "id": "linger", "what": "User services kept after sign-out", "found": "linger on", "rootStep": "User services stop when me signs out" }
+        { "id": "kvm", "what": "/dev/kvm readable", "found": "kvm group", "rootStep": "/dev/kvm permission denied" },
+        { "id": "store", "what": "Copy-on-write storage", "found": "XFS reflink", "rootStep": null },
+        { "id": "linger", "what": "User systemd linger", "found": "on", "rootStep": "User linger off" }
       ],
       "installList": [
         { "path": "~/.local/lib/ravine/0.2.0/", "kind": "programs & VM runtime" },
@@ -403,7 +403,6 @@
       "sshInclude": [
         "Include \"~/Library/Application Support/Ravine/ssh/ravine.conf\""
       ],
-      "uninstall": "ssh -t me@devbox ravine server uninstall",
       "rootCommand": "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'"
     }
   ]
