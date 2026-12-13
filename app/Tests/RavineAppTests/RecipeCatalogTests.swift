@@ -14,13 +14,11 @@ import Testing
         system = "ubuntu-26.04"
 
         [packages]
+        claude-code = "latest"
+        codex = "github:openai/codex"
         git = "latest"
-        node = "22"
+        nodejs_26 = "latest"
         ripgrep = "latest"
-
-        [agents]
-        claude-code = { version = "2.1.345", sha256_arm64 = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", sha256_x86_64 = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1" }
-        codex = { version = "0.50.0", sha256 = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3" }
 
         [computer]
         cpus = 4
@@ -37,51 +35,81 @@ import Testing
 
     static let devLock = """
         {
-          "lock_version": 1,
+          "lock_version": 2,
           "system": "ubuntu-26.04",
           "nix_version": "2.31.3",
-          "nixpkgs_rev": "b6018f87da91d19d0ab4cf979885689b469cdd41",
-          "packages": [
+          "nixpkgs": [
             {
-              "name": "git",
-              "version": "latest",
-              "attr": "git"
-            },
-            {
-              "name": "node",
-              "version": "22",
-              "attr": "nodejs_22"
-            },
-            {
-              "name": "ripgrep",
-              "version": "latest",
-              "attr": "ripgrep"
+              "id": "a",
+              "branch": "nixpkgs-unstable",
+              "rev": "0123456789abcdef0123456789abcdef01234567",
+              "nar_hash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             }
           ],
-          "agents": [
+          "packages": [
             {
               "name": "claude-code",
-              "version": "2.1.345",
+              "origin": "nixpkgs",
+              "asks": "latest",
+              "version": "2.1.337",
+              "nixpkgs": "a",
+              "licence": "unfree",
               "arm64": {
-                "url": "https://downloads.claude.ai/claude-code-releases/2.1.345/linux-arm64/claude",
-                "sha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+                "prebuilt": false,
+                "downloads": ["https://downloads.claude.ai/claude-code-releases/2.1.337/linux-arm64/claude.zst"]
               },
               "x86_64": {
-                "url": "https://downloads.claude.ai/claude-code-releases/2.1.345/linux-x64/claude",
-                "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+                "prebuilt": false,
+                "downloads": ["https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude.zst"]
               }
             },
             {
               "name": "codex",
-              "version": "0.50.0",
+              "origin": "github",
+              "repo": "openai/codex",
+              "asks": "latest",
+              "version": "0.177.4",
+              "bin": "codex",
               "arm64": {
-                "url": "https://github.com/openai/codex/releases/download/rust-v0.50.0/codex-aarch64-unknown-linux-musl.tar.gz",
-                "sha256": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+                "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-unknown-linux-musl.tar.gz",
+                "sha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+                "hosts": ["github.com", "release-assets.githubusercontent.com"]
               },
               "x86_64": {
-                "url": "https://github.com/openai/codex/releases/download/rust-v0.50.0/codex-x86_64-unknown-linux-musl.tar.gz",
-                "sha256": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+                "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-unknown-linux-musl.tar.gz",
+                "sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+                "hosts": ["github.com", "release-assets.githubusercontent.com"]
               }
+            },
+            {
+              "name": "git",
+              "origin": "nixpkgs",
+              "asks": "latest",
+              "version": "2.49.0",
+              "nixpkgs": "a",
+              "licence": "free",
+              "arm64": { "prebuilt": true },
+              "x86_64": { "prebuilt": true }
+            },
+            {
+              "name": "nodejs_26",
+              "origin": "nixpkgs",
+              "asks": "latest",
+              "version": "26.14.0",
+              "nixpkgs": "a",
+              "licence": "free",
+              "arm64": { "prebuilt": true },
+              "x86_64": { "prebuilt": true }
+            },
+            {
+              "name": "ripgrep",
+              "origin": "nixpkgs",
+              "asks": "latest",
+              "version": "14.1.1",
+              "nixpkgs": "a",
+              "licence": "free",
+              "arm64": { "prebuilt": true },
+              "x86_64": { "prebuilt": true }
             }
           ],
           "recipe_sha256": "b958f07e52fbc5e66f622b70bc20723dfb77ae2911ee0f7e92ab5d8b60a1d2e5",
@@ -93,6 +121,26 @@ import Testing
     static let bareRecipe = "system = \"ubuntu-26.04\"\n"
 
     static let bareLock = """
+        {
+          "lock_version": 2,
+          "system": "ubuntu-26.04",
+          "nix_version": "2.31.3",
+          "nixpkgs": [
+            {
+              "id": "a",
+              "branch": "nixpkgs-unstable",
+              "rev": "0123456789abcdef0123456789abcdef01234567",
+              "nar_hash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            }
+          ],
+          "packages": [],
+          "recipe_sha256": "b605ef9898774e6fd38ae38f0623ced8ff676e5d55bbe256d6d8975c1245279f",
+          "content_hash": "637b2114c4f10e904b610cde40f64167b68b9dfe0899c29cf2346777c2db3c92"
+        }
+
+        """
+
+    static let legacyV1Lock = """
         {
           "lock_version": 1,
           "system": "ubuntu-26.04",
@@ -143,19 +191,21 @@ import Testing
         let dev = try #require(recipes.last)
         #expect(dev.system == "ubuntu-26.04")
         #expect(dev.packages == [
-            RecipeItem(name: "git", version: "latest"), RecipeItem(name: "node", version: "22"),
-            RecipeItem(name: "ripgrep", version: "latest"),
+            RecipeItem(name: "claude-code", version: "2.1.337", origin: "nixpkgs", isUnfree: true),
+            RecipeItem(name: "codex", version: "0.177.4", origin: "github", isUnfree: false),
+            RecipeItem(name: "git", version: "2.49.0", origin: "nixpkgs", isUnfree: false),
+            RecipeItem(name: "nodejs_26", version: "26.14.0", origin: "nixpkgs", isUnfree: false),
+            RecipeItem(name: "ripgrep", version: "14.1.1", origin: "nixpkgs", isUnfree: false),
         ])
-        #expect(dev.agents == [RecipeItem(name: "claude-code", version: "2.1.345"), RecipeItem(name: "codex", version: "0.50.0")])
         #expect(dev.allowedHosts == ["api.anthropic.com", "github.com"])
         #expect(dev.requiredSecrets == ["GITHUB_TOKEN"])
         #expect(dev.contentHash == "235d8066d217469b8a2b294279eefd1d1537bf1c4672f36f1b9c7d149d19d315")
         #expect(dev.nixVersion == "2.31.3")
-        #expect(dev.nixpkgsRev == "b6018f87da91d19d0ab4cf979885689b469cdd41")
+        #expect(dev.nixpkgsRev == "0123456789abcdef0123456789abcdef01234567")
 
         // The recipe that adds nothing is a recipe too, with nothing to allow or attach.
         let bare = try #require(recipes.first)
-        #expect(bare.packages.isEmpty && bare.agents.isEmpty && bare.allowedHosts.isEmpty && bare.requiredSecrets.isEmpty)
+        #expect(bare.packages.isEmpty && bare.allowedHosts.isEmpty && bare.requiredSecrets.isEmpty)
         #expect(catalog.entry(named: "dev") == dev)
         #expect(catalog.entry(named: "missing") == nil)
     }
@@ -176,6 +226,7 @@ import Testing
         try data.register("no-lock", recipe: Self.devRecipe, lock: nil)
         try data.register("no-recipe", recipe: nil, lock: Self.devLock)
         try data.register("bad-lock", recipe: Self.devRecipe, lock: "{ not json")
+        try data.register("old-v1", recipe: Self.bareRecipe, lock: Self.legacyV1Lock)
         try data.register("bad-list", recipe: "system = \"ubuntu-26.04\"\n\n[rules]\nallow = \"github.com\"\n", lock: Self.bareLock)
 
         #expect(RecipeCatalog(dataDirectory: data.path).recipes().map(\.name) == ["dev"])
@@ -193,21 +244,20 @@ import Testing
 
     // MARK: What the dialog shows of the recipe picked
 
-    @Test func aRecipePickedShowsItsSystemPackagesAgentsAllowedHostsAndSecretsALineEach() throws {
+    @Test func aRecipePickedShowsItsSystemPackagesAllowedHostsAndSecretsALineEach() throws {
         let dev = try #require(RecipeCatalog.entry(name: "dev", recipe: Self.devRecipe, lock: Data(Self.devLock.utf8)))
         #expect(dev.summary.map(\.kind) == RecipeSummaryRow.Kind.allCases)
-        #expect(dev.summary.map(\.title) == ["System", "Packages", "Agents", "Allowed hosts", "Secrets needed"])
+        #expect(dev.summary.map(\.title) == ["System", "Packages", "Allowed hosts", "Secrets needed"])
         #expect(dev.summary.map(\.text) == [
             "ubuntu-26.04",
-            "git latest, node 22, ripgrep latest",
-            "claude-code 2.1.345, codex 0.50.0",
+            "claude-code 2.1.337, codex 0.177.4, git 2.49.0, nodejs_26 26.14.0, ripgrep 14.1.1",
             "api.anthropic.com, github.com",
             "GITHUB_TOKEN",
         ])
 
         // What a recipe leaves out is said, never left blank.
         let bare = try #require(RecipeCatalog.entry(name: "bare", recipe: Self.bareRecipe, lock: Data(Self.bareLock.utf8)))
-        #expect(bare.summary.map(\.text) == ["ubuntu-26.04", "None", "None", "None", "None"])
+        #expect(bare.summary.map(\.text) == ["ubuntu-26.04", "None", "None", "None"])
     }
 
     @Test func aComputerStartsBlankOrFromARecipe() {
@@ -245,7 +295,7 @@ import Testing
         #expect(RecipeText.strings(in: "[rules]\nallow = []\n", section: "rules", key: "allow") == [])
 
         // A key of that name in another section is another key.
-        let elsewhere = "system = \"ubuntu-26.04\"\n\n[agents.claude-code]\nallow = [\"not-a-host\"]\n\n[secrets]\nallow = [\"NOT_A_HOST\"]\n"
+        let elsewhere = "system = \"ubuntu-26.04\"\n\n[packages]\nallow = \"latest\"\n\n[secrets]\nallow = [\"NOT_A_HOST\"]\n"
         #expect(RecipeText.strings(in: elsewhere, section: "rules", key: "allow") == [])
 
         // What is no list of strings is not read as one.
