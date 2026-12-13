@@ -20,7 +20,8 @@
           "id": "link-points-into-the-app",
           "check": "The created symlink in the chosen user-writable PATH directory points to Contents/Helpers/ravine of the running app."
         }
-      ]
+      ],
+      "at": "app/Tests/RavineClientTests/ServerSetupAndLinkTests.swift::cliLinkInstallsRemovesAndRefusesToReplaceExistingFile"
     },
     {
       "id": "install-cli-never-replaces-a-file-of-yours",
@@ -36,7 +37,8 @@
           "id": "left-as-it-is",
           "check": "The existing file is untouched and the app names its path."
         }
-      ]
+      ],
+      "at": "engine/src/io/cli_link.zig::install refuses to replace an existing regular file and leaves its bytes untouched, with clean contrast"
     }
   ],
   "suggest": {

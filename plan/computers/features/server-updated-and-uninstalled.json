@@ -24,7 +24,8 @@
           "id": "state-and-secrets-kept",
           "check": "Stored state migrates cleanly; computers, checkpoints and secrets are kept."
         }
-      ]
+      ],
+      "at": "engine/test/engine_test.zig::engine boots cleanly on a genuine v11 state file and upgrades it to v12 while preserving computers, checkpoints, history, and secrets"
     },
     {
       "id": "mixed-version-macs-work-until-breaking-change",
@@ -40,7 +41,8 @@
           "id": "negotiates-compatible-version",
           "check": "The engine negotiates the highest shared protocol version and the older Mac stays Live."
         }
-      ]
+      ],
+      "at": "engine/test/engine_test.zig::Hello.versions negotiates highest shared version across live clients and followers, and fails closed on breaking versions"
     },
     {
       "id": "older-mac-blocked-cleanly-on-breaking-version",
@@ -57,7 +59,8 @@
           "id": "prompts-mac-update-ssh-works",
           "check": "The app refuses the incompatible engine with a prompt to update Ravine on this Mac (never offering to downgrade the server), while ssh <name>.<server> keeps working in the terminal."
         }
-      ]
+      ],
+      "at": "app/Tests/RavineAppTests/MultiHostFleetTests.swift::inPlaceUpdateKeepsComputersUpAndBreakingVersionPromptsMacUpdate"
     },
     {
       "id": "uninstall-from-app-removes-only-installed-paths",
@@ -77,7 +80,8 @@
           "id": "data-kept-and-named",
           "check": "The data folder is left untouched and its path is shown; the server is removed from this Mac."
         }
-      ]
+      ],
+      "at": "app/Tests/RavineAppTests/MultiHostFleetTests.swift::uninstallAndRemoveHostDropsRegistryAndReturnsKeptDataDir"
     }
   ],
   "suggest": {
