@@ -244,5 +244,9 @@
   {
     "word": "host",
     "means": "A network address a computer reaches through its boundary, such as api.anthropic.com."
+  },
+  {
+    "word": "lock",
+    "means": "The exact resolved record of a recipe: each package's commit or download address, version, checksum and build hosts."
   }
 ]
