@@ -8,5 +8,6 @@
   "suggest": {
     "verdict": "take",
     "why": "You decide when versions move, single-package updates work uniformly for every package, and exact pins stay put instead of freezing the whole recipe."
-  }
+  },
+  "verdict": "take"
 }
