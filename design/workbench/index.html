@@ -875,7 +875,7 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <button class="b" data-sc="10"><span class="n">10</span>Import<span class="long"> from your Mac</span></button>
     <button class="b" data-sc="10"><span class="n">0</span>Services<span class="long"> on this Mac</span></button>
     <button class="b" data-sc="11"><span class="n">11</span>Ports<span class="long"> · from your Mac</span></button>
-    <button class="b" data-sc="12"><span class="n">12</span>Fleet<span class="long"> · Hosts</span></button>
+    <button class="b" data-sc="12"><span class="n">12</span>Fleet<span class="long"> · Servers</span></button>
   </div>
   <div class="g" id="hz-fleet" hidden><span class="lb">View</span></div>
   <div class="g" id="hz-fstate" hidden></div>
@@ -4313,7 +4313,7 @@ const ACT = {
   'fleet-opts': () => { S.fleet.add.opts = !S.fleet.add.opts; renderHostsPanel(); later(0, () => $(S.fleet.add.opts ? '#hostName' : '#hostTarget')?.focus()); },
   'fleet-copy-cmd': a => { copyText(a.dataset.cmd || ''); fleetCopied(a.dataset.key || 'cmd'); },
   'fleet-grow': () => { S.fleet.growOpen = !S.fleet.growOpen; S.fleet.removeAsk = null; renderHostsPanel(); fleetToEnd(); syncHarness(); },
-  'fleet-remove-ask': a => { S.fleet.removeAsk = a.dataset.host; S.fleet.growOpen = false; S.fleet.revokeConfirm = null; renderHostsPanel(); fleetToEnd(); syncHarness(); },
+  'fleet-remove-ask': a => { S.fleet.removeAsk = a.dataset.host; S.fleet.growOpen = false; renderHostsPanel(); fleetToEnd(); syncHarness(); },
   'fleet-remove-cancel': () => { S.fleet.removeAsk = null; renderHostsPanel(); syncHarness(); },
   'fleet-remove': a => fleetRemove(a.dataset.host),
   'fleet-check': () => fleetCheckHost(),
@@ -4321,19 +4321,11 @@ const ACT = {
   'fleet-add-state': a => fleetSetAdd(a.dataset.state),
   'fleet-add-done': () => fleetNav('list'),
   'fleet-open-host': a => { const n = a.dataset.host; fleetPanel(false); if (fleetHostOf(n)) { fleetSelect(n); renderAll(); syncHarness(); } },
-  'fleet-revoke-ask': a => { S.fleet.revokeConfirm = a.dataset.dev; S.fleet.removeAsk = null; renderHostsPanel(); syncHarness(); },
-  'fleet-revoke-cancel': () => { S.fleet.revokeConfirm = null; renderHostsPanel(); syncHarness(); },
-  'fleet-revoke-ok': a => { S.fleet.devices = S.fleet.devices.filter(d => d.id !== a.dataset.dev); S.fleet.revokeConfirm = null; renderHostsPanel(); syncHarness(); },
-  'fleet-update-run': () => {
-    if (S.fleet.ver !== 'older-stopped') return;
-    S.fleet.ver = 'updating'; renderHostsPanel();
-    later(1200, () => { if (S.fleet.ver === 'updating') { S.fleet.ver = 'updated'; renderAll(); renderHostsPanel(); syncHarness(); } });
-  },
-  'ssh-enable': () => { S.fleet.sshState = 'done'; fleetMacChanged(); },
+  'ssh-enable': () => { S.fleet.sshState = 'first'; closeMenu(); fleetMacChanged(); },
   'ssh-off': () => { S.fleet.sshState = 'absent'; fleetMacChanged(); },
   'ssh-setup': a => { if (S.ui.menu && S.ui.menu.kind === 'ssh') closeMenu(); else openMenu('ssh', a, { align: 'left', anchorSel: '#sshChip', keepFocus: true }); },
-  'cli-install': () => { S.fleet.cliState = 'linked'; S.fleet.cliJust = true; fleetMacChanged(); },
-  'cli-remove': () => { S.fleet.cliState = 'absent'; S.fleet.cliJust = false; fleetMacChanged(); },
+  'cli-install': () => { S.fleet.cliState = 'linked'; fleetMacChanged(); },
+  'cli-remove': () => { S.fleet.cliState = 'absent'; fleetMacChanged(); },
   palette: () => togglePalette(),
   'pal-close': () => closePalette(),
   secrets: () => { closeMenu(); openDock('secrets'); },
@@ -5153,41 +5145,34 @@ function fleetInit(n) {
     // What the Hosts panel shows: the list, one host, Add host or This Mac.
     nav: 'list', navHost: f.remote.name,
     hosts: on ? [fleetRemoteHost()] : [],
-    // The remote host's version beside this Mac's: same, older-stopped, older-running, updating, updated, newer.
+    // The remote server's version beside this Mac's: same, updating (older server updated in place on connect), newer.
     ver: 'same',
-    devices: on ? f.devices.map(d => ({ ...d, failedComputer: null, synced: true })) : [],
-    revokeConfirm: null, removeAsk: null, growOpen: false,
+    removeAsk: null, growOpen: false,
     addState: pick(f.addHostStates, q.get('fa'), 'target'),
     add: { target: '', name: '', dir: '', opts: false },
     sshState: pick(f.sshStates, q.get('fs'), 'first'),
     cliState: pick(f.cliStates, q.get('fc'), 'absent'),
-    cliJust: false,
     open: {}, err: null, copied: null,
   };
 }
 function fleetRemoteHost() { const r = FLEET().remote; return { name: r.name, sshTarget: r.sshTarget, platform: r.platform, system: 'Linux x86_64' }; }
 function sshIsInstalled() {
   if (S.sc !== 12) return true;
-  return S.fleet.sshState === 'first' || S.fleet.sshState === 'done';
+  return S.fleet.sshState === 'first';
 }
-// The command that works now: the short one once SSH is enabled, else the one naming Ravine's file.
+// The command that works now: the short one once SSH is enabled, else the one naming Ravine's single file.
 function sshCommandForComp(c) {
   if (!c) return '';
   if (sshIsInstalled()) return 'ssh ' + c.ssh;
-  const conf = c.host === 'local'
-    ? '~/Library/Application Support/Ravine/ssh/config'
-    : '~/Library/Application Support/Ravine/ssh/remote.conf';
-  return 'ssh -F "' + conf + '" ' + c.ssh;
+  return 'ssh -F "~/Library/Application Support/Ravine/ssh/ravine.conf" ' + c.ssh;
 }
 // The chip of a computer always reads the short command. Enabled, a click copies it. Until then
-// a click opens SSH details, where Enable SSH is one button; the chip carries a mark only when
-// lines Ravine once added stopped working.
+// a click opens SSH details, where Enable SSH is one button.
 function sshChipHTML(c, cw) {
   const short = 'ssh ' + c.ssh, mono = `<span class="mono" style="font-size:12px">${esc(short)}</span>`;
   if (cw) return `<button class="btn" id="sshChip" style="${cw}" aria-live="polite">${ic('check')}<span>${ONB.copied}</span></button>`;
   if (sshIsInstalled()) return `<button class="btn" id="sshChip" data-act="ssh" ${c.state !== 'running' ? 'disabled' : ''} title="Copy ${esc(short)}">${ic('term')}${mono}${ic('copy', 's12')}</button>`;
-  const mark = S.fleet.sshState === 'misplaced' ? `<i class="sdot" title="${esc(ONB.sshMisplacedShort)}"></i>` : '';
-  return `<button class="btn" id="sshChip" data-act="ssh-setup" aria-haspopup="dialog" aria-expanded="${!!(S.ui.menu && S.ui.menu.kind === 'ssh')}" title="${esc(ONB.enableSsh)}">${ic('term')}${mono}${mark}${ic('chevd', 's12')}</button>`;
+  return `<button class="btn" id="sshChip" data-act="ssh-setup" aria-haspopup="dialog" aria-expanded="${!!(S.ui.menu && S.ui.menu.kind === 'ssh')}" title="${esc(ONB.enableSsh)}">${ic('term')}${mono}${ic('chevd', 's12')}</button>`;
 }
 function cmdBoxHTML(cmd, key, wrap) {
   const done = S.fleet.copied === key;
@@ -5202,40 +5187,31 @@ function stateRowHTML(tone, text, btn) {
   const mark = tone === 'ok' ? `<span class="ok">${ic('check', 's12')}</span>` : tone === 'amber' ? `<span class="amber">${ic('warn', 's12')}</span>` : '';
   return `<div class="srow"><span class="st${tone ? '' : ' dim'}">${mark}<span>${esc(text)}</span></span>${btn || ''}</div>`;
 }
-// Enable SSH in each of its states. In SSH details (`c` given) it carries that computer's
-// command; under This Mac it only says where the two lines stand.
+// Enable SSH in three clean states: On, Off (one click puts one Include line at the top), or
+// manual (symlinked dotfiles config: copy that single Include line).
 function sshBlockHTML(c) {
-  const f = FLEET(), st = S.fleet.sshState, short = c ? 'ssh ' + c.ssh : f.sshCopy.command, alias = short.slice(4);
-  const enable = (label, primary) => `<button class="btn ${primary ? 'primary ' : ''}sm" data-act="ssh-enable">${esc(label)}</button>`;
+  const f = FLEET(), st = S.fleet.sshState, short = c ? 'ssh ' + c.ssh : f.sshCopy.command;
+  const enable = `<button class="btn primary sm" data-act="ssh-enable">${esc(ONB.enableSsh)}</button>`;
   const fallback = c ? discHTML('fallback', ONB.sshFallback, '', cmdBoxHTML(sshCommandForComp(c), 'sshlong', true)) : '';
-  if (st === 'first' || st === 'done') {
+  if (st === 'first') {
     if (!c) return stateRowHTML('ok', ONB.sshEnabled, `<button class="btn ghost sm" data-act="ssh-off">${ONB.sshTurnOff}</button>`);
-    return (st === 'done' ? stateRowHTML('ok', ONB.enableSshDone) : '') + cmdBoxHTML(short, 'sshpop');
+    return cmdBoxHTML(short, 'sshpop');
   }
-  if (st === 'absent') return stateRowHTML('', ONB.sshAbsent, enable(ONB.enableSsh, true)) + `<div class="swhy">${esc(fmtOnb(ONB.enableSshWhy, { command: short }))}</div>` + fallback;
-  if (st === 'misplaced') return stateRowHTML('amber', ONB.sshMisplaced, enable(ONB.enableSshMoveTop, true)) + `<div class="swhy">${esc(ONB.sshMisplacedWhy)}</div>` + fallback;
-  if (st === 'refused-writable') return stateRowHTML('amber', ONB.sshAbsent, enable(ONB.enableSsh)) + `<div class="swhy">${esc(ONB.sshRefusedWritable)}</div>` + cmdBoxHTML('chmod 600 ~/.ssh/config', 'chmod') + fallback;
-  if (st === 'refused-collision') return stateRowHTML('amber', ONB.sshAbsent, enable(ONB.enableSsh)) + `<div class="swhy">${esc(fmtOnb(ONB.sshRefusedCollision, { alias }))}</div>` + fallback;
-  // A link, or a file of another user: Ravine edits neither, so the person adds the two lines.
-  const why = st === 'refused-symlink' ? ONB.sshRefusedSymlink : ONB.sshRefusedNotYours;
-  return stateRowHTML('amber', ONB.sshAbsent) + `<div class="swhy">${esc(why)}</div>` + cmdBoxHTML(f.sshInclude.join('\n'), 'include', true) + fallback;
+  if (st === 'absent') return stateRowHTML('', ONB.sshAbsent, enable) + `<div class="swhy">${esc(fmtOnb(ONB.enableSshWhy, { command: short }))}</div>` + fallback;
+  return stateRowHTML('amber', ONB.sshManualTitle) + `<div class="swhy">${esc(ONB.sshManualWhy)}</div>` + cmdBoxHTML(f.sshInclude.join('\n'), 'include', true) + fallback;
 }
 function cliBlockHTML() {
-  const st = S.fleet.cliState, f = FLEET();
+  const st = S.fleet.cliState;
   const install = `<button class="btn sm" data-act="cli-install">${esc(ONB.installCli)}</button>`, remove = `<button class="btn ghost sm" data-act="cli-remove">${esc(ONB.cliRemove)}</button>`;
   if (st === 'absent') return stateRowHTML('', ONB.cliAbsent, install) + `<div class="swhy">${esc(ONB.cliWhy)}</div>`;
   if (st === 'linked') return stateRowHTML('ok', ONB.cliLinked, remove);
-  if (st === 'file-in-way') return stateRowHTML('amber', ONB.cliAbsent, install) + `<div class="swhy">${esc(ONB.cliFileInWay)}</div>`;
-  return stateRowHTML('ok', ONB.cliLinked, remove) + `<div class="swhy">${esc(ONB.cliNotOnPath)}</div>` + cmdBoxHTML(f.pathLine, 'path');
+  return stateRowHTML('amber', ONB.cliAbsent, install) + `<div class="swhy">${esc(ONB.cliFileInWay)}</div>`;
 }
-// SSH details of a computer: its command, Enable SSH while that is still to do, and Install CLI
-// until the command is linked.
+// SSH details of a computer: handles SSH only; Install CLI lives under This Mac and Command Palette.
 function sshDetailsPopHTML(c, cid) {
-  const cli = S.sc === 12 && sshIsInstalled() && (S.fleet.cliState !== 'linked' || S.fleet.cliJust);
   return `<div class="menu sshpop" role="dialog" aria-label="SSH details for ${esc(cid)}">
     <div class="sh">${esc(ONB.sshTitle)} · ${esc(cid)}</div>
-    ${S.sc === 12 ? sshBlockHTML(c) : cmdBoxHTML('ssh ' + c.ssh, 'sshpop')}
-    ${cli ? `<div class="ssec"><div class="sh">${esc(ONB.cliTitle)}</div>${cliBlockHTML()}</div>` : ''}</div>`;
+    ${S.sc === 12 ? sshBlockHTML(c) : cmdBoxHTML('ssh ' + c.ssh, 'sshpop')}</div>`;
 }
 // The computers of the remote host, set up as the local ones are.
 function fleetDefs() {
@@ -5267,15 +5243,15 @@ function fleetWorld(W) {
 function fleetReachOf(host) {
   if (host === 'local') return { id: 'local', state: 'live', lastSeenNs: null };
   const f = FLEET(), h = S.fleet.hosts.find(x => x.name === host);
-  // A host on another version answers no call: it is named so until it is updated.
-  if (host === f.remote.name && VER_OFF.has(S.fleet.ver)) return { id: 'version', state: 'connecting', lastSeenNs: null, badge: ONB.otherVersion };
-  // A host set up in the workbench is live; one only registered stays Connecting.
+  // Connecting brings an older server up to this Mac's version in place; a newer server asks to update this Mac.
+  if (host === f.remote.name && S.fleet.ver === 'updating') return { id: 'updating', state: 'connecting', lastSeenNs: null, badge: ONB.updatingBadge };
+  if (host === f.remote.name && S.fleet.ver === 'newer') return { id: 'version', state: 'connecting', lastSeenNs: null, badge: ONB.updateMacBadge };
   return f.reachability.find(r => r.id === (host === f.remote.name ? S.fleet.reach : h && h.added ? 'live' : 'connecting'));
 }
 function fleetHostDown() { return !!(S.fleet && S.sc === 12 && S.fleet.host !== 'local' && fleetReachOf(S.fleet.host).state !== 'live'); }
 // `HostReachability.badge`: Live, Connecting, Offline, or Offline · last seen HH:MM (UTC here).
 function hostBadge(r) {
-  if (r.id === 'version') return r.badge;
+  if (r.id === 'version' || r.id === 'updating') return r.badge;
   if (r.state === 'live') return 'Live';
   if (r.state === 'connecting') return 'Connecting';
   if (r.lastSeenNs == null) return 'Offline';
@@ -5309,37 +5285,33 @@ function renderFleetSide() {
   // Held requests on every reached host.
   const asks = ['local', ...S.fleet.hosts.map(h => h.name)].filter(h => fleetReachOf(h).state === 'live')
     .reduce((n, h) => n + (h === S.fleet.host ? S.W.order : (S.W.hostOrder[h] || [])).reduce((m, cid) => m + fleetWaiting(h, cid), 0), 0);
-  swapHTML(el, `<div class="fl">${groups}</div><div class="fb"><button class="btn ghost sm" data-act="fleet-panel" aria-pressed="${S.fleet.panel}">${ic('rack', 's12')}Hosts</button><span class="grow"></span>${asks ? `<span class="wcount" title="Held requests on every host">${asks} waiting</span>` : ''}</div>`);
+  swapHTML(el, `<div class="fl">${groups}</div><div class="fb"><button class="btn ghost sm" data-act="fleet-panel" aria-pressed="${S.fleet.panel}">${ic('rack', 's12')}${esc(ONB.hostsTitle)}</button><span class="grow"></span>${asks ? `<span class="wcount" title="Held requests across all servers">${asks} waiting</span>` : ''}</div>`);
 }
 function fleetRootNote() {
   if (S.sc !== 12 || S.fleet.host === 'local') return '';
   const h = S.fleet.hosts.find(x => x.name === S.fleet.host);
-  // A remote Mac keeps its secrets in its Keychain; a Linux host, or one not reached yet, does not.
+  // A remote Mac keeps its secrets in its Keychain; a Linux server, or one not reached yet, does not.
   if (h && h.platform === 'mac') return '';
   return `<div class="rootnote" role="note" data-id="ravine.dock.secrets.rootDisclosure">${ic('warn', 's12')}<span>${esc(rootNoteText(S.fleet.host))}</span></div>`;
 }
 const fleetHostOf = name => S.fleet.hosts.find(h => h.name === name);
-const VER_OFF = new Set(['older-stopped', 'older-running', 'updating', 'newer']);
-// The Ravine version a host runs, as its last check read it.
 function hostVersion(h) {
   const f = FLEET(), v = f.versions;
   if (h.name !== f.remote.name) return v.local;
-  return S.fleet.ver === 'newer' ? v.newer : VER_OFF.has(S.fleet.ver) ? v.older : v.local;
+  return S.fleet.ver === 'newer' ? v.newer : S.fleet.ver === 'updating' ? v.older + ' → ' + v.local : v.local;
 }
 function panelHeadHTML(title) {
   const close = `<button class="btn ghost icon sm" data-act="fleet-panel-close" title="Close" aria-label="Close">${ic('x')}</button>`;
   if (!title) return `<div class="ph root"><span class="t">${esc(ONB.hostsTitle)}</span>${close}</div>`;
   return `<div class="ph"><button class="btn ghost sm bk" data-act="fleet-nav" data-nav="list">${ic('chevl', 's12')}${esc(ONB.back)}</button><span class="t">${esc(title)}</span>${close}</div>`;
 }
-// The list: one line a host, nothing opened. What a host needs shows in its line; the rest is
-// one click in.
+// The list: one line a server, nothing opened.
 function hostsListHTML() {
   const chev = ic('chevr', 's12');
-  const mac = `<button class="hlr" data-act="fleet-nav" data-nav="mac"><i class="cdot live"></i><span class="nm">${esc(ONB.thisMac)}</span><span class="grow"></span>${S.fleet.sshState === 'misplaced' ? `<span class="hbadge ver">${esc(ONB.sshMisplacedShort)}</span>` : ''}${chev}</button>`;
+  const mac = `<button class="hlr" data-act="fleet-nav" data-nav="mac"><i class="cdot live"></i><span class="nm">${esc(ONB.thisMac)}</span><span class="grow"></span>${chev}</button>`;
   const rows = S.fleet.hosts.map(h => {
     const r = fleetReachOf(h.name), badge = hostBadge(r), n = esc(h.name);
-    const tail = r.id === 'version' ? `<span class="og miss" title="${esc(ONB.otherVersionWhy)}">${esc(hostVersion(h))}</span>`
-      : `<span class="hbadge${r.state === 'live' ? '' : ' off'}">${esc(badge)}</span>`;
+    const tail = `<span class="hbadge${r.state === 'live' ? '' : (r.id === 'version' || r.id === 'updating') ? ' ver' : ' off'}">${esc(badge)}</span>`;
     return `<button class="hlr" data-act="fleet-nav" data-nav="host" data-host="${n}" aria-label="${esc(h.name + ', ' + badge)}"><i class="cdot ${r.state}"></i><span class="nm">${n}</span><span class="ad">${esc(h.sshTarget)}</span><span class="grow"></span>${tail}${chev}</button>`;
   }).join('');
   const none = !S.fleet.hosts.length;
@@ -5349,47 +5321,27 @@ function hostsListHTML() {
 function hostUpdateHTML(h) {
   const f = FLEET(), v = f.versions, m = S.fleet.ver;
   if (h.name !== f.remote.name || m === 'same') return '';
-  if (m === 'updated') return `<div class="hnote ok">${ic('check', 's12')}<div class="ntx"><b>${esc(fmtOnb(ONB.updateDone, { host: h.name, version: v.local }))}</b><span class="sub">${esc(ONB.updateKept)}</span></div></div>`;
-  if (m === 'updating') return `<div class="hnote"><span class="spin"></span><div class="ntx"><b>${esc(fmtOnb(ONB.updating, { host: h.name }))}</b></div></div>`;
-  if (m === 'newer') return `<div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><span>${esc(fmtOnb(ONB.hostNewer, { host: h.name, remoteVersion: v.newer, localVersion: v.local }))}</span></div></div>`;
-  const mismatch = fmtOnb(ONB.hostVersionMismatch, { host: h.name, remoteVersion: v.older, localVersion: v.local });
-  const running = f.remote.computers.filter(k => k.state === 'running').map(k => k.name).join(' and ');
-  const sub = m === 'older-running' ? fmtOnb(ONB.updateRunningRefused, { computers: running, host: h.name }) : ONB.updateReadyNote;
-  return `<div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><b>${esc(mismatch)}</b><span class="sub">${esc(sub)}</span></div><button class="btn primary sm" data-act="fleet-update-run" ${m === 'older-running' ? 'disabled' : ''}>${esc(ONB.updateHost)}</button></div>`;
+  if (m === 'updating') return `<div class="hnote"><span class="spin"></span><div class="ntx"><span>${esc(fmtOnb(ONB.updatingNote, { host: h.name, version: v.local }))}</span></div></div>`;
+  return `<div class="hnote amber">${ic('warn', 's12')}<div class="ntx"><span>${esc(fmtOnb(ONB.hostNewer, { host: h.name, remoteVersion: v.newer, localVersion: v.local }))}</span></div></div>`;
 }
-// One line a device. A key list that has not reached a computer says so in place of the
-// fingerprint; Revoke opens its one confirmation in the row.
-function hostDevicesHTML(h, reached) {
-  const rows = S.fleet.devices.map(d => {
-    const asking = S.fleet.revokeConfirm === d.id;
-    const mid = d.synced ? `<span class="fp" title="${esc(d.fingerprint)}">${esc(d.fingerprint)}</span>`
-      : `<span class="fp warn" title="${esc(d.fingerprint)}">${esc(fmtOnb(ONB.deliveryFailed, { computer: d.failedComputer }))}</span>`;
-    const tag = d.isThisMac ? `<span class="og">${esc(ONB.thisMacBadge)}</span>` : '';
-    const btn = d.isThisMac || asking ? '' : `<button class="btn ghost sm" data-act="fleet-revoke-ask" data-dev="${esc(d.id)}" ${reached ? '' : 'disabled'}>${esc(ONB.revoke)}</button>`;
-    const ask = asking ? `<div class="revbox"><div class="swhy">${esc(fmtOnb(ONB.revokeLimit, { host: h.name }))}</div>
-      <div class="acts"><button class="btn sm" data-act="fleet-revoke-cancel">${esc(ONB.cancel)}</button><button class="btn danger sm" data-act="fleet-revoke-ok" data-dev="${esc(d.id)}">${esc(fmtOnb(ONB.revokeDevice, { device: d.name }))}</button></div></div>` : '';
-    return `<div class="devrow${asking ? ' cf' : ''}"><div class="top"><span class="nm">${esc(d.name)}</span>${tag}${mid}${btn}</div>${ask}</div>`;
-  }).join('');
-  return `<div class="hsec"><div class="sh">${esc(ONB.devicesTitle)}<span class="m">${S.fleet.devices.length}</span></div><div class="devlist">${rows}</div></div>`;
-}
-// One host: where it stands, an update only when its version differs, the devices it lets in,
-// and what is rarely needed at the foot.
+// One server: where it stands, how SSH access works (one sentence), and maintenance at the foot.
 function hostDetailHTML(h) {
-  const f = FLEET(), r = fleetReachOf(h.name), reached = r.state === 'live', n = h.name, linux = h.platform !== 'mac', known = h.name === f.remote.name || h.added;
-  const off = r.id === 'version';
+  const f = FLEET(), r = fleetReachOf(h.name), n = h.name, linux = h.platform !== 'mac', known = h.name === f.remote.name || h.added;
+  const off = r.id === 'version' || r.id === 'updating';
   const kv = `<dl class="kv"><dt>Status</dt><dd class="st"><i class="cdot ${r.state}"></i>${esc(hostBadge(r))}</dd>
     <dt>${esc(ONB.rowAddress)}</dt><dd>${esc(h.sshTarget)}</dd>
     ${h.system ? `<dt>${esc(ONB.rowSystem)}</dt><dd class="sans">${esc(h.system)}</dd>` : ''}
     ${known ? `<dt>${esc(ONB.rowRavine)}</dt><dd class="${off ? 'amb' : ''}">${esc(hostVersion(h))}</dd>` : ''}
-    <dt>${esc(ONB.rowSecrets)}</dt><dd class="sans">${esc(fmtOnb(linux ? ONB.secretsRoot : ONB.secretsKeychain, { host: n }))}</dd></dl>`;
+    <dt>${esc(ONB.rowSecrets)}</dt><dd class="sans">${esc(fmtOnb(linux ? ONB.secretsRoot : ONB.secretsKeychain, { host: n }))}</dd>
+    <dt>${esc(ONB.rowAccess)}</dt><dd class="sans">${esc(fmtOnb(ONB.accessNote, { target: h.sshTarget }))}</dd></dl>`;
   const down = r.state === 'offline' ? `<div class="swhy">${esc(fmtOnb(ONB.outsideRavineHint, { target: h.sshTarget }))}</div>` : '';
   const grow = linux && S.fleet.growOpen ? `<div class="hsec"><div class="sh">${esc(ONB.growStore)}</div><div class="swhy">${esc(ONB.growStoreWhy)}</div>${cmdBoxHTML(growCommand(h), 'grow')}</div>` : '';
   const asking = S.fleet.removeAsk === n;
   const remove = asking ? `<div class="hsec cf"><b>${esc(fmtOnb(ONB.removeHostAsk, { host: n }))}</b><div class="swhy">${esc(fmtOnb(ONB.removeHostWhy, { host: n }))}</div>
-    ${linux ? discHTML('uninstall', fmtOnb(ONB.removeHostUninstall, { host: n }), '', `<div class="swhy">${esc(ONB.removeHostUninstallWhy)}</div>` + cmdBoxHTML('ssh -t ' + h.sshTarget + ' ravine host uninstall', 'uninstall')) : ''}</div>` : '';
+    ${linux ? discHTML('uninstall', fmtOnb(ONB.removeHostUninstall, { host: n }), '', `<div class="swhy">${esc(ONB.removeHostUninstallWhy)}</div>` + cmdBoxHTML('ssh -t ' + h.sshTarget + ' ravine server uninstall', 'uninstall')) : ''}</div>` : '';
   const foot = asking ? `<span class="grow"></span><button class="btn sm" data-act="fleet-remove-cancel">${esc(ONB.cancel)}</button><button class="btn danger sm" data-act="fleet-remove" data-host="${esc(n)}">${esc(ONB.remove)}</button>`
     : `${linux ? `<button class="btn ghost sm" data-act="fleet-grow" aria-pressed="${S.fleet.growOpen}">${ic('disk', 's12')}${esc(ONB.growStore)}</button>` : ''}<span class="grow"></span><button class="btn ghost sm" data-act="fleet-remove-ask" data-host="${esc(n)}">${esc(ONB.removeHost)}</button>`;
-  return `${panelHeadHTML(n)}<div class="hbody"><div class="hsec">${kv}${down}${hostUpdateHTML(h)}</div>${known ? hostDevicesHTML(h, reached) : ''}${grow}${remove}</div><div class="hfoot">${foot}</div>`;
+  return `${panelHeadHTML(n)}<div class="hbody"><div class="hsec">${kv}${down}${hostUpdateHTML(h)}</div>${grow}${remove}</div><div class="hfoot">${foot}</div>`;
 }
 // The name a host gets when none is typed: the machine's own, from the SSH destination.
 const inferHostName = target => target.split('@').pop().split('.')[0].toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^[^a-z]+/, '').slice(0, 32);
@@ -5437,10 +5389,10 @@ function addHostHTML() {
     body = planHeadHTML('amber', fmtOnb(ONB.rootStepTitle, { host }), ONB.rootStepWhy) + cmdBoxHTML(f.rootCommand, 'rootcmd', true) + `<div class="discs">${planChecksHTML(true)}</div>`;
     foot = edit + go(ONB.checkAgain, 'checking');
   } else if (st === 'plan-installed') {
-    body = planHeadHTML('ok', fmtOnb(ONB.planInstalledTitle, { host, version: v.local }), ONB.planInstalledDetail);
+    body = planHeadHTML('ok', fmtOnb(ONB.planInstalledTitle, { host, version: v.local }), fmtOnb(ONB.planInstalledDetail, { host }));
     foot = edit + go(ONB.addHostOnly, 'live');
   } else if (st === 'version-mismatch') {
-    body = planHeadHTML('amber', fmtOnb(ONB.planOtherVersionTitle, { host, remoteVersion: v.older }), fmtOnb(ONB.planOtherVersionDetail, { localVersion: v.local }));
+    body = planHeadHTML('amber', fmtOnb(ONB.planOtherVersionTitle, { host, remoteVersion: v.older }), fmtOnb(ONB.planOtherVersionDetail, { host, localVersion: v.local }));
     foot = edit + `<button class="btn primary sm" data-act="fleet-install">${esc(ONB.updateAndAdd)}</button>`;
   } else if (st === 'host-newer') {
     body = planHeadHTML('amber', fmtOnb(ONB.planNewerTitle, { host }), fmtOnb(ONB.hostNewer, { host, remoteVersion: v.newer, localVersion: v.local }));
@@ -5462,7 +5414,7 @@ function addHostHTML() {
     body = planHeadHTML('bad', fmtOnb(ONB.failStartTitle, { host }), ONB.failStartDetail) + cmdBoxHTML('ssh ' + target + ' journalctl --user -u ravine-engine -n 40', 'jcmd', true);
     foot = edit + go(ONB.checkAgain, 'checking');
   } else {
-    body = planHeadHTML('ok', fmtOnb(ONB.hostLiveTitle, { host }), ONB.hostLiveDetail, fmtOnb(ONB.secretsRootNew, { host }));
+    body = planHeadHTML('ok', fmtOnb(ONB.hostLiveTitle, { host }), fmtOnb(ONB.hostLiveDetail, { host }), fmtOnb(ONB.secretsRootNew, { host }));
     foot = `<span class="grow"></span><button class="btn sm" data-act="fleet-add-done">${esc(ONB.done)}</button><button class="btn primary sm" data-act="fleet-open-host" data-host="${esc(host)}">${esc(fmtOnb(ONB.openHost, { host }))}</button>`;
   }
   return `${panelHeadHTML(ONB.addHost)}${addStepsHTML(step)}<div class="hbody"><div class="hsec" style="gap:12px">${body}</div></div><div class="hfoot">${foot}</div>`;
@@ -5493,14 +5445,14 @@ function renderHostsPanel() {
 }
 function fleetPanel(open) {
   const F = S.fleet;
-  F.panel = open; F.nav = 'list'; F.revokeConfirm = null; F.removeAsk = null; F.growOpen = false; F.err = null; F.copied = null; F.open = {};
+  F.panel = open; F.nav = 'list'; F.removeAsk = null; F.growOpen = false; F.err = null; F.copied = null; F.open = {};
   renderHostsPanel(); renderFleetSide(); syncHarness();
 }
 function fleetNav(nav, host) {
   const F = S.fleet;
   F.panel = true; F.nav = nav; if (host) F.navHost = host;
-  F.revokeConfirm = null; F.removeAsk = null; F.growOpen = false; F.err = null; F.open = {};
-  // Add host starts over once the last one went live.
+  F.removeAsk = null; F.growOpen = false; F.err = null; F.open = {};
+  // Add server starts over once the last one went live.
   if (nav === 'add' && F.addState === 'live') { F.addState = 'target'; F.add = { target: '', name: '', dir: '', opts: false }; }
   renderHostsPanel(); renderFleetSide(); syncHarness();
   if (nav === 'add' && F.addState === 'target') later(0, () => $('#hostTarget')?.focus());
@@ -5508,7 +5460,7 @@ function fleetNav(nav, host) {
 // Esc steps out one level: a confirmation, then the view, then the panel.
 function fleetEsc() {
   const F = S.fleet;
-  if (F.revokeConfirm || F.removeAsk) { F.revokeConfirm = null; F.removeAsk = null; renderHostsPanel(); syncHarness(); }
+  if (F.removeAsk) { F.removeAsk = null; renderHostsPanel(); syncHarness(); }
   else if (F.nav !== 'list') fleetNav('list');
   else fleetPanel(false);
 }
@@ -5564,13 +5516,13 @@ function fleetBaseline() {
   const f = FLEET(), F = S.fleet;
   closeMenu(); closePalette();
   if (F.host !== 'local' && F.host !== f.remote.name) fleetSelect('local');
-  Object.assign(F, { reach: 'live', ver: 'same', hosts: [fleetRemoteHost()], devices: f.devices.map(d => ({ ...d, failedComputer: null, synced: true })),
-    revokeConfirm: null, removeAsk: null, growOpen: false, open: {}, err: null, copied: null, cliJust: false });
+  Object.assign(F, { reach: 'live', ver: 'same', hosts: [fleetRemoteHost()],
+    removeAsk: null, growOpen: false, open: {}, err: null, copied: null });
 }
 function fleetMacState(state) {
   const [k, id] = (state || '').split(':');
   if (k === 'ssh') S.fleet.sshState = id;
-  if (k === 'cli') { S.fleet.cliState = id; S.fleet.cliJust = false; }
+  if (k === 'cli') S.fleet.cliState = id;
   return k;
 }
 // One view of the harness in one of its states: the same screens a person reaches by clicking.
@@ -5584,16 +5536,13 @@ function fleetGo(view, state) {
     S.view = 'overview'; S.cid = null;
   } else if (view === 'hosts') {
     panel('list');
-    if (state === 'other-version') F.ver = 'older-stopped';
-    if (state === 'offline' || state === 'never-seen') F.reach = state;
+    if (state === 'updating') F.ver = 'updating';
+    if (state === 'server-newer') F.ver = 'newer';
+    if (state === 'offline') F.reach = 'offline';
     if (state === 'none') { if (F.host !== 'local') fleetSelect('local'); F.hosts = []; }
   } else if (view === 'host') {
     panel('host');
-    if (state === 'delivery') F.devices = f.devices.map(d => ({ ...d }));
-    if (state === 'revoke') F.revokeConfirm = (F.devices.find(d => !d.isThisMac) || {}).id || null;
-    if (state === 'update-ready') F.ver = 'older-stopped';
-    if (state === 'update-refused') F.ver = 'older-running';
-    if (state === 'updated') F.ver = 'updated';
+    if (state === 'updating') F.ver = 'updating';
     if (state === 'host-newer') F.ver = 'newer';
     if (state === 'offline') F.reach = 'offline';
     if (state === 'grow') F.growOpen = true;
@@ -5608,8 +5557,7 @@ function fleetGo(view, state) {
     panel('mac'); fleetMacState(state);
   } else if (view === 'ssh' || view === 'secrets') {
     F.panel = false;
-    // Install CLI shows in SSH details once SSH is enabled.
-    if (fleetMacState(state) === 'cli' && !sshIsInstalled()) F.sshState = 'first';
+    fleetMacState(state);
     if (F.host !== remote) fleetSelect(remote);
     const cid = f.sshCopy.computer;
     S.view = 'computer'; S.cid = cid; REC.key = ''; LZ.key = '';
@@ -5628,14 +5576,14 @@ function fleetViewId() {
   return F.host !== 'local' && ws(S.cid).dock === 'secrets' ? 'secrets' : 'ssh';
 }
 function fleetStateIds(view) {
-  const F = S.fleet, remote = FLEET().remote.name, off = VER_OFF.has(F.ver);
-  if (view === 'overview') return off ? [] : [F.reach];
-  if (view === 'hosts') return [!fleetHostOf(remote) ? 'none' : off ? 'other-version' : F.reach];
-  if (view === 'host') return [F.removeAsk ? 'remove' : F.growOpen ? 'grow' : F.revokeConfirm ? 'revoke' : F.reach === 'offline' ? 'offline'
-    : F.ver === 'older-stopped' ? 'update-ready' : F.ver === 'older-running' ? 'update-refused' : F.ver === 'updated' ? 'updated' : F.ver === 'newer' ? 'host-newer'
-      : F.devices.some(d => !d.synced) ? 'delivery' : F.reach];
+  const F = S.fleet, remote = FLEET().remote.name;
+  if (view === 'overview') return F.ver !== 'same' ? [] : [F.reach];
+  if (view === 'hosts') return [!fleetHostOf(remote) ? 'none' : F.ver === 'updating' ? 'updating' : F.ver === 'newer' ? 'server-newer' : F.reach];
+  if (view === 'host') return [F.removeAsk ? 'remove' : F.growOpen ? 'grow' : F.reach === 'offline' ? 'offline'
+    : F.ver === 'updating' ? 'updating' : F.ver === 'newer' ? 'host-newer' : F.reach];
   if (view === 'add') return [F.addState];
-  if (view === 'mac' || view === 'ssh') return ['ssh:' + F.sshState, 'cli:' + F.cliState];
+  if (view === 'mac') return ['ssh:' + F.sshState, 'cli:' + F.cliState];
+  if (view === 'ssh') return ['ssh:' + F.sshState];
   return [];
 }
 function fleetHarnessStatesHTML(view) {
@@ -5645,7 +5593,8 @@ function fleetHarnessStatesHTML(view) {
   if (view === 'hosts') return `<span class="lb">List</span>` + row(f.listStates);
   if (view === 'host') return `<span class="lb">devbox</span>` + row(f.hostStates);
   if (view === 'add') return `<span class="lb">Step</span>` + row(f.addHostStates);
-  if (view === 'mac' || view === 'ssh') return `<span class="lb">SSH</span>` + row(f.sshStates, 'ssh:') + `<span class="lb gap">CLI</span>` + row(f.cliStates, 'cli:');
+  if (view === 'mac') return `<span class="lb">SSH</span>` + row(f.sshStates, 'ssh:') + `<span class="lb gap">CLI</span>` + row(f.cliStates, 'cli:');
+  if (view === 'ssh') return `<span class="lb">SSH</span>` + row(f.sshStates, 'ssh:');
   return '';
 }
 // Kept for links that name the old harness views.

@@ -1291,32 +1291,6 @@ window.RAVINE_SCENARIOS = Object.freeze({
         "newer": "0.3.0",
         "newerProtocol": 10
       },
-      "devices": [
-        {
-          "id": "d1",
-          "name": "MacBook Pro",
-          "fingerprint": "SHA256:4kP9mR2xT8qL1nV6",
-          "isThisMac": true,
-          "synced": true,
-          "failedComputer": null
-        },
-        {
-          "id": "d2",
-          "name": "Mac Studio",
-          "fingerprint": "SHA256:9rT2pK7nM3wC4eB8",
-          "isThisMac": false,
-          "synced": true,
-          "failedComputer": null
-        },
-        {
-          "id": "d3",
-          "name": "Old MacBook Air",
-          "fingerprint": "SHA256:1bN7dF4sZ5yH9jK2",
-          "isThisMac": false,
-          "synced": false,
-          "failedComputer": "worker"
-        }
-      ],
       "views": [
         {
           "id": "overview",
@@ -1324,15 +1298,15 @@ window.RAVINE_SCENARIOS = Object.freeze({
         },
         {
           "id": "hosts",
-          "label": "Hosts"
+          "label": "Servers"
         },
         {
           "id": "host",
-          "label": "Host detail"
+          "label": "Server detail"
         },
         {
           "id": "add",
-          "label": "Add host"
+          "label": "Add server"
         },
         {
           "id": "mac",
@@ -1353,20 +1327,20 @@ window.RAVINE_SCENARIOS = Object.freeze({
           "label": "Live"
         },
         {
-          "id": "other-version",
-          "label": "Other version"
+          "id": "updating",
+          "label": "Updating"
+        },
+        {
+          "id": "server-newer",
+          "label": "Newer server"
         },
         {
           "id": "offline",
           "label": "Offline"
         },
         {
-          "id": "never-seen",
-          "label": "Never seen"
-        },
-        {
           "id": "none",
-          "label": "No remote host"
+          "label": "No server yet"
         }
       ],
       "hostStates": [
@@ -1375,28 +1349,12 @@ window.RAVINE_SCENARIOS = Object.freeze({
           "label": "Live"
         },
         {
-          "id": "delivery",
-          "label": "Delivery failing"
-        },
-        {
-          "id": "revoke",
-          "label": "Revoke"
-        },
-        {
-          "id": "update-ready",
-          "label": "Update ready"
-        },
-        {
-          "id": "update-refused",
-          "label": "Update refused"
-        },
-        {
-          "id": "updated",
-          "label": "Updated"
+          "id": "updating",
+          "label": "Updating in place"
         },
         {
           "id": "host-newer",
-          "label": "Host newer"
+          "label": "Newer server"
         },
         {
           "id": "offline",
@@ -1439,12 +1397,12 @@ window.RAVINE_SCENARIOS = Object.freeze({
         },
         {
           "id": "version-mismatch",
-          "label": "Other version",
+          "label": "Older Ravine",
           "step": 1
         },
         {
           "id": "host-newer",
-          "label": "Host newer",
+          "label": "Newer server",
           "step": 1
         },
         {
@@ -1476,53 +1434,29 @@ window.RAVINE_SCENARIOS = Object.freeze({
       "sshStates": [
         {
           "id": "first",
-          "label": "Enabled"
+          "label": "On"
         },
         {
           "id": "absent",
-          "label": "Not enabled"
+          "label": "Off"
         },
         {
-          "id": "done",
-          "label": "Just enabled"
-        },
-        {
-          "id": "misplaced",
-          "label": "Misplaced"
-        },
-        {
-          "id": "refused-symlink",
-          "label": "Refused · link"
-        },
-        {
-          "id": "refused-not-yours",
-          "label": "Refused · not yours"
-        },
-        {
-          "id": "refused-writable",
-          "label": "Refused · writable"
-        },
-        {
-          "id": "refused-collision",
-          "label": "Refused · collision"
+          "id": "manual",
+          "label": "Add line yourself"
         }
       ],
       "cliStates": [
         {
           "id": "absent",
-          "label": "Not installed"
+          "label": "Off"
         },
         {
           "id": "linked",
-          "label": "Installed"
+          "label": "On"
         },
         {
           "id": "file-in-way",
           "label": "File in the way"
-        },
-        {
-          "id": "not-on-path",
-          "label": "Not on PATH"
         }
       ],
       "newHost": {
@@ -1558,20 +1492,8 @@ window.RAVINE_SCENARIOS = Object.freeze({
       ],
       "installList": [
         {
-          "path": "~/.local/lib/ravine/0.2.0/ravine",
-          "kind": "program"
-        },
-        {
-          "path": "~/.local/lib/ravine/0.2.0/ravine-engine",
-          "kind": "program"
-        },
-        {
-          "path": "~/.local/lib/ravine/0.2.0/ravine-helper",
-          "kind": "program"
-        },
-        {
-          "path": "~/.local/lib/ravine/0.2.0/runtime/",
-          "kind": "VM runtime"
+          "path": "~/.local/lib/ravine/0.2.0/",
+          "kind": "programs & VM runtime"
         },
         {
           "path": "~/.local/bin/ravine",
@@ -1583,11 +1505,9 @@ window.RAVINE_SCENARIOS = Object.freeze({
         }
       ],
       "sshInclude": [
-        "Include \"~/Library/Application Support/Ravine/ssh/config\"",
-        "Include \"~/Library/Application Support/Ravine/ssh/remote.conf\""
+        "Include \"~/Library/Application Support/Ravine/ssh/ravine.conf\""
       ],
-      "pathLine": "export PATH=\"$HOME/.local/bin:$PATH\"",
-      "uninstall": "ssh -t me@devbox ravine host uninstall",
+      "uninstall": "ssh -t me@devbox ravine server uninstall",
       "rootCommand": "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'"
     }
   ]
