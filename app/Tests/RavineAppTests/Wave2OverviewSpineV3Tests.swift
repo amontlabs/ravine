@@ -274,11 +274,14 @@ import Testing
         #expect(TimelineLayout.wideRail == 216)
         #expect(TimelineLayout.narrowRail == 188)
         #expect(TimelineLayout.wideFrom == 1120)
-        // The strata sit below the line, inside the lane.
-        let style = GrainBenchStyle.lane(strataTop: TimelineLayout.lineOffset + TimelineLayout.grainOffset, height: 48)
-        #expect(style.strataTop == DesignGeometry.OverviewTimeline.grainTopOffset)
-        #expect(style.strataBottom <= 48)
-        #expect(!style.drawsGapTicks)
+        // Baseline leaves ridge room above and checkpoint labels below inside the 48pt lane.
+        let rail = DesignGeometry.OverviewTimeline.railOffset
+        let topInset = DesignGeometry.OverviewTimeline.ridgeTopInset
+        #expect(TimelineLayout.lineOffset == rail)
+        #expect(rail > topInset && rail < TimelineLayout.laneHeight)
+        #expect(rail + 8 < TimelineLayout.laneHeight)
+        #expect(DesignGeometry.OverviewTimeline.checkpointHitMinY < rail)
+        #expect(DesignGeometry.OverviewTimeline.ridgeContourCount == 8)
     }
 
     @Test func historyKeepsTheTimelineRoomAndAFewRows() {
@@ -595,6 +598,185 @@ import Testing
         #expect(image.width == 1200 && image.height == 288)
     }
 
+    @Test func overviewRidgeProfileBuildsSmoothDensityContoursAndClampsToLaneBounds() throws {
+        let maxH = DesignGeometry.OverviewTimeline.railOffset - DesignGeometry.OverviewTimeline.ridgeTopInset
+        // Empty bins or narrow spans emit no ridge profile.
+        #expect(OverviewRidgeProfile.build(left: 10, right: 200, bins: Array(repeating: 0, count: 40), maxHeight: maxH) == nil)
+        #expect(OverviewRidgeProfile.build(left: 10, right: 12, bins: [5, 5], maxHeight: maxH) == nil)
+
+        // Single isolated event yields a smooth symmetric peak strictly bounded by maxH.
+        var single = Array(repeating: UInt64(0), count: 41)
+        single[20] = 4
+        let singleProfile = try #require(OverviewRidgeProfile.build(left: 20, right: 220, bins: single, maxHeight: maxH))
+        #expect(singleProfile.xs.count == 41)
+        #expect(singleProfile.heights[20] > 0 && singleProfile.heights[20] <= maxH)
+        #expect(abs(singleProfile.heights[19] - singleProfile.heights[21]) < 0.001)
+        #expect(singleProfile.heights[20] > singleProfile.heights[19])
+        #expect(singleProfile.heights[19] > singleProfile.heights[15])
+        #expect(singleProfile.heights[0] == 0 && singleProfile.heights[40] == 0)
+
+        // Sustained dense burst reaches full maxH without ever exceeding it.
+        let dense = Array(repeating: UInt64(12), count: 30)
+        let denseProfile = try #require(OverviewRidgeProfile.build(left: 0, right: 120, bins: dense, maxHeight: maxH))
+        #expect(abs((denseProfile.heights.max() ?? 0) - maxH) < 0.001)
+        #expect(denseProfile.heights.allSatisfy { $0 >= 0 && $0 <= maxH + 0.001 })
+
+        // Bin counts clamp cleanly and contour opacities follow the study progression.
+        #expect(OverviewRidgeProfile.binCount(spanWidth: 1) == 2)
+        #expect(OverviewRidgeProfile.binCount(spanWidth: 50_000) == OverviewRidgeProfile.maxBins)
+        #expect(OverviewRidgeProfile.contourOpacity(index: 0) == DesignGeometry.OverviewTimeline.ridgeCrestOpacity)
+        for idx in 1..<(DesignGeometry.OverviewTimeline.ridgeContourCount - 1) {
+            #expect(OverviewRidgeProfile.contourOpacity(index: idx) < OverviewRidgeProfile.contourOpacity(index: idx + 1))
+        }
+    }
+
+    @Test func overviewForkCurveProducesMonotonicBranchingPathsAcrossLeadCases() throws {
+        // Long lead: S-curve drops in forkMaxElbow, then runs horizontally to child start.
+        let wide = OverviewForkCurve.make(fx: 100, fy: 33.5, tx: 160, ty: 81.5, childEndX: 400)
+        #expect(wide.curveEndX == 100 + DesignGeometry.OverviewTimeline.forkMaxElbow)
+        #expect(wide.endX == 160)
+        #expect(wide.railStartX == 160)
+
+        // Medium lead: S-curve lands directly on child start.
+        let medium = OverviewForkCurve.make(fx: 100, fy: 33.5, tx: 112, ty: 81.5, childEndX: 400)
+        #expect(medium.curveEndX == 112 && medium.endX == 112 && medium.railStartX == 112)
+
+        // Instant fork (tx == fx): curves smoothly into child without protruding left stub.
+        let instant = OverviewForkCurve.make(fx: 100, fy: 33.5, tx: 100, ty: 81.5, childEndX: 300)
+        #expect(instant.curveEndX == 114 && instant.endX == 114 && instant.railStartX == 114)
+
+        // Tiny instant child: never overshoots childEndX.
+        let tiny = OverviewForkCurve.make(fx: 100, fy: 33.5, tx: 100, ty: 81.5, childEndX: 105)
+        #expect(tiny.curveEndX == 105 && tiny.endX == 105 && tiny.railStartX == 105)
+
+        // Verify strict X monotonicity along the Bezier for all non-degenerate curves.
+        for curve in [wide, medium, instant, tiny] {
+            var prevX = curve.fx - 1
+            for step in 0...20 {
+                let t = CGFloat(step) / 20
+                let mt = 1 - t
+                let x = mt * mt * mt * curve.fx
+                    + 3 * mt * mt * t * curve.cp1x
+                    + 3 * mt * t * t * curve.cp2x
+                    + t * t * t * curve.curveEndX
+                #expect(x >= prevX - 0.0001, "non-monotonic X at step \(step)")
+                prevX = x
+            }
+        }
+
+        // Crossing lookup returns nil outside (fy, ty) and lies inside [fx, curveEndX] between them.
+        #expect(wide.crossX(atY: 33.5) == nil)
+        #expect(wide.crossX(atY: 81.5) == nil)
+        let midX = try #require(wide.crossX(atY: 57.5))
+        #expect(midX > wide.fx && midX < wide.curveEndX)
+    }
+
+    @Test func overviewStaticRasterDrawsRidgesForksGapsRefusedAndPreservesHoverPerformance() throws {
+        let store = RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
+            throw RavineError.failed(.engineUnreachable, message: "unused")
+        })
+        let feed1 = store.feed(1)
+        let feed2 = store.feed(2)
+
+        func seed(_ feed: ComputerFeed, lines: [RecordLine], nowNs: Int64) {
+            let entries = lines.map(RecordEntry.line)
+            let log = RecordLog(entries: entries)
+            var update = RecordFeedRead(before: nil, base: nil, observedAt: nowNs)
+            update.append(entries)
+            update.finish(log: log, changed: true)
+            feed.settle(log: log, changed: true, update: update, nowNs: nowNs)
+        }
+
+        // Populate computer 1 with bursts of activity, a refused host, and a record gap.
+        var lines1: [RecordLine] = []
+        var seq: UInt64 = 1
+        for sec in stride(from: Int64(20), through: Int64(280), by: 4) {
+            lines1.append(Self.line(seq, at: sec, kind: "model_call")); seq += 1
+            lines1.append(Self.line(seq, at: sec + 1, kind: "tool_call")); seq += 1
+            lines1.append(Self.line(seq, at: sec + 2, kind: "file_change")); seq += 1
+        }
+        lines1.append(Self.line(seq, at: 150, kind: "gap")); seq += 1
+        lines1.append(Self.line(seq, at: 210, kind: "host_reached", fields: ["host": "blocked.example", "denied": true])); seq += 1
+        seed(feed1, lines: lines1, nowNs: 300 * Self.second)
+
+        // Populate forked computer 2 with its own activity burst.
+        var lines2: [RecordLine] = []
+        for sec in stride(from: Int64(130), through: Int64(240), by: 5) {
+            lines2.append(Self.line(seq, at: sec, kind: "tool_call")); seq += 1
+            lines2.append(Self.line(seq, at: sec + 1, kind: "file_change")); seq += 1
+        }
+        seed(feed2, lines: lines2, nowNs: 300 * Self.second)
+
+        let cp1 = Wire.decode(CheckpointRow.self, [
+            "id": 1, "created_at_ns": 100 * Self.second, "trigger": "asked", "label": "base", "parent": NSNull(),
+        ] as [String: Any])
+        let cp2 = Wire.decode(CheckpointRow.self, [
+            "id": 2, "created_at_ns": 240 * Self.second, "trigger": "scheduled", "label": NSNull(), "parent": 1,
+        ] as [String: Any])
+        let cp3 = Wire.decode(CheckpointRow.self, [
+            "id": 3, "created_at_ns": 200 * Self.second, "trigger": "asked", "label": "forked", "parent": 1,
+        ] as [String: Any])
+
+        let lane1 = OverviewWorkbenchModel.Lane(
+            id: "c-1", computerId: 1, name: "dev-box", state: .running, isGhost: false, ghostSubtitle: nil,
+            startNs: 0, endNs: 300 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
+            waitingLinkCount: 0, checkpoints: [cp1, cp2], restoreArcs: [], grainVersion: 1, logVersion: 1
+        )
+        let lane2 = OverviewWorkbenchModel.Lane(
+            id: "c-2", computerId: 2, name: "fix-auth", state: .paused, isGhost: false, ghostSubtitle: nil,
+            startNs: 120 * Self.second, endNs: 250 * Self.second, parentComputerId: 1, parentCheckpointId: 1,
+            waitingLinkCount: 0, checkpoints: [cp3], restoreArcs: [], grainVersion: 1, logVersion: 1
+        )
+        let model = OverviewWorkbenchModel(
+            lanes: [lane1, lane2],
+            range: OverviewTimeRange(t0Ns: 0, t1Ns: 300 * Self.second)
+        )
+
+        for scheme in [ColorScheme.dark, .light] {
+            let palette = Palette(scheme: scheme)
+            let image = try #require(OverviewTimelineCanvasNSView.renderStaticImage(
+                model: model, store: store, width: 600, height: 96, scale: 2, palette: palette
+            ))
+            // Ridge area above lane 0's baseline (y in 5..31pt -> 10..62px at 2x) holds visible activity pixels.
+            let ridgeCrop = try #require(image.cropping(to: CGRect(x: 40, y: 12, width: 1000, height: 48)))
+            #expect(Self.nonTransparentPixels(in: ridgeCrop) > 200, "\(scheme) ridge area was empty")
+
+            // Fork corridor between lane 0 baseline and lane 1 baseline holds the branching line.
+            let fxPx = Int(model.range.x(for: 100 * Self.second, width: 600) * 2)
+            let forkCrop = try #require(image.cropping(to: CGRect(x: max(0, fxPx - 4), y: 74, width: 60, height: 80)))
+            #expect(Self.nonTransparentPixels(in: forkCrop) > 40, "\(scheme) fork curve missing")
+
+            // Gap amber and refused host carmine marks are both rendered.
+            #expect(Self.pixels(in: image, near: palette.swatch(.amber)) > 0, "\(scheme) gap mark missing")
+            #expect(Self.pixels(in: image, near: palette.swatch(.carmine)) > 0, "\(scheme) refused host mark missing")
+        }
+
+        // Checkpoint hit-testing targets the baseline/checkpoint strip below y = 27, while ridge hits open the lane.
+        let cp1X = model.range.x(for: cp1.createdAtNs, width: 600)
+        let cpHit = try #require(OverviewTimelineCanvasNSView.hitTest(point: CGPoint(x: cp1X, y: 38), model: model, width: 600))
+        #expect(cpHit.laneIndex == 0 && cpHit.checkpoint?.id == 1)
+        let ridgeHit = try #require(OverviewTimelineCanvasNSView.hitTest(point: CGPoint(x: cp1X, y: 14), model: model, width: 600))
+        #expect(ridgeHit.laneIndex == 0 && ridgeHit.checkpoint == nil)
+        #expect(OverviewTimelineCanvasNSView.hitTest(point: CGPoint(x: cp1X, y: 120), model: model, width: 600) == nil)
+
+        // Hover & crosshair updates never trigger a static re-raster.
+        let view = OverviewTimelineCanvasNSView(frame: CGRect(x: 0, y: 0, width: 600, height: 96))
+        view.apply(
+            store: store, model: model, externalHoverLane: nil, shiftAnchor: nil,
+            crosshairNs: nil, crosshairComputer: nil, palette: Palette(scheme: .dark)
+        )
+        let rastersAfterInit = view.staticRasterCount
+        #expect(rastersAfterInit == 1)
+        view.setExternalHoverLane(0)
+        view.apply(
+            store: store, model: model, externalHoverLane: 1,
+            shiftAnchor: TimelineNodeKey(lane: 1, checkpoint: 1),
+            crosshairNs: 150 * Self.second, crosshairComputer: 1,
+            palette: Palette(scheme: .dark)
+        )
+        #expect(view.staticRasterCount == rastersAfterInit)
+    }
+
     @Test func historyDisplayKindsAndQueryFilterMatchWorkbenchCategories() {
         let entries = [
             HistoryEntry(id: "h:1", eventSeq: 1, time: nil, computer: 1, category: .checkpoint, title: "Checkpoint #18 of dev-box", kind: .fact, source: .record(lineSeq: 1), revert: nil),
@@ -647,6 +829,19 @@ import Testing
             let rgb = (0..<3).map { Int(data[i + $0]) * 255 / alpha }
             if zip(rgb, target).allSatisfy({ abs($0 - $1) <= 24 }) { count += 1 }
         }
+        return count
+    }
+
+    static func nonTransparentPixels(in image: CGImage) -> Int {
+        let width = image.width, height = image.height
+        var data = [UInt8](repeating: 0, count: width * height * 4)
+        guard let ctx = CGContext(
+            data: &data, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return 0 }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var count = 0
+        for i in stride(from: 3, to: data.count, by: 4) where data[i] > 20 { count += 1 }
         return count
     }
 }

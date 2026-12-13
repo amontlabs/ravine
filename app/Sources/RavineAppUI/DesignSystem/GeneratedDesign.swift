@@ -230,9 +230,24 @@ enum DesignGeometry {
 
     enum OverviewTimeline {
         static let laneHeight: CGFloat = 48
-        static let railOffset: CGFloat = 16
-        static let grainTopOffset: CGFloat = 21
-        static let grainStratumPitch: CGFloat = 4
+        static let railOffset: CGFloat = 33
+        static let ridgeTopInset: CGFloat = 5
+        static let ridgeBinWidth: CGFloat = 1.9
+        static let ridgeSmoothRadius: Int = 5
+        static let ridgeSmoothWeight: Double = 0.79
+        static let ridgePeakFloor: Double = 0.4
+        static let ridgeExponent: Double = 0.86
+        static let ridgeContourCount: Int = 8
+        static let ridgeFillOpacity: Double = 0.09
+        static let ridgeCrestOpacity: Double = 0.96
+        static let ridgeInnerBaseOpacity: Double = 0.32
+        static let ridgeInnerStepOpacity: Double = 0.056
+        static let ridgeStrokeWidth: CGFloat = 0.92
+        static let railStrokeWidth: CGFloat = 1.25
+        static let forkHaloWidth: CGFloat = 4.5
+        static let forkStrokeWidth: CGFloat = 1.35
+        static let forkMaxElbow: CGFloat = 18
+        static let checkpointHitMinY: CGFloat = 27
     }
 
     enum EpistemicRail {

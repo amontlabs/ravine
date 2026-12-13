@@ -74,6 +74,20 @@ function validateDesign(tokens, geometry, copy) {
       parseShadow(val, tokens.colors[scheme], `shadows.${scheme}.${k}`);
     }
   }
+  const ov = geometry.overviewTimeline;
+  if (
+    !ov ||
+    !(ov.laneHeightPt > 0 && ov.railOffsetPt > ov.ridgeTopInsetPt && ov.railOffsetPt < ov.laneHeightPt) ||
+    !(ov.ridgeTopInsetPt >= 0 && ov.ridgeBinWidthPt > 0 && Number.isInteger(ov.ridgeSmoothRadius) && ov.ridgeSmoothRadius >= 0) ||
+    !(ov.ridgeSmoothWeight >= 0 && ov.ridgeSmoothWeight <= 1 && ov.ridgePeakFloor > 0 && ov.ridgeExponent > 0) ||
+    !(Number.isInteger(ov.ridgeContourCount) && ov.ridgeContourCount >= 1) ||
+    !(ov.ridgeFillOpacity >= 0 && ov.ridgeFillOpacity <= 1 && ov.ridgeCrestOpacity > 0 && ov.ridgeCrestOpacity <= 1) ||
+    !(ov.ridgeInnerBaseOpacity >= 0 && ov.ridgeInnerStepOpacity >= 0 && ov.ridgeStrokeWidthPt > 0 && ov.railStrokeWidthPt > 0) ||
+    !(ov.forkStrokeWidthPt > 0 && ov.forkHaloWidthPt >= ov.forkStrokeWidthPt && ov.forkMaxElbowPt > 0) ||
+    !(ov.checkpointHitMinYPt >= 0 && ov.checkpointHitMinYPt < ov.laneHeightPt)
+  ) {
+    throw new Error(`Invalid overviewTimeline geometry: ${JSON.stringify(ov)}`);
+  }
   if (!Array.isArray(copy.strata) || copy.strata.length !== geometry.grainBench.strataCount) {
     throw new Error(`copy.strata length (${copy.strata?.length}) != grainBench.strataCount (${geometry.grainBench.strataCount})`);
   }
@@ -359,8 +373,23 @@ enum DesignGeometry {
     enum OverviewTimeline {
         static let laneHeight: CGFloat = ${ov.laneHeightPt}
         static let railOffset: CGFloat = ${ov.railOffsetPt}
-        static let grainTopOffset: CGFloat = ${ov.grainTopOffsetPt}
-        static let grainStratumPitch: CGFloat = ${ov.grainStratumPitchPt}
+        static let ridgeTopInset: CGFloat = ${ov.ridgeTopInsetPt}
+        static let ridgeBinWidth: CGFloat = ${ov.ridgeBinWidthPt}
+        static let ridgeSmoothRadius: Int = ${ov.ridgeSmoothRadius}
+        static let ridgeSmoothWeight: Double = ${ov.ridgeSmoothWeight}
+        static let ridgePeakFloor: Double = ${ov.ridgePeakFloor}
+        static let ridgeExponent: Double = ${ov.ridgeExponent}
+        static let ridgeContourCount: Int = ${ov.ridgeContourCount}
+        static let ridgeFillOpacity: Double = ${ov.ridgeFillOpacity}
+        static let ridgeCrestOpacity: Double = ${ov.ridgeCrestOpacity}
+        static let ridgeInnerBaseOpacity: Double = ${ov.ridgeInnerBaseOpacity}
+        static let ridgeInnerStepOpacity: Double = ${ov.ridgeInnerStepOpacity}
+        static let ridgeStrokeWidth: CGFloat = ${ov.ridgeStrokeWidthPt}
+        static let railStrokeWidth: CGFloat = ${ov.railStrokeWidthPt}
+        static let forkHaloWidth: CGFloat = ${ov.forkHaloWidthPt}
+        static let forkStrokeWidth: CGFloat = ${ov.forkStrokeWidthPt}
+        static let forkMaxElbow: CGFloat = ${ov.forkMaxElbowPt}
+        static let checkpointHitMinY: CGFloat = ${ov.checkpointHitMinYPt}
     }
 
     enum EpistemicRail {
