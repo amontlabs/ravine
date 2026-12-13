@@ -248,5 +248,12 @@
   {
     "word": "lock",
     "means": "The exact resolved record of a recipe: each package's commit or download address, version, checksum and build hosts."
+  },
+  {
+    "word": "package",
+    "means": "One program a recipe adds to a computer, at a version.",
+    "not": [
+      "tool"
+    ]
   }
 ]

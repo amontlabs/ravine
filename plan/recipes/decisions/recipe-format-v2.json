@@ -8,18 +8,12 @@
   "replaces": [
     "recipe-format"
   ],
-  "sets": [
-    {
-      "in": "words",
-      "word": "package",
-      "means": "One program a recipe adds to a computer, at a version.",
-      "not": [
-        "tool"
-      ]
-    }
+  "adds": [
+    "package"
   ],
   "suggest": {
     "verdict": "take",
     "why": "One flat [packages] list keeps recipes short and human-readable, uses familiar github: and https:// escape hatches, and approves once at add or update instead of nagging at create."
-  }
+  },
+  "verdict": "take"
 }
