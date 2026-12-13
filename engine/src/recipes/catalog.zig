@@ -1,7 +1,7 @@
-//! What Ravine knows of the world a recipe names (`made-from-a-recipe`, `recipe-format`,
-//! `claude-code-fetched-by-recipe`): the systems a recipe starts from, the architectures a
-//! computer runs on, how nixpkgs names a package and a version of it, and where each vendor
-//! publishes its coding agent. Nothing here reaches the system or allocates.
+//! What Ravine knows of the world a recipe names (`made-from-a-recipe`, `recipe-format-v2`,
+//! `packages-from-outside-nixpkgs`): the base systems, architectures, nixpkgs attributes,
+//! versions, checksums, GitHub release references and https addresses. Ravine knows no vendor
+//! and no coding agent by name. Nothing here reaches the system or allocates.
 
 const std = @import("std");
 
@@ -58,62 +58,22 @@ pub const Arch = enum {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Packages
+// Bounds and forms
 // ---------------------------------------------------------------------------------------------
 
-/// The longest name a recipe gives a package, and the longest nixpkgs attribute it resolves to.
 pub const package_name_max = 64;
-pub const attr_max = 80;
-/// The longest version a recipe asks of a package.
-pub const version_max = 16;
-/// The version that means whichever one the pinned nixpkgs holds.
+pub const version_max = 64;
 pub const latest = "latest";
-
-/// How nixpkgs writes a version into the attribute of a package it holds several versions of.
-const Style = enum {
-    /// The major version after the prefix: `nodejs_22`, `postgresql_17`, `jdk21`.
-    major,
-    /// The major and minor versions joined: Python 3.13 is `python313`.
-    major_minor_joined,
-    /// The major and minor versions with `_` between them: Go 1.24 is `go_1_24`.
-    major_minor_underscored,
-};
-
-/// A package nixpkgs holds several versions of, by the names a recipe may give it.
-const Family = struct {
-    names: []const []const u8,
-    /// The attribute of the version nixpkgs calls current.
-    current: []const u8,
-    /// What the version is written after.
-    prefix: []const u8,
-    style: Style,
-};
-
-const families = [_]Family{
-    .{ .names = &.{ "node", "nodejs" }, .current = "nodejs", .prefix = "nodejs_", .style = .major },
-    .{ .names = &.{ "python", "python3" }, .current = "python3", .prefix = "python", .style = .major_minor_joined },
-    .{ .names = &.{ "postgres", "postgresql" }, .current = "postgresql", .prefix = "postgresql_", .style = .major },
-    .{ .names = &.{"go"}, .current = "go", .prefix = "go_", .style = .major_minor_underscored },
-    .{ .names = &.{"ruby"}, .current = "ruby", .prefix = "ruby_", .style = .major_minor_underscored },
-    .{ .names = &.{ "java", "jdk" }, .current = "jdk", .prefix = "jdk", .style = .major },
-};
-
-/// Why a package of a recipe resolves to no nixpkgs attribute.
-pub const PackageProblem = enum {
-    /// The name is neither a package Ravine knows several versions of nor a nixpkgs attribute.
-    bad_name,
-    /// The version is neither `latest` nor digits separated by dots.
-    bad_version,
-    /// The version does not have the parts nixpkgs names this package by.
-    version_shape,
-    /// A version of a package whose versions Ravine does not know how nixpkgs names.
-    version_needs_attr,
-};
-
-pub const Resolved = union(enum) {
-    attr: []const u8,
-    problem: PackageProblem,
-};
+pub const sha256_hex_len = 64;
+pub const rev_len = 40;
+/// A Nix SRI SHA-256 hash: `sha256-` and 44 base64 characters (32 bytes encoded).
+pub const sri_len = 7 + 44;
+pub const url_max = 256;
+pub const repo_max = 128;
+pub const asset_filter_max = 128;
+pub const bin_path_max = 64;
+pub const host_len_max = 253;
+pub const host_label_max = 63;
 
 /// Whether `text` is a nixpkgs attribute a recipe may name: segments of letters, digits, `_`
 /// and `-` that start with a letter or `_`, separated by `.`. Nothing in it needs escaping in
@@ -131,122 +91,39 @@ pub fn validAttr(text: []const u8) bool {
     return true;
 }
 
-/// The parts of a version written as digits separated by dots, at most three; null when it is
-/// not written so.
-fn versionParts(text: []const u8, out: *[3][]const u8) ?[]const []const u8 {
-    if (text.len == 0 or text.len > version_max) return null;
-    var n: usize = 0;
-    var parts = std.mem.splitScalar(u8, text, '.');
-    while (parts.next()) |part| {
-        if (n == out.len or part.len == 0) return null;
-        for (part) |b| {
-            if (!std.ascii.isDigit(b)) return null;
-        }
-        out[n] = part;
-        n += 1;
+/// Whether `text` is a direct package name (also used as its default command name on PATH):
+/// starts with a letter or digit and holds only letters, digits, `_` and `-`.
+pub fn validDirectName(text: []const u8) bool {
+    if (text.len == 0 or text.len > package_name_max) return false;
+    if (!std.ascii.isAlphanumeric(text[0])) return false;
+    for (text) |b| {
+        if (!(std.ascii.isAlphanumeric(b) or b == '_' or b == '-')) return false;
     }
-    return out[0..n];
+    return true;
 }
 
-/// Whether `text` is a version a recipe may ask of a package.
+/// Whether `text` is an exact version: starts with a digit and holds letters, digits, `.`, `-`
+/// and `+`, with no two dots in a row and not ending with `.`, `-` or `+`. Safe in URLs and
+/// Nix strings without escaping.
 pub fn validVersion(text: []const u8) bool {
-    if (std.mem.eql(u8, text, latest)) return true;
-    var parts: [3][]const u8 = undefined;
-    return versionParts(text, &parts) != null;
-}
-
-/// The nixpkgs attribute of package `name` at `version`, written into `buf`.
-///
-/// A package Ravine knows several versions of takes a version: `node = "22"` is `nodejs_22`.
-/// Any other name is the nixpkgs attribute itself and takes only `latest`, since nothing says
-/// how nixpkgs names its other versions: a recipe writes that attribute instead, as in
-/// `go_1_24 = "latest"`.
-pub fn resolvePackage(buf: *[attr_max]u8, name: []const u8, version: []const u8) Resolved {
-    if (!validAttr(name)) return .{ .problem = .bad_name };
-    if (!validVersion(version)) return .{ .problem = .bad_version };
-    const is_latest = std.mem.eql(u8, version, latest);
-    const family: ?Family = for (families) |f| {
-        const named = for (f.names) |n| {
-            if (std.mem.eql(u8, n, name)) break true;
-        } else false;
-        if (named) break f;
-    } else null;
-    const f = family orelse {
-        if (!is_latest) return .{ .problem = .version_needs_attr };
-        return .{ .attr = copyInto(buf, name) orelse return .{ .problem = .bad_name } };
-    };
-    if (is_latest) return .{ .attr = copyInto(buf, f.current) orelse return .{ .problem = .bad_name } };
-    var parts_buf: [3][]const u8 = undefined;
-    const parts = versionParts(version, &parts_buf) orelse return .{ .problem = .bad_version };
-    const written = switch (f.style) {
-        .major => if (parts.len != 1) return .{ .problem = .version_shape } else std.fmt.bufPrint(buf, "{s}{s}", .{ f.prefix, parts[0] }),
-        .major_minor_joined => if (parts.len != 2) return .{ .problem = .version_shape } else std.fmt.bufPrint(buf, "{s}{s}{s}", .{ f.prefix, parts[0], parts[1] }),
-        .major_minor_underscored => if (parts.len != 2) return .{ .problem = .version_shape } else std.fmt.bufPrint(buf, "{s}{s}_{s}", .{ f.prefix, parts[0], parts[1] }),
-    };
-    return .{ .attr = written catch |err| switch (err) {
-        error.NoSpaceLeft => return .{ .problem = .bad_version },
-    } };
-}
-
-fn copyInto(buf: *[attr_max]u8, text: []const u8) ?[]const u8 {
-    if (text.len > buf.len) return null;
-    @memcpy(buf[0..text.len], text);
-    return buf[0..text.len];
-}
-
-// ---------------------------------------------------------------------------------------------
-// Coding agents
-// ---------------------------------------------------------------------------------------------
-
-/// A coding agent a recipe may include. Ravine ships no copy of one: the recipe's build fetches
-/// it from its vendor and checks it against the recipe's checksum.
-pub const Agent = enum {
-    claude_code,
-    codex,
-
-    /// The name a recipe gives it.
-    pub fn name(a: Agent) []const u8 {
-        return switch (a) {
-            .claude_code => "claude-code",
-            .codex => "codex",
-        };
-    }
-
-    /// The command it is run by, in the computer.
-    pub fn command(a: Agent) []const u8 {
-        return switch (a) {
-            .claude_code => "claude",
-            .codex => "codex",
-        };
-    }
-
-    pub fn parse(text: []const u8) ?Agent {
-        for (std.enums.values(Agent)) |a| {
-            if (std.mem.eql(u8, a.name(), text)) return a;
-        }
-        return null;
-    }
-};
-
-pub const agent_count = std.enums.values(Agent).len;
-/// The longest version a recipe pins an agent to.
-pub const agent_version_max = 32;
-/// The longest URL an agent is fetched from.
-pub const url_max = 160;
-/// A SHA-256 as a recipe writes it: 64 lower-case hex digits.
-pub const sha256_hex_len = 64;
-
-/// Whether `text` is a version an agent may be pinned to: it starts with a digit and holds
-/// letters, digits, `.` and `-`, with no two dots in a row. It is written into a URL as it is.
-pub fn validAgentVersion(text: []const u8) bool {
-    if (text.len == 0 or text.len > agent_version_max) return false;
+    if (text.len == 0 or text.len > version_max) return false;
     if (!std.ascii.isDigit(text[0])) return false;
     for (text, 0..) |b, i| {
-        if (!(std.ascii.isAlphanumeric(b) or b == '.' or b == '-')) return false;
+        if (!(std.ascii.isAlphanumeric(b) or b == '.' or b == '-' or b == '+')) return false;
         if (b == '.' and i + 1 < text.len and text[i + 1] == '.') return false;
     }
     const last = text[text.len - 1];
-    return last != '.' and last != '-';
+    return last != '.' and last != '-' and last != '+';
+}
+
+/// Whether `text` is a version constraint a recipe may write: `latest`, `*`, or an exact version.
+pub fn validAsks(text: []const u8) bool {
+    return std.mem.eql(u8, text, latest) or std.mem.eql(u8, text, "*") or validVersion(text);
+}
+
+/// Normalizes `*` to `latest`; leaves other version strings as written.
+pub fn normalizeAsks(text: []const u8) []const u8 {
+    return if (std.mem.eql(u8, text, "*")) latest else text;
 }
 
 /// Whether `text` is a SHA-256 written as 64 lower-case hex digits.
@@ -261,37 +138,281 @@ pub fn validSha256(text: []const u8) bool {
     return true;
 }
 
-/// The URL `agent` at `version` is fetched from for `arch`, written into `buf`. The version is
-/// one `validAgentVersion` takes.
-pub fn agentUrl(buf: *[url_max]u8, agent: Agent, version: []const u8, arch: Arch) []const u8 {
-    std.debug.assert(validAgentVersion(version));
-    const parts: [5][]const u8 = switch (agent) {
-        .claude_code => .{
-            "https://downloads.claude.ai/claude-code-releases/", version, "/linux-",
-            switch (arch) {
-                .arm64 => "arm64",
-                .x86_64 => "x64",
-            },
-            "/claude",
-        },
-        .codex => .{ "https://github.com/openai/codex/releases/download/rust-v", version, "/", codexMember(arch), ".tar.gz" },
-    };
-    var len: usize = 0;
-    for (parts) |part| {
-        // The longest URL holds a version of `agent_version_max` bytes, which `url_max` fits.
-        std.debug.assert(len + part.len <= buf.len);
-        @memcpy(buf[len..][0..part.len], part);
-        len += part.len;
+/// Whether `text` is a Git commit hash written as 40 lower-case hex digits.
+pub fn validRev(text: []const u8) bool {
+    if (text.len != rev_len) return false;
+    for (text) |b| {
+        switch (b) {
+            '0'...'9', 'a'...'f' => {},
+            else => return false,
+        }
     }
-    return buf[0..len];
+    return true;
 }
 
-/// The file Codex's archive holds for `arch`: the program itself, under this name.
-pub fn codexMember(arch: Arch) []const u8 {
-    return switch (arch) {
-        .arm64 => "codex-aarch64-unknown-linux-musl",
-        .x86_64 => "codex-x86_64-unknown-linux-musl",
-    };
+/// Whether `text` is a Nix SRI SHA-256 hash (`sha256-` followed by 43 standard base64 chars
+/// and `=`). Safe in flake URLs and Nix strings without escaping.
+pub fn validSri(text: []const u8) bool {
+    if (text.len != sri_len) return false;
+    if (!std.mem.startsWith(u8, text, "sha256-")) return false;
+    if (text[text.len - 1] != '=') return false;
+    for (text[7 .. text.len - 1]) |b| {
+        if (!(std.ascii.isAlphanumeric(b) or b == '+' or b == '/')) return false;
+    }
+    return true;
+}
+
+/// Whether `text` is a host name as a recipe writes one: labels of lower-case letters, digits
+/// and `-`, none empty, none longer than 63 bytes, none starting or ending with `-`, separated
+/// by `.`, 253 bytes at most. Every such name is one a computer's lease holds.
+pub fn validHost(text: []const u8) bool {
+    if (text.len == 0 or text.len > host_len_max) return false;
+    var labels = std.mem.splitScalar(u8, text, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > host_label_max) return false;
+        if (label[0] == '-' or label[label.len - 1] == '-') return false;
+        for (label) |b| {
+            if (!(std.ascii.isLower(b) or std.ascii.isDigit(b) or b == '-')) return false;
+        }
+    }
+    return true;
+}
+
+/// Where a host a recipe names is.
+pub const HostClass = enum {
+    /// A name of the public internet.
+    public,
+    /// The computer itself.
+    loopback,
+    /// A name or an address that only a private network knows, or that no network routes.
+    private,
+    /// An address of the public internet, in any form a resolver reads one.
+    address,
+};
+
+fn dottedQuad(host: []const u8) ?[4]u8 {
+    var out: [4]u8 = undefined;
+    var n: usize = 0;
+    var labels = std.mem.splitScalar(u8, host, '.');
+    while (labels.next()) |label| {
+        if (n == 4 or label.len == 0 or label.len > 3) return null;
+        if (label.len > 1 and label[0] == '0') return null;
+        var value: u16 = 0;
+        for (label) |b| {
+            if (!std.ascii.isDigit(b)) return null;
+            value = value * 10 + (b - '0');
+        }
+        if (value > 255) return null;
+        out[n] = @intCast(value);
+        n += 1;
+    }
+    return if (n == 4) out else null;
+}
+
+fn numericLabel(label: []const u8) bool {
+    if (label.len == 0) return false;
+    if (label.len > 2 and label[0] == '0' and label[1] == 'x') {
+        for (label[2..]) |b| {
+            if (!std.ascii.isHex(b)) return false;
+        }
+        return true;
+    }
+    for (label) |b| {
+        if (!std.ascii.isDigit(b)) return false;
+    }
+    return true;
+}
+
+const private_suffixes = [_][]const u8{ ".local", ".localdomain", ".internal", ".lan", ".home", ".corp", ".intranet", ".private", ".home.arpa" };
+
+/// Where `host`, a name `validHost` took, is: judged by the name as written, never by what
+/// it resolves to.
+pub fn classifyHost(host: []const u8) HostClass {
+    if (dottedQuad(host)) |a| {
+        if (a[0] == 127) return .loopback;
+        const private = a[0] == 0 or a[0] == 10 or
+            (a[0] == 100 and a[1] >= 64 and a[1] <= 127) or
+            (a[0] == 169 and a[1] == 254) or
+            (a[0] == 172 and a[1] >= 16 and a[1] <= 31) or
+            (a[0] == 192 and a[1] == 168) or
+            (a[0] == 192 and a[1] == 0 and a[2] == 0) or
+            (a[0] == 198 and (a[1] == 18 or a[1] == 19)) or
+            a[0] >= 224;
+        return if (private) .private else .address;
+    }
+    const last_dot = std.mem.lastIndexOfScalar(u8, host, '.');
+    const last = if (last_dot) |i| host[i + 1 ..] else host;
+    if (numericLabel(last)) return .address;
+    if (std.mem.eql(u8, host, "localhost") or std.mem.endsWith(u8, host, ".localhost")) return .loopback;
+    if (last_dot == null) return .private;
+    for (private_suffixes) |suffix| {
+        if (std.mem.endsWith(u8, host, suffix)) return .private;
+    }
+    return .public;
+}
+
+/// Whether `text` is a GitHub repository in `owner/repo` form.
+pub fn validGithubRepo(text: []const u8) bool {
+    if (text.len == 0 or text.len > repo_max) return false;
+    const slash = std.mem.indexOfScalar(u8, text, '/') orelse return false;
+    if (std.mem.indexOfScalarPos(u8, text, slash + 1, '/') != null) return false;
+    const owner = text[0..slash];
+    const repo = text[slash + 1 ..];
+    return validRepoSegment(owner) and validRepoSegment(repo);
+}
+
+fn validRepoSegment(seg: []const u8) bool {
+    if (seg.len == 0) return false;
+    if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    if (std.mem.indexOf(u8, seg, "..") != null) return false;
+    for (seg) |b| {
+        if (!(std.ascii.isAlphanumeric(b) or b == '.' or b == '_' or b == '-')) return false;
+    }
+    return true;
+}
+
+/// Whether `text` is a glob pattern for disambiguating a GitHub release asset filename.
+pub fn validAssetPattern(text: []const u8) bool {
+    if (text.len == 0 or text.len > asset_filter_max) return false;
+    if (std.mem.indexOf(u8, text, "..") != null) return false;
+    for (text) |b| {
+        if (!(std.ascii.isAlphanumeric(b) or b == '.' or b == '_' or b == '-' or b == '+' or b == '*')) return false;
+    }
+    return true;
+}
+
+/// Whether `text` is a safe relative executable path inside an unpacked package archive
+/// (for example `codex` or `bin/antigravity`). No leading `/`, no `.` or `..` segments.
+pub fn validBinPath(text: []const u8) bool {
+    if (text.len == 0 or text.len > bin_path_max) return false;
+    if (text[0] == '/' or text[text.len - 1] == '/') return false;
+    var segs = std.mem.splitScalar(u8, text, '/');
+    while (segs.next()) |seg| {
+        if (seg.len == 0) return false;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        for (seg) |b| {
+            if (!(std.ascii.isAlphanumeric(b) or b == '.' or b == '_' or b == '-' or b == '+')) return false;
+        }
+    }
+    return true;
+}
+
+/// The command name placed under `$out/bin/` for a relative `bin` path.
+pub fn binBasename(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| return path[slash + 1 ..];
+    return path;
+}
+
+/// A parsed `https://<host><path>` address with no credentials, port, query or fragment.
+pub const ParsedUrl = struct {
+    host: []const u8,
+    path: []const u8,
+};
+
+/// Parses a plain `https://` download URL. Refuses credentials, ports, queries, fragments,
+/// non-ASCII, quotes, shell metacharacters, spaces and `..` path segments.
+pub fn parseHttpsUrl(text: []const u8) ?ParsedUrl {
+    const prefix = "https://";
+    if (text.len <= prefix.len or text.len > url_max) return null;
+    if (!std.mem.startsWith(u8, text, prefix)) return null;
+    const rest = text[prefix.len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+    const host = rest[0..slash];
+    const path = rest[slash..];
+    if (!validHost(host)) return null;
+    // Path must hold at least one character after `/`.
+    if (path.len < 2) return null;
+    var segs = std.mem.splitScalar(u8, path[1..], '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return null;
+        for (seg) |b| {
+            if (!(std.ascii.isAlphanumeric(b) or b == '.' or b == '_' or b == '~' or b == '+' or b == '-')) return null;
+        }
+    }
+    return .{ .host = host, .path = path };
+}
+
+/// A parsed `github:owner/repo[@version]` specification.
+pub const ParsedGithub = struct {
+    repo: []const u8,
+    /// Normalized constraint: `latest` or an exact version (`validVersion`).
+    asks: []const u8,
+};
+
+/// Parses `github:owner/repo`, `github:owner/repo@latest`, `github:owner/repo@*` or
+/// `github:owner/repo@<version>`.
+pub fn parseGithubSpec(text: []const u8) ?ParsedGithub {
+    const prefix = "github:";
+    if (!std.mem.startsWith(u8, text, prefix)) return null;
+    const rest = text[prefix.len..];
+    if (std.mem.indexOfScalar(u8, rest, '@')) |at| {
+        const repo = rest[0..at];
+        const ver = rest[at + 1 ..];
+        if (!validGithubRepo(repo)) return null;
+        if (!validAsks(ver)) return null;
+        return .{ .repo = repo, .asks = normalizeAsks(ver) };
+    }
+    if (!validGithubRepo(rest)) return null;
+    return .{ .repo = rest, .asks = latest };
+}
+
+/// How a direct download is unpacked inside the Nix derivation.
+pub const ArchiveFormat = enum {
+    binary,
+    tar_gz,
+    tar_xz,
+    tar_zst,
+    zip,
+
+    pub fn name(f: ArchiveFormat) []const u8 {
+        return switch (f) {
+            .binary => "binary",
+            .tar_gz => "tar.gz",
+            .tar_xz => "tar.xz",
+            .tar_zst => "tar.zst",
+            .zip => "zip",
+        };
+    }
+
+    pub fn parse(text: []const u8) ?ArchiveFormat {
+        for (std.enums.values(ArchiveFormat)) |f| {
+            if (std.mem.eql(u8, f.name(), text)) return f;
+        }
+        return null;
+    }
+};
+
+/// Infers archive format from a download URL's path suffix.
+pub fn formatOfUrl(url: []const u8) ArchiveFormat {
+    if (std.mem.endsWith(u8, url, ".tar.gz") or std.mem.endsWith(u8, url, ".tgz")) return .tar_gz;
+    if (std.mem.endsWith(u8, url, ".tar.xz") or std.mem.endsWith(u8, url, ".txz")) return .tar_xz;
+    if (std.mem.endsWith(u8, url, ".tar.zst") or std.mem.endsWith(u8, url, ".tzst")) return .tar_zst;
+    if (std.mem.endsWith(u8, url, ".zip")) return .zip;
+    return .binary;
+}
+
+/// Iterative `*` glob match (case-sensitive, zero recursion).
+pub fn globMatch(pattern: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star: ?usize = null;
+    var match_ti: usize = 0;
+    while (ti < text.len) {
+        if (pi < pattern.len and pattern[pi] == '*') {
+            star = pi;
+            match_ti = ti;
+            pi += 1;
+        } else if (pi < pattern.len and pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if (star) |s| {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else return false;
+    }
+    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
+    return pi == pattern.len;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -300,7 +421,6 @@ pub fn codexMember(arch: Arch) []const u8 {
 
 const testing = std.testing;
 
-/// `text` written `n` times.
 fn repeat(comptime text: []const u8, comptime n: usize) *const [text.len * n]u8 {
     const made = comptime blk: {
         var out: [text.len * n]u8 = undefined;
@@ -308,109 +428,6 @@ fn repeat(comptime text: []const u8, comptime n: usize) *const [text.len * n]u8 
         break :blk out;
     };
     return &made;
-}
-
-fn expectAttr(name: []const u8, version: []const u8, want: []const u8) !void {
-    var buf: [attr_max]u8 = undefined;
-    switch (resolvePackage(&buf, name, version)) {
-        .attr => |a| try testing.expectEqualStrings(want, a),
-        .problem => |p| {
-            std.debug.print("{s} = \"{s}\" resolved to no attribute: {t}\n", .{ name, version, p });
-            return error.TestUnexpectedResult;
-        },
-    }
-}
-
-fn expectProblem(name: []const u8, version: []const u8, want: PackageProblem) !void {
-    var buf: [attr_max]u8 = undefined;
-    switch (resolvePackage(&buf, name, version)) {
-        .attr => |a| {
-            std.debug.print("{s} = \"{s}\" resolved to {s}\n", .{ name, version, a });
-            return error.TestUnexpectedResult;
-        },
-        .problem => |p| try testing.expectEqual(want, p),
-    }
-}
-
-test "a package Ravine knows several versions of resolves to the attribute nixpkgs gives that version" {
-    try expectAttr("node", "22", "nodejs_22");
-    try expectAttr("nodejs", "22", "nodejs_22");
-    try expectAttr("node", "latest", "nodejs");
-    try expectAttr("python", "3.13", "python313");
-    try expectAttr("python3", "3.13", "python313");
-    try expectAttr("python", "latest", "python3");
-    try expectAttr("postgres", "17", "postgresql_17");
-    try expectAttr("postgresql", "latest", "postgresql");
-    try expectAttr("go", "1.24", "go_1_24");
-    try expectAttr("ruby", "3.4", "ruby_3_4");
-    try expectAttr("java", "21", "jdk21");
-}
-
-test "any other name is the nixpkgs attribute itself, at the version nixpkgs holds" {
-    try expectAttr("ripgrep", "latest", "ripgrep");
-    try expectAttr("git", "latest", "git");
-    try expectAttr("jq", "latest", "jq");
-    try expectAttr("nodejs_22", "latest", "nodejs_22");
-    try expectAttr("python313Packages.requests", "latest", "python313Packages.requests");
-    try expectAttr("_7zz", "latest", "_7zz");
-}
-
-test "a package that resolves to no attribute says why" {
-    try expectProblem("ripgrep", "14", .version_needs_attr);
-    try expectProblem("node", "22.1", .version_shape);
-    try expectProblem("python", "3", .version_shape);
-    try expectProblem("go", "1", .version_shape);
-    try expectProblem("node", "v22", .bad_version);
-    try expectProblem("node", "", .bad_version);
-    try expectProblem("node", "22.", .bad_version);
-    try expectProblem("node", "1.2.3.4", .bad_version);
-    try expectProblem("node", "99999999999999999", .bad_version);
-    try expectProblem("", "latest", .bad_name);
-    try expectProblem("9lives", "latest", .bad_name);
-    try expectProblem("a..b", "latest", .bad_name);
-    try expectProblem("a.", "latest", .bad_name);
-    try expectProblem("git; rm -rf /", "latest", .bad_name);
-    try expectProblem("git\"", "latest", .bad_name);
-    try expectProblem("${pkgs.git}", "latest", .bad_name);
-    try expectProblem(repeat("a", package_name_max + 1), "latest", .bad_name);
-}
-
-test "an agent's version and checksum are held to their forms" {
-    for ([_][]const u8{ "2.1.345", "0.50.0", "0.51.0-alpha.2", "1" }) |v| try testing.expect(validAgentVersion(v));
-    for ([_][]const u8{ "", "v1.2", "1..2", "1.2.", "1.2-", "1/2", "1.2 ", "../1", repeat("1", agent_version_max + 1) }) |v| try testing.expect(!validAgentVersion(v));
-
-    const good = repeat("ab", 32);
-    try testing.expect(validSha256(good));
-    try testing.expect(!validSha256(repeat("AB", 32)));
-    try testing.expect(!validSha256(repeat("ab", 31)));
-    try testing.expect(!validSha256(repeat("ab", 33)));
-    try testing.expect(!validSha256(repeat("zz", 32)));
-    try testing.expect(!validSha256(""));
-}
-
-test "each agent is fetched from its vendor, by version and architecture" {
-    var buf: [url_max]u8 = undefined;
-    try testing.expectEqualStrings(
-        "https://downloads.claude.ai/claude-code-releases/2.1.345/linux-x64/claude",
-        agentUrl(&buf, .claude_code, "2.1.345", .x86_64),
-    );
-    try testing.expectEqualStrings(
-        "https://downloads.claude.ai/claude-code-releases/2.1.345/linux-arm64/claude",
-        agentUrl(&buf, .claude_code, "2.1.345", .arm64),
-    );
-    try testing.expectEqualStrings(
-        "https://github.com/openai/codex/releases/download/rust-v0.50.0/codex-x86_64-unknown-linux-musl.tar.gz",
-        agentUrl(&buf, .codex, "0.50.0", .x86_64),
-    );
-    try testing.expectEqualStrings(
-        "https://github.com/openai/codex/releases/download/rust-v0.50.0/codex-aarch64-unknown-linux-musl.tar.gz",
-        agentUrl(&buf, .codex, "0.50.0", .arm64),
-    );
-    // The longest version still fits.
-    const longest = repeat("1", agent_version_max);
-    for (std.enums.values(Agent)) |agent| {
-        for (std.enums.values(Arch)) |arch| try testing.expect(agentUrl(&buf, agent, longest, arch).len <= url_max);
-    }
 }
 
 test "systems and architectures are read by the names a recipe and a host give them" {
@@ -422,4 +439,93 @@ test "systems and architectures are read by the names a recipe and a host give t
     try testing.expectEqual(@as(?Arch, null), Arch.parse("aarch64"));
     try testing.expectEqualStrings("aarch64-linux", Arch.arm64.nixSystem());
     try testing.expectEqualStrings("x86_64-linux", Arch.x86_64.nixSystem());
+}
+
+test "nixpkgs attributes and direct package names are held to safe forms" {
+    for ([_][]const u8{ "ripgrep", "zig_0_17", "nodejs_26", "claude-code", "antigravity-cli", "python313Packages.requests", "_7zz" }) |a| {
+        try testing.expect(validAttr(a));
+    }
+    for ([_][]const u8{ "", "9lives", "a..b", "a.", ".a", "git; rm -rf /", "git\"", "${pkgs.git}", repeat("a", package_name_max + 1) }) |a| {
+        try testing.expect(!validAttr(a));
+    }
+    for ([_][]const u8{ "codex", "my-cli", "tool_2", "0day" }) |n| try testing.expect(validDirectName(n));
+    for ([_][]const u8{ "", "a.b", "a/b", "-cli", "cli$", repeat("a", package_name_max + 1) }) |n| try testing.expect(!validDirectName(n));
+}
+
+test "versions, checksums, commits and SRI hashes are held to their forms" {
+    for ([_][]const u8{ "0.24.2", "2.1.345", "1.5.29-6487878381993984", "0.51.0-alpha.2", "1.0.0+build1", "1" }) |v| {
+        try testing.expect(validVersion(v));
+        try testing.expect(validAsks(v));
+    }
+    try testing.expect(validAsks("latest"));
+    try testing.expect(validAsks("*"));
+    try testing.expectEqualStrings("latest", normalizeAsks("*"));
+    for ([_][]const u8{ "", "v1.2", "1..2", "1.2.", "1.2-", "1.2+", "1/2", "1.2 ", "../1", repeat("1", version_max + 1) }) |v| {
+        try testing.expect(!validVersion(v));
+    }
+
+    const good_sha = repeat("ab", 32);
+    try testing.expect(validSha256(good_sha));
+    try testing.expect(!validSha256(repeat("AB", 32)));
+    try testing.expect(!validSha256(repeat("ab", 31)));
+
+    const good_rev = repeat("0123456789abcdef0123", 2);
+    try testing.expect(validRev(good_rev));
+    try testing.expect(!validRev(good_rev[0..39]));
+    try testing.expect(!validRev(repeat("AB", 20)));
+
+    const good_sri = "sha256-" ++ repeat("A", 43) ++ "=";
+    try testing.expect(validSri(good_sri));
+    try testing.expect(!validSri("sha256-" ++ repeat("A", 44)));
+    try testing.expect(!validSri("sha512-" ++ repeat("A", 43) ++ "="));
+    try testing.expect(!validSri("sha256-bad$char" ++ repeat("A", 35) ++ "="));
+}
+
+test "github specs, direct https URLs, bin paths and globs are parsed strictly" {
+    const gh_latest = parseGithubSpec("github:openai/codex").?;
+    try testing.expectEqualStrings("openai/codex", gh_latest.repo);
+    try testing.expectEqualStrings("latest", gh_latest.asks);
+
+    const gh_star = parseGithubSpec("github:openai/codex@*").?;
+    try testing.expectEqualStrings("latest", gh_star.asks);
+
+    const gh_pin = parseGithubSpec("github:openai/codex@0.177.4").?;
+    try testing.expectEqualStrings("openai/codex", gh_pin.repo);
+    try testing.expectEqualStrings("0.177.4", gh_pin.asks);
+
+    for ([_][]const u8{ "openai/codex", "github:", "github:openai", "github:openai/codex/extra", "github:../codex", "github:openai/codex@v1.0", "github:openai/codex@" }) |bad| {
+        try testing.expectEqual(@as(?ParsedGithub, null), parseGithubSpec(bad));
+    }
+
+    const u = parseHttpsUrl("https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-6487878381993984/linux-arm/cli_linux_arm64.tar.gz").?;
+    try testing.expectEqualStrings("storage.googleapis.com", u.host);
+    try testing.expectEqual(ArchiveFormat.tar_gz, formatOfUrl(u.path));
+    try testing.expectEqual(ArchiveFormat.tar_zst, formatOfUrl("https://downloads.claude.ai/x/claude.tar.zst"));
+    try testing.expectEqual(ArchiveFormat.binary, formatOfUrl("https://downloads.claude.ai/x/claude"));
+
+    for ([_][]const u8{
+        "http://example.com/a",
+        "https://example.com",
+        "https://example.com/",
+        "https://user:pass@example.com/a",
+        "https://example.com:8443/a",
+        "https://example.com/a?x=1",
+        "https://example.com/a#frag",
+        "https://example.com/a/../b",
+        "https://example.com/a b",
+        "https://Example.COM/a",
+        "https://example.com/\"a\"",
+        "https://example.com/$a",
+    }) |bad| {
+        try testing.expectEqual(@as(?ParsedUrl, null), parseHttpsUrl(bad));
+    }
+
+    try testing.expect(validBinPath("antigravity"));
+    try testing.expect(validBinPath("bin/antigravity"));
+    try testing.expectEqualStrings("antigravity", binBasename("bin/antigravity"));
+    for ([_][]const u8{ "", "/abs", "a/../b", ".", "..", "a//b", "a/b/" }) |bad| try testing.expect(!validBinPath(bad));
+
+    try testing.expect(globMatch("*-musl.tar.gz", "codex-aarch64-unknown-linux-musl.tar.gz"));
+    try testing.expect(!globMatch("*-musl.tar.gz", "codex-aarch64-unknown-linux-gnu.tar.gz"));
+    try testing.expect(globMatch("codex*", "codex"));
 }

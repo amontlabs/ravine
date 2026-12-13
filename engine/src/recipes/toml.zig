@@ -1,20 +1,21 @@
-//! A recipe as text (`recipe-format`, `made-from-a-recipe`): the part of TOML a recipe is
+//! A recipe as text (`recipe-format-v2`, `made-from-a-recipe`): the part of TOML a recipe is
 //! written in, read strictly, and the same recipe written back in one canonical form.
 //!
 //! ```toml
 //! system = "ubuntu-26.04"
 //!
 //! [packages]
-//! node = "22"
-//! ripgrep = "latest"
-//!
-//! [agents]
-//! claude-code = { version = "2.1.345", sha256_arm64 = "<64 hex>", sha256_x86_64 = "<64 hex>" }
+//! zig_0_17 = "latest"
+//! nodejs_26 = "latest"
+//! lychee = "0.24.2"
+//! claude-code = "latest"
+//! antigravity-cli = "latest"
+//! codex = "github:openai/codex"
 //!
 //! [computer]
 //! cpus = 4
 //! memory = "8G"
-//! disk = "20G"
+//! disk = "30G"
 //!
 //! [rules]
 //! allow = ["api.anthropic.com", "github.com"]
@@ -25,10 +26,9 @@
 //!
 //! The reader knows what each key takes and reads only that: a section, a key, a duplicate or a
 //! value it does not know is a failure that names its line and its key, never something skipped.
-//! Of TOML it takes comments, bare and quoted keys, strings in `"` or `'` on one line with no
-//! escapes, whole numbers, lists of strings over several lines, and an agent as an inline table
-//! or as a table of its own (`[agents.claude-code]`). `pieces` is refused by name until
-//! `recipes-of-pieces` is built.
+//! Every package sits flat inside `[packages]`, as a string or an inline table. `modules` (and
+//! the retired name `pieces`) are refused by name until `recipes-of-pieces` is built, and the
+//! retired `[agents]` and `[tools]` sections are refused with guidance to use `[packages]`.
 //!
 //! Everything is bounded (`limits`), nothing allocates, and no input stops the reader: a
 //! `Recipe` is one value of fixed size whose texts are slices of the source it was read from.
@@ -37,8 +37,9 @@ const std = @import("std");
 const catalog = @import("catalog.zig");
 
 const Writer = std.Io.Writer;
-const Agent = catalog.Agent;
 const Arch = catalog.Arch;
+
+pub const validHost = catalog.validHost;
 
 pub const limits = struct {
     /// The largest recipe, in bytes.
@@ -48,9 +49,11 @@ pub const limits = struct {
     /// The longest string a value holds.
     pub const string_max: usize = 256;
     pub const packages_max: usize = 128;
+    /// The most direct (`github:` or `https://`) packages in one recipe.
+    pub const direct_packages_max: usize = 16;
     pub const hosts_max: usize = 64;
-    pub const host_len_max: usize = 253;
-    pub const host_label_max: usize = 63;
+    pub const host_len_max: usize = catalog.host_len_max;
+    pub const host_label_max: usize = catalog.host_label_max;
     pub const secrets_max: usize = 32;
     pub const secret_name_max: usize = 63;
     pub const cpus_max: u8 = 64;
@@ -73,9 +76,9 @@ pub const Error = error{
     InvalidValue,
     MissingSystem,
     UnknownSystem,
-    /// `pieces`, which `recipes-of-pieces` will read: no recipe that names pieces is read before.
-    PiecesNotSupported,
-    /// More packages, hosts or secrets than a recipe holds.
+    /// `modules` (or retired `pieces`), which `recipes-of-pieces` will read.
+    ModulesNotSupported,
+    /// More packages, direct packages, hosts or secrets than a recipe holds.
     TooMany,
 };
 
@@ -92,25 +95,28 @@ pub const Reason = enum {
     array_of_tables,
     not_a_string,
     not_a_list,
-    not_a_table,
+    not_a_package_value,
     unknown_section,
+    agents_section,
+    tools_section,
+    nested_package,
     duplicate_section,
     unknown_key,
     duplicate_key,
     missing_system,
     unknown_system,
+    modules,
     pieces,
     package_name,
     package_version,
-    package_version_shape,
-    package_version_needs_attr,
+    package_rev,
+    package_github,
+    package_url,
+    package_asset,
+    package_bin,
+    package_conflict,
+    package_origin_missing,
     duplicate_package,
-    unknown_agent,
-    agent_version_missing,
-    agent_version,
-    agent_sha256,
-    agent_sha256_missing,
-    agent_sha256_conflict,
     cpus,
     size,
     memory_range,
@@ -125,25 +131,25 @@ pub const Reason = enum {
         return switch (r) {
             .too_large, .line_too_long, .string_too_long => error.TooLarge,
             .bad_byte, .syntax, .escape, .multiline_string, .dotted_key, .array_of_tables => error.Syntax,
-            .unknown_section => error.UnknownSection,
-            .unknown_key, .unknown_agent => error.UnknownKey,
+            .unknown_section, .agents_section, .tools_section, .nested_package => error.UnknownSection,
+            .unknown_key => error.UnknownKey,
             .duplicate_section, .duplicate_key, .duplicate_package, .duplicate_host, .duplicate_secret => error.DuplicateKey,
             .missing_system => error.MissingSystem,
             .unknown_system => error.UnknownSystem,
-            .pieces => error.PiecesNotSupported,
+            .modules, .pieces => error.ModulesNotSupported,
             .too_many => error.TooMany,
             .not_a_string,
             .not_a_list,
-            .not_a_table,
+            .not_a_package_value,
             .package_name,
             .package_version,
-            .package_version_shape,
-            .package_version_needs_attr,
-            .agent_version_missing,
-            .agent_version,
-            .agent_sha256,
-            .agent_sha256_missing,
-            .agent_sha256_conflict,
+            .package_rev,
+            .package_github,
+            .package_url,
+            .package_asset,
+            .package_bin,
+            .package_conflict,
+            .package_origin_missing,
             .cpus,
             .size,
             .memory_range,
@@ -168,25 +174,28 @@ pub const Reason = enum {
             .array_of_tables => "a recipe has no [[list of tables]]",
             .not_a_string => "this key takes a string in quotes",
             .not_a_list => "this key takes a list of strings, as in [\"a\", \"b\"]",
-            .not_a_table => "an agent is written as { version = \"...\", sha256 = \"...\" }",
-            .unknown_section => "a recipe has no such section: its sections are [packages], [agents], [computer], [rules] and [secrets]",
+            .not_a_package_value => "a package is a string (\"latest\", \"0.24.2\", \"github:owner/repo\", \"https://...\") or an inline table { ... }",
+            .unknown_section => "a recipe has no such section: its sections are [packages], [computer], [rules] and [secrets]",
+            .agents_section => "[agents] is replaced by [packages]: write coding agents as packages under [packages]",
+            .tools_section => "recipes have no [tools] section: write every program under [packages]",
+            .nested_package => "write every package flat inside [packages], as a string or an inline table",
             .duplicate_section => "this section is already written above",
             .unknown_key => "this key is not one a recipe has here",
             .duplicate_key => "this key is already written above",
             .missing_system => "a recipe names its system first, as in system = \"ubuntu-26.04\"",
             .unknown_system => "Ravine makes no computer from this system: a Linux recipe starts from \"ubuntu-26.04\"",
-            .pieces => "pieces are not read yet: they come with `recipes-of-pieces`, and until then a recipe names its packages and agents itself",
-            .package_name => "this is not a package name: write the name nixpkgs gives it, in letters, digits, _ and -",
-            .package_version => "a version is \"latest\" or digits and dots, as in \"22\" or \"3.13\"",
-            .package_version_shape => "nixpkgs does not name this package by such a version: Node, Postgres and Java take a major version (\"22\"), Python, Go and Ruby a major and a minor (\"3.13\")",
-            .package_version_needs_attr => "Ravine does not know how nixpkgs names this version: write the nixpkgs attribute itself and \"latest\", as in go_1_24 = \"latest\"",
-            .duplicate_package => "this package is already written above, under this name or another of its names",
-            .unknown_agent => "Ravine fetches no such coding agent: a recipe may include claude-code and codex",
-            .agent_version_missing => "an agent is pinned to a version, as in version = \"2.1.345\"",
-            .agent_version => "this is not a version an agent is pinned to: write it as the vendor does, as in \"2.1.345\"",
-            .agent_sha256 => "a checksum is the SHA-256 of the download, in 64 lower-case hex digits",
-            .agent_sha256_missing => "an agent comes with the SHA-256 of its download: sha256, or sha256_arm64 and sha256_x86_64",
-            .agent_sha256_conflict => "write sha256 alone, or sha256_arm64 and sha256_x86_64: together they do not say which one holds",
+            .modules => "modules are not read yet: they come with `recipes-of-pieces`, and until then a recipe names its packages itself",
+            .pieces => "pieces were renamed to modules, and modules are not read yet: write packages under [packages]",
+            .package_name => "this is not a valid package name: use a nixpkgs attribute (or letters, digits, _ and - for direct packages)",
+            .package_version => "a version is \"latest\", \"*\", or an exact version starting with a digit, as in \"0.24.2\"",
+            .package_rev => "nixpkgs takes a 40-character lower-case hex commit hash",
+            .package_github => "a GitHub release is written \"github:owner/repo\" or \"github:owner/repo@version\"",
+            .package_url => "a direct package address must be a plain https:// URL with a lower-case host, a path, and no credentials, port, query or fragment",
+            .package_asset => "an asset filter holds only letters, digits, ., _, -, + and *",
+            .package_bin => "bin is a safe relative path inside the package, as in \"antigravity\" or \"bin/antigravity\"",
+            .package_conflict => "this package combines incompatible keys: pick one origin (nixpkgs, github: via from, or url / arm64 & x86_64) and do not specify version twice",
+            .package_origin_missing => "a package table must state its version, from = \"github:...\", url, or arm64/x86_64",
+            .duplicate_package => "this package is already written above",
             .cpus => "cpus is a whole number from 1 to 64, without quotes",
             .size => "a size is a whole number and M, G or T in quotes, as in \"8G\"",
             .memory_range => "memory is from 512M to 1024G",
@@ -195,7 +204,7 @@ pub const Reason = enum {
             .duplicate_host => "this host is already in the list",
             .secret_name => "a secret's name is 1 to 63 letters, digits, _, - and .",
             .duplicate_secret => "this secret is already in the list",
-            .too_many => "a recipe holds at most 128 packages, 64 hosts and 32 secrets",
+            .too_many => "a recipe holds at most 128 packages (16 direct), 64 hosts and 32 secrets",
         };
     }
 };
@@ -211,7 +220,7 @@ pub const Diagnostic = struct {
     /// The key, or the entry of a list, the reason is about; empty when it is about the line.
     key: []const u8 = "",
 
-    /// `line 7, [agents.claude-code] sha256: a checksum is ...`
+    /// `line 7, [packages] codex: ...`
     pub fn write(d: *const Diagnostic, w: *Writer) Writer.Error!void {
         if (d.line == 0) try w.writeAll("the recipe") else try w.print("line {d}", .{d.line});
         if (d.section.len != 0 or d.key.len != 0) try w.writeAll(",");
@@ -221,39 +230,75 @@ pub const Diagnostic = struct {
     }
 };
 
-/// A package a recipe adds.
-pub const Package = struct {
-    /// The name the recipe gives it.
-    name: []const u8,
-    /// The version the recipe asks: `latest`, or digits and dots.
-    version: []const u8,
-    line: u32,
-    attr_buf: [catalog.attr_max]u8,
-    attr_len: u8,
-
-    /// The nixpkgs attribute it resolves to.
-    pub fn attr(p: *const Package) []const u8 {
-        return p.attr_buf[0..p.attr_len];
-    }
+/// Where a package comes from.
+pub const Origin = union(enum) {
+    /// From nixpkgs (the package's key is its nixpkgs attribute).
+    nixpkgs: struct {
+        /// Optional explicit 40-hex nixpkgs commit hash requested by the recipe.
+        rev: ?[]const u8 = null,
+    },
+    /// From a GitHub repository's Releases (`github:owner/repo`).
+    github: struct {
+        repo: []const u8,
+        /// Optional filename glob when a release has multiple matching Linux assets.
+        asset: ?[]const u8 = null,
+        /// Optional executable path inside an archive; defaults to the package's name.
+        bin: ?[]const u8 = null,
+    },
+    /// From direct https URL(s).
+    url: struct {
+        any: ?[]const u8 = null,
+        arm64: ?[]const u8 = null,
+        x86_64: ?[]const u8 = null,
+        /// Optional executable path inside an archive; defaults to the package's name.
+        bin: ?[]const u8 = null,
+    },
 };
 
-/// A coding agent a recipe includes, pinned to a version and to the checksum of its download.
-pub const AgentPin = struct {
-    agent: Agent,
-    version: []const u8,
-    /// The checksum for whichever architecture the recipe is built for.
-    sha256: ?[]const u8 = null,
-    sha256_arm64: ?[]const u8 = null,
-    sha256_x86_64: ?[]const u8 = null,
+/// A package a recipe adds under `[packages]`.
+pub const Package = struct {
+    /// The key in `[packages]`: nixpkgs attribute for `.nixpkgs`, command/package name for direct.
+    name: []const u8,
+    /// What version the recipe asks: `"latest"`, an exact version, or `""` for a direct URL
+    /// without an explicit version.
+    asks: []const u8,
+    origin: Origin,
     line: u32,
 
-    /// The checksum its download for `arch` is held to; null when the recipe gives none.
-    pub fn digest(a: *const AgentPin, arch: Arch) ?[]const u8 {
-        if (a.sha256) |any| return any;
-        return switch (arch) {
-            .arm64 => a.sha256_arm64,
-            .x86_64 => a.sha256_x86_64,
+    pub fn isLatest(p: *const Package) bool {
+        return std.mem.eql(u8, p.asks, catalog.latest);
+    }
+
+    pub fn isDirect(p: *const Package) bool {
+        return switch (p.origin) {
+            .nixpkgs => false,
+            .github, .url => true,
         };
+    }
+
+    /// For a direct `.url` package, the URL configured for `arch`, or null if absent.
+    pub fn directUrl(p: *const Package, arch: Arch) ?[]const u8 {
+        return switch (p.origin) {
+            .url => |u| if (u.any) |any| any else switch (arch) {
+                .arm64 => u.arm64,
+                .x86_64 => u.x86_64,
+            },
+            .nixpkgs, .github => null,
+        };
+    }
+
+    /// Executable path inside an unpacked direct package, or the package name by default.
+    pub fn binPath(p: *const Package) []const u8 {
+        return switch (p.origin) {
+            .nixpkgs => p.name,
+            .github => |g| g.bin orelse p.name,
+            .url => |u| u.bin orelse p.name,
+        };
+    }
+
+    /// Command name installed into `$out/bin/` for a direct package.
+    pub fn commandName(p: *const Package) []const u8 {
+        return catalog.binBasename(p.binPath());
     }
 };
 
@@ -273,14 +318,13 @@ pub const Entry = struct {
     line: u32,
 };
 
-/// A recipe as read: its packages by name, its agents, its hosts and its secrets each in order.
+/// A recipe as read: its packages by name, its hosts and its secrets each in order.
 /// Its texts are slices of the source, which outlives it.
 pub const Recipe = struct {
     system: catalog.System = .ubuntu_26_04,
     package_buf: [limits.packages_max]Package = undefined,
     package_count: usize = 0,
-    agent_buf: [catalog.agent_count]AgentPin = undefined,
-    agent_count: usize = 0,
+    direct_count: usize = 0,
     computer: Computer = .{},
     allow_buf: [limits.hosts_max]Entry = undefined,
     allow_count: usize = 0,
@@ -291,8 +335,15 @@ pub const Recipe = struct {
         return r.package_buf[0..r.package_count];
     }
 
-    pub fn agents(r: *const Recipe) []const AgentPin {
-        return r.agent_buf[0..r.agent_count];
+    pub fn hasDirectPackages(r: *const Recipe) bool {
+        return r.direct_count != 0;
+    }
+
+    pub fn findPackage(r: *const Recipe, name: []const u8) ?*const Package {
+        for (r.packages()) |*p| {
+            if (std.mem.eql(u8, p.name, name)) return p;
+        }
+        return null;
     }
 
     /// The hosts its computer may reach (`[rules] allow`).
@@ -304,30 +355,7 @@ pub const Recipe = struct {
     pub fn secrets(r: *const Recipe) []const Entry {
         return r.secret_buf[0..r.secret_count];
     }
-
-    pub fn agent(r: *const Recipe, which: Agent) ?*const AgentPin {
-        for (r.agents()) |*a| {
-            if (a.agent == which) return a;
-        }
-        return null;
-    }
 };
-
-/// Whether `text` is a host name as a recipe writes one: labels of lower-case letters, digits
-/// and `-`, none empty, none longer than 63 bytes, none starting or ending with `-`, separated
-/// by `.`, 253 bytes at most. Every such name is one a computer's lease holds.
-pub fn validHost(text: []const u8) bool {
-    if (text.len == 0 or text.len > limits.host_len_max) return false;
-    var labels = std.mem.splitScalar(u8, text, '.');
-    while (labels.next()) |label| {
-        if (label.len == 0 or label.len > limits.host_label_max) return false;
-        if (label[0] == '-' or label[label.len - 1] == '-') return false;
-        for (label) |b| {
-            if (!(std.ascii.isLower(b) or std.ascii.isDigit(b) or b == '-')) return false;
-        }
-    }
-    return true;
-}
 
 /// Whether `text` is a secret's name: the form the engine takes one in (`core/input.zig`).
 pub fn validSecretName(text: []const u8) bool {
@@ -364,18 +392,16 @@ pub fn parse(source: []const u8, diag: *Diagnostic) Error!Recipe {
     return recipe;
 }
 
-/// `parse` into a recipe the caller holds: a `Recipe` is some 20 KiB.
+/// `parse` into a recipe the caller holds: a `Recipe` is some 16 KiB.
 pub fn parseInto(recipe: *Recipe, source: []const u8, diag: *Diagnostic) Error!void {
     recipe.* = .{};
     diag.* = .{};
     var p: Parser = .{ .src = source, .diag = diag, .recipe = recipe };
     try p.scan();
     try p.run();
-    try p.closeAgent();
     p.section = .top;
     if (!p.seen_system) return p.failAt(0, .missing_system, "");
     std.mem.sort(Package, recipe.package_buf[0..recipe.package_count], {}, packageBefore);
-    std.mem.sort(AgentPin, recipe.agent_buf[0..recipe.agent_count], {}, agentBefore);
     std.mem.sort(Entry, recipe.allow_buf[0..recipe.allow_count], {}, entryBefore);
     std.mem.sort(Entry, recipe.secret_buf[0..recipe.secret_count], {}, entryBefore);
 }
@@ -384,20 +410,13 @@ fn packageBefore(_: void, a: Package, b: Package) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-fn agentBefore(_: void, a: AgentPin, b: AgentPin) bool {
-    return @backingInt(a.agent) < @backingInt(b.agent);
-}
-
 fn entryBefore(_: void, a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.text, b.text);
 }
 
-const Section = union(enum) {
+const Section = enum {
     top,
     packages,
-    agents,
-    /// `[agents.<name>]`: the agent's keys follow, one a line.
-    agent: Agent,
     computer,
     rules,
     secrets,
@@ -406,8 +425,6 @@ const Section = union(enum) {
         return switch (s) {
             .top => "",
             .packages => "packages",
-            .agents => "agents",
-            .agent => |a| agentSection(a),
             .computer => "computer",
             .rules => "rules",
             .secrets => "secrets",
@@ -415,24 +432,18 @@ const Section = union(enum) {
     }
 };
 
-fn agentSection(a: Agent) []const u8 {
-    return switch (a) {
-        .claude_code => "agents.claude-code",
-        .codex => "agents.codex",
-    };
-}
-
-/// An agent while its keys are read.
-const AgentDraft = struct {
-    agent: Agent,
-    line: u32,
-    version: ?[]const u8 = null,
-    sha256: ?[]const u8 = null,
-    sha256_arm64: ?[]const u8 = null,
-    sha256_x86_64: ?[]const u8 = null,
-};
-
 const List = enum { hosts, secrets };
+
+const InlineDraft = struct {
+    version: ?[]const u8 = null,
+    nixpkgs: ?[]const u8 = null,
+    from: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    arm64: ?[]const u8 = null,
+    x86_64: ?[]const u8 = null,
+    asset: ?[]const u8 = null,
+    bin: ?[]const u8 = null,
+};
 
 const Parser = struct {
     src: []const u8,
@@ -443,14 +454,11 @@ const Parser = struct {
     section: Section = .top,
     seen_system: bool = false,
     seen_packages: bool = false,
-    seen_agents: bool = false,
     seen_computer: bool = false,
     seen_rules: bool = false,
     seen_secrets: bool = false,
     seen_allow: bool = false,
     seen_require: bool = false,
-    /// The agent of the `[agents.<name>]` table being read.
-    open_agent: ?AgentDraft = null,
 
     fn failAt(p: *Parser, line: u32, reason: Reason, key: []const u8) Error {
         p.diag.* = .{ .line = line, .reason = reason, .section = p.section.name(), .key = printable(key) };
@@ -480,7 +488,6 @@ const Parser = struct {
                     continue;
                 },
                 '\t' => {},
-                // A carriage return only ends a line, before its line feed.
                 '\r' => if (i + 1 >= p.src.len or p.src[i + 1] != '\n') return p.failAt(line, .bad_byte, ""),
                 0...8, 11, 12, 14...31, 127 => return p.failAt(line, .bad_byte, ""),
                 else => {},
@@ -494,7 +501,6 @@ const Parser = struct {
         return p.pos >= p.src.len;
     }
 
-    /// The byte at the cursor; 0 at the end, which `scan` leaves no text holding.
     fn peek(p: *const Parser) u8 {
         return if (p.pos < p.src.len) p.src[p.pos] else 0;
     }
@@ -512,7 +518,6 @@ const Parser = struct {
         while (p.pos < p.src.len and p.src[p.pos] != '\n') p.pos += 1;
     }
 
-    /// Spaces, comments and ends of lines: what may stand between the entries of a list.
     fn skipLines(p: *Parser) void {
         while (true) {
             p.skipSpace();
@@ -528,7 +533,6 @@ const Parser = struct {
         }
     }
 
-    /// After a header or a value: nothing but a comment up to the end of the line.
     fn endOfLine(p: *Parser, key: []const u8) Error!void {
         p.skipSpace();
         if (p.peek() == '#') p.skipComment();
@@ -554,7 +558,6 @@ const Parser = struct {
     // Keys and values
     // -----------------------------------------------------------------------------------------
 
-    /// A bare key of letters, digits, `_` and `-`, or one in quotes.
     fn readKey(p: *Parser) Error![]const u8 {
         const b = p.peek();
         if (b == '"' or b == '\'') {
@@ -571,7 +574,6 @@ const Parser = struct {
         return p.src[start..p.pos];
     }
 
-    /// A string in `"` or `'`, on one line, of printable ASCII, with no escape.
     fn readString(p: *Parser, key: []const u8) Error![]const u8 {
         const quote = p.peek();
         if (quote != '"' and quote != '\'') return p.fail(.not_a_string, key);
@@ -593,7 +595,6 @@ const Parser = struct {
         return text;
     }
 
-    /// A whole number written in digits alone; null when the value is anything else.
     fn readNumber(p: *Parser) ?u32 {
         const start = p.pos;
         var n: u32 = 0;
@@ -602,7 +603,6 @@ const Parser = struct {
             n = n * 10 + (p.src[p.pos] - '0');
         }
         if (p.pos == start) return null;
-        // `04` is no number in TOML, and `4x` or `4.5` is not a whole one.
         if (p.pos - start > 1 and p.src[start] == '0') return null;
         switch (p.peek()) {
             0, ' ', '\t', '\r', '\n', '#' => return n,
@@ -610,7 +610,6 @@ const Parser = struct {
         }
     }
 
-    /// `key =`, the cursor left on the value.
     fn readKeyAndEquals(p: *Parser) Error![]const u8 {
         const key = try p.readKey();
         p.skipSpace();
@@ -626,7 +625,6 @@ const Parser = struct {
     // -----------------------------------------------------------------------------------------
 
     fn header(p: *Parser) Error!void {
-        try p.closeAgent();
         p.section = .top;
         p.pos += 1;
         if (p.peek() == '[') return p.fail(.array_of_tables, "");
@@ -643,32 +641,28 @@ const Parser = struct {
         }
         if (p.peek() != ']') return p.fail(.syntax, name);
         p.pos += 1;
+
+        if (std.mem.eql(u8, name, "modules")) return p.fail(.modules, "modules");
         if (std.mem.eql(u8, name, "pieces")) return p.fail(.pieces, "pieces");
-        if (sub) |agent_name| {
-            if (!std.mem.eql(u8, name, "agents")) return p.fail(.unknown_section, name);
-            const which = Agent.parse(agent_name) orelse {
-                p.section = .agents;
-                return p.fail(.unknown_agent, agent_name);
-            };
-            p.section = .{ .agent = which };
-            if (p.recipe.agent(which) != null) return p.fail(.duplicate_section, "");
-            p.open_agent = .{ .agent = which, .line = p.line };
-        } else {
-            const Known = struct { name: []const u8, section: Section, seen: *bool };
-            const known = [_]Known{
-                .{ .name = "packages", .section = .packages, .seen = &p.seen_packages },
-                .{ .name = "agents", .section = .agents, .seen = &p.seen_agents },
-                .{ .name = "computer", .section = .computer, .seen = &p.seen_computer },
-                .{ .name = "rules", .section = .rules, .seen = &p.seen_rules },
-                .{ .name = "secrets", .section = .secrets, .seen = &p.seen_secrets },
-            };
-            const found: Known = for (known) |k| {
-                if (std.mem.eql(u8, k.name, name)) break k;
-            } else return p.fail(.unknown_section, name);
-            p.section = found.section;
-            if (found.seen.*) return p.fail(.duplicate_section, "");
-            found.seen.* = true;
+        if (std.mem.eql(u8, name, "agents")) return p.fail(.agents_section, "agents");
+        if (std.mem.eql(u8, name, "tools")) return p.fail(.tools_section, "tools");
+        if (sub != null) {
+            if (std.mem.eql(u8, name, "packages")) return p.fail(.nested_package, name);
+            return p.fail(.unknown_section, name);
         }
+        const Known = struct { name: []const u8, section: Section, seen: *bool };
+        const known = [_]Known{
+            .{ .name = "packages", .section = .packages, .seen = &p.seen_packages },
+            .{ .name = "computer", .section = .computer, .seen = &p.seen_computer },
+            .{ .name = "rules", .section = .rules, .seen = &p.seen_rules },
+            .{ .name = "secrets", .section = .secrets, .seen = &p.seen_secrets },
+        };
+        const found: Known = for (known) |k| {
+            if (std.mem.eql(u8, k.name, name)) break k;
+        } else return p.fail(.unknown_section, name);
+        p.section = found.section;
+        if (found.seen.*) return p.fail(.duplicate_section, "");
+        found.seen.* = true;
         try p.endOfLine("");
     }
 
@@ -676,6 +670,7 @@ const Parser = struct {
         const key = try p.readKeyAndEquals();
         switch (p.section) {
             .top => {
+                if (std.mem.eql(u8, key, "modules")) return p.fail(.modules, key);
                 if (std.mem.eql(u8, key, "pieces")) return p.fail(.pieces, key);
                 if (!std.mem.eql(u8, key, "system")) return p.fail(.unknown_key, key);
                 if (p.seen_system) return p.fail(.duplicate_key, key);
@@ -684,13 +679,6 @@ const Parser = struct {
                 p.seen_system = true;
             },
             .packages => try p.package(key),
-            .agents => {
-                const which = Agent.parse(key) orelse return p.fail(.unknown_agent, key);
-                try p.inlineAgent(which, key);
-            },
-            .agent => {
-                if (p.open_agent) |*draft| try p.agentField(draft, key);
-            },
             .computer => try p.computerKey(key),
             .rules => {
                 if (!std.mem.eql(u8, key, "allow")) return p.fail(.unknown_key, key);
@@ -708,27 +696,176 @@ const Parser = struct {
         try p.endOfLine(key);
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Packages
+    // -----------------------------------------------------------------------------------------
+
     fn package(p: *Parser, name: []const u8) Error!void {
-        const version = try p.readString(name);
         const r = p.recipe;
-        if (r.package_count == limits.packages_max) return p.fail(.too_many, name);
-        const slot = &r.package_buf[r.package_count];
-        slot.* = .{ .name = name, .version = version, .line = p.line, .attr_buf = undefined, .attr_len = 0 };
-        switch (catalog.resolvePackage(&slot.attr_buf, name, version)) {
-            .attr => |attr| slot.attr_len = @intCast(attr.len),
-            .problem => |problem| return p.fail(switch (problem) {
-                .bad_name => .package_name,
-                .bad_version => .package_version,
-                .version_shape => .package_version_shape,
-                .version_needs_attr => .package_version_needs_attr,
-            }, name),
-        }
-        // Two names of one package, as `node` and `nodejs`, are the package twice.
         for (r.packages()) |*had| {
-            if (std.mem.eql(u8, had.attr(), slot.attr())) return p.fail(.duplicate_package, name);
+            if (std.mem.eql(u8, had.name, name)) return p.fail(.duplicate_package, name);
         }
+        if (r.package_count == limits.packages_max) return p.fail(.too_many, name);
+
+        const pkg: Package = switch (p.peek()) {
+            '"', '\'' => try p.stringPackage(name),
+            '{' => try p.inlinePackage(name),
+            else => return p.fail(.not_a_package_value, name),
+        };
+        if (pkg.isDirect()) {
+            if (r.direct_count == limits.direct_packages_max) return p.fail(.too_many, name);
+            r.direct_count += 1;
+        }
+        r.package_buf[r.package_count] = pkg;
         r.package_count += 1;
     }
+
+    fn stringPackage(p: *Parser, name: []const u8) Error!Package {
+        const text = try p.readString(name);
+        if (std.mem.startsWith(u8, text, "github:")) {
+            if (!catalog.validDirectName(name)) return p.fail(.package_name, name);
+            const gh = catalog.parseGithubSpec(text) orelse return p.fail(.package_github, name);
+            return .{ .name = name, .asks = gh.asks, .origin = .{ .github = .{ .repo = gh.repo } }, .line = p.line };
+        }
+        if (std.mem.startsWith(u8, text, "https://") or std.mem.startsWith(u8, text, "http://")) {
+            if (!catalog.validDirectName(name)) return p.fail(.package_name, name);
+            _ = catalog.parseHttpsUrl(text) orelse return p.fail(.package_url, name);
+            return .{ .name = name, .asks = "", .origin = .{ .url = .{ .any = text } }, .line = p.line };
+        }
+        if (!catalog.validAttr(name)) return p.fail(.package_name, name);
+        if (!catalog.validAsks(text)) return p.fail(.package_version, name);
+        return .{
+            .name = name,
+            .asks = catalog.normalizeAsks(text),
+            .origin = .{ .nixpkgs = .{} },
+            .line = p.line,
+        };
+    }
+
+    fn inlinePackage(p: *Parser, name: []const u8) Error!Package {
+        const pkg_line = p.line;
+        p.pos += 1; // '{'
+        var draft: InlineDraft = .{};
+        p.skipSpace();
+        if (p.peek() != '}') {
+            while (true) {
+                p.skipSpace();
+                const field = try p.readKeyAndEquals();
+                try p.inlinePackageField(&draft, field);
+                p.skipSpace();
+                if (p.peek() == ',') {
+                    p.pos += 1;
+                    continue;
+                }
+                if (p.peek() != '}') return p.fail(.syntax, field);
+                break;
+            }
+        }
+        p.pos += 1; // '}'
+        return p.finishInlinePackage(name, pkg_line, &draft);
+    }
+
+    fn inlinePackageField(p: *Parser, draft: *InlineDraft, key: []const u8) Error!void {
+        const Field = struct { name: []const u8, slot: *?[]const u8 };
+        const fields = [_]Field{
+            .{ .name = "version", .slot = &draft.version },
+            .{ .name = "nixpkgs", .slot = &draft.nixpkgs },
+            .{ .name = "from", .slot = &draft.from },
+            .{ .name = "url", .slot = &draft.url },
+            .{ .name = "arm64", .slot = &draft.arm64 },
+            .{ .name = "x86_64", .slot = &draft.x86_64 },
+            .{ .name = "asset", .slot = &draft.asset },
+            .{ .name = "bin", .slot = &draft.bin },
+        };
+        const field: Field = for (fields) |f| {
+            if (std.mem.eql(u8, f.name, key)) break f;
+        } else return p.fail(.unknown_key, key);
+        if (field.slot.* != null) return p.fail(.duplicate_key, key);
+        field.slot.* = try p.readString(key);
+    }
+
+    fn finishInlinePackage(p: *Parser, name: []const u8, pkg_line: u32, draft: *const InlineDraft) Error!Package {
+        const has_from = draft.from != null;
+        const has_url_any = draft.url != null;
+        const has_url_arch = draft.arm64 != null or draft.x86_64 != null;
+        const has_url = has_url_any or has_url_arch;
+        const has_nixpkgs = draft.nixpkgs != null;
+
+        const origins: u8 = @as(u8, @intFromBool(has_from)) + @as(u8, @intFromBool(has_url)) + @as(u8, @intFromBool(has_nixpkgs));
+        if (origins > 1) return p.failAt(pkg_line, .package_conflict, name);
+
+        if (draft.from) |from_text| {
+            if (!catalog.validDirectName(name)) return p.failAt(pkg_line, .package_name, name);
+            const gh = catalog.parseGithubSpec(from_text) orelse return p.failAt(pkg_line, .package_github, name);
+            const from_had_at = std.mem.indexOfScalar(u8, from_text, '@') != null;
+            var asks = gh.asks;
+            if (draft.version) |ver| {
+                if (from_had_at) return p.failAt(pkg_line, .package_conflict, name);
+                if (!catalog.validAsks(ver)) return p.failAt(pkg_line, .package_version, name);
+                asks = catalog.normalizeAsks(ver);
+            }
+            if (draft.asset) |pat| {
+                if (!catalog.validAssetPattern(pat)) return p.failAt(pkg_line, .package_asset, name);
+            }
+            if (draft.bin) |bin| {
+                if (!catalog.validBinPath(bin)) return p.failAt(pkg_line, .package_bin, name);
+            }
+            return .{
+                .name = name,
+                .asks = asks,
+                .origin = .{ .github = .{ .repo = gh.repo, .asset = draft.asset, .bin = draft.bin } },
+                .line = pkg_line,
+            };
+        }
+
+        if (has_url) {
+            if (!catalog.validDirectName(name)) return p.failAt(pkg_line, .package_name, name);
+            if (has_url_any and has_url_arch) return p.failAt(pkg_line, .package_conflict, name);
+            if (draft.asset != null) return p.failAt(pkg_line, .package_conflict, name);
+            if (draft.url) |u| {
+                _ = catalog.parseHttpsUrl(u) orelse return p.failAt(pkg_line, .package_url, name);
+            }
+            if (draft.arm64) |u| {
+                _ = catalog.parseHttpsUrl(u) orelse return p.failAt(pkg_line, .package_url, name);
+            }
+            if (draft.x86_64) |u| {
+                _ = catalog.parseHttpsUrl(u) orelse return p.failAt(pkg_line, .package_url, name);
+            }
+            var asks: []const u8 = "";
+            if (draft.version) |ver| {
+                if (!catalog.validVersion(ver)) return p.failAt(pkg_line, .package_version, name);
+                asks = ver;
+            }
+            if (draft.bin) |bin| {
+                if (!catalog.validBinPath(bin)) return p.failAt(pkg_line, .package_bin, name);
+            }
+            return .{
+                .name = name,
+                .asks = asks,
+                .origin = .{ .url = .{ .any = draft.url, .arm64 = draft.arm64, .x86_64 = draft.x86_64, .bin = draft.bin } },
+                .line = pkg_line,
+            };
+        }
+
+        // Nixpkgs inline table: `{ version = "...", [nixpkgs = "<rev>"] }`.
+        if (draft.asset != null or draft.bin != null) return p.failAt(pkg_line, .package_conflict, name);
+        const ver = draft.version orelse return p.failAt(pkg_line, .package_origin_missing, name);
+        if (!catalog.validAttr(name)) return p.failAt(pkg_line, .package_name, name);
+        if (!catalog.validAsks(ver)) return p.failAt(pkg_line, .package_version, name);
+        if (draft.nixpkgs) |rev| {
+            if (!catalog.validRev(rev)) return p.failAt(pkg_line, .package_rev, name);
+        }
+        return .{
+            .name = name,
+            .asks = catalog.normalizeAsks(ver),
+            .origin = .{ .nixpkgs = .{ .rev = draft.nixpkgs } },
+            .line = pkg_line,
+        };
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Computer, rules and secrets
+    // -----------------------------------------------------------------------------------------
 
     fn computerKey(p: *Parser, key: []const u8) Error!void {
         const c = &p.recipe.computer;
@@ -753,7 +890,6 @@ const Parser = struct {
         } else return p.fail(.unknown_key, key);
     }
 
-    /// `["a", "b"]`, over one line or several, a comma after the last entry or not.
     fn list(p: *Parser, which: List, key: []const u8) Error!void {
         if (p.peek() != '[') return p.fail(.not_a_list, key);
         p.pos += 1;
@@ -798,91 +934,8 @@ const Parser = struct {
             },
         }
     }
-
-    // -----------------------------------------------------------------------------------------
-    // Agents
-    // -----------------------------------------------------------------------------------------
-
-    /// `claude-code = { version = "...", sha256 = "..." }`, on one line.
-    fn inlineAgent(p: *Parser, which: Agent, key: []const u8) Error!void {
-        if (p.recipe.agent(which) != null) return p.fail(.duplicate_key, key);
-        if (p.peek() != '{') return p.fail(.not_a_table, key);
-        p.pos += 1;
-        // What is wrong inside the table is told of the agent, not of `[agents]`.
-        p.section = .{ .agent = which };
-        defer p.section = .agents;
-        var draft: AgentDraft = .{ .agent = which, .line = p.line };
-        p.skipSpace();
-        if (p.peek() != '}') {
-            while (true) {
-                p.skipSpace();
-                const field = try p.readKeyAndEquals();
-                try p.agentField(&draft, field);
-                p.skipSpace();
-                if (p.peek() == ',') {
-                    p.pos += 1;
-                    continue;
-                }
-                if (p.peek() != '}') return p.fail(.syntax, field);
-                break;
-            }
-        }
-        p.pos += 1;
-        try p.finishAgent(&draft);
-    }
-
-    fn agentField(p: *Parser, draft: *AgentDraft, key: []const u8) Error!void {
-        const Field = struct { name: []const u8, slot: *?[]const u8, sha: bool };
-        const fields = [_]Field{
-            .{ .name = "version", .slot = &draft.version, .sha = false },
-            .{ .name = "sha256", .slot = &draft.sha256, .sha = true },
-            .{ .name = "sha256_arm64", .slot = &draft.sha256_arm64, .sha = true },
-            .{ .name = "sha256_x86_64", .slot = &draft.sha256_x86_64, .sha = true },
-        };
-        const field: Field = for (fields) |f| {
-            if (std.mem.eql(u8, f.name, key)) break f;
-        } else return p.fail(.unknown_key, key);
-        if (field.slot.* != null) return p.fail(.duplicate_key, key);
-        const text = try p.readString(key);
-        if (field.sha) {
-            if (!catalog.validSha256(text)) return p.fail(.agent_sha256, key);
-        } else {
-            if (!catalog.validAgentVersion(text)) return p.fail(.agent_version, key);
-        }
-        field.slot.* = text;
-    }
-
-    /// The agent of the table being read, once its last key is.
-    fn closeAgent(p: *Parser) Error!void {
-        if (p.open_agent) |*draft| {
-            p.section = .{ .agent = draft.agent };
-            try p.finishAgent(draft);
-        }
-        p.open_agent = null;
-    }
-
-    fn finishAgent(p: *Parser, draft: *const AgentDraft) Error!void {
-        const version = draft.version orelse return p.failAt(draft.line, .agent_version_missing, "");
-        const per_arch = draft.sha256_arm64 != null or draft.sha256_x86_64 != null;
-        if (draft.sha256 != null and per_arch) return p.failAt(draft.line, .agent_sha256_conflict, "");
-        if (draft.sha256 == null and !per_arch) return p.failAt(draft.line, .agent_sha256_missing, "");
-        const r = p.recipe;
-        // An agent is written once, so there is room for each.
-        std.debug.assert(r.agent_count < r.agent_buf.len);
-        r.agent_buf[r.agent_count] = .{
-            .agent = draft.agent,
-            .version = version,
-            .sha256 = draft.sha256,
-            .sha256_arm64 = draft.sha256_arm64,
-            .sha256_x86_64 = draft.sha256_x86_64,
-            .line = draft.line,
-        };
-        r.agent_count += 1;
-    }
 };
 
-/// `text` as a diagnostic holds it: a key's and a string's bytes are printable ASCII already,
-/// and one that is long is cut.
 fn printable(text: []const u8) []const u8 {
     return text[0..@min(text.len, 64)];
 }
@@ -912,6 +965,69 @@ fn writeList(w: *Writer, key: []const u8, entries: []const Entry) Writer.Error!v
     try w.writeAll("]\n");
 }
 
+fn writePackage(w: *Writer, pkg: *const Package) Writer.Error!void {
+    try writeKey(w, pkg.name);
+    try w.writeAll(" = ");
+    switch (pkg.origin) {
+        .nixpkgs => |n| {
+            if (n.rev) |rev| {
+                try w.print("{{ version = \"{s}\", nixpkgs = \"{s}\" }}\n", .{ pkg.asks, rev });
+            } else {
+                try w.print("\"{s}\"\n", .{pkg.asks});
+            }
+        },
+        .github => |g| {
+            if (g.asset == null and g.bin == null) {
+                if (pkg.isLatest()) {
+                    try w.print("\"github:{s}\"\n", .{g.repo});
+                } else {
+                    try w.print("\"github:{s}@{s}\"\n", .{ g.repo, pkg.asks });
+                }
+            } else {
+                try w.writeAll("{ from = \"github:");
+                try w.writeAll(g.repo);
+                if (!pkg.isLatest()) try w.print("@{s}", .{pkg.asks});
+                try w.writeAll("\"");
+                if (g.asset) |pat| try w.print(", asset = \"{s}\"", .{pat});
+                if (g.bin) |bin| try w.print(", bin = \"{s}\"", .{bin});
+                try w.writeAll(" }\n");
+            }
+        },
+        .url => |u| {
+            if (u.any != null and pkg.asks.len == 0 and u.bin == null) {
+                try w.print("\"{s}\"\n", .{u.any orelse ""});
+            } else {
+                try w.writeAll("{ ");
+                var first = true;
+                if (pkg.asks.len != 0) {
+                    try w.print("version = \"{s}\"", .{pkg.asks});
+                    first = false;
+                }
+                if (u.any) |any| {
+                    if (!first) try w.writeAll(", ");
+                    try w.print("url = \"{s}\"", .{any});
+                    first = false;
+                }
+                if (u.arm64) |a| {
+                    if (!first) try w.writeAll(", ");
+                    try w.print("arm64 = \"{s}\"", .{a});
+                    first = false;
+                }
+                if (u.x86_64) |x| {
+                    if (!first) try w.writeAll(", ");
+                    try w.print("x86_64 = \"{s}\"", .{x});
+                    first = false;
+                }
+                if (u.bin) |bin| {
+                    if (!first) try w.writeAll(", ");
+                    try w.print("bin = \"{s}\"", .{bin});
+                }
+                try w.writeAll(" }\n");
+            }
+        },
+    }
+}
+
 /// Writes `recipe` in its one canonical form: the sections in a fixed order, each only when it
 /// holds something, their entries sorted, sizes in MiB, no comment. Two recipes that ask the
 /// same thing are written the same, whatever their spacing, order and comments were, and the
@@ -921,20 +1037,7 @@ pub fn writeCanonical(recipe: *const Recipe, w: *Writer) Writer.Error!void {
     try w.print("system = \"{s}\"\n", .{recipe.system.name()});
     if (recipe.package_count != 0) {
         try w.writeAll("\n[packages]\n");
-        for (recipe.packages()) |*p| {
-            try writeKey(w, p.name);
-            try w.print(" = \"{s}\"\n", .{p.version});
-        }
-    }
-    if (recipe.agent_count != 0) {
-        try w.writeAll("\n[agents]\n");
-        for (recipe.agents()) |*a| {
-            try w.print("{s} = {{ version = \"{s}\"", .{ a.agent.name(), a.version });
-            if (a.sha256) |h| try w.print(", sha256 = \"{s}\"", .{h});
-            if (a.sha256_arm64) |h| try w.print(", sha256_arm64 = \"{s}\"", .{h});
-            if (a.sha256_x86_64) |h| try w.print(", sha256_x86_64 = \"{s}\"", .{h});
-            try w.writeAll(" }\n");
-        }
+        for (recipe.packages()) |*p| try writePackage(w, p);
     }
     const c = recipe.computer;
     if (c.cpus != null or c.memory_mib != null or c.disk_mib != null) {

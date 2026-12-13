@@ -142,10 +142,12 @@ pub const Loaded = struct {
     source: []u8,
     lock_text: []u8,
     recipe: *toml.Recipe,
+    resolved: nix.OwnedResolved,
     pin: nix.Pin,
     content_hash: [nix.hash_hex_len]u8,
 
     pub fn deinit(l: *Loaded, gpa: std.mem.Allocator) void {
+        l.resolved.deinit();
         gpa.destroy(l.recipe);
         gpa.free(l.lock_text);
         gpa.free(l.source);
@@ -180,31 +182,34 @@ pub const Registry = struct {
         return sys.pathZ(buf, "{s}/{s}", .{ definitions, registry_lock_file }) catch return error.IoFailed;
     }
 
-    /// Registers `source` under `name` at `pin`, in place of any recipe of that name. `diag`
+    /// Registers `source` under `name` at `resolved`, in place of any recipe of that name. `diag`
     /// says why a text that is no recipe was refused.
-    pub fn register(r: *const Registry, gpa: std.mem.Allocator, name: []const u8, source: []const u8, pin: *const nix.Pin, diag: *toml.Diagnostic) RegisterError!Registered {
+    pub fn register(r: *const Registry, gpa: std.mem.Allocator, name: []const u8, source: []const u8, resolved: *const nix.Resolved, diag: *toml.Diagnostic) RegisterError!Registered {
         if (!validName(name)) return error.BadName;
         const recipe = try gpa.create(toml.Recipe);
         defer gpa.destroy(recipe);
         toml.parseInto(recipe, source, diag) catch return error.Unreadable;
-        var lock = try nix.lockAlloc(gpa, recipe, pin);
+        if (!nix.validateResolved(recipe, resolved)) return error.BadLock;
+        const pin = resolved.primaryPin() orelse return error.BadLock;
+        var lock = try nix.lockAlloc(gpa, recipe, resolved);
         defer lock.deinit(gpa);
         try r.place(gpa, name, source, lock.text);
-        return .{ .pin = pin.*, .content_hash = lock.content_hash };
+        return .{ .pin = pin, .content_hash = lock.content_hash };
     }
 
     /// Registers a recipe that came with its lock, as from another host: the lock is taken only
-    /// when it is this recipe's own, and the recipe is then built at the lock's pins.
+    /// when it is this recipe's own, and the recipe is then built at the lock's resolved facts.
     pub fn import(r: *const Registry, gpa: std.mem.Allocator, name: []const u8, source: []const u8, lock_text: []const u8, diag: *toml.Diagnostic) RegisterError!Registered {
         if (!validName(name)) return error.BadName;
         const recipe = try gpa.create(toml.Recipe);
         defer gpa.destroy(recipe);
         toml.parseInto(recipe, source, diag) catch return error.Unreadable;
-        const held = nix.verifyLock(gpa, recipe, lock_text) catch |err| switch (err) {
+        var held = nix.verifyLock(gpa, recipe, lock_text) catch |err| switch (err) {
             error.TooLarge, error.BadLock => return error.BadLock,
             error.LockMismatch => return error.LockMismatch,
             error.OutOfMemory => return error.OutOfMemory,
         };
+        defer held.deinit();
         try r.place(gpa, name, source, lock_text);
         return .{ .pin = held.pin, .content_hash = held.content_hash };
     }
@@ -320,7 +325,7 @@ pub const Registry = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooLarge, error.BadLock, error.LockMismatch => return error.Corrupt,
         };
-        return .{ .source = source, .lock_text = lock_text, .recipe = recipe, .pin = held.pin, .content_hash = held.content_hash };
+        return .{ .source = source, .lock_text = lock_text, .recipe = recipe, .resolved = held.resolved, .pin = held.pin, .content_hash = held.content_hash };
     }
 
     /// Removes the recipe registered under `name`. The disks built from it stay: a computer

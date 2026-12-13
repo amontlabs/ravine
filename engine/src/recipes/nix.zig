@@ -1,23 +1,24 @@
-//! A recipe turned into what Nix builds (`nix-under-recipes`, `claude-code-fetched-by-recipe`,
-//! `nix-store-shared`): its flake, its lock, and the script that builds it inside the blank
-//! computer made for the build. Nobody writes Nix for a recipe: all three are made from the
-//! recipe, and made again the same from the same recipe and the same pins.
+//! A recipe turned into what Nix builds (`nix-under-recipes-v2`, `packages-from-outside-nixpkgs`,
+//! `nix-store-shared`, `computer-keeps-its-lock`): its flake, its v2 lock, its build hosts, and
+//! the script that builds it inside the blank computer made for the build. Nobody writes Nix for
+//! a recipe: all of these are derived from the recipe and its resolved lock.
 //!
-//! - **The flake** names nixpkgs at one commit and gives one output for each architecture: every
-//!   package of the recipe and every coding agent joined into one profile. An agent is a
-//!   fixed-output fetch of the vendor's own file, held to the recipe's SHA-256: no `allowUnfree`,
-//!   no package that runs an install script. Nothing in it reads the machine it is evaluated on.
-//! - **The lock** says what the recipe resolved to: the commit of nixpkgs, the version of Nix,
-//!   each package's attribute, each agent's URL and checksum, and a hash over the recipe's
-//!   canonical form and all of that. The recipe and its lock are all another host needs to build
-//!   the same disk, and the hash names the disk a host keeps for it.
-//! - **The script** runs as root in the build computer. It installs Nix for one user, builds
-//!   the flake evaluated pure, sets the profile, puts it on `PATH`, removes what would make two
-//!   computers the same computer, writes a marker named for the hash, and powers off.
-//!
-//! The build reaches only `build_hosts`. Nothing here reaches the system: this file writes text.
+//! - **The lock (`lock_version = 2`)** holds the `nixpkgs-unstable` commit(s) with their SRI
+//!   `nar_hash`, and each package's exact resolved version, licence, prebuilt status, stated
+//!   download URLs or per-architecture direct URL + SHA-256 + build hosts. `verifyLock` trusts
+//!   only resolved facts (checked to form, exact-version pins, public hosts and recipe origins),
+//!   rebuilds the canonical JSON, and compares byte for byte.
+//! - **The flake** declares one `nixpkgs_<id>` input per locked commit (`?narHash=...`), scopes
+//!   `allowUnfreePredicate` strictly to the approved unfree package names locked on that commit,
+//!   and fetches each direct package via fixed-output `pkgs.fetchurl`, unpacking archives whole
+//!   into `$out/libexec/<name>` with the target executable linked under `$out/bin/<cmd>`.
+//! - **The build script** runs as root in the isolated build computer, installs Nix for one user,
+//!   builds the flake evaluated pure, sets `/nix/var/nix/profiles/ravine`, puts `$HOME/.local/bin`
+//!   ahead of the recipe profile on `PATH`, strips identity files, writes the marker, and powers
+//!   off.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const catalog = @import("catalog.zig");
 const toml = @import("toml.zig");
 
@@ -25,50 +26,48 @@ const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Recipe = toml.Recipe;
 const Arch = catalog.Arch;
-const Agent = catalog.Agent;
 
-/// The commit of nixpkgs a recipe is built from when its lock names no other. Measured on 10
-/// December 2026 (`plan/recipes/decisions/nix-under-recipes.md`).
-pub const default_nixpkgs_rev = "b6018f87da91d19d0ab4cf979885689b469cdd41";
-/// The version of Nix the build computer installs.
+/// The version of Nix the build and resolve computers install.
 pub const default_nix_version = "2.31.3";
+/// The branch recipes resolve nixpkgs commits from.
+pub const nixpkgs_branch = "nixpkgs-unstable";
 /// The version of the lock's own format.
-pub const lock_version: u32 = 1;
+pub const lock_version: u32 = 2;
 /// The largest lock, in bytes.
 pub const lock_max: usize = 256 * 1024;
 
-pub const rev_len = 40;
+pub const rev_len = catalog.rev_len;
+pub const sri_len = catalog.sri_len;
+pub const hash_hex_len = catalog.sha256_hex_len;
 pub const nix_version_max = 16;
-pub const hash_hex_len = 64;
 
-/// What a build is pinned to beside its recipe: nixpkgs at one commit, and one version of Nix.
+/// At most 8 distinct nixpkgs commits in one lock (1 in the common case; additional commits
+/// hold exact version pins across updates).
+pub const nixpkgs_max = 8;
+/// Matches `helper/daemon/lease.zig` `hosts_max`.
+pub const build_hosts_max = 64;
+pub const build_hosts_entries_max = 128;
+pub const pkg_downloads_max = 4;
+pub const pkg_hosts_max = 8;
+
+/// What a cached disk's `meta.json` records beside its content hash: primary nixpkgs commit and
+/// Nix version. Production code never fixes a default nixpkgs commit (`nix-under-recipes-v2`).
 pub const Pin = struct {
     nixpkgs_rev: [rev_len]u8,
     nix_version_buf: [nix_version_max]u8,
     nix_version_len: u8,
 
-    /// The pins Ravine gives a recipe registered without a lock.
-    pub const pinned: Pin = init(default_nixpkgs_rev, default_nix_version) orelse @compileError("the default pins are not valid");
+    /// Test-only dummy pin for `drivers/helper_test.zig` cache-metadata fixture compatibility.
+    /// Production builds have no fixed nixpkgs commit.
+    pub const pinned: Pin = if (builtin.is_test)
+        (init("0000000000000000000000000000000000000000", default_nix_version) orelse @compileError("invalid test pin"))
+    else
+        @compileError("Ravine fixes no nixpkgs commit of its own");
 
     /// A commit of 40 lower-case hex digits, and a version of three numbers; null otherwise.
-    /// Both are written into a URL and a shell script as they are.
     pub fn init(rev: []const u8, version: []const u8) ?Pin {
-        if (rev.len != rev_len) return null;
-        for (rev) |b| switch (b) {
-            '0'...'9', 'a'...'f' => {},
-            else => return null,
-        };
-        if (version.len == 0 or version.len > nix_version_max) return null;
-        var parts: usize = 0;
-        var it = std.mem.splitScalar(u8, version, '.');
-        while (it.next()) |part| {
-            if (part.len == 0) return null;
-            for (part) |b| {
-                if (!std.ascii.isDigit(b)) return null;
-            }
-            parts += 1;
-        }
-        if (parts != 3) return null;
+        if (!catalog.validRev(rev)) return null;
+        if (!validNixVersion(version)) return null;
         var pin: Pin = .{ .nixpkgs_rev = undefined, .nix_version_buf = @splat(0), .nix_version_len = @intCast(version.len) };
         @memcpy(&pin.nixpkgs_rev, rev);
         @memcpy(pin.nix_version_buf[0..version.len], version);
@@ -80,69 +79,423 @@ pub const Pin = struct {
     }
 };
 
+/// Whether `version` is a three-part numeric Nix version (e.g. `"2.31.3"`).
+pub fn validNixVersion(version: []const u8) bool {
+    if (version.len == 0 or version.len > nix_version_max) return false;
+    var parts: usize = 0;
+    var it = std.mem.splitScalar(u8, version, '.');
+    while (it.next()) |part| {
+        if (part.len == 0) return false;
+        for (part) |b| {
+            if (!std.ascii.isDigit(b)) return false;
+        }
+        parts += 1;
+    }
+    return parts == 3;
+}
+
 // ---------------------------------------------------------------------------------------------
-// The hosts a build reaches
+// Resolved lock facts
 // ---------------------------------------------------------------------------------------------
 
-/// Every host the build of any recipe may reach, and no other: Nix's installer and its binary
-/// cache, nixpkgs at its commit, and the vendors of the coding agents.
-pub const build_hosts = [_][]const u8{
-    "cache.nixos.org",
+/// One locked commit of `nixpkgs-unstable`.
+pub const NixpkgsCommit = struct {
+    rev: [rev_len]u8,
+    nar_hash: [sri_len]u8,
+
+    pub fn init(rev: []const u8, nar_hash: []const u8) ?NixpkgsCommit {
+        if (!catalog.validRev(rev) or !catalog.validSri(nar_hash)) return null;
+        var out: NixpkgsCommit = undefined;
+        @memcpy(&out.rev, rev);
+        @memcpy(&out.nar_hash, nar_hash);
+        return out;
+    }
+
+    /// Canonical id of commit `index` (`"a"` .. `"h"`).
+    pub fn idByte(index: usize) u8 {
+        std.debug.assert(index < nixpkgs_max);
+        return 'a' + @as(u8, @intCast(index));
+    }
+};
+
+/// Resolved nixpkgs build facts for one architecture.
+pub const NixpkgsArch = struct {
+    /// True when `cache.nixos.org` substitutes this derivation (zero upstream downloads).
+    prebuilt: bool = true,
+    /// Explicitly stated `fetchurl` download URLs when `prebuilt == false` (empty when prebuilt).
+    downloads: []const []const u8 = &.{},
+};
+
+/// Resolved direct download facts (`github:` or `https://`) for one architecture.
+pub const DirectArch = struct {
+    url: []const u8,
+    sha256: [hash_hex_len]u8,
+    /// All public hosts required to download `url` (including redirect targets).
+    hosts: []const []const u8 = &.{},
+};
+
+/// Resolved facts for one package in a recipe, matching `recipe.packages()` in sorted order.
+pub const ResolvedPackage = struct {
+    name: []const u8,
+    /// Exact resolved version (or `"direct"` for an unversioned direct URL).
+    version: []const u8,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        nixpkgs: struct {
+            nixpkgs_index: u8 = 0,
+            unfree: bool = false,
+            arm64: ?NixpkgsArch = null,
+            x86_64: ?NixpkgsArch = null,
+        },
+        direct: struct {
+            arm64: ?DirectArch = null,
+            x86_64: ?DirectArch = null,
+        },
+    };
+
+    pub fn isUnfree(p: *const ResolvedPackage) bool {
+        return switch (p.kind) {
+            .nixpkgs => |n| n.unfree,
+            .direct => false,
+        };
+    }
+
+    pub fn hasArch(p: *const ResolvedPackage, arch: Arch) bool {
+        return switch (p.kind) {
+            .nixpkgs => |n| switch (arch) {
+                .arm64 => n.arm64 != null,
+                .x86_64 => n.x86_64 != null,
+            },
+            .direct => |d| switch (arch) {
+                .arm64 => d.arm64 != null,
+                .x86_64 => d.x86_64 != null,
+            },
+        };
+    }
+
+    pub fn nixpkgsArch(p: *const ResolvedPackage, arch: Arch) ?NixpkgsArch {
+        return switch (p.kind) {
+            .nixpkgs => |n| switch (arch) {
+                .arm64 => n.arm64,
+                .x86_64 => n.x86_64,
+            },
+            .direct => null,
+        };
+    }
+
+    pub fn directArch(p: *const ResolvedPackage, arch: Arch) ?DirectArch {
+        return switch (p.kind) {
+            .direct => |d| switch (arch) {
+                .arm64 => d.arm64,
+                .x86_64 => d.x86_64,
+            },
+            .nixpkgs => null,
+        };
+    }
+};
+
+/// Every resolved fact needed to write a v2 lock, preflight plan and flake for a recipe.
+pub const Resolved = struct {
+    nix_version: []const u8 = default_nix_version,
+    nixpkgs: []const NixpkgsCommit,
+    packages: []const ResolvedPackage = &.{},
+
+    pub fn primaryPin(r: *const Resolved) ?Pin {
+        if (r.nixpkgs.len == 0) return null;
+        return Pin.init(&r.nixpkgs[0].rev, r.nix_version);
+    }
+
+    pub fn findPackage(r: *const Resolved, name: []const u8) ?*const ResolvedPackage {
+        for (r.packages) |*p| {
+            if (std.mem.eql(u8, p.name, name)) return p;
+        }
+        return null;
+    }
+};
+
+/// A heap-owned `Resolved` backed by an arena; `deinit` frees every slice in one step.
+pub const OwnedResolved = struct {
+    arena: std.heap.ArenaAllocator,
+    value: Resolved,
+
+    pub fn deinit(self: *OwnedResolved) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn clone(gpa: std.mem.Allocator, src: *const Resolved) error{OutOfMemory}!OwnedResolved {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena_state.deinit();
+        const a = arena_state.allocator();
+        const nix_ver = try a.dupe(u8, src.nix_version);
+        const commits = try a.dupe(NixpkgsCommit, src.nixpkgs);
+        const pkgs = try a.alloc(ResolvedPackage, src.packages.len);
+        for (src.packages, pkgs) |sp, *dp| {
+            dp.name = try a.dupe(u8, sp.name);
+            dp.version = try a.dupe(u8, sp.version);
+            dp.kind = switch (sp.kind) {
+                .nixpkgs => |n| .{ .nixpkgs = .{
+                    .nixpkgs_index = n.nixpkgs_index,
+                    .unfree = n.unfree,
+                    .arm64 = if (n.arm64) |na| try cloneNixpkgsArch(a, na) else null,
+                    .x86_64 = if (n.x86_64) |na| try cloneNixpkgsArch(a, na) else null,
+                } },
+                .direct => |d| .{ .direct = .{
+                    .arm64 = if (d.arm64) |da| try cloneDirectArch(a, da) else null,
+                    .x86_64 = if (d.x86_64) |da| try cloneDirectArch(a, da) else null,
+                } },
+            };
+        }
+        return .{
+            .arena = arena_state,
+            .value = .{ .nix_version = nix_ver, .nixpkgs = commits, .packages = pkgs },
+        };
+    }
+
+    fn cloneNixpkgsArch(a: std.mem.Allocator, src: NixpkgsArch) error{OutOfMemory}!NixpkgsArch {
+        const dls = try a.alloc([]const u8, src.downloads.len);
+        for (src.downloads, dls) |u, *dst| dst.* = try a.dupe(u8, u);
+        return .{ .prebuilt = src.prebuilt, .downloads = dls };
+    }
+
+    fn cloneDirectArch(a: std.mem.Allocator, src: DirectArch) error{OutOfMemory}!DirectArch {
+        const hs = try a.alloc([]const u8, src.hosts.len);
+        for (src.hosts, hs) |h, *dst| dst.* = try a.dupe(u8, h);
+        return .{ .url = try a.dupe(u8, src.url), .sha256 = src.sha256, .hosts = hs };
+    }
+};
+
+/// Validates that `resolved` is well-formed and matches `recipe` strictly.
+pub fn validateResolved(recipe: *const Recipe, resolved: *const Resolved) bool {
+    if (!validNixVersion(resolved.nix_version)) return false;
+    if (resolved.nixpkgs.len == 0 or resolved.nixpkgs.len > nixpkgs_max) return false;
+    for (resolved.nixpkgs) |*c| {
+        if (!catalog.validRev(&c.rev)) return false;
+        if (!catalog.validSri(&c.nar_hash)) return false;
+    }
+    if (resolved.packages.len != recipe.packages().len) return false;
+    for (recipe.packages(), resolved.packages) |*rp, *lp| {
+        if (!std.mem.eql(u8, rp.name, lp.name)) return false;
+        // Validate version string and exact pin assertions.
+        const version_ok = catalog.validVersion(lp.version) or
+            (rp.asks.len == 0 and std.mem.eql(u8, lp.version, "direct"));
+        if (!version_ok) return false;
+        if (rp.asks.len != 0 and !rp.isLatest()) {
+            if (!std.mem.eql(u8, lp.version, rp.asks)) return false;
+        }
+        switch (rp.origin) {
+            .nixpkgs => |orig| {
+                const ln = switch (lp.kind) {
+                    .nixpkgs => |n| n,
+                    .direct => return false,
+                };
+                if (ln.nixpkgs_index >= resolved.nixpkgs.len) return false;
+                if (orig.rev) |want_rev| {
+                    if (!std.mem.eql(u8, &resolved.nixpkgs[ln.nixpkgs_index].rev, want_rev)) return false;
+                }
+                if (ln.arm64 == null and ln.x86_64 == null) return false;
+                for ([_]?NixpkgsArch{ ln.arm64, ln.x86_64 }) |maybe| {
+                    const na = maybe orelse continue;
+                    if (na.prebuilt and na.downloads.len != 0) return false;
+                    if (na.downloads.len > pkg_downloads_max) return false;
+                    for (na.downloads) |dl| {
+                        const parsed = catalog.parseHttpsUrl(dl) orelse return false;
+                        if (catalog.classifyHost(parsed.host) != .public) return false;
+                    }
+                }
+            },
+            .github => |gh| {
+                const ld = switch (lp.kind) {
+                    .direct => |d| d,
+                    .nixpkgs => return false,
+                };
+                if (ld.arm64 == null and ld.x86_64 == null) return false;
+                var prefix_buf: [catalog.repo_max + 32]u8 = undefined;
+                const want_prefix = std.fmt.bufPrint(&prefix_buf, "/{s}/releases/download/", .{gh.repo}) catch return false;
+                for ([_]?DirectArch{ ld.arm64, ld.x86_64 }) |maybe| {
+                    const da = maybe orelse continue;
+                    const parsed = catalog.parseHttpsUrl(da.url) orelse return false;
+                    if (!std.mem.eql(u8, parsed.host, "github.com")) return false;
+                    if (!std.mem.startsWith(u8, parsed.path, want_prefix)) return false;
+                    if (!validDirectArch(da, parsed.host)) return false;
+                }
+            },
+            .url => {
+                const ld = switch (lp.kind) {
+                    .direct => |d| d,
+                    .nixpkgs => return false,
+                };
+                for (std.enums.values(Arch)) |arch| {
+                    const want_url = rp.directUrl(arch);
+                    const got = switch (arch) {
+                        .arm64 => ld.arm64,
+                        .x86_64 => ld.x86_64,
+                    };
+                    if (want_url) |u| {
+                        const da = got orelse return false;
+                        if (!std.mem.eql(u8, da.url, u)) return false;
+                        const parsed = catalog.parseHttpsUrl(da.url) orelse return false;
+                        if (!validDirectArch(da, parsed.host)) return false;
+                    } else {
+                        if (got != null) return false;
+                    }
+                }
+            },
+        }
+    }
+    // Check build host capacity for both architectures.
+    for (std.enums.values(Arch)) |arch| {
+        _ = buildHosts(recipe, resolved, arch) catch return false;
+    }
+    return true;
+}
+
+fn validDirectArch(da: DirectArch, url_host: []const u8) bool {
+    if (!catalog.validSha256(&da.sha256)) return false;
+    if (catalog.classifyHost(url_host) != .public) return false;
+    if (da.hosts.len == 0 or da.hosts.len > pkg_hosts_max) return false;
+    var saw_url_host = false;
+    for (da.hosts) |h| {
+        if (!catalog.validHost(h)) return false;
+        if (catalog.classifyHost(h) != .public) return false;
+        if (std.mem.eql(u8, h, url_host)) saw_url_host = true;
+    }
+    return saw_url_host;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Build and resolve hosts
+// ---------------------------------------------------------------------------------------------
+
+/// The hosts every Nix build or resolve reaches. No vendor coding-agent host is fixed here.
+pub const nix_hosts = [_][]const u8{
     "releases.nixos.org",
+    "cache.nixos.org",
     "github.com",
-    "objects.githubusercontent.com",
     "codeload.github.com",
-    "downloads.claude.ai",
     "api.github.com",
 };
 
-pub const BuildHosts = struct {
-    buf: [build_hosts.len][]const u8 = undefined,
-    len: usize = 0,
-
-    pub fn slice(h: *const BuildHosts) []const []const u8 {
-        return h.buf[0..h.len];
-    }
-
-    fn add(h: *BuildHosts, host: []const u8) void {
-        for (h.slice()) |had| {
-            if (std.mem.eql(u8, had, host)) return;
-        }
-        h.buf[h.len] = host;
-        h.len += 1;
-    }
-};
-
-/// The hosts the build of `recipe` reaches, each one of `build_hosts`: what every build needs,
-/// and the vendor of each agent the recipe includes. A recipe with no agent reaches no vendor.
-pub fn buildHosts(recipe: *const Recipe) BuildHosts {
-    var hosts: BuildHosts = .{};
-    // Nix's installer, its binary cache, and nixpkgs at its commit.
-    for ([_][]const u8{ "releases.nixos.org", "cache.nixos.org", "github.com", "codeload.github.com", "api.github.com" }) |h| hosts.add(h);
-    for (recipe.agents()) |*a| switch (a.agent) {
-        .claude_code => hosts.add("downloads.claude.ai"),
-        // github.com answers a release's download with a redirect to another of GitHub's hosts,
-        // taken to be this one (unverified). A redirect to a host the build may not reach fails
-        // the build.
-        .codex => hosts.add("objects.githubusercontent.com"),
-    };
-    return hosts;
-}
-
-/// Whether `host` is one a build may reach.
-pub fn isBuildHost(host: []const u8) bool {
-    for (build_hosts) |h| {
+pub fn isNixHost(host: []const u8) bool {
+    for (nix_hosts) |h| {
         if (std.mem.eql(u8, h, host)) return true;
     }
     return false;
 }
 
+/// One host a build reaches, paired with who asks for it (`"nix"` or a package's name).
+pub const HostEntry = struct {
+    host: []const u8,
+    asked_by: []const u8,
+};
+
+pub const BuildHosts = struct {
+    entries_buf: [build_hosts_entries_max]HostEntry = undefined,
+    entries_len: usize = 0,
+    unique_buf: [build_hosts_max][]const u8 = undefined,
+    unique_len: usize = 0,
+
+    pub fn slice(h: *const BuildHosts) []const []const u8 {
+        return h.unique_buf[0..h.unique_len];
+    }
+
+    pub fn entries(h: *const BuildHosts) []const HostEntry {
+        return h.entries_buf[0..h.entries_len];
+    }
+
+    pub fn contains(h: *const BuildHosts, host: []const u8) bool {
+        for (h.slice()) |had| {
+            if (std.mem.eql(u8, had, host)) return true;
+        }
+        return false;
+    }
+
+    pub fn add(h: *BuildHosts, host: []const u8, asked_by: []const u8) error{TooManyBuildHosts}!void {
+        if (!h.contains(host)) {
+            if (h.unique_len == build_hosts_max) return error.TooManyBuildHosts;
+            h.unique_buf[h.unique_len] = host;
+            h.unique_len += 1;
+        }
+        for (h.entries()) |e| {
+            if (std.mem.eql(u8, e.host, host) and std.mem.eql(u8, e.asked_by, asked_by)) return;
+        }
+        if (h.entries_len == build_hosts_entries_max) return error.TooManyBuildHosts;
+        h.entries_buf[h.entries_len] = .{ .host = host, .asked_by = asked_by };
+        h.entries_len += 1;
+    }
+};
+
+/// The hosts the build of `recipe` reaches for `arch`: Nix's base hosts plus every package's
+/// locked download hosts (or statically known direct hosts when `resolved == null`).
+pub fn buildHosts(recipe: *const Recipe, resolved: ?*const Resolved, arch: Arch) error{TooManyBuildHosts}!BuildHosts {
+    var hosts: BuildHosts = .{};
+    for (nix_hosts) |h| try hosts.add(h, "nix");
+    if (resolved) |res| {
+        for (res.packages) |*lp| {
+            switch (lp.kind) {
+                .nixpkgs => {
+                    if (lp.nixpkgsArch(arch)) |na| {
+                        for (na.downloads) |dl| {
+                            if (catalog.parseHttpsUrl(dl)) |parsed| try hosts.add(parsed.host, lp.name);
+                        }
+                    }
+                },
+                .direct => {
+                    if (lp.directArch(arch)) |da| {
+                        for (da.hosts) |h| try hosts.add(h, lp.name);
+                    }
+                },
+            }
+        }
+    } else {
+        for (recipe.packages()) |*rp| {
+            switch (rp.origin) {
+                .nixpkgs => {},
+                .github => {
+                    try hosts.add("github.com", rp.name);
+                    try hosts.add("api.github.com", rp.name);
+                    try hosts.add("objects.githubusercontent.com", rp.name);
+                    try hosts.add("release-assets.githubusercontent.com", rp.name);
+                },
+                .url => {
+                    if (rp.directUrl(arch)) |u| {
+                        if (catalog.parseHttpsUrl(u)) |parsed| try hosts.add(parsed.host, rp.name);
+                    }
+                },
+            }
+        }
+    }
+    return hosts;
+}
+
+/// The hosts the isolated resolve computer needs when resolving `recipe` for both architectures.
+pub fn resolveHosts(recipe: *const Recipe) error{TooManyBuildHosts}!BuildHosts {
+    var hosts: BuildHosts = .{};
+    for (nix_hosts) |h| try hosts.add(h, "nix");
+    for (recipe.packages()) |*rp| {
+        switch (rp.origin) {
+            .nixpkgs => {},
+            .github => {
+                try hosts.add("github.com", rp.name);
+                try hosts.add("api.github.com", rp.name);
+                try hosts.add("objects.githubusercontent.com", rp.name);
+                try hosts.add("release-assets.githubusercontent.com", rp.name);
+            },
+            .url => |u| {
+                for ([_]?[]const u8{ u.any, u.arm64, u.x86_64 }) |maybe| {
+                    const url = maybe orelse continue;
+                    if (catalog.parseHttpsUrl(url)) |parsed| try hosts.add(parsed.host, rp.name);
+                }
+            },
+        }
+    }
+    return hosts;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The flake
 // ---------------------------------------------------------------------------------------------
-
-/// A SHA-256 of 64 hex digits as Nix reads a hash: `sha256-` and the 32 bytes in base64.
-pub const sri_len = 7 + 44;
 
 pub fn sriOf(buf: *[sri_len]u8, hex: []const u8) []const u8 {
     std.debug.assert(catalog.validSha256(hex));
@@ -154,173 +507,291 @@ pub fn sriOf(buf: *[sri_len]u8, hex: []const u8) []const u8 {
     return buf;
 }
 
-/// The value of a hex digit `validSha256` took.
 fn nibble(b: u8) u8 {
     return if (b <= '9') b - '0' else b - 'a' + 10;
 }
 
-/// `pkgs."a"."b"`: an attribute of nixpkgs with each of its names in quotes, so that none is
-/// read as a word of the Nix language. No name holds anything a Nix string would escape.
-fn writeAttr(w: *Writer, attr: []const u8) Writer.Error!void {
+fn writeAttr(w: *Writer, pkgs_var: u8, attr: []const u8) Writer.Error!void {
     std.debug.assert(catalog.validAttr(attr));
-    try w.writeAll("pkgs");
+    try w.print("pkgs_{c}", .{pkgs_var});
     var names = std.mem.splitScalar(u8, attr, '.');
     while (names.next()) |name| try w.print(".\"{s}\"", .{name});
 }
 
-fn writeAgent(w: *Writer, pin: *const toml.AgentPin, arch: Arch) Writer.Error!void {
-    const hex = pin.digest(arch) orelse {
-        // The other architecture's build is not stopped by this one's missing checksum.
-        try w.print("        (throw \"the recipe gives no SHA-256 of {s} for {s}\")\n", .{ pin.agent.name(), arch.name() });
+fn writeDirectPackage(w: *Writer, rp: *const toml.Package, lp: *const ResolvedPackage, arch: Arch) Writer.Error!void {
+    const da = lp.directArch(arch) orelse {
+        try w.print("          (throw \"the lock holds no {s} for {s}\")\n", .{ rp.name, arch.name() });
         return;
     };
-    var url_buf: [catalog.url_max]u8 = undefined;
     var sri_buf: [sri_len]u8 = undefined;
+    const fmt = catalog.formatOfUrl(da.url);
+    const bin_path = rp.binPath();
+    const cmd = rp.commandName();
+    const tools: []const u8 = switch (fmt) {
+        .binary => "",
+        .tar_gz => "          nativeBuildInputs = [ pkgs_a.gnutar pkgs_a.gzip ];\n",
+        .tar_xz => "          nativeBuildInputs = [ pkgs_a.gnutar pkgs_a.xz ];\n",
+        .tar_zst => "          nativeBuildInputs = [ pkgs_a.gnutar pkgs_a.zstd ];\n",
+        .zip => "          nativeBuildInputs = [ pkgs_a.unzip ];\n",
+    };
     try w.print(
-        \\        (pkgs.runCommand "{s}-{s}" {{
-        \\          src = pkgs.fetchurl {{
-        \\            url = "{s}";
-        \\            hash = "{s}";
-        \\          }};
-        \\        }} ''
+        \\          (pkgs_a.runCommand "{s}-{s}" {{
+        \\            src = pkgs_a.fetchurl {{
+        \\              url = "{s}";
+        \\              hash = "{s}";
+        \\            }};
+        \\{s}          }} ''
         \\
-    , .{ pin.agent.name(), pin.version, catalog.agentUrl(&url_buf, pin.agent, pin.version, arch), sriOf(&sri_buf, hex) });
-    switch (pin.agent) {
-        // The vendor publishes the program itself.
-        .claude_code => try w.writeAll(
-            \\          install -D -m 0755 "$src" "$out/bin/claude"
+    , .{ rp.name, lp.version, da.url, sriOf(&sri_buf, &da.sha256), tools });
+
+    switch (fmt) {
+        .binary => try w.print(
+            \\            install -D -m 0755 "$src" "$out/bin/{s}"
             \\
-        ),
-        // The vendor publishes an archive that holds the program under its target's name.
-        .codex => try w.print(
-            \\          tar -xzf "$src" -C "$TMPDIR"
-            \\          install -D -m 0755 "$TMPDIR/{s}" "$out/bin/codex"
-            \\
-        , .{catalog.codexMember(arch)}),
+        , .{cmd}),
+        .tar_gz, .tar_xz, .tar_zst, .zip => {
+            try w.print(
+                \\            mkdir -p "$out/libexec/{s}" "$out/bin"
+                \\
+            , .{rp.name});
+            const unpack: []const u8 = switch (fmt) {
+                .tar_gz => "tar -xzf",
+                .tar_xz => "tar -xJf",
+                .tar_zst => "tar --zstd -xf",
+                .zip, .binary => "",
+            };
+            if (fmt == .zip) {
+                try w.print("            unzip -q \"$src\" -d \"$out/libexec/{s}\"\n", .{rp.name});
+            } else {
+                try w.print("            {s} \"$src\" -C \"$out/libexec/{s}\"\n", .{ unpack, rp.name });
+            }
+            // Locate the executable in the unpacked directory (at root or inside a single
+            // top-level folder), check it is a regular file (never a symlink), and link it.
+            try w.print(
+                \\            root="$out/libexec/{[name]s}"
+                \\            target="$root/{[bin]s}"
+                \\            if [ ! -e "$target" ]; then
+                \\              for sub in "$root"/*; do
+                \\                if [ -d "$sub" ] && [ -e "$sub/{[bin]s}" ]; then
+                \\                  target="$sub/{[bin]s}"
+                \\                  break
+                \\                fi
+                \\              done
+                \\            fi
+                \\            [ -f "$target" ] && [ ! -L "$target" ] || {{ echo "missing executable {[bin]s} in {[name]s}" >&2; exit 1; }}
+                \\            chmod 0755 "$target"
+                \\            ln -s "$target" "$out/bin/{[cmd]s}"
+                \\
+            , .{ .name = rp.name, .bin = bin_path, .cmd = cmd });
+        },
     }
-    try w.writeAll("        '')\n");
+    try w.writeAll("          '')\n");
 }
 
-/// Writes the flake of `recipe` at `pin`.
-pub fn writeFlake(w: *Writer, recipe: *const Recipe, pin: *const Pin) Writer.Error!void {
-    try w.print(
-        \\# Made by Ravine from a recipe: change the recipe, never this file.
-        \\{{
+/// Writes the flake of `recipe` at `resolved`.
+pub fn writeFlake(w: *Writer, recipe: *const Recipe, resolved: *const Resolved) Writer.Error!void {
+    std.debug.assert(resolved.nixpkgs.len > 0);
+    std.debug.assert(resolved.packages.len == recipe.packages().len);
+    try w.writeAll(
+        \\# Made by Ravine from a recipe and its lock: change the recipe, never this file.
+        \\{
         \\  description = "A Ravine recipe";
         \\
-        \\  inputs.nixpkgs.url = "github:NixOS/nixpkgs/{s}";
-        \\
-        \\  outputs = {{ self, nixpkgs }}:
-        \\    let
-        \\      # Everything the recipe adds to a computer of `system`, as one profile.
-        \\      profile = system: agents:
-        \\        let
-        \\          pkgs = nixpkgs.legacyPackages.${{system}};
-        \\        in
-        \\        pkgs.symlinkJoin {{
-        \\          name = "ravine-recipe";
-        \\          paths = [
-        \\
-    , .{&pin.nixpkgs_rev});
-    for (recipe.packages()) |*p| {
-        try w.writeAll("            ");
-        try writeAttr(w, p.attr());
-        try w.writeAll("\n");
-    }
-    try w.writeAll(
-        \\          ] ++ (agents pkgs);
-        \\        };
-        \\    in
-        \\    {
         \\
     );
+    for (resolved.nixpkgs, 0..) |*c, idx| {
+        const id = NixpkgsCommit.idByte(idx);
+        try w.print("  inputs.nixpkgs_{c}.url = \"github:NixOS/nixpkgs/{s}?narHash={s}\";\n", .{ id, &c.rev, &c.nar_hash });
+    }
+    try w.writeAll("\n  outputs = { self");
+    for (0..resolved.nixpkgs.len) |idx| {
+        try w.print(", nixpkgs_{c}", .{NixpkgsCommit.idByte(idx)});
+    }
+    try w.writeAll(" }:\n    {\n");
+
     for (std.enums.values(Arch)) |arch| {
-        try w.print("      packages.\"{s}\".default = profile \"{s}\" (pkgs: [\n", .{ arch.nixSystem(), arch.nixSystem() });
-        for (recipe.agents()) |*a| try writeAgent(w, a, arch);
-        try w.writeAll("      ]);\n");
+        try w.print("      packages.\"{s}\".default =\n        let\n", .{arch.nixSystem()});
+        for (0..resolved.nixpkgs.len) |idx| {
+            const id = NixpkgsCommit.idByte(idx);
+            // Collect unfree packages locked on this commit.
+            var unfree_count: usize = 0;
+            for (resolved.packages) |*lp| {
+                switch (lp.kind) {
+                    .nixpkgs => |n| if (n.nixpkgs_index == idx and n.unfree) {
+                        unfree_count += 1;
+                    },
+                    .direct => {},
+                }
+            }
+            if (unfree_count == 0) {
+                try w.print("          pkgs_{c} = nixpkgs_{c}.legacyPackages.\"{s}\";\n", .{ id, id, arch.nixSystem() });
+            } else {
+                try w.print(
+                    \\          pkgs_{c} = import nixpkgs_{c} {{
+                    \\            system = "{s}";
+                    \\            config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs_{c}.lib.getName pkg) [
+                , .{ id, id, arch.nixSystem(), id });
+                for (resolved.packages) |*lp| {
+                    switch (lp.kind) {
+                        .nixpkgs => |n| if (n.nixpkgs_index == idx and n.unfree) {
+                            try w.print(" \"{s}\"", .{lp.name});
+                        },
+                        .direct => {},
+                    }
+                }
+                try w.writeAll(" ];\n          };\n");
+            }
+        }
+        try w.writeAll(
+            \\        in
+            \\        pkgs_a.symlinkJoin {
+            \\          name = "ravine-recipe";
+            \\          paths = [
+            \\
+        );
+        for (recipe.packages(), resolved.packages) |*rp, *lp| {
+            switch (lp.kind) {
+                .nixpkgs => |n| {
+                    if (lp.nixpkgsArch(arch) == null) {
+                        try w.print("            (throw \"the lock holds no {s} for {s}\")\n", .{ rp.name, arch.name() });
+                    } else {
+                        try w.writeAll("            ");
+                        try writeAttr(w, NixpkgsCommit.idByte(n.nixpkgs_index), rp.name);
+                        try w.writeAll("\n");
+                    }
+                },
+                .direct => try writeDirectPackage(w, rp, lp, arch),
+            }
+        }
+        try w.writeAll(
+            \\          ];
+            \\        };
+            \\
+        );
     }
-    try w.writeAll(
-        \\    };
-        \\}
-        \\
-    );
+    try w.writeAll("    };\n}\n");
 }
 
-pub fn flakeAlloc(gpa: std.mem.Allocator, recipe: *const Recipe, pin: *const Pin) error{OutOfMemory}![]u8 {
+pub fn flakeAlloc(gpa: std.mem.Allocator, recipe: *const Recipe, resolved: *const Resolved) error{OutOfMemory}![]u8 {
     var aw: Writer.Allocating = .init(gpa);
     defer aw.deinit();
-    writeFlake(&aw.writer, recipe, pin) catch |err| switch (err) {
+    writeFlake(&aw.writer, recipe, resolved) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return aw.toOwnedSlice();
 }
 
 // ---------------------------------------------------------------------------------------------
-// The lock
+// The lock (`lock_version = 2`)
 // ---------------------------------------------------------------------------------------------
 
-/// What the content hash is taken over, before the recipe and the lock: a hash of anything else
-/// is never one of a recipe.
-const hash_domain = "ravine recipe lock v1\n";
+const hash_domain = "ravine recipe lock v2\n";
 
 fn hexOf(digest: [Sha256.digest_length]u8) [hash_hex_len]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-/// The lock's members but its hash, as canonical JSON: every recipe and pin has one such text.
-fn writeLockBody(jw: *std.json.Stringify, recipe: *const Recipe, pin: *const Pin, recipe_sha256: []const u8) Writer.Error!void {
+fn writeLockBody(jw: *std.json.Stringify, recipe: *const Recipe, resolved: *const Resolved, recipe_sha256: []const u8) Writer.Error!void {
     try jw.objectField("lock_version");
     try jw.write(lock_version);
     try jw.objectField("system");
     try jw.write(recipe.system.name());
     try jw.objectField("nix_version");
-    try jw.write(pin.nixVersion());
-    try jw.objectField("nixpkgs_rev");
-    try jw.write(@as([]const u8, &pin.nixpkgs_rev));
-    try jw.objectField("packages");
+    try jw.write(resolved.nix_version);
+
+    try jw.objectField("nixpkgs");
     try jw.beginArray();
-    for (recipe.packages()) |*p| {
+    for (resolved.nixpkgs, 0..) |*c, idx| {
+        const id_str = [1]u8{NixpkgsCommit.idByte(idx)};
         try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(p.name);
-        try jw.objectField("version");
-        try jw.write(p.version);
-        try jw.objectField("attr");
-        try jw.write(p.attr());
+        try jw.objectField("id");
+        try jw.write(&id_str);
+        try jw.objectField("branch");
+        try jw.write(nixpkgs_branch);
+        try jw.objectField("rev");
+        try jw.write(@as([]const u8, &c.rev));
+        try jw.objectField("nar_hash");
+        try jw.write(@as([]const u8, &c.nar_hash));
         try jw.endObject();
     }
     try jw.endArray();
-    try jw.objectField("agents");
+
+    try jw.objectField("packages");
     try jw.beginArray();
-    for (recipe.agents()) |*a| {
+    for (recipe.packages(), resolved.packages) |*rp, *lp| {
         try jw.beginObject();
         try jw.objectField("name");
-        try jw.write(a.agent.name());
+        try jw.write(rp.name);
+        try jw.objectField("origin");
+        try jw.write(switch (rp.origin) {
+            .nixpkgs => "nixpkgs",
+            .github => "github",
+            .url => "url",
+        });
+        switch (rp.origin) {
+            .github => |g| {
+                try jw.objectField("repo");
+                try jw.write(g.repo);
+            },
+            .nixpkgs, .url => {},
+        }
+        try jw.objectField("asks");
+        try jw.write(rp.asks);
         try jw.objectField("version");
-        try jw.write(a.version);
-        // Each architecture the recipe gives a checksum for, with the URL it is fetched from.
-        for (std.enums.values(Arch)) |arch| {
-            const hex = a.digest(arch) orelse continue;
-            var url_buf: [catalog.url_max]u8 = undefined;
-            try jw.objectField(arch.name());
-            try jw.beginObject();
-            try jw.objectField("url");
-            try jw.write(catalog.agentUrl(&url_buf, a.agent, a.version, arch));
-            try jw.objectField("sha256");
-            try jw.write(hex);
-            try jw.endObject();
+        try jw.write(lp.version);
+        switch (lp.kind) {
+            .nixpkgs => |n| {
+                const id_str = [1]u8{NixpkgsCommit.idByte(n.nixpkgs_index)};
+                try jw.objectField("nixpkgs");
+                try jw.write(&id_str);
+                try jw.objectField("licence");
+                try jw.write(if (n.unfree) "unfree" else "free");
+                for (std.enums.values(Arch)) |arch| {
+                    const na = lp.nixpkgsArch(arch) orelse continue;
+                    try jw.objectField(arch.name());
+                    try jw.beginObject();
+                    try jw.objectField("prebuilt");
+                    try jw.write(na.prebuilt);
+                    if (na.downloads.len != 0) {
+                        try jw.objectField("downloads");
+                        try jw.beginArray();
+                        for (na.downloads) |dl| try jw.write(dl);
+                        try jw.endArray();
+                    }
+                    try jw.endObject();
+                }
+            },
+            .direct => {
+                try jw.objectField("bin");
+                try jw.write(rp.binPath());
+                for (std.enums.values(Arch)) |arch| {
+                    const da = lp.directArch(arch) orelse continue;
+                    try jw.objectField(arch.name());
+                    try jw.beginObject();
+                    try jw.objectField("url");
+                    try jw.write(da.url);
+                    try jw.objectField("sha256");
+                    try jw.write(@as([]const u8, &da.sha256));
+                    try jw.objectField("hosts");
+                    try jw.beginArray();
+                    for (da.hosts) |h| try jw.write(h);
+                    try jw.endArray();
+                    try jw.endObject();
+                }
+            },
         }
         try jw.endObject();
     }
     try jw.endArray();
+
     try jw.objectField("recipe_sha256");
     try jw.write(recipe_sha256);
 }
 
-fn writeLock(w: *Writer, recipe: *const Recipe, pin: *const Pin, recipe_sha256: []const u8, content_hash: ?[]const u8) Writer.Error!void {
+fn writeLock(w: *Writer, recipe: *const Recipe, resolved: *const Resolved, recipe_sha256: []const u8, content_hash: ?[]const u8) Writer.Error!void {
     var jw: std.json.Stringify = .{ .writer = w, .options = .{ .whitespace = .indent_2 } };
     try jw.beginObject();
-    try writeLockBody(&jw, recipe, pin, recipe_sha256);
+    try writeLockBody(&jw, recipe, resolved, recipe_sha256);
     if (content_hash) |hash| {
         try jw.objectField("content_hash");
         try jw.write(hash);
@@ -329,13 +800,10 @@ fn writeLock(w: *Writer, recipe: *const Recipe, pin: *const Pin, recipe_sha256: 
     try w.writeAll("\n");
 }
 
-/// A recipe's lock: its text, and the hash that names what the recipe builds.
+/// A recipe's lock: its canonical JSON text, and the hashes over recipe and lock.
 pub const Lock = struct {
-    /// The lock as it is stored and sent: canonical JSON, from the allocator that made it.
     text: []u8,
-    /// SHA-256 of the recipe's canonical form.
     recipe_sha256: [hash_hex_len]u8,
-    /// SHA-256 over the recipe's canonical form and every other member of the lock.
     content_hash: [hash_hex_len]u8,
 
     pub fn deinit(l: *Lock, gpa: std.mem.Allocator) void {
@@ -344,9 +812,10 @@ pub const Lock = struct {
     }
 };
 
-/// Makes the lock of `recipe` at `pin`. The same recipe, in whatever spacing, order and
-/// comments it was written, and the same pin give the same lock, byte for byte.
-pub fn lockAlloc(gpa: std.mem.Allocator, recipe: *const Recipe, pin: *const Pin) error{OutOfMemory}!Lock {
+/// Makes the canonical v2 lock of `recipe` at `resolved`.
+pub fn lockAlloc(gpa: std.mem.Allocator, recipe: *const Recipe, resolved: *const Resolved) error{OutOfMemory}!Lock {
+    std.debug.assert(resolved.nixpkgs.len > 0);
+    std.debug.assert(resolved.packages.len == recipe.packages().len);
     const canonical = try toml.canonicalAlloc(gpa, recipe);
     defer gpa.free(canonical);
     var recipe_digest: [Sha256.digest_length]u8 = undefined;
@@ -355,7 +824,7 @@ pub fn lockAlloc(gpa: std.mem.Allocator, recipe: *const Recipe, pin: *const Pin)
 
     var body: Writer.Allocating = .init(gpa);
     defer body.deinit();
-    writeLock(&body.writer, recipe, pin, &recipe_sha256, null) catch |err| switch (err) {
+    writeLock(&body.writer, recipe, resolved, &recipe_sha256, null) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
 
@@ -370,46 +839,183 @@ pub fn lockAlloc(gpa: std.mem.Allocator, recipe: *const Recipe, pin: *const Pin)
 
     var full: Writer.Allocating = .init(gpa);
     defer full.deinit();
-    writeLock(&full.writer, recipe, pin, &recipe_sha256, &content_hash) catch |err| switch (err) {
+    writeLock(&full.writer, recipe, resolved, &recipe_sha256, &content_hash) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return .{ .text = try full.toOwnedSlice(), .recipe_sha256 = recipe_sha256, .content_hash = content_hash };
 }
 
 pub const VerifyError = error{
-    /// The lock is larger than `lock_max`.
     TooLarge,
-    /// The lock is not JSON, or names no commit of nixpkgs and no version of Nix that are ones.
     BadLock,
-    /// The lock is not the one this recipe has at its pins: it was made for another recipe,
-    /// changed since, or made by a Ravine that resolves a recipe differently.
     LockMismatch,
     OutOfMemory,
 };
 
-/// What a lock that holds says.
+/// What a verified v2 lock yields.
 pub const Verified = struct {
+    resolved: OwnedResolved,
     pin: Pin,
     content_hash: [hash_hex_len]u8,
+
+    pub fn deinit(v: *Verified) void {
+        v.resolved.deinit();
+        v.* = undefined;
+    }
 };
 
-/// Holds `lock_text` to `recipe`: reads only its pins, makes the recipe's lock at those pins
-/// again, and takes the lock only when it is that text, byte for byte. Nothing else of a lock
-/// is ever trusted, so a lock that came from another host can make a build fetch nothing the
-/// recipe and the pins do not name.
+/// Holds `lock_text` to `recipe`: parses only the resolved facts, checks every form, pin,
+/// origin, URL and host against `recipe`, re-derives the canonical v2 lock, and requires byte-
+/// for-byte equality. Refuses v1 locks and any tampered or extra field.
 pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []const u8) VerifyError!Verified {
     if (lock_text.len > lock_max) return error.TooLarge;
-    const Pins = struct { nixpkgs_rev: []const u8, nix_version: []const u8 };
-    const parsed = std.json.parseFromSlice(Pins, gpa, lock_text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+
+    const CommitJson = struct {
+        id: []const u8,
+        branch: []const u8,
+        rev: []const u8,
+        nar_hash: []const u8,
+    };
+    const ArchJson = struct {
+        prebuilt: ?bool = null,
+        downloads: ?[]const []const u8 = null,
+        url: ?[]const u8 = null,
+        sha256: ?[]const u8 = null,
+        hosts: ?[]const []const u8 = null,
+    };
+    const PkgJson = struct {
+        name: []const u8,
+        origin: []const u8,
+        repo: ?[]const u8 = null,
+        asks: []const u8,
+        version: []const u8,
+        nixpkgs: ?[]const u8 = null,
+        licence: ?[]const u8 = null,
+        bin: ?[]const u8 = null,
+        arm64: ?ArchJson = null,
+        x86_64: ?ArchJson = null,
+    };
+    const LockJson = struct {
+        lock_version: u32,
+        system: []const u8,
+        nix_version: []const u8,
+        nixpkgs: []const CommitJson,
+        packages: []const PkgJson,
+        recipe_sha256: []const u8,
+        content_hash: []const u8,
+    };
+
+    const parsed = std.json.parseFromSlice(LockJson, gpa, lock_text, .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadLock,
     };
     defer parsed.deinit();
-    const pin = Pin.init(parsed.value.nixpkgs_rev, parsed.value.nix_version) orelse return error.BadLock;
-    var lock = try lockAlloc(gpa, recipe, &pin);
+    const doc = parsed.value;
+    if (doc.lock_version != lock_version) return error.BadLock;
+    if (!std.mem.eql(u8, doc.system, recipe.system.name())) return error.LockMismatch;
+    if (!validNixVersion(doc.nix_version)) return error.BadLock;
+    if (doc.nixpkgs.len == 0 or doc.nixpkgs.len > nixpkgs_max) return error.BadLock;
+    if (doc.packages.len != recipe.packages().len) return error.LockMismatch;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const commits = try a.alloc(NixpkgsCommit, doc.nixpkgs.len);
+    for (doc.nixpkgs, commits, 0..) |cj, *dst, idx| {
+        const want_id = [1]u8{NixpkgsCommit.idByte(idx)};
+        if (!std.mem.eql(u8, cj.id, &want_id)) return error.BadLock;
+        if (!std.mem.eql(u8, cj.branch, nixpkgs_branch)) return error.BadLock;
+        dst.* = NixpkgsCommit.init(cj.rev, cj.nar_hash) orelse return error.BadLock;
+    }
+
+    const pkgs = try a.alloc(ResolvedPackage, doc.packages.len);
+    for (recipe.packages(), doc.packages, pkgs) |*rp, pj, *dst| {
+        if (!std.mem.eql(u8, pj.name, rp.name)) return error.LockMismatch;
+        if (!std.mem.eql(u8, pj.asks, rp.asks)) return error.LockMismatch;
+        dst.name = try a.dupe(u8, pj.name);
+        dst.version = try a.dupe(u8, pj.version);
+
+        switch (rp.origin) {
+            .nixpkgs => {
+                if (!std.mem.eql(u8, pj.origin, "nixpkgs")) return error.LockMismatch;
+                if (pj.repo != null or pj.bin != null) return error.BadLock;
+                const id_text = pj.nixpkgs orelse return error.BadLock;
+                if (id_text.len != 1 or id_text[0] < 'a') return error.BadLock;
+                const idx = id_text[0] - 'a';
+                if (idx >= commits.len) return error.BadLock;
+                const lic = pj.licence orelse return error.BadLock;
+                const unfree = if (std.mem.eql(u8, lic, "unfree")) true else if (std.mem.eql(u8, lic, "free")) false else return error.BadLock;
+                dst.kind = .{ .nixpkgs = .{
+                    .nixpkgs_index = idx,
+                    .unfree = unfree,
+                    .arm64 = if (pj.arm64) |aj| (try parseNixpkgsArchJson(a, aj)) else null,
+                    .x86_64 = if (pj.x86_64) |aj| (try parseNixpkgsArchJson(a, aj)) else null,
+                } };
+            },
+            .github => |g| {
+                if (!std.mem.eql(u8, pj.origin, "github")) return error.LockMismatch;
+                if (pj.nixpkgs != null or pj.licence != null) return error.BadLock;
+                const r = pj.repo orelse return error.BadLock;
+                if (!std.mem.eql(u8, r, g.repo)) return error.LockMismatch;
+                const bin = pj.bin orelse return error.BadLock;
+                if (!std.mem.eql(u8, bin, rp.binPath())) return error.LockMismatch;
+                dst.kind = .{ .direct = .{
+                    .arm64 = if (pj.arm64) |aj| (try parseDirectArchJson(a, aj)) else null,
+                    .x86_64 = if (pj.x86_64) |aj| (try parseDirectArchJson(a, aj)) else null,
+                } };
+            },
+            .url => {
+                if (!std.mem.eql(u8, pj.origin, "url")) return error.LockMismatch;
+                if (pj.nixpkgs != null or pj.licence != null or pj.repo != null) return error.BadLock;
+                const bin = pj.bin orelse return error.BadLock;
+                if (!std.mem.eql(u8, bin, rp.binPath())) return error.LockMismatch;
+                dst.kind = .{ .direct = .{
+                    .arm64 = if (pj.arm64) |aj| (try parseDirectArchJson(a, aj)) else null,
+                    .x86_64 = if (pj.x86_64) |aj| (try parseDirectArchJson(a, aj)) else null,
+                } };
+            },
+        }
+    }
+
+    const nix_ver = try a.dupe(u8, doc.nix_version);
+    const resolved: Resolved = .{ .nix_version = nix_ver, .nixpkgs = commits, .packages = pkgs };
+    if (!validateResolved(recipe, &resolved)) return error.LockMismatch;
+
+    var lock = try lockAlloc(gpa, recipe, &resolved);
     defer lock.deinit(gpa);
     if (!std.mem.eql(u8, lock.text, lock_text)) return error.LockMismatch;
-    return .{ .pin = pin, .content_hash = lock.content_hash };
+
+    const pin = resolved.primaryPin() orelse return error.BadLock;
+    return .{
+        .resolved = .{ .arena = arena_state, .value = resolved },
+        .pin = pin,
+        .content_hash = lock.content_hash,
+    };
+}
+
+fn parseNixpkgsArchJson(a: std.mem.Allocator, aj: anytype) VerifyError!NixpkgsArch {
+    if (aj.url != null or aj.sha256 != null or aj.hosts != null) return error.BadLock;
+    const prebuilt = aj.prebuilt orelse return error.BadLock;
+    const raw_dls = aj.downloads orelse &[_][]const u8{};
+    if (raw_dls.len > pkg_downloads_max) return error.BadLock;
+    const dls = try a.alloc([]const u8, raw_dls.len);
+    for (raw_dls, dls) |u, *dst| dst.* = try a.dupe(u8, u);
+    return .{ .prebuilt = prebuilt, .downloads = dls };
+}
+
+fn parseDirectArchJson(a: std.mem.Allocator, aj: anytype) VerifyError!DirectArch {
+    if (aj.prebuilt != null or aj.downloads != null) return error.BadLock;
+    const url = aj.url orelse return error.BadLock;
+    const sha = aj.sha256 orelse return error.BadLock;
+    if (!catalog.validSha256(sha)) return error.BadLock;
+    const raw_hosts = aj.hosts orelse return error.BadLock;
+    if (raw_hosts.len == 0 or raw_hosts.len > pkg_hosts_max) return error.BadLock;
+    var sha_buf: [hash_hex_len]u8 = undefined;
+    @memcpy(&sha_buf, sha);
+    const hs = try a.alloc([]const u8, raw_hosts.len);
+    for (raw_hosts, hs) |h, *dst| dst.* = try a.dupe(u8, h);
+    return .{ .url = try a.dupe(u8, url), .sha256 = sha_buf, .hosts = hs };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -420,10 +1026,9 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
 pub const guest_dir = "/var/lib/ravine/recipe";
 /// The profile that holds what the recipe added.
 pub const guest_profile = "/nix/var/nix/profiles/ravine";
-/// What puts the profile on the `PATH` of every login shell.
+/// What puts `~/.local/bin` and the profile on the `PATH` of login shells.
 pub const guest_profile_script = "/etc/profile.d/ravine-recipe.sh";
 /// What a build removes, so that no two computers made from its disk are the same computer.
-/// `/etc/machine-id` is not here: it is left empty, which systemd fills on the next boot.
 pub const identity_files = [_][]const u8{
     "/var/lib/dbus/machine-id",
     "/etc/ssh/ssh_host_ed25519_key",
@@ -437,8 +1042,6 @@ pub const identity_files = [_][]const u8{
 
 pub const marker_max = guest_dir.len + "/built-".len + hash_hex_len;
 
-/// The file a build leaves once every step of it is done, named for the recipe's content hash:
-/// a disk that holds it was built from that recipe at those pins, to the end.
 pub fn markerPath(buf: *[marker_max]u8, content_hash: *const [hash_hex_len]u8) []const u8 {
     const prefix = guest_dir ++ "/built-";
     @memcpy(buf[0..prefix.len], prefix);
@@ -446,27 +1049,23 @@ pub fn markerPath(buf: *[marker_max]u8, content_hash: *const [hash_hex_len]u8) [
     return buf;
 }
 
-/// The line a heredoc of the script ends at. No flake holds it: a flake is made of the recipe's
-/// names, versions, checksums and URLs, none of which holds an upper-case word of this length.
 const flake_end = "RAVINE_FLAKE_END";
 
 pub const ScriptError = Writer.Error || error{
-    /// The flake holds the line the script would end it at.
     FlakeEndsScript,
 };
 
 /// Writes the script that builds `flake` in the build computer, for the lock whose hash is
 /// `content_hash`. It runs as root, once, and holds no secret and reads none.
-pub fn writeBuildScript(w: *Writer, flake: []const u8, pin: *const Pin, content_hash: *const [hash_hex_len]u8) ScriptError!void {
+pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, content_hash: *const [hash_hex_len]u8) ScriptError!void {
     if (std.mem.indexOf(u8, flake, flake_end) != null) return error.FlakeEndsScript;
-    const v = pin.nixVersion();
     try w.print(
         \\#!/bin/sh
         \\# Made by Ravine from a recipe. It runs once, as root, in the blank computer made to build
         \\# that recipe, and reaches only the hosts the build is allowed. It installs Nix for one
-        \\# user, builds the recipe's flake evaluated pure, sets the profile and puts it on PATH,
-        \\# removes what would make two computers the same computer, and powers off. A step that
-        \\# fails ends it: no marker is left, and the disk is not kept.
+        \\# user, builds the recipe's flake evaluated pure, sets the profile and puts ~/.local/bin
+        \\# ahead of it on PATH, removes what would make two computers the same computer, and powers
+        \\# off. A step that fails ends it: no marker is left, and the disk is not kept.
         \\set -eu
         \\umask 022
         \\export HOME=/root USER=root LC_ALL=C
@@ -533,7 +1132,8 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, pin: *const Pin, content_
         \\"${{nix%/nix}}/nix-env" --profile {[profile]s} --set "$out"
         \\cat > {[profile_script]s} <<'RAVINE_PROFILE_END'
         \\# Made by Ravine: what the computer's recipe added.
-        \\export PATH="{[profile]s}/bin:$PATH"
+        \\# ~/.local/bin precedes the recipe profile so intentional local installs win (`computer-keeps-its-lock`).
+        \\export PATH="$HOME/.local/bin:{[profile]s}/bin:$PATH"
         \\RAVINE_PROFILE_END
         \\chmod 0644 {[profile_script]s}
         \\
@@ -549,13 +1149,13 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, pin: *const Pin, content_
         \\printf '%s\n' '{[hash]s}' > "$dir/built-{[hash]s}"
         \\say "built {[hash]s}"
         \\
-    , .{ .end = flake_end, .v = v, .profile = guest_profile, .profile_script = guest_profile_script, .hash = content_hash });
+    , .{ .end = flake_end, .v = nix_version, .profile = guest_profile, .profile_script = guest_profile_script, .hash = content_hash });
 }
 
-pub fn buildScriptAlloc(gpa: std.mem.Allocator, flake: []const u8, pin: *const Pin, content_hash: *const [hash_hex_len]u8) (error{ OutOfMemory, FlakeEndsScript })![]u8 {
+pub fn buildScriptAlloc(gpa: std.mem.Allocator, flake: []const u8, nix_version: []const u8, content_hash: *const [hash_hex_len]u8) (error{ OutOfMemory, FlakeEndsScript })![]u8 {
     var aw: Writer.Allocating = .init(gpa);
     defer aw.deinit();
-    writeBuildScript(&aw.writer, flake, pin, content_hash) catch |err| switch (err) {
+    writeBuildScript(&aw.writer, flake, nix_version, content_hash) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         error.FlakeEndsScript => return error.FlakeEndsScript,
     };

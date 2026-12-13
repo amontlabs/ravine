@@ -1,7 +1,10 @@
-//! What the tests of the recipes share: recipes written out, checksums, and a folder of the
-//! real disk that is removed when its test ends. It holds no test of its own.
+//! What the tests of the recipes share: recipes written out, commits, hashes, resolved locks,
+//! and a folder of the real disk removed when its test ends. Holds no test of its own.
 
 const std = @import("std");
+const nix = @import("nix.zig");
+const toml = @import("toml.zig");
+const catalog = @import("catalog.zig");
 
 /// `text` written `n` times.
 pub fn repeat(comptime text: []const u8, comptime n: usize) *const [text.len * n]u8 {
@@ -16,24 +19,29 @@ pub fn repeat(comptime text: []const u8, comptime n: usize) *const [text.len * n
 pub const sha_a = repeat("a1", 32);
 pub const sha_b = repeat("b2", 32);
 pub const sha_c = repeat("c3", 32);
+pub const sha_d = repeat("d4", 32);
 
-/// A recipe that names everything a recipe may: the one the task's scenarios start from.
+pub const rev_a = repeat("0123456789abcdef0123", 2);
+pub const rev_b = repeat("fedcba9876543210fedc", 2);
+pub const nar_a = "sha256-" ++ repeat("A", 43) ++ "=";
+pub const nar_b = "sha256-" ++ repeat("B", 43) ++ "=";
+
+pub const commit_a: nix.NixpkgsCommit = nix.NixpkgsCommit.init(rev_a, nar_a).?;
+pub const commit_b: nix.NixpkgsCommit = nix.NixpkgsCommit.init(rev_b, nar_b).?;
+
+/// A recipe exercising every supported path: free nixpkgs (latest + pinned), unfree nixpkgs,
+/// direct GitHub release, computer bounds, allowed hosts and required secrets.
 pub const full =
     \\# A development computer.
     \\system = "ubuntu-26.04"
     \\
     \\[packages]
-    \\node = "22"
-    \\python = "3.13"
-    \\postgres = "17"
-    \\ripgrep = "latest"
-    \\git = "latest"
-    \\jq = "latest"
-    \\
-    \\[agents]
-    \\
-++ "claude-code = { version = \"2.1.345\", sha256_x86_64 = \"" ++ sha_a ++ "\", sha256_arm64 = \"" ++ sha_b ++ "\" }\n" ++
-    "codex = { version = \"0.50.0\", sha256 = \"" ++ sha_c ++ "\" }\n" ++
+    \\zig_0_17 = "latest"
+    \\nodejs_26 = "latest"
+    \\lychee = "0.24.2"
+    \\claude-code = "latest"
+    \\antigravity-cli = "latest"
+    \\codex = "github:openai/codex"
     \\
     \\[computer]
     \\cpus = 4
@@ -51,7 +59,7 @@ pub const full =
 /// The smallest recipe: a system and nothing added to it.
 pub const bare = "system = \"ubuntu-26.04\"\n";
 
-/// A recipe of packages alone.
+/// A recipe of two free nixpkgs packages alone.
 pub const packages_only =
     \\system = "ubuntu-26.04"
     \\
@@ -60,6 +68,164 @@ pub const packages_only =
     \\jq = "latest"
     \\
 ;
+
+const agy_arm64_downloads = [_][]const u8{"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-6487878381993984/linux-arm/cli_linux_arm64.tar.gz"};
+const agy_x86_downloads = [_][]const u8{"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-6487878381993984/linux-x64/cli_linux_x64.tar.gz"};
+const claude_arm64_downloads = [_][]const u8{"https://downloads.claude.ai/claude-code-releases/2.1.337/linux-arm64/claude.zst"};
+const claude_x86_downloads = [_][]const u8{"https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude.zst"};
+const codex_hosts = [_][]const u8{ "github.com", "release-assets.githubusercontent.com" };
+
+const commits_only_a = [_]nix.NixpkgsCommit{commit_a};
+
+/// Resolved facts matching `full` (packages sorted alphabetically: antigravity-cli, claude-code,
+/// codex, lychee, nodejs_26, zig_0_17).
+pub const full_resolved: nix.Resolved = .{
+    .nix_version = nix.default_nix_version,
+    .nixpkgs = &commits_only_a,
+    .packages = &[_]nix.ResolvedPackage{
+        .{
+            .name = "antigravity-cli",
+            .version = "1.5.29",
+            .kind = .{ .nixpkgs = .{
+                .nixpkgs_index = 0,
+                .unfree = true,
+                .arm64 = .{ .prebuilt = false, .downloads = &agy_arm64_downloads },
+                .x86_64 = .{ .prebuilt = false, .downloads = &agy_x86_downloads },
+            } },
+        },
+        .{
+            .name = "claude-code",
+            .version = "2.1.337",
+            .kind = .{ .nixpkgs = .{
+                .nixpkgs_index = 0,
+                .unfree = true,
+                .arm64 = .{ .prebuilt = false, .downloads = &claude_arm64_downloads },
+                .x86_64 = .{ .prebuilt = false, .downloads = &claude_x86_downloads },
+            } },
+        },
+        .{
+            .name = "codex",
+            .version = "0.177.4",
+            .kind = .{ .direct = .{
+                .arm64 = .{
+                    .url = "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-unknown-linux-musl.tar.gz",
+                    .sha256 = sha_b.*,
+                    .hosts = &codex_hosts,
+                },
+                .x86_64 = .{
+                    .url = "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-unknown-linux-musl.tar.gz",
+                    .sha256 = sha_a.*,
+                    .hosts = &codex_hosts,
+                },
+            } },
+        },
+        .{
+            .name = "lychee",
+            .version = "0.24.2",
+            .kind = .{ .nixpkgs = .{
+                .nixpkgs_index = 0,
+                .unfree = false,
+                .arm64 = .{ .prebuilt = true },
+                .x86_64 = .{ .prebuilt = true },
+            } },
+        },
+        .{
+            .name = "nodejs_26",
+            .version = "26.14.0",
+            .kind = .{ .nixpkgs = .{
+                .nixpkgs_index = 0,
+                .unfree = false,
+                .arm64 = .{ .prebuilt = true },
+                .x86_64 = .{ .prebuilt = true },
+            } },
+        },
+        .{
+            .name = "zig_0_17",
+            .version = "0.17.1",
+            .kind = .{ .nixpkgs = .{
+                .nixpkgs_index = 0,
+                .unfree = false,
+                .arm64 = .{ .prebuilt = true },
+                .x86_64 = .{ .prebuilt = true },
+            } },
+        },
+    },
+};
+
+pub const bare_resolved: nix.Resolved = .{
+    .nix_version = nix.default_nix_version,
+    .nixpkgs = &commits_only_a,
+    .packages = &.{},
+};
+
+pub const packages_only_resolved: nix.Resolved = .{
+    .nix_version = nix.default_nix_version,
+    .nixpkgs = &commits_only_a,
+    .packages = &[_]nix.ResolvedPackage{
+        .{
+            .name = "git",
+            .version = "2.49.0",
+            .kind = .{ .nixpkgs = .{ .nixpkgs_index = 0, .unfree = false, .arm64 = .{ .prebuilt = true }, .x86_64 = .{ .prebuilt = true } } },
+        },
+        .{
+            .name = "jq",
+            .version = "1.7.1",
+            .kind = .{ .nixpkgs = .{ .nixpkgs_index = 0, .unfree = false, .arm64 = .{ .prebuilt = true }, .x86_64 = .{ .prebuilt = true } } },
+        },
+    },
+};
+
+/// Synthesizes a valid `nix.OwnedResolved` for any parsed `recipe` at `commit`, for tests that
+/// do not need bespoke resolved values.
+pub fn resolveRecipe(gpa: std.mem.Allocator, recipe: *const toml.Recipe, commit: nix.NixpkgsCommit) !nix.OwnedResolved {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena_state.deinit();
+    const a = arena_state.allocator();
+    const commits = try a.dupe(nix.NixpkgsCommit, &.{commit});
+    const pkgs = try a.alloc(nix.ResolvedPackage, recipe.packages().len);
+    for (recipe.packages(), pkgs) |*rp, *dst| {
+        const ver = if (rp.asks.len == 0) "direct" else if (rp.isLatest()) "1.0.0" else rp.asks;
+        dst.name = try a.dupe(u8, rp.name);
+        dst.version = try a.dupe(u8, ver);
+        switch (rp.origin) {
+            .nixpkgs => {
+                dst.kind = .{ .nixpkgs = .{
+                    .nixpkgs_index = 0,
+                    .unfree = false,
+                    .arm64 = .{ .prebuilt = true },
+                    .x86_64 = .{ .prebuilt = true },
+                } };
+            },
+            .github => |g| {
+                const u_arm = try std.fmt.allocPrint(a, "https://github.com/{s}/releases/download/v{s}/{s}-aarch64-linux.tar.gz", .{ g.repo, ver, rp.name });
+                const u_x86 = try std.fmt.allocPrint(a, "https://github.com/{s}/releases/download/v{s}/{s}-x86_64-linux.tar.gz", .{ g.repo, ver, rp.name });
+                const hs = try a.dupe([]const u8, &.{ "github.com", "release-assets.githubusercontent.com" });
+                dst.kind = .{ .direct = .{
+                    .arm64 = .{ .url = u_arm, .sha256 = sha_b.*, .hosts = hs },
+                    .x86_64 = .{ .url = u_x86, .sha256 = sha_a.*, .hosts = hs },
+                } };
+            },
+            .url => {
+                dst.kind = .{ .direct = .{
+                    .arm64 = if (rp.directUrl(.arm64)) |u| blk: {
+                        const parsed = catalog.parseHttpsUrl(u).?;
+                        const hs = try a.dupe([]const u8, &.{try a.dupe(u8, parsed.host)});
+                        break :blk .{ .url = try a.dupe(u8, u), .sha256 = sha_b.*, .hosts = hs };
+                    } else null,
+                    .x86_64 = if (rp.directUrl(.x86_64)) |u| blk: {
+                        const parsed = catalog.parseHttpsUrl(u).?;
+                        const hs = try a.dupe([]const u8, &.{try a.dupe(u8, parsed.host)});
+                        break :blk .{ .url = try a.dupe(u8, u), .sha256 = sha_a.*, .hosts = hs };
+                    } else null,
+                } };
+            },
+        }
+    }
+    return .{
+        .arena = arena_state,
+        .value = .{ .nix_version = try a.dupe(u8, nix.default_nix_version), .nixpkgs = commits, .packages = pkgs },
+    };
+}
 
 // ---------------------------------------------------------------------------------------------
 // A folder of the machine's own disk
@@ -105,7 +271,6 @@ pub fn removeTree(dir: [:0]const u8, depth: u8) void {
         switch (info.kind) {
             .directory => if (depth > 0) removeTree(child, depth - 1),
             .file, .socket, .symlink, .other => sys.unlink(child) catch |err| switch (err) {
-                // What a test's folder keeps is left to whoever clears the temporary folder.
                 error.WriteFailed => {},
             },
         }
