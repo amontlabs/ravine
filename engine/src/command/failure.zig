@@ -100,6 +100,12 @@ pub const RecipeFailure = enum {
     /// The host refused to make the computer from the recipe, or the command failed there.
     recipe_host_setup_refused,
     recipe_host_setup_failed,
+    recipe_package_not_found,
+    recipe_pin_unsatisfied,
+    recipe_ambiguous_asset,
+    recipe_unstated_downloads,
+    recipe_resolve_failed,
+    recipe_not_approved,
 
     fn exit(r: RecipeFailure) Exit {
         return switch (r) {
@@ -120,6 +126,11 @@ pub const RecipeFailure = enum {
             .recipe_remote_refused,
             .recipe_claim_busy,
             .recipe_host_setup_refused,
+            .recipe_package_not_found,
+            .recipe_pin_unsatisfied,
+            .recipe_ambiguous_asset,
+            .recipe_unstated_downloads,
+            .recipe_not_approved,
             => .refused,
             .recipe_source_unreadable,
             .recipe_io_failed,
@@ -129,6 +140,7 @@ pub const RecipeFailure = enum {
             .recipe_not_stamped,
             .recipe_not_stamped_kept,
             .recipe_host_setup_failed,
+            .recipe_resolve_failed,
             => .failed,
         };
     }
@@ -160,6 +172,12 @@ pub const RecipeFailure = enum {
             .recipe_not_stamped_kept => "The engine set the computer up without the recipe's disk, and it could not be dropped: it is there, made from the base system and not from the recipe. Drop it with ravine computers drop.",
             .recipe_host_setup_refused => "The host refused to make the computer from the recipe.",
             .recipe_host_setup_failed => "The command that makes the computer from the recipe failed on the host.",
+            .recipe_package_not_found => "A package named by the recipe could not be found.",
+            .recipe_pin_unsatisfied => "An exact package version asked by the recipe is not offered at this nixpkgs commit.",
+            .recipe_ambiguous_asset => "A GitHub release matched more than one asset for an architecture: name asset = \"...\" in the recipe.",
+            .recipe_unstated_downloads => "A nixpkgs package is not prebuilt and needs downloads or compilation Nix does not state up front.",
+            .recipe_resolve_failed => "Ravine could not resolve the recipe's packages in the isolated computer.",
+            .recipe_not_approved => "The recipe plan was not approved: nothing was saved. Pass --yes to approve without a prompt.",
         };
     }
 };

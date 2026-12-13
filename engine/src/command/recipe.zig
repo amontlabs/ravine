@@ -1,6 +1,7 @@
-//! Recipe definitions, preflight, and cached disks. A remote build sends the recipe and its
-//! lock through the registered host's SSH session. On either host, the helper builds in an
-//! isolated computer and the builder checks the resulting disk before it enters the cache.
+//! Recipe definitions, isolated resolution, preflight, updates, and cached disks. A remote build
+//! sends the recipe and its lock through the registered host's SSH session. On either host, the
+//! helper builds in an isolated computer and the builder checks the resulting disk before it
+//! enters the cache.
 //!
 //! `computers setup --recipe` (`calls.zig`) makes a computer from a recipe with what is here:
 //! `ready` checks the recipe for this machine and keeps its disk, `Ready.claim` lays the copy
@@ -22,9 +23,11 @@ const World = calls.World;
 const Registry = recipes.Registry;
 const store = recipes.store;
 const toml = recipes.toml;
+const nix = recipes.nix;
 const preflight = recipes.preflight;
 const builder = recipes.builder;
 const helper_build = recipes.helper_build;
+const resolve = recipes.resolve;
 const Arch = recipes.catalog.Arch;
 const Writer = std.Io.Writer;
 
@@ -43,13 +46,14 @@ fn act(world: *const World, req: *const parse.Request, args: parse.RecipeArgs) E
     // Preflight of a file has no dependency on the registry or an engine.
     switch (args) {
         .plan => |p| if (isFile(p.source)) return planFile(world, p.source, p.arch orelse native_arch, req.json),
-        .add, .list, .show, .remove, .build, .import_and_build, .stamp => {},
+        .add, .update, .list, .show, .remove, .build, .import_and_build, .stamp => {},
     }
     var data_buf: sys.PathBuf = undefined;
     const data = req.data orelse (io.default_data.defaultData(&data_buf, world.env, world.darwin) catch return .data_dir_too_long) orelse return .no_data_dir;
     const registry: Registry = .{ .s = &sys.real, .data_dir = data };
     return switch (args) {
-        .add => |a| add(world, &registry, a.name, a.file),
+        .add => |a| add(world, &registry, a.name, a.file, a.lock, a.yes, a.paths),
+        .update => |u| update(world, &registry, u.name, u.package, u.yes, u.paths),
         .list => list(world, &registry),
         .show => |name| show(world, &registry, name),
         .plan => |p| planNamed(world, &registry, p.source, p.arch orelse native_arch, req.json),
@@ -66,14 +70,18 @@ fn isFile(source: []const u8) bool {
 
 const SourceError = error{ OutOfMemory, SourceUnreadable, SourceTooLarge };
 
-fn readSource(gpa: std.mem.Allocator, file: []const u8) SourceError![]u8 {
+fn readBoundedFile(gpa: std.mem.Allocator, file: []const u8, max_bytes: usize) SourceError![]u8 {
     var path_buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&path_buf, "{s}", .{file}) catch return error.SourceUnreadable;
-    return sys.readFileAlloc(gpa, path, toml.limits.source_max) catch |err| switch (err) {
+    return sys.readFileAlloc(gpa, path, max_bytes) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.SourceTooLarge,
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed => error.SourceUnreadable,
     };
+}
+
+fn readSource(gpa: std.mem.Allocator, file: []const u8) SourceError![]u8 {
+    return readBoundedFile(gpa, file, toml.limits.source_max);
 }
 
 fn sourceFailure(err: SourceError) error{OutOfMemory}!Failure {
@@ -96,8 +104,41 @@ fn registryFailure(err: (store.RegisterError || store.LoadError || store.RemoveE
     };
 }
 
-fn readPreflight(report: *preflight.Report, source: []const u8, arch: Arch) ?*const preflight.Plan {
-    return preflight.check(report, source, arch, .none) catch |err| switch (err) {
+fn resolveFailure(world: *const World, err: resolve.Error, report: *const resolve.Report) Error!Failure {
+    const pkg = report.package();
+    const detail = report.detail();
+    if (pkg.len != 0 and detail.len != 0) {
+        try world.err.print("Package {s}: {s}\n", .{ pkg, detail });
+    } else if (detail.len != 0) {
+        try world.err.print("Resolve: {s}\n", .{detail});
+    }
+    const tail = report.logTail();
+    if (tail.len != 0) {
+        try world.err.writeAll(tail);
+        if (!std.mem.endsWith(u8, tail, "\n")) try world.err.writeByte('\n');
+    }
+    try world.err.flush();
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.PackageNotFound => .{ .recipe = .recipe_package_not_found },
+        error.PinUnsatisfied => .{ .recipe = .recipe_pin_unsatisfied },
+        error.AmbiguousAsset => .{ .recipe = .recipe_ambiguous_asset },
+        error.UnstatedDownloads => .{ .recipe = .recipe_unstated_downloads },
+        error.BranchUnverified,
+        error.TooManyCommits,
+        error.TooManyBuildHosts,
+        error.DownloadFailed,
+        error.ResolveFailed,
+        error.IoFailed,
+        => .{ .recipe = .recipe_resolve_failed },
+        error.BaseMissing => .{ .recipe = .recipe_base_missing },
+        error.ResolveTimedOut => .{ .recipe = .recipe_build_timed_out },
+        error.Cancelled => .{ .recipe = .recipe_cancelled },
+    };
+}
+
+fn readPreflight(report: *preflight.Report, source: []const u8, resolved: ?*const nix.Resolved, arch: Arch) ?*const preflight.Plan {
+    return preflight.check(report, source, resolved, arch, .none) catch |err| switch (err) {
         error.Unreadable, error.Refused => null,
     };
 }
@@ -107,29 +148,192 @@ fn sayPreflight(world: *const World, report: *const preflight.Report, json: bool
     return report.writeText(world.out);
 }
 
-fn add(world: *const World, registry: *const Registry, name: []const u8, file: []const u8) Error!?Failure {
-    if (!store.validName(name)) return .{ .recipe = .invalid_recipe_name };
-    const source = readSource(world.gpa, file) catch |err| return try sourceFailure(err);
-    defer world.gpa.free(source);
-    const report = try world.gpa.create(preflight.Report);
-    defer world.gpa.destroy(report);
-
-    // Registration is independent of which host will build. Prefer the local architecture
-    // when both are supported, and accept a recipe pinned only for the other architecture.
-    const other: Arch = switch (native_arch) {
+fn otherArch(arch: Arch) Arch {
+    return switch (arch) {
         .arm64 => .x86_64,
         .x86_64 => .arm64,
     };
-    const planned = readPreflight(report, source, native_arch) orelse readPreflight(report, source, other) orelse {
-        _ = readPreflight(report, source, native_arch);
-        try sayPreflight(world, report, false);
-        return .{ .recipe = .recipe_preflight_refused };
-    };
+}
+
+/// Asks for explicit y/N approval on a terminal, or accepts immediately with `--yes`.
+/// Without a terminal and without `--yes`, refuses fail-closed (`recipe_not_approved`).
+fn askApproval(world: *const World, yes: bool, prompt: []const u8) Writer.Error!bool {
+    if (yes) return true;
+    if (c.isatty(world.stdin) != 1) return false;
+    try world.out.writeAll(prompt);
+    try world.out.flush();
+    var buf: [64]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        var one: [1]u8 = undefined;
+        const n = sys.readSome(world.stdin, &one) catch return false;
+        if (n == 0) break;
+        if (one[0] == '\n') break;
+        buf[len] = one[0];
+        len += 1;
+    }
+    const answer = std.mem.trim(u8, buf[0..len], " \t\r");
+    return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
+}
+
+/// Returns whether resolving `recipe` under `(previous, mode, scope)` will contact any direct
+/// (outside-nixpkgs) host.
+fn willResolveDirect(recipe: *const toml.Recipe, previous: ?*const nix.Resolved, mode: resolve.Mode, scope: resolve.Scope) bool {
+    for (recipe.packages()) |*rp| {
+        const direct = switch (rp.origin) {
+            .nixpkgs => false,
+            .github, .url => true,
+        };
+        if (!direct) continue;
+        if (resolve.shouldKeepPrevious(rp, previous, mode, scope) == null) return true;
+    }
+    return false;
+}
+
+/// Lists every direct (non-nixpkgs) host `recipe` will contact during resolution and asks the
+/// user before talking to them (`packages-from-outside-nixpkgs`).
+fn confirmDirectResolve(world: *const World, recipe: *const toml.Recipe, previous: ?*const nix.Resolved, mode: resolve.Mode, scope: resolve.Scope, yes: bool) Writer.Error!bool {
+    if (!willResolveDirect(recipe, previous, mode, scope)) return true;
+    if (yes) return true;
+    const hosts = nix.resolveHosts(recipe) catch return false;
+    try world.out.writeAll("This recipe names packages outside nixpkgs. Resolving them will contact:\n");
+    for (hosts.slice()) |h| {
+        if (isNixBaseHost(h)) continue;
+        try world.out.print("  {s}\n", .{h});
+    }
+    return askApproval(world, false, "Contact these hosts to resolve direct packages? [y/N] ");
+}
+
+fn isNixBaseHost(host: []const u8) bool {
+    for (nix.nix_hosts) |h| {
+        if (std.mem.eql(u8, h, host)) return true;
+    }
+    return false;
+}
+
+/// Returns whether any direct package in `next` has a checksum not seen in `previous`.
+fn hasNewDirectChecksum(next: *const nix.Resolved, previous: ?*const nix.Resolved) bool {
+    for (next.packages) |*lp| {
+        const nd = switch (lp.kind) {
+            .nixpkgs => continue,
+            .direct => |d| d,
+        };
+        const prev = previous orelse return true;
+        const old = prev.findPackage(lp.name) orelse return true;
+        const od = switch (old.kind) {
+            .nixpkgs => return true,
+            .direct => |d| d,
+        };
+        if (!directArchSameSha(nd.arm64, od.arm64) or !directArchSameSha(nd.x86_64, od.x86_64)) return true;
+    }
+    return false;
+}
+
+fn directArchSameSha(a: ?nix.DirectArch, b: ?nix.DirectArch) bool {
+    const da = a orelse return b == null;
+    const db = b orelse return false;
+    return std.mem.eql(u8, &da.sha256, &db.sha256);
+}
+
+fn add(world: *const World, registry: *const Registry, name: []const u8, file: []const u8, lock_file: ?[]const u8, yes: bool, paths: parse.RecipePaths) Error!?Failure {
+    if (!store.validName(name)) return .{ .recipe = .invalid_recipe_name };
+    const source = readSource(world.gpa, file) catch |err| return try sourceFailure(err);
+    defer world.gpa.free(source);
+    const static_report = try world.gpa.create(preflight.Report);
+    defer world.gpa.destroy(static_report);
+
+    const other = otherArch(native_arch);
+    const planned = readPreflight(static_report, source, null, native_arch) orelse
+        readPreflight(static_report, source, null, other) orelse
+        {
+            _ = readPreflight(static_report, source, null, native_arch);
+            try sayPreflight(world, static_report, false);
+            return .{ .recipe = .recipe_preflight_refused };
+        };
     const canonical = try toml.canonicalAlloc(world.gpa, planned.recipe);
     defer world.gpa.free(canonical);
+
+    const locked_report = try world.gpa.create(preflight.Report);
+    defer world.gpa.destroy(locked_report);
+
+    if (lock_file) |lf| {
+        const lock_bytes = readBoundedFile(world.gpa, lf, nix.lock_max) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.SourceUnreadable, error.SourceTooLarge => .{ .recipe = .recipe_lock_invalid },
+        };
+        defer world.gpa.free(lock_bytes);
+        var verified = nix.verifyLock(world.gpa, planned.recipe, lock_bytes) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge, error.BadLock, error.LockMismatch => .{ .recipe = .recipe_lock_invalid },
+        };
+        defer verified.deinit();
+
+        const locked_plan = readPreflight(locked_report, canonical, &verified.resolved.value, native_arch) orelse
+            readPreflight(locked_report, canonical, &verified.resolved.value, other) orelse
+            {
+                _ = readPreflight(locked_report, canonical, &verified.resolved.value, native_arch);
+                try sayPreflight(world, locked_report, false);
+                return .{ .recipe = .recipe_preflight_refused };
+            };
+        try sayPreflight(world, locked_report, false);
+        if (!try askApproval(world, yes, "\nApprove and register this recipe? [y/N] ")) {
+            return .{ .recipe = .recipe_not_approved };
+        }
+        if (!makeDataDir(registry.data_dir)) return .{ .recipe = .recipe_io_failed };
+        var diag: toml.Diagnostic = .{};
+        const registered = registry.import(world.gpa, name, canonical, lock_bytes, &diag) catch |err| {
+            switch (err) {
+                error.Unreadable => {
+                    try diag.write(world.out);
+                    try world.out.writeByte('\n');
+                },
+                error.BadName, error.BadLock, error.LockMismatch, error.Busy, error.IoFailed, error.OutOfMemory => {},
+            }
+            return try registryFailure(err);
+        };
+        try world.out.print("\nRegistered {s} ({s})\nContent hash {s}\nNix {s} at nixpkgs {s}\n", .{
+            name, locked_plan.arch.name(), &registered.content_hash, registered.pin.nixVersion(), &registered.pin.nixpkgs_rev,
+        });
+        return null;
+    }
+
+    // Live resolve in an isolated computer; reuse unchanged entries from an existing recipe of
+    // the same name if one is already registered.
+    var prev_loaded: ?store.Loaded = registry.load(world.gpa, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound, error.BadName, error.Corrupt, error.IoFailed => null,
+    };
+    defer if (prev_loaded) |*pl| pl.deinit(world.gpa);
+    const previous: ?*const nix.Resolved = if (prev_loaded) |*pl| &pl.resolved.value else null;
+
+    if (!try confirmDirectResolve(world, planned.recipe, previous, .add, .all, yes)) {
+        return .{ .recipe = .recipe_not_approved };
+    }
+
     if (!makeDataDir(registry.data_dir)) return .{ .recipe = .recipe_io_failed };
+    var res_report: resolve.Report = .{};
+    var resolved = switch (try resolveLocal(world, registry.data_dir, planned.recipe, previous, .add, .all, paths, &res_report)) {
+        .ok => |r| r,
+        .failed => |f| return f,
+    };
+    defer resolved.deinit();
+
+    const locked_plan = readPreflight(locked_report, canonical, &resolved.value, native_arch) orelse
+        readPreflight(locked_report, canonical, &resolved.value, other) orelse
+        {
+            _ = readPreflight(locked_report, canonical, &resolved.value, native_arch);
+            try sayPreflight(world, locked_report, false);
+            return .{ .recipe = .recipe_preflight_refused };
+        };
+    if (hasNewDirectChecksum(&resolved.value, previous)) {
+        locked_report.outcome.plan.first_seen_checksums = true;
+    }
+    try sayPreflight(world, locked_report, false);
+    if (!try askApproval(world, yes, "\nApprove and register this recipe? [y/N] ")) {
+        return .{ .recipe = .recipe_not_approved };
+    }
     var diag: toml.Diagnostic = .{};
-    const registered = registry.register(world.gpa, name, canonical, &.pinned, &diag) catch |err| {
+    const registered = registry.register(world.gpa, name, canonical, &resolved.value, &diag) catch |err| {
         switch (err) {
             error.Unreadable => {
                 try diag.write(world.out);
@@ -139,11 +343,95 @@ fn add(world: *const World, registry: *const Registry, name: []const u8, file: [
         }
         return try registryFailure(err);
     };
-    try world.out.print("Registered {s} ({s})\nContent hash {s}\nNix {s} at nixpkgs {s}\n\n", .{
-        name, planned.arch.name(), &registered.content_hash, registered.pin.nixVersion(), &registered.pin.nixpkgs_rev,
+    try world.out.print("\nRegistered {s} ({s})\nContent hash {s}\nNix {s} at nixpkgs {s}\n", .{
+        name, locked_plan.arch.name(), &registered.content_hash, registered.pin.nixVersion(), &registered.pin.nixpkgs_rev,
     });
-    try sayPreflight(world, report, false);
     return null;
+}
+
+fn update(world: *const World, registry: *const Registry, name: []const u8, package: ?[]const u8, yes: bool, paths: parse.RecipePaths) Error!?Failure {
+    if (!store.validName(name)) return .{ .recipe = .invalid_recipe_name };
+    var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
+    defer loaded.deinit(world.gpa);
+
+    const scope: resolve.Scope = if (package) |pkg| blk: {
+        if (loaded.recipe.findPackage(pkg) == null) {
+            try world.err.print("Recipe {s} has no package {s}.\n", .{ name, pkg });
+            try world.err.flush();
+            return .{ .recipe = .recipe_package_not_found };
+        }
+        break :blk .{ .one = pkg };
+    } else .all;
+
+    if (!try confirmDirectResolve(world, loaded.recipe, &loaded.resolved.value, .update, scope, yes)) {
+        return .{ .recipe = .recipe_not_approved };
+    }
+
+    var res_report: resolve.Report = .{};
+    var next = switch (try resolveLocal(world, registry.data_dir, loaded.recipe, &loaded.resolved.value, .update, scope, paths, &res_report)) {
+        .ok => |r| r,
+        .failed => |f| return f,
+    };
+    defer next.deinit();
+
+    var next_lock = nix.lockAlloc(world.gpa, loaded.recipe, &next.value) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    defer next_lock.deinit(world.gpa);
+
+    if (std.mem.eql(u8, &next_lock.content_hash, &loaded.content_hash)) {
+        try world.out.print("Recipe {s} is already up to date.\n", .{name});
+        return null;
+    }
+
+    try writeUpdateDiff(world.out, loaded.recipe, &loaded.resolved.value, &next.value);
+    try world.out.writeByte('\n');
+
+    const other = otherArch(native_arch);
+    const locked_report = try world.gpa.create(preflight.Report);
+    defer world.gpa.destroy(locked_report);
+    _ = readPreflight(locked_report, loaded.source, &next.value, native_arch) orelse
+        readPreflight(locked_report, loaded.source, &next.value, other) orelse
+        {
+            _ = readPreflight(locked_report, loaded.source, &next.value, native_arch);
+            try sayPreflight(world, locked_report, false);
+            return .{ .recipe = .recipe_preflight_refused };
+        };
+    if (hasNewDirectChecksum(&next.value, &loaded.resolved.value)) {
+        locked_report.outcome.plan.first_seen_checksums = true;
+    }
+    try sayPreflight(world, locked_report, false);
+    if (!try askApproval(world, yes, "\nApprove and update this recipe? [y/N] ")) {
+        return .{ .recipe = .recipe_not_approved };
+    }
+    var diag: toml.Diagnostic = .{};
+    const registered = registry.register(world.gpa, name, loaded.source, &next.value, &diag) catch |err| return try registryFailure(err);
+    try world.out.print("\nUpdated {s}\nContent hash {s}\nExisting computers keep their previous versions; new computers use the updated lock.\n", .{
+        name, &registered.content_hash,
+    });
+    return null;
+}
+
+fn writeUpdateDiff(w: *Writer, recipe: *const toml.Recipe, old: *const nix.Resolved, next: *const nix.Resolved) Writer.Error!void {
+    try w.writeAll("Changes:\n");
+    for (recipe.packages()) |*rp| {
+        const op = old.findPackage(rp.name);
+        const np = next.findPackage(rp.name) orelse continue;
+        const old_ver = if (op) |p| p.version else "(new)";
+        if (!std.mem.eql(u8, old_ver, np.version)) {
+            try w.print("  {s}  {s} -> {s}\n", .{ rp.name, old_ver, np.version });
+        } else {
+            switch (np.kind) {
+                .nixpkgs => |nk| {
+                    if (nk.nixpkgs_index > 0 and nk.nixpkgs_index < next.nixpkgs.len) {
+                        const cmt = next.nixpkgs[nk.nixpkgs_index];
+                        try w.print("  {s}  {s} (kept on earlier nixpkgs {s})\n", .{ rp.name, np.version, cmt.rev[0..12] });
+                    }
+                },
+                .direct => {},
+            }
+        }
+    }
 }
 
 fn makeDataDir(data: []const u8) bool {
@@ -171,15 +459,19 @@ fn list(world: *const World, registry: *const Registry) Error!?Failure {
         try world.out.writeAll("No recipes are registered.\n");
         return null;
     }
-    try world.out.print("NAME  SYSTEM  PACKAGES  AGENTS  CONTENT HASH  BUILT ({s})\n", .{native_arch.name()});
+    try world.out.print("NAME  SYSTEM  PACKAGES  COMMIT  CONTENT HASH  BUILT ({s})\n", .{native_arch.name()});
     for (names) |name| {
         var loaded = registry.load(world.gpa, name) catch |err| return try registryFailure(err);
         defer loaded.deinit(world.gpa);
         const key: store.CacheKey = .{ .arch = native_arch, .content_hash = loaded.content_hash };
         const built = (cacheMeta(world.gpa, registry.data_dir, &key) catch |err| return try registryFailure(err)) != null;
-        try world.out.print("{s}  {s}  {d}  {d}  {s}  {s}\n", .{
-            name,                       loaded.recipe.system.name(), loaded.recipe.packages().len, loaded.recipe.agents().len,
-            loaded.content_hash[0..12], if (built) "yes" else "no",
+        try world.out.print("{s}  {s}  {d}  {s}  {s}  {s}\n", .{
+            name,
+            loaded.recipe.system.name(),
+            loaded.recipe.packages().len,
+            loaded.pin.nixpkgs_rev[0..12],
+            loaded.content_hash[0..12],
+            if (built) "yes" else "no",
         });
     }
     return null;
@@ -198,20 +490,20 @@ fn cacheMeta(gpa: std.mem.Allocator, data: []const u8, key: *const store.CacheKe
 fn planFile(world: *const World, path: []const u8, arch: Arch, json: bool) Error!?Failure {
     const source = readSource(world.gpa, path) catch |err| return try sourceFailure(err);
     defer world.gpa.free(source);
-    return showPlan(world, source, arch, json);
+    return showPlan(world, source, null, arch, json);
 }
 
 fn planNamed(world: *const World, registry: *const Registry, name: []const u8, arch: Arch, json: bool) Error!?Failure {
     const gpa = world.gpa;
     var loaded = registry.load(gpa, name) catch |err| return try registryFailure(err);
     defer loaded.deinit(gpa);
-    return showPlan(world, loaded.source, arch, json);
+    return showPlan(world, loaded.source, &loaded.resolved.value, arch, json);
 }
 
-fn showPlan(world: *const World, source: []const u8, arch: Arch, json: bool) Error!?Failure {
+fn showPlan(world: *const World, source: []const u8, resolved: ?*const nix.Resolved, arch: Arch, json: bool) Error!?Failure {
     const report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(report);
-    const planned = readPreflight(report, source, arch);
+    const planned = readPreflight(report, source, resolved, arch);
     try sayPreflight(world, report, json);
     return if (planned == null) .{ .recipe = .recipe_preflight_refused } else null;
 }
@@ -228,11 +520,11 @@ fn build(world: *const World, registry: *const Registry, name: []const u8, host:
     if (host) |h| return buildOnHost(world, world.out, registry.data_dir, h, name, &loaded, paths);
     const report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(report);
-    const planned = readPreflight(report, loaded.source, native_arch) orelse {
+    const planned = readPreflight(report, loaded.source, &loaded.resolved.value, native_arch) orelse {
         try sayPreflight(world, report, false);
         return .{ .recipe = .recipe_preflight_refused };
     };
-    return buildHere(world, registry.data_dir, planned, &loaded.pin, loaded.content_hash, paths);
+    return buildHere(world, registry.data_dir, planned, &loaded.resolved.value, loaded.content_hash, paths);
 }
 
 // This frame is private to the SSH command. Length bounds apply before allocation and again
@@ -242,10 +534,10 @@ const Transfer = struct {
     lock: []const u8,
     paths: parse.RecipePaths = .{},
 
-    const max = 6 * (toml.limits.source_max + recipes.nix.lock_max + 5 * sys.path_max) + 1024;
+    const max = 6 * (toml.limits.source_max + nix.lock_max + 5 * sys.path_max) + 1024;
 
     fn valid(t: Transfer) bool {
-        if (t.source.len > toml.limits.source_max or t.lock.len > recipes.nix.lock_max) return false;
+        if (t.source.len > toml.limits.source_max or t.lock.len > nix.lock_max) return false;
         inline for (comptime std.meta.fieldNames(parse.RecipePaths)) |field| {
             if (@field(t.paths, field)) |path| {
                 if (path.len == 0 or path.len >= sys.path_max or std.mem.indexOfScalar(u8, path, 0) != null) return false;
@@ -375,16 +667,11 @@ fn hostSetupWords(out: *[remote.words_max][]const u8, text: *[sys.path_max + sto
     return out[0..n];
 }
 
-/// `computers setup --recipe` for the registered host `host_name`: the recipe and its lock are
-/// sent there, where the host checks them for its own architecture and keeps the disk, and the
-/// host's own `ravine` then makes the computer from it, beside its engine, allows the hosts
-/// the recipe allows and names the secrets it needs. What it prints is this command's, line
-/// for line; what it says went wrong reaches standard error through the ssh session.
+/// `computers setup --recipe` for the registered host `host_name`.
 pub fn setupOnHost(world: *const World, data: []const u8, host_name: []const u8, computer: []const u8, mode: []const u8, recipe_name: []const u8, json: bool) Error!?Failure {
     const registry: Registry = .{ .s = &sys.real, .data_dir = data };
     var loaded = registry.load(world.gpa, recipe_name) catch |err| return try registryFailure(err);
     defer loaded.deinit(world.gpa);
-    // What the host builds is said on standard error when standard output holds JSON lines.
     if (try buildOnHost(world, if (json) world.err else world.out, data, host_name, recipe_name, &loaded, .{})) |failed| return failed;
     try world.out.flush();
     try world.err.flush();
@@ -405,7 +692,6 @@ pub fn setupOnHost(world: *const World, data: []const u8, host_name: []const u8,
         sys.close(child.fd);
         remote.reap(child.pid);
     };
-    // The host's command reads nothing.
     _ = c.shutdown(child.fd, c.SHUT.WR);
     var buf: [4096]u8 = undefined;
     var output_failed = false;
@@ -441,16 +727,32 @@ fn importAndBuild(world: *const World, registry: *const Registry, name: []const 
     };
     defer parsed.deinit();
     const transfer = parsed.value;
+
+    const recipe = try world.gpa.create(toml.Recipe);
+    defer world.gpa.destroy(recipe);
+    var diag: toml.Diagnostic = .{};
+    toml.parseInto(recipe, transfer.source, &diag) catch {
+        const report = try world.gpa.create(preflight.Report);
+        defer world.gpa.destroy(report);
+        _ = readPreflight(report, transfer.source, null, native_arch);
+        try sayPreflight(world, report, false);
+        return .{ .recipe = .recipe_preflight_refused };
+    };
+    var verified = nix.verifyLock(world.gpa, recipe, transfer.lock) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLarge, error.BadLock, error.LockMismatch => .{ .recipe = .recipe_lock_invalid },
+    };
+    defer verified.deinit();
+
     const report = try world.gpa.create(preflight.Report);
     defer world.gpa.destroy(report);
-    const planned = readPreflight(report, transfer.source, native_arch) orelse {
+    const planned = readPreflight(report, transfer.source, &verified.resolved.value, native_arch) orelse {
         try sayPreflight(world, report, false);
         return .{ .recipe = .recipe_preflight_refused };
     };
     if (!makeDataDir(registry.data_dir)) return .{ .recipe = .recipe_io_failed };
-    var diag: toml.Diagnostic = .{};
     const registered = registry.import(world.gpa, name, transfer.source, transfer.lock, &diag) catch |err| return try registryFailure(err);
-    return buildHere(world, registry.data_dir, planned, &registered.pin, registered.content_hash, transfer.paths);
+    return buildHere(world, registry.data_dir, planned, &verified.resolved.value, registered.content_hash, transfer.paths);
 }
 
 fn buildFailure(err: builder.Error) error{OutOfMemory}!Failure {
@@ -469,10 +771,104 @@ fn buildFailure(err: builder.Error) error{OutOfMemory}!Failure {
     };
 }
 
+/// Resolved local VM asset paths for a build or resolve computer.
+const LocalVmPaths = struct {
+    exe: []const u8,
+    base: []const u8,
+    base_id: []const u8,
+    build_data: []const u8,
+    helper_bin: []const u8,
+    kernel_path: []const u8,
+    libkrun_path: []const u8,
+    gvproxy_path: []const u8,
+};
+
+fn locateLocalVmPaths(arena: std.mem.Allocator, world: *const World, data: []const u8, paths: parse.RecipePaths) error{OutOfMemory}!union(enum) { ok: LocalVmPaths, failed: Failure } {
+    var exe_buf: sys.PathBuf = undefined;
+    const exe_raw = ssh.procargs.exePath(c.getpid(), &exe_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const exe = try arena.dupe(u8, exe_raw);
+    const bin_dir = std.fs.path.dirname(exe) orelse return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const base = paths.base_disk orelse world.env.get("RAVINE_BASE_DISK") orelse
+        try std.fmt.allocPrint(arena, "{s}/base/disk.raw", .{data});
+    var base_buf: sys.PathBuf = undefined;
+    const base_path = sys.pathZ(&base_buf, "{s}", .{base}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const info = sys.stat(base_path) catch |err| switch (err) {
+        error.NotFound => return .{ .failed = .{ .recipe = .recipe_base_missing } },
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .{ .failed = .{ .recipe = .recipe_io_failed } },
+    };
+    const base_id = try std.fmt.allocPrint(arena, "{x}:{x}:{x}:{x}", .{ info.dev, info.ino, info.size, info.mtime_ns });
+    var data_buf: sys.PathBuf = undefined;
+    const data_path = sys.pathZ(&data_buf, "{s}", .{data}) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    var real_buf: sys.PathBuf = undefined;
+    const absolute = sys.realpath(data_path, &real_buf) catch return .{ .failed = .{ .recipe = .recipe_io_failed } };
+    const build_data = try std.fmt.allocPrint(arena, "{s}/rb", .{absolute});
+    return .{ .ok = .{
+        .exe = exe,
+        .base = base,
+        .base_id = base_id,
+        .build_data = build_data,
+        .helper_bin = paths.helper orelse world.env.get("RAVINE_HELPER_BIN") orelse try beside(arena, bin_dir, world.darwin, "ravine-helper"),
+        .kernel_path = paths.kernel orelse world.env.get("RAVINE_KERNEL") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Resources/Image" else "vmlinux", if (world.darwin) "Image" else "vmlinux"),
+        .libkrun_path = paths.libkrun orelse world.env.get("RAVINE_LIBKRUN") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Frameworks/libkrun.dylib" else "libkrun.so", if (world.darwin) "libkrun.dylib" else "libkrun.so"),
+        .gvproxy_path = paths.gvproxy orelse world.env.get("RAVINE_GVPROXY") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../MacOS/gvproxy" else "gvproxy", "gvproxy"),
+    } };
+}
+
+fn resolveLocal(
+    world: *const World,
+    data: []const u8,
+    recipe: *const toml.Recipe,
+    previous: ?*const nix.Resolved,
+    mode: resolve.Mode,
+    scope: resolve.Scope,
+    paths: parse.RecipePaths,
+    report: *resolve.Report,
+) Error!union(enum) { ok: nix.OwnedResolved, failed: Failure } {
+    var arena_state: std.heap.ArenaAllocator = .init(world.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const vm = switch (try locateLocalVmPaths(arena, world, data, paths)) {
+        .ok => |v| v,
+        .failed => |f| return .{ .failed = f },
+    };
+    var delivery: helper_build.SshDeliver = .{
+        .build_data_dir = vm.build_data,
+        .base_dir = std.fs.path.dirname(vm.base) orelse ".",
+        .ravine_bin = vm.exe,
+        .ssh_path = calls.optionsFor(world, false).ssh_path,
+        .stopping = world.stop,
+    };
+    var helper: helper_build.HelperBuildRunner = .{
+        .cfg = .{
+            .build_data_dir = vm.build_data,
+            .helper_bin = vm.helper_bin,
+            .kernel_path = vm.kernel_path,
+            .libkrun_path = vm.libkrun_path,
+            .gvproxy_path = vm.gvproxy_path,
+            .deliver = delivery.deliver(),
+        },
+    };
+    const cfg: builder.Config = .{
+        .data_dir = data,
+        .base_disk_path = vm.base,
+        .base_id = vm.base_id,
+        .runner = helper.runner(),
+        .stopping = world.stop,
+    };
+    var vm_resolver: resolve.VmResolver = .{ .cfg = &cfg };
+    if (world.building_recipe) |building| building.store(true, .release);
+    defer if (world.building_recipe) |building| building.store(false, .release);
+    const resolved = vm_resolver.resolver().resolve(world.gpa, recipe, previous, mode, scope, report) catch |err| {
+        if (world.stop) |stopping| if (stopping.load(.acquire)) return .{ .failed = .{ .recipe = .recipe_cancelled } };
+        return .{ .failed = try resolveFailure(world, err, report) };
+    };
+    return .{ .ok = resolved };
+}
+
 /// A recipe's disk as this machine keeps it.
 const Kept = struct {
     entry: builder.Entry,
-    /// What names the base system the disk was built on (`builder.Config.base_id`).
     base_id_buf: [store.base_id_max]u8 = undefined,
     base_id_len: u8 = 0,
 
@@ -481,9 +877,9 @@ const Kept = struct {
     }
 };
 
-fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Plan, pin: *const recipes.Pin, content_hash: [recipes.nix.hash_hex_len]u8, paths: parse.RecipePaths) Error!?Failure {
+fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Plan, resolved: *const nix.Resolved, content_hash: [nix.hash_hex_len]u8, paths: parse.RecipePaths) Error!?Failure {
     var kept: Kept = undefined;
-    if (try keep(world, data, planned, pin, content_hash, paths, &kept)) |failed| return failed;
+    if (try keep(world, data, planned, resolved, content_hash, paths, &kept)) |failed| return failed;
     var disk_buf: sys.PathBuf = undefined;
     const disk = store.cachePath(&disk_buf, data, &kept.entry.key, store.disk_file) catch return .{ .recipe = .recipe_io_failed };
     try world.out.print("{s} recipe disk ", .{if (kept.entry.built) "Built" else "Found cached"});
@@ -492,61 +888,45 @@ fn buildHere(world: *const World, data: []const u8, planned: *const preflight.Pl
     return null;
 }
 
-/// Makes sure this machine keeps the disk of `planned` at `pin`, building it in a computer of
-/// its own when it does not. A build that fails says where its log is on standard error.
-fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, pin: *const recipes.Pin, content_hash: [recipes.nix.hash_hex_len]u8, paths: parse.RecipePaths, kept: *Kept) Error!?Failure {
+/// Makes sure this machine keeps the disk of `planned` at `resolved`, building it in a computer
+/// of its own when it does not. A build that fails says where its log is on standard error.
+fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, resolved: *const nix.Resolved, content_hash: [nix.hash_hex_len]u8, paths: parse.RecipePaths, kept: *Kept) Error!?Failure {
     var arena_state: std.heap.ArenaAllocator = .init(world.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var exe_buf: sys.PathBuf = undefined;
-    const exe = ssh.procargs.exePath(c.getpid(), &exe_buf) catch return .{ .recipe = .recipe_io_failed };
-    const bin_dir = std.fs.path.dirname(exe) orelse return .{ .recipe = .recipe_io_failed };
-    const base = paths.base_disk orelse world.env.get("RAVINE_BASE_DISK") orelse
-        try std.fmt.allocPrint(arena, "{s}/base/disk.raw", .{data});
-    var base_buf: sys.PathBuf = undefined;
-    const base_path = sys.pathZ(&base_buf, "{s}", .{base}) catch return .{ .recipe = .recipe_io_failed };
-    const info = sys.stat(base_path) catch |err| switch (err) {
-        error.NotFound => return .{ .recipe = .recipe_base_missing },
-        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .{ .recipe = .recipe_io_failed },
+    const vm = switch (try locateLocalVmPaths(arena, world, data, paths)) {
+        .ok => |v| v,
+        .failed => |f| return f,
     };
-    const base_id = try std.fmt.allocPrint(arena, "{x}:{x}:{x}:{x}", .{ info.dev, info.ino, info.size, info.mtime_ns });
-    // The helper's control and guest sockets have the system's Unix socket path limit.
-    var data_buf: sys.PathBuf = undefined;
-    const data_path = sys.pathZ(&data_buf, "{s}", .{data}) catch return .{ .recipe = .recipe_io_failed };
-    var real_buf: sys.PathBuf = undefined;
-    const absolute = sys.realpath(data_path, &real_buf) catch return .{ .recipe = .recipe_io_failed };
-    const build_data = try std.fmt.allocPrint(arena, "{s}/rb", .{absolute});
     var delivery: helper_build.SshDeliver = .{
-        .build_data_dir = build_data,
-        .base_dir = std.fs.path.dirname(base) orelse ".",
-        .ravine_bin = exe,
+        .build_data_dir = vm.build_data,
+        .base_dir = std.fs.path.dirname(vm.base) orelse ".",
+        .ravine_bin = vm.exe,
         .ssh_path = calls.optionsFor(world, false).ssh_path,
         .stopping = world.stop,
     };
     var helper: helper_build.HelperBuildRunner = .{
         .cfg = .{
-            .build_data_dir = build_data,
-            // In `Ravine.app`, `ravine` is in `Contents/Helpers` and the programs it starts are in
-            // `Contents/MacOS`; outside a bundle they are beside it.
-            .helper_bin = paths.helper orelse world.env.get("RAVINE_HELPER_BIN") orelse try beside(arena, bin_dir, world.darwin, "ravine-helper"),
-            .kernel_path = paths.kernel orelse world.env.get("RAVINE_KERNEL") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Resources/Image" else "vmlinux", if (world.darwin) "Image" else "vmlinux"),
-            .libkrun_path = paths.libkrun orelse world.env.get("RAVINE_LIBKRUN") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../Frameworks/libkrun.dylib" else "libkrun.so", if (world.darwin) "libkrun.dylib" else "libkrun.so"),
-            .gvproxy_path = paths.gvproxy orelse world.env.get("RAVINE_GVPROXY") orelse try runtimeAsset(arena, data, bin_dir, if (world.darwin) "../MacOS/gvproxy" else "gvproxy", "gvproxy"),
+            .build_data_dir = vm.build_data,
+            .helper_bin = vm.helper_bin,
+            .kernel_path = vm.kernel_path,
+            .libkrun_path = vm.libkrun_path,
+            .gvproxy_path = vm.gvproxy_path,
             .deliver = delivery.deliver(),
         },
     };
     const cfg: builder.Config = .{
         .data_dir = data,
-        .base_disk_path = base,
-        .base_id = base_id,
+        .base_disk_path = vm.base,
+        .base_id = vm.base_id,
         .runner = helper.runner(),
         .stopping = world.stop,
     };
     var report: builder.Report = .{};
     if (world.building_recipe) |building| building.store(true, .release);
     defer if (world.building_recipe) |building| building.store(false, .release);
-    const entry = builder.ensureBuilt(world.gpa, &cfg, planned, pin, &report) catch |err| {
+    const entry = builder.ensureBuilt(world.gpa, &cfg, planned, resolved, &report) catch |err| {
         if (world.stop) |stopping| if (stopping.load(.acquire)) return .{ .recipe = .recipe_cancelled };
         const key: store.CacheKey = .{ .arch = planned.arch, .content_hash = content_hash };
         var log_buf: sys.PathBuf = undefined;
@@ -562,9 +942,9 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, p
         }
         return try buildFailure(err);
     };
-    if (base_id.len > kept.base_id_buf.len) return .{ .recipe = .recipe_io_failed };
-    kept.* = .{ .entry = entry, .base_id_len = @intCast(base_id.len) };
-    @memcpy(kept.base_id_buf[0..base_id.len], base_id);
+    if (vm.base_id.len > kept.base_id_buf.len) return .{ .recipe = .recipe_io_failed };
+    kept.* = .{ .entry = entry, .base_id_len = @intCast(vm.base_id.len) };
+    @memcpy(kept.base_id_buf[0..vm.base_id.len], vm.base_id);
     return null;
 }
 
@@ -577,7 +957,6 @@ fn refuseBuild(_: *anyopaque, _: *const builder.BuildLaunch) builder.RunnerError
 /// this machine's architecture, and its disk kept.
 pub const Ready = struct {
     loaded: store.Loaded,
-    /// Holds the plan, whose texts are slices of `loaded.source`.
     report: *preflight.Report,
     kept: Kept,
 
@@ -585,14 +964,10 @@ pub const Ready = struct {
         return &r.report.outcome.plan;
     }
 
-    /// Whether this call built the disk, or found it kept.
     pub fn built(r: *const Ready) bool {
         return r.kept.entry.built;
     }
 
-    /// Lays the claim the setup of the computer `computer` takes its disk from
-    /// (`recipes.claim`): a copy of the kept disk as large as the recipe asks, with a token of
-    /// its own. The engine holds no computer of that name.
     pub fn claim(r: *const Ready, world: *const World, data: []const u8, computer: []const u8) error{OutOfMemory}!union(enum) { laid: recipes.claim.Claim, failed: Failure } {
         var unused: u8 = 0;
         const cfg: builder.Config = .{
@@ -603,7 +978,6 @@ pub const Ready = struct {
             .stopping = world.stop,
         };
         const laid = recipes.claim.Claim.make(world.gpa, &cfg, &r.kept.entry.key, computer, r.plan().disk_mib, recipes.claim.Claim.turn_wait_ms) catch |err| switch (err) {
-            // Another maker of this name has the turn.
             error.Busy => return .{ .failed = .{ .recipe = .recipe_claim_busy } },
             error.OutOfMemory => return error.OutOfMemory,
             error.BaseMissing, error.BuildFailed, error.BuildTimedOut, error.DiskRefused, error.NotBuilt, error.AlreadyThere, error.Cancelled, error.NoSpace, error.IoFailed => |e| return .{ .failed = try buildFailure(e) },
@@ -618,24 +992,21 @@ pub const Ready = struct {
     }
 };
 
-/// Makes the registered recipe `name` ready for a computer of this machine: it is read with
-/// its lock, planned for this machine's architecture, and its disk is kept, built in a
-/// computer of its own when it is not. A recipe that gives no plan says every line it cannot
-/// use on standard output, as JSON with `json`, and nothing is built.
+/// Makes the registered recipe `name` ready for a computer of this machine.
 pub fn ready(world: *const World, data: []const u8, name: []const u8, json: bool) Error!union(enum) { ready: Ready, failed: Failure } {
     const registry: Registry = .{ .s = &sys.real, .data_dir = data };
     var loaded = registry.load(world.gpa, name) catch |err| return .{ .failed = try registryFailure(err) };
     errdefer loaded.deinit(world.gpa);
     const report = try world.gpa.create(preflight.Report);
     errdefer world.gpa.destroy(report);
-    const planned = readPreflight(report, loaded.source, native_arch) orelse {
+    const planned = readPreflight(report, loaded.source, &loaded.resolved.value, native_arch) orelse {
         try sayPreflight(world, report, json);
         world.gpa.destroy(report);
         loaded.deinit(world.gpa);
         return .{ .failed = .{ .recipe = .recipe_preflight_refused } };
     };
     var kept: Kept = undefined;
-    if (try keep(world, data, planned, &loaded.pin, loaded.content_hash, .{}, &kept)) |failed| {
+    if (try keep(world, data, planned, &loaded.resolved.value, loaded.content_hash, .{}, &kept)) |failed| {
         world.gpa.destroy(report);
         loaded.deinit(world.gpa);
         return .{ .failed = failed };
@@ -643,8 +1014,6 @@ pub fn ready(world: *const World, data: []const u8, name: []const u8, json: bool
     return .{ .ready = .{ .loaded = loaded, .report = report, .kept = kept } };
 }
 
-/// The program `name` this `ravine` starts: in the app bundle's `Contents/MacOS` when `ravine`
-/// is in its `Contents/Helpers`, else beside `ravine`.
 fn beside(gpa: std.mem.Allocator, bin: []const u8, darwin: bool, name: []const u8) error{OutOfMemory}![]const u8 {
     if (darwin) {
         var buf: sys.PathBuf = undefined;
@@ -698,8 +1067,6 @@ fn stamp(world: *const World, registry: *const Registry, name: []const u8, dir: 
     sys.mkdirPrivate(dest) catch return .{ .recipe = .recipe_io_failed };
     const dest_fd = sys.openDir(dest) catch return .{ .recipe = .recipe_io_failed };
     defer sys.close(dest_fd);
-    // Two different recipes can be stamped to the same destination. Serialize on that
-    // directory as well as on the per-recipe cache lock acquired by the builder.
     sys.lockExclusive(dest_fd) catch |err| switch (err) {
         error.AlreadyLocked => return .{ .recipe = .recipe_registry_busy },
         error.LockFailed => return .{ .recipe = .recipe_io_failed },
@@ -768,7 +1135,6 @@ test "the programs ravine starts are found in the app bundle's MacOS folder when
     defer gpa.free(bundled);
     var want_buf: sys.PathBuf = undefined;
     try std.testing.expectEqualStrings(try sys.pathZ(&want_buf, "{s}/../MacOS/ravine-helper", .{helpers}), bundled);
-    // A program the bundle does not hold, and any program off a Mac, is looked for beside ravine.
     const missing = try beside(gpa, helpers, true, "gvproxy");
     defer gpa.free(missing);
     try std.testing.expectEqualStrings(try sys.pathZ(&want_buf, "{s}/gvproxy", .{helpers}), missing);
