@@ -851,17 +851,18 @@ struct OverviewRidgeProfile: Equatable, Sendable {
         return min(maxBins, max(2, raw))
     }
 
+    /// Totals only recorded fact activity (Model, Tool, File, Host and refused hosts).
+    /// Unverified reports, unreadable lines, gaps and control lines are rendered with their own marks
+    /// so they never raise the fact ridge (`never-shown-as-a-fact`).
     static func bins(from projection: GrainProjection) -> [UInt64] {
         let count = projection.denied.count
         var totals = Array(repeating: UInt64(0), count: count)
         for col in 0..<count {
             var sum: UInt64 = 0
-            for stratum in 0..<5 {
+            for stratum in 0..<4 {
                 sum &+= projection.densities[stratum][col]
             }
             if projection.denied[col] { sum &+= 1 }
-            if projection.control[col] { sum &+= 1 }
-            if projection.unreadable[col] { sum &+= 1 }
             totals[col] = sum
         }
         return totals
@@ -1473,6 +1474,9 @@ final class OverviewTimelineCanvasNSView: NSView {
             let rightX: CGFloat
             let profile: OverviewRidgeProfile?
             let deniedXs: [CGFloat]
+            let reportXs: [CGFloat]
+            let unreadableXs: [CGFloat]
+            let controlXs: [CGFloat]
             let gapTimes: [Int64]
             var fork: OverviewForkCurve?
         }
@@ -1489,7 +1493,7 @@ final class OverviewTimelineCanvasNSView: NSView {
                 laneMetas.append(LaneMeta(
                     y0: y0, ry: ry, a: a, railEnd: max(a + 4, nowX),
                     leftX: a, rightX: max(a + 4, nowX),
-                    profile: nil, deniedXs: [], gapTimes: [], fork: nil
+                    profile: nil, deniedXs: [], reportXs: [], unreadableXs: [], controlXs: [], gapTimes: [], fork: nil
                 ))
                 continue
             }
@@ -1507,6 +1511,9 @@ final class OverviewTimelineCanvasNSView: NSView {
 
             var profile: OverviewRidgeProfile?
             var deniedXs: [CGFloat] = []
+            var reportXs: [CGFloat] = []
+            var unreadableXs: [CGFloat] = []
+            var controlXs: [CGFloat] = []
             var gapTimes: [Int64] = []
 
             if let cid = lane.computerId, let store {
@@ -1518,22 +1525,29 @@ final class OverviewTimelineCanvasNSView: NSView {
                     let proj = feed.grain.project(columnCount: binCount, t0: clampedStartNs, t1: clampedEndNs)
                     let bins = OverviewRidgeProfile.bins(from: proj)
                     profile = OverviewRidgeProfile.build(left: leftX, right: rightX, bins: bins, maxHeight: maxRidgeH)
-                    let binWidth = spanW / CGFloat(binCount)
-                    for col in 0..<binCount where proj.denied[col] {
-                        deniedXs.append(leftX + (CGFloat(col) + 0.5) * binWidth)
+                    let step = spanW / CGFloat(binCount - 1)
+                    for col in 0..<binCount {
+                        let cx = leftX + CGFloat(col) * step
+                        if proj.denied[col] { deniedXs.append(cx) }
+                        if proj.densities[4][col] > 0 { reportXs.append(cx) }
+                        if proj.unreadable[col] { unreadableXs.append(cx) }
+                        if proj.control[col] { controlXs.append(cx) }
                     }
                 } else if clampedEndNs >= clampedStartNs {
                     let proj = feed.grain.project(columnCount: 1, t0: clampedStartNs, t1: clampedEndNs)
-                    if proj.denied.first == true {
-                        deniedXs.append((leftX + rightX) * 0.5)
-                    }
+                    let midX = (leftX + rightX) * 0.5
+                    if proj.denied.first == true { deniedXs.append(midX) }
+                    if (proj.densities[4].first ?? 0) > 0 { reportXs.append(midX) }
+                    if proj.unreadable.first == true { unreadableXs.append(midX) }
+                    if proj.control.first == true { controlXs.append(midX) }
                 }
             }
 
             laneMetas.append(LaneMeta(
                 y0: y0, ry: ry, a: a, railEnd: railEnd,
                 leftX: leftX, rightX: rightX,
-                profile: profile, deniedXs: deniedXs, gapTimes: gapTimes, fork: nil
+                profile: profile, deniedXs: deniedXs, reportXs: reportXs,
+                unreadableXs: unreadableXs, controlXs: controlXs, gapTimes: gapTimes, fork: nil
             ))
         }
 
@@ -1711,13 +1725,59 @@ final class OverviewTimelineCanvasNSView: NSView {
                 ctx.restoreGState()
             }
 
+            // Control ticks hanging below baseline (1×3 ink3, coalesced within 3pt)
+            if !meta.controlXs.isEmpty {
+                var rects: [CGRect] = []
+                var lastX: CGFloat = -.greatestFiniteMagnitude
+                for cx in meta.controlXs {
+                    guard cx - lastX >= 3 else { continue }
+                    lastX = cx
+                    rects.append(CGRect(x: cx.rounded(), y: y0 + railOffset + 1, width: 1, height: 3))
+                }
+                if !rects.isEmpty {
+                    ctx.setFillColor(palette.swatch(.ink3).opacity(0.7).cgColor)
+                    ctx.fill(rects)
+                }
+            }
+
+            // Unverified reports: dotted specks below baseline, never raising the fact ridge
+            if !meta.reportXs.isEmpty {
+                var rects: [CGRect] = []
+                var lastX: CGFloat = -.greatestFiniteMagnitude
+                for rx in meta.reportXs {
+                    guard rx - lastX >= 3 else { continue }
+                    lastX = rx
+                    let px = rx.rounded()
+                    rects.append(CGRect(x: px, y: y0 + railOffset + 2, width: 1, height: 1))
+                    rects.append(CGRect(x: px, y: y0 + railOffset + 4, width: 1, height: 1))
+                }
+                if !rects.isEmpty {
+                    ctx.setFillColor(ink2.opacity(0.85).cgColor)
+                    ctx.fill(rects)
+                }
+            }
+
+            // Unreadable lines: hollow tick on baseline, never raising the fact ridge
+            if !meta.unreadableXs.isEmpty {
+                ctx.saveGState()
+                ctx.setStrokeColor(ink2.opacity(0.9).cgColor)
+                ctx.setLineWidth(1)
+                var lastX: CGFloat = -.greatestFiniteMagnitude
+                for ux in meta.unreadableXs {
+                    guard ux - lastX >= 4 else { continue }
+                    lastX = ux
+                    ctx.stroke(CGRect(x: ux.rounded() - 0.5, y: ry - 2, width: 2, height: 4))
+                }
+                ctx.restoreGState()
+            }
+
             // Refused host contacts: compact carmine ticks along the baseline (coalesced within 4pt)
             if !meta.deniedXs.isEmpty {
                 ctx.saveGState()
                 ctx.setStrokeColor(palette.swatch(.carmine).cgColor)
                 ctx.setLineWidth(1.5)
                 var lastX: CGFloat = -.greatestFiniteMagnitude
-                for dx in meta.deniedXs.sorted() {
+                for dx in meta.deniedXs {
                     guard dx - lastX >= 4 else { continue }
                     lastX = dx
                     let rx = dx.rounded() + 0.5

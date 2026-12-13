@@ -628,6 +628,53 @@ import Testing
         for idx in 1..<(DesignGeometry.OverviewTimeline.ridgeContourCount - 1) {
             #expect(OverviewRidgeProfile.contourOpacity(index: idx) < OverviewRidgeProfile.contourOpacity(index: idx + 1))
         }
+
+        // Unverified reports, unreadable lines, gaps and control lines never raise the fact ridge.
+        var nonFactSeries = GrainSeries()
+        nonFactSeries.append(lines: [
+            Self.line(1, at: 10, kind: "report", epistemic: "report"),
+            Self.line(2, at: 20, kind: "gap"),
+            Self.line(3, at: 30, kind: "control"),
+        ][...], unreadableTimes: [40 * Self.second])
+        let nonFactProj = nonFactSeries.project(columnCount: 20, t0: 0, t1: 60 * Self.second)
+        let nonFactBins = OverviewRidgeProfile.bins(from: nonFactProj)
+        #expect(nonFactBins.allSatisfy { $0 == 0 })
+        #expect(OverviewRidgeProfile.build(left: 10, right: 200, bins: nonFactBins, maxHeight: maxH) == nil)
+        #expect(nonFactProj.densities[4].contains { $0 > 0 })
+        #expect(nonFactProj.unreadable.contains(true))
+        #expect(nonFactProj.control.contains(true))
+
+        // Rendered image of a non-fact-only lane keeps the upper ridge zone completely empty.
+        let store = RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
+            throw RavineError.failed(.engineUnreachable, message: "unused")
+        })
+        let feed = store.feed(9)
+        let entries: [RecordEntry] = [
+            .line(Self.line(1, at: 10, kind: "report", epistemic: "report")),
+            .line(Self.line(2, at: 30, kind: "control")),
+            .unreadable(UnreadableRecordLine(seq: 3, after: 2, ordinal: 0, raw: "{bad", reason: "bad", bytes: Data([0xFF]))),
+        ]
+        let log = RecordLog(entries: entries)
+        var update = RecordFeedRead(before: nil, base: nil, observedAt: 60 * Self.second)
+        update.append(entries)
+        update.finish(log: log, changed: true)
+        feed.settle(log: log, changed: true, update: update, nowNs: 60 * Self.second)
+
+        let lane = OverviewWorkbenchModel.Lane(
+            id: "c-9", computerId: 9, name: "report-only", state: .running, isGhost: false, ghostSubtitle: nil,
+            startNs: 0, endNs: 60 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
+            waitingLinkCount: 0, checkpoints: [], restoreArcs: [], grainVersion: 1, logVersion: 1
+        )
+        let model = OverviewWorkbenchModel(lanes: [lane], range: OverviewTimeRange(t0Ns: 0, t1Ns: 60 * Self.second))
+        let image = try #require(OverviewTimelineCanvasNSView.renderStaticImage(
+            model: model, store: store, width: 400, height: 48, scale: 2, palette: Palette(scheme: .dark)
+        ))
+        // Upper ridge area (y = 5..28pt -> 10..56px at 2x) must remain empty of fact-ridge ink.
+        let upperRidge = try #require(image.cropping(to: CGRect(x: 20, y: 10, width: 700, height: 46)))
+        #expect(Self.nonTransparentPixels(in: upperRidge) == 0)
+        // Below/on baseline (y = 34..42pt -> 68..84px at 2x) holds the dotted report / control / unreadable marks.
+        let belowBaseline = try #require(image.cropping(to: CGRect(x: 20, y: 70, width: 700, height: 16)))
+        #expect(Self.nonTransparentPixels(in: belowBaseline) > 0)
     }
 
     @Test func overviewForkCurveProducesMonotonicBranchingPathsAcrossLeadCases() throws {
