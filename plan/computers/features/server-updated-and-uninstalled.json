@@ -83,5 +83,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Eliminates update lockouts on servers with running agents, lets teammates on adjacent app releases share servers cleanly while failing closed on breaking protocol changes, and makes non-root uninstall a one-click action."
-  }
+  },
+  "verdict": "take"
 }
