@@ -1100,6 +1100,20 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, 
     try w.print(
         \\{[end]s}
         \\
+        \\stage='network'
+        \\i=0
+        \\while [ "$i" -lt 60 ]; do
+        \\  if getent ahosts releases.nixos.org >/dev/null 2>&1; then
+        \\    break
+        \\  fi
+        \\  i=$((i + 1))
+        \\  sleep 0.5
+        \\done
+        \\if ! getent ahosts releases.nixos.org >/dev/null 2>&1; then
+        \\  say "network did not become ready"
+        \\  exit 1
+        \\fi
+        \\
         \\stage='nix-install'
         \\find_nix() {{
         \\  for candidate in /nix/store/*-nix-{[v]s}/bin/nix; do

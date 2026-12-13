@@ -162,6 +162,7 @@ test "the build script installs Nix, builds pure, puts ~/.local/bin before the p
     const script = try nix.buildScriptAlloc(gpa, flake, nix.default_nix_version, &lock.content_hash);
     defer gpa.free(script);
 
+    try expectHolds(script, "stage='network'");
     try expectHolds(script, "--pure-eval");
     try expectHolds(script, "--no-write-lock-file");
     try expectHolds(script, "export PATH=\"$HOME/.local/bin:/nix/var/nix/profiles/ravine/bin:$PATH\"");

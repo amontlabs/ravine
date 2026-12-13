@@ -238,6 +238,61 @@ test "resolveInVm runs the stand-in resolve computer, reads resolved.json, and r
     try testing.expectEqual(@as(usize, 0), leftover.len);
 }
 
+test "resolveInVm reads guest resolve.log from ext4 when resolved.json is missing" {
+    var tmp = try fixtures.TmpDir.init();
+    defer tmp.deinit();
+
+    const base_img = try gpa.alloc(u8, 64 * image.block_size);
+    defer gpa.free(base_img);
+    try image.format(base_img, true);
+    try image.makeDir(base_img, 11, 25, image.root_ino, image.root_block, "var");
+    try image.makeDir(base_img, 12, 26, 11, 25, "lib");
+    try image.makeDir(base_img, 13, 27, 12, 26, "ravine");
+    try image.makeDir(base_img, 14, 28, 13, 27, "recipe");
+
+    var base_buf: sys.PathBuf = undefined;
+    const base_path = try sys.pathZ(&base_buf, "{s}/base.raw", .{tmp.path()});
+    try fixtures.writeFile(base_path, base_img);
+
+    const FailingResolve = struct {
+        saw_network_stage: bool = false,
+        saw_batch_eval: bool = false,
+
+        fn spawn(ctx: *anyopaque, launch: *const builder.BuildLaunch) builder.RunnerError!builder.BuildChild {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_network_stage = std.mem.indexOf(u8, launch.script, "stage='network'") != null;
+            self.saw_batch_eval = std.mem.indexOf(u8, launch.script, "eval_nixpkgs_batch") != null;
+            const img = fixtures.readFile(launch.disk_path) catch return error.RunnerFailed;
+            defer gpa.free(img);
+            image.makeFile(img, 15, 29, 28, "resolve.log", "ravine-resolve: failed at stage nix-install (exit 35)\n") catch return error.RunnerFailed;
+            fixtures.writeFile(launch.disk_path, img) catch return error.RunnerFailed;
+            return .{ .ctx = self, .poll_fn = poll, .kill_and_wait_fn = kill };
+        }
+        fn poll(_: *anyopaque) builder.ChildStatus {
+            return .exited_ok;
+        }
+        fn kill(_: *anyopaque) void {}
+    };
+
+    var failing: FailingResolve = .{};
+    const cfg: builder.Config = .{
+        .data_dir = tmp.path(),
+        .base_disk_path = base_path,
+        .base_id = "base-1",
+        .runner = .{ .ctx = &failing, .spawn_fn = FailingResolve.spawn },
+        .poll_ms = 1,
+    };
+
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var vm: resolve.VmResolver = .{ .cfg = &cfg };
+    var report: resolve.Report = .{};
+    try testing.expectError(error.ResolveFailed, vm.resolver().resolve(gpa, recipe, null, .add, .all, &report));
+    try testing.expect(failing.saw_network_stage);
+    try testing.expect(failing.saw_batch_eval);
+    try testing.expect(std.mem.indexOf(u8, report.logTail(), "failed at stage nix-install") != null);
+}
+
 test "registering and updating a recipe moves latest packages while old locks stay verifiable" {
     const recipe = try read(recipe_update_src);
     defer gpa.destroy(recipe);

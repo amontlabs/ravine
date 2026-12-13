@@ -737,6 +737,7 @@ pub fn writeResolveScript(
         \\
         \\dir={[dir]s}
         \\stage='start'
+        \\log="$dir/resolve.log"
         \\say() {{ printf 'ravine-resolve: %s\n' "$*"; }}
         \\finish() {{
         \\  status=$?
@@ -753,7 +754,22 @@ pub fn writeResolveScript(
         \\[ "$(id -u)" -eq 0 ] || {{ say "this runs as root"; exit 1; }}
         \\mkdir -p "$dir"
         \\cd "$dir"
-        \\rm -f "$dir/resolved.json"
+        \\rm -f "$dir/resolved.json" "$log"
+        \\exec >>"$log" 2>&1
+        \\
+        \\stage='network'
+        \\i=0
+        \\while [ "$i" -lt 60 ]; do
+        \\  if getent ahosts releases.nixos.org >/dev/null 2>&1; then
+        \\    break
+        \\  fi
+        \\  i=$((i + 1))
+        \\  sleep 0.5
+        \\done
+        \\if ! getent ahosts releases.nixos.org >/dev/null 2>&1; then
+        \\  say "network did not become ready"
+        \\  exit 1
+        \\fi
         \\
         \\stage='nix-install'
         \\find_nix() {{
@@ -862,22 +878,29 @@ pub fn writeResolveScript(
         \\    data = json.loads(p.stdout)
         \\    return data.get("status") in ("behind", "identical")
         \\
-        \\def eval_nixpkgs_pkg(rev, nar_hash, attr, nix_sys):
+        \\def eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys):
+        \\    if not attrs:
+        \\        return {}
         \\    ref = f"github:NixOS/nixpkgs/{rev}?narHash={nar_hash}"
         \\    expr = (
         \\        'let pkgs = import (builtins.getFlake ' + json.dumps(ref) + ') '
         \\        '{ system = ' + json.dumps(nix_sys) + '; config.allowUnfree = true; }; '
-        \\        'parts = builtins.filter builtins.isString (builtins.split "\\\\." ' + json.dumps(attr) + '); '
-        \\        'val = builtins.foldl\' (acc: k: if acc != null && builtins.isAttrs acc && builtins.hasAttr k acc then acc.${k} else null) pkgs parts; '
+        \\        'evalOne = attr: let '
+        \\        '  parts = builtins.filter builtins.isString (builtins.split "\\\\." attr); '
+        \\        '  val = builtins.foldl\' (acc: k: if acc != null && builtins.isAttrs acc && builtins.hasAttr k acc then acc.${k} else null) pkgs parts; '
         \\        'in if val == null then { found = false; } else '
-        \\        'let meta = val.meta or {}; lic = meta.license or {}; '
-        \\        'isUnfree = (meta.unfree or false) || (if builtins.isList lic then builtins.any (x: !(x.free or true)) lic else if builtins.isAttrs lic then !(lic.free or true) else false); '
-        \\        'in { found = true; version = val.version or (builtins.parseDrvName (val.name or "")).version; '
-        \\        'unfree = isUnfree; drv = val.drvPath; out = val.outPath; }'
+        \\        'let res = builtins.tryEval ( '
+        \\        '  let meta = val.meta or {}; lic = meta.license or {}; '
+        \\        '      isUnfree = (meta.unfree or false) || (if builtins.isList lic then builtins.any (x: !(x.free or true)) lic else if builtins.isAttrs lic then !(lic.free or true) else false); '
+        \\        '      drv = val.drvPath; out = val.outPath; '
+        \\        '      ver = val.version or (builtins.parseDrvName (val.name or "")).version; '
+        \\        '  in builtins.seq drv (builtins.seq out { found = true; version = ver; unfree = isUnfree; inherit drv out; }) '
+        \\        '); in if res.success then res.value else { found = false; }; '
+        \\        'in builtins.listToAttrs (map (a: { name = a; value = evalOne a; }) ' + json.dumps(attrs) + ')'
         \\    )
         \\    p = run([NIX, *NIX_FLAGS, "eval", "--impure", "--json", "--expr", expr], check=False)
         \\    if p.returncode != 0:
-        \\        return {"found": False, "err": p.stderr.strip()[-400:]}
+        \\        return {a: {"found": False, "err": p.stderr.strip()[-400:]} for a in attrs}
         \\    return json.loads(p.stdout)
         \\
         \\def is_cached(out_path):
@@ -1038,6 +1061,20 @@ pub fn writeResolveScript(
         \\            explicit_map[r] = (er, eh, ok_branch)
         \\            explicit_out.append({"rev": er, "nar_hash": eh, "on_branch": ok_branch})
         \\
+        \\# Batch-evaluate all nixpkgs packages per (commit, arch) so nixpkgs is imported at most twice per commit.
+        \\by_commit = {}
+        \\for pkg in req["packages"]:
+        \\    if pkg["origin"] == "nixpkgs":
+        \\        if pkg.get("rev"):
+        \\            rev, nar_hash, _ = explicit_map[pkg["rev"]]
+        \\        else:
+        \\            rev, nar_hash = head_rev, head_hash
+        \\        by_commit.setdefault((rev, nar_hash), []).append(pkg["name"])
+        \\eval_cache = {}
+        \\for (rev, nar_hash), attrs in by_commit.items():
+        \\    for arch, nix_sys in (("arm64", "aarch64-linux"), ("x86_64", "x86_64-linux")):
+        \\        eval_cache[(rev, arch)] = eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys)
+        \\
         \\pkg_out = []
         \\for pkg in req["packages"]:
         \\    origin = pkg["origin"]
@@ -1050,7 +1087,7 @@ pub fn writeResolveScript(
         \\        found_any = False
         \\        failed = None
         \\        for arch, nix_sys in (("arm64", "aarch64-linux"), ("x86_64", "x86_64-linux")):
-        \\            info = eval_nixpkgs_pkg(rev, nar_hash, pkg["name"], nix_sys)
+        \\            info = eval_cache.get((rev, arch), {}).get(pkg["name"], {"found": False})
         \\            if not info.get("found"):
         \\                continue
         \\            found_any = True
@@ -1238,14 +1275,30 @@ pub fn resolveInVm(
     const raw_json = readExt4RegularFile(gpa, disk_path, guest_output_path, output_max) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {
-            readLogTail(s, log_path, report);
-            report.setDetail("resolve computer left no valid resolved.json on its disk");
+            readGuestLogTail(gpa, s, disk_path, log_path, report);
+            report.setDetailFmt("resolve computer left no valid resolved.json on its disk ({s})", .{@errorName(err)});
             return error.ResolveFailed;
         },
     };
     defer gpa.free(raw_json);
 
     return parseAndMerge(gpa, recipe, previous, mode, scope, raw_json, report);
+}
+
+fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const u8, host_log_path: [:0]const u8, report: *Report) void {
+    if (readExt4RegularFile(gpa, disk_path, nix.guest_dir ++ "/resolve.log", 256 * 1024)) |bytes| {
+        defer gpa.free(bytes);
+        if (bytes.len != 0) {
+            const from = if (bytes.len > builder.log_tail_max) bytes.len - builder.log_tail_max else 0;
+            const slice = bytes[from..];
+            @memcpy(report.log_tail_buf[0..slice.len], slice);
+            report.log_tail_len = slice.len;
+            return;
+        }
+    } else |err| switch (err) {
+        error.OutOfMemory, error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {},
+    }
+    readLogTail(s, host_log_path, report);
 }
 
 const store = @import("store.zig");
