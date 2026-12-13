@@ -54,11 +54,12 @@ create callers, and unique per-computer identity assignment are modeled in
 `research/2026-12-10-multi-host-and-recipes-tla/` (`RecipeBuildCache.tla`: 6,502 generated / 1,854
 distinct states, graph depth 27, 26/26 actions covered, 3 planted faults caught, TLC exit 0).
 
-## Model A update (December 2026)
+## Unified `[packages]` and lock update (December 2026)
 
-An agent's part, 12 December 2026, from `research/2026-12-11-recipes-model-a-and-tools-plan.md`.
-Updated `what`, `needs` (`nix-under-recipes-v2`, `recipe-format-v2`, `tools-fetched-by-recipe`,
-`recipe-lock-moves-on-update`, `computer-keeps-its-lock`), and `scenarios` (adding tool checksum
-verification and lock update semantics, and replacing the coding-agent preflight scenario with
-`recipe-preflight-refuses-unknown-capability-or-unfree-package`). Removed the prior `verdict` so
-polarzero can rule on the revised entry.
+An agent's part, 13 December 2026, following adversarial review and discussion with polarzero.
+Replaced the rejected `[packages]` / `[tools]` split with one flat `[packages]` table (nixpkgs by
+default with approved unfree packages, plus 1-line `github:` and `https://` direct escape hatches),
+per-package nixpkgs commit retention on update, approval once at `add`/`update`, and background
+self-updaters kept off. Updated `what`, `needs` (`nix-under-recipes-v2`, `recipe-format-v2`,
+`packages-from-outside-nixpkgs`, `recipe-lock-moves-on-update`, `computer-keeps-its-lock`), and
+`scenarios`. Removed the prior `verdict` so polarzero can rule on the revised entry.

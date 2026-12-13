@@ -2,21 +2,43 @@
 
 ## The choice
 
-An agent's part, 12 December 2026. You want Zig 0.17. Today you write `zig_0_17 = "latest"` because
-`engine/src/recipes/catalog.zig` only maps six package families (`node`, `python`, `postgres`,
-`go`, `ruby` and `java`): `node = "22"` works, while `zig = "0.17"` does not.
+An agent's part, 13 December 2026. Your recipe wants `zig_0_17`, `nodejs_26`, `lychee` pinned at
+`0.24.2`, `claude-code`, `antigravity-cli`, and a newer release of `codex` straight from GitHub.
+With a single flat `[packages]` table, every line sits in one place:
+
+```toml
+[packages]
+zig_0_17 = "latest"
+nodejs_26 = "latest"
+lychee = "0.24.2"
+claude-code = "latest"
+antigravity-cli = "latest"
+codex = "github:openai/codex"
+```
 
 The options:
 
-- The nixpkgs attribute as the key (recommended). One rule for every package, and what you write is
-  what you can look up. It costs the six friendly names: `node = "22"` becomes
-  `nodejs_22 = "latest"`.
-- A table of friendly names in the engine, as today. It costs a Ravine release for each package
-  added to it, and two naming rules to learn.
+- **One flat `[packages]` table with nixpkgs default, 1-line `github:` / `https://` escape hatches, and approval once at `add` or `update` (recommended).**
+  One concept (`package`, retiring `tool` from recipes because `tool` already means agent/extension
+  tools in `words.json`). No nested `[packages.foo]` headers for common cases, no friendly-name
+  table in Zig to maintain (`nodejs_22 = "latest"` instead of `node = "22"`), and no `unfree = true`
+  clutter in TOML since the preflight plan flags every unfree licence and vendor download host
+  before locking. Creating computers from an approved recipe needs no repeat confirmation. It costs
+  dropping the six built-in friendly package aliases and checking the plan on `add` to see which
+  packages are unfree.
+- **Two sections (`[packages]` and `[tools]`), banning unfree from nixpkgs.** Keeps nixpkgs strictly
+  free. It costs forcing proprietary programs that already exist in nixpkgs (`claude-code`,
+  `antigravity-cli`) into multi-line vendor URL blocks, splitting coding agents across two sections
+  by licence, and colliding with `tool` in `words.json`.
+- **Requiring `unfree = true` in `recipe.toml` in addition to plan approval.** Makes unfree visible
+  in git diffs of the recipe itself. It costs forcing authors and models to guess nixpkgs licence
+  tags before running `add`, when the plan and lock already record and require approval for them.
 
-Recommended: the nixpkgs attribute as the key.
+Recommended: one flat `[packages]` table, clean nixpkgs attribute keys, `github:`/`https://`
+inline escape hatches, and single approval at `add` or `update`.
 
 ## Notes
 
-An agent's part, 12 December 2026, from `research/2026-12-11-recipes-model-a-and-tools-plan.md`.
-Replaces `recipe-format`.
+polarzero, 13 December 2026: rejected splitting `[packages]` and `[tools]`, rejected nested
+`[packages.codex]` blocks in favor of flat 1-line `github:owner/repo` / `https://...` entries, and
+approved single confirmation at `add`/`update` without repeating it on computer creation.
