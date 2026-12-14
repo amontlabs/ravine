@@ -35,4 +35,7 @@ Verified live on an Apple Silicon Mac (14 December 2026):
   completed in 36s, moved only `codex` to `0.177.4`, kept `lychee 0.24.2` and nixpkgs commit
   `5845f98838c9` untouched, left running computer `u1` on `codex-cli 0.177.3`, and built new
   computer `u2` with `codex-cli 0.177.4`.
-- **Unverified / pending:** live `--host devbox` update flow.
+- **Verified live on `devbox` (`x86_64` Linux KVM, 14 December 2026):**
+  `ravine recipe update update-demo codex --yes` completed in 114s, produced the exact same
+  updated `content_hash` (`ca65381b...`) as on Mac, left `lychee 0.24.2` and nixpkgs commit
+  `5845f98838c9` untouched, kept `u1` on `codex-cli 0.177.3`, and built `u2` with `0.177.4`.

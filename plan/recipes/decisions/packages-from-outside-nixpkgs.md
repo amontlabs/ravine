@@ -57,4 +57,7 @@ Verified live on an Apple Silicon Mac (Ubuntu 26.04 `arm64`, 14 December 2026):
   a direct URL lock's hosts caused the build to fail at fetch with no disk kept; and a mismatched
   `sha256` on a valid canonical lock caused the build to fail at `fetchurl` with no disk kept and
   `lock.json` byte-for-byte unchanged.
-- **Unverified / pending:** live `x86_64` build and execution on `--host devbox`.
+- **Verified live on `devbox` (Ubuntu 26.04 `x86_64` KVM, 14 December 2026):** all 7 `x86_64`
+  binaries ran cleanly from `/nix/var/nix/profiles/ravine/bin` (`zig 0.17.1`, `node v26.14.0`,
+  `lychee 0.24.2`, `omp/19.5.0`, `claude 2.1.337 (Claude Code)` with `DISABLE_AUTOUPDATER='1'`,
+  `agy 1.5.29`, `codex-cli 0.177.4`).

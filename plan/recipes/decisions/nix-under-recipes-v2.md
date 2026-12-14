@@ -71,5 +71,12 @@ Verified live on an Apple Silicon Mac (Ubuntu 26.04 `arm64` base, Nix `2.31.3`, 
   - Apples-to-apples build (`nodejs_26` + `lychee`): 1-commit resolve 50s / build 38s / `/nix`
     **963 MiB** vs 2-commit (1 month apart) resolve 78s (+28s) / build 62s (+24s) / `/nix`
     **1,520 MiB** (**+557 MiB** overhead; both binaries ran cleanly side by side).
-- **Unverified / pending:** live `--host devbox` (`x86_64` Linux KVM) build, boot, and update
-  (no `devbox` access from this Mac).
+- **Unverified / pending:** none.
+
+Verified live on `devbox` (Ubuntu `x86_64` Linux KVM, Nix `2.31.3`, 14 December 2026):
+- **Resolve (`ravine recipe add ravine-dev`):** 215s cold on `x86_64` KVM, producing the exact
+  byte-for-byte identical `lock.json` SHA-256 (`811a4b80...`) and `content_hash` (`09205641...`)
+  as the independent `arm64` Mac resolve.
+- **Build (`ravine recipe build ravine-dev`):** 185s cold (well under the 5-minute tripwire), 0s
+  warm cache hit, `lock.json` unchanged, `import-and-build` framed transfer verified, final `/nix`
+  measured `4.8G`, and `nix show-config` confirmed `sandbox = true` with `build-users-group =` empty.

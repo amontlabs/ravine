@@ -45,3 +45,10 @@ Verified live on an Apple Silicon Mac (Ubuntu 26.04 `arm64`, 14 December 2026):
   in login shells, non-login SSH commands, and `ravine-run`.
 - After updating `update-demo` (`codex` `0.177.3 -> 0.177.4`), existing computer `u1` still ran
   `codex-cli 0.177.3` while new computer `u2` ran `codex-cli 0.177.4`.
+
+Verified live on `devbox` (Ubuntu 26.04 `x86_64` KVM, 14 December 2026):
+- `PATH` began with `/home/ravine/.local/bin:/nix/var/nix/profiles/ravine/bin:` in login shells,
+  non-login `ssh dev-x64 '<cmd>'`, and `ravine-run`, and `~/.local/bin/claude` overrode `claude`
+  across all three.
+- After single-package `update-demo` update (`codex` `0.177.3 -> 0.177.4`), existing `x86_64`
+  computer `u1` stayed on `codex-cli 0.177.3` while new `x86_64` computer `u2` ran `0.177.4`.
