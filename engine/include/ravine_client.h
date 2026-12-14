@@ -318,7 +318,14 @@ RavineStatus ravine_client_open_ssh(RavineStr ssh_target, RavineStr remote_data_
 /* Like ravine_client_open_ssh, with an optional absolute path to the `ravine` binary on the host
  * ({ NULL, 0 } runs bare `ravine` on PATH). */
 RavineStatus ravine_client_open_ssh_at(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr remote_ravine_path, RavineClient *out);
+/* Returns the protocol version negotiated on a live handle, or 0 if the handle is invalid, closed,
+ * or the library is not initialized. */
+uint16_t ravine_client_protocol_version(RavineClient client);
 RavineStatus ravine_client_close(RavineClient client);
+
+/* version info. Needs no engine, no handle and no ravine_client_init. On RAVINE_OK, out_json holds
+ * {"v":9,"version":"<version>","protocol":9,"min_protocol":8,"versions":[8,9]}. */
+RavineStatus ravine_version_info(RavineBuf *out_json);
 
 /* engine */
 RavineStatus ravine_engine_status(RavineClient client, RavineBuf *out_json);
@@ -552,21 +559,33 @@ RavineStatus ravine_extensions_enable(RavineClient client, uint64_t computer, Ra
 RavineStatus ravine_extensions_disable(RavineClient client, uint64_t computer, RavineStr id, RavineAccepted *out);
 RavineStatus ravine_extensions_remove(RavineClient client, RavineStr id, RavineAccepted *out);
 
-/* ssh include state. Reads the user's SSH config file on this machine (or $HOME/.ssh/config when
- * user_ssh_config is empty) with no engine, no handle and no ravine_client_init. Checks where
- * Include "<data_dir>/ssh/config" and Include "<data_dir>/ssh/remote.conf" stand. On RAVINE_OK,
- * out_json holds {"v":9,"local":"first"|"misplaced"|"absent","remote":"first"|"misplaced"|"absent",
- * "error":null|"<reason>","local_config_path":"...","remote_config_path":"..."}. A safety or read
- * refusal (such as not_regular on a symlink, not_yours, writable_by_others, too_large) is reported
- * inside out_json under "error" with both states "absent". */
+/* ssh include state & management. Reads or updates the user's SSH config file on this machine
+ * (or $HOME/.ssh/config when user_ssh_config is empty) with no engine, no handle and no
+ * ravine_client_init. On RAVINE_OK, out_json holds
+ * {"v":9,"state":"first"|"misplaced"|"absent","is_symlink":bool,"include_line":"...",
+ * "ravine_conf_path":"...","local":"first"|"misplaced"|"absent","remote":"first"|"misplaced"|"absent",
+ * "error":null|"<reason>","local_config_path":"...","remote_config_path":"..."}.
+ * install/uninstall also include "changed":bool. When user_ssh_config is a symlink, install and
+ * uninstall leave it untouched and return RAVINE_OK with "changed":false,"is_symlink":true,"error":"symlink". */
 RavineStatus ravine_ssh_include_state(RavineStr data_dir, RavineStr user_ssh_config, RavineBuf *out_json);
+RavineStatus ravine_ssh_include_install(RavineStr data_dir, RavineStr user_ssh_config, RavineBuf *out_json);
+RavineStatus ravine_ssh_include_uninstall(RavineStr data_dir, RavineStr user_ssh_config, RavineBuf *out_json);
+
+/* cli link. Inspects, installs, or removes the `ravine` symlink into a user-writable directory on
+ * PATH (preferring /opt/homebrew/bin, /usr/local/bin, or ~/.local/bin) pointing to app_ravine_path.
+ * Needs no engine, no handle and no ravine_client_init. When path_env or home_dir is { NULL, 0 },
+ * reads PATH / HOME from the process environment. On RAVINE_OK, out_json holds
+ * {"v":9,"status":"absent"|"linked"|"file_in_way","link_path":"...","target_path":null|"...","dir_on_path":bool}. */
+RavineStatus ravine_cli_link_state(RavineStr app_ravine_path, RavineStr path_env, RavineStr home_dir, bool include_macos_standard_dirs, RavineBuf *out_json);
+RavineStatus ravine_cli_link_install(RavineStr app_ravine_path, RavineStr path_env, RavineStr home_dir, bool include_macos_standard_dirs, RavineBuf *out_json);
+RavineStatus ravine_cli_link_remove(RavineStr app_ravine_path, RavineStr path_env, RavineStr home_dir, bool include_macos_standard_dirs, RavineBuf *out_json);
 
 /* host ssh sync & cleanup & platform probe. Need no engine, no handle and no ravine_client_init.
  * ravine_host_sync_ssh shares the exact implementation of `ravine host sync-ssh <host>`: it ensures
  * this machine's SSH identity, sends its public key to the host, reads `ssh-entries`, stores pinned
  * host keys and rewrites `{data_dir}/ssh/remote.conf` using `ravine_path` for ProxyCommand.
  * user_ssh_config may be empty to check $HOME/.ssh/config. On RAVINE_OK, out_json holds
- * {"v":9,"ok":bool,"computers":N,"pinned":N,"entries":N,"error":null|"<tag>","message":null|"..."}.
+ * {"v":9,"ok":bool,"computers":N,"pinned":N,"entries":N,"error":null|"<tag>","message":null|"...","cert_signed":bool}.
  * AliasCollision and UserConfigUnsafe are reported with ok=false and never swallowed. */
 RavineStatus ravine_host_sync_ssh(RavineStr data_dir, RavineStr host_name, RavineStr ravine_path, RavineStr user_ssh_config, RavineBuf *out_json);
 /* Removes kept SSH entries for host_name and rewrites `{data_dir}/ssh/remote.conf` for the remaining
@@ -576,6 +595,15 @@ RavineStatus ravine_host_drop_ssh(RavineStr data_dir, RavineStr host_name, Ravin
 /* Runs `uname -sm` on ssh_target over ssh (using ssh_path if non-empty, else /usr/bin/ssh) and
  * returns {"v":9,"ok":bool,"os":null|"<os>","arch":null|"<arch>"}. */
 RavineStatus ravine_host_platform(RavineStr ssh_target, RavineStr ssh_path, RavineBuf *out_json);
+
+/* server setup. Probes, installs/updates, or uninstalls Ravine on a remote Linux server over SSH.
+ * Needs no engine, no handle and no ravine_client_init. Empty optional strings ({ NULL, 0 }) use
+ * built-in defaults (build version, default data dir, /usr/bin/ssh). */
+typedef void (*RavineProgressCb)(void *ctx, const char *phase, uint64_t bytes_sent, uint64_t bytes_total);
+RavineStatus ravine_server_check(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr local_version, RavineStr ssh_path, RavineBuf *out_json);
+RavineStatus ravine_server_install(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr version, RavineStr bundle_dir,
+                                   RavineStr ssh_path, RavineProgressCb progress_cb, void *progress_ctx, RavineBuf *out_json);
+RavineStatus ravine_server_uninstall(RavineStr ssh_target, RavineStr remote_data_dir, RavineStr ssh_path, RavineBuf *out_json);
 
 #ifdef __cplusplus
 }

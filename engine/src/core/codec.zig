@@ -21,6 +21,9 @@ const api = @import("../protocol/api.zig");
 const ids = @import("ids.zig");
 const limits = @import("limits.zig");
 const state_mod = @import("state.zig");
+const effects = @import("effects.zig");
+const events = @import("events.zig");
+const projection = @import("projection.zig");
 const input = @import("input.zig");
 const core = @import("core.zig");
 const checked = @import("checked.zig");
@@ -43,7 +46,7 @@ const State = state_mod.State;
 /// unlisted hosts. Version 7: a computer carries the hosts whose traffic is read. Version 6 had
 /// none.
 pub const state_format_version: u16 = 12;
-pub const state_formats_read = [_]u16{12};
+pub const state_formats_read = [_]u16{ 11, 12 };
 /// The format of a slot of the log this build writes, and the ones it reads.
 /// Version 7: calls that open a forward or a preview and pre-grant or revoke ports, and the
 /// observation of a computer's listeners. Version 6: calls that grant and revoke a service, rules
@@ -56,7 +59,7 @@ pub const state_formats_read = [_]u16{12};
 /// names the generation of the helper that saw it, a driver may say it gave up, and a computer's
 /// exit is an observation. Version 1 had none of them.
 pub const slot_format_version: u16 = 7;
-pub const slot_formats_read = [_]u16{7};
+pub const slot_formats_read = [_]u16{ 6, 7 };
 
 // ---------------------------------------------------------------------------------------------
 // The saved state
@@ -72,6 +75,8 @@ pub const Saved = struct {
     save: u64,
     last_input: u64,
     last_event: u64,
+    /// The state format version read from the header.
+    format_version: u16 = state_format_version,
 };
 
 pub const StateError = error{ StateDamaged, VersionUnsupported };
@@ -118,6 +123,297 @@ pub fn resealState(bytes: []u8) void {
     bytes[s_checksum..][0..32].* = sum;
 }
 
+/// Encodes `state` in saved state format 11 (prior to listeners and port pre-grants), for
+/// migration tests and round-trip checks.
+pub fn encodeStateV11(state: *const State, save: u64, buf: []u8) api.EncodeError![]u8 {
+    if (buf.len < state_header_size) return error.NoSpace;
+    var w: api.BufferWriter = .{ .buf = buf[state_header_size..] };
+    try encodeStateBodyV11(&w, state);
+    const body = w.written();
+    const header = buf[0..state_header_size];
+    @memset(header, 0);
+    header[0..8].* = state_magic;
+    std.mem.writeInt(u16, header[s_format..][0..2], 11, .little);
+    std.mem.writeInt(u128, header[s_history..][0..16], ids.raw(state.history), .little);
+    std.mem.writeInt(u64, header[s_save..][0..8], save, .little);
+    std.mem.writeInt(u64, header[s_last_input..][0..8], state.last_input, .little);
+    std.mem.writeInt(u64, header[s_last_event..][0..8], state.ring.last, .little);
+    std.mem.writeInt(u64, header[s_body_size..][0..8], body.len, .little);
+    const sum = stateChecksum(header, body);
+    header[s_checksum..][0..32].* = sum;
+    return buf[0 .. state_header_size + body.len];
+}
+
+fn encodeStateBodyV11(w: *api.BufferWriter, state: *const State) api.EncodeError!void {
+    try api.encode(w, ids.HistoryId, &state.history);
+    try api.encode(w, u64, &state.last_input);
+    try api.encode(w, u64, &state.awake_ns);
+    try api.encode(w, state_mod.Counters, &state.next);
+    try api.encode(w, u32, &state.next_ask_line);
+    try api.encode(w, api.List(state_mod.Session, limits.sessions), &state.sessions);
+    try api.encode(w, api.List(api.ComputerRow, limits.computers), &state.computers);
+    try api.encode(w, api.List(api.SecretRow, limits.secrets), &state.secrets);
+    try api.encode(w, api.List(api.AttachmentRow, limits.secret_attachments), &state.attachments);
+    try api.encode(w, api.List(api.LinkRow, limits.links), &state.links);
+    try api.encode(w, u16, &state.ports.len);
+    for (state.ports.constSlice()) |*p| try api.encodePortRowV8(w, p);
+    try api.encode(w, u16, &state.operations.len);
+    for (state.operations.constSlice()) |*op| try encodeOperationV11(w, op);
+    try api.encode(w, api.List(ids.CheckpointId, limits.failed_checkpoints), &state.failed_checkpoints);
+    try api.encode(w, api.List(state_mod.SecretDigest, limits.secrets), &state.secret_digests);
+    try api.encode(w, api.List(state_mod.ComputerMark, limits.computers), &state.computer_marks);
+    try api.encode(w, api.List(state_mod.Holder, limits.holders), &state.holders);
+    try api.encode(w, api.List(api.RuleRow, limits.rules), &state.rules);
+    try api.encode(w, api.List(api.AskLineRow, limits.ask_lines), &state.ask_lines);
+    try api.encode(w, api.List(state_mod.AskTime, limits.ask_lines), &state.ask_times);
+    try api.encode(w, u64, &state.ask_gather_ns);
+    try api.encode(w, api.List(api.ExtensionRow, limits.extension_installs), &state.extensions);
+    try api.encode(w, api.List(state_mod.ExtensionStaging, 1), &state.extension_staging);
+    try encodeRingV11(w, &state.ring);
+}
+
+fn encodeOpenPortV11(w: *api.BufferWriter, port: *const effects.OpenPort) api.EncodeError!void {
+    try api.encode(w, ids.PortId, &port.port);
+    try api.encode(w, ids.ComputerId, &port.computer);
+    try api.encode(w, u16, &port.guest_port);
+    try api.encode(w, u16, &port.host_port);
+    try api.encode(w, api.PortKind, &port.kind);
+}
+
+fn encodeOperationV11(w: *api.BufferWriter, op: *const state_mod.Operation) api.EncodeError!void {
+    try api.encode(w, ids.OperationId, &op.id);
+    try api.encode(w, ids.EffectId, &op.effect);
+    const Tag = std.meta.Tag(state_mod.Work);
+    const tag = api.tagOf(state_mod.Work, &op.work);
+    const kind: enum { bind_callback, open_port, close_port, common } = switch (tag) {
+        .bind_callback => .bind_callback,
+        .open_port => .open_port,
+        .close_port => .close_port,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .read_host, .unread_host, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => .common,
+    };
+    switch (kind) {
+        .bind_callback => {
+            const raw_tag: u8 = @backingInt(Tag.bind_callback);
+            try api.encode(w, u8, &raw_tag);
+            const b = api.constCaseOf(state_mod.Work, "bind_callback", &op.work);
+            try api.encode(w, effects.OpenLink, &b.link);
+            try encodeOpenPortV11(w, &b.port);
+            try api.encode(w, u64, &b.requested_awake_ns);
+            try api.encode(w, bool, &b.port_finished);
+            try api.encode(w, u32, &b.helper_gen);
+            try api.encode(w, effects.Retry, &b.retry);
+            try api.encode(w, bool, &b.maybe_bound);
+        },
+        .open_port => {
+            const raw_tag: u8 = @backingInt(Tag.open_port);
+            try api.encode(w, u8, &raw_tag);
+            const p = api.constCaseOf(state_mod.Work, "open_port", &op.work);
+            try encodeOpenPortV11(w, &p.port);
+            try api.encode(w, bool, &p.port_finished);
+            try api.encode(w, u32, &p.helper_gen);
+        },
+        .close_port => {
+            const raw_tag: u8 = @backingInt(Tag.close_port);
+            try api.encode(w, u8, &raw_tag);
+            const cp = api.constCaseOf(state_mod.Work, "close_port", &op.work);
+            try api.encode(w, ids.PortId, &cp.port);
+            try api.encode(w, ids.ComputerId, &cp.computer);
+            try api.encode(w, bool, &cp.port_finished);
+            try api.encode(w, u32, &cp.helper_gen);
+            try api.encode(w, effects.Retry, &cp.retry);
+        },
+        .common => try api.encode(w, state_mod.Work, &op.work),
+    }
+}
+
+fn encodeRingV11(w: *api.BufferWriter, ring: *const events.Ring) api.EncodeError!void {
+    try api.encode(w, u64, &ring.last);
+    const count: u16 = if (ring.last == 0) 0 else checked.narrow(u16, ring.last - ring.oldest() + 1) catch |err| switch (err) {
+        error.Overflow => return error.NoSpace,
+    };
+    try api.encode(w, u16, &count);
+    var seq = ring.oldest();
+    while (seq <= ring.last) : (seq += 1) {
+        try api.encodeEventRecordV8(w, &ring.slots[checked.ringSlot(seq, events.capacity)]);
+    }
+}
+
+fn decodeOpenPortV11(r: *api.Reader, out: *effects.OpenPort) api.DecodeError!void {
+    try api.decodeInto(ids.PortId, r, &out.port);
+    try api.decodeInto(ids.ComputerId, r, &out.computer);
+    try api.decodeInto(u16, r, &out.guest_port);
+    try api.decodeInto(u16, r, &out.host_port);
+    try api.decodeInto(api.PortKind, r, &out.kind);
+    if (!api.portKindIsV8(out.kind)) return error.InvalidTag;
+    out.helper_gen = 0;
+}
+
+fn decodeOperationV11(r: *api.Reader, out: *state_mod.Operation) api.DecodeError!void {
+    try api.decodeInto(ids.OperationId, r, &out.id);
+    try api.decodeInto(ids.EffectId, r, &out.effect);
+    const Tag = std.meta.Tag(state_mod.Work);
+    const tag = std.enums.fromInt(Tag, try r.int(u8)) orelse return error.InvalidTag;
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(&out.work));
+    const kind: enum { bind_callback, open_port, close_port, common } = switch (tag) {
+        .bind_callback => .bind_callback,
+        .open_port => .open_port,
+        .close_port => .close_port,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .read_host, .unread_host, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => .common,
+    };
+    switch (kind) {
+        .bind_callback => {
+            out.work = .{ .bind_callback = undefined };
+            const b = api.caseOf(state_mod.Work, "bind_callback", &out.work);
+            try api.decodeInto(effects.OpenLink, r, &b.link);
+            try decodeOpenPortV11(r, &b.port);
+            try api.decodeInto(u64, r, &b.requested_awake_ns);
+            try api.decodeInto(bool, r, &b.port_finished);
+            try api.decodeInto(u32, r, &b.helper_gen);
+            try api.decodeInto(effects.Retry, r, &b.retry);
+            try api.decodeInto(bool, r, &b.maybe_bound);
+            b.port.helper_gen = b.helper_gen;
+        },
+        .open_port => {
+            out.work = .{ .open_port = undefined };
+            const p = api.caseOf(state_mod.Work, "open_port", &out.work);
+            try decodeOpenPortV11(r, &p.port);
+            try api.decodeInto(bool, r, &p.port_finished);
+            try api.decodeInto(u32, r, &p.helper_gen);
+            p.port.helper_gen = p.helper_gen;
+        },
+        .close_port => {
+            out.work = .{ .close_port = undefined };
+            const cp = api.caseOf(state_mod.Work, "close_port", &out.work);
+            try api.decodeInto(ids.PortId, r, &cp.port);
+            try api.decodeInto(ids.ComputerId, r, &cp.computer);
+            try api.decodeInto(bool, r, &cp.port_finished);
+            try api.decodeInto(u32, r, &cp.helper_gen);
+            cp.must = false;
+            try api.decodeInto(effects.Retry, r, &cp.retry);
+        },
+        .common => {
+            const u = @typeInfo(state_mod.Work).@"union";
+            inline for (u.field_names, u.field_types) |name, F| {
+                if (tag == @field(Tag, name)) {
+                    out.work = @unionInit(state_mod.Work, name, undefined);
+                    try api.decodeInto(F, r, api.caseOf(state_mod.Work, name, &out.work));
+                }
+            }
+        },
+    }
+}
+
+fn decodeRingV11(r: *api.Reader, out: *events.Ring) api.DecodeError!void {
+    out.last = try r.int(u64);
+    if (out.last > events.seq_max) return error.InvalidTag;
+    const count = try r.int(u16);
+    const expected: u64 = if (out.last == 0) 0 else out.last - out.oldest() + 1;
+    if (count != expected) return error.InvalidTag;
+    var seq = out.oldest();
+    while (seq <= out.last) : (seq += 1) {
+        const slot = &out.slots[checked.ringSlot(seq, events.capacity)];
+        try api.decodeEventRecordV8(r, slot);
+        if (ids.raw(slot.seq) != seq) return error.InvalidTag;
+    }
+    if (out.last > 0 and !out.slots[checked.ringSlot(out.last, events.capacity)].ends_input) return error.InvalidTag;
+}
+
+fn decodeStateBodyV11(body: []const u8, out: *State) api.DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: api.Reader = .{ .bytes = body };
+    try api.decodeInto(ids.HistoryId, &r, &out.history);
+    try api.decodeInto(u64, &r, &out.last_input);
+    try api.decodeInto(u64, &r, &out.awake_ns);
+    try api.decodeInto(state_mod.Counters, &r, &out.next);
+    try api.decodeInto(u32, &r, &out.next_ask_line);
+    const sess_len = try r.int(u16);
+    if (sess_len > limits.sessions) return error.TooLong;
+    out.sessions.len = sess_len;
+    for (out.sessions.items[0..sess_len]) |*s| {
+        try api.decodeInto(state_mod.Session, &r, s);
+        if (s.last) |*last| {
+            if (!api.replyIsV8(&last.reply)) return error.InvalidTag;
+        }
+    }
+    try api.decodeInto(api.List(api.ComputerRow, limits.computers), &r, &out.computers);
+    try api.decodeInto(api.List(api.SecretRow, limits.secrets), &r, &out.secrets);
+    try api.decodeInto(api.List(api.AttachmentRow, limits.secret_attachments), &r, &out.attachments);
+    try api.decodeInto(api.List(api.LinkRow, limits.links), &r, &out.links);
+    const ports_len = try r.int(u16);
+    if (ports_len > limits.ports) return error.TooLong;
+    out.ports.len = ports_len;
+    for (out.ports.items[0..ports_len]) |*p| try api.decodePortRowV8(&r, p);
+    const ops_len = try r.int(u16);
+    if (ops_len > limits.operations) return error.TooLong;
+    out.operations.len = ops_len;
+    for (out.operations.items[0..ops_len]) |*op| try decodeOperationV11(&r, op);
+    try api.decodeInto(api.List(ids.CheckpointId, limits.failed_checkpoints), &r, &out.failed_checkpoints);
+    try api.decodeInto(api.List(state_mod.SecretDigest, limits.secrets), &r, &out.secret_digests);
+    try api.decodeInto(api.List(state_mod.ComputerMark, limits.computers), &r, &out.computer_marks);
+    try api.decodeInto(api.List(state_mod.Holder, limits.holders), &r, &out.holders);
+    try api.decodeInto(api.List(api.RuleRow, limits.rules), &r, &out.rules);
+    try api.decodeInto(api.List(api.AskLineRow, limits.ask_lines), &r, &out.ask_lines);
+    try api.decodeInto(api.List(state_mod.AskTime, limits.ask_lines), &r, &out.ask_times);
+    try api.decodeInto(u64, &r, &out.ask_gather_ns);
+    try api.decodeInto(api.List(api.ExtensionRow, limits.extension_installs), &r, &out.extensions);
+    try api.decodeInto(api.List(state_mod.ExtensionStaging, 1), &r, &out.extension_staging);
+    // Version 12 fields absent in version 11 start empty.
+    out.listeners.len = 0;
+    out.port_grants.len = 0;
+    out.realise_due = false;
+    out.host_port_from = 0;
+    try decodeRingV11(&r, &out.ring);
+    try r.finish();
+}
+
+/// Encodes `proj` in protocol v8 `Projection` layout (v8 `PortRow`, skipping `.preview` ports,
+/// omitting `listeners` and `port_grants`).
+pub fn encodeProjectionV8(proj: *const projection.Projection, buf: []u8) api.EncodeError![]u8 {
+    var w: api.BufferWriter = .{ .buf = buf };
+    try api.encode(&w, ids.HistoryId, &proj.history);
+    try api.encode(&w, ids.EventSeq, &proj.seq);
+    try api.encode(&w, api.List(api.ComputerRow, limits.computers), &proj.computers);
+    try api.encode(&w, api.List(api.SecretRow, limits.secrets), &proj.secrets);
+    try api.encode(&w, api.List(api.AttachmentRow, limits.secret_attachments), &proj.attachments);
+    try api.encode(&w, api.List(api.LinkRow, limits.links), &proj.links);
+    var port_count: u16 = 0;
+    for (proj.ports.constSlice()) |*p| {
+        if (api.portKindIsV8(p.kind)) port_count += 1;
+    }
+    try api.encode(&w, u16, &port_count);
+    for (proj.ports.constSlice()) |*p| {
+        if (api.portKindIsV8(p.kind)) try api.encodePortRowV8(&w, p);
+    }
+    try api.encode(&w, api.List(api.OperationRow, limits.operations), &proj.operations);
+    try api.encode(&w, api.List(api.RuleRow, limits.rules), &proj.rules);
+    try api.encode(&w, api.List(api.AskLineRow, limits.ask_lines), &proj.ask_lines);
+    try api.encode(&w, api.List(api.ExtensionRow, limits.extension_installs), &proj.extensions);
+    return w.written();
+}
+
+/// Decodes a protocol v8 `Projection`, leaving `listeners` and `port_grants` empty.
+pub fn decodeProjectionV8(bytes: []const u8, out: *projection.Projection) api.DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: api.Reader = .{ .bytes = bytes };
+    try api.decodeInto(ids.HistoryId, &r, &out.history);
+    try api.decodeInto(ids.EventSeq, &r, &out.seq);
+    try api.decodeInto(api.List(api.ComputerRow, limits.computers), &r, &out.computers);
+    try api.decodeInto(api.List(api.SecretRow, limits.secrets), &r, &out.secrets);
+    try api.decodeInto(api.List(api.AttachmentRow, limits.secret_attachments), &r, &out.attachments);
+    try api.decodeInto(api.List(api.LinkRow, limits.links), &r, &out.links);
+    const port_count = try r.int(u16);
+    if (port_count > limits.ports) return error.TooLong;
+    out.ports.len = port_count;
+    for (out.ports.items[0..port_count]) |*p| try api.decodePortRowV8(&r, p);
+    try api.decodeInto(api.List(api.OperationRow, limits.operations), &r, &out.operations);
+    try api.decodeInto(api.List(api.RuleRow, limits.rules), &r, &out.rules);
+    try api.decodeInto(api.List(api.AskLineRow, limits.ask_lines), &r, &out.ask_lines);
+    try api.decodeInto(api.List(api.ExtensionRow, limits.extension_installs), &r, &out.extensions);
+    out.listeners.len = 0;
+    out.port_grants.len = 0;
+    try r.finish();
+}
+
 /// Reads a saved state into `out`. The checksum is checked first, so damage is never read as
 /// a newer format; a later format keeps the checksum where this one has it, over the same
 /// bytes, so that this reader refuses it by name.
@@ -133,14 +429,21 @@ pub fn decodeState(bytes: []const u8, out: *State) StateError!Saved {
     const format = std.mem.readInt(u16, header[s_format..][0..2], .little);
     if (std.mem.indexOfScalar(u16, &state_formats_read, format) == null) return error.VersionUnsupported;
     if (!allZero(header[s_format + 2 .. s_checksum]) or !allZero(header[s_body_size + 8 ..])) return error.StateDamaged;
-    api.decodeAll(State, body, out) catch |err| switch (err) {
-        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
-    };
+    if (format == state_format_version) {
+        api.decodeAll(State, body, out) catch |err| switch (err) {
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
+        };
+    } else {
+        decodeStateBodyV11(body, out) catch |err| switch (err) {
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
+        };
+    }
     const saved: Saved = .{
         .history = ids.make(ids.HistoryId, std.mem.readInt(u128, header[s_history..][0..16], .little)),
         .save = std.mem.readInt(u64, header[s_save..][0..8], .little),
         .last_input = std.mem.readInt(u64, header[s_last_input..][0..8], .little),
         .last_event = std.mem.readInt(u64, header[s_last_event..][0..8], .little),
+        .format_version = format,
     };
     if (saved.history != out.history or saved.last_input != out.last_input or saved.last_event != out.ring.last) {
         return error.StateDamaged;
@@ -171,6 +474,8 @@ pub const Slot = struct {
     history: ids.HistoryId,
     wall_ns: i64,
     awake_ns: u64,
+    /// The log slot format version read from the header.
+    format_version: u16 = slot_format_version,
 };
 
 pub const SlotError = error{
@@ -198,10 +503,20 @@ comptime {
 }
 
 pub fn encodeSlot(slot: Slot, body: *const input.Body, out: *[limits.log_slot_size]u8) api.EncodeError![]u8 {
+    return encodeSlotVersion(slot, body, out, slot_format_version);
+}
+
+/// Encodes a log slot in format 6 (prior to port pre-grants, preview ports, and listener
+/// observations), for migration tests.
+pub fn encodeSlotV6(slot: Slot, body: *const input.Body, out: *[limits.log_slot_size]u8) api.EncodeError![]u8 {
+    return encodeSlotVersion(slot, body, out, 6);
+}
+
+fn encodeSlotVersion(slot: Slot, body: *const input.Body, out: *[limits.log_slot_size]u8, format: u16) api.EncodeError![]u8 {
     const encoded = try api.encodeToBuffer(input.Body, body, out[slot_header_size..]);
     const size = slot_header_size + encoded.len;
     @memset(out[0..slot_header_size], 0);
-    std.mem.writeInt(u16, out[l_format..][0..2], slot_format_version, .little);
+    std.mem.writeInt(u16, out[l_format..][0..2], format, .little);
     const size32 = checked.narrow(u32, size) catch |err| switch (err) {
         error.Overflow => return error.NoSpace,
     };
@@ -215,6 +530,21 @@ pub fn encodeSlot(slot: Slot, body: *const input.Body, out: *[limits.log_slot_si
     h.update(out[32..size]);
     out[0..32].* = h.finalResult();
     return out[0..size];
+}
+
+fn slotBodyIsV6(body: *const input.Body) bool {
+    return switch (body.*) {
+        .register, .driver, .clock, .extension_part => true,
+        .request => |*req| switch (req.call) {
+            .ports_grant, .ports_revoke => false,
+            .ports_open => |*o| api.portKindIsV8(o.kind),
+            .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_close, .network_read_host, .network_unread_host, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove, .computers_import, .network_grant_service, .network_revoke_service => true,
+        },
+        .observation => |*obs| switch (obs.*) {
+            .listeners_seen => false,
+            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => true,
+        },
+    };
 }
 
 pub fn resealSlot(bytes: []u8) void {
@@ -240,6 +570,7 @@ pub fn decodeSlotHeader(bytes: []const u8) SlotError!Slot {
         .history = ids.make(ids.HistoryId, std.mem.readInt(u128, bytes[l_history..][0..16], .little)),
         .wall_ns = std.mem.readInt(i64, bytes[l_wall..][0..8], .little),
         .awake_ns = std.mem.readInt(u64, bytes[l_awake..][0..8], .little),
+        .format_version = format,
     };
 }
 
@@ -250,6 +581,7 @@ pub fn decodeSlot(bytes: []const u8, body: *input.Body) SlotError!Slot {
     api.decodeAll(input.Body, bytes[slot_header_size..size], body) catch |err| switch (err) {
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.LogDamaged,
     };
+    if (slot.format_version == 6 and !slotBodyIsV6(body)) return error.LogDamaged;
     return slot;
 }
 
@@ -265,6 +597,8 @@ pub const Replayed = struct {
     applied: usize,
     /// Whether the log ended at a slot whose checksum fails, dropped as the last write.
     dropped_torn_tail: bool,
+    /// Whether an older state or slot format was decoded during replay and migrated in memory.
+    migrated: bool = false,
 };
 
 /// Rebuilds the state from a saved state and the slots of the log, in the order of the log.
@@ -278,7 +612,12 @@ pub const Replayed = struct {
 /// a slot of a format this reader does not read is `VersionUnsupported`.
 pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: []const []const u8) ReplayError!Replayed {
     const saved = try decodeState(saved_bytes, out);
-    var result: Replayed = .{ .saved = saved, .applied = 0, .dropped_torn_tail = false };
+    var result: Replayed = .{
+        .saved = saved,
+        .applied = 0,
+        .dropped_torn_tail = false,
+        .migrated = saved.format_version < state_format_version,
+    };
     var body: input.Body = undefined;
     var stop: usize = slots.len;
     const skip_at: ?usize = switch (p) {
@@ -312,6 +651,7 @@ pub fn replay(comptime p: Planted, out: *State, saved_bytes: []const u8, slots: 
             error.Torn, error.LogDamaged => return error.LogDamaged,
             error.VersionUnsupported => return error.VersionUnsupported,
         };
+        if (slot.format_version < slot_format_version) result.migrated = true;
         if (skip_at) |at| {
             if (at == i) break;
         }
@@ -354,4 +694,234 @@ fn lastOfSave(slots: []const []const u8, history: ids.HistoryId, save: u64) ?usi
         last = i;
     }
     return last;
+}
+
+const testing = std.testing;
+
+test "v11 state with ports, port operations, and port_opening events migrates cleanly to v12 and satisfies invariants" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+
+    st.init(ids.make(ids.HistoryId, 0x11223344));
+    st.last_input = 5;
+    st.next.computer = 2;
+    st.next.port = 4;
+    st.next.operation = 3;
+    st.next.effect = 3;
+
+    const comp = ids.make(ids.ComputerId, 1);
+    try st.computers.append(.{
+        .id = comp,
+        .name = try api.ComputerName.init("dev"),
+        .state = .running,
+        .network_mode = .limited,
+        .last_checkpoint = null,
+        .parent_computer = null,
+        .parent_checkpoint = null,
+        .op = null,
+        .hosts = .{},
+        .read_hosts = .{},
+        .helper_gen = 2,
+        .policy_epoch = 1,
+        .acked_epoch = 1,
+    });
+    var mark = state_mod.ComputerMark.init(comp);
+    mark.last_helper_gen = 2;
+    try st.computer_marks.append(mark);
+
+    const open_p = ids.make(ids.PortId, 1);
+    const opening_p = ids.make(ids.PortId, 2);
+    const closing_p = ids.make(ids.PortId, 3);
+    const port1: api.PortRow = .{
+        .id = open_p,
+        .computer = comp,
+        .guest_port = 3000,
+        .host_port = limits.host_port_first,
+        .kind = .forward,
+        .state = .open,
+        .expires_awake_ns = 0,
+        .granted_by = .you,
+    };
+    const port2: api.PortRow = .{
+        .id = opening_p,
+        .computer = comp,
+        .guest_port = 8080,
+        .host_port = limits.host_port_first + 1,
+        .kind = .forward,
+        .state = .opening,
+        .expires_awake_ns = 0,
+        .granted_by = .you,
+    };
+    const port3: api.PortRow = .{
+        .id = closing_p,
+        .computer = comp,
+        .guest_port = 9090,
+        .host_port = limits.host_port_first + 2,
+        .kind = .forward,
+        .state = .closing,
+        .expires_awake_ns = 0,
+        .granted_by = .you,
+    };
+    try st.ports.append(port1);
+    try st.ports.append(port2);
+    try st.ports.append(port3);
+
+    try st.operations.append(.{
+        .id = ids.make(ids.OperationId, 1),
+        .effect = ids.make(ids.EffectId, 1),
+        .work = .{ .open_port = .{
+            .port = .{
+                .port = opening_p,
+                .computer = comp,
+                .guest_port = 8080,
+                .host_port = limits.host_port_first + 1,
+                .kind = .forward,
+                .helper_gen = 2,
+            },
+            .port_finished = false,
+            .helper_gen = 2,
+        } },
+    });
+    try st.operations.append(.{
+        .id = ids.make(ids.OperationId, 2),
+        .effect = ids.make(ids.EffectId, 2),
+        .work = .{ .close_port = .{
+            .port = closing_p,
+            .computer = comp,
+            .port_finished = false,
+            .helper_gen = 2,
+            .must = false,
+            .retry = .{},
+        } },
+    });
+
+    const ev: api.Event = .{ .port_opening = port1 };
+    _ = try st.ring.append(&ev);
+    st.ring.markEnd();
+    try st.check();
+
+    const v11 = try encodeStateV11(st, 3, buf);
+    try testing.expectEqual(@as(u16, 11), std.mem.readInt(u16, v11[s_format..][0..2], .little));
+    const saved = try decodeState(v11, back);
+    try testing.expectEqual(@as(u16, 11), saved.format_version);
+    try testing.expectEqual(@as(u64, 3), saved.save);
+    try testing.expectEqual(@as(u16, 3), back.ports.len);
+    try testing.expectEqual(api.PortGrantedBy.you, back.ports.items[0].granted_by);
+    try testing.expectEqual(@as(u32, 2), back.operations.items[0].work.open_port.port.helper_gen);
+    try testing.expect(!back.operations.items[1].work.close_port.must);
+    try testing.expectEqual(@as(u16, 0), back.listeners.len);
+    try testing.expectEqual(@as(u16, 0), back.port_grants.len);
+    try testing.expect(!back.realise_due);
+    try testing.expectEqual(@as(u16, 0), back.host_port_from);
+    try back.check();
+
+    // v8 Projection round-trip preserves computers and v8 ports while omitting listeners/grants.
+    const proj = try testing.allocator.create(projection.Projection);
+    defer testing.allocator.destroy(proj);
+    const proj_back = try testing.allocator.create(projection.Projection);
+    defer testing.allocator.destroy(proj_back);
+    proj.fill(back);
+    const pbytes = try encodeProjectionV8(proj, buf);
+    try decodeProjectionV8(pbytes, proj_back);
+    try testing.expectEqual(proj.history, proj_back.history);
+    try testing.expectEqual(proj.seq, proj_back.seq);
+    try testing.expectEqual(@as(u16, 1), proj_back.computers.len);
+    try testing.expectEqual(@as(u16, 3), proj_back.ports.len);
+    try testing.expectEqual(@as(u16, 0), proj_back.listeners.len);
+    try testing.expectEqual(@as(u16, 0), proj_back.port_grants.len);
+    try proj_back.check();
+
+    // v6 log slot rejects v7-only calls (ports_grant) and observations (listeners_seen).
+    var slot_buf: [limits.log_slot_size]u8 = undefined;
+    var decoded_body: input.Body = undefined;
+    const v7_obs: input.Body = .{ .observation = .{ .listeners_seen = .{ .computer = comp, .helper_gen = 2, .listeners = .{} } } };
+    const bad_v6 = try encodeSlotV6(.{ .input = 6, .save = 3, .history = st.history, .wall_ns = 1, .awake_ns = 1 }, &v7_obs, &slot_buf);
+    try testing.expectError(error.LogDamaged, decodeSlot(bad_v6, &decoded_body));
+}
+
+test "v11 state and v8 projection with legacy 49152 forward host_port migrate and pass invariants" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+
+    st.init(ids.make(ids.HistoryId, 0x55667788));
+    st.last_input = 3;
+    st.next.computer = 2;
+    st.next.port = 2;
+    st.next.operation = 1;
+    st.next.effect = 1;
+
+    const comp = ids.make(ids.ComputerId, 1);
+    try st.computers.append(.{
+        .id = comp,
+        .name = try api.ComputerName.init("legacy"),
+        .state = .running,
+        .network_mode = .limited,
+        .last_checkpoint = null,
+        .parent_computer = null,
+        .parent_checkpoint = null,
+        .op = null,
+        .hosts = .{},
+        .read_hosts = .{},
+        .helper_gen = 1,
+        .policy_epoch = 1,
+        .acked_epoch = 1,
+    });
+    var mark = state_mod.ComputerMark.init(comp);
+    mark.last_helper_gen = 1;
+    try st.computer_marks.append(mark);
+
+    // Genuine v11 forward port allocated from legacy ephemeral range [49152, 49152 + limits.ports).
+    try testing.expectEqual(@as(u16, 49152), limits.legacy_host_port_first);
+    const legacy_port: api.PortRow = .{
+        .id = ids.make(ids.PortId, 1),
+        .computer = comp,
+        .guest_port = 8080,
+        .host_port = limits.legacy_host_port_first,
+        .kind = .forward,
+        .state = .open,
+        .expires_awake_ns = 0,
+        .granted_by = .you,
+    };
+    try st.ports.append(legacy_port);
+
+    const ev: api.Event = .{ .port_opening = legacy_port };
+    _ = try st.ring.append(&ev);
+    st.ring.markEnd();
+
+    // Encoding a v11 saved state with host_port = 49152, guest_port = 8080 must decode cleanly
+    // instead of failing checkPorts with error.HostPortOutOfRange -> error.StateDamaged.
+    const v11 = try encodeStateV11(st, 2, buf);
+    const saved = try decodeState(v11, back);
+    try testing.expectEqual(@as(u16, 11), saved.format_version);
+    try testing.expectEqual(@as(u16, 1), back.ports.len);
+    try testing.expectEqual(@as(u16, 49152), back.ports.items[0].host_port);
+    try testing.expectEqual(@as(u16, 8080), back.ports.items[0].guest_port);
+    try back.check();
+
+    // A v8 projection carrying the legacy forward port must also satisfy projectionHolds.
+    const proj = try testing.allocator.create(projection.Projection);
+    defer testing.allocator.destroy(proj);
+    const proj_back = try testing.allocator.create(projection.Projection);
+    defer testing.allocator.destroy(proj_back);
+    proj.fill(back);
+    const pbytes = try encodeProjectionV8(proj, buf);
+    try decodeProjectionV8(pbytes, proj_back);
+    try testing.expectEqual(@as(u16, 49152), proj_back.ports.items[0].host_port);
+    try testing.expect(invariants.projectionHolds(proj_back));
+
+    // Boundary checks: past the legacy range and non-forward kinds in legacy range are still refused.
+    back.ports.items[0].host_port = 49152 + limits.ports;
+    try testing.expectError(error.HostPortOutOfRange, invariants.checkState(back));
+    back.ports.items[0].host_port = 49152;
+    back.ports.items[0].guest_port = 0;
+    back.ports.items[0].kind = .preview;
+    try testing.expectError(error.HostPortOutOfRange, invariants.checkState(back));
 }

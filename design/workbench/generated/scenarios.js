@@ -1222,8 +1222,8 @@ window.RAVINE_SCENARIOS = Object.freeze({
     },
     {
       "id": "multi-host-fleet",
-      "name": "Fleet · Hosts",
-      "description": "This Mac and a remote Linux host side by side. The Hosts panel shows one thing at a time: the list, one host, Add host or This Mac. Enable SSH is offered at the SSH chip of a computer, and Install CLI in SSH details and under This Mac.",
+      "name": "Fleet · Servers",
+      "description": "This Mac and a remote Linux server side by side. The Servers panel shows one thing at a time: the list, one server, Add server or This Mac. Enable SSH is offered at the SSH chip of a computer, and Install CLI under This Mac and Command Palette.",
       "remote": {
         "name": "devbox",
         "sshTarget": "me@devbox",

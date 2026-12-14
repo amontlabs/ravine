@@ -648,6 +648,7 @@ struct WidthLockedCopyButton<IdleContent: View>: View {
     var accessibilityTitle: String? = nil
     var accessibilityID: String? = nil
     var isDisabled: Bool = false
+    var active: Bool = false
     var style: CopyStyle = .machined
     let action: @MainActor () -> Void
     @ViewBuilder var idleContent: () -> IdleContent
@@ -675,15 +676,18 @@ struct WidthLockedCopyButton<IdleContent: View>: View {
             .font(style == .recessedPlaceholder ? .ravineMono(.caption) : .ravine(.small, weight: .medium))
             .foregroundStyle(style == .recessedPlaceholder ? (hovering ? palette.ink : palette.ink2) : palette.ink)
             .padding(.horizontal, style == .recessedPlaceholder ? 6 : 9)
-            .frame(minWidth: lockedWidth, minHeight: style == .recessedPlaceholder ? 22 : 26)
+            .frame(minWidth: copied ? lockedWidth : nil, minHeight: style == .recessedPlaceholder ? 22 : 26)
             .frame(height: style == .recessedPlaceholder ? 22 : 26)
             .background {
                 if style == .recessedPlaceholder {
                     MachinedBackground(fill: palette.e0, layers: palette.shadow(.recess), radius: Metrics.Radius.badge)
                 } else {
+                    let isDown = !isDisabled && active
                     MachinedBackground(
-                        fill: hovering ? palette.e4 : palette.e3,
-                        layers: palette.shadow(.spec) + palette.shadow(.lip) + palette.shadow(.contact),
+                        fill: (isDown || (!isDisabled && hovering)) ? palette.e4 : palette.e3,
+                        layers: isDown
+                            ? palette.shadow(.pressed)
+                            : palette.shadow(.spec) + palette.shadow(.lip) + palette.shadow(.contact),
                         radius: Metrics.Radius.control
                     )
                 }

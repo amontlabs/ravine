@@ -223,6 +223,9 @@ pub const host_port_first: u16 = 20000;
 /// port granted as a service is never given (`host-service-channel`). There is a free one
 /// whenever the table has room.
 pub const host_ports: comptime_int = ports + computers * api.services_max;
+/// The first host port given by v11 / protocol v8 engines (`[49152, 49152 + ports)`). Kept so
+/// saved v11 states and v8 snapshots carrying active forwards remain valid across upgrade.
+pub const legacy_host_port_first: u16 = 49152;
 
 /// The size of one slot of the engine's log. One input fills one slot.
 pub const log_slot_size = 4096;
@@ -259,7 +262,11 @@ comptime {
     if (listeners < computers * listeners_per_computer) @compileError("every computer's share of listeners must fit the table at once");
     if (port_grants < computers * port_grants_per_computer) @compileError("every computer's share of pre-grants must fit the table at once");
     if (read_events_max > events) @compileError("a read cannot hold more than the ring");
-    if (@as(u32, host_port_first) + host_ports > 49152) @compileError("the given host ports must end below macOS's ephemeral ports");
+    if (@as(u32, host_port_first) + host_ports > legacy_host_port_first) @compileError("the given host ports must end below macOS's ephemeral ports");
+    if (@as(u32, legacy_host_port_first) + ports > std.math.maxInt(u16) + 1) @compileError("the legacy host port range must fit in u16");
+    if (@as(u32, host_port_first) < @as(u32, legacy_host_port_first) + ports and @as(u32, legacy_host_port_first) < @as(u32, host_port_first) + host_ports) {
+        @compileError("the current and legacy host port ranges must be disjoint");
+    }
     if (secret_attachments < secrets) @compileError("every secret needs room for one attachment");
     // A read answers with every row of these tables in one message.
     if (computers > @FieldType(api.ComputerList, "rows").capacity) @compileError("`computers.list` cannot hold every computer");

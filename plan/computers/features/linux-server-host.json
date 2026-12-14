@@ -30,7 +30,8 @@
           "id": "fork-clones-via-ficlone",
           "check": "Forking the computer uses FICLONE block sharing without copying the full disk."
         }
-      ]
+      ],
+      "at": "engine/test/acceptance/linux_acceptance_runner.zig::linux host boots x86_64 vm and forks via reflink"
     },
     {
       "id": "linux-host-refuses-missing-kvm-or-non-reflink-store",
@@ -55,5 +56,6 @@
     "verdict": "take",
     "why": "The taken `engine-on-linux` and `where-it-runs` already say computers run on a Linux machine, and it is where many forks and Intel Linux computers go."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-14"
 }

@@ -48,6 +48,27 @@ const key_input_max = 1024;
 // On the host: letting a key in
 // ---------------------------------------------------------------------------------------------
 
+/// Carries out `ravine server sign-key`, and returns its exit code: reads one `ssh-ed25519`
+/// public key line from standard input (at most 1024 bytes), signs it with `{data}/base/user_ca`,
+/// and writes the `ssh-ed25519-cert-v01@openssh.com` line to standard output.
+pub fn signKey(world: *const World, data: []const u8) Writer.Error!u8 {
+    var input: [key_input_max]u8 = undefined;
+    const line = readLine(world.stdin, &input) orelse return fail(world, "standard input holds no public key: one line, as ssh-ed25519 AAAA..., of at most 1024 bytes.", .refused);
+    const cert_line = ssh.cert.signUserKey(world.gpa, data, line) catch |err| switch (err) {
+        error.OutOfMemory => return fail(world, "out of memory.", .failed),
+        error.BadKey => return fail(world, "what standard input holds is not one ssh-ed25519 public key, as ssh-ed25519 AAAA...: nothing was signed.", .refused),
+        error.Busy => return fail(world, "this server is preparing its base image: nothing was signed. Run this again once the image is ready.", .failed),
+        error.Damaged, error.Untrusted => return fail(world, "base/user_ca in the data directory is damaged or untrusted: it is left as it is, and nothing was signed.", .failed),
+        error.ReadFailed => return fail(world, "base/user_ca in the data directory could not be read.", .failed),
+        error.EntropyFailed => return fail(world, "the system gave no randomness to sign the key.", .failed),
+        error.WriteFailed, error.NameTooLong => return fail(world, "the user CA could not be written in base/ of the data directory.", .failed),
+        error.SignFailed => return fail(world, "the key could not be signed.", .failed),
+    };
+    defer world.gpa.free(cert_line);
+    try world.out.writeAll(cert_line);
+    return 0;
+}
+
 /// Carries out `ravine host authorize-key`, and returns its exit code.
 pub fn authorizeKey(world: *const World, data: []const u8) Writer.Error!u8 {
     var input: [key_input_max]u8 = undefined;
@@ -261,26 +282,23 @@ fn writeEntries(world: *const World, place: *const Place, registry: *const hosts
 
 /// Says how ssh comes to read the entries, when the user's settings do not include them yet.
 fn sayWhereEntriesAre(world: *const World, place: *const Place) Writer.Error!void {
-    var local_buf: sys.PathBuf = undefined;
-    const local_conf = sys.pathZ(&local_buf, "{s}/ssh/config", .{place.data}) catch |err| switch (err) {
-        error.NameTooLong => return,
-    };
-    var conf_buf: sys.PathBuf = undefined;
-    const conf = sys.pathZ(&conf_buf, "{s}/ssh/{s}", .{ place.data, fleet.conf_name }) catch |err| switch (err) {
+    var ravine_buf: sys.PathBuf = undefined;
+    const ravine_conf = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ place.data, ssh.include.ravine_conf_name }) catch |err| switch (err) {
         error.NameTooLong => return,
     };
     const included = if (place.user_config) |cfg| blk: {
-        const pair = ssh.include.pairState(world.gpa, cfg, local_conf, conf) catch |err| switch (err) {
+        var st = ssh.include.ravineState(world.gpa, cfg, place.data) catch |err| switch (err) {
             // Settings that cannot be read include nothing this command can say.
             error.BadPath, error.NotRegular, error.NotYours, error.WritableByOthers, error.TooLarge, error.Busy, error.AliasCollision, error.OutOfMemory, error.ReadFailed, error.WriteFailed, error.NameTooLong => break :blk false,
         };
-        break :blk switch (pair.remote) {
+        defer st.deinit(world.gpa);
+        break :blk switch (st.state) {
             .first => true,
             .absent, .misplaced => false,
         };
     } else false;
     if (included) return;
-    try world.out.print("Your SSH settings do not include them yet: ravine ssh-install adds them. Until then: ssh -F \"{s}\" <computer>.<host>\n", .{conf});
+    try world.out.print("Your SSH settings do not include them yet: ravine ssh-install adds them. Until then: ssh -F \"{s}\" <computer>.<server>\n", .{ravine_conf});
 }
 
 /// Takes what is kept of the host `name`, which was just taken off the list of `registry`, out
@@ -425,7 +443,7 @@ test "sync-ssh sends a host this machine's public key alone, keeps what it lists
         \\case "$2" in
         \\  host) IFS= read -r key; printf '%s\n' "$key" >> "{0s}/keys"; echo "Let the key in." ;;
         \\  ssh-entries) cat "{0s}/listing" ;;
-        \\  *) exit 2 ;;
+        \\  *) echo "ravine: There is no group \`$2\`." >&2; exit 2 ;;
         \\esac
     , .{on_host});
     var ssh_buf: sys.PathBuf = undefined;
@@ -445,13 +463,13 @@ test "sync-ssh sends a host this machine's public key alone, keeps what it lists
         try holds(ran.out, "devbox: 2 computers, 1 with an SSH entry. A computer has an entry once the host has pinned its host key");
         try holds(ran.out, "mini: unreachable. ssh mini did not answer, or refused your key.\n");
         try holds(ran.out, try std.fmt.bufPrint(&want_buf, "Wrote 1 SSH entry of other machines' computers in {s}/ssh/remote.conf.\n", .{real}));
-        try holds(ran.out, try std.fmt.bufPrint(&want_buf, "ravine ssh-install adds them. Until then: ssh -F \"{s}/ssh/remote.conf\" <computer>.<host>\n", .{real}));
+        try holds(ran.out, try std.fmt.bufPrint(&want_buf, "ravine ssh-install adds them. Until then: ssh -F \"{s}/ssh/ravine.conf\" <computer>.<server>\n", .{real}));
     }
     // Each command was run on the host with its data directory.
     {
         const asked = try readAll(on_host, "asked");
         defer testing.allocator.free(asked);
-        try testing.expectEqualStrings("ravine host authorize-key --data /srv/ravine\nravine ssh-entries --data /srv/ravine\n", asked);
+        try testing.expectEqualStrings("ravine server sign-key --data /srv/ravine\nravine host authorize-key --data /srv/ravine\nravine ssh-entries --data /srv/ravine\n", asked);
     }
     // What the host was sent is this machine's public key, and nothing of the private one.
     var base_buf: sys.PathBuf = undefined;
@@ -659,7 +677,7 @@ test "sync-ssh uses the host's configured remote_ravine_path when bare ravine is
         \\case "$2" in
         \\  host) IFS= read -r key; echo "Let the key in." ;;
         \\  ssh-entries) cat "{0s}/listing" ;;
-        \\  *) exit 2 ;;
+        \\  *) echo "ravine: There is no group \`$2\`." >&2; exit 2 ;;
         \\esac
     , .{on_host});
     var ssh_buf: sys.PathBuf = undefined;
@@ -672,7 +690,48 @@ test "sync-ssh uses the host's configured remote_ravine_path when bare ravine is
     const asked = try readAll(on_host, "asked");
     defer testing.allocator.free(asked);
     try testing.expectEqualStrings(
-        "/home/u/.local/bin/ravine host authorize-key --data /srv/ravine\n/home/u/.local/bin/ravine ssh-entries --data /srv/ravine\n",
+        "/home/u/.local/bin/ravine server sign-key --data /srv/ravine\n/home/u/.local/bin/ravine host authorize-key --data /srv/ravine\n/home/u/.local/bin/ravine ssh-entries --data /srv/ravine\n",
         asked,
     );
+}
+
+test "sign-key signs one ssh-ed25519 public key from standard input and rejects invalid keys or damaged CA" {
+    var root_buf: sys.PathBuf = undefined;
+    const root = try tmpRoot(&root_buf);
+    defer removeTree(root, 0);
+    var data_buf: sys.PathBuf = undefined;
+    const data = try subDir(&data_buf, root, "data");
+
+    var laptop = try ssh.keygen.generateFromSeed(testing.allocator, @splat(0x21), 1, "laptop");
+    defer laptop.deinit(testing.allocator);
+
+    const stdin = try pipeOf(laptop.public_line);
+    defer sys.close(stdin);
+    const ran = try runHost(data, .sign_key, .{ .stdin = stdin });
+    defer ran.deinit();
+    try testing.expectEqual(@as(u8, 0), ran.code);
+    try testing.expectEqualStrings("", ran.err);
+    try testing.expect(std.mem.startsWith(u8, ran.out, ssh.cert.cert_type_name ++ " "));
+    var ca = try ssh.cert.ensureCa(testing.allocator, data);
+    defer ca.deinit(testing.allocator);
+    try ssh.cert.verifyClientCert(testing.allocator, ran.out, laptop.public_line, ca.public_line);
+
+    // Invalid key exits 1.
+    const bad_in = try pipeOf("ssh-rsa AAAA bad\n");
+    defer sys.close(bad_in);
+    const bad = try runHost(data, .sign_key, .{ .stdin = bad_in });
+    defer bad.deinit();
+    try testing.expectEqual(@as(u8, 1), bad.code);
+    try testing.expectEqualStrings("", bad.out);
+
+    // Damaged CA exits 2.
+    var base_buf: sys.PathBuf = undefined;
+    const base = try sys.pathZ(&base_buf, "{s}/base", .{data});
+    try sys.writeFileAtomic(base, ssh.cert.ca_private_name, "corrupt");
+    const good_in = try pipeOf(laptop.public_line);
+    defer sys.close(good_in);
+    const damaged = try runHost(data, .sign_key, .{ .stdin = good_in });
+    defer damaged.deinit();
+    try testing.expectEqual(@as(u8, 2), damaged.code);
+    try testing.expectEqualStrings("", damaged.out);
 }

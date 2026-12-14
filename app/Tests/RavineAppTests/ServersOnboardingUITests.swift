@@ -1,0 +1,313 @@
+import AppKit
+import Foundation
+import RavineClient
+import SwiftUI
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+/// Scenario 12 (`word-server`, `server-ssh-certificate-authority`, `server-set-up-from-add-server`,
+/// `server-updated-and-uninstalled`, `ravine-command-installed-from-the-app`):
+/// tests `ShellState` routing, `OnboardingCopy` formatting, `JumpToPalette.serverGoToSpecs`,
+/// `HostsPanel` and `FleetHostSidebar` view rendering, and `SpineSshPresentation` across states.
+@Suite @MainActor struct ServersOnboardingUITests {
+    private func makeFleet(
+        sshEnabled: Bool = false,
+        sshSymlink: Bool = false,
+        cliState: LocalCliLinkState = LocalCliLinkState(
+            status: .absent,
+            linkPath: "/opt/homebrew/bin/ravine",
+            targetPath: nil,
+            dirOnPath: true),
+        hosts: [HostEntry] = [],
+        localVersion: String = "0.2.0"
+    ) throws -> (fleet: FleetStore, cleanup: () -> Void) {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ravine-onb-ui-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let registry = HostRegistry(dataDirectory: root.path)
+        for host in hosts {
+            try registry.add(host, nowNs: 1)
+        }
+        let dataDir = root.path
+        let initialSsh = LocalSshIncludeState(
+            state: sshEnabled ? .first : .absent,
+            isSymlink: sshSymlink,
+            local: sshEnabled ? .first : .absent,
+            remote: sshEnabled ? .first : .absent,
+            error: sshSymlink ? "symlink" : nil,
+            localConfigPath: (dataDir as NSString).appendingPathComponent("ssh/config"),
+            remoteConfigPath: (dataDir as NSString).appendingPathComponent("ssh/remote.conf"))
+
+        final class Box: @unchecked Sendable {
+            var ssh: LocalSshIncludeState
+            var cli: LocalCliLinkState
+            init(ssh: LocalSshIncludeState, cli: LocalCliLinkState) {
+                self.ssh = ssh
+                self.cli = cli
+            }
+        }
+        let box = Box(ssh: initialSsh, cli: cliState)
+
+        let localEngine = FakeEngine()
+        let fleet = FleetStore(
+            local: RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try localEngine.connect() },
+                followTimeoutMs: 25,
+                reconnectBackoff: FleetHarness.backoff),
+            registry: registry,
+            transportFactory: { entry in
+                FakeRemoteTransport(endpoint: entry.endpoint, engine: FakeEngine(), platform: entry.cachedPlatform ?? .linux)
+            },
+            dataDirectory: dataDir,
+            sshIncludeReader: { box.ssh },
+            sshIncludeInstaller: {
+                if !box.ssh.isSymlink {
+                    box.ssh = LocalSshIncludeState.installed(dataDirectory: dataDir)
+                }
+                return box.ssh
+            },
+            sshIncludeUninstaller: {
+                if !box.ssh.isSymlink {
+                    box.ssh = LocalSshIncludeState.absent(dataDirectory: dataDir)
+                }
+                return box.ssh
+            },
+            cliLinkReader: { box.cli },
+            cliLinkInstaller: {
+                if box.cli.status != .fileInWay {
+                    box.cli = LocalCliLinkState(
+                        status: .linked,
+                        linkPath: box.cli.linkPath,
+                        targetPath: "/Applications/Ravine.app/Contents/Helpers/ravine",
+                        dirOnPath: true)
+                }
+                return box.cli
+            },
+            cliLinkRemover: {
+                if box.cli.status == .linked {
+                    box.cli = LocalCliLinkState(
+                        status: .absent,
+                        linkPath: box.cli.linkPath,
+                        targetPath: nil,
+                        dirOnPath: true)
+                }
+                return box.cli
+            },
+            localVersion: localVersion)
+        return (fleet, { try? FileManager.default.removeItem(at: root) })
+    }
+
+    private func renderHosted<V: View>(_ view: V, width: CGFloat = 540, height: CGFloat = 460) {
+        let host = NSHostingView(
+            rootView: view.frame(width: width, height: height))
+        host.layoutSubtreeIfNeeded()
+        #expect(host.fittingSize.width > 0)
+    }
+
+    @Test func shellStateRoutesAndResetsServersPanel() {
+        let shell = ShellState()
+        #expect(shell.serversRoute == .list)
+
+        shell.openServers(.add)
+        #expect(shell.panel == .hosts)
+        #expect(shell.serversRoute == .add)
+
+        shell.openServers(.server("devbox"))
+        #expect(shell.panel == .hosts)
+        #expect(shell.serversRoute == .server("devbox"))
+
+        shell.openServers(.thisMac)
+        #expect(shell.panel == .hosts)
+        #expect(shell.serversRoute == .thisMac)
+
+        shell.close(.hosts)
+        #expect(shell.panel == nil)
+        #expect(shell.serversRoute == .list)
+
+        shell.openServers(.add)
+        shell.open(.jumpTo)
+        #expect(shell.panel == .jumpTo)
+        #expect(shell.serversRoute == .list, "leaving Servers for another panel resets serversRoute")
+    }
+
+    @Test func onboardingCopyFormatsAndSubstitutesCliLinkPath() {
+        #expect(OnboardingCopy.format(DesignCopy.Onboarding.planReadyTitle, ["host": "gpu-box"]) == "gpu-box is ready")
+        #expect(
+            OnboardingCopy.format(
+                DesignCopy.Onboarding.hostNewer,
+                ["localVersion": "0.2.0", "remoteVersion": "0.3.0"])
+                == "Update Ravine on this Mac (0.2.0 → 0.3.0). ssh still works.")
+
+        #expect(
+            OnboardingCopy.cliText(DesignCopy.Onboarding.cliWhy, linkPath: "/opt/homebrew/bin/ravine")
+                == DesignCopy.Onboarding.cliWhy)
+        #expect(
+            OnboardingCopy.cliText(DesignCopy.Onboarding.cliLinked, linkPath: "/usr/local/bin/ravine")
+                == "Linked at /usr/local/bin/ravine")
+        #expect(
+            OnboardingCopy.cliText(DesignCopy.Onboarding.cliFileInWay, linkPath: "/Users/me/.local/bin/ravine")
+                == "/Users/me/.local/bin/ravine already exists. Left untouched.")
+
+        // L2: systemDisplay normalizes OS casing across ServerCheckResult and noteSeen.
+        #expect(OnboardingCopy.systemDisplay(os: "linux", arch: "x86_64") == "Linux x86_64")
+        #expect(OnboardingCopy.systemDisplay(os: "Linux", arch: "x86_64") == "Linux x86_64")
+        #expect(OnboardingCopy.systemDisplay(os: "darwin", arch: "arm64") == "macOS arm64")
+        #expect(OnboardingCopy.systemDisplay(os: "Darwin", arch: "arm64") == "macOS arm64")
+        #expect(OnboardingCopy.systemDisplay(os: nil, arch: nil) == nil)
+
+        // H2: updateMacAppNote handles both unknown (nil) and known newer remote versions.
+        #expect(
+            OnboardingCopy.updateMacAppNote(hostName: "devbox", localVersion: "0.2.0", remoteVersion: nil)
+                == "Update Ravine on this Mac (0.2.0 → newer). ssh still works.")
+        #expect(
+            OnboardingCopy.updateMacAppNote(hostName: "devbox", localVersion: "0.2.0", remoteVersion: "0.2.0")
+                == "Update Ravine on this Mac (0.2.0 → newer). ssh still works.")
+        #expect(
+            OnboardingCopy.updateMacAppNote(hostName: "devbox", localVersion: "0.2.0", remoteVersion: "0.3.0")
+                == "Update Ravine on this Mac (0.2.0 → 0.3.0). ssh still works.")
+
+        // L1: progressFraction reports 0 (not 15%) when bytesTotal == 0.
+        #expect(AddServerView.progressFraction(for: ServerInstallProgress(phase: .programs, bytesSent: 0, bytesTotal: 0)) == 0)
+        #expect(AddServerView.progressFraction(for: ServerInstallProgress(phase: .programs, bytesSent: 50, bytesTotal: 100)) == 0.15)
+        #expect(AddServerView.progressFraction(for: ServerInstallProgress(phase: .runtime, bytesSent: 0, bytesTotal: 0)) == 0.30)
+        #expect(AddServerView.progressFraction(for: ServerInstallProgress(phase: .service, bytesSent: 0, bytesTotal: 0)) == 0.95)
+
+        // M1: inlineErrorMessage ignores "symlink" and maps real errors to readable copy.
+        let symlinkState = LocalSshIncludeState(
+            state: .absent, isSymlink: true, local: .absent, remote: .absent, error: "symlink",
+            localConfigPath: "/tmp/config", remoteConfigPath: "/tmp/remote.conf")
+        #expect(SshEnableSection.inlineErrorMessage(for: symlinkState) == nil)
+        let permState = LocalSshIncludeState(
+            state: .absent, isSymlink: false, local: .absent, remote: .absent, error: "writable_by_others",
+            localConfigPath: "/tmp/config", remoteConfigPath: "/tmp/remote.conf")
+        #expect(SshEnableSection.inlineErrorMessage(for: permState) == "~/.ssh/config is writable by others.")
+    }
+
+    @Test func reachabilityBadgeColorsFollowUpdatingNewerAndOfflineStates() {
+        for scheme in [ColorScheme.dark, .light] {
+            let palette = Palette(scheme: scheme)
+            #expect(OnboardingCopy.reachabilityColor(.live, palette: palette) == palette.ink3)
+            #expect(OnboardingCopy.reachabilityColor(.connecting, palette: palette) == palette.ink3)
+            #expect(OnboardingCopy.reachabilityColor(.updating(from: "0.1.4", to: "0.2.0"), palette: palette) == palette.amberText)
+            #expect(OnboardingCopy.reachabilityColor(.updateMacApp(localVersion: "0.2.0", remoteVersion: "0.3.0"), palette: palette) == palette.amberText)
+            #expect(OnboardingCopy.reachabilityColor(.offline(lastSeenNs: nil), palette: palette) == palette.crimsonText)
+        }
+    }
+
+    @Test func jumpToPaletteOffersServerOnboardingDestinationsByState() throws {
+        let setupOff = try makeFleet(
+            sshEnabled: false,
+            cliState: LocalCliLinkState(status: .absent, linkPath: "/opt/homebrew/bin/ravine", dirOnPath: true))
+        defer { setupOff.cleanup() }
+
+        let specsOff = JumpToPalette.serverGoToSpecs(fleet: setupOff.fleet)
+        #expect(specsOff.map(\.title) == [
+            DesignCopy.Onboarding.hostsTitle,
+            DesignCopy.Onboarding.addHost,
+            DesignCopy.Onboarding.thisMac,
+            DesignCopy.Onboarding.enableSsh,
+            DesignCopy.Onboarding.installCli,
+        ])
+        #expect(specsOff.last?.detail == DesignCopy.Onboarding.thisMac)
+
+        _ = setupOff.fleet.enableLocalSsh()
+        _ = setupOff.fleet.installCliLink()
+        let specsOn = JumpToPalette.serverGoToSpecs(fleet: setupOff.fleet)
+        #expect(specsOn.map(\.title) == [
+            DesignCopy.Onboarding.hostsTitle,
+            DesignCopy.Onboarding.addHost,
+            DesignCopy.Onboarding.thisMac,
+        ])
+    }
+
+    @Test func hostsPanelAndSidebarRenderAcrossAllRoutesAndStates() throws {
+        let host = HostEntry(name: "devbox", sshTarget: "me@devbox", arch: "x86_64", os: "Linux")
+        let setup = try makeFleet(sshEnabled: false, hosts: [host])
+        defer { setup.cleanup() }
+        let shell = ShellState()
+
+        renderHosted(FleetHostSidebar(fleet: setup.fleet, shell: shell), width: 208, height: 420)
+
+        shell.openServers(.list)
+        renderHosted(HostsPanel(fleet: setup.fleet, shell: shell) { shell.close(.hosts) })
+
+        shell.openServers(.server("devbox"))
+        renderHosted(HostsPanel(fleet: setup.fleet, shell: shell) { shell.close(.hosts) })
+
+        shell.openServers(.add)
+        renderHosted(HostsPanel(fleet: setup.fleet, shell: shell) { shell.close(.hosts) })
+
+        shell.openServers(.thisMac)
+        renderHosted(HostsPanel(fleet: setup.fleet, shell: shell) { shell.close(.hosts) })
+
+        // Verify symlink manual state, enabled+symlink state, and file-in-way CLI state render cleanly.
+        let symSetup = try makeFleet(
+            sshEnabled: false,
+            sshSymlink: true,
+            cliState: LocalCliLinkState(status: .fileInWay, linkPath: "/usr/local/bin/ravine", dirOnPath: true))
+        defer { symSetup.cleanup() }
+        renderHosted(ThisMacView(fleet: symSetup.fleet))
+
+        let symEnabledSetup = try makeFleet(
+            sshEnabled: true,
+            sshSymlink: true,
+            cliState: LocalCliLinkState(status: .linked, linkPath: "/opt/homebrew/bin/ravine", targetPath: "/Applications/Ravine.app/Contents/Helpers/ravine", dirOnPath: true))
+        defer { symEnabledSetup.cleanup() }
+        renderHosted(ThisMacView(fleet: symEnabledSetup.fleet))
+
+        // H5: draft inputs persist on FleetStore across navigating away from Add server.
+        setup.fleet.addServerTarget = "me@gpu-box"
+        setup.fleet.addServerName = "gpu"
+        setup.fleet.addServerShowOptions = true
+        shell.openServers(.list)
+        shell.openServers(.add)
+        #expect(setup.fleet.addServerTarget == "me@gpu-box")
+        #expect(setup.fleet.addServerName == "gpu")
+        #expect(setup.fleet.addServerShowOptions)
+        setup.fleet.resetAddServer(clearDraft: false)
+        #expect(setup.fleet.addServerTarget == "me@gpu-box")
+        setup.fleet.resetAddServer()
+        #expect(setup.fleet.addServerTarget.isEmpty)
+        #expect(setup.fleet.addServerName.isEmpty)
+        #expect(!setup.fleet.addServerShowOptions)
+    }
+
+    @Test func everyServerAccessibilityIdIsInAllStaticAndDocumentedInReadme() throws {
+        let staticIds = Set(RavineAccessibilityID.allStatic)
+        let requiredIds = [
+            RavineAccessibilityID.topBarSshPopover,
+            RavineAccessibilityID.panelHosts,
+            RavineAccessibilityID.panelHostsClose,
+            RavineAccessibilityID.panelHostsBack,
+            RavineAccessibilityID.panelHostsThisMac,
+            RavineAccessibilityID.panelHostsAddServer,
+            RavineAccessibilityID.panelHostsNameField,
+            RavineAccessibilityID.panelHostsTargetField,
+            RavineAccessibilityID.panelHostsDataDirField,
+            RavineAccessibilityID.panelHostsAdd,
+            RavineAccessibilityID.panelHostsRemove,
+            RavineAccessibilityID.panelHostsRemoveFromMac,
+            RavineAccessibilityID.panelHostsUninstall,
+            RavineAccessibilityID.panelHostsGrowStore,
+            RavineAccessibilityID.panelHostsInstallAndAdd,
+            RavineAccessibilityID.panelHostsCheckAgain,
+            RavineAccessibilityID.panelHostsOpenHost,
+            RavineAccessibilityID.panelHostsEnableSsh,
+            RavineAccessibilityID.panelHostsDisableSsh,
+            RavineAccessibilityID.panelHostsInstallCli,
+            RavineAccessibilityID.panelHostsRemoveCli,
+            RavineAccessibilityID.hostSidebar,
+            RavineAccessibilityID.hostSidebarManage,
+        ]
+        for id in requiredIds {
+            #expect(staticIds.contains(id), "\(id) missing from allStatic")
+        }
+        let readme = try String(
+            contentsOf: TerminologyTests.repository.appendingPathComponent("app/README.md"),
+            encoding: .utf8)
+        for id in requiredIds {
+            #expect(readme.contains("`\(id)`"), "\(id) missing from app/README.md")
+        }
+    }
+}

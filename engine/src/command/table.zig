@@ -837,7 +837,8 @@ pub const global_params = [_]Param{
     on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":9,\"program\":\"ravine\",\"version\":...,\"protocol\":9}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
-    flag("host", .{ .text = host_name_max }, "The registered host the action is carried out on, as ravine host list names it; local is this machine. Without it: this machine, or the host a computer is named with, as api.devbox. For secrets add, whose own --host names where a secret is sent, it comes before the action."),
+    flag("server", .{ .text = host_name_max }, "The registered server the action is carried out on, as ravine server list names it; local is this machine. Without it: this machine, or the server a computer is named with, as api.devbox."),
+    flag("host", .{ .text = host_name_max }, "Alias for --server. The registered server the action is carried out on, as ravine server list names it; local is this machine. Without it: this machine, or the server a computer is named with, as api.devbox. For secrets add, whose own --host names where a secret is sent, it comes before the action."),
 };
 
 /// The longest name of a registered host.

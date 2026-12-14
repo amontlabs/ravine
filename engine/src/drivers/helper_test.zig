@@ -9,6 +9,7 @@ const io = @import("io");
 const helper_daemon = @import("helper_daemon");
 const storage = @import("storage");
 const signin = @import("signin");
+const ssh = @import("ssh");
 const recipes = @import("recipes");
 const driver_mod = @import("driver.zig");
 const helper = @import("helper.zig");
@@ -2262,6 +2263,35 @@ test "a computer's SSH: its alias, its user, and a command that names Ravine's e
     try testing.expect(info_fn(d.ctx, cid(7), "-oProxyCommand=x") == null);
 }
 
+test "HelperDriver.includesEntries returns true after ssh.include.installRavine and sshInfo uses ravine.conf fallback when present" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var user_buf: sys.PathBuf = undefined;
+    const user = try b.tmp.sub(&user_buf, "user-ssh-config");
+    b.driver.config.user_ssh_config = user;
+    const d = b.driver.driver();
+    const info_fn = d.ssh_info_fn orelse return error.TestUnexpectedResult;
+
+    // Install unified ravine.conf Include line via ssh.include.installRavine.
+    try testing.expect(try ssh.include.installRavine(testing.allocator, user, b.tmp.path()));
+
+    // includesEntries / sshInfo must recognize ravine.conf as installed.
+    var info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+    try testing.expect(info.config_installed);
+    try testing.expectEqualStrings("ssh main", info.ssh_command.slice());
+
+    // After uninstalling from user SSH config while ravine.conf remains on disk, config_installed is
+    // false and the fallback ssh -F command points at ravine.conf.
+    try testing.expect(try ssh.include.uninstallRavine(testing.allocator, user, b.tmp.path()));
+    info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+    try testing.expect(!info.config_installed);
+    var ravine_buf: sys.PathBuf = undefined;
+    const ravine_conf = try sys.pathZ(&ravine_buf, "{s}/ssh/ravine.conf", .{b.tmp.path()});
+    var want_buf: [512]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{ravine_conf}), info.ssh_command.slice());
+}
+
 fn writeUserConfig(path: [:0]const u8, text: []const u8) !void {
     const fd = try sys.open(path, .write_create);
     defer sys.close(fd);
@@ -2966,4 +2996,253 @@ test "an answer no helper is there to take is given up, never failed: its line s
     try b.fake(&f1, 1);
     defer f1.stop();
     try testing.expectEqual(ok, try b.run(answer));
+}
+
+test "a running v4 helper is adopted without markStale, takes compatible updates in v4, refuses v5-only capabilities without dying, and upgrades to v5 on stop and start" {
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+
+    // Write a real v4 lease on disk as an older engine would have left behind for a running helper.
+    var v4: lease_mod.Lease = .{ .computer = 1, .generation = 1, .run = true, .effect = 1 };
+    v4.policy = .{ .epoch = 1, .mode = .limited };
+    try v4.policy.hosts.add("initial.example");
+    try lease_mod.writeForVersion(dir, &v4, 4);
+    try testing.expectEqual(@as(u16, 4), (try b.leaseOf(1)).lease_version);
+
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+
+    // Engine restarts and adopts the running computer: must NOT markStale or kill the helper.
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    try b.computerRow(0).hosts.append(try api.Host.init("initial.example"));
+    b.driver.driver().setView(b.world.view());
+
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(1));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+
+    // Compatible policy update (allow_host) succeeds and keeps writing v4 leases for the running v4 helper.
+    try testing.expectEqual(ok, try b.run(.{ .allow_host = .{
+        .change = .{ .computer = cid(1), .host = try api.Host.init("added.example") },
+        .epoch = 2,
+        .narrowing = false,
+    } }));
+    try b.computerRow(0).hosts.append(try api.Host.init("added.example"));
+    const updated = try b.leaseOf(1);
+    try testing.expectEqual(@as(u16, 4), updated.lease_version);
+    try testing.expect(updated.policy.allows("initial.example"));
+    try testing.expect(updated.policy.allows("added.example"));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+
+    // Unsupported v5 capability (grant_service) is refused cleanly without markStale, lifeline cut, or stopping the helper.
+    try testing.expectEqual(failed, try b.run(.{ .grant_service = .{
+        .change = .{ .computer = cid(1), .port = 11434, .name = try api.ServiceName.init("ollama") },
+        .epoch = 3,
+        .narrowing = false,
+    } }));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+    try testing.expectEqual(@as(u16, 4), (try b.leaseOf(1)).lease_version);
+
+    // Unsupported v5 port forward / preview on the v4 helper is refused cleanly without killing the computer.
+    try testing.expectEqual(failed, try b.run(.{ .open_port = .{
+        .port = @fromBackingInt(10),
+        .computer = cid(1),
+        .kind = .forward,
+        .guest_port = 8080,
+        .host_port = 8080,
+        .helper_gen = 1,
+    } }));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expect(f.isUp());
+
+    // A .bad_command reply from the adopted v4 helper on a widening policy update is also refused cleanly without cutting its lifeline or marking stale.
+    f.apply_reply = .{ .err = .{ .code = .bad_command } };
+    try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
+        .change = .{ .computer = cid(1), .host = try api.Host.init("wider.example") },
+        .epoch = 4,
+        .narrowing = false,
+    } }));
+    try testing.expect(!b.driver.leaseStale(1));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+
+    // Once stopped and started again, the computer upgrades to the current v5 lease format.
+    f.apply_reply = .ok;
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    try testing.expectEqual(lease_mod.version, (try b.leaseOf(1)).lease_version);
+    try testing.expectEqual(lease_mod.version, b.driver.watchedLeaseVersion(1));
+}
+
+test "a newer unknown lease version (v99) on disk is never silently corrupted or overwritten" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(2, "future", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+
+    // Craft a valid-CRC v99 lease file on disk.
+    var raw_lease: lease_mod.Lease = .{ .computer = 2, .generation = 1, .run = true, .effect = 1 };
+    raw_lease.policy = .{ .epoch = 1, .mode = .limited };
+    var enc: [lease_mod.encoded_max]u8 = undefined;
+    const raw = enc[0..lease_mod.encode(&raw_lease, &enc).len];
+    std.mem.writeInt(u16, raw[8..10], 99, .little);
+    std.mem.writeInt(u32, raw[raw.len - 4 ..][0..4], std.hash.Crc32.hash(raw[0 .. raw.len - 4]), .little);
+    try sys.writeFileAtomic(dir, lease_mod.file_name, raw);
+
+    // Adoption does not mark stale or overwrite it.
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.driver.driver().setView(b.world.view());
+    try testing.expect(!b.driver.leaseStale(2));
+
+    // Policy updates and start fail cleanly without touching the v99 lease bytes.
+    try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
+        .change = .{ .computer = cid(2), .host = try api.Host.init("a.example") },
+        .epoch = 2,
+        .narrowing = false,
+    } }));
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{
+        .computer = cid(2),
+        .helper_gen = 2,
+        .policy_epoch = 2,
+    } }));
+
+    var path_buf: sys.PathBuf = undefined;
+    const after = try readAll(try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, lease_mod.file_name }));
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, raw, after);
+    try testing.expectError(error.VersionNewer, lease_mod.decode(after));
+}
+
+test "adopted v4 helper refuses widening v5-only calls without markStale, and fails closed with markStale without lease rollback on narrowing" {
+    // (a) Widening v5-only calls (!narrowing) are refused cleanly without markStale, and (b1) a
+    // narrowing .bad_command reply marks stale fail-closed WITHOUT rolling back the lease to prev.
+    {
+        var b: Bench = undefined;
+        try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+
+        var v4: lease_mod.Lease = .{ .computer = 1, .generation = 1, .run = true, .effect = 1 };
+        v4.policy = .{ .epoch = 1, .mode = .limited };
+        try v4.policy.hosts.add("initial.example");
+        try v4.policy.hosts.add("revoke-me.example");
+        try lease_mod.writeForVersion(dir, &v4, 4);
+
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        try b.computerRow(0).hosts.append(try api.Host.init("initial.example"));
+        try b.computerRow(0).hosts.append(try api.Host.init("revoke-me.example"));
+        b.driver.driver().setView(b.world.view());
+
+        try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+        try testing.expect(!b.driver.leaseStale(1));
+        try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(1));
+
+        // (a1) Widening v5-only capability (!supportsPolicyVersion) refused cleanly without markStale.
+        try testing.expectEqual(failed, try b.run(.{ .grant_service = .{
+            .change = .{ .computer = cid(1), .port = 11434, .name = try api.ServiceName.init("ollama") },
+            .epoch = 2,
+            .narrowing = false,
+        } }));
+        try testing.expect(!b.driver.leaseStale(1));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+        try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+
+        // (a2) Widening .bad_command reply on adopted v4 helper is refused cleanly without markStale.
+        f.apply_reply = .{ .err = .{ .code = .bad_command } };
+        try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
+            .change = .{ .computer = cid(1), .host = try api.Host.init("wider.example") },
+            .epoch = 3,
+            .narrowing = false,
+        } }));
+        try testing.expect(!b.driver.leaseStale(1));
+        try testing.expect(f.isUp());
+        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+        try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+        try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
+
+        // (b1) Narrowing .bad_command reply MUST markStale (cutting lifeline & stopping v4 helper)
+        // and MUST NOT roll back the narrowed lease to prev!
+        try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{
+            .change = .{ .computer = cid(1), .host = try api.Host.init("revoke-me.example") },
+            .epoch = 4,
+            .narrowing = true,
+        } }));
+        try testing.expect(b.driver.leaseStale(1));
+        try testing.expect(f.linesEnded(1, 1000) >= 1);
+        try testing.expect(stoppedWithin(&f, 3000));
+        const after_lease = try b.leaseOf(1);
+        try testing.expectEqual(@as(u64, 4), after_lease.policy.epoch);
+        try testing.expect(!after_lease.policy.allows("revoke-me.example"));
+    }
+
+    // (b2) Narrowing v5-only rule (!supportsPolicyVersion) on adopted v4 helper triggers markStale
+    // fail-closed so the v4 helper is cut and stopped.
+    {
+        var b: Bench = undefined;
+        try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+        defer b.deinit();
+        try b.setUp(2, "rules-v4", .limited);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+
+        var v4: lease_mod.Lease = .{ .computer = 2, .generation = 1, .run = true, .effect = 1 };
+        v4.policy = .{ .epoch = 1, .mode = .limited };
+        try lease_mod.writeForVersion(dir, &v4, 4);
+
+        var f: Fake = undefined;
+        try b.fake(&f, 2);
+        defer f.stop();
+
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        b.driver.driver().setView(b.world.view());
+
+        try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+        try testing.expect(!b.driver.leaseStale(2));
+        try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(2));
+
+        const v5_deny: api.Rule = .{
+            .id = try api.RuleId.init("deny-svc"),
+            .action = .deny,
+            .host = .{},
+            .method = .{},
+            .path = .{},
+            .reason = .{},
+            .service = 11434,
+        };
+        try testing.expectEqual(failed, try b.run(.{ .change_rules = .{
+            .change = .{ .computer = cid(2), .edit = .{ .add = v5_deny } },
+            .epoch = 2,
+            .narrowing = true,
+        } }));
+        try testing.expect(b.driver.leaseStale(2));
+        try testing.expect(f.linesEnded(1, 1000) >= 1);
+        try testing.expect(stoppedWithin(&f, 3000));
+    }
 }

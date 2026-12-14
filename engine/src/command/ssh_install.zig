@@ -1,10 +1,9 @@
 //! `ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]`: adds or removes
-//! Ravine's two `Include` lines at the top of the user's SSH config, on the user's explicit
-//! request (`computer-reached-over-ssh`): `Include "<data>/ssh/config"`, the entries of this
-//! machine's computers, which its engine writes, then `Include "<data>/ssh/remote.conf"`, the
-//! entries of the computers of the hosts the user registered, which `ravine host sync-ssh` writes
-//! (`multi-host-fleet`). Installing makes the second file, with no entry, when it is not there,
-//! so that the line names a file.
+//! Ravine's single `Include` line at the top of the user's SSH config, on the user's explicit
+//! request (`computer-reached-over-ssh`): `Include "<data>/ssh/ravine.conf"`, which in turn
+//! includes `<data>/ssh/config` (this machine's computers) and `<data>/ssh/remote.conf` (computers
+//! on registered servers, written by `ravine server sync-ssh`). Installing ensures `ravine.conf`,
+//! `config`, and `remote.conf` exist so the include resolves immediately.
 //!
 //! Like `ravine proxy`, it is a host setup command, not an engine API action. It never rewrites a
 //! symlink, a file owned by another user, or a file writable by others (`ssh/include.zig`).
@@ -28,60 +27,48 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.SshInstallArg
         error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
     }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
 
-    var include_buf: sys.PathBuf = undefined;
-    const include_path = sys.pathZ(&include_buf, "{s}/ssh/config", .{data}) catch {
-        return fail(world, "the managed SSH config path is too long.", .failed);
+    const trimmed = std.mem.trimEnd(u8, data, "/");
+    var ravine_buf: sys.PathBuf = undefined;
+    const ravine_path = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ trimmed, ssh.include.ravine_conf_name }) catch |err| switch (err) {
+        error.NameTooLong => return fail(world, "the managed SSH config path is too long.", .failed),
     };
-    var remote_buf: sys.PathBuf = undefined;
-    const remote_path = sys.pathZ(&remote_buf, "{s}/ssh/{s}", .{ data, ssh.fleet.conf_name }) catch {
-        return fail(world, "the managed SSH config path is too long.", .failed);
-    };
-    const include_paths = [_][]const u8{ include_path, remote_path };
 
-    var dir_buf: sys.PathBuf = undefined;
-    var ssh_dir: [:0]const u8 = undefined;
-    var config_name: []const u8 = "config";
-    if (args.ssh_config) |cfg| {
-        const dir = std.fs.path.dirname(cfg) orelse {
+    var cfg_buf: sys.PathBuf = undefined;
+    const user_config: [:0]const u8 = if (args.ssh_config) |cfg| blk: {
+        _ = std.fs.path.dirname(cfg) orelse {
             return fail(world, "--ssh-config must include a directory path.", .failed);
         };
         const base = std.fs.path.basename(cfg);
         if (base.len == 0) return fail(world, "--ssh-config must name a file.", .failed);
-        ssh_dir = sys.pathZ(&dir_buf, "{s}", .{dir}) catch {
-            return fail(world, "the SSH config directory path is too long.", .failed);
+        break :blk sys.pathZ(&cfg_buf, "{s}", .{cfg}) catch |err| switch (err) {
+            error.NameTooLong => return fail(world, "the SSH config path is too long.", .failed),
         };
-        config_name = base;
-    } else {
+    } else blk: {
         const home = world.env.get("HOME") orelse {
             return fail(world, "HOME is not set: give --ssh-config.", .failed);
         };
-        ssh_dir = sys.pathZ(&dir_buf, "{s}/.ssh", .{home}) catch {
-            return fail(world, "the default SSH directory path is too long: give --ssh-config.", .failed);
+        break :blk sys.pathZ(&cfg_buf, "{s}/.ssh/config", .{home}) catch |err| switch (err) {
+            error.NameTooLong => return fail(world, "the default SSH config path is too long: give --ssh-config.", .failed),
         };
-    }
+    };
 
     const changed = if (args.uninstall)
-        ssh.include.uninstallAll(world.gpa, ssh_dir, config_name, &include_paths) catch |err| return failInclude(world, err)
+        ssh.include.uninstallRavine(world.gpa, user_config, trimmed) catch |err| return failInclude(world, err, trimmed, true)
     else
-        ssh.include.installAll(world.gpa, ssh_dir, config_name, &include_paths, &.{}) catch |err| return failInclude(world, err);
-    // The second line names a file from the first. ssh reads past an include of no file, so the
-    // lines hold without it; a refused install makes nothing.
-    if (!args.uninstall) ssh.fleet.ensureConf(data) catch |err| switch (err) {
-        error.WriteFailed, error.NameTooLong => return fail(world, "the Include lines are in place, but ssh/remote.conf could not be made in the data directory, whose parent directory must be there. ravine host sync-ssh writes it.", .failed),
-    };
+        ssh.include.installRavine(world.gpa, user_config, trimmed) catch |err| return failInclude(world, err, trimmed, false);
 
     say: {
         if (args.uninstall) {
             if (changed) {
-                world.out.print("Removed Include \"{s}\" and Include \"{s}\" from {s}/{s}.\n", .{ include_path, remote_path, ssh_dir, config_name }) catch break :say;
+                world.out.print("Removed Include \"{s}\" from {s}.\n", .{ ravine_path, user_config }) catch break :say;
             } else {
-                world.out.print("Include \"{s}\" and Include \"{s}\" were not present in {s}/{s}.\n", .{ include_path, remote_path, ssh_dir, config_name }) catch break :say;
+                world.out.print("Include \"{s}\" was not present in {s}.\n", .{ ravine_path, user_config }) catch break :say;
             }
         } else {
             if (changed) {
-                world.out.print("Installed Include \"{s}\" and Include \"{s}\" at the top of {s}/{s}.\n", .{ include_path, remote_path, ssh_dir, config_name }) catch break :say;
+                world.out.print("Installed Include \"{s}\" at the top of {s}.\n", .{ ravine_path, user_config }) catch break :say;
             } else {
-                world.out.print("Include \"{s}\" and Include \"{s}\" are already first in {s}/{s}.\n", .{ include_path, remote_path, ssh_dir, config_name }) catch break :say;
+                world.out.print("Include \"{s}\" is already first in {s}.\n", .{ ravine_path, user_config }) catch break :say;
             }
         }
         world.out.flush() catch break :say;
@@ -89,10 +76,32 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.SshInstallArg
     return 0;
 }
 
-fn failInclude(world: *const World, err: ssh.include.Error) u8 {
+fn failNotRegular(world: *const World, data: []const u8, uninstall: bool) u8 {
+    if (uninstall) {
+        return fail(world, "refused to rewrite SSH config because it is a symlink or not a regular file.", .refused);
+    }
+    var ravine_buf: sys.PathBuf = undefined;
+    const ravine_path = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ data, ssh.include.ravine_conf_name }) catch |err| switch (err) {
+        error.NameTooLong => return fail(world, "refused to rewrite SSH config because it is a symlink or not a regular file.", .refused),
+    };
+    var line_buf: [ssh.include.line_max]u8 = undefined;
+    const inc_line = ssh.include.lineOf(&line_buf, ravine_path) catch |err| switch (err) {
+        error.BadPath => return fail(world, "refused to rewrite SSH config because it is a symlink or not a regular file.", .refused),
+    };
+    say: {
+        world.err.print(
+            "ravine ssh-install: refused to rewrite SSH config because it is a symlink or not a regular file. Add this line at the top of your SSH config:\n{s}\n",
+            .{inc_line},
+        ) catch break :say;
+        world.err.flush() catch break :say;
+    }
+    return @backingInt(Exit.refused);
+}
+
+fn failInclude(world: *const World, err: ssh.include.Error, data: []const u8, uninstall: bool) u8 {
     return switch (err) {
         error.BadPath => fail(world, "the SSH config path or managed config path is not valid for OpenSSH.", .refused),
-        error.NotRegular => fail(world, "refused to rewrite SSH config because it is a symlink or not a regular file.", .refused),
+        error.NotRegular => failNotRegular(world, data, uninstall),
         error.NotYours => fail(world, "refused to rewrite SSH config because it is owned by another user.", .refused),
         error.WritableByOthers => fail(world, "refused to rewrite SSH config because group or others can write it.", .refused),
         error.TooLarge => fail(world, "refused to rewrite SSH config because it exceeds the size limit.", .refused),
@@ -174,11 +183,16 @@ test "B12: ravine ssh-install installs Include first, is idempotent, and --unins
     try testing.expect(std.mem.indexOf(u8, out_w.buffered(), "Installed Include") != null);
 
     var want_buf: [1024]u8 = undefined;
-    const want_line = try std.fmt.bufPrint(&want_buf, "Include \"{s}/ssh/config\"\nInclude \"{s}/ssh/remote.conf\"\n", .{ data_path, data_path });
+    const want_line = try std.fmt.bufPrint(&want_buf, "Include \"{s}/ssh/ravine.conf\"\n", .{data_path});
     const content = try sys.readFileAlloc(testing.allocator, cfg_path, 4096);
     defer testing.allocator.free(content);
     try testing.expectEqualStrings(want_line, content);
-    // The file of other machines' computers is made, with no entry, for its line to name.
+    // `ravine.conf` includes both local `ssh/config` and `ssh/remote.conf`, and both files exist.
+    var ravine_buf: sys.PathBuf = undefined;
+    const ravine_conf = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&ravine_buf, "{s}/ssh/ravine.conf", .{data_path}), 4096);
+    defer testing.allocator.free(ravine_conf);
+    try testing.expect(std.mem.indexOf(u8, ravine_conf, "/ssh/config\"") != null);
+    try testing.expect(std.mem.indexOf(u8, ravine_conf, "/ssh/remote.conf\"") != null);
     var remote_buf: sys.PathBuf = undefined;
     const remote_conf = try sys.readFileAlloc(testing.allocator, try sys.pathZ(&remote_buf, "{s}/ssh/remote.conf", .{data_path}), 4096);
     defer testing.allocator.free(remote_conf);
@@ -189,12 +203,12 @@ test "B12: ravine ssh-install installs Include first, is idempotent, and --unins
     try testing.expectEqual(@as(u8, 0), run(&world, data_path, .{ .ssh_config = cfg_path }));
     try testing.expect(std.mem.indexOf(u8, out_w.buffered(), "already first") != null);
 
-    // Settings an older install left, with the first line alone, gain the second.
+    // Settings an older install left, with two Include lines, collapse to the single ravine.conf line.
     {
         const fd = try sys.open(cfg_path, .write_create);
         defer sys.close(fd);
         var old_buf: [1024]u8 = undefined;
-        try sys.writeAll(fd, try std.fmt.bufPrint(&old_buf, "Include \"{s}/ssh/config\"\nHost prod\n", .{data_path}));
+        try sys.writeAll(fd, try std.fmt.bufPrint(&old_buf, "Include \"{s}/ssh/config\"\nInclude \"{s}/ssh/remote.conf\"\nHost prod\n", .{ data_path, data_path }));
     }
     out_w = .fixed(&out_buf);
     try testing.expectEqual(@as(u8, 0), run(&world, data_path, .{ .ssh_config = cfg_path }));
@@ -205,22 +219,17 @@ test "B12: ravine ssh-install installs Include first, is idempotent, and --unins
         var upgraded_buf: [1024]u8 = undefined;
         try testing.expectEqualStrings(try std.fmt.bufPrint(&upgraded_buf, "{s}Host prod\n", .{want_line}), upgraded);
     }
-    {
-        const fd = try sys.open(cfg_path, .write_create);
-        defer sys.close(fd);
-        try sys.writeAll(fd, want_line);
-    }
 
-    // Uninstall removes only Ravine's lines.
+    // Uninstall removes Ravine's line and keeps user content.
     out_w = .fixed(&out_buf);
     try testing.expectEqual(@as(u8, 0), run(&world, data_path, .{ .ssh_config = cfg_path, .uninstall = true }));
     try testing.expect(std.mem.indexOf(u8, out_w.buffered(), "Removed Include") != null);
     const after = try sys.readFileAlloc(testing.allocator, cfg_path, 4096);
     defer testing.allocator.free(after);
-    try testing.expectEqualStrings("", after);
+    try testing.expectEqualStrings("Host prod\n", after);
 }
 
-test "B12: ravine ssh-install refuses symlinks without overwriting them" {
+test "B12: ravine ssh-install refuses symlinks without overwriting them and prints the single Include line" {
     var root_buf: sys.PathBuf = undefined;
     const root_path = try makeTmpDir(&root_buf);
     defer removeTree(root_path);
@@ -239,7 +248,7 @@ test "B12: ravine ssh-install refuses symlinks without overwriting them" {
     const data_path = try sys.pathZ(&data_buf, "{s}/data", .{root_path});
 
     var out_buf: [512]u8 = undefined;
-    var err_buf: [512]u8 = undefined;
+    var err_buf: [1024]u8 = undefined;
     var out_w: std.Io.Writer = .fixed(&out_buf);
     var err_w: std.Io.Writer = .fixed(&err_buf);
     const env: default_data.TestEnv = .{ .pairs = &.{} };
@@ -247,4 +256,11 @@ test "B12: ravine ssh-install refuses symlinks without overwriting them" {
 
     try testing.expectEqual(@as(u8, 1), run(&world, data_path, .{ .ssh_config = link_cfg }));
     try testing.expect(std.mem.indexOf(u8, err_w.buffered(), "symlink") != null);
+    var want_buf: [512]u8 = undefined;
+    const want_line = try std.fmt.bufPrint(&want_buf, "Include \"{s}/ssh/ravine.conf\"", .{data_path});
+    try testing.expect(std.mem.indexOf(u8, err_w.buffered(), want_line) != null);
+    // Neither symlink nor target was modified.
+    const real_after = try sys.readFileAlloc(testing.allocator, real_cfg, 4096);
+    defer testing.allocator.free(real_after);
+    try testing.expectEqualStrings("Host prod\n", real_after);
 }

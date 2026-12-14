@@ -30,7 +30,8 @@
           "id": "no-root-no-downloads",
           "check": "No command ran as root and the server fetched nothing from the network."
         }
-      ]
+      ],
+      "at": "engine/test/command_test.zig::ravine server setup, update, and uninstall end-to-end with verified push, CA signing, and untouched data dir"
     },
     {
       "id": "second-mac-reaches-existing-computers",
@@ -51,7 +52,8 @@
           "id": "reaches-existing-computers",
           "check": "Mac B signs in to the running computer immediately and to the stopped computer once started, with no base image rebuild."
         }
-      ]
+      ],
+      "at": "app/Tests/RavineAppTests/MultiHostFleetTests.swift::addAlreadyInstalledServerSkipsInstallAndSignsCaKey"
     },
     {
       "id": "setup-names-what-only-root-can-do",
@@ -68,12 +70,14 @@
           "id": "root-command-shown-nothing-installed",
           "check": "Add server shows the single command to run as root and installs nothing until Check again passes."
         }
-      ]
+      ],
+      "at": "engine/test/command_test.zig::ravine server check reports ready, root_needed with exact root command, and newer_installed"
     }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Replaces manual binary copying and hand-editing engine/scripts/ravine-engine.service with a read-only check, verified push from the signed Mac app, and instant second-Mac onboarding via the server CA."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-14"
 }

@@ -47,8 +47,24 @@ pub const limits_profile = @import("build_options").limits_profile;
 /// gives every later message, and the states, events and outcomes of a helper's generation and
 /// policy numbers, which version 2 had not.
 pub const version: u16 = 9;
-/// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{9};
+/// The versions a reader of this build accepts, oldest first. Any other is refused with
+/// `version_unsupported`.
+pub const versions_read = [_]u16{ 8, 9 };
+
+/// The highest protocol version present in both `offered` and `versions_read`, or null when the
+/// two sets do not overlap.
+pub fn negotiateVersion(offered: []const u16) ?u16 {
+    var chosen: ?u16 = null;
+    for (offered) |v| {
+        if (std.mem.indexOfScalar(u16, &versions_read, v) == null) continue;
+        if (chosen) |best| {
+            if (v > best) chosen = v;
+        } else {
+            chosen = v;
+        }
+    }
+    return chosen;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -178,9 +194,17 @@ pub fn encodeHeader(header: Header, out: *[header_size]u8) void {
 pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
     if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.BadMagic;
     const v = std.mem.readInt(u16, bytes[4..6], .little);
-    if (std.mem.indexOfScalar(u16, &versions_read, v) == null) return error.VersionUnsupported;
-    const kind = std.enums.fromInt(Kind, std.mem.readInt(u16, bytes[6..8], .little)) orelse
+    const kind = std.enums.fromInt(Kind, std.mem.readInt(u16, bytes[6..8], .little)) orelse {
+        if (std.mem.indexOfScalar(u16, &versions_read, v) == null) return error.VersionUnsupported;
         return error.UnknownKind;
+    };
+    const version_ok = switch (kind) {
+        // `hello` carries `Hello.versions` so a client with a different newest version still
+        // reaches handshake version negotiation (or receives a clean `version_unsupported` reply).
+        .hello => v >= 1,
+        .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => std.mem.indexOfScalar(u16, &versions_read, v) != null,
+    };
+    if (!version_ok) return error.VersionUnsupported;
     const body_size = std.mem.readInt(u32, bytes[8..12], .little);
     if (body_size > body_size_max) return error.BodyTooLarge;
     return .{
@@ -1948,6 +1972,237 @@ pub fn encodeToBuffer(comptime T: type, value: *const T, buf: []u8) EncodeError!
     return w.written();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Protocol v8 compatibility codecs (shared by wire v8 negotiation and saved state v11 migration)
+// ---------------------------------------------------------------------------------------------
+
+pub fn portKindIsV8(kind: PortKind) bool {
+    return switch (kind) {
+        .oneshot_callback, .forward => true,
+        .preview => false,
+    };
+}
+
+pub fn errorCodeIsV8(code: ErrorCode) bool {
+    return switch (code) {
+        .port_grant_overlaps, .unknown_port_grant => false,
+        .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .content_differs, .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken, .unknown_panel, .panel_refused, .source_unreadable, .destination_exists, .import_too_large, .source_changed, .guest_disk_full, .nothing_to_import, .invalid_port, .service_granted, .unknown_service, .once_only => true,
+    };
+}
+
+pub fn acceptedIsV8(accepted: *const Accepted) bool {
+    return switch (tagOf(Accepted, accepted)) {
+        .ports_granted, .ports_revoked => false,
+        .unchanged, .op, .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => true,
+    };
+}
+
+pub fn replyIsV8(reply: *const Reply) bool {
+    return switch (reply.*) {
+        .accepted => |*a| acceptedIsV8(a),
+        .refused => |code| errorCodeIsV8(code),
+    };
+}
+
+/// Encodes `row` in protocol v8 / state v11 layout (no `granted_by` field).
+pub fn encodePortRowV8(w: anytype, row: *const PortRow) EncodeError!void {
+    try encode(w, PortId, &row.id);
+    try encode(w, ComputerId, &row.computer);
+    try encode(w, u16, &row.guest_port);
+    try encode(w, u16, &row.host_port);
+    try encode(w, PortKind, &row.kind);
+    try encode(w, PortState, &row.state);
+    try encode(w, u64, &row.expires_awake_ns);
+}
+
+/// Decodes a protocol v8 / state v11 `PortRow` and derives `granted_by` from its kind.
+pub fn decodePortRowV8(r: *Reader, out: *PortRow) DecodeError!void {
+    try decodeInto(PortId, r, &out.id);
+    try decodeInto(ComputerId, r, &out.computer);
+    try decodeInto(u16, r, &out.guest_port);
+    try decodeInto(u16, r, &out.host_port);
+    try decodeInto(PortKind, r, &out.kind);
+    const granted: PortGrantedBy = switch (out.kind) {
+        .oneshot_callback => .link,
+        .forward => .you,
+        .preview => return error.InvalidTag,
+    };
+    try decodeInto(PortState, r, &out.state);
+    try decodeInto(u64, r, &out.expires_awake_ns);
+    out.granted_by = granted;
+}
+
+/// Encodes `list` in protocol v8 `PortList` layout (rows only, skipping v9 `.preview` rows, no
+/// `listeners` or `grants`).
+pub fn encodePortListV8(w: anytype, list: *const PortList) EncodeError!void {
+    var count: u16 = 0;
+    for (list.rows.constSlice()) |*row| {
+        if (portKindIsV8(row.kind)) count += 1;
+    }
+    try writeInt(w, u16, count);
+    for (list.rows.constSlice()) |*row| {
+        if (portKindIsV8(row.kind)) try encodePortRowV8(w, row);
+    }
+}
+
+/// Decodes a protocol v8 `PortList`, leaving `listeners` and `grants` empty.
+pub fn decodePortListV8(r: *Reader, out: *PortList) DecodeError!void {
+    const count = try r.int(u16);
+    if (count > 128) return error.TooLong;
+    out.rows.len = count;
+    for (out.rows.items[0..count]) |*row| try decodePortRowV8(r, row);
+    out.listeners.len = 0;
+    out.grants.len = 0;
+}
+
+/// Whether `ev` existed in protocol v8 / state v11.
+pub fn eventIsV8(ev: *const Event) bool {
+    return switch (ev.*) {
+        .port_opening => |*p| portKindIsV8(p.kind),
+        .listeners_changed, .port_granted, .port_revoked => false,
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => true,
+    };
+}
+
+/// Encodes `ev` in protocol v8 / state v11 layout. Caller must check `eventIsV8(ev)`.
+pub fn encodeEventV8(w: anytype, ev: *const Event) EncodeError!void {
+    const Tag = std.meta.Tag(Event);
+    const tag = tagOf(Event, ev);
+    const is_port_opening = switch (tag) {
+        .port_opening => true,
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => false,
+    };
+    if (is_port_opening) {
+        try writeInt(w, u8, @backingInt(Tag.port_opening));
+        try encodePortRowV8(w, constCaseOf(Event, "port_opening", ev));
+        return;
+    }
+    try encode(w, Event, ev);
+}
+
+/// Decodes a protocol v8 / state v11 `Event`, refusing v9-only tags and `.preview` ports.
+pub fn decodeEventV8(r: *Reader, out: *Event) DecodeError!void {
+    const Tag = std.meta.Tag(Event);
+    const tag = std.enums.fromInt(Tag, try r.int(u8)) orelse return error.InvalidTag;
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    const kind: enum { port_opening, v9_only, common } = switch (tag) {
+        .port_opening => .port_opening,
+        .listeners_changed, .port_granted, .port_revoked => .v9_only,
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => .common,
+    };
+    switch (kind) {
+        .v9_only => return error.InvalidTag,
+        .port_opening => {
+            out.* = .{ .port_opening = undefined };
+            try decodePortRowV8(r, caseOf(Event, "port_opening", out));
+            return;
+        },
+        .common => {},
+    }
+    const u = @typeInfo(Event).@"union";
+    inline for (u.field_names, u.field_types) |name, F| {
+        if (tag == @field(Tag, name)) {
+            out.* = @unionInit(Event, name, undefined);
+            try decodeInto(F, r, caseOf(Event, name, out));
+        }
+    }
+}
+
+pub fn encodeEventRecordV8(w: anytype, rec: *const EventRecord) EncodeError!void {
+    try encode(w, EventSeq, &rec.seq);
+    try encode(w, bool, &rec.ends_input);
+    try encodeEventV8(w, &rec.event);
+}
+
+pub fn decodeEventRecordV8(r: *Reader, out: *EventRecord) DecodeError!void {
+    try decodeInto(EventSeq, r, &out.seq);
+    try decodeInto(bool, r, &out.ends_input);
+    try decodeEventV8(r, &out.event);
+}
+
+pub fn encodeEventsV8(events: *const Events, buf: []u8) EncodeError![]u8 {
+    var w: BufferWriter = .{ .buf = buf };
+    try encode(&w, HistoryId, &events.history);
+    try writeInt(&w, u16, events.records.len);
+    for (events.records.constSlice()) |*rec| try encodeEventRecordV8(&w, rec);
+    return w.written();
+}
+
+pub noinline fn decodeEventsV8(bytes: []const u8, out: *Events) DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: Reader = .{ .bytes = bytes };
+    try decodeInto(HistoryId, &r, &out.history);
+    const count = try r.int(u16);
+    if (count > events_per_message_max) return error.TooLong;
+    out.records.len = count;
+    for (out.records.items[0..count]) |*rec| try decodeEventRecordV8(&r, rec);
+    try r.finish();
+}
+
+pub fn encodeReplyBodyV8(body: *const ReplyBody, buf: []u8) EncodeError![]u8 {
+    var w: BufferWriter = .{ .buf = buf };
+    const Tag = std.meta.Tag(ReplyBody);
+    switch (tagOf(ReplyBody, body)) {
+        .call => try encode(&w, ReplyBody, body),
+        .stop_engine => try encode(&w, ReplyBody, body),
+        .read => {
+            const read_reply = constCaseOf(ReplyBody, "read", body);
+            const is_ports = switch (tagOf(ReadReply, read_reply)) {
+                .ports_list => true,
+                .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => false,
+            };
+            if (is_ports) {
+                try writeInt(&w, u8, @backingInt(Tag.read));
+                try writeInt(&w, u8, @backingInt(std.meta.Tag(ReadReply).ports_list));
+                try encodePortListV8(&w, constCaseOf(ReadReply, "ports_list", read_reply));
+            } else {
+                try encode(&w, ReplyBody, body);
+            }
+        },
+    }
+    return w.written();
+}
+
+pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var r: Reader = .{ .bytes = bytes };
+    const Tag = std.meta.Tag(ReplyBody);
+    const tag = std.enums.fromInt(Tag, try r.int(u8)) orelse return error.InvalidTag;
+    switch (tag) {
+        .call => {
+            out.* = .{ .call = undefined };
+            try decodeInto(Reply, &r, caseOf(ReplyBody, "call", out));
+        },
+        .stop_engine => {
+            out.* = .{ .stop_engine = undefined };
+            try decodeInto(EngineStopReply, &r, caseOf(ReplyBody, "stop_engine", out));
+        },
+        .read => {
+            out.* = .{ .read = undefined };
+            const rr = caseOf(ReplyBody, "read", out);
+            const RTag = std.meta.Tag(ReadReply);
+            const rtag = std.enums.fromInt(RTag, try r.int(u8)) orelse return error.InvalidTag;
+            const is_ports = switch (rtag) {
+                .ports_list => true,
+                .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => false,
+            };
+            if (is_ports) {
+                rr.* = .{ .ports_list = undefined };
+                try decodePortListV8(&r, caseOf(ReadReply, "ports_list", rr));
+            } else {
+                const u = @typeInfo(ReadReply).@"union";
+                inline for (u.field_names, u.field_types) |name, F| {
+                    if (rtag == @field(RTag, name)) {
+                        rr.* = @unionInit(ReadReply, name, undefined);
+                        try decodeInto(F, &r, caseOf(ReadReply, name, rr));
+                    }
+                }
+            }
+        },
+    }
+    try r.finish();
+}
+
 /// Encodes the `Read` of `history` and `c` into `buf`, as `encodeToBuffer(Read, ...)` does, from
 /// the call where it is: a `Read` built to encode would copy the call, the size of its largest
 /// case (an extension's manifest), onto the stack of the caller.
@@ -2035,15 +2290,33 @@ test "a header round-trips and its reserved bytes must be zero" {
 
     var bad = bytes;
 
-    // Version 1, of before computers were peers, 2 and 3, of before the welcome's nonce and the
-    // hosts read, 4, of before rules and asks, 5, of before tool rules and extensions, 6, of
-    // before files imported from your Mac, 7, of before services, 8, of before ports reached from
-    // your Mac, and a later one.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 10 }) |other| {
+    // Versions outside `versions_read` (8, 9) are refused on non-hello frames.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 10 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));
     }
+    // Version 8 is accepted on any frame now that `versions_read` holds `{ 8, 9 }`.
+    bad = bytes;
+    std.mem.writeInt(u16, bad[4..6], 8, .little);
+    try testing.expectEqual(@as(u16, 8), (try decodeHeader(&bad)).version);
+    // `hello` frames with any version >= 1 decode so handshake version negotiation inspects `Hello.versions`.
+    for ([_]u16{ 1, 7, 8, 9, 10 }) |ver| {
+        const hh: Header = .{ .version = ver, .kind = .hello, .body_size = 0, .body_crc = crc32c(""), .session = 0, .number = 0 };
+        encodeHeader(hh, &bad);
+        try testing.expectEqual(ver, (try decodeHeader(&bad)).version);
+    }
+    const zero_hello: Header = .{ .version = 0, .kind = .hello, .body_size = 0, .body_crc = crc32c(""), .session = 0, .number = 0 };
+    encodeHeader(zero_hello, &bad);
+    try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));
+
+    try testing.expectEqual(@as(?u16, 8), negotiateVersion(&.{ 7, 8 }));
+    try testing.expectEqual(@as(?u16, 9), negotiateVersion(&.{ 8, 9 }));
+    try testing.expectEqual(@as(?u16, 9), negotiateVersion(&.{ 8, 9, 10 }));
+    try testing.expectEqual(@as(?u16, null), negotiateVersion(&.{7}));
+    try testing.expectEqual(@as(?u16, null), negotiateVersion(&.{10}));
+    try testing.expectEqual(@as(?u16, null), negotiateVersion(&.{}));
+
     try testing.expectEqual(FrameVerdict{ .refuse = .version_unsupported }, headerVerdict(error.VersionUnsupported));
 
     bad = bytes;

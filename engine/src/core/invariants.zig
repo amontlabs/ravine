@@ -584,6 +584,7 @@ fn checkAttachments(attachments: []const api.AttachmentRow) InvariantError!void 
 
 fn checkPorts(ports: []const api.PortRow) InvariantError!void {
     const first: u32 = limits.host_port_first;
+    const legacy_first: u32 = limits.legacy_host_port_first;
     for (ports, 0..) |*p, i| {
         // A callback is a link's, and only a link's port is one; a forward names a port of the
         // computer, and its preview none.
@@ -602,9 +603,14 @@ fn checkPorts(ports: []const api.PortRow) InvariantError!void {
         };
         if (!granted) return error.PortNotGranted;
         // A callback's port is the one of its `redirect_uri`, on your Mac as in the computer;
-        // any other is one the engine gave, from the first on.
+        // any other is one the engine gave, from the first on (or from `legacy_host_port_first`
+        // for a forward carried across a v11 / protocol v8 upgrade).
         const given = p.host_port >= first and p.host_port < first + limits.host_ports;
-        if (!given and p.host_port != p.guest_port) return error.HostPortOutOfRange;
+        const legacy_forward = switch (p.kind) {
+            .forward => p.host_port >= legacy_first and p.host_port < legacy_first + limits.ports,
+            .oneshot_callback, .preview => false,
+        };
+        if (!given and !legacy_forward and p.host_port != p.guest_port) return error.HostPortOutOfRange;
         for (ports[0..i]) |*earlier| {
             if (earlier.host_port == p.host_port) return error.HostPortNotUnique;
             if (earlier.computer == p.computer and earlier.guest_port == p.guest_port) return error.GuestPortNotUnique;

@@ -110,6 +110,7 @@ extension FFI {
 
             let status = try client.engineStatus()
             #expect(status.version == 9)
+            #expect(client.handle.protocolVersion() == 9)
             let snapshot = try client.snapshot()
             #expect(snapshot.history == status.history)
             // The history the follow names is the one the state is written with.
@@ -262,6 +263,7 @@ extension FFI {
             let during = try client.snapshot()
             #expect(during.history == snapshot.history)
             client.close()
+            #expect(client.handle.protocolVersion() == 0)
             #expect(woke.wait(timeout: .now() + 5) == .success)
             #expect(found.get()?.code == .handleClosed)
             #expect(FFI.code { _ = try client.engineStatus() } == .handleClosed)

@@ -37,7 +37,7 @@ extension HostReachability {
     var connectionMark: EngineConnection {
         switch self {
         case .live: .connected
-        case .connecting: .connecting
+        case .connecting, .updating, .updateMacApp: .connecting
         case .offline: .disconnected
         }
     }
@@ -73,11 +73,11 @@ struct FleetWindowContent: View {
     }
 }
 
-// MARK: - Host list
+// MARK: - Server sidebar
 
-/// The hosts beside the stage, shown once a remote host is registered: This Mac first, then each
-/// host by name, each with whether it is reached and the computers last seen on it. A host not
-/// reached stays listed, its computers dimmed.
+/// The servers beside the stage, shown once a remote server is registered: This Mac first, then
+/// each server by name, each with whether it is reached and the computers last seen on it. A
+/// server not reached stays listed, its computers dimmed.
 struct FleetHostSidebar: View {
     let fleet: FleetStore
     let shell: ShellState
@@ -98,15 +98,20 @@ struct FleetHostSidebar: View {
             }
             Hairline()
             HStack {
-                ActionButton(title: "Hosts", symbol: "server.rack", role: .ghost, size: .compact) {
-                    shell.open(.hosts)
+                ActionButton(
+                    title: DesignCopy.Onboarding.hostsTitle,
+                    symbol: "server.rack",
+                    role: .ghost,
+                    size: .compact
+                ) {
+                    shell.openServers(.list)
                 }
                 .accessibilityIdentifier(RavineAccessibilityID.hostSidebarManage)
                 Spacer(minLength: 0)
                 let asks = fleet.pendingAsks.count
                 if asks > 0 {
                     StatusBadge(text: "\(asks) waiting", tone: .attention)
-                        .help("Held requests on every host")
+                        .help("Held requests across all servers")
                 }
             }
             .padding(.horizontal, 8)
@@ -117,7 +122,7 @@ struct FleetHostSidebar: View {
         .overlay(alignment: .trailing) { Hairline(vertical: true) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(RavineAccessibilityID.hostSidebar)
-        .accessibilityLabel("Hosts")
+        .accessibilityLabel(DesignCopy.Onboarding.hostsTitle)
     }
 }
 
@@ -144,7 +149,7 @@ private struct FleetHostGroupView: View {
                     Spacer(minLength: 4)
                     Text(group.reachability.badge())
                         .font(.ravineMono(.caption))
-                        .foregroundStyle(group.reachability.isLive ? palette.ink3 : palette.crimsonText)
+                        .foregroundStyle(OnboardingCopy.reachabilityColor(group.reachability, palette: palette))
                         .lineLimit(1)
                         .truncationMode(.head)
                 }
@@ -202,189 +207,197 @@ private struct FleetComputerRowView: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 6)
         .help(row.qualifiedName)
-        .accessibilityLabel(row.actionsEnabled ? row.qualifiedName : "\(row.qualifiedName), host offline")
+        .accessibilityLabel(row.actionsEnabled ? row.qualifiedName : "\(row.qualifiedName), server offline")
     }
 }
 
-// MARK: - Hosts panel
+// MARK: - Servers panel
 
-/// The remote hosts: each with its SSH destination and whether it is reached, the command that
-/// grows its XFS store, and its removal; and the form that adds one.
+/// The floating Servers panel (`500`pt): navigates between the server list, one server's status
+/// & maintenance, the 4-step Add server flow, and This Mac's SSH / CLI links.
 struct HostsPanel: View {
     let fleet: FleetStore
+    let shell: ShellState
     let onClose: @MainActor () -> Void
 
-    @State private var name = ""
-    @State private var target = ""
-    @State private var dataDir = ""
-    @State private var problem: String?
-    @State private var confirmingRemoval: String?
-    @State private var removing: String?
-    @State private var copiedGrow: String?
+    @State private var growOpen = false
+    @State private var removeAsk: String?
+    @State private var uninstalling = false
+    @State private var uninstallFeedback: String?
+    @State private var isMounted = true
 
     @Environment(\.palette) private var palette
 
-    private static let width: CGFloat = 440
+    private static let width: CGFloat = 500
 
-    private var entry: HostEntry {
-        let dir = dataDir.trimmingCharacters(in: .whitespaces)
-        return HostEntry(
-            name: name.trimmingCharacters(in: .whitespaces),
-            sshTarget: target.trimmingCharacters(in: .whitespaces),
-            remoteDataDir: dir.isEmpty ? nil : dir)
+    private var resolvedRoute: ServersPanelRoute {
+        if case .server(let name) = shell.serversRoute,
+           !fleet.remoteHosts.contains(where: { $0.name == name }) {
+            return .list
+        }
+        return shell.serversRoute
+    }
+
+    private var headerTitle: String {
+        switch resolvedRoute {
+        case .list: DesignCopy.Onboarding.hostsTitle
+        case .server(let name): name
+        case .add: DesignCopy.Onboarding.addHost
+        case .thisMac: DesignCopy.Onboarding.thisMac
+        }
     }
 
     var body: some View {
         FloatingPanelLayer(
-            width: Self.width, onDismiss: onClose, accessibilityIdentifier: RavineAccessibilityID.panelHosts,
-            accessibilityTitle: "Hosts", topInset: 64, dimBackdrop: false
+            width: Self.width,
+            onDismiss: {
+                if !uninstalling {
+                    onClose()
+                }
+            },
+            accessibilityIdentifier: RavineAccessibilityID.panelHosts,
+            accessibilityTitle: DesignCopy.Onboarding.hostsTitle,
+            topInset: 52,
+            dimBackdrop: false
         ) {
             VStack(alignment: .leading, spacing: 0) {
-                PanelHeader(title: "Hosts", closeAccessibilityIdentifier: RavineAccessibilityID.panelHostsClose, onClose: onClose) {
-                    EmptyView()
-                }
+                header
                 Hairline()
-                if !fleet.remoteHosts.isEmpty {
-                    VStack(spacing: 0) {
-                        ForEach(fleet.remoteHosts, id: \.name) { host in
-                            hostRow(host)
-                            Hairline()
-                        }
-                    }
-                }
-                addForm
+                content
             }
             .background(palette.e3)
         }
-        // The tracer checks the panels on screen against the one `ShellState` shows.
-        .onAppear { AppKitTracerBridge.shared.notePanelMounted(.hosts, mounted: true) }
-        .onDisappear { AppKitTracerBridge.shared.notePanelMounted(.hosts, mounted: false) }
+        .onExitCommand {
+            guard !uninstalling else { return }
+            if !handleEscape() {
+                onClose()
+            }
+        }
+        .onAppear {
+            isMounted = true
+            if shell.serversRoute == .add, case .live = fleet.addServerStage {
+                fleet.resetAddServer()
+            }
+            shell.registerInlineOverlayEscape(for: .panel(.hosts)) { handleEscape() }
+            // The tracer checks the panels on screen against the one `ShellState` shows.
+            AppKitTracerBridge.shared.notePanelMounted(.hosts, mounted: true)
+        }
+        .onDisappear {
+            isMounted = false
+            shell.clearInlineOverlayEscape(for: .panel(.hosts))
+            ShellState.releaseOrphanedResponder()
+            AppKitTracerBridge.shared.notePanelMounted(.hosts, mounted: false)
+        }
+        .onChange(of: shell.serversRoute) { previous, route in
+            if previous == .add, route != .add {
+                ShellState.releaseDismissedPanelFocus()
+            }
+            growOpen = false
+            removeAsk = nil
+            if route != .list {
+                uninstallFeedback = nil
+            }
+            if route == .add, case .live = fleet.addServerStage {
+                fleet.resetAddServer()
+            }
+        }
     }
 
-    private func hostRow(_ host: HostEntry) -> some View {
-        let reach = fleet.reachability(of: host.id)
-        let syncError = fleet.sshSyncErrors[host.id]
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                ConnectionDot(connection: reach.connectionMark)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: host.name)
-                        .font(.ravine(.small, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                    Text(verbatim: host.sshTarget)
-                        .font(.ravineMono(.caption))
-                        .foregroundStyle(palette.ink3)
-                        .lineLimit(1)
+    private var header: some View {
+        HStack(spacing: 6) {
+            if resolvedRoute != .list {
+                ActionButton(
+                    title: DesignCopy.Onboarding.back,
+                    symbol: "chevron.left",
+                    role: .ghost,
+                    size: .compact
+                ) {
+                    guard !uninstalling else { return }
+                    shell.serversRoute = .list
                 }
-                Spacer(minLength: 6)
-                Text(reach.badge())
-                    .font(.ravineMono(.caption))
-                    .foregroundStyle(reach.isLive ? palette.ink3 : palette.crimsonText)
-                    .lineLimit(1)
-                if fleet.platform(of: host.id) != .mac, let grow = fleet.storeGrowCommand(for: host.id) {
-                    IconButton(
-                        symbol: copiedGrow == host.name ? "checkmark" : "externaldrive.badge.plus",
-                        title: "Copy: \(grow)", compact: true
-                    ) {
-                        Clipboard.copy(grow)
-                        copiedGrow = host.name
+                .disabled(uninstalling)
+                .accessibilityIdentifier(RavineAccessibilityID.panelHostsBack)
+            }
+            Text(verbatim: headerTitle)
+                .font(.ravine(.title, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+            IconButton(symbol: "xmark", title: "Close (esc)") {
+                guard !uninstalling else { return }
+                onClose()
+            }
+            .disabled(uninstalling)
+            .accessibilityIdentifier(RavineAccessibilityID.panelHostsClose)
+        }
+        .padding(.leading, resolvedRoute == .list ? 14 : 6)
+        .padding(.trailing, 8)
+        .frame(height: 44)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch resolvedRoute {
+        case .list:
+            ServersListView(
+                fleet: fleet,
+                shell: shell,
+                uninstallFeedback: uninstallFeedback,
+                onDismissFeedback: { uninstallFeedback = nil })
+
+        case .server(let name):
+            if let host = fleet.remoteHosts.first(where: { $0.name == name }) {
+                ServerDetailView(
+                    fleet: fleet,
+                    host: host,
+                    growOpen: $growOpen,
+                    removeAsk: $removeAsk,
+                    uninstalling: $uninstalling
+                ) { feedback in
+                    guard isMounted, shell.panel == .hosts else { return }
+                    uninstallFeedback = feedback
+                    if shell.serversRoute == .server(name) {
+                        shell.serversRoute = .list
                     }
-                    .accessibilityIdentifier(RavineAccessibilityID.panelHostsGrowStore)
-                }
-                if confirmingRemoval == host.name {
-                    ActionButton(title: "Remove", role: .destructive, size: .compact, isBusy: removing == host.name) {
-                        remove(host.name)
-                    }
-                } else {
-                    IconButton(symbol: "minus.circle", title: "Remove \(host.name)", compact: true) {
-                        confirmingRemoval = host.name
-                    }
-                    .accessibilityIdentifier(RavineAccessibilityID.panelHostsRemove)
                 }
             }
-            .padding(.horizontal, 14)
-            .frame(height: 48)
-            if let syncError {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(palette.amberText)
-                        .accessibilityHidden(true)
-                    Text(verbatim: syncError)
-                        .font(.ravine(.caption))
-                        .foregroundStyle(palette.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.amberWash)
-            }
+
+        case .add:
+            AddServerView(
+                fleet: fleet,
+                onOpenServer: { serverName in
+                    fleet.select(host: .remote(serverName))
+                    fleet.store(for: .remote(serverName))?.showOverview()
+                    onClose()
+                },
+                onDone: {
+                    shell.serversRoute = .list
+                })
+
+        case .thisMac:
+            ThisMacView(fleet: fleet)
         }
     }
 
-    private var addForm: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionHeader("Add host")
-            HStack(spacing: 8) {
-                RavineTextField(
-                    placeholder: "name", text: $name, compact: true, monospaced: true,
-                    accessibilityIdentifier: RavineAccessibilityID.panelHostsNameField, onSubmit: add)
-                    .frame(width: 120)
-                RavineTextField(
-                    placeholder: "user@devbox", text: $target, compact: true, monospaced: true,
-                    accessibilityIdentifier: RavineAccessibilityID.panelHostsTargetField, onSubmit: add)
-            }
-            RavineTextField(
-                placeholder: "Data folder on the host (optional)", text: $dataDir, compact: true, monospaced: true,
-                accessibilityIdentifier: RavineAccessibilityID.panelHostsDataDirField, onSubmit: add)
-            HStack {
-                if let problem {
-                    Text(problem)
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.carmine)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-                ActionButton(title: "Add", role: .primary, size: .compact) { add() }
-                    .disabled(entry.name.isEmpty || entry.sshTarget.isEmpty)
-                    .accessibilityIdentifier(RavineAccessibilityID.panelHostsAdd)
-            }
+    @MainActor
+    private func handleEscape() -> Bool {
+        if uninstalling { return true }
+        if removeAsk != nil {
+            removeAsk = nil
+            return true
         }
-        .padding(14)
-        .onChange(of: name) { problem = nil }
-        .onChange(of: target) { problem = nil }
-        .onChange(of: dataDir) { problem = nil }
-    }
-
-    private func add() {
-        do {
-            try fleet.addHost(entry)
-            name = ""
-            target = ""
-            dataDir = ""
-        } catch {
-            problem = error.errorDescription
+        if resolvedRoute != .list {
+            shell.serversRoute = .list
+            return true
         }
-    }
-
-    private func remove(_ host: String) {
-        removing = host
-        Task { @MainActor in
-            do {
-                try await fleet.removeHost(host)
-            } catch {
-                problem = error.localizedDescription
-            }
-            removing = nil
-            confirmingRemoval = nil
-        }
+        return false
     }
 }
 
 // MARK: - Secrets
 
-/// Said above a remote host's secrets: root on that host can read them.
+/// Said above a remote server's secrets: root on that server can read them.
 struct FleetSecretsDisclosure: View {
     @Environment(\.fleetHost) private var fleetHost
     @Environment(\.palette) private var palette

@@ -2,13 +2,21 @@ import AppKit
 import RavineAppCore
 import SwiftUI
 
+/// Which subview of the Servers panel (`ShellPanel.hosts`) is shown.
+public enum ServersPanelRoute: Equatable, Sendable {
+    case list
+    case server(String)
+    case add
+    case thisMac
+}
+
 /// The floating panels of the window. One shows at a time.
 enum ShellPanel: Hashable, Sendable {
     case newComputer
     case jumpTo
     /// Every extension the engine holds: inspect, import, install, disable, enable, remove.
     case extensions
-    /// The remote hosts the app follows: add, remove, and grow a host's store.
+    /// The servers the app follows: list, one server, Add server, and This Mac.
     case hosts
 }
 
@@ -51,6 +59,7 @@ struct PendingRecordNavigation: Equatable, Sendable {
 @MainActor @Observable
 final class ShellState {
     private(set) var overlay: ShellOverlay = .none
+    public var serversRoute: ServersPanelRoute = .list
     private(set) var docks: [DockHost: DockContent] = [:]
     private(set) var pendingRecordNavigation: PendingRecordNavigation?
     /// Inline confirmation strip under the titlebar for Stop, Drop, or Restore.
@@ -92,6 +101,12 @@ final class ShellState {
     /// Shows `panel`, in place of whatever showed.
     func open(_ panel: ShellPanel) {
         set(.panel(panel), "shell.open")
+    }
+
+    /// Opens the Servers panel directly at `route`.
+    public func openServers(_ route: ServersPanelRoute = .list) {
+        serversRoute = route
+        open(.hosts)
     }
 
     /// Shows `panel`, or closes it when it is the one that shows.
@@ -333,6 +348,9 @@ final class ShellState {
     private func set(_ next: ShellOverlay, _ name: String) {
         let before = overlay
         overlay = next
+        if case .panel(.hosts) = before, next != .panel(.hosts) {
+            serversRoute = .list
+        }
         let openingPanel: Bool = if case .panel = next { next != before } else { false }
         let closingPanel: Bool = if case .panel(let was) = before { next != .panel(was) } else { false }
         if openingPanel || closingPanel { Self.releaseDismissedPanelFocus() }

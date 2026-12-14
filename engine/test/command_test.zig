@@ -4920,3 +4920,458 @@ test "computers setup --recipe on a registered host sends the recipe and its loc
     stopped = true;
     try engine_at.stop();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Onboarding & servers (`word-server`, `server-ssh-certificate-authority`,
+// `server-set-up-from-add-server`, `server-updated-and-uninstalled`, single `ravine.conf`)
+// ---------------------------------------------------------------------------------------------
+
+fn runProgramWithHome(home: []const u8, args: []const []const u8) !Ran {
+    const tio = testing.io;
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    const home_env = try std.fmt.allocPrint(gpa, "HOME={s}", .{home});
+    defer gpa.free(home_env);
+    try argv.appendSlice(gpa, &.{ "/usr/bin/env", home_env, ravine_bin.path });
+    try argv.appendSlice(gpa, args);
+    var child = try std.process.spawn(tio, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(tio);
+    var buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var reader: std.Io.File.MultiReader = undefined;
+    reader.init(gpa, tio, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer reader.deinit();
+    while (reader.fill(64, .none)) |_| {} else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    try reader.checkAnyError();
+    const term = try child.wait(tio);
+    const out = try reader.toOwnedSlice(0);
+    errdefer gpa.free(out);
+    const err = try reader.toOwnedSlice(1);
+    const code: u8 = switch (term) {
+        .exited => |c| c,
+        .signal, .stopped, .unknown => {
+            gpa.free(err);
+            return error.TestUnexpectedResult;
+        },
+    };
+    return .{ .code = code, .out = out, .err = err };
+}
+
+fn makeEd25519PubLine(seed: u8, comment: []const u8) ![]u8 {
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(seed));
+    const prefix = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20";
+    var blob: [prefix.len + 32]u8 = undefined;
+    @memcpy(blob[0..prefix.len], prefix);
+    @memcpy(blob[prefix.len..], &kp.public_key.bytes);
+    const b64_len = std.base64.standard.Encoder.calcSize(blob.len);
+    var b64_buf: [128]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(b64_buf[0..b64_len], &blob);
+    return std.fmt.allocPrint(gpa, "ssh-ed25519 {s} {s}\n", .{ b64, comment });
+}
+
+fn makeEd25519Base64(seed: u8) ![]u8 {
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(seed));
+    const prefix = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20";
+    var blob: [prefix.len + 32]u8 = undefined;
+    @memcpy(blob[0..prefix.len], prefix);
+    @memcpy(blob[prefix.len..], &kp.public_key.bytes);
+    const b64_len = std.base64.standard.Encoder.calcSize(blob.len);
+    const out = try gpa.alloc(u8, b64_len);
+    _ = std.base64.standard.Encoder.encode(out, &blob);
+    return out;
+}
+
+fn writeExe(dir: [:0]const u8, name: []const u8, body: []const u8) ![:0]const u8 {
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, name });
+    const fd = try sys.open(path, .write_create);
+    defer sys.close(fd);
+    try sys.writeAll(fd, body);
+    try sys.chmod(path, 0o755);
+    const out = try gpa.allocSentinel(u8, path.len, 0);
+    @memcpy(out, path);
+    return out;
+}
+
+test "ravine server sign-key signs an Ed25519 pubkey into a certificate and rejects invalid keys or damaged CA" {
+    var tmp = try support.TmpDir.make("cmd-sign-key");
+    defer tmp.remove();
+
+    const pub_line = try makeEd25519PubLine(0x31, "mac-a");
+    defer gpa.free(pub_line);
+
+    const signed = try runProgram(&.{ "server", "sign-key", "--data", tmp.path() }, pub_line);
+    defer signed.deinit();
+    try signed.expectCode(0);
+    try testing.expectEqualStrings("", signed.err);
+    try testing.expect(std.mem.startsWith(u8, signed.out, "ssh-ed25519-cert-v01@openssh.com "));
+    try testing.expect(std.mem.endsWith(u8, signed.out, " ravine-client\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, signed.out, "\n"));
+
+    // Real ssh-keygen -L inspection when available.
+    const keygen_bin: [:0]const u8 = "/usr/bin/ssh-keygen";
+    if (sys.stat(keygen_bin)) |_| {
+        try sys.writeFileAtomic(tmp.path(), "client-cert.pub", signed.out);
+        var cert_buf: sys.PathBuf = undefined;
+        const cert_path = try tmp.sub(&cert_buf, "client-cert.pub");
+        var child = try std.process.spawn(testing.io, .{
+            .argv = &.{ keygen_bin, "-L", "-f", cert_path },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        defer child.kill(testing.io);
+        var buf: std.Io.File.MultiReader.Buffer(2) = undefined;
+        var reader: std.Io.File.MultiReader = undefined;
+        reader.init(gpa, testing.io, buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer reader.deinit();
+        while (reader.fill(64, .none)) |_| {} else |err| switch (err) {
+            error.EndOfStream => {},
+            else => |e| return e,
+        }
+        try reader.checkAnyError();
+        const term = try child.wait(testing.io);
+        const out = try reader.toOwnedSlice(0);
+        defer gpa.free(out);
+        const err_out = try reader.toOwnedSlice(1);
+        defer gpa.free(err_out);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+        try expectHolds(out, "Type: ssh-ed25519-cert-v01@openssh.com user certificate");
+        try expectHolds(out, "ravine");
+        try expectHolds(out, "permit-port-forwarding");
+        try expectHolds(out, "permit-pty");
+    } else |_| {}
+
+    // Invalid key exits 1.
+    const bad = try runProgram(&.{ "server", "sign-key", "--data", tmp.path() }, "ssh-rsa AAAA bad\n");
+    defer bad.deinit();
+    try bad.expectCode(1);
+    try testing.expectEqualStrings("", bad.out);
+
+    // Damaged CA exits 2.
+    var base_buf: sys.PathBuf = undefined;
+    const base_dir = try tmp.sub(&base_buf, "base");
+    try sys.writeFileAtomic(base_dir, "user_ca", "not-a-valid-ca\n");
+    const damaged = try runProgram(&.{ "server", "sign-key", "--data", tmp.path() }, pub_line);
+    defer damaged.deinit();
+    try damaged.expectCode(2);
+    try testing.expectEqualStrings("", damaged.out);
+}
+
+test "ravine server check reports ready, root_needed with exact root command, and newer_installed" {
+    var tmp = try support.TmpDir.make("cmd-srv-check");
+    defer tmp.remove();
+
+    var ready_buf: sys.PathBuf = undefined;
+    const ready_ssh = try io.remote.writeFakeSsh(
+        tmp.path(),
+        "ssh-ready",
+        \\cat >/dev/null
+        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=ok\ncow_state=ok\ncow_detail=XFS reflink\nlinger_state=on\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
+    ,
+        &ready_buf,
+    );
+    const ready = try runProgram(&.{ "server", "check", "me@gpu-box", "--ssh-path", ready_ssh }, null);
+    defer ready.deinit();
+    try ready.expectCode(0);
+    try expectHolds(ready.out, "Outcome: ready\n");
+    try expectHolds(ready.out, "System: Linux x86_64 (Ubuntu 26.04)\n");
+    try expectHolds(ready.out, "/dev/kvm: ok");
+    try expectHolds(ready.out, "Copy-on-write storage: ok (XFS reflink)");
+    try expectHolds(ready.out, "User systemd linger: ok");
+
+    var root_buf: sys.PathBuf = undefined;
+    const root_ssh = try io.remote.writeFakeSsh(
+        tmp.path(),
+        "ssh-root",
+        \\cat >/dev/null
+        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=denied\ncow_state=ok\ncow_detail=Btrfs\nlinger_state=off\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
+    ,
+        &root_buf,
+    );
+    const root_needed = try runProgram(&.{ "server", "check", "me@gpu-box", "--ssh-path", root_ssh }, null);
+    defer root_needed.deinit();
+    try root_needed.expectCode(1);
+    try expectHolds(root_needed.out, "Outcome: root_needed\n");
+    try expectHolds(root_needed.out, "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'");
+
+    var newer_buf: sys.PathBuf = undefined;
+    const newer_ssh = try io.remote.writeFakeSsh(
+        tmp.path(),
+        "ssh-newer",
+        \\cat >/dev/null
+        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=ok\ncow_state=ok\ncow_detail=XFS reflink\nlinger_state=on\nravine_path=/home/me/.local/bin/ravine\nravine_version=ravine 9.9.9, protocol 99\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n'
+    ,
+        &newer_buf,
+    );
+    const newer = try runProgram(&.{ "server", "check", "me@gpu-box", "--ssh-path", newer_ssh }, null);
+    defer newer.deinit();
+    try newer.expectCode(1);
+    try expectHolds(newer.out, "Outcome: newer_installed\n");
+    try expectHolds(newer.out, "update Ravine on this Mac");
+}
+
+test "ravine server setup, update, and uninstall end-to-end with verified push, CA signing, and untouched data dir" {
+    var tmp = try support.TmpDir.make("cmd-srv-e2e");
+    defer tmp.remove();
+
+    var mac_a_buf: sys.PathBuf = undefined;
+    const mac_a = try tmp.sub(&mac_a_buf, "mac-a");
+    try sys.mkdirPrivate(mac_a);
+    var mac_b_buf: sys.PathBuf = undefined;
+    const mac_b = try tmp.sub(&mac_b_buf, "mac-b");
+    try sys.mkdirPrivate(mac_b);
+    var srv_home_buf: sys.PathBuf = undefined;
+    const srv_home = try tmp.sub(&srv_home_buf, "srv-home");
+    try sys.mkdirPrivate(srv_home);
+    var srv_data_buf: sys.PathBuf = undefined;
+    const srv_data = try sys.pathZ(&srv_data_buf, "{s}/.local/share/ravine", .{srv_home});
+    try sys.mkdirPrivate(try sys.pathZ(&mac_b_buf, "{s}/.local", .{srv_home}));
+    try sys.mkdirPrivate(try sys.pathZ(&mac_b_buf, "{s}/.local/share", .{srv_home}));
+    try sys.mkdirPrivate(srv_data);
+    try sys.writeFileAtomic(srv_data, "sentinel", "keep-me\n");
+    var fake_bin_buf: sys.PathBuf = undefined;
+    const fake_bin = try tmp.sub(&fake_bin_buf, "fake-bin");
+    try sys.mkdirPrivate(fake_bin);
+    var bundle_buf: sys.PathBuf = undefined;
+    const bundle = try tmp.sub(&bundle_buf, "bundle");
+    try sys.mkdirPrivate(bundle);
+
+    // Bundle payloads: `ravine` invokes the real ravine binary so check/sign-key work end-to-end.
+    const wrapper_body = try std.fmt.allocPrint(gpa, "#!/bin/sh\nexec '{s}' \"$@\"\n", .{ravine_bin.path});
+    defer gpa.free(wrapper_body);
+    try sys.writeFileAtomic(bundle, "ravine", wrapper_body);
+    try sys.writeFileAtomic(bundle, "ravine-engine", "ELF_FAKE_ENGINE_PAYLOAD");
+    try sys.writeFileAtomic(bundle, "ravine-helper", "ELF_FAKE_HELPER_PAYLOAD");
+    try sys.writeFileAtomic(bundle, "libkrun.so", "ELF_FAKE_LIBKRUN_PAYLOAD");
+    try sys.writeFileAtomic(bundle, "gvproxy", "ELF_FAKE_GVPROXY_PAYLOAD");
+    try sys.writeFileAtomic(bundle, "vmlinux", "ELF_FAKE_VMLINUX_PAYLOAD");
+
+    // Fake tools on server PATH: systemctl, uname (Linux x86_64), stat (btrfs CoW), loginctl, sha256sum.
+    const sc = try writeExe(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n");
+    defer gpa.free(sc);
+    const un = try writeExe(fake_bin, "uname", "#!/bin/sh\nif [ \"$1\" = -s ]; then echo Linux; elif [ \"$1\" = -m ]; then echo x86_64; else echo 'Linux x86_64'; fi\n");
+    defer gpa.free(un);
+    const st = try writeExe(fake_bin, "stat", "#!/bin/sh\nif [ \"$1\" = -f ] && [ \"$2\" = -c ]; then echo btrfs; exit 0; fi\nexec /usr/bin/stat \"$@\"\n");
+    defer gpa.free(st);
+    const lc = try writeExe(fake_bin, "loginctl", "#!/bin/sh\necho yes\n");
+    defer gpa.free(lc);
+    const su = try writeExe(fake_bin, "sha256sum", "#!/bin/sh\nif [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum \"$@\"; else exec /usr/bin/shasum -a 256 \"$@\"; fi\n");
+    defer gpa.free(su);
+
+    // Fake /dev/kvm readability check isn't present on macOS, so provide check output for Linux ready,
+    // and execute install/uninstall scripts via real /bin/sh!
+    const host_b64 = try makeEd25519Base64(0x55);
+    defer gpa.free(host_b64);
+    const listing_body = try std.fmt.allocPrint(gpa, "ravine-ssh-entries 1\n3 api ravine {s}\n", .{host_b64});
+    defer gpa.free(listing_body);
+    try sys.writeFileAtomic(srv_data, "listing", listing_body);
+    var listing_path_buf: sys.PathBuf = undefined;
+    const listing_path = try sys.pathZ(&listing_path_buf, "{s}/listing", .{srv_data});
+
+    const ssh_body = try std.fmt.allocPrint(gpa,
+        \\HOME='{0s}'
+        \\PATH='{1s}:/usr/bin:/bin'
+        \\export HOME PATH
+        \\if [ "$1" = sh ] && [ "$2" = -s ]; then
+        \\  if [ "$3" = "--" ]; then
+        \\    shift
+        \\    exec /bin/sh "$@"
+        \\  fi
+        \\  tmp=$(mktemp)
+        \\  cat > "$tmp"
+        \\  if grep -q 'RAVINE_CHECK_BEGIN' "$tmp"; then
+        \\    rm -f "$tmp"
+        \\    ravine_bin=""
+        \\    ravine_ver=""
+        \\    svc="no"
+        \\    lib="no"
+        \\    if [ -x "$HOME/.local/bin/ravine" ]; then
+        \\      ravine_bin="$HOME/.local/bin/ravine"
+        \\      ravine_ver=$("$ravine_bin" --version | head -n 1)
+        \\      svc="yes"
+        \\    fi
+        \\    if [ -d "$HOME/.local/lib/ravine" ]; then lib="yes"; fi
+        \\    printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=%s\ndata_dir=%s/.local/share/ravine\nkvm_state=ok\ncow_state=ok\ncow_detail=Btrfs\nlinger_state=on\nravine_path=%s\nravine_version=%s\nservice_active=%s\nlib_exists=%s\nRAVINE_CHECK_END\n' "$HOME" "$HOME" "$ravine_bin" "$ravine_ver" "$svc" "$lib"
+        \\    exit 0
+        \\  fi
+        \\  exec /bin/sh "$tmp"
+        \\fi
+        \\if [ "$2" = server ] && [ "$3" = sign-key ]; then
+        \\  exec '{2s}' server sign-key --data '{3s}'
+        \\fi
+        \\if [ "$2" = ssh-entries ]; then
+        \\  cat '{4s}'
+        \\  exit 0
+        \\fi
+        \\exit 2
+    , .{ srv_home, fake_bin, ravine_bin.path, srv_data, listing_path });
+    defer gpa.free(ssh_body);
+    var ssh_buf: sys.PathBuf = undefined;
+    const fake_ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh", ssh_body, &ssh_buf);
+
+    // 1. Tampered transfer (SHA-256 mismatch) refuses to install and names failed file.
+    var tamper_bin_buf: sys.PathBuf = undefined;
+    const tamper_bin = try tmp.sub(&tamper_bin_buf, "tamper-bin");
+    try sys.mkdirPrivate(tamper_bin);
+    const bad_sha = try writeExe(tamper_bin, "sha256sum", "#!/bin/sh\nif [ \"$1\" = \"ravine-helper\" ]; then echo 0000000000000000000000000000000000000000000000000000000000000000; exit 0; fi\nexec /usr/bin/shasum -a 256 \"$@\"\n");
+    defer gpa.free(bad_sha);
+    const tamper_ssh_body = try std.fmt.allocPrint(gpa,
+        \\HOME='{0s}'
+        \\PATH='{1s}:{2s}:/usr/bin:/bin'
+        \\export HOME PATH
+        \\if [ "$1" = sh ] && [ "$2" = -s ]; then
+        \\  if [ "$3" = "--" ]; then
+        \\    shift
+        \\    exec /bin/sh "$@"
+        \\  fi
+        \\  cat > /dev/null
+        \\  printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=%s\ndata_dir=%s/.local/share/ravine\nkvm_state=ok\ncow_state=ok\ncow_detail=Btrfs\nlinger_state=on\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n' "$HOME" "$HOME"
+        \\  exit 0
+        \\fi
+        \\exit 2
+    , .{ srv_home, tamper_bin, fake_bin });
+    defer gpa.free(tamper_ssh_body);
+    var tamper_ssh_buf: sys.PathBuf = undefined;
+    const tamper_ssh = try io.remote.writeFakeSsh(tmp.path(), "ssh-tamper", tamper_ssh_body, &tamper_ssh_buf);
+    const bad_inst = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--data", mac_a, "--ssh-path", tamper_ssh }, null);
+    defer bad_inst.deinit();
+    try bad_inst.expectCode(2);
+    try expectHolds(bad_inst.err, "ravine-helper");
+    var lib_check_buf: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/0.0.0", .{srv_home})));
+
+    // 2. Fresh setup on Mac A: installs 3 fixed paths, signs Mac A key via server CA, writes CertificateFile.
+    const setup_a = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--data", mac_a, "--ssh-path", fake_ssh }, null);
+    defer setup_a.deinit();
+    try setup_a.expectCode(0);
+    try expectHolds(setup_a.out, "Signed SSH key with server CA.");
+    try expectHolds(setup_a.out, "On a Linux host, the host's root user can");
+    _ = try sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine/0.0.0/ravine-engine", .{srv_home}));
+    _ = try sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/bin/ravine", .{srv_home}));
+    _ = try sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.config/systemd/user/ravine-engine.service", .{srv_home}));
+    const cert_a = try sys.readFileAlloc(gpa, try sys.pathZ(&lib_check_buf, "{s}/ssh/remote/devbox/id_ed25519-cert.pub", .{mac_a}), 8192);
+    defer gpa.free(cert_a);
+    try testing.expect(std.mem.startsWith(u8, cert_a, "ssh-ed25519-cert-v01@openssh.com "));
+    const remote_conf_a = try sys.readFileAlloc(gpa, try sys.pathZ(&lib_check_buf, "{s}/ssh/remote.conf", .{mac_a}), 16384);
+    defer gpa.free(remote_conf_a);
+    try expectHolds(remote_conf_a, "Host api.devbox\n");
+    try expectHolds(remote_conf_a, "CertificateFile \"");
+    try expectHolds(remote_conf_a, "/ssh/remote/devbox/id_ed25519-cert.pub\"");
+
+    // 3. Second Mac (Mac B) onboarding: detects Ravine already installed, skips install, signs Mac B key with CA.
+    const setup_b = try runProgram(&.{ "server", "setup", "devbox", "me@gpu-box", "--bundle", bundle, "--data", mac_b, "--ssh-path", fake_ssh }, null);
+    defer setup_b.deinit();
+    try setup_b.expectCode(0);
+    try expectHolds(setup_b.out, "already runs Ravine");
+    try expectHolds(setup_b.out, "Signed SSH key with server CA.");
+    const remote_conf_b = try sys.readFileAlloc(gpa, try sys.pathZ(&lib_check_buf, "{s}/ssh/remote.conf", .{mac_b}), 16384);
+    defer gpa.free(remote_conf_b);
+    try expectHolds(remote_conf_b, "Host api.devbox\n");
+    try expectHolds(remote_conf_b, "CertificateFile \"");
+
+    // 4. Backward-compatible `ravine host list` alias and `ravine server list` both show devbox.
+    const host_listed = try runProgram(&.{ "host", "list", "--data", mac_a }, null);
+    defer host_listed.deinit();
+    try host_listed.expectCode(0);
+    try expectHolds(host_listed.out, "devbox");
+    try expectHolds(host_listed.out, "me@gpu-box");
+
+    // 5. In-place update succeeds without stopping computers.
+    const upd = try runProgram(&.{ "server", "update", "devbox", "--bundle", bundle, "--data", mac_a, "--ssh-path", fake_ssh }, null);
+    defer upd.deinit();
+    try upd.expectCode(0);
+    try expectHolds(upd.out, "Updated server devbox in place");
+
+    // 6. Uninstall removes only the 3 fixed paths while keeping and naming the untouched data dir.
+    const uninst = try runProgram(&.{ "server", "uninstall", "devbox", "--data", mac_a, "--ssh-path", fake_ssh }, null);
+    defer uninst.deinit();
+    try uninst.expectCode(0);
+    try expectHolds(uninst.out, srv_data);
+    try expectHolds(uninst.out, "Data directory kept untouched:");
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine", .{srv_home})));
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/bin/ravine", .{srv_home})));
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.config/systemd/user/ravine-engine.service", .{srv_home})));
+    const kept = try sys.readFileAlloc(gpa, try sys.pathZ(&lib_check_buf, "{s}/sentinel", .{srv_data}), 1024);
+    defer gpa.free(kept);
+    try testing.expectEqualStrings("keep-me\n", kept);
+
+    const after_list = try runProgram(&.{ "host", "list", "--data", mac_a }, null);
+    defer after_list.deinit();
+    try after_list.expectCode(0);
+    try expectHolds(after_list.out, "No host is registered");
+
+    // 7. Local uninstall via `ravine server uninstall --local` removes only 3 fixed paths under HOME.
+    var local_home_buf: sys.PathBuf = undefined;
+    const local_home = try tmp.sub(&local_home_buf, "local-home");
+    try sys.mkdirPrivate(local_home);
+    const local_sub = [_][]const u8{ ".local", ".local/bin", ".local/lib", ".local/lib/ravine", ".local/share", ".local/share/ravine", ".config", ".config/systemd", ".config/systemd/user" };
+    for (local_sub) |sub| {
+        try sys.mkdirPrivate(try sys.pathZ(&lib_check_buf, "{s}/{s}", .{ local_home, sub }));
+    }
+    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine", .{local_home}), "ravine", "bin");
+    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.config/systemd/user", .{local_home}), "ravine-engine.service", "[Unit]\n");
+    try sys.writeFileAtomic(try sys.pathZ(&lib_check_buf, "{s}/.local/share/ravine", .{local_home}), "sentinel", "keep-local\n");
+    var bin_link_buf: sys.PathBuf = undefined;
+    const bin_link = try sys.pathZ(&bin_link_buf, "{s}/.local/bin/ravine", .{local_home});
+    var bin_target_buf: sys.PathBuf = undefined;
+    const bin_target = try sys.pathZ(&bin_target_buf, "{s}/.local/lib/ravine/ravine", .{local_home});
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(bin_target.ptr, bin_link.ptr));
+
+    const uninst_local = try runProgramWithHome(local_home, &.{ "server", "uninstall", "--local" });
+    defer uninst_local.deinit();
+    try uninst_local.expectCode(0);
+    var local_data_buf: sys.PathBuf = undefined;
+    const local_data = try sys.pathZ(&local_data_buf, "{s}/.local/share/ravine", .{local_home});
+    try expectHolds(uninst_local.out, local_data);
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.local/lib/ravine", .{local_home})));
+    try testing.expectError(error.NotFound, sys.stat(bin_link));
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&lib_check_buf, "{s}/.config/systemd/user/ravine-engine.service", .{local_home})));
+    const kept_local = try sys.readFileAlloc(gpa, try sys.pathZ(&lib_check_buf, "{s}/sentinel", .{local_data}), 1024);
+    defer gpa.free(kept_local);
+    try testing.expectEqualStrings("keep-local\n", kept_local);
+}
+
+test "ravine ssh-install installs single ravine.conf Include and refuses symlinks while printing the Include line" {
+    var tmp = try support.TmpDir.make("cmd-ssh-install");
+    defer tmp.remove();
+
+    var data_buf: sys.PathBuf = undefined;
+    const data = try tmp.sub(&data_buf, "data");
+    var ssh_dir_buf: sys.PathBuf = undefined;
+    const ssh_dir = try tmp.sub(&ssh_dir_buf, "dot-ssh");
+    try sys.mkdirPrivate(ssh_dir);
+    var cfg_buf: sys.PathBuf = undefined;
+    const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{ssh_dir});
+
+    const installed = try runProgram(&.{ "ssh-install", "--data", data, "--ssh-config", cfg }, null);
+    defer installed.deinit();
+    try installed.expectCode(0);
+    var want_buf: [512]u8 = undefined;
+    const want_line = try std.fmt.bufPrint(&want_buf, "Include \"{s}/ssh/ravine.conf\"\n", .{data});
+    const cfg_text = try sys.readFileAlloc(gpa, cfg, 4096);
+    defer gpa.free(cfg_text);
+    try testing.expectEqualStrings(want_line, cfg_text);
+
+    // Symlink config is refused with exit 1 and prints the single Include line.
+    try sys.writeFileAtomic(ssh_dir, "real_config", "Host prod\n");
+    var real_buf: sys.PathBuf = undefined;
+    const real_cfg = try sys.pathZ(&real_buf, "{s}/real_config", .{ssh_dir});
+    var link_buf: sys.PathBuf = undefined;
+    const link_cfg = try sys.pathZ(&link_buf, "{s}/symlink_config", .{ssh_dir});
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(real_cfg.ptr, link_cfg.ptr));
+
+    const refused = try runProgram(&.{ "ssh-install", "--data", data, "--ssh-config", link_cfg }, null);
+    defer refused.deinit();
+    try refused.expectCode(1);
+    try testing.expectEqualStrings("", refused.out);
+    try expectHolds(refused.err, "symlink");
+    try expectHolds(refused.err, std.mem.trimEnd(u8, want_line, "\n"));
+}

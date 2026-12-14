@@ -39,6 +39,41 @@ fn decode(comptime kind: api.Kind, msg: *const socket.Message, out: *api.Body(ki
     };
 }
 
+fn refuseToError(code: api.ErrorCode) Error {
+    return if (std.meta.eql(code, api.ErrorCode.version_unsupported))
+        error.VersionUnsupported
+    else
+        error.ProtocolViolation;
+}
+
+fn decodeReply(version: u16, msg: *const socket.Message, out: *api.ReplyBody) error{ProtocolViolation}!void {
+    if (version == 8) {
+        switch (msg.header.kind) {
+            .reply => {},
+            .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
+        }
+        api.decodeReplyBodyV8(msg.body, out) catch |err| switch (err) {
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
+        };
+        return;
+    }
+    try decode(.reply, msg, out);
+}
+
+fn decodeEvents(version: u16, msg: *const socket.Message, out: *api.Events) error{ProtocolViolation}!void {
+    if (version == 8) {
+        switch (msg.header.kind) {
+            .events => {},
+            .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
+        }
+        api.decodeEventsV8(msg.body, out) catch |err| switch (err) {
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
+        };
+        return;
+    }
+    try decode(.events, msg, out);
+}
+
 pub const Error = error{
     /// No engine answers on the socket.
     EngineUnreachable,
@@ -83,6 +118,9 @@ pub const Options = struct {
     ssh_path: [:0]const u8 = remote.ssh_default,
     /// How long that ssh may take to connect to the other machine, in seconds.
     ssh_connect_timeout_s: u16 = 10,
+    /// Protocol versions offered in `Hello.versions`; null offers every version in
+    /// `api.versions_read`.
+    offered_versions: ?[]const u16 = null,
 };
 
 /// Where an engine is.
@@ -159,6 +197,8 @@ const Conn = struct {
     last_event: api.EventSeq = @fromBackingInt(0),
     /// The nonce the engine's welcome gave: every message after it echoes it.
     nonce: [api.nonce_size]u8 = @splat(0),
+    /// The protocol version negotiated with the engine during `hello`.
+    negotiated_version: u16 = api.version,
     /// The ssh session the connection goes through, for an engine on another machine.
     session: ?remote.Pid = null,
     /// Guards `fd` and `session` against `cancel` from another thread, and `cancelled`.
@@ -259,11 +299,17 @@ const Conn = struct {
         }
         const timeout_ms = opts.io_timeout_ms;
         socket.setTimeouts(c.fd, timeout_ms);
+        const offered = opts.offered_versions orelse &api.versions_read;
         var hello: api.Hello = .{ .versions = .{}, .role = opts.role };
-        hello.versions.append(api.version) catch |err| switch (err) {
-            error.Full => return error.ProtocolViolation,
-        };
-        socket.sendMessage(c.fd, c.buf, .hello, 0, 0, &socket.no_nonce, &hello) catch |err| switch (err) {
+        var highest_offered: u16 = 0;
+        for (offered) |v| {
+            hello.versions.append(v) catch |err| switch (err) {
+                error.Full => return error.ProtocolViolation,
+            };
+            if (v > highest_offered) highest_offered = v;
+        }
+        const hello_header_ver: u16 = if (highest_offered > 0) highest_offered else api.version;
+        socket.sendMessageVersioned(c.fd, c.buf, hello_header_ver, .hello, 0, 0, &socket.no_nonce, &hello) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
         var count: u64 = 0;
@@ -272,7 +318,10 @@ const Conn = struct {
                 .welcome => {
                     var w: api.Welcome = undefined;
                     try decode(.welcome, &msg, &w);
-                    if (w.version != api.version) return error.VersionUnsupported;
+                    if (msg.header.version != w.version) return error.VersionUnsupported;
+                    if (std.mem.indexOfScalar(u16, offered, w.version) == null) return error.VersionUnsupported;
+                    if (std.mem.indexOfScalar(u16, &api.versions_read, w.version) == null) return error.VersionUnsupported;
+                    c.negotiated_version = w.version;
                     c.history = w.history;
                     c.last_event = w.last_event;
                     c.nonce = w.nonce;
@@ -287,7 +336,7 @@ const Conn = struct {
                 .hello, .register, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .stop_engine => return error.ProtocolViolation,
             },
             .closed, .bad => return error.EngineUnreachable,
-            .refuse => return error.ProtocolViolation,
+            .refuse => |code| return refuseToError(code),
         }
     }
 };
@@ -381,6 +430,11 @@ pub const ReadClient = struct {
         return self.pinned;
     }
 
+    /// The protocol version negotiated with the engine on the current connection.
+    pub fn negotiatedVersion(self: *const ReadClient) u16 {
+        return self.conn.negotiated_version;
+    }
+
     /// Finds the engine in another history than the client's: the connection goes, and every
     /// later read, and call of a `Client`, fails at once.
     fn historyChanged(self: *ReadClient) Error {
@@ -426,11 +480,11 @@ pub const ReadClient = struct {
                 },
                 // A read given up part way leaves the rest of its answer on the connection,
                 // where the next read or call would take it for its own: the connection goes.
-                error.OutOfMemory, error.ProtocolViolation => {
+                error.OutOfMemory, error.ProtocolViolation, error.VersionUnsupported => {
                     self.conn.close();
                     return err;
                 },
-                error.VersionUnsupported, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
+                error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
             }
         }
         return error.EngineUnreachable;
@@ -449,7 +503,8 @@ pub const ReadClient = struct {
 
     /// The whole state the clients see, as of the engine's last flushed input.
     pub fn snapshot(self: *ReadClient) Error!Result(*Projection) {
-        return snapshotOn(self.gpa, try self.read(&snapshot_call));
+        const got = try self.read(&snapshot_call);
+        return snapshotOn(self.gpa, self.conn.negotiated_version, got);
     }
 
     /// Asks the engine process to stop cleanly (`quitting-the-mac-app`). Pinned to `self.pinned`:
@@ -467,11 +522,11 @@ pub const ReadClient = struct {
                     self.conn.close();
                     continue;
                 },
-                error.OutOfMemory, error.ProtocolViolation => {
+                error.OutOfMemory, error.ProtocolViolation, error.VersionUnsupported => {
                     self.conn.close();
                     return err;
                 },
-                error.VersionUnsupported, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
+                error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
             };
             switch (reply) {
                 .stopping => return reply,
@@ -576,6 +631,11 @@ pub const Client = struct {
         return self.reads.history();
     }
 
+    /// The protocol version negotiated with the engine on the current connection.
+    pub fn negotiatedVersion(self: *const Client) u16 {
+        return self.reads.negotiatedVersion();
+    }
+
     /// Asks the engine process to stop cleanly (`quitting-the-mac-app`).
     pub fn stopEngine(self: *Client, force: bool, app_managed_only: bool) Error!api.EngineStopReply {
         return self.reads.stopEngine(force, app_managed_only);
@@ -588,11 +648,11 @@ pub const Client = struct {
         const conn = &self.reads.conn;
         errdefer conn.close();
         if (conn.history != self.reads.pinned) return self.reads.historyChanged();
-        socket.sendRaw(conn.fd, conn.buf, .register, 0, 0, &conn.nonce, 0) catch |err| switch (err) {
+        socket.sendRawVersioned(conn.fd, conn.buf, conn.negotiated_version, .register, 0, 0, &conn.nonce, 0) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
         var count: u64 = 0;
-        switch (socket.readFrame(conn.fd, conn.buf, &count)) {
+        switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
             .message => |msg| {
                 var r: api.Registered = undefined;
                 try decode(.registered, &msg, &r);
@@ -600,7 +660,7 @@ pub const Client = struct {
                 self.next_number = 1;
             },
             .closed, .bad => return error.EngineUnreachable,
-            .refuse => return error.ProtocolViolation,
+            .refuse => |code| return refuseToError(code),
         }
     }
 
@@ -743,7 +803,7 @@ pub const Client = struct {
             @memcpy(conn.buf[api.header_size..][0..body.len], body);
             // A write that fails left at most part of the frame, which the engine never reads as
             // a request: only a whole frame written counts as sent.
-            socket.sendRaw(conn.fd, conn.buf, .request, @backingInt(self.session), number, &conn.nonce, body.len) catch |err| switch (err) {
+            socket.sendRawVersioned(conn.fd, conn.buf, conn.negotiated_version, .request, @backingInt(self.session), number, &conn.nonce, body.len) catch |err| switch (err) {
                 error.SendFailed => {
                     conn.close();
                     continue;
@@ -752,14 +812,14 @@ pub const Client = struct {
             self.last_sends += 1;
             std.crypto.secureZero(u8, conn.buf[api.header_size..][0..body.len]);
             var count: u64 = 0;
-            switch (socket.readFrame(conn.fd, conn.buf, &count)) {
+            switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
                 .message => |msg| switch (msg.header.kind) {
                     .reply => {
                         // The number 0 is a refusal made before the core: the number is not
                         // taken, and the next call uses it.
                         if (msg.header.number != number and msg.header.number != 0) return error.ProtocolViolation;
                         const r = self.reply;
-                        try decode(.reply, &msg, r);
+                        try decodeReply(conn.negotiated_version, &msg, r);
                         const reply = switch (api.tagOf(api.ReplyBody, r)) {
                             .call => api.caseOf(api.ReplyBody, "call", r).*,
                             .read, .stop_engine => return error.ProtocolViolation,
@@ -777,7 +837,7 @@ pub const Client = struct {
                     conn.close();
                     continue;
                 },
-                .refuse => return error.ProtocolViolation,
+                .refuse => |code| return refuseToError(code),
             }
         }
         // Every try ended: the call is unknown only if one of them wrote it whole.
@@ -830,7 +890,7 @@ pub const Answer = union(enum) {
     }
 };
 
-fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
+fn snapshotOn(gpa: std.mem.Allocator, version: u16, got: Answer) Error!Result(*Projection) {
     defer got.deinit(gpa);
     switch (got) {
         .reply => |r| return switch (api.tagOf(api.ReadReply, r)) {
@@ -845,9 +905,15 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
         .bytes => |bytes| {
             const out = try gpa.create(Projection);
             errdefer gpa.destroy(out);
-            api.decodeAll(Projection, bytes, out) catch |err| switch (err) {
-                error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
-            };
+            if (version == 8) {
+                core.codec.decodeProjectionV8(bytes, out) catch |err| switch (err) {
+                    error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
+                };
+            } else {
+                api.decodeAll(Projection, bytes, out) catch |err| switch (err) {
+                    error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
+                };
+            }
             // A state that does not hold together is not one the engine was ever in.
             if (!core.invariants.projectionHolds(out)) return error.ProtocolViolation;
             return .{ .ok = out };
@@ -992,7 +1058,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
         // A read fits in a frame: the protocol checks it when compiling.
         error.NoSpace => return error.ProtocolViolation,
     };
-    socket.sendRaw(conn.fd, conn.buf, .read, 0, 0, &conn.nonce, body.len) catch |err| switch (err) {
+    socket.sendRawVersioned(conn.fd, conn.buf, conn.negotiated_version, .read, 0, 0, &conn.nonce, body.len) catch |err| switch (err) {
         error.SendFailed => return error.EngineUnreachable,
     };
     if (sent) |flag| flag.* = true;
@@ -1002,12 +1068,12 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
     var index: u16 = 0;
     while (true) {
         var count: u64 = 0;
-        switch (socket.readFrame(conn.fd, conn.buf, &count)) {
+        switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
             .message => |msg| switch (msg.header.kind) {
                 .reply => {
                     const r = try gpa.create(api.ReplyBody);
                     defer gpa.destroy(r);
-                    try decode(.reply, &msg, r);
+                    try decodeReply(conn.negotiated_version, &msg, r);
                     const rr = switch (api.tagOf(api.ReplyBody, r)) {
                         .read => api.caseOf(api.ReplyBody, "read", r),
                         .call, .stop_engine => return error.ProtocolViolation,
@@ -1047,7 +1113,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
                 .hello, .welcome, .register, .registered, .request, .read, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
             },
             .closed, .bad => return error.EngineUnreachable,
-            .refuse => return error.ProtocolViolation,
+            .refuse => |code| return refuseToError(code),
         }
     }
 }
@@ -1059,17 +1125,17 @@ fn stopEngineOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, for
     const body = api.encodeToBuffer(api.EngineStop, &req, conn.buf[api.header_size..]) catch |err| switch (err) {
         error.NoSpace => return error.ProtocolViolation,
     };
-    socket.sendRaw(conn.fd, conn.buf, .stop_engine, 0, 0, &conn.nonce, body.len) catch |err| switch (err) {
+    socket.sendRawVersioned(conn.fd, conn.buf, conn.negotiated_version, .stop_engine, 0, 0, &conn.nonce, body.len) catch |err| switch (err) {
         error.SendFailed => return error.EngineUnreachable,
     };
     sent.* = true;
     var count: u64 = 0;
-    return switch (socket.readFrame(conn.fd, conn.buf, &count)) {
+    return switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
         .message => |msg| switch (msg.header.kind) {
             .reply => {
                 const r = try gpa.create(api.ReplyBody);
                 defer gpa.destroy(r);
-                try decode(.reply, &msg, r);
+                try decodeReply(conn.negotiated_version, &msg, r);
                 return switch (api.tagOf(api.ReplyBody, r)) {
                     .stop_engine => api.caseOf(api.ReplyBody, "stop_engine", r).*,
                     .call, .read => error.ProtocolViolation,
@@ -1085,7 +1151,7 @@ fn stopEngineOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, for
             .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .stop_engine => error.ProtocolViolation,
         },
         .closed, .bad => error.EngineUnreachable,
-        .refuse => error.ProtocolViolation,
+        .refuse => |code| refuseToError(code),
     };
 }
 
@@ -1514,18 +1580,23 @@ pub const Follower = struct {
         return self.following.view();
     }
 
+    /// The protocol version negotiated with the engine on the current connection.
+    pub fn negotiatedVersion(self: *const Follower) u16 {
+        return self.conn.negotiated_version;
+    }
+
     /// Takes the whole state again, then follows from its number. A failure drops the
     /// connection, so the next `poll` starts again; what the follower shows stays as it was.
     fn resync(self: *Follower) Error!void {
         errdefer self.conn.close();
-        const snap = switch (try snapshotOn(self.gpa, try readOn(self.gpa, &self.conn, self.conn.history, &.{ .engine = .snapshot }, null))) {
+        const snap = switch (try snapshotOn(self.gpa, self.conn.negotiated_version, try readOn(self.gpa, &self.conn, self.conn.history, &.{ .engine = .snapshot }, null))) {
             .ok => |p| p,
             .refused => return error.ProtocolViolation,
         };
         defer self.gpa.destroy(snap);
         self.following.resetTo(snap);
         const f: api.Follow = .{ .history = snap.history, .after = snap.seq };
-        socket.sendMessage(self.conn.fd, self.conn.buf, .follow, 0, 0, &self.conn.nonce, &f) catch |err| switch (err) {
+        socket.sendMessageVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, .follow, 0, 0, &self.conn.nonce, &f) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
     }
@@ -1562,7 +1633,7 @@ pub const Follower = struct {
             // After the first message, take only what is already there.
             wait = 0;
             var count: u64 = 0;
-            switch (socket.readFrame(self.conn.fd, self.conn.buf, &count)) {
+            switch (socket.readFrameVersioned(self.conn.fd, self.conn.buf, self.conn.negotiated_version, &count)) {
                 .message => |msg| switch (msg.header.kind) {
                     .events => try self.receive(&msg),
                     .resync => {
@@ -1581,7 +1652,10 @@ pub const Follower = struct {
                     self.conn.close();
                     break;
                 },
-                .refuse => return self.lost(),
+                .refuse => |code| {
+                    self.conn.close();
+                    return refuseToError(code);
+                },
             }
         }
         if (self.applied.items.len == 0) return .none;
@@ -1591,7 +1665,7 @@ pub const Follower = struct {
     /// Takes the events of one message. Each goes to the core's follower, which applies an
     /// input only once it is whole and leaves the state as it was when any of it fails.
     fn receive(self: *Follower, msg: *const socket.Message) Error!void {
-        decode(.events, msg, self.events) catch |err| switch (err) {
+        decodeEvents(self.conn.negotiated_version, msg, self.events) catch |err| switch (err) {
             error.ProtocolViolation => return self.lost(),
         };
         for (self.events.records.constSlice()) |*record| {
@@ -1771,23 +1845,23 @@ test "a whole state that does not read, or does not hold together, is not taken"
     const buf = try gpa.alloc(u8, comptime api.maxEncodedSize(Projection));
     defer gpa.free(buf);
 
-    const good = try snapshotOn(gpa, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) });
+    const good = try snapshotOn(gpa, api.version, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) });
     try testing.expectEqualSlices(u8, &core.projection.digest(whole), &core.projection.digest(good.ok));
     gpa.destroy(good.ok);
 
     // Cut short.
-    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, .{ .bytes = try gpa.dupe(u8, buf[0..40]) }));
+    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, api.version, .{ .bytes = try gpa.dupe(u8, buf[0..40]) }));
     // Two computers under one id: it reads, and is no state the engine was in.
     whole.computers.items[2].id = whole.computers.items[1].id;
-    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) }));
+    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, api.version, .{ .bytes = try gpa.dupe(u8, try api.encodeToBuffer(Projection, whole, buf)) }));
 
     // The engine's refusal comes back as it is; any other reply is no answer to a snapshot.
     const refused = try gpa.create(api.ReadReply);
     refused.* = .{ .refused = .session_evicted };
-    try testing.expectEqual(Result(*Projection){ .refused = .session_evicted }, try snapshotOn(gpa, .{ .reply = refused }));
+    try testing.expectEqual(Result(*Projection){ .refused = .session_evicted }, try snapshotOn(gpa, api.version, .{ .reply = refused }));
     const other = try gpa.create(api.ReadReply);
     other.* = .{ .record_verify = .{ .ok = true, .checked_lines = 0, .first_bad_seq = null } };
-    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, .{ .reply = other }));
+    try testing.expectError(error.ProtocolViolation, snapshotOn(gpa, api.version, .{ .reply = other }));
 }
 
 test "a paged read's position is the number of its id, or itself" {
@@ -3028,4 +3102,120 @@ test "a target or a data directory ssh or a shell would read as more than a word
     try testing.expectError(error.EngineUnreachable, Client.connectSsh(testing.allocator, "devbox", "/srv/ravine", opts));
     _ = try sys.stat(ran);
     try testing.expectEqual(std.c.E.CHILD, askForChild());
+}
+
+const VersionListener = struct {
+    dir: sys.PathBuf = undefined,
+    dir_len: usize = 0,
+    listen_fd: sys.Fd = -1,
+    reply_mode: enum { welcome_v8, future_header_v10, error_version_unsupported },
+    seen_header_version: u16 = 0,
+    seen_versions: api.List(u16, 8) = .{},
+
+    fn start(self: *VersionListener) !std.Thread {
+        var rnd: [4]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        const dir = try sys.pathZ(&self.dir, "{s}/ravine-ver-{x}", .{ testTmpBase(), std.mem.readInt(u32, &rnd, .little) });
+        self.dir_len = dir.len;
+        try sys.mkdirPrivate(dir);
+        var buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try sys.pathZ(&buf, "{s}/run", .{dir}));
+        self.listen_fd = try socket.listen(try dataSocketPath(&buf, dir));
+        return std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn serve(self: *VersionListener) void {
+        const ready = socket.pollReadable(self.listen_fd, 5000) catch return;
+        if (!ready) return;
+        const fd = (socket.acceptNext(self.listen_fd) catch return) orelse return;
+        defer sys.close(fd);
+        socket.setTimeouts(fd, 2000);
+        const buf = testing.allocator.create(socket.FrameBuf) catch return;
+        defer testing.allocator.destroy(buf);
+        var count: u64 = 0;
+        switch (socket.readFrame(fd, buf, &count)) {
+            .message => |msg| {
+                self.seen_header_version = msg.header.version;
+                var hello: api.Hello = undefined;
+                socket.decodeBody(.hello, &msg, &hello) catch return;
+                self.seen_versions = hello.versions;
+                switch (self.reply_mode) {
+                    .welcome_v8 => {
+                        const w: api.Welcome = .{
+                            .version = 8,
+                            .history = @fromBackingInt(77),
+                            .last_event = @fromBackingInt(0),
+                            .nonce = @splat(0x33),
+                        };
+                        socket.sendMessageVersioned(fd, buf, 8, .welcome, 0, 0, &socket.no_nonce, &w) catch return;
+                    },
+                    .future_header_v10 => {
+                        const em: api.ErrorMsg = .{ .code = .version_unsupported };
+                        socket.sendMessageVersioned(fd, buf, 10, .error_msg, 0, 0, &socket.no_nonce, &em) catch return;
+                    },
+                    .error_version_unsupported => {
+                        const em: api.ErrorMsg = .{ .code = .version_unsupported };
+                        socket.sendMessageVersioned(fd, buf, api.version, .error_msg, 0, 0, &socket.no_nonce, &em) catch return;
+                    },
+                }
+            },
+            .closed, .bad, .refuse => {},
+        }
+    }
+
+    fn stop(self: *VersionListener) void {
+        sys.close(self.listen_fd);
+        const dir = self.dir[0..self.dir_len :0];
+        var buf: sys.PathBuf = undefined;
+        for ([_][]const u8{ "run/engine.sock", "run" }) |rel| {
+            const p = sys.pathZ(&buf, "{s}/{s}", .{ dir, rel }) catch |err| switch (err) {
+                error.NameTooLong => continue,
+            };
+            _ = std.c.unlink(p.ptr);
+            _ = std.c.rmdir(p.ptr);
+        }
+        _ = std.c.rmdir(dir.ptr);
+    }
+};
+
+test "client handshake offers versions_read by default, accepts negotiated v8 welcome, and maps breaking v10 header or version_unsupported to error.VersionUnsupported" {
+    // Negotiated v8 welcome succeeds and sets negotiatedVersion() == 8.
+    {
+        var listener: VersionListener = .{ .reply_mode = .welcome_v8 };
+        const thread = try listener.start();
+        defer listener.stop();
+        const rc = try ReadClient.open(testing.allocator, listener.dir[0..listener.dir_len], .{
+            .retries = 0,
+            .io_timeout_ms = 2000,
+        });
+        defer rc.close();
+        thread.join();
+        try testing.expectEqual(@as(u16, 9), listener.seen_header_version);
+        try testing.expectEqualSlices(u16, &api.versions_read, listener.seen_versions.constSlice());
+        try testing.expectEqual(@as(u16, 8), rc.negotiatedVersion());
+    }
+    // Server replying with future header version 10 maps .refuse(.version_unsupported) to error.VersionUnsupported.
+    {
+        var listener: VersionListener = .{ .reply_mode = .future_header_v10 };
+        const thread = try listener.start();
+        defer listener.stop();
+        try testing.expectError(error.VersionUnsupported, ReadClient.open(testing.allocator, listener.dir[0..listener.dir_len], .{
+            .retries = 0,
+            .io_timeout_ms = 2000,
+        }));
+        thread.join();
+    }
+    // Server replying ErrorMsg(.version_unsupported) fails closed with error.VersionUnsupported.
+    {
+        var listener: VersionListener = .{ .reply_mode = .error_version_unsupported };
+        const thread = try listener.start();
+        defer listener.stop();
+        try testing.expectError(error.VersionUnsupported, ReadClient.open(testing.allocator, listener.dir[0..listener.dir_len], .{
+            .retries = 0,
+            .io_timeout_ms = 2000,
+            .offered_versions = &.{10},
+        }));
+        thread.join();
+        try testing.expectEqual(@as(u16, 10), listener.seen_header_version);
+    }
 }

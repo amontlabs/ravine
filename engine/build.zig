@@ -103,8 +103,9 @@ const modules = [_]Mod{
     .{ .name = "test_extension_rules", .root = "test/extension_rules_test.zig", .imports = &.{ "engine", "io", "drivers", "client", "support", "extensions", "helper_daemon", "helper_runner", "boundary", "storage" }, .step = "test-extension-rules", .about = "The shipped model extensions' rules installed together on one computer through a live engine, in its lease, and decided by the boundary" },
     .{ .name = "test_driver_contract", .root = "test/driver_contract_test.zig", .imports = &.{ "engine", "io", "drivers", "helper_daemon", "storage", "signin", "helper_runner" }, .step = "test-driver-contract", .about = "Parametric contract matrix over every API call, effect, and MockDriver vs HelperDriver parity" },
     .{ .name = "acceptance_harness", .root = "test/acceptance/harness.zig", .imports = &.{"io"}, .tiny = false, .step = "test-acceptance-harness", .about = "Scenario clause tracker, contrast non-vacuity checks, and executed-checks JSONL manifest writer" },
-    // Real-VM acceptance runner: compiled by `zig build test` and run by `zig build acceptance`; holds no `test` blocks.
+    // Real-VM acceptance runners: compiled by `zig build test` and run by `zig build acceptance` / `zig build acceptance-linux`; hold no `test` blocks.
     .{ .name = "acceptance", .root = "test/acceptance/acceptance_runner.zig", .imports = &.{ "io", "acceptance_harness", "helper_runner" }, .tested = false },
+    .{ .name = "acceptance_linux", .root = "test/acceptance/linux_acceptance_runner.zig", .imports = &.{ "io", "acceptance_harness", "helper_runner" }, .tested = false },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
     // What reads of a large record cost the engine: a program that measures, and holds no test.
     .{ .name = "bench", .root = "test/read_bench.zig", .imports = &suite_imports, .tested = false },
@@ -346,6 +347,17 @@ pub fn build(b: *std.Build) void {
     run_acceptance.has_side_effects = true;
     b.step("acceptance", "Run real-stack macOS VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance.step);
 
+    const acceptance_linux_exe = b.addExecutable(.{ .name = "ravine-acceptance-linux", .root_module = moduleOf(made, "acceptance_linux") });
+    test_step.dependOn(&acceptance_linux_exe.step);
+    const run_acceptance_linux = b.addRunArtifact(acceptance_linux_exe);
+    if (std.mem.eql(u8, acceptance_mode, "list")) {
+        run_acceptance_linux.addArg("--list");
+    } else if (std.mem.eql(u8, acceptance_mode, "self-check")) {
+        run_acceptance_linux.addArg("--self-check");
+    }
+    run_acceptance_linux.has_side_effects = true;
+    b.step("acceptance-linux", "Run real-stack x86_64 Linux KVM VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance_linux.step);
+
     // `bench`, which measures what reads of a large record cost the engine. `zig build test`
     // compiles it and runs nothing; `zig build bench -Dbench=reads -Dbench_n=20000` runs it.
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = moduleOf(made, "bench") });
@@ -368,6 +380,9 @@ fn makeModules(
     header: *std.Build.Module,
     native: Native,
 ) [modules.len]*std.Build.Module {
+    const build_info = b.addOptions();
+    build_info.addOption([]const u8, "version", package.version);
+    const build_info_mod = build_info.createModule();
     var made: [modules.len]*std.Build.Module = undefined;
     for (modules, 0..) |m, i| {
         if (std.mem.eql(u8, m.name, "engine")) {
@@ -417,10 +432,8 @@ fn makeModules(
                 mod.addAnonymousImport(f.embed, .{ .root_source_file = b.path(b.fmt("../extensions/{s}/{s}", .{ f.ext, f.file })) });
             }
         }
-        if (std.mem.eql(u8, m.name, "command")) {
-            const info = b.addOptions();
-            info.addOption([]const u8, "version", package.version);
-            mod.addOptions("build_info", info);
+        if (std.mem.eql(u8, m.name, "command") or std.mem.eql(u8, m.name, "ravine_client")) {
+            mod.addImport("build_info", build_info_mod);
         }
         made[i] = mod;
     }

@@ -16,6 +16,7 @@ pub const proxy = @import("proxy.zig");
 pub const ancestry = @import("ancestry.zig");
 pub const hostkey = @import("hostkey.zig");
 pub const keygen = @import("keygen.zig");
+pub const cert = @import("cert.zig");
 pub const clients = @import("clients.zig");
 pub const fleet = @import("fleet.zig");
 pub const sync = @import("sync.zig");
@@ -129,6 +130,54 @@ test "ssh reads a host's computer through the second include line, and the proxy
     }
 }
 
+test "ssh reads single ravine.conf include and CertificateFile in remote.conf, and guard allows it" {
+    const gpa = std.testing.allocator;
+    var td = try testdir.make();
+    defer td.remove();
+    var data_buf: sys.PathBuf = undefined;
+    const data = try sys.pathZ(&data_buf, "{s}/Application Support", .{td.path()});
+    try sys.mkdirPrivate(data);
+
+    var host_pair = try keygen.generateFromSeed(gpa, @splat(6), 1, "");
+    defer host_pair.deinit(gpa);
+    var client_pair = try keygen.generateFromSeed(gpa, @splat(7), 1, "mac-b");
+    defer client_pair.deinit(gpa);
+    var ca_data_buf: sys.PathBuf = undefined;
+    const ca_data = try sys.pathZ(&ca_data_buf, "{s}/server-data", .{td.path()});
+    const signed_cert = try cert.signUserKey(gpa, ca_data, client_pair.public_line);
+    defer gpa.free(signed_cert);
+
+    var said_buf: [256]u8 = undefined;
+    const said = try std.fmt.bufPrint(&said_buf, fleet.form_line ++ "\n3 api ravine {s}\n", .{clients.keyOf(host_pair.public_line).?});
+    _ = try fleet.keep(gpa, data, "devbox", said);
+    try fleet.saveCert(gpa, data, "devbox", signed_cert);
+    _ = try fleet.writeConf(gpa, data, &.{"devbox"}, "/usr/local/bin/ravine", null);
+
+    var ssh_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/.ssh", .{td.path()});
+    try sys.mkdirPrivate(ssh_dir);
+    var config_buf: sys.PathBuf = undefined;
+    const config_path = try sys.pathZ(&config_buf, "{s}/config", .{ssh_dir});
+    {
+        const fd = try sys.open(config_path, .write_create);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "Host *\n  ForwardAgent yes\n  User wrong\n");
+    }
+    try std.testing.expect(try include.installRavine(gpa, config_path, data));
+
+    var out: [32768]u8 = undefined;
+    const got = try effective.run(gpa, &out, "/usr/bin/ssh", &.{ "-F", config_path, "api.devbox" });
+    var want_buf: [1024]u8 = undefined;
+    const want_cert = try std.fmt.bufPrint(&want_buf, "\ncertificatefile {s}/ssh/remote/devbox/id_ed25519-cert.pub\n", .{data});
+    try std.testing.expect(std.mem.indexOf(u8, got, "\nuser ravine\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\nforwardagent no\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, want_cert) != null);
+    switch (guard.judge(got, .{ .computer = 3, .host = "devbox" })) {
+        .allowed => |f| try std.testing.expect(!f.fdpass),
+        .refused => return error.TestUnexpectedResult,
+    }
+}
+
 test {
     _ = names;
     _ = config;
@@ -142,6 +191,7 @@ test {
     _ = ancestry;
     _ = hostkey;
     _ = keygen;
+    _ = cert;
     _ = clients;
     _ = fleet;
     _ = sync;

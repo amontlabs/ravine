@@ -415,6 +415,18 @@ pub fn readFrame(fd: Fd, buf: *FrameBuf, read_count: *u64) Received {
     return .{ .message = .{ .header = header, .body = body } };
 }
 
+/// Reads one frame into `buf` and requires its header version to equal `expected_version`.
+pub fn readFrameVersioned(fd: Fd, buf: *FrameBuf, expected_version: u16, read_count: *u64) Received {
+    const got = readFrame(fd, buf, read_count);
+    return switch (got) {
+        .message => |msg| if (msg.header.version == expected_version)
+            got
+        else
+            .{ .refuse = .version_unsupported },
+        .closed, .bad, .refuse => got,
+    };
+}
+
 /// The nonce of a message that echoes none: a `hello`, and every message the engine sends.
 pub const no_nonce: [api.nonce_size]u8 = @splat(0);
 
@@ -429,37 +441,47 @@ pub fn sendMessage(
     nonce: *const [api.nonce_size]u8,
     value: *const api.Body(kind),
 ) SendError!void {
+    return sendMessageVersioned(fd, buf, api.version, kind, session, number, nonce, value);
+}
+
+/// As `sendMessage`, framing the message with protocol `version`.
+pub fn sendMessageVersioned(
+    fd: Fd,
+    buf: *FrameBuf,
+    version: u16,
+    comptime kind: api.Kind,
+    session: u64,
+    number: u64,
+    nonce: *const [api.nonce_size]u8,
+    value: *const api.Body(kind),
+) SendError!void {
     const body = api.encodeToBuffer(api.Body(kind), value, buf[api.header_size..]) catch |err| switch (err) {
         // Every body fits in a frame: the protocol checks it when compiling.
         error.NoSpace => return error.SendFailed,
     };
-    try sendRaw(fd, buf, kind, session, number, nonce, body.len);
+    try sendRawVersioned(fd, buf, version, kind, session, number, nonce, body.len);
 }
 
 /// Encodes a whole message of `kind` into `buf` and returns its bytes.
 pub fn encodeMessage(buf: *FrameBuf, comptime kind: api.Kind, session: u64, number: u64, nonce: *const [api.nonce_size]u8, value: *const api.Body(kind)) []const u8 {
+    return encodeMessageVersioned(buf, api.version, kind, session, number, nonce, value);
+}
+
+/// As `encodeMessage`, framing the message with protocol `version`.
+pub fn encodeMessageVersioned(buf: *FrameBuf, version: u16, comptime kind: api.Kind, session: u64, number: u64, nonce: *const [api.nonce_size]u8, value: *const api.Body(kind)) []const u8 {
     const body = api.encodeToBuffer(api.Body(kind), value, buf[api.header_size..]) catch |err| switch (err) {
         // Every body fits in a frame: the protocol checks it when compiling.
         error.NoSpace => unreachable,
     };
-    const header: api.Header = .{
-        .version = api.version,
-        .kind = kind,
-        .body_size = @intCast(body.len),
-        .body_crc = api.crc32c(body),
-        .session = session,
-        .number = number,
-        .nonce = nonce.*,
-    };
-    api.encodeHeader(header, buf[0..api.header_size]);
-    return buf[0 .. api.header_size + body.len];
+    return encodeRawVersioned(buf, version, kind, session, number, nonce, body.len);
 }
 
-/// Sends the frame whose body is already in `buf` after the header.
-pub fn sendRaw(fd: Fd, buf: *FrameBuf, kind: api.Kind, session: u64, number: u64, nonce: *const [api.nonce_size]u8, body_len: usize) SendError!void {
+/// Frames a body already written into `buf[api.header_size..][0..body_len]` with protocol
+/// `version` and returns the full frame slice.
+pub fn encodeRawVersioned(buf: *FrameBuf, version: u16, kind: api.Kind, session: u64, number: u64, nonce: *const [api.nonce_size]u8, body_len: usize) []const u8 {
     const body = buf[api.header_size..][0..body_len];
     const header: api.Header = .{
-        .version = api.version,
+        .version = version,
         .kind = kind,
         .body_size = @intCast(body_len),
         .body_crc = api.crc32c(body),
@@ -468,7 +490,17 @@ pub fn sendRaw(fd: Fd, buf: *FrameBuf, kind: api.Kind, session: u64, number: u64
         .nonce = nonce.*,
     };
     api.encodeHeader(header, buf[0..api.header_size]);
-    try sendAll(fd, buf[0 .. api.header_size + body_len]);
+    return buf[0 .. api.header_size + body_len];
+}
+
+/// Sends the frame whose body is already in `buf` after the header.
+pub fn sendRaw(fd: Fd, buf: *FrameBuf, kind: api.Kind, session: u64, number: u64, nonce: *const [api.nonce_size]u8, body_len: usize) SendError!void {
+    return sendRawVersioned(fd, buf, api.version, kind, session, number, nonce, body_len);
+}
+
+/// As `sendRaw`, framing the message with protocol `version`.
+pub fn sendRawVersioned(fd: Fd, buf: *FrameBuf, version: u16, kind: api.Kind, session: u64, number: u64, nonce: *const [api.nonce_size]u8, body_len: usize) SendError!void {
+    try sendAll(fd, encodeRawVersioned(buf, version, kind, session, number, nonce, body_len));
 }
 
 /// Decodes a message's body as `kind` expects.

@@ -14,6 +14,7 @@ enum RavineAccessibilityID {
     static let topBarSwitcher = "ravine.topBar.switcher"
     static let topBarWaiting = "ravine.topBar.waiting"
     static let topBarSshCopy = "ravine.topBar.sshCopy"
+    static let topBarSshPopover = "ravine.topBar.sshPopover"
 
     // Docks and forms.
     static let dockSecrets = "ravine.dock.secrets"
@@ -54,12 +55,24 @@ enum RavineAccessibilityID {
     static let panelExtensions = "ravine.panel.extensions"
     static let panelHosts = "ravine.panel.hosts"
     static let panelHostsClose = "ravine.panel.hosts.close"
+    static let panelHostsBack = "ravine.panel.hosts.back"
+    static let panelHostsThisMac = "ravine.panel.hosts.thisMac"
+    static let panelHostsAddServer = "ravine.panel.hosts.addServer"
     static let panelHostsNameField = "ravine.panel.hosts.nameField"
     static let panelHostsTargetField = "ravine.panel.hosts.targetField"
     static let panelHostsDataDirField = "ravine.panel.hosts.dataDirField"
     static let panelHostsAdd = "ravine.panel.hosts.add"
     static let panelHostsRemove = "ravine.panel.hosts.remove"
+    static let panelHostsRemoveFromMac = "ravine.panel.hosts.removeFromMac"
+    static let panelHostsUninstall = "ravine.panel.hosts.uninstall"
     static let panelHostsGrowStore = "ravine.panel.hosts.growStore"
+    static let panelHostsInstallAndAdd = "ravine.panel.hosts.installAndAdd"
+    static let panelHostsCheckAgain = "ravine.panel.hosts.checkAgain"
+    static let panelHostsOpenHost = "ravine.panel.hosts.openHost"
+    static let panelHostsEnableSsh = "ravine.panel.hosts.enableSsh"
+    static let panelHostsDisableSsh = "ravine.panel.hosts.disableSsh"
+    static let panelHostsInstallCli = "ravine.panel.hosts.installCli"
+    static let panelHostsRemoveCli = "ravine.panel.hosts.removeCli"
     static let hostSidebar = "ravine.hosts.sidebar"
     static let hostSidebarManage = "ravine.hosts.sidebar.manage"
     static let panelNewComputerHostPicker = "ravine.panel.newComputer.hostPicker"
@@ -92,7 +105,7 @@ enum RavineAccessibilityID {
     /// Every static identifier of a shell control.
     static let allStatic: [String] = [
         topBar, topBarOverview, topBarNewComputer, topBarSecrets, topBarJumpTo, topBarConnection,
-        topBarSwitcher, topBarWaiting, topBarSshCopy,
+        topBarSwitcher, topBarWaiting, topBarSshCopy, topBarSshPopover,
         dockSecrets, dockBoundary, panelSecretsAdd, panelSecretsClose, panelSecretsNameField, panelSecretsValueField,
         panelSecretsHostsField, panelSecretsCancelAdd, panelSecretsSubmitAdd,
         panelNewComputer, panelNewComputerClose, panelNewComputerNameField, panelNewComputerCancel,
@@ -102,8 +115,12 @@ enum RavineAccessibilityID {
         panelImport, panelImportOpen, panelImportChoose, panelImportRemove, panelImportDestField, panelImportIgnored,
         panelImportEnv, panelImportHttps, panelImportSubmit, importLine, importLineHide,
         panelJumpTo, panelJumpToField,
-        panelHosts, panelHostsClose, panelHostsNameField, panelHostsTargetField, panelHostsDataDirField, panelHostsAdd,
-        panelHostsRemove, panelHostsGrowStore, hostSidebar, hostSidebarManage, panelNewComputerHostPicker,
+        panelHosts, panelHostsClose, panelHostsBack, panelHostsThisMac, panelHostsAddServer,
+        panelHostsNameField, panelHostsTargetField, panelHostsDataDirField, panelHostsAdd,
+        panelHostsRemove, panelHostsRemoveFromMac, panelHostsUninstall, panelHostsGrowStore,
+        panelHostsInstallAndAdd, panelHostsCheckAgain, panelHostsOpenHost,
+        panelHostsEnableSsh, panelHostsDisableSsh, panelHostsInstallCli, panelHostsRemoveCli,
+        hostSidebar, hostSidebarManage, panelNewComputerHostPicker,
         panelNewComputerSource, panelNewComputerRecipeSummary, panelNewComputerRecipeFailure,
         secretsRootDisclosure,
         boundaryServicePort, boundaryServiceName, boundaryServiceAdd, boundaryServiceConfirm, boundaryServiceGrant,

@@ -302,6 +302,9 @@ const Watched = struct {
     /// The latest set of listeners this helper reported: handed to the engine again after the
     /// result of a start or a restore, which a set read before it may have preceded.
     listeners: ?core.input.ListenersSeen = null,
+    /// The lease format version of the running helper (below `lease_mod.version` when an older
+    /// helper is adopted across an in-place upgrade).
+    helper_lease_version: u16 = lease_mod.version,
 };
 
 /// What a command to a helper came to.
@@ -432,16 +435,30 @@ pub const HelperDriver = struct {
     fn sshInfo(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo {
         const self: *HelperDriver = @ptrCast(@alignCast(ctx));
         const alias = sshAlias(ctx, computer, name) orelse return null;
+        const data_dir = std.mem.trimEnd(u8, self.config.data_dir, "/");
         var entries_buf: sys.PathBuf = undefined;
-        const entries = sys.pathZ(&entries_buf, "{s}/ssh/{s}", .{ self.config.data_dir, self.config.ssh_config_name }) catch |err| switch (err) {
+        const entries = sys.pathZ(&entries_buf, "{s}/ssh/{s}", .{ data_dir, self.config.ssh_config_name }) catch |err| switch (err) {
             error.NameTooLong => return null,
         };
         const installed = self.includesEntries(entries);
+        var ravine_buf: sys.PathBuf = undefined;
+        const fallback: [:0]const u8 = blk: {
+            const ravine_conf = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ data_dir, ssh.include.ravine_conf_name }) catch |err| switch (err) {
+                error.NameTooLong => break :blk entries,
+            };
+            const info = sys.stat(ravine_conf) catch |err| switch (err) {
+                error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => break :blk entries,
+            };
+            break :blk switch (info.kind) {
+                .file => ravine_conf,
+                .symlink, .directory, .socket, .other => entries,
+            };
+        };
         var cmd_buf: [256]u8 = undefined;
         const cmd = (if (installed)
             std.fmt.bufPrint(&cmd_buf, "ssh {s}", .{name})
         else
-            std.fmt.bufPrint(&cmd_buf, "ssh -F \"{s}\" {s}", .{ entries, name })) catch |err| switch (err) {
+            std.fmt.bufPrint(&cmd_buf, "ssh -F \"{s}\" {s}", .{ fallback, name })) catch |err| switch (err) {
             error.NoSpaceLeft => return null,
         };
         return .{
@@ -452,21 +469,38 @@ pub const HelperDriver = struct {
         };
     }
 
-    /// Whether the user's SSH settings include `entries` as their first setting, so it applies
-    /// to every host. Settings that cannot be read include nothing.
+    /// Whether the user's SSH settings include Ravine's entries (`ravine.conf` or legacy
+    /// `ssh/config`) as their first setting, so they apply to every host. Settings that cannot be
+    /// read include nothing.
     fn includesEntries(self: *HelperDriver, entries: []const u8) bool {
         const user = self.config.user_ssh_config orelse return false;
         var buf: sys.PathBuf = undefined;
         const path = sys.pathZ(&buf, "{s}", .{user}) catch |err| switch (err) {
             error.NameTooLong => return false,
         };
-        const where = ssh.include.state(self.gpa, path, entries) catch |err| switch (err) {
+        var st = ssh.include.ravineState(self.gpa, path, self.config.data_dir) catch |err| switch (err) {
             else => return false,
         };
-        return switch (where) {
+        defer st.deinit(self.gpa);
+        const state_first = switch (st.state) {
             .first => true,
             .absent, .misplaced => false,
         };
+        const local_first = switch (st.local) {
+            .first => true,
+            .absent, .misplaced => false,
+        };
+        if (state_first or local_first) return true;
+        if (!std.mem.eql(u8, self.config.ssh_config_name, ssh.include.local_conf_name)) {
+            const where = ssh.include.state(self.gpa, path, entries) catch |err| switch (err) {
+                else => return false,
+            };
+            return switch (where) {
+                .first => true,
+                .absent, .misplaced => false,
+            };
+        }
+        return false;
     }
 
     /// Whether the monitor watches a helper of `computer`, and of which generation.
@@ -475,6 +509,23 @@ pub const HelperDriver = struct {
         defer self.watch_mutex.unlock();
         for (&self.watched) |*w| if (w.used and w.computer == computer) return w.generation;
         return null;
+    }
+
+    /// The lease format version of `computer`'s currently watched helper, or `lease_mod.version`
+    /// when no older helper is running.
+    pub fn watchedLeaseVersion(self: *HelperDriver, computer: u64) u16 {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        for (&self.watched) |*w| if (w.used and w.computer == computer) return w.helper_lease_version;
+        return lease_mod.version;
+    }
+
+    fn setWatchedLeaseVersion(self: *HelperDriver, computer: u64, ver: u16) void {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        for (&self.watched) |*w| if (w.used and w.computer == computer) {
+            w.helper_lease_version = ver;
+        };
     }
 
     // -----------------------------------------------------------------------------------------
@@ -601,10 +652,16 @@ pub const HelperDriver = struct {
         const dir = self.computerDir(&dir_buf, id) orelse return;
         const l = readLease(dir) catch |err| switch (err) {
             error.NotFound => return,
+            // A lease written by a newer engine version is never overwritten or silently
+            // corrupted; fail closed on writes without altering it on disk.
+            error.VersionNewer => return,
             // A lease that does not read says nothing of what its helper holds: any lease
             // written anew lifts the mark.
             error.Damaged => return self.markStale(.{ .computer = id }),
         };
+        // Record the running helper's lease version (e.g. v4 across an in-place upgrade) so
+        // compatible updates keep speaking its format and the computer stays up without stopping.
+        self.setWatchedLeaseVersion(id, l.lease_version);
         for (st.computer_marks.constSlice()) |*m| if (m.id == row.id and l.policy.epoch < m.last_narrowing) {
             self.markStale(.{ .computer = id, .epoch = m.last_narrowing });
         };
@@ -697,8 +754,22 @@ pub const HelperDriver = struct {
         };
     }
 
-    /// Writes lease `l` of computer `id` in `dir`, and lifts what of its mark it holds.
-    fn writeLease(self: *HelperDriver, id: u64, dir: [:0]const u8, l: *const Lease) lease_mod.WriteError!void {
+    /// Writes lease `l` of computer `id` in `dir` in the format version of its running helper (or
+    /// the current version when no older helper runs), and lifts what of its mark it holds.
+    fn writeLease(self: *HelperDriver, id: u64, dir: [:0]const u8, l: *const Lease) lease_mod.WriteVersionError!void {
+        return self.writeLeaseVersion(id, dir, l, self.watchedLeaseVersion(id));
+    }
+
+    /// Writes lease `l` of computer `id` in `dir` in format `target_version`, and lifts what of
+    /// its mark it holds.
+    fn writeLeaseVersion(self: *HelperDriver, id: u64, dir: [:0]const u8, l: *const Lease, target_version: u16) lease_mod.WriteVersionError!void {
+        try lease_mod.writeForVersion(dir, l, target_version);
+        self.leaseWritten(id, l);
+    }
+
+    /// Writes lease `l` of computer `id` in `dir` in the current lease format (for stopped
+    /// computers or fresh helper launches), and lifts what of its mark it holds.
+    fn writeLeaseCurrent(self: *HelperDriver, id: u64, dir: [:0]const u8, l: *const Lease) lease_mod.WriteError!void {
         try lease_mod.write(dir, l);
         self.leaseWritten(id, l);
     }
@@ -1188,6 +1259,9 @@ pub const HelperDriver = struct {
         else
             null;
         try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, .{ .ravine = self.config.ravine_bin, .data_dir = self.config.data_dir }, entries[0..n], user_cfg);
+        if (std.mem.eql(u8, self.config.ssh_config_name, ssh.include.local_conf_name)) {
+            try ssh.include.ensureRavineConf(self.gpa, self.config.data_dir);
+        }
     }
 
     fn stripe(self: *HelperDriver, computer: u64) *sys.Mutex {
@@ -1252,9 +1326,9 @@ pub const HelperDriver = struct {
             error.NotFound => {
                 var l: Lease = .{ .computer = id, .effect = @backingInt(job.row.id) };
                 l.policy.mode = leaseMode(e.network_mode);
-                self.writeLease(id, dir, &l) catch return failed;
+                self.writeLeaseCurrent(id, dir, &l) catch return failed;
             },
-            error.Damaged => return failed,
+            error.Damaged, error.VersionNewer => return failed,
         }
         // A computer with a token of its own makes its own host keys at its first boot, as a
         // fork does: the base's is not its.
@@ -1341,7 +1415,7 @@ pub const HelperDriver = struct {
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         var l = readLease(dir) catch |err| switch (err) {
             error.NotFound => Lease{ .computer = id },
-            error.Damaged => return failed,
+            error.Damaged, error.VersionNewer => return failed,
         };
         l.computer = id;
         l.generation = e.helper_gen;
@@ -1351,7 +1425,7 @@ pub const HelperDriver = struct {
         self.leasePolicy(&l, job, e.policy_epoch) catch return failed;
         self.leaseSecrets(&l, job.snap.secrets) catch return failed;
         self.unmarkAttached(id, job.snap.secrets);
-        self.writeLease(id, dir, &l) catch return failed;
+        self.writeLeaseCurrent(id, dir, &l) catch return failed;
         return self.bootAndHand(client, job, dir, &l, @backingInt(job.row.id), .run);
     }
 
@@ -1441,9 +1515,9 @@ pub const HelperDriver = struct {
         if (readLease(dir)) |current| {
             var l = current;
             l.run = false;
-            self.writeLease(id, dir, &l) catch return .gave_up;
+            self.writeLeaseCurrent(id, dir, &l) catch return .gave_up;
         } else |err| switch (err) {
-            error.NotFound, error.Damaged => return .gave_up,
+            error.NotFound, error.Damaged, error.VersionNewer => return .gave_up,
         }
         const sink = self.sink orelse return .gave_up;
         sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
@@ -1523,7 +1597,10 @@ pub const HelperDriver = struct {
             self.bootout(id);
             return .stopped;
         }
-        if (w) |old| self.watch(old.computer, old.generation, old.pid, old.lifeline);
+        if (w) |old| {
+            self.watch(old.computer, old.generation, old.pid, old.lifeline);
+            self.setWatchedLeaseVersion(old.computer, old.helper_lease_version);
+        }
         return .still_running;
     }
 
@@ -1563,10 +1640,10 @@ pub const HelperDriver = struct {
             var l = current;
             l.run = false;
             l.effect = @max(l.effect, @backingInt(effect));
-            self.writeLease(id, dir, &l) catch return failed;
+            self.writeLeaseCurrent(id, dir, &l) catch return failed;
         } else |err| switch (err) {
             error.NotFound => {},
-            error.Damaged => return failed,
+            error.Damaged, error.VersionNewer => return failed,
         }
         return .ok;
     }
@@ -1597,12 +1674,37 @@ pub const HelperDriver = struct {
         defer m.unlock();
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return self.unleased(client, job, id, epoch, narrowing);
-        var l = readLease(dir) catch return self.unleased(client, job, id, epoch, narrowing);
+        var l = readLease(dir) catch |err| switch (err) {
+            error.VersionNewer => return failed,
+            error.NotFound, error.Damaged => return self.unleased(client, job, id, epoch, narrowing),
+        };
         if (!narrowing and epoch < l.policy.epoch) return failed;
         self.leasePolicy(&l, job, epoch) catch return self.unleased(client, job, id, epoch, narrowing);
         l.effect = @max(l.effect, @backingInt(job.row.id));
-        if (narrowing) self.writeLease(id, dir, &l) catch return self.unleased(client, job, id, epoch, narrowing);
+        const lease_ver = self.watchedLeaseVersion(id);
+        if (!lease_mod.supportsPolicyVersion(&l.policy, lease_ver)) {
+            if (narrowing) self.markStale(.{ .computer = id, .epoch = epoch });
+            return failed;
+        }
+        if (narrowing) self.writeLeaseVersion(id, dir, &l, lease_ver) catch |err| switch (err) {
+            error.HelperUpgradeRequired, error.BadVersion => {
+                self.markStale(.{ .computer = id, .epoch = epoch });
+                return failed;
+            },
+            error.WriteFailed, error.NameTooLong => return self.unleased(client, job, id, epoch, narrowing),
+        };
         const asked = try self.askPolicy(client, id, &l.policy, narrowing);
+        const unsupported_cmd = switch (asked) {
+            .err => |code| switch (code) {
+                .bad_command => lease_ver < lease_mod.version,
+                .refused, .frame_too_long, .failed => false,
+            },
+            .ok, .status, .absent, .lost => false,
+        };
+        if (unsupported_cmd) {
+            if (narrowing) self.markStale(.{ .computer = id, .epoch = epoch });
+            return failed;
+        }
         const outcome: Outcome = switch (asked) {
             .ok => .ok,
             .err, .status => failed,
@@ -1619,11 +1721,14 @@ pub const HelperDriver = struct {
                 return outcome;
             },
         }
-        self.writeLease(id, dir, &l) catch {
-            // The helper applies a policy its lease does not hold: a gvproxy started again would
-            // take the older one. The network is cut rather than left to drift.
-            self.cutLifeline(id);
-            return failed;
+        self.writeLeaseVersion(id, dir, &l, lease_ver) catch |err| switch (err) {
+            error.HelperUpgradeRequired, error.BadVersion => return failed,
+            error.WriteFailed, error.NameTooLong => {
+                // The helper applies a policy its lease does not hold: a gvproxy started again would
+                // take the older one. The network is cut rather than left to drift.
+                self.cutLifeline(id);
+                return failed;
+            },
         };
         return .ok;
     }
@@ -1756,11 +1861,15 @@ pub const HelperDriver = struct {
             const dir = self.computerDir(&dir_buf, id) orelse break :written false;
             var l = readLease(dir) catch |err| switch (err) {
                 error.NotFound => return .ok,
+                error.VersionNewer => return failed,
                 error.Damaged => break :written false,
             };
             unleaseSecret(&l, secret);
             l.effect = @max(l.effect, @backingInt(effect));
-            self.writeLease(id, dir, &l) catch break :written false;
+            self.writeLease(id, dir, &l) catch |err| switch (err) {
+                error.HelperUpgradeRequired, error.BadVersion => return failed,
+                error.WriteFailed, error.NameTooLong => break :written false,
+            };
             break :written true;
         };
         const outcome: Outcome = switch (try self.ask(client, id, .{ .detach_secret = .{ .id = secret, .epoch = epoch } })) {
@@ -1800,11 +1909,11 @@ pub const HelperDriver = struct {
                     var l = current;
                     unleaseSecret(&l, secret);
                     self.writeLease(id, dir, &l) catch |err| switch (err) {
-                        error.WriteFailed, error.NameTooLong => outcome = worse(outcome, failed),
+                        error.WriteFailed, error.NameTooLong, error.HelperUpgradeRequired, error.BadVersion => outcome = worse(outcome, failed),
                     };
                 } else |err| switch (err) {
                     error.NotFound => {},
-                    error.Damaged => outcome = worse(outcome, failed),
+                    error.Damaged, error.VersionNewer => outcome = worse(outcome, failed),
                 }
             }
             const holder_outcome: Outcome = switch (try self.ask(client, id, .{ .wipe_secret = .{ .id = secret } })) {
@@ -1899,7 +2008,7 @@ pub const HelperDriver = struct {
         self.leasePolicy(&l, job, if (job.snap.policy) |p| p.epoch else l.policy.epoch) catch return failed;
         self.leaseSecrets(&l, job.snap.secrets) catch return failed;
         self.unmarkAttached(id, job.snap.secrets);
-        self.writeLease(id, dir, &l) catch return failed;
+        self.writeLeaseCurrent(id, dir, &l) catch return failed;
         var mark_buf: sys.PathBuf = undefined;
         const mark = sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, restore_mark_name }) catch return failed;
         sys.unlink(mark) catch return failed;
@@ -1972,9 +2081,9 @@ pub const HelperDriver = struct {
             error.NotFound => {
                 var l: Lease = .{ .computer = fork, .effect = @backingInt(job.row.id) };
                 if (job.snap.policy) |p| l.policy.mode = leaseMode(p.mode);
-                self.writeLease(fork, dst, &l) catch return failed;
+                self.writeLeaseCurrent(fork, dst, &l) catch return failed;
             },
-            error.Damaged => return failed,
+            error.Damaged, error.VersionNewer => return failed,
         }
         self.refreshSsh(job);
         return .ok;
@@ -2036,6 +2145,10 @@ pub const HelperDriver = struct {
     fn openPort(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.OpenPort) Stopping!Outcome {
         const id = @backingInt(e.computer);
         const port_id = @backingInt(e.port);
+        if (self.watchedLeaseVersion(id) < lease_mod.version) switch (e.kind) {
+            .oneshot_callback => {},
+            .forward, .preview => return failed,
+        };
         const asked = switch (e.kind) {
             .oneshot_callback => try self.ask(client, id, .{ .open_port = .{ .port_id = port_id, .link_url = (job.snap.link_url orelse return failed).slice() } }),
             .forward => try self.ask(client, id, .{ .open_forward = .{ .port_id = port_id, .guest_port = e.guest_port, .host_port = e.host_port, .helper_gen = e.helper_gen } }),
@@ -2045,7 +2158,8 @@ pub const HelperDriver = struct {
             .ok => .ok,
             .err => |code| switch (code) {
                 .refused => .{ .failed = .port_busy },
-                .bad_command, .frame_too_long, .failed => .gave_up,
+                .bad_command => failed,
+                .frame_too_long, .failed => .gave_up,
             },
             .status, .lost => .gave_up,
             .absent => switch (self.life(id)) {
@@ -2446,6 +2560,7 @@ pub const HelperDriver = struct {
                     w.lifeline = null;
                     w.generation = gen;
                     w.lifeline_next_ns = 0;
+                    w.helper_lease_version = lease_mod.version;
                 }
                 // The same helper watched again keeps its lifeline unless it is given a new one.
                 if (lifeline) |new| {
@@ -3113,11 +3228,12 @@ fn portComputer(st: *const core.State, op: core.ids.OperationId, port: core.ids.
 // Folders, leases and files
 // ---------------------------------------------------------------------------------------------
 
-const LeaseReadError = error{ NotFound, Damaged };
+const LeaseReadError = error{ NotFound, Damaged, VersionNewer };
 
 fn readLease(dir: [:0]const u8) LeaseReadError!Lease {
     return lease_mod.read(dir) catch |err| switch (err) {
         error.NotFound => error.NotFound,
+        error.VersionNewer => error.VersionNewer,
         else => error.Damaged,
     };
 }

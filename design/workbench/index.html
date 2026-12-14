@@ -929,7 +929,7 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <div class="collapse" id="healthWrap"><div class="cin" id="health"></div></div>
     <div class="collapse" id="asksWrap"><div class="cin"><div class="asks" id="asks"></div></div></div>
     <div class="views">
-      <aside class="fside" id="fside" aria-label="Hosts" hidden></aside>
+      <aside class="fside" id="fside" aria-label="Servers" hidden></aside>
       <section class="ov" id="ov">
         <div class="ov-body">
           <div class="ov-main" id="ovmain"></div>
@@ -5587,7 +5587,7 @@ function fleetGroupHTML(host, name, target) {
   const head = `<button class="fh${sel && S.view === 'overview' ? ' act' : ''}" data-act="fleet-host" data-host="${esc(host)}" title="${esc(target ? 'ssh ' + target : name)}" aria-label="${esc(name + ', ' + badge)}"><i class="cdot ${r.state}"></i><span class="nm">${esc(name)}</span><span class="grow"></span><span class="hbadge${live ? '' : (r.id === 'version' || r.id === 'updating') ? ' ver' : ' off'}">&lrm;${esc(badge)}&lrm;</span></button>`;
   const rows = ids.map(cid => {
     const c = S.W.hostComps[host].get(cid), q = qualifiedName(host, cid), n = fleetWaiting(host, cid), mk = c.state === 'running' ? '' : c.state === 'paused' ? 'paused' : 'stopped';
-    return `<button class="fc${sel && S.view === 'computer' && S.cid === cid ? ' act' : ''}${live ? '' : ' off'}" data-act="fleet-comp" data-host="${esc(host)}" data-cid="${esc(cid)}" title="${esc(q)}" aria-label="${esc(live ? q : q + ', host offline')}"><i class="smk ${mk}"></i><span class="nm">${esc(cid)}</span><span class="grow"></span>${n > 0 ? `<span class="wcount">${n}</span>` : ''}</button>`;
+    return `<button class="fc${sel && S.view === 'computer' && S.cid === cid ? ' act' : ''}${live ? '' : ' off'}" data-act="fleet-comp" data-host="${esc(host)}" data-cid="${esc(cid)}" title="${esc(q)}" aria-label="${esc(live ? q : q + ', server offline')}"><i class="smk ${mk}"></i><span class="nm">${esc(cid)}</span><span class="grow"></span>${n > 0 ? `<span class="wcount">${n}</span>` : ''}</button>`;
   }).join('');
   return `<div class="fg">${head}${rows}</div>`;
 }
@@ -5783,7 +5783,7 @@ function fleetEsc() {
 function hostProblem(name, target, dir) {
   if (!validSshTarget(target)) return 'Not an SSH destination.';
   if (name === 'local' || name === 'localhost') return name + ' names this Mac.';
-  if (!HOST_NAME_RE.test(name)) return 'A host name is lowercase letters, digits and -, starting with a letter.';
+  if (!HOST_NAME_RE.test(name)) return 'A server name is lowercase letters, digits and -, starting with a letter.';
   if (dir && !(dir.length >= 2 && dir.startsWith('/') && !dir.endsWith('/') && !/[:\u0000-\u001f\u007f]/.test(dir) && dir.slice(1).split('/').every(p => p && p !== '.' && p !== '..'))) return 'Not an absolute path.';
   if (S.fleet.hosts.some(h => h.name === name)) return name + ' is already added.';
   return null;
