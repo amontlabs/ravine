@@ -161,6 +161,74 @@ fn isUnderscoreSpelling(name: []const u8, canonical: []const u8) bool {
     return differs;
 }
 
+/// What a request asks its server to take in place of what its request line says: another
+/// method, or another path, carried in a header or in `_method` of the query. Frameworks and
+/// proxies follow such asks (Laravel, Symfony, Express's `method-override`, Rails for the
+/// header, ASP.NET, Spring, IIS's URL Rewrite, Traefik, nginx), so the method or path a rule
+/// reads off the request line may not be what the server does. `_method` inside a POST body
+/// (Rails `Rack::MethodOverride`, Laravel/Symfony form or JSON bodies) is not read here.
+pub const Overrides = struct {
+    method: bool = false,
+    path: bool = false,
+};
+
+/// The headers that ask for another method: their value is the method the server takes.
+const method_override_headers = [_][]const u8{ "x-http-method-override", "x-http-method", "x-method-override" };
+/// The headers that ask for another path: their value is the path the server routes.
+const path_override_headers = [_][]const u8{
+    "x-original-url",
+    "x-rewrite-url",
+    "x-original-uri",
+    "x-forwarded-uri",
+    "x-forwarded-prefix",
+};
+
+/// What a header of this name asks for, read without its case and, as some servers read it, with
+/// `_` for `-`; null for a header that asks for neither.
+pub fn overrideOf(name: []const u8) ?enum { method, path } {
+    for (method_override_headers) |h| if (eqlIgnoreCase(name, h) or isUnderscoreSpelling(name, h)) return .method;
+    for (path_override_headers) |h| if (eqlIgnoreCase(name, h) or isUnderscoreSpelling(name, h)) return .path;
+    return null;
+}
+
+/// Whether `query` holds a key a framework reads as `_method`, which it takes as the method: each
+/// key between `&` or `;`, its escapes decoded and `+` read as a space, then as PHP reads a name,
+/// its leading spaces dropped and `.` or a space read as `_`, compared without its case.
+pub fn queryOverridesMethod(query: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, query, "&;");
+    while (it.next()) |param| {
+        const key = param[0 .. std.mem.findScalar(u8, param, '=') orelse param.len];
+        if (keyIsMethod(key)) return true;
+    }
+    return false;
+}
+
+fn keyIsMethod(key: []const u8) bool {
+    const want = "_method";
+    var i: usize = 0;
+    var n: usize = 0;
+    var lead = true;
+    while (i < key.len) {
+        var b = key[i];
+        i += 1;
+        if (b == '%' and key.len - i >= 2) {
+            const hi = std.fmt.charToDigit(key[i], 16) catch 0xff;
+            const lo = std.fmt.charToDigit(key[i + 1], 16) catch 0xff;
+            if (hi != 0xff and lo != 0xff) {
+                b = hi * 16 + lo;
+                i += 2;
+            }
+        } else if (b == '+') b = ' ';
+        if (b == 0) break;
+        if (lead and b == ' ') continue;
+        lead = false;
+        if (b == '.' or b == ' ') b = '_';
+        if (n == want.len or lower(b) != want[n]) return false;
+        n += 1;
+    }
+    return n == want.len;
+}
+
 pub const BodyKind = union(enum) {
     none,
     length: u64,
@@ -357,6 +425,17 @@ pub const Request = struct {
 
     pub fn headers(r: *const Request) []const Header {
         return r.fields.headers[0..r.fields.count];
+    }
+
+    /// What the request asks its server to take in place of its method or path: by a header,
+    /// or, for the method, by its query.
+    pub fn overrides(r: *const Request, head: []const u8) Overrides {
+        var o: Overrides = .{ .method = if (r.query) |q| queryOverridesMethod(q.of(head)) else false };
+        for (r.headers()) |h| switch (overrideOf(h.name.of(head)) orelse continue) {
+            .method => o.method = true,
+            .path => o.path = true,
+        };
+        return o;
     }
 
     /// Whether this request asks to upgrade the connection to WebSocket (RFC 6455 section 4.1):
@@ -817,6 +896,60 @@ test "a plain request is read: method, path, query, headers and body" {
     try testing.expectEqual(BodyKind{ .length = 12 }, r.body);
     try testing.expectEqual(@as(?usize, head.len), try headEnd(head ++ "body"));
     try testing.expectEqual(@as(?usize, null), try headEnd(head[0 .. head.len - 1]));
+}
+
+test "a request that asks its server for another method or path says so, and one that only looks like it does not" {
+    const Case = struct { head: []const u8, method: bool, path: bool };
+    const cases = [_]Case{
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX-HTTP-Method-Override: DELETE\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nx-http-method: DELETE\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX-METHOD-OVERRIDE: DELETE\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX_HTTP_METHOD_OVERRIDE: DELETE\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nx-http_method: DELETE\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?_method=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?_MeThOd=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?%5fmethod=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?%5Fmethod=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?%2emethod=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?.method=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?_m%65thod=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?+_method=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?+.method=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?%20%20.method=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?a=1&_method=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?a=1;_method=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?_method HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?_method%00x=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a?_method%00=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = true, .path = false },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX-Original-URL: /admin\r\n\r\n", .method = false, .path = true },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nx-rewrite-url: /admin\r\n\r\n", .method = false, .path = true },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX_Original_URL: /admin\r\n\r\n", .method = false, .path = true },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX-Original-URI: /admin\r\n\r\n", .method = false, .path = true },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX-Forwarded-Uri: /admin\r\n\r\n", .method = false, .path = true },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX-Forwarded-Prefix: /admin\r\n\r\n", .method = false, .path = true },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX_Forwarded_Prefix: /admin\r\n\r\n", .method = false, .path = true },
+        .{ .head = "GET /a?_method=PUT HTTP/1.1\r\nHost: x\r\nX-Rewrite-URL: /admin\r\n\r\n", .method = true, .path = true },
+        // Only alike.
+        .{ .head = "GET /a?_met%00hod=DELETE HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /a?method=card HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /a?payment_method=1 HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /a?x=foo_method HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /a?x=_method HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /a?_methods=1 HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /a?__method=1 HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /a?a+_method=1 HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /_method HTTP/1.1\r\nHost: x\r\n\r\n", .method = false, .path = false },
+        .{ .head = "GET /a HTTP/1.1\r\nHost: x\r\nX-Method: DELETE\r\nX-Original-Host: y\r\nX-HTTP-Method-Overrides: z\r\n\r\n", .method = false, .path = false },
+    };
+    for (cases) |k| {
+        var r: Request = undefined;
+        try r.parseAnyHost(k.head);
+        const o = r.overrides(k.head);
+        testing.expect(o.method == k.method and o.path == k.path) catch |err| {
+            std.debug.print("read wrong: {s}\n", .{k.head});
+            return err;
+        };
+    }
 }
 
 test "every second spelling of a request is refused, each by name" {

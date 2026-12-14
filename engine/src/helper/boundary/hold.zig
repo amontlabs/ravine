@@ -34,6 +34,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const http1 = @import("http1.zig");
 const model = @import("model.zig");
 const rules = @import("rules.zig");
 
@@ -88,6 +89,9 @@ pub const Fingerprint = struct {
     body: [32]u8 = @splat(0),
     /// Whether Ravine read the request: false for a connection named by host and port alone.
     read: bool = false,
+    /// Whether the request asks its server to take another method or path than `method` and
+    /// the rule path: the rules then match it as one whose method or path is not known.
+    overridden: rules.Overridden = .{},
     /// The id of the rule that holds it, as its ask names it; empty when asking on unlisted
     /// hosts holds it. Not part of the key: it is what the ask shows of why.
     held_rule_buf: [rules.id_max]u8 = undefined,
@@ -286,6 +290,33 @@ pub const Fingerprint = struct {
             b.h = h;
             b.f.service = port_number;
             return b;
+        }
+
+        /// Says the request asks its server to take another method or path, by a header with
+        /// this value or by its query (`value` empty): the key then holds that, so that a yes for
+        /// the request is not a yes for it with another override.
+        pub fn override(b: *Begun, what: enum { method, path }, value: []const u8) void {
+            switch (what) {
+                .method => {
+                    part(&b.h, "override-method");
+                    b.f.overridden.method = true;
+                },
+                .path => {
+                    part(&b.h, "override-path");
+                    b.f.overridden.path = true;
+                },
+            }
+            part(&b.h, value);
+        }
+
+        /// Says every override `request` carries (`http1.Request.overrides`): each header that
+        /// asks for one with its value, and `_method` in its query, which the target holds.
+        pub fn overridesOf(b: *Begun, request: *const http1.Request, head: []const u8) void {
+            if (request.query) |q| if (http1.queryOverridesMethod(q.of(head))) b.override(.method, "");
+            for (request.headers()) |h| switch (http1.overrideOf(h.name.of(head)) orelse continue) {
+                .method => b.override(.method, h.value.of(head)),
+                .path => b.override(.path, h.value.of(head)),
+            };
         }
 
         pub fn finish(b: *Begun, body_sha: [32]u8) Fingerprint {
@@ -1141,7 +1172,9 @@ pub const Table = struct {
 
 /// The longest line of the log: a late yes with its request's host, method and rule path in hex.
 const line_max = 160 + fp_text_max;
-const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max) + tools_text_max + service_text_max;
+const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max) + tools_text_max + service_text_max + override_text_max;
+/// An override as a line keeps it: ` O` and `m`, `p` or both.
+const override_text_max = 4;
 /// A call to a service's port as a line keeps it: ` S` and up to five digits.
 const service_text_max = 7;
 /// The tools of a model call as a line keeps them: ` T`, `!` when there were more, and each
@@ -1160,7 +1193,10 @@ fn fpText(fp: ?Fingerprint, buf: *[fp_text_max]u8) []const u8 {
     }) catch return "";
     // A call to a service: ` S` and its port, so that its rules decide it after a restart.
     const service = if (f.service == 0) "" else std.fmt.bufPrint(buf[plain.len..], " S{d}", .{f.service}) catch return "";
-    const head = buf[0 .. plain.len + service.len];
+    // An override: ` O` and `m` for the method, `p` for the path.
+    const at = plain.len + service.len;
+    const override = if (!f.overridden.any()) "" else std.fmt.bufPrint(buf[at..], " O{s}{s}", .{ if (f.overridden.method) "m" else "", if (f.overridden.path) "p" else "" }) catch return "";
+    const head = buf[0 .. at + override.len];
     if (!f.tools_ruled) return head;
     const tools = toolsText(&f, buf[head.len..]) catch return "";
     return buf[0 .. head.len + tools.len];
@@ -1236,6 +1272,13 @@ fn fpRead(key: Key, it: *std.mem.TokenIterator(u8, .scalar)) error{Bad}!?Fingerp
         if (more.len > 0 and more[0] == 'S') {
             f.service = std.fmt.parseInt(u16, more[1..], 10) catch return error.Bad;
             if (f.service == 0) return error.Bad;
+        } else if (more.len > 0 and more[0] == 'O') {
+            for (more[1..]) |ch| switch (ch) {
+                'm' => f.overridden.method = true,
+                'p' => f.overridden.path = true,
+                else => return error.Bad,
+            };
+            if (!f.overridden.any()) return error.Bad;
         } else try toolsRead(&f, more);
     }
     return f;

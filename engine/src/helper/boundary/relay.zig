@@ -543,8 +543,11 @@ pub const Shared = struct {
         // A held call to a service of your Mac names its port, and no host.
         var service_buf: [24]u8 = undefined;
         const service: []const u8 = if (fp.service == 0) "" else std.fmt.bufPrint(&service_buf, ",\"service\":{d}", .{fp.service}) catch "";
-        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}{s}", .{
-            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version, by, service,
+        // A request that asks its server for another method or path says which.
+        var override_buf: [40]u8 = undefined;
+        const override: []const u8 = if (!fp.overridden.any()) "" else std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{fp.overridden.word()}) catch "";
+        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}{s}{s}", .{
+            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version, by, service, override,
         });
         if (self.hold_events) |e| e.held(e.ctx, fp, version, copies);
     }
@@ -567,7 +570,7 @@ pub const Shared = struct {
         // one not kept is unclear, which never lets more through.
         if (fp.service != 0) {
             var kept: [hold.fields_kept]rules.FieldFact = undefined;
-            const facts: rules.ServiceFacts = .{ .method = fp.method(), .path = fp.rulePath() orelse return .hold, .fields = fp.keptFields(&kept) };
+            const facts: rules.ServiceFacts = .{ .method = fp.method(), .path = fp.rulePath() orelse return .hold, .fields = fp.keptFields(&kept), .overridden = fp.overridden };
             return switch (self.policies.registry.serviceVerdict(fp.service, facts, &rule_text).v.action) {
                 .allow => .allow,
                 .hold => .hold,
@@ -576,7 +579,7 @@ pub const Shared = struct {
         }
         // A path too long to keep is not decided here: the request stays held, and the relay
         // decides it on its whole path when it is let go.
-        const facts: rules.Facts = if (fp.read) .{ .host = fp.host(), .method = fp.method(), .path = fp.rulePath() orelse return .hold } else .{ .host = fp.host() };
+        const facts: rules.Facts = if (fp.read) .{ .host = fp.host(), .method = fp.method(), .path = fp.rulePath() orelse return .hold, .overridden = fp.overridden } else .{ .host = fp.host() };
         const got = self.policies.registry.verdict(facts, false, &rule_text);
         const a = got.v.action orelse return null;
         // A model call the tool rules decide is decided by the stricter of the two verdicts: a
@@ -2317,7 +2320,7 @@ const Exchange = struct {
         const shared = self.conn.shared;
         // The rules are asked about the path kept for them: one too long to keep is asked about
         // with no path, which only a rule that refuses or holds matches.
-        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath() };
+        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath(), .overridden = fp.overridden };
         var w: hold.Waiter = .{ .fp = fp.* };
         const admitted = shared.holds.admit(&w, .hold) catch |err| switch (err) {
             error.Full, error.LogFailed => {
@@ -2367,7 +2370,7 @@ const Exchange = struct {
     /// more, stops it: its yes is then used up, the record says so as `at` names, and the program
     /// is told why (`DenyAlwaysWins`).
     fn deniedNow(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8, at: DeniedAt) ?u64 {
-        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath() };
+        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath(), .overridden = fp.overridden };
         var http_text: policy.RuleText = undefined;
         var tool_text: policy.RuleText = undefined;
         const now = self.decidedNow(fp, facts, &http_text, &tool_text);
@@ -2635,16 +2638,36 @@ const Exchange = struct {
         // The computer's rules decide each request Ravine reads, by what it is
         // (`allow-hold-or-deny`). A connection your yes let go as a whole is allowed by it: only
         // a deny rule refuses its requests.
+        // A request that asks its host to take another method or path (`http1.Overrides`) is
+        // matched as one whose method or path is not known.
+        const overridden = rules.Overridden.of(request.overrides(head));
         var rule_text: policy.RuleText = undefined;
-        const ruled = self.conn.registry().verdict(.{ .host = self.conn.host, .method = request.method.of(head), .path = path }, false, &rule_text);
+        const ruled = self.conn.registry().verdict(.{ .host = self.conn.host, .method = request.method.of(head), .path = path, .overridden = overridden }, false, &rule_text);
         const rule_action = self.actionOf(ruled.v);
         const held_by_rule = if (rule_action) |a| switch (a) {
             .hold => true,
             .allow, .deny => false,
         } else false;
+        // Whether the override is why the request is not let through as it would be without it:
+        // the record and the refusal then say so.
+        const by_override: rules.Overridden = if (!overridden.any() or (if (rule_action) |a| a.allows() else false)) .{} else blk: {
+            var plain_text: policy.RuleText = undefined;
+            const plain = self.conn.registry().verdict(.{ .host = self.conn.host, .method = request.method.of(head), .path = path }, false, &plain_text);
+            const plain_rank: u8 = if (self.actionOf(plain.v)) |a| a.rank() else 3;
+            const rank: u8 = if (rule_action) |a| a.rank() else 3;
+            break :blk if (rank > plain_rank) overridden else .{};
+        };
+        var override_buf: [40]u8 = undefined;
+        const override_note: []const u8 = if (by_override.any()) std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{by_override.word()}) catch "" else "";
         if (if (rule_action) |a| a.denies() else true) {
-            self.note("\"request-refused\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ if (ruled.rule.len > 0) "denied-by-rule" else "host-not-on-the-list", ruled.rule, ruled.version });
-            self.refuseRequest(route, self.whyOf(ruled.rule, rule_text.reasonText()));
+            self.note("\"request-refused\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}", .{ if (ruled.rule.len > 0) "denied-by-rule" else "host-not-on-the-list", ruled.rule, ruled.version, override_note });
+            const why: refusal.Why = if (!by_override.any())
+                self.whyOf(ruled.rule, rule_text.reasonText())
+            else if (ruled.rule.len > 0)
+                .{ .rule = .{ .id = ruled.rule, .host = self.conn.host, .reason = rule_text.reasonText(), .overridden = by_override.words() } }
+            else
+                .{ .overridden = .{ .host = self.conn.host, .what = by_override.words() } };
+            self.refuseRequest(route, why);
             return false;
         }
         var method_copy: [hold.method_max]u8 = undefined;
@@ -2677,6 +2700,7 @@ const Exchange = struct {
         var begun: ?hold.Fingerprint.Begun = null;
         if (held_by_rule or limited_model) {
             var b = hold.Fingerprint.Begun.of(self.conn.host, request.method.of(head), request.target.of(head));
+            b.overridesOf(&request, head);
             self.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
                 error.OutOfMemory => return error.Cut,
             };
@@ -4234,6 +4258,102 @@ test "a request a rule denies is refused in plain words naming the rule, and a m
     try testing.expectEqual(@as(usize, 0), got.host.len);
     try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
     try testing.expect(std.mem.find(u8, got.program, "Ravine: denied by a rule of this computer (no-models)") != null);
+}
+
+/// Requests that ask the host to take another method or path than their request line says: each
+/// header a server framework reads so, in any case and spelled with `_`, and the query key
+/// `_method` in the spellings a framework reads as it (escaped, PHP's `.` and leading `+`).
+const method_overrides = [_][]const u8{
+    "GET /a HTTP/1.1\r\nHost: api.example.com\r\nX-HTTP-Method-Override: DELETE\r\n\r\n",
+    "GET /a HTTP/1.1\r\nHost: api.example.com\r\nx-http-method: DELETE\r\n\r\n",
+    "GET /a HTTP/1.1\r\nHost: api.example.com\r\nX-Method-Override: DELETE\r\n\r\n",
+    "GET /a HTTP/1.1\r\nHost: api.example.com\r\nX_HTTP_Method_Override: DELETE\r\n\r\n",
+    "GET /a?_method=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /a?_METHOD=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /a?%5fmethod=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /a?%2emethod=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /a?_m%65thod=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /a?+.method=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /a?a=1&_method=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /a?a=1;_method=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /a?_method%00x=DELETE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+};
+const path_overrides = [_][]const u8{
+    "GET /public/x HTTP/1.1\r\nHost: api.example.com\r\nX-Original-URL: /admin\r\n\r\n",
+    "GET /public/x HTTP/1.1\r\nHost: api.example.com\r\nx-rewrite-url: /admin\r\n\r\n",
+    "GET /public/x HTTP/1.1\r\nHost: api.example.com\r\nX_Original_URL: /admin\r\n\r\n",
+    "GET /public/x HTTP/1.1\r\nHost: api.example.com\r\nX-Original-URI: /admin\r\n\r\n",
+    "GET /public/x HTTP/1.1\r\nHost: api.example.com\r\nX-Forwarded-Uri: /admin\r\n\r\n",
+    "GET /public/x HTTP/1.1\r\nHost: api.example.com\r\nX-Forwarded-Prefix: /admin\r\n\r\n",
+};
+/// Requests that only look like overrides: each goes on.
+const not_overrides = [_][]const u8{
+    "GET /public/x?method=card HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /public/x?payment_method=1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /public/x?x=foo_method HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /public/x?_methods=1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+    "GET /public/x HTTP/1.1\r\nHost: api.example.com\r\nX-Method: DELETE\r\n\r\n",
+    "GET /public/x HTTP/1.1\r\nHost: api.example.com\r\nX-Original-Host: other\r\n\r\n",
+};
+
+fn expectRefusedNaming(h: *Harness, request: []const u8, words: []const u8) !void {
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    const got = try t.once(request, &hb, &pb);
+    try testing.expectEqual(@as(usize, 0), got.host.len);
+    try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
+    try testing.expect(std.mem.find(u8, got.program, words) != null);
+}
+
+fn expectGoesOn(h: *Harness, request: []const u8) !void {
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    const got = try t.once(request, &hb, &pb);
+    try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+}
+
+test "a request that asks its host to take another method or path is refused by a deny that names a method or a path" {
+    {
+        const h = try Harness.create(ruledPolicy("1",
+            \\,"rules":[{"id":"no-deletes","action":"deny","host":"api.example.com","method":"DELETE"},
+            \\{"id":"no-admin","action":"deny","host":"api.example.com","path_prefix":"/admin"}]
+        ), null);
+        defer h.destroy();
+        for (method_overrides) |r| try expectRefusedNaming(h, r, "no-deletes");
+        for (path_overrides) |r| try expectRefusedNaming(h, r, "no-admin");
+        for (not_overrides) |r| try expectGoesOn(h, r);
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"denied-by-rule\",\"rule\":\"no-deletes\",\"rule_version\":1,\"override\":\"method\"") != null);
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"denied-by-rule\",\"rule\":\"no-admin\",\"rule_version\":1,\"override\":\"path\"") != null);
+    }
+}
+
+test "a request that asks its host to take another method or path goes on to a host no rule narrows" {
+    {
+        const h = try Harness.create(ruledPolicy("1", ""), null);
+        defer h.destroy();
+        for (method_overrides) |r| try expectGoesOn(h, r);
+        for (path_overrides) |r| try expectGoesOn(h, r);
+    }
+}
+
+test "a request that asks its host to take another method is held by a hold rule on that method" {
+    const h = try Harness.create(ruledPolicy("1",
+        \\,"hold_limit_ms":300,"rules":[{"id":"ask-deletes","action":"hold","host":"api.example.com","method":"DELETE"}]
+    ), null);
+    defer h.destroy();
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    try t.program.write(method_overrides[0]);
+    const got = try t.program.message(&pb);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 403 "));
+    try testing.expect(std.mem.find(u8, got, refusal.held_sentence) != null);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"kind\":\"held\",\"host\":\"api.example.com\",\"port\":0,\"method\":\"GET\",\"path\":\"/a\"") != null);
+    try testing.expect(std.mem.find(u8, try h.lines(), ",\"override\":\"method\"") != null);
 }
 
 test "a request a rule holds waits alone for your yes, and goes on with the exact body it was given for" {

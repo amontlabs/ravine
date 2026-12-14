@@ -1242,3 +1242,55 @@ test "a held call to a service is named by its port, grant, method, target and b
     try testing.expectEqual(@as(usize, 0), seen.host_len);
     try testing.expectEqual(@as(usize, 0), seen.fields);
 }
+
+const OverrideSeen = struct {
+    overridden: @import("../rules.zig").Overridden = .{},
+    asked: usize = 0,
+
+    fn hooks(s: *OverrideSeen) hold.Hooks {
+        return .{ .ctx = s, .held = ServiceSeen.held, .spent = ServiceSeen.spent, .decide = decide };
+    }
+
+    fn decide(ctx: *anyopaque, fp: *const Fingerprint) ?hold.Action {
+        const s: *OverrideSeen = @ptrCast(@alignCast(ctx));
+        s.overridden = fp.overridden;
+        s.asked += 1;
+        return .hold;
+    }
+};
+
+test "a request that asks its server for another method or path is another fingerprint, and its late yes's line keeps that across a restart" {
+    var b = Fingerprint.Begun.of("x.com", "GET", "/users/42");
+    b.override(.method, "DELETE");
+    const fp = b.finish(hold.bodyHash(""));
+    try testing.expect(fp.overridden.method and !fp.overridden.path);
+    // The same request with no override, or another one, is another fingerprint.
+    const plain = Fingerprint.ofRequest("x.com", "GET", "/users/42", hold.bodyHash(""));
+    try testing.expect(!std.mem.eql(u8, &fp.key, &plain.key));
+    var put = Fingerprint.Begun.of("x.com", "GET", "/users/42");
+    put.override(.method, "PUT");
+    try testing.expect(!std.mem.eql(u8, &fp.key, &put.finish(hold.bodyHash("")).key));
+    var by_path = Fingerprint.Begun.of("x.com", "GET", "/users/42");
+    by_path.override(.path, "DELETE");
+    try testing.expect(!std.mem.eql(u8, &fp.key, &by_path.finish(hold.bodyHash("")).key));
+
+    var dir: TmpDir = .{};
+    try dir.make("late-override");
+    defer dir.remove();
+    var seen: OverrideSeen = .{};
+    {
+        var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+        defer t.deinit();
+        var w: Waiter = .{ .fp = fp };
+        _ = try t.admit(&w, .hold);
+        _ = t.wait(&w, 0, {}, never, 1);
+        _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+        try testing.expect(t.findLate(fp.key, 1) != null);
+    }
+    seen = .{};
+    var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+    defer t.deinit();
+    try t.applyVersion(2);
+    try testing.expect(seen.asked > 0);
+    try testing.expect(seen.overridden.method and !seen.overridden.path);
+}

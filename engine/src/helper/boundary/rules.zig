@@ -250,6 +250,37 @@ fn hostLike(text: []const u8) bool {
     return true;
 }
 
+/// Whether a request asks the server to take another method, or another path, than its request
+/// line says: by a header such as `X-HTTP-Method-Override` or `X-Original-URL`, or by `_method` in
+/// its query, which server frameworks follow. Its method, or its path, is then not known: a rule
+/// that names one matches it as on a connection Ravine does not read.
+pub const Overridden = packed struct(u2) {
+    method: bool = false,
+    path: bool = false,
+
+    pub fn any(o: Overridden) bool {
+        return o.method or o.path;
+    }
+
+    /// The record's word for it: `method`, `path` or `method-and-path`; empty for neither.
+    pub fn word(o: Overridden) []const u8 {
+        if (o.method and o.path) return "method-and-path";
+        if (o.method) return "method";
+        if (o.path) return "path";
+        return "";
+    }
+
+    /// The same in words a refusal says: `method`, `path` or `method and path`.
+    pub fn words(o: Overridden) []const u8 {
+        if (o.method and o.path) return "method and path";
+        return o.word();
+    }
+
+    pub fn of(o: anytype) Overridden {
+        return .{ .method = o.method, .path = o.path };
+    }
+};
+
 /// What the boundary knows of a request when it decides it.
 pub const Facts = struct {
     /// Lowercase.
@@ -257,6 +288,8 @@ pub const Facts = struct {
     /// The request's method and path, when Ravine reads the connection; null otherwise.
     method: ?[]const u8 = null,
     path: ?[]const u8 = null,
+    /// The request asks the server to take another method or path than `method` and `path`.
+    overridden: Overridden = .{},
 };
 
 /// The computer's setting the rules are read with.
@@ -355,7 +388,9 @@ const PathBufs = [readings_max][request_path_max]u8;
 /// flag of `Reading` whose byte is not in the path reads it as the flag cleared does, so only the
 /// combinations of the flags whose bytes it holds are read: one reading for a path with none.
 fn knownOf(f: Facts, bufs: *PathBufs) Known {
-    const p = f.path orelse return .{ .host = f.host, .method = f.method, .paths = null };
+    const method = if (f.overridden.method) null else f.method;
+    if (f.overridden.path) return .{ .host = f.host, .method = method, .paths = null };
+    const p = f.path orelse return .{ .host = f.host, .method = method, .paths = null };
     const present: u5 = @bitCast(Reading.triggeredBy(p));
     var paths: Paths = .{ .each = undefined, .len = 0 };
     var mask: u6 = 0;
@@ -365,7 +400,7 @@ fn knownOf(f: Facts, bufs: *PathBufs) Known {
         paths.each[paths.len] = normalizePath(p, &bufs[paths.len], @bitCast(flags));
         paths.len += 1;
     }
-    return .{ .host = f.host, .method = f.method, .paths = paths };
+    return .{ .host = f.host, .method = method, .paths = paths };
 }
 
 /// How a rule's prefix `want` compares with one reading of a path, both normalized. An allow
@@ -801,6 +836,8 @@ pub const FieldFact = struct { key: []const u8, read: FieldRead };
 pub const ServiceFacts = struct {
     method: ?[]const u8 = null,
     path: ?[]const u8 = null,
+    /// The call asks the service to take another method or path than `method` and `path`.
+    overridden: Overridden = .{},
     /// What the body gave for each key the service's rules name. A key not here is unclear.
     fields: []const FieldFact = &.{},
 
@@ -879,7 +916,7 @@ fn countsService(r: *const Rule, port: u16, f: *const Known, facts: *const Servi
 /// the smallest id, whatever the order (`StrictestWinsOrderFree`).
 pub fn decideService(rules: []const Rule, port: u16, raw: ServiceFacts) ServiceVerdict {
     var bufs: PathBufs = undefined;
-    const known = knownOf(.{ .host = "", .method = raw.method, .path = raw.path }, &bufs);
+    const known = knownOf(.{ .host = "", .method = raw.method, .path = raw.path, .overridden = raw.overridden }, &bufs);
     var pick: ?usize = null;
     for (rules, 0..) |*r, i| {
         if (!countsService(r, port, &known, &raw)) continue;
@@ -901,9 +938,9 @@ pub fn decideService(rules: []const Rule, port: u16, raw: ServiceFacts) ServiceV
 /// cannot change it; null when it can. That is a deny: by a rule that names no field and may
 /// match, the one with the smallest id named, or by none, when no allow surely matches the method
 /// and path and no hold may. `decideService` gives a deny on that call whatever its body.
-pub fn decideServiceHead(rules: []const Rule, port: u16, method: []const u8, path: []const u8) ?ServiceVerdict {
+pub fn decideServiceHead(rules: []const Rule, port: u16, method: []const u8, path: []const u8, overridden: Overridden) ?ServiceVerdict {
     var bufs: PathBufs = undefined;
-    const known = knownOf(.{ .host = "", .method = method, .path = path }, &bufs);
+    const known = knownOf(.{ .host = "", .method = method, .path = path, .overridden = overridden }, &bufs);
     var deny: ?usize = null;
     var may_go = false;
     for (rules, 0..) |*r, i| {
@@ -939,9 +976,9 @@ pub fn decideServiceHead(rules: []const Rule, port: u16, method: []const u8, pat
 /// it is decided: a rule that may match it names a field of the body, or holds it, and a held
 /// call's yes is given for its exact body. Otherwise the rules decide it by its method and path
 /// alone, whatever its body.
-pub fn serviceReadsBody(rules: []const Rule, port: u16, method: []const u8, path: []const u8) bool {
+pub fn serviceReadsBody(rules: []const Rule, port: u16, method: []const u8, path: []const u8, overridden: Overridden) bool {
     var bufs: PathBufs = undefined;
-    const known = knownOf(.{ .host = "", .method = method, .path = path }, &bufs);
+    const known = knownOf(.{ .host = "", .method = method, .path = path, .overridden = overridden }, &bufs);
     for (rules) |*r| {
         if (r.service != port) continue;
         const holds = switch (r.action) {
@@ -988,6 +1025,54 @@ test "on a connection Ravine does not read, a narrow refusal may match and a nar
     // Not known not to be /admin: denied.
     try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "y.com" }).denies());
     try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "y.com", .method = "GET", .path = "/ok" }).allows());
+}
+
+test "a request that asks the server to take another method or path is matched as one whose method or path is not known" {
+    const list = [_][]const u8{"x.com"};
+    const get: Facts = .{ .host = "x.com", .method = "GET", .path = "/users/42" };
+    const by_method: Facts = .{ .host = "x.com", .method = "GET", .path = "/users/42", .overridden = .{ .method = true } };
+    const by_path: Facts = .{ .host = "x.com", .method = "GET", .path = "/public/x", .overridden = .{ .path = true } };
+    // An allow that names a method, or a path, does not let it through.
+    {
+        const rules = [_]Rule{.{ .id = "a", .action = .allow, .host = "x.com", .method = "GET" }};
+        try testing.expect(decide(.limited, &.{}, false, &rules, get).allows());
+        try testing.expect(decide(.limited, &.{}, false, &rules, by_method).denies());
+        try testing.expect(decide(.limited, &.{}, false, &rules, by_path).allows());
+    }
+    {
+        const rules = [_]Rule{.{ .id = "a", .action = .allow, .host = "x.com", .path_prefix = "/public" }};
+        try testing.expect(decide(.limited, &.{}, false, &rules, .{ .host = "x.com", .method = "GET", .path = "/public/x" }).allows());
+        try testing.expect(decide(.limited, &.{}, false, &rules, by_path).denies());
+        try testing.expect(decide(.limited, &.{}, false, &rules, .{ .host = "x.com", .method = "GET", .path = "/public/x", .overridden = .{ .method = true } }).allows());
+    }
+    // A deny or a hold that names a method, or a path, matches it.
+    for ([_]Action{ .deny, .hold }) |a| {
+        const rules = [_]Rule{
+            .{ .id = "m", .action = a, .host = "x.com", .method = "DELETE" },
+            .{ .id = "p", .action = a, .host = "x.com", .path_prefix = "/admin" },
+        };
+        try testing.expect(decide(.limited, &list, false, &rules, get).allows());
+        try testing.expectEqual(a, decide(.limited, &list, false, &rules, by_method).action.?);
+        try testing.expectEqual(@as(usize, 0), decide(.limited, &list, false, &rules, by_method).by.rule);
+        try testing.expectEqual(a, decide(.limited, &list, false, &rules, by_path).action.?);
+        try testing.expectEqual(@as(usize, 1), decide(.limited, &list, false, &rules, by_path).by.rule);
+    }
+    // A host no rule narrows is decided by its host alone.
+    const wide = [_]Rule{.{ .id = "a", .action = .allow, .host = "x.com" }};
+    const both: Facts = .{ .host = "x.com", .method = "GET", .path = "/", .overridden = .{ .method = true, .path = true } };
+    try testing.expect(decide(.limited, &.{}, false, &wide, both).allows());
+    try testing.expect(decide(.open, &.{}, false, &.{}, both).allows());
+    // On a service's channel too.
+    const svc = [_]Rule{
+        .{ .id = "tags", .action = .allow, .host = "", .service = 11434, .method = "GET", .path_prefix = "/api/tags" },
+        .{ .id = "delete", .action = .deny, .host = "", .service = 11434, .path_prefix = "/api/delete" },
+    };
+    try testing.expect(decideService(&svc, 11434, .{ .method = "GET", .path = "/api/tags" }).allows());
+    try testing.expectEqual(@as(?usize, null), decideService(&svc, 11434, .{ .method = "GET", .path = "/api/tags", .overridden = .{ .method = true } }).rule);
+    try testing.expect(!decideService(&svc, 11434, .{ .method = "GET", .path = "/api/tags", .overridden = .{ .method = true } }).allows());
+    try testing.expectEqual(@as(?usize, 1), decideService(&svc, 11434, .{ .method = "GET", .path = "/api/tags", .overridden = .{ .path = true } }).rule);
+    try testing.expectEqual(@as(?usize, 1), decideServiceHead(&svc, 11434, "GET", "/api/tags", .{ .path = true }).?.rule);
+    try testing.expectEqual(@as(?ServiceVerdict, null), decideServiceHead(&svc, 11434, "GET", "/api/tags", .{}));
 }
 
 test "ask on unlisted hosts holds every host no allow names, and loses to a deny" {
@@ -1061,6 +1146,8 @@ test "StrictestWinsOrderFree: every set of rules over two hosts, in every order,
         .{ .host = "h1.example", .method = "POST", .path = "/" },
         .{ .host = "h2.example", .method = "POST", .path = "/" },
         .{ .host = "h3.example", .method = "GET", .path = "/" },
+        .{ .host = "h1.example", .method = "GET", .path = "/", .overridden = .{ .method = true } },
+        .{ .host = "h2.example", .method = "POST", .path = "/", .overridden = .{ .path = true } },
     };
     const lists = [_][]const []const u8{ &.{}, &.{"h1.example"} };
     var prng = std.Random.DefaultPrng.init(20261208);
@@ -1121,6 +1208,8 @@ test "tool rules never take part in the verdict on a request, the list, or a hos
         .{ .host = "h1.example" },
         .{ .host = "h2.example", .method = "POST", .path = "/" },
         .{ .host = "h3.example", .method = "GET", .path = "/" },
+        .{ .host = "h1.example", .method = "GET", .path = "/", .overridden = .{ .method = true } },
+        .{ .host = "h2.example", .method = "POST", .path = "/", .overridden = .{ .path = true } },
     };
     var mask: u32 = 0;
     while (mask < (1 << universe.len)) : (mask += 1) {
@@ -1675,16 +1764,19 @@ test "service rules never take part in a verdict on the network, the list, a hos
 fn serviceSpec(rules: []const Rule, port: u16, f: ServiceFacts) struct { action: Action, rule: ?[]const u8 } {
     var best: u8 = 0;
     var named: ?[]const u8 = null;
+    // An override leaves the method, or the path, not known.
+    const method = if (f.overridden.method) null else f.method;
+    const path = if (f.overridden.path) null else f.path;
     for (rules) |*r| {
         if (r.service != port) continue;
         var sure = true;
         var may = true;
-        if (r.method) |m| if (f.method) |fm| {
+        if (r.method) |m| if (method) |fm| {
             if (!std.mem.eql(u8, m, fm)) may = false;
         } else {
             sure = false;
         };
-        if (r.path_prefix) |p| if (f.path) |fp| {
+        if (r.path_prefix) |p| if (path) |fp| {
             if (!specPrefix(fp, p, r.action.allows())) may = false;
         } else {
             sure = false;
@@ -1878,7 +1970,9 @@ fn serviceModel(comptime decideFn: DecideService, steps_max: usize) !void {
                 nf += 1;
             },
         };
-        const f: ServiceFacts = .{ .method = methods[random.uintLessThan(usize, methods.len)], .path = paths[random.uintLessThan(usize, paths.len)], .fields = fields[0..nf] };
+        // One call in four asks the service to take another method, path or both.
+        const overridden: Overridden = if (random.uintLessThan(u8, 4) == 0) @bitCast(@as(u2, 1) + random.uintLessThan(u2, 3)) else .{};
+        const f: ServiceFacts = .{ .method = methods[random.uintLessThan(usize, methods.len)], .path = paths[random.uintLessThan(usize, paths.len)], .fields = fields[0..nf], .overridden = overridden };
         const want = serviceSpec(set[0..len], 11434, f);
         const got = decideFn(set[0..len], 11434, f);
         try testing.expectEqual(want.action, got.action);
@@ -1889,10 +1983,17 @@ fn serviceModel(comptime decideFn: DecideService, steps_max: usize) !void {
         for (0..nf) |i| {
             var blurred = fields;
             blurred[i].read = .unclear;
-            const b = decideFn(set[0..len], 11434, .{ .method = f.method, .path = f.path, .fields = blurred[0..nf] });
+            const b = decideFn(set[0..len], 11434, .{ .method = f.method, .path = f.path, .fields = blurred[0..nf], .overridden = f.overridden });
             if (b.allows()) try testing.expect(got.allows());
             if (got.action.denies() and got.rule != null) try testing.expectEqual(Action.deny, b.action);
         }
+        // Fails closed: the same call with an override is allowed only when it was without
+        // one, and refused by a rule whenever it was without one.
+        if (!f.overridden.any()) for (1..4) |o| {
+            const b = decideFn(set[0..len], 11434, .{ .method = f.method, .path = f.path, .fields = f.fields, .overridden = @bitCast(@as(u2, @intCast(o))) });
+            if (b.allows()) try testing.expect(got.allows());
+            if (got.action.denies() and got.rule != null) try testing.expectEqual(Action.deny, b.action);
+        };
         if (got.action.allows()) {
             const i = got.rule orelse return error.TestUnexpectedResult;
             if (set[i].field) |fm| switch (f.fieldOf(fm.key)) {
@@ -1904,19 +2005,19 @@ fn serviceModel(comptime decideFn: DecideService, steps_max: usize) !void {
         // field; and a call whose body is not read gets the verdict it gets with no field read.
         const method = f.method orelse continue;
         const path = f.path orelse continue;
-        if (decideServiceHead(set[0..len], 11434, method, path)) |early| {
+        if (decideServiceHead(set[0..len], 11434, method, path, f.overridden)) |early| {
             head_denied += 1;
             try testing.expectEqual(Action.deny, early.action);
             try testing.expectEqual(Action.deny, got.action);
             if (early.rule) |i| {
                 try testing.expectEqual(Action.deny, set[i].action);
                 try testing.expect(set[i].field == null);
-                try testing.expectEqual(Action.deny, serviceSpec(set[i .. i + 1], 11434, .{ .method = method, .path = path }).action);
+                try testing.expectEqual(Action.deny, serviceSpec(set[i .. i + 1], 11434, .{ .method = method, .path = path, .overridden = f.overridden }).action);
             }
         }
-        if (!serviceReadsBody(set[0..len], 11434, method, path)) {
+        if (!serviceReadsBody(set[0..len], 11434, method, path, f.overridden)) {
             body_unread += 1;
-            const bare = decideFn(set[0..len], 11434, .{ .method = method, .path = path });
+            const bare = decideFn(set[0..len], 11434, .{ .method = method, .path = path, .overridden = f.overridden });
             try testing.expectEqual(bare.action, got.action);
             switch (got.action) {
                 .hold => return error.TestUnexpectedResult,
@@ -1942,7 +2043,7 @@ fn unclearAllowed(rules: []const Rule, port: u16, f: ServiceFacts) ServiceVerdic
             break;
         },
     };
-    return decideService(rules, port, .{ .method = f.method, .path = f.path, .fields = fields[0..f.fields.len] });
+    return decideService(rules, port, .{ .method = f.method, .path = f.path, .fields = fields[0..f.fields.len], .overridden = f.overridden });
 }
 
 test "planted: the service model catches a field read unclear that an allow matches" {

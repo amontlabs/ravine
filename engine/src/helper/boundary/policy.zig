@@ -680,19 +680,19 @@ pub const Registry = struct {
     /// and path alone, whatever its body (`rules.decideServiceHead`), with the rule version and
     /// the id of the rule that gave it, copied with its reason into `text`; null when its body
     /// may change the verdict.
-    pub fn serviceHeadVerdict(r: *Registry, port: u16, method: []const u8, path: []const u8, text: *RuleText) ?struct { version: u64, rule: []const u8 } {
+    pub fn serviceHeadVerdict(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden, text: *RuleText) ?struct { version: u64, rule: []const u8 } {
         r.lock();
         defer r.unlock();
-        const v = rules.decideServiceHead(r.policy.rules, port, method, path) orelse return null;
+        const v = rules.decideServiceHead(r.policy.rules, port, method, path, overridden) orelse return null;
         return .{ .version = r.policy.rule_version, .rule = r.serviceText(v.rule, text) };
     }
 
     /// Whether the service rules in force read the body of a call to the service on `port` with
     /// this method and path (`rules.serviceReadsBody`).
-    pub fn serviceReadsBody(r: *Registry, port: u16, method: []const u8, path: []const u8) bool {
+    pub fn serviceReadsBody(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden) bool {
         r.lock();
         defer r.unlock();
-        return rules.serviceReadsBody(r.policy.rules, port, method, path);
+        return rules.serviceReadsBody(r.policy.rules, port, method, path, overridden);
     }
 
     /// Copies the id, reason and field key of service rule `which` of the policy in force into

@@ -130,6 +130,9 @@ const Fact = struct {
     value: ?[]const u8 = null,
     /// What let a held call go: `you` or `rule`; empty for a call that was not held.
     by: []const u8 = "",
+    /// What the call asks the service to take in place of what it sends, when that is why it was
+    /// refused (`rules.Overridden`); none otherwise.
+    override: rules.Overridden = .{},
 };
 
 /// How a call's head is sent on: Host pinned, every Origin removed, nothing else changed.
@@ -262,10 +265,12 @@ const Channel = struct {
             std.fmt.bufPrint(&field_buf, ",\"field\":\"{s}\",\"value\":null", .{rec.esc(&field_key_buf, f.field)}) catch "";
         var by_buf: [32]u8 = undefined;
         const by: []const u8 = if (f.by.len == 0) "" else std.fmt.bufPrint(&by_buf, ",\"by\":\"{s}\"", .{f.by}) catch "";
-        return self.shared.record.put("\"kind\":\"service-call\",\"id\":{d},\"call\":{d},\"port\":{d},\"label\":\"{s}\",\"grant\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"verdict\":\"{s}\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}{s}", .{
+        var override_buf: [40]u8 = undefined;
+        const override: []const u8 = if (!f.override.any()) "" else std.fmt.bufPrint(&override_buf, ",\"override\":\"{s}\"", .{f.override.word()}) catch "";
+        return self.shared.record.put("\"kind\":\"service-call\",\"id\":{d},\"call\":{d},\"port\":{d},\"label\":\"{s}\",\"grant\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"verdict\":\"{s}\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}{s}{s}{s}", .{
             self.id,                        self.calls,                                           self.port,  rec.esc(&label_buf, self.label()), self.entry.grant,
             rec.esc(&method_buf, f.method), rec.esc(&path_buf, f.path[0..@min(f.path.len, 300)]), f.path.len, f.verdict,                         rec.esc(&why_buf, f.why),
-            f.rule,                         f.version,                                            field,      by,
+            f.rule,                         f.version,                                            field,      by,                                override,
         });
     }
 
@@ -327,13 +332,22 @@ const Channel = struct {
             return false;
         }
         const rewritten = self.rewrite(head, &request);
+        // A call that asks the service to take another method or path (`http1.Overrides`) is
+        // matched as one whose method or path is not known.
+        const overridden = rules.Overridden.of(request.overrides(head));
 
         // Decided by its method and path before any of its body is read, when no body could
         // change the verdict: a call refused here is never read further, whatever length it
         // declares.
         var text: policy.RuleText = undefined;
-        if (self.registry().serviceHeadVerdict(self.port, method, path, &text)) |early| {
-            self.refuseByRules(factOf(.{ .method = method, .path = path }, &text, early.version, early.rule), early.rule, &text);
+        if (self.registry().serviceHeadVerdict(self.port, method, path, overridden, &text)) |early| {
+            var f = factOf(.{ .method = method, .path = path }, &text, early.version, early.rule);
+            // The override is why when the call is not refused so without it.
+            if (overridden.any()) {
+                var plain_text: policy.RuleText = undefined;
+                if (self.registry().serviceHeadVerdict(self.port, method, path, .{}, &plain_text) == null) f.override = overridden;
+            }
+            self.refuseByRules(f, early.rule, &text);
             return false;
         }
         if (request.fields.expect_continue and hasBody(request.body)) {
@@ -343,7 +357,7 @@ const Channel = struct {
         // call names a field of it or holds it: what the rules read, and what a held call's yes
         // is given for. Any other body goes on as it comes, once the call is decided.
         defer self.dropBody();
-        const reads_body = self.registry().serviceReadsBody(self.port, method, path);
+        const reads_body = self.registry().serviceReadsBody(self.port, method, path, overridden);
         const whole = self.readBody(&request, head_len, if (reads_body) fields.read_max else 0) catch |err| switch (err) {
             error.Framing => {
                 self.refuse(.{ .verdict = "refused", .why = "bad-body-framing", .method = method, .path = path }, "400 Bad Request", "Ravine did not forward this call: its body's framing could not be read.");
@@ -366,10 +380,17 @@ const Channel = struct {
         } else for (keys[0..nkeys], facts[0..nkeys]) |k, *f| {
             f.* = .{ .key = k, .read = .unclear };
         }
-        const call: rules.ServiceFacts = .{ .method = method, .path = path, .fields = facts[0..nkeys] };
+        const call: rules.ServiceFacts = .{ .method = method, .path = path, .fields = facts[0..nkeys], .overridden = overridden };
 
         const got = self.registry().serviceVerdict(self.port, call, &text);
         var f: Fact = factOf(call, &text, got.version, got.rule);
+        // The override is why when the call is let through further without it.
+        if (overridden.any() and !got.v.action.allows()) {
+            var plain_call = call;
+            plain_call.overridden = .{};
+            var plain_text: policy.RuleText = undefined;
+            if (self.registry().serviceVerdict(self.port, plain_call, &plain_text).v.action.rank() < got.v.action.rank()) f.override = overridden;
+        }
         // A held call: its fingerprint, and the yes that let it go (null when a rule did).
         var held: ?hold.Fingerprint = null;
         var yes: ?hold.Yes = null;
@@ -386,6 +407,7 @@ const Channel = struct {
                     return false;
                 }
                 var b = hold.Fingerprint.Begun.ofService(self.port, self.entry.grant, method, request.target.of(head));
+                b.overridesOf(&request, head);
                 var fp = b.finish(hold.bodyHash(self.wire.items));
                 fp.keepFields(call.fields);
                 fp.heldBy(got.rule, null);
@@ -517,7 +539,10 @@ const Channel = struct {
         const where = std.fmt.bufPrint(&where_buf, "the service on port {d}", .{self.port}) catch "the service";
         if (rule.len > 0) {
             var t: [refusal.text_max]u8 = undefined;
-            self.refuse(f, "403 Forbidden", refusal.text(.{ .rule = .{ .id = rule, .host = where, .reason = text.reasonText() } }, &t));
+            self.refuse(f, "403 Forbidden", refusal.text(.{ .rule = .{ .id = rule, .host = where, .reason = text.reasonText(), .overridden = f.override.words() } }, &t));
+        } else if (f.override.any()) {
+            var t: [refusal.text_max]u8 = undefined;
+            self.refuse(f, "403 Forbidden", refusal.text(.{ .overridden = .{ .host = where, .what = f.override.words() } }, &t));
         } else {
             var words: [200]u8 = undefined;
             self.refuse(f, "403 Forbidden", std.fmt.bufPrint(&words, "denied: no rule of this computer allows this call to {s}", .{where}) catch "denied");
@@ -1221,6 +1246,44 @@ test "calls the rules refuse, or that a service could read another way, are refu
     const lines = try b.lines();
     try testing.expect(std.mem.find(u8, lines, "\"verdict\":\"deny\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"verdict\":\"refused\"") != null);
+}
+
+test "a call that asks the service to take another method or path is refused by the rules that name one, and never reaches it" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var rules_buf: [2048]u8 = undefined;
+    var cfg_buf: [4096]u8 = undefined;
+    var b: Bench = .{ .h = undefined };
+    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    defer b.close();
+    const Case = struct { request: []const u8, why: []const u8 };
+    const cases = [_]Case{
+        // `tags` allows a GET: one whose method is not known no rule allows.
+        .{ .request = "GET /api/tags HTTP/1.1\r\nHost: localhost\r\nX-HTTP-Method-Override: POST\r\n\r\n", .why = "\"why\":\"no-rule-allows\",\"rule\":\"\",\"rule_version\":1,\"override\":\"method\"" },
+        .{ .request = "GET /api/tags HTTP/1.1\r\nHost: localhost\r\nx_method_override: POST\r\n\r\n", .why = "\"why\":\"no-rule-allows\",\"rule\":\"\",\"rule_version\":1,\"override\":\"method\"" },
+        .{ .request = "GET /api/tags?_method=DELETE HTTP/1.1\r\nHost: localhost\r\n\r\n", .why = "\"why\":\"no-rule-allows\",\"rule\":\"\",\"rule_version\":1,\"override\":\"method\"" },
+        .{ .request = "GET /api/tags?x=1&%5Fm%65thod=DELETE HTTP/1.1\r\nHost: localhost\r\n\r\n", .why = "\"why\":\"no-rule-allows\",\"rule\":\"\",\"rule_version\":1,\"override\":\"method\"" },
+        .{ .request = "GET /api/tags HTTP/1.1\r\nHost: localhost\r\nX-Original-URL: /api/delete\r\n\r\n", .why = "\"why\":\"denied-by-rule\",\"rule\":\"delete\",\"rule_version\":1,\"override\":\"path\"" },
+        .{ .request = "GET /api/tags HTTP/1.1\r\nHost: localhost\r\nX-Rewrite-URL: /api/delete\r\n\r\n", .why = "\"why\":\"denied-by-rule\",\"rule\":\"delete\",\"rule_version\":1,\"override\":\"path\"" },
+    };
+    var buf: [4096]u8 = undefined;
+    for (cases) |k| {
+        const reply = try b.call(service.port, k.request, &buf);
+        testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 403") and std.mem.find(u8, reply, " to take another ") != null) catch |err| {
+            std.debug.print("not refused saying why: {s}\n", .{k.request});
+            return err;
+        };
+        testing.expect(std.mem.find(u8, try b.lines(), k.why) != null) catch |err| {
+            std.debug.print("not recorded as {s}: {s}\n", .{ k.why, k.request });
+            return err;
+        };
+    }
+    try testing.expectEqual(@as(u32, 0), service.calls.load(.acquire));
+    // What only looks like an override goes on.
+    try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, "GET /api/tags?method=card&payment_method=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", &buf)));
+    try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try b.call(service.port, "GET /api/tags HTTP/1.1\r\nHost: localhost\r\nX-Method: DELETE\r\n\r\n", &buf)));
+    try testing.expectEqual(@as(u32, 2), service.calls.load(.acquire));
 }
 
 test "under All calls any method and path reaches the service, its Host still pinned, its Origin still removed and each call recorded, and what could be read two ways is still refused" {
