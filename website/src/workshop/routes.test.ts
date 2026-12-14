@@ -31,7 +31,7 @@ const DATA: BuildData = {
   hasMap: false,
 };
 
-const plan = buildPlan(DATA, null);
+const plan = buildPlan(DATA);
 
 describe('routes.ts', () => {
   it('parses and serializes single-view Workshop routes', () => {
@@ -64,7 +64,8 @@ describe('routes.ts', () => {
     expect(parseRoute('#v0.1', plan)).toMatchObject({ lens: 'built', area: null });
     expect(parseRoute('#features/v0.1', plan)).toMatchObject({ lens: 'built', area: null });
     expect(parseRoute('#features/core', plan)).toMatchObject({ area: 'core' });
-    expect(parseRoute('#suggested/42', plan)).toMatchObject({ lens: 'proposed', scrollTo: 'proposals', openKey: 'issue-42' });
+    expect(parseRoute('#proposed', plan)).toMatchObject({ lens: 'proposed', scrollTo: 'proposals', openKey: null });
+    expect(parseRoute('#suggested/42', plan)).toMatchObject({ lens: 'proposed', scrollTo: 'proposals', openKey: null });
     expect(parseRoute('#engine/engine-program-and-clients', plan)).toMatchObject({ area: 'core', openKey: 'entry-engine-program-and-clients' });
   });
 });

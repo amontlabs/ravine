@@ -17,7 +17,7 @@ export interface RouteController {
   /** The route's `<main>` element, kept alive in memory when parked off-DOM. */
   readonly main: HTMLElement;
   /** Activates the route synchronously after `main` is attached into `.page-shell`. */
-  activate(url: URL, context: { accountSlot: HTMLElement | null }): void;
+  activate(url: URL): void;
   /** Suspends animations, audio and shared GPU leases right before `main` is detached. */
   suspend(): void;
 }
@@ -64,32 +64,6 @@ export function ensureSymbols(doc: Document, svgMarkup: string): void {
   }
 }
 
-/**
- * Ensures `#workshop-account` sits immediately before `.theme-switch` in `.header-actions` so the
- * theme toggle remains flush right on both Home and Workshop without shifting horizontally.
- */
-export function ensureAccountSlot(doc: Document): HTMLElement | null {
-  const existing = doc.getElementById('workshop-account');
-  const actions = doc.querySelector<HTMLElement>('.site-header .header-actions');
-  if (existing) {
-    if (actions) {
-      const themeSwitch = actions.querySelector('.theme-switch');
-      if (themeSwitch && existing.nextElementSibling !== themeSwitch) {
-        actions.insertBefore(existing, themeSwitch);
-      }
-    }
-    return existing;
-  }
-  if (!actions) return null;
-  const slot = doc.createElement('div');
-  slot.className = 'ws-account-slot';
-  slot.id = 'workshop-account';
-  slot.hidden = true;
-  const themeSwitch = actions.querySelector('.theme-switch');
-  actions.insertBefore(slot, themeSwitch ?? null);
-  return slot;
-}
-
 function closeThemeMenu(doc: Document): void {
   const menu = doc.getElementById('theme-menu');
   const trigger = doc.querySelector<HTMLElement>('[data-theme-trigger]');
@@ -108,7 +82,7 @@ function syncHeadMeta(doc: Document, meta: RouteMetadata): void {
   doc.querySelector('link[rel="canonical"]')?.setAttribute('href', meta.canonical);
 }
 
-function syncShellChrome(doc: Document, page: SitePage): HTMLElement | null {
+function syncShellChrome(doc: Document, page: SitePage): void {
   const shell = doc.querySelector<HTMLElement>('.page-shell');
   if (shell) {
     shell.classList.toggle('home-shell', page === 'home');
@@ -127,9 +101,6 @@ function syncShellChrome(doc: Document, page: SitePage): HTMLElement | null {
   doc.documentElement.classList.add('has-js');
   if (page === 'home') doc.documentElement.classList.remove('ws-hold');
 
-  const slot = page === 'workshop' ? ensureAccountSlot(doc) : doc.getElementById('workshop-account');
-  if (slot) slot.hidden = page !== 'workshop';
-  return slot;
 }
 
 function canUseViewTransition(doc: Document, win: Window): boolean {
@@ -237,9 +208,9 @@ export function installNavigation({
       current = next;
     }
 
-    const accountSlot = syncShellChrome(doc, next.page);
+    syncShellChrome(doc, next.page);
     syncHeadMeta(doc, next.meta);
-    next.activate(targetUrl, { accountSlot });
+    next.activate(targetUrl);
 
     if (mode === 'pop') {
       const y = savedScroll.get(historyKey()) ?? 0;

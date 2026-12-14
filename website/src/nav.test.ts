@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ensureAccountSlot, ensureSymbols, installNavigation, routeForPath } from './nav';
+import { ensureSymbols, installNavigation, routeForPath } from './nav';
 import type { NavigationHandle, RouteController } from './nav';
 
 const read = (file: string) => readFileSync(join(process.cwd(), file), 'utf8');
@@ -35,7 +35,6 @@ function mountShell(initialPage: 'home' | 'workshop' = 'home'): {
             <a href="https://github.com/amontlabs/ravine"${initialPage === 'workshop' ? ' class="source-nav"' : ''}>GitHub</a>
           </nav>
           <div class="header-actions">
-            ${initialPage === 'workshop' ? '<div class="ws-account-slot" id="workshop-account"></div>' : ''}
             <div class="theme-switch">
               <button type="button" data-theme-trigger aria-expanded="false">Theme</button>
               <div id="theme-menu" hidden></div>
@@ -66,18 +65,15 @@ function makeController(page: 'home' | 'workshop', existingMain?: HTMLElement): 
   controller: RouteController;
   events: string[];
   lastUrl: () => URL | null;
-  lastSlot: () => HTMLElement | null;
 } {
   const main = existingMain ?? document.createElement('main');
   main.id = 'main';
   main.dataset.page = page;
   const events: string[] = [];
   let url: URL | null = null;
-  let slot: HTMLElement | null = null;
   return {
     events,
     lastUrl: () => url,
-    lastSlot: () => slot,
     controller: {
       page,
       main,
@@ -86,10 +82,9 @@ function makeController(page: 'home' | 'workshop', existingMain?: HTMLElement): 
         description: `${page} description`,
         canonical: page === 'home' ? 'https://ravine.sh/' : 'https://ravine.sh/workshop',
       },
-      activate(nextUrl, ctx) {
+      activate(nextUrl) {
         events.push(`activate:${page}`);
         url = nextUrl;
-        slot = ctx.accountSlot;
       },
       suspend() {
         events.push(`suspend:${page}`);
@@ -134,16 +129,12 @@ describe('persistent shell router (nav.ts)', () => {
     expect(document.querySelectorAll('svg.symbols symbol[id="github-icon"]')).toHaveLength(1);
   });
 
-  it('keeps #workshop-account before .theme-switch in .header-actions and both HTML entries keep .theme-switch flush right', () => {
-    mountShell('home');
-    const slot = ensureAccountSlot(document);
-    expect(slot?.id).toBe('workshop-account');
-    expect(slot?.nextElementSibling?.classList.contains('theme-switch')).toBe(true);
-
+  it('keeps .theme-switch alone in .header-actions on both HTML entries, with no account slot', () => {
     for (const file of ['index.html', 'workshop/index.html']) {
       const parsed = new DOMParser().parseFromString(read(file), 'text/html');
       const actions = parsed.querySelector('.site-header .header-actions');
-      expect(actions?.lastElementChild?.classList.contains('theme-switch'), file).toBe(true);
+      expect([...(actions?.children ?? [])].map((node) => node.className), file).toEqual(['theme-switch']);
+      expect(parsed.getElementById('workshop-account'), file).toBeNull();
       const themeMeta = parsed.head.querySelector('meta[name="theme-color"]');
       const firstScript = parsed.head.querySelector('script');
       expect(themeMeta && firstScript && Boolean(themeMeta.compareDocumentPosition(firstScript) & Node.DOCUMENT_POSITION_FOLLOWING), file).toBe(true);
@@ -161,9 +152,9 @@ describe('persistent shell router (nav.ts)', () => {
       log.push('suspend:home');
       origHomeSuspend();
     };
-    workshop.controller.activate = (u, ctx) => {
+    workshop.controller.activate = (u) => {
       log.push('activate:workshop');
-      origWsActivate(u, ctx);
+      origWsActivate(u);
     };
 
     const loadWorkshop = vi.fn(async () => workshop.controller);
@@ -192,10 +183,8 @@ describe('persistent shell router (nav.ts)', () => {
     expect(dom.shell.querySelector('main')).toBe(workshop.controller.main);
     expect(dom.themeMenu.hidden).toBe(true);
     expect(dom.themeTrigger.getAttribute('aria-expanded')).toBe('false');
-    expect(workshop.lastSlot()?.id).toBe('workshop-account');
-    expect(workshop.lastSlot()?.hidden).toBe(false);
 
-    // Return to Home: reuses the exact same Home <main> node and hides #workshop-account.
+    // Return to Home: reuses the exact same Home <main> node.
     dom.homeLink.click();
     await vi.waitFor(() => expect(activeNav?.current()).toBe('home'));
 
@@ -204,7 +193,6 @@ describe('persistent shell router (nav.ts)', () => {
     expect(dom.shell.classList.contains('home-shell')).toBe(true);
     expect(dom.workshopLink.getAttribute('aria-current')).toBeNull();
     expect(dom.githubLink.classList.contains('source-nav')).toBe(false);
-    expect(document.getElementById('workshop-account')?.hidden).toBe(true);
     expect(document.title).toBe('Ravine');
     expect(home.events).toEqual(['suspend:home', 'activate:home']);
     expect(workshop.events).toEqual(['activate:workshop', 'suspend:workshop']);

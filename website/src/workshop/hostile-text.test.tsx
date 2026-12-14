@@ -1,15 +1,15 @@
-// Text anyone writes on GitHub (RichText) and the plan's notes (Markdown) against the shapes that break
-// Markdown renderers: deep nesting, long runs of one character, and addresses that run code.
+// A feature's text (RichText) and the plan's notes (Markdown) against the shapes that break Markdown renderers:
+// deep nesting, long runs of one character, and addresses that run code.
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { CUTS } from '../../server/issues.mjs';
 import { Markdown } from './Markdown';
 import { inline, RichText, safeHref } from './RichText';
 
-// One line four times the longest body the server hands out (CUTS.body). Work linear in its length takes milliseconds;
-// work quadratic in it, as W2's run of "[" did, takes seconds.
+// One line of 80,000 characters, far longer than any text in the plan. Work linear in its length takes milliseconds;
+// work quadratic in it takes seconds.
+const LINE = 80_000;
 function timed(make: (size: number) => string): number {
-  const line = make(4 * CUTS.body);
+  const line = make(LINE);
   const started = performance.now();
   inline(line, 'line');
   return performance.now() - started;
@@ -61,7 +61,7 @@ describe('hostile text', () => {
     }
   });
 
-  it('keeps raw HTML in a comment as text', () => {
+  it('keeps raw HTML as text', () => {
     const { container } = render(<RichText text={'<img src=x onerror=alert(1)> <a href="javascript:alert(1)">x</a> <!-- hidden -->'} />);
     expect(container.querySelector('img, a, script')).toBeNull();
     expect(container.textContent).toContain('<img src=x onerror=alert(1)>');

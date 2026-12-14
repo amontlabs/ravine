@@ -668,7 +668,8 @@
   flex-direction: column;
   gap: 4px;
 }
-.stage-noscript a {
+.stage-noscript a,
+.closing a {
   color: var(--ink);
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -870,47 +871,19 @@
   text-wrap: balance;
 }
 
-/* Closing: button grouped directly beneath the copy on the shared right column axis. */
-.closing-copy {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 16px;
-}
-.closing-cta {
-  margin-top: 2px;
-}
-
-/* Heavy-development disclosure: compact footer-register row directly above the site footer. */
-.notice {
-  margin: var(--band-gap) var(--gutter) 0;
-  padding: 16px 0;
-  border-top: 1px solid var(--line);
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px 24px;
-}
-.notice-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  font: 12px/1.5 var(--mono);
-  color: var(--warn-ink);
+/* Closing status: the last band on the shared grid, with the amber ring that marks what asks for the reader's
+   care. The ring sits in the title's own line, so the title keeps its baseline against the copy. */
+.closing {
+  margin-bottom: var(--band-gap);
 }
 .notice-dot {
-  width: 6px;
-  height: 6px;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 10px;
   border-radius: 50%;
   border: 1.5px solid var(--warn);
-  flex: none;
-}
-.notice-body {
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--muted);
-  text-wrap: pretty;
+  vertical-align: 0.2em;
 }
 
 /* ---------- Responsive sizing ---------- */
@@ -967,10 +940,6 @@
   }
   .prim-cell:last-child {
     padding-bottom: 0;
-  }
-  .notice {
-    flex-direction: column;
-    gap: 6px;
   }
 }
 

@@ -2,86 +2,32 @@ import { resolve } from 'node:path';
 import { StrictMode } from 'react';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { api } from './api';
+import { SiteChanged } from './chunks';
 import { readBuildData } from './data';
-import { memoryConfig } from './memory';
+import { PLAN_URL, PROPOSALS_URL, PROPOSE_URL } from './links';
 import { clientBuildData } from './plan';
-import type { LiveState } from './plan';
 
 const REPOSITORY = resolve(process.cwd(), '..');
 const REAL_DATA = readBuildData(REPOSITORY);
-
-function liveState(): LiveState {
-  return {
-    repo: 'amontlabs/ravine',
-    fetchedAt: new Date().toISOString(),
-    threads: {
-      'engine-program-and-clients': 101,
-    },
-    issues: {
-      101: {
-        kind: 'entry', entry: 'engine-program-and-clients', title: 'Engine program and clients',
-        state: 'open', reason: null, up: 6, comments: 1, author: 'ravine-workshop[bot]', bot: true,
-        createdAt: '2026-11-01T10:00:00Z', closedAt: null,
-      },
-      201: {
-        kind: 'suggestion', entry: null, title: 'Start a task from Slack',
-        state: 'open', reason: null, up: 14, comments: 0, author: 'mara-k', bot: false,
-        createdAt: '2026-11-10T10:00:00Z', closedAt: null,
-      },
-    },
-  };
-}
-
-let origApi: typeof api;
+const ENGINE_ROW = 'entry-engine-program-and-clients';
 
 beforeEach(() => {
-  localStorage.clear();
-  sessionStorage.clear();
   window.history.replaceState(null, '', '/workshop');
-  document.cookie = 'workshop-hint=1; path=/';
-  memoryConfig.on = false;
-  origApi = { ...api };
-  api.state = vi.fn(async () => liveState());
-  api.me = vi.fn(async () => ({ login: 'alice', avatar: '' }));
-  api.issue = vi.fn(async (n: number) => ({
-    number: n,
-    title: `Issue ${n}`,
-    body: n === 201 ? 'Trigger a fork from Slack.' : '',
-    url: `https://github.com/amontlabs/ravine/issues/${n}`,
-    up: 6,
-    comments: n === 101 ? [{ id: 501, author: 'bob', avatar: '', bot: false, createdAt: '2026-11-15T10:00:00Z', text: 'Great foundation.', up: 2 }] : [],
-  }));
-  api.myVote = vi.fn(async () => ({ on: false, comments: [] }));
-  api.vote = vi.fn(async () => ({ up: 7, n: 101 }));
-  api.comment = vi.fn(async () => ({ comments: 2, id: 502, n: 101 }));
-  api.commentVote = vi.fn(async () => ({ up: 3 }));
-  api.suggest = vi.fn(async () => ({ number: 301, kind: 'suggestion' as const }));
-  api.logout = vi.fn(async () => ({}));
-});
-
-afterEach(() => {
-  Object.assign(api, origApi);
-  memoryConfig.on = true;
-  document.cookie = 'workshop-hint=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
-  vi.restoreAllMocks();
 });
 
 describe('Workshop App', () => {
-  it('renders a single-view Workshop with sculpture, 7 capability areas, and community proposals', async () => {
+  it('renders a single-view Workshop with sculpture, 7 capability areas, lenses, search and feature details', async () => {
     const user = userEvent.setup();
-    render(<App data={REAL_DATA} accountSlot={false} loadNotes={async () => ({ 'engine-program-and-clients': 'Engine notes text.' })} />);
+    const loadNotes = vi.fn(async () => ({ 'engine-program-and-clients': 'Engine notes text.' }));
+    render(<App data={REAL_DATA} loadNotes={loadNotes} />);
 
     expect(screen.getByRole('heading', { name: 'Workshop' })).toBeInTheDocument();
     expect(screen.queryByRole('tablist')).toBeNull();
     expect(screen.queryByRole('heading', { name: 'Checked in code' })).toBeNull();
     expect(document.querySelector('.ws-map-stage')).not.toBeNull();
     expect(document.querySelectorAll('.ws-pillar-cell')).toHaveLength(7);
-
-    // Community feature proposals appear directly on the page.
-    await waitFor(() => expect(screen.getByText('Start a task from Slack')).toBeInTheDocument());
 
     // Focus area 07 (Engine & checks) via the area directory.
     const coreRow = document.querySelector('.ws-pillar-cell[data-area="core"]') as HTMLElement;
@@ -95,18 +41,23 @@ describe('Workshop App', () => {
     expect(screen.getByRole('heading', { name: 'Engine & checks' })).toBeInTheDocument();
     expect(window.location.hash).toBe('#area/core/built');
 
-    // Expand the built engine feature to load comments, vote, and comment.
+    // Expand the built engine feature: its text, its build date, its file in the plan, and its notes on demand.
     await user.click(screen.getByRole('button', { name: /The engine and the programs that follow it/ }));
-    await waitFor(() => expect(screen.getByText('Great foundation.')).toBeInTheDocument());
-
-    const row = document.getElementById('entry-engine-program-and-clients') as HTMLElement;
-    await user.click(within(row).getByRole('button', { name: /^Vote \(/ }));
-    await waitFor(() => expect(api.vote).toHaveBeenCalledWith({ entry: 'engine-program-and-clients' }, true));
-
-    const input = within(row).getByPlaceholderText('Add a comment on this feature…');
-    await user.type(input, 'Looks super clean!');
-    await user.click(within(row).getByRole('button', { name: 'Comment' }));
-    await waitFor(() => expect(api.comment).toHaveBeenCalledWith({ entry: 'engine-program-and-clients' }, 'Looks super clean!'));
+    const row = document.getElementById(ENGINE_ROW) as HTMLElement;
+    expect(row.querySelector('.ws-row-what')).not.toBeNull();
+    expect(within(row).getByText(/^Built \d{4}-\d{2}-\d{2}$/)).toBeInTheDocument();
+    expect(within(row).getByRole('link', { name: 'Source spec' })).toHaveAttribute(
+      'href', 'https://github.com/amontlabs/ravine/blob/main/plan/engine/features/engine-program-and-clients.json',
+    );
+    expect(loadNotes).not.toHaveBeenCalled();
+    await user.click(within(row).getByRole('button', { name: 'Design notes' }));
+    await waitFor(() => expect(within(row).getByText('Engine notes text.')).toBeInTheDocument());
+    expect(loadNotes).toHaveBeenCalledTimes(1);
+    expect(within(row).getByRole('link', { name: 'Read full notes on GitHub' })).toHaveAttribute(
+      'href', 'https://github.com/amontlabs/ravine/blob/main/plan/engine/features/engine-program-and-clients.md',
+    );
+    await user.click(within(row).getByRole('button', { name: 'Hide design notes' }));
+    expect(within(row).queryByText('Engine notes text.')).toBeNull();
 
     // Return to All areas and switch to Planned lens & test search.
     await user.click(screen.getByRole('button', { name: 'All areas' }));
@@ -115,98 +66,125 @@ describe('Workshop App', () => {
 
     await user.type(screen.getByLabelText('Search features'), 'checkpoint');
     expect(screen.getByRole('heading', { name: /Search “checkpoint”/ })).toBeInTheDocument();
+    await user.clear(screen.getByLabelText('Search features'));
+    await user.type(screen.getByLabelText('Search features'), 'zzz-no-such-feature');
+    expect(screen.getByText('No features match “zzz-no-such-feature”.')).toBeInTheDocument();
   });
 
-  it('submits a feature proposal via the single-form + Propose modal dialog and manages focus cleanly', async () => {
+  it('sends proposing, discussing and upvoting to GitHub as plain links, with no dialog, vote or comment control', async () => {
     const user = userEvent.setup();
-    render(<App data={REAL_DATA} accountSlot={false} />);
-    await waitFor(() => expect(api.me).toHaveBeenCalled());
+    render(<App data={REAL_DATA} />);
 
     const head = document.querySelector('.ws-head') as HTMLElement;
-    const proposeTrigger = within(head).getByRole('button', { name: '+ Propose' });
-    expect(proposeTrigger).toHaveAttribute('aria-haspopup', 'dialog');
+    const propose = within(head).getByRole('link', { name: 'Propose a feature on GitHub' });
+    expect(propose).toHaveTextContent('+ Propose');
+    expect(propose).toHaveAttribute('href', PROPOSE_URL);
 
-    // Open and close on Escape, verifying focus restores to + Propose.
-    proposeTrigger.focus();
-    await user.click(proposeTrigger);
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
-    expect(document.activeElement?.id).toBe('ws-propose-title');
-    await user.keyboard('{Escape}');
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(document.activeElement).toBe(proposeTrigger);
+    const band = screen.getByRole('region', { name: 'Community proposals' });
+    expect(within(band).getByRole('link', { name: 'Propose a feature on GitHub' })).toHaveAttribute('href', PROPOSE_URL);
+    const browse = within(band).getByRole('link', { name: /Open proposals on GitHub/ });
+    expect(browse).toHaveAttribute('href', PROPOSALS_URL);
+    expect(browse).toHaveTextContent('Browse, discuss and upvote');
+    expect(screen.getByRole('link', { name: /Full plan, properties & decisions on GitHub/ })).toHaveAttribute('href', PLAN_URL);
+    for (const link of [propose, browse]) {
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    }
 
-    // Submit a feature proposal and verify focus moves to the opened proposal row instead of header + Propose.
-    await user.click(proposeTrigger);
-    const dialog = screen.getByRole('dialog');
-    await user.type(within(dialog).getByLabelText('Title'), 'Linear issue trigger');
-    await user.type(within(dialog).getByLabelText('Details'), 'Start a fork from a Linear ticket.');
-    await user.click(within(dialog).getByRole('button', { name: 'Submit proposal' }));
-
-    await waitFor(() => expect(api.suggest).toHaveBeenCalledWith('Linear issue trigger', 'Start a fork from a Linear ticket.', 'suggestion'));
-    await waitFor(() => expect(screen.getByText('Linear issue trigger')).toBeInTheDocument());
-    await waitFor(() => {
-      const row = document.getElementById('issue-301');
-      expect(row?.querySelector('.ws-row-btn')).toBe(document.activeElement);
-    });
+    // A planned row, open: nothing in it votes, comments or signs in.
+    const lensGroup = screen.getByRole('group', { name: 'Capability lens' });
+    await user.click(within(lensGroup).getByRole('button', { name: /^Planned / }));
+    await user.click(document.querySelector('.ws-row-btn') as HTMLElement);
+    expect(document.querySelector('.ws-row-panel')).not.toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.querySelector('textarea, form, [aria-pressed][class*="vote"], .ws-row-vote, .ws-vote-btn')).toBeNull();
+    expect(screen.queryAllByRole('button', { name: /^(\+ Propose|Comment$|Vote \(|Upvote |Sign out$)/ })).toEqual([]);
+    expect(screen.queryByRole('link', { name: /sign in/i })).toBeNull();
+    expect(document.body.textContent).not.toMatch(/Sign in with GitHub|Sign out/);
   });
 
-  it('does not re-scroll or steal focus from #proposed when delayed live GitHub state arrives', async () => {
-    window.history.replaceState(null, '', '/workshop#proposed');
-    let resolveState!: (state: LiveState) => void;
-    api.state = vi.fn(() => new Promise<LiveState>((resolve) => { resolveState = resolve; }));
+  it('never asks the network, reads no cookie and stores nothing while the page is used', async () => {
+    const user = userEvent.setup();
+    const fetched = vi.spyOn(globalThis, 'fetch');
+    const cookieRead = vi.spyOn(document, 'cookie', 'get');
+    const stored = vi.spyOn(Storage.prototype, 'setItem');
+    render(<StrictMode><App data={clientBuildData(REAL_DATA)} /></StrictMode>);
+
+    await user.click(document.querySelector('.ws-pillar-cell[data-area="compute"]') as HTMLElement);
+    await user.click(document.querySelector('.ws-row-btn') as HTMLElement);
+    await user.type(screen.getByLabelText('Search features'), 'fork');
+
+    expect(fetched).not.toHaveBeenCalled();
+    expect(cookieRead).not.toHaveBeenCalled();
+    expect(stored).not.toHaveBeenCalled();
+  });
+
+  it('opens the feature a deep link names, and scrolls #proposed to the links to GitHub once', async () => {
     const scrollSpy = vi.fn();
     Element.prototype.scrollIntoView = scrollSpy;
 
-    render(<StrictMode><App data={REAL_DATA} accountSlot={false} /></StrictMode>);
+    window.history.replaceState(null, '', '/workshop#area/core/engine-program-and-clients');
+    const first = render(<App data={REAL_DATA} />);
+    expect(screen.getByRole('heading', { name: 'Engine & checks' })).toBeInTheDocument();
+    expect(document.getElementById(ENGINE_ROW)?.classList.contains('is-open')).toBe(true);
     await waitFor(() => expect(scrollSpy).toHaveBeenCalledTimes(1));
+    expect(scrollSpy.mock.contexts[0]).toBe(document.getElementById(ENGINE_ROW));
+    first.unmount();
 
-    // User scrolls back up and moves focus elsewhere before live state resolves.
+    scrollSpy.mockClear();
+    window.history.replaceState(null, '', '/workshop#proposed');
+    render(<StrictMode><App data={REAL_DATA} /></StrictMode>);
+    await waitFor(() => expect(scrollSpy).toHaveBeenCalledTimes(1));
+    expect(scrollSpy.mock.contexts[0]).toBe(document.getElementById('ws-proposals'));
+
+    // A later render does not scroll again or take the focus.
     const searchInput = screen.getByLabelText('Search features');
     searchInput.focus();
     scrollSpy.mockClear();
-
-    resolveState(liveState());
-    await waitFor(() => expect(screen.getByText('Start a task from Slack')).toBeInTheDocument());
     await new Promise((r) => setTimeout(r, 30));
-
     expect(scrollSpy).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(searchInput);
   });
 
-  it('shows unavailable copy rather than false zero proposals when GitHub state is offline and omits (0) in vote labels', async () => {
+  it('says so when the notes cannot load, and loads them on the next try', async () => {
     const user = userEvent.setup();
-    api.state = vi.fn(async () => { throw new Error('offline'); });
-    api.me = vi.fn(async () => null);
-    document.cookie = 'workshop-hint=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+    window.history.replaceState(null, '', '/workshop#area/core/engine-program-and-clients');
+    let fail: Error | null = new Error('offline');
+    const loadNotes = vi.fn(async () => {
+      if (fail) throw fail;
+      return { 'engine-program-and-clients': 'Engine notes text.' };
+    });
+    render(<App data={REAL_DATA} loadNotes={loadNotes} />);
+    const row = document.getElementById(ENGINE_ROW) as HTMLElement;
 
-    render(<App data={REAL_DATA} accountSlot={false} />);
+    await user.click(within(row).getByRole('button', { name: 'Design notes' }));
+    await waitFor(() => expect(within(row).getByText('Notes could not load. Reload the page to try again.')).toBeInTheDocument());
 
-    await waitFor(() => expect(screen.getByText('Live proposals unavailable')).toBeInTheDocument());
-    expect(screen.queryByText('0 open on GitHub')).toBeNull();
-    expect(screen.queryByText(/No feature proposals yet/)).toBeNull();
-
-    // Planned rows show named signed-out vote links without a misleading (0) count.
-    const lensGroup = screen.getByRole('group', { name: 'Capability lens' });
-    await user.click(within(lensGroup).getByRole('button', { name: /^Planned / }));
-    const firstVote = document.querySelector('a.ws-row-vote') as HTMLAnchorElement;
-    expect(firstVote).not.toBeNull();
-    expect(firstVote.getAttribute('aria-label')).toMatch(/^Sign in with GitHub to upvote .+/);
-    expect(firstVote.getAttribute('aria-label')).not.toContain('(0)');
+    fail = null;
+    await user.click(within(row).getByRole('button', { name: 'Hide design notes' }));
+    await user.click(within(row).getByRole('button', { name: 'Design notes' }));
+    await waitFor(() => expect(within(row).getByText('Engine notes text.')).toBeInTheDocument());
+    expect(loadNotes).toHaveBeenCalledTimes(2);
   });
 
-  it('moves focus inside the Propose dialog while GitHub auth is still resolving and trims decisions from clientBuildData', async () => {
+  it('does not ask again for notes the site no longer serves', async () => {
     const user = userEvent.setup();
-    api.me = vi.fn(() => new Promise<null>(() => {}));
+    window.history.replaceState(null, '', '/workshop#area/core/engine-program-and-clients');
+    const loadNotes = vi.fn(async () => { throw new SiteChanged(); });
+    render(<App data={REAL_DATA} loadNotes={loadNotes} />);
+    const row = document.getElementById(ENGINE_ROW) as HTMLElement;
+
+    await user.click(within(row).getByRole('button', { name: 'Design notes' }));
+    await waitFor(() => expect(within(row).getByText(/Notes could not load/)).toBeInTheDocument());
+    await user.click(within(row).getByRole('button', { name: 'Hide design notes' }));
+    await user.click(within(row).getByRole('button', { name: 'Design notes' }));
+    expect(loadNotes).toHaveBeenCalledTimes(1);
+  });
+
+  it('trims decisions and principles from the data the browser gets', () => {
     const trimmed = clientBuildData(REAL_DATA);
     expect(trimmed.entries.every((e) => e.kind === 'feature')).toBe(true);
     expect(trimmed.principles).toHaveLength(0);
     expect(trimmed.properties.length).toBe(REAL_DATA.properties.length);
-
-    render(<App data={trimmed} accountSlot={false} />);
-    const head = document.querySelector('.ws-head') as HTMLElement;
-    await user.click(within(head).getByRole('button', { name: '+ Propose' }));
-    const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByText('Checking GitHub session…')).toBeInTheDocument();
-    expect(dialog.contains(document.activeElement)).toBe(true);
   });
 });

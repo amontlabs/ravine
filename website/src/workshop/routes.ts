@@ -11,9 +11,9 @@ export interface RouteState {
   area: string | null;
   /** Active status lens (orthogonal with area). */
   lens: FeatureLens;
-  /** Section jump encoded in the URL (`#proposed`). */
+  /** Section jump encoded in the URL (`#proposed`, to the links to the proposals on GitHub). */
   scrollTo: ScrollTarget;
-  /** Row key expanded from a deep link (`entry-<id>` or `issue-<n>`). */
+  /** Row key expanded from a deep link (`entry-<id>`). */
   openKey: string | null;
 }
 
@@ -78,7 +78,7 @@ export function parseRoute(hash: string, plan: Plan): RouteState {
 
   // Legacy addresses kept working gracefully on the single-view page
   if (first === 'suggested') {
-    return { ...base, lens: 'proposed', scrollTo: 'proposals', openKey: second ? `issue-${second}` : null };
+    return { ...base, lens: 'proposed', scrollTo: 'proposals' };
   }
 
   if (first === 'checked') {

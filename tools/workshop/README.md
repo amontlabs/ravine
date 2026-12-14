@@ -5,6 +5,10 @@ issues of `amontlabs/ravine`, its credentials, and the model of the labels and m
 issues. Node 26, no dependency. `npm test` runs the tests, which use a fake
 GitHub (`test/fake-github.js`) and a fake Keychain, never the real GitHub or the real Keychain.
 
+The site no longer uses the App: since `workshop-static-direct-to-github` the Workshop is a static
+page that links to GitHub. What this page says of signing in and of what "the site" opens or labels
+describes the App as it was set up; the commands still work on the issues.
+
 The plan tool ([`tools/plan`](../plan/README.md)) reads and writes no GitHub. Verdicts live in
 the plan's files only and are written via `plan take` and `plan drop`.
 
@@ -57,16 +61,14 @@ issues name one entry, the lowest number is its thread (`issuesByEntry` in `mode
 ## Modules
 
 - `model/`: the names and labels, the entry marker with its reader, and the issues of each entry. Plain ESM; it imports nothing outside its folder and no `node:`
-  module (a test enforces it). The site's server imports it, and the site's function ships this
-  folder with `package.json` and nothing else of `tools/`.
+  module (a test enforces it). The site's page imports its names (`website/src/workshop/links.ts`).
 - `github/`: the REST client, the App's JWT and installation token, credentials, the Keychain,
   `setup` and `store`, `doctor`, `decline`.
 - `cli/`: the commands.
 
 ## What the site does with GitHub
 
-No push acts on GitHub. The site reads issues, comments, votes and proposals. As the person
-signed in, it writes comments, votes, votes on comments, feature proposals and technical proposals.
-As the bot, it applies `workshop:suggestion` or `workshop:technical` on a new proposal, and it
-opens an entry's thread labelled `workshop:entry` at the first comment or 👍 on that entry. See
+Nothing: the Workshop is a static page (`workshop-static-direct-to-github`). It reads and writes no
+issue, signs nobody in and does not use the App. It links to a new issue labelled
+`workshop:suggestion` and to the list of open ones. See
 [`website/README.md`](../../website/README.md).

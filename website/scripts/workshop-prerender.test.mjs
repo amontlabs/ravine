@@ -37,12 +37,14 @@ await run(process.execPath, [join(website, 'scripts', 'prerender.mjs'), dist], {
 const html = await readFile(join(dist, 'workshop', 'index.html'), 'utf8');
 const between = (open, close) => html.slice(html.indexOf(open) + open.length, html.indexOf(close, html.indexOf(open)));
 
-test('the built page holds the Workshop header, propose button, and capability cells for the sample plan', () => {
+test('the built page holds the Workshop header, the propose link to GitHub, and capability cells for the sample plan', () => {
   const root = between('<div id="workshop-root" data-prerendered>', '<noscript');
   assert.match(root, /^<div class="ws">/);
   assert.match(root, /<h1 class="ws-h1">Workshop<\/h1>/);
   assert.doesNotMatch(root, /role="tablist"/);
-  assert.match(root, /\+ Propose<\/button>/);
+  assert.match(root, /<a class="ws-btn-soft ws-propose-trigger" href="https:\/\/github\.com\/amontlabs\/ravine\/issues\/new\?labels=workshop%3Asuggestion"[^>]*>\+ Propose</);
+  assert.ok(root.includes('href="https://github.com/amontlabs/ravine/issues?q=is%3Aissue+is%3Aopen+label%3Aworkshop%3Asuggestion"'), 'link to the open proposals');
+  assert.doesNotMatch(root, /<button[^>]*>\+ Propose/);
   // The sample plan lacks Ravine's 13 parts, so it skips the Ravine sculpture canvas and renders fallback cells.
   assert.doesNotMatch(root, /ws-map-stage/);
   assert.match(root, /ws-pillar-grid/);
@@ -50,18 +52,22 @@ test('the built page holds the Workshop header, propose button, and capability c
     assert.match(root, new RegExp(`data-part="${part.id}"`), `cell for ${part.id}`);
     assert.ok(root.includes(escape(part.title)), `title of ${part.id}`);
   }
-  assert.doesNotMatch(root, /ws-inline-account|Sign in/);
 });
 
-test('the header holds sign-in returning to /workshop', () => {
-  const slot = between('<div class="ws-account-slot" id="workshop-account" data-prerendered>', '</div>');
-  assert.match(slot, /^<span class="ws-signin-wrap"><a class="button small" href="\/api\/workshop\/login\?return=%2Fworkshop">/);
-  assert.equal(html.match(/Sign in/g).length, 1, 'one sign-in button');
+test('the built page has no sign-in, no account slot, no cookie read and no API address', async () => {
+  assert.doesNotMatch(html, /Sign in|workshop-account|ws-account|workshop-hint|document\.cookie|\/api\//);
+  // The same holds for every script and stylesheet the build wrote.
+  const assets = await readdir(join(dist, 'assets'));
+  assert.ok(assets.some((name) => name.endsWith('.js')) && assets.some((name) => name.endsWith('.css')));
+  for (const name of assets) {
+    if (!/\.(js|css)$/.test(name)) continue;
+    assert.doesNotMatch(await readFile(join(dist, 'assets', name), 'utf8'), /api\/workshop|workshop-hint|workshop-account|document\.cookie/, name);
+  }
 });
 
 test('without JavaScript every part shows its active entries and whole-product decisions inside noscript', async () => {
   const noscript = between('<noscript id="workshop-noscript">', '</noscript>');
-  assert.match(noscript, /^<div class="ws-noscript"><p class="ws-quiet">Searching, reading notes, proposing features, voting, commenting, and choosing a color theme need JavaScript\.<\/p>/);
+  assert.match(noscript, /^<div class="ws-noscript"><p class="ws-quiet">Searching, reading notes, and choosing a color theme need JavaScript\.<\/p>/);
   const section = (id) => noscript.slice(noscript.indexOf(`<section data-part="${id}">`), noscript.indexOf('</section>', noscript.indexOf(`<section data-part="${id}">`)));
   for (const part of parts) {
     const rows = section(part.id);
@@ -88,11 +94,14 @@ test('the page never waits on fonts, and preloads the serif, sans and mono faces
   assert.doesNotMatch(html, /DOMContentLoaded/);
 });
 
-test('prepare-vercel takes the new build output and writes canonical-host redirect', async () => {
+test('prepare-vercel takes the new build output: static files only, the canonical-host redirect and the 404 page', async () => {
   const outputDir = join(dir, '.vercel', 'output');
-  const { config } = await prepareVercel({ siteDir: website, distDir: dist, outputDir });
+  const { config } = await prepareVercel({ distDir: dist, outputDir });
   const served = await readFile(join(outputDir, 'static', 'workshop', 'index.html'), 'utf8');
   assert.equal(served, html);
+  assert.deepEqual((await readdir(outputDir)).sort(), ['config.json', 'static']);
+  assert.equal(config.routes.at(-1).dest, '/404.html');
+  assert.match(await readFile(join(outputDir, 'static', '404.html'), 'utf8'), /<a href="https:\/\/amontlabs\.com\/legal">Legal</);
   for (const host of ['www.ravine.sh']) {
     const rule = config.routes.find((r) => r.status === 308 && r.has?.some((h) => h.type === 'host' && h.value === host));
     assert.ok(rule, `308 redirect for ${host}`);

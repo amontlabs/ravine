@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Looks for seams in the films' soft shapes (shadows and glows) on the site at an address, in the browsers' own engines. It reads no `dist/` of its own: a site it reads is one that serves it.
 //   node scripts/film-seams.mjs [url] [--browsers webkit,chromium,firefox] [--films id,id] [--quick]
-// The url defaults to the `workshop:dev --fake` server (`npm run build` first, then `npm run workshop:dev -- --fake`).
+// The url defaults to the preview server (`npm run build` first, then `npm run preview`).
 // A soft shape is nine gradient tiles (films/player/kit.js, `soft`). Where two tiles meet, an engine can draw a faint or
 // a dark hairline. For each film, at its first picture and three others, in both themes, at 1440 and 390 px wide and at
 // the device scales 1, 2 and 3 (--quick: 1440 px light at 2 and 390 px dark at 3), each soft shape is shown alone on the
@@ -177,7 +177,7 @@ export async function check({ base, browser: name, films = FILMS, combos = ALL, 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
-  const base = (args.find((a) => /^https?:/.test(a)) || 'http://127.0.0.1:4174').replace(/\/$/, '');
+  const base = (args.find((a) => /^https?:/.test(a)) || 'http://127.0.0.1:4173').replace(/\/$/, '');
   const browsers = (option('--browsers') || 'webkit,chromium,firefox').split(',');
   const films = option('--films')?.split(',') || FILMS;
   let failed = false;

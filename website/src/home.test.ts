@@ -53,7 +53,6 @@ describe('the home page', () => {
       'SECTION.prims',
       'SECTION.band-two core-band',
       'SECTION.band-two closing',
-      'DIV.notice',
     ]);
     expect(doc.querySelector('.strip, .band, .spec-strip, .explorer, [data-instrument], .axis, .steps, .compare-stage, .prim-deck, .core-canvas, .sides')).toBeNull();
     // the walkthrough switcher sits above the stage viewport, and playback utilities start hidden on idle
@@ -102,29 +101,34 @@ describe('the home page', () => {
     expect(coreText).toMatch(/testing deploys/i);
   });
 
-  it('ends on one plain closing action and heavy-development notice with dark-safe shadows', () => {
-    expect(text('#deeper-title')).toEqual(['Architecture and roadmap']);
-    expect(text('#deeper .prose')).toEqual([
-      'Browse built and planned features or propose your own. You can also comment on open decisions and check the tests behind each property.',
+  it('ends on one early-preview status band that links to what is built in the Workshop, with dark-safe shadows', () => {
+    expect(text('#status-title')).toEqual(['Early preview']);
+    expect(doc.querySelector('#status-title > .notice-dot[aria-hidden="true"]')).not.toBeNull();
+    expect(text('#status .prose')).toEqual([
+      'Ravine is in active development and has not had an outside security audit yet. Expect breaking changes without migrations between versions, and back up anything you keep in it. See what is built and planned in the Workshop.',
     ]);
-    expect(text('#deeper .button span')).toEqual(['Open Workshop']);
-    expect(doc.querySelector('#deeper svg:not(.go)')).toBeNull();
-    expect(doc.querySelector('.notice .notice-dot')).not.toBeNull();
+    const links = [...doc.querySelectorAll('#status a')];
+    expect(links.map((link) => [link.textContent, link.getAttribute('href')])).toEqual([['in the Workshop', '/workshop#built']]);
+    expect(doc.querySelector('#status .button, #status svg, #deeper, .notice, .closing-cta')).toBeNull();
+    expect(doc.querySelector('main')?.textContent).not.toMatch(/no security guarantees|heavy development/i);
     expect(css).not.toMatch(/warn-wash/);
     // shadows come from tokens that stay dark in both themes, never from the ink colour
     expect(css).not.toMatch(/box-shadow:[^;]*var\(--ink\)/);
   });
 
-  it('has the shared header and flush footer navigation on both Home and Workshop', () => {
+  it('has the shared header on Home and Workshop, and the flush footer navigation with the Legal link on every page', () => {
     const links = [...doc.querySelectorAll('.site-header nav a')];
     expect(links.map((link) => link.textContent?.trim())).toEqual(['Workshop', 'GitHub']);
     expect(links.map((link) => link.getAttribute('href'))).toEqual(['/workshop', 'https://github.com/amontlabs/ravine']);
     const wsDoc = parse(workshop);
     expect(wsDoc.querySelector('main.workshop:not(.joint)')).not.toBeNull();
-    for (const pageDoc of [doc, wsDoc]) {
+    for (const pageDoc of [doc, wsDoc, parse(read('404.html'))]) {
       expect(pageDoc.querySelector('footer.site-footer:not(.joint)')).not.toBeNull();
       expect(text('.site-footer .footer-meta a', pageDoc)).toEqual(['Amont Labs', 'Apache-2.0 License']);
-      expect(text('.site-footer nav a', pageDoc)).toEqual(['Security', 'Report an issue']);
+      expect(text('.site-footer nav a', pageDoc)).toEqual(['Security', 'Report an issue', 'Legal']);
+      const legal = pageDoc.querySelector('.site-footer nav a:last-child');
+      expect(legal?.getAttribute('href')).toBe('https://amontlabs.com/legal');
+      expect(legal?.querySelector('svg.out[aria-hidden="true"] use')?.getAttribute('href')).toBe('#out');
     }
   });
 
@@ -231,9 +235,9 @@ describe('the home page', () => {
     expect([ico.readUInt16LE(2), ico.readUInt16LE(4), ico[6], ico[22]]).toEqual([1, 2, 16, 32]);
   });
 
-  it('robots.txt names the sitemap and keeps crawlers off the API; the sitemap lists the home page and the Workshop only', () => {
+  it('robots.txt names the sitemap and allows every path; the sitemap lists the home page and the Workshop only', () => {
     expect(read('public/robots.txt').split('\n').filter(Boolean)).toEqual([
-      'User-agent: *', 'Allow: /', 'Disallow: /api/', 'Sitemap: https://ravine.sh/sitemap.xml',
+      'User-agent: *', 'Allow: /', 'Sitemap: https://ravine.sh/sitemap.xml',
     ]);
     const sitemap = parse(read('public/sitemap.xml').replace(/<\?xml[^>]*\?>/, ''));
     expect([...sitemap.querySelectorAll('loc')].map((loc) => loc.textContent)).toEqual(['https://ravine.sh/', 'https://ravine.sh/workshop']);

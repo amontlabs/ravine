@@ -19,34 +19,22 @@
     </script>
     <script src="/theme.js" defer></script>
     <script>
-      // A readable marker beside the session cookie: the header keeps the signed-in width from first paint.
-      // The width it took last time on this browser, when there was one.
-      if (/(?:^|;\s*)workshop-hint=1(?:;|$)/.test(document.cookie)) {
-        document.documentElement.classList.add('ws-session');
-        try {
-          const width = Number(localStorage.getItem('ravine-workshop-account-width'));
-          if (width >= 60 && width <= 200) document.documentElement.style.setProperty('--ws-account-w', `${width}px`);
-        } catch { /* Storage is optional. */ }
-      }
-    </script>
-    <script>
-      // The built page holds the Product view's markup. At any other address (#technical, #area/..., a sign-in that
-      // failed), the body stays hidden until the script draws that view, so no frame flashes Product first.
+      // The built page holds the markup of the plain address. At any other address (#built, #area/...), the
+      // body stays hidden until the script draws that view, so no frame flashes the plain one first.
       (() => {
         const root = document.documentElement;
         const bare = () => {
           if (!document.querySelector('#workshop-root[data-prerendered]') && document.readyState !== 'loading') return;
           root.classList.remove('ws-hold');
-          root.classList.add('ws-bare');
         };
         if (location.hash.length > 1 || location.search) root.classList.add('ws-hold');
         setTimeout(bare, 4000);
         addEventListener('error', (event) => { if (event.target instanceof HTMLScriptElement) bare(); }, true);
       })();
     </script>
-    <meta name="description" content="Explore Ravine's features, what is built and planned, properties checked in code, and community feature proposals." />
+    <meta name="description" content="Explore Ravine's features and what is built and planned. Propose and upvote features on GitHub." />
     <meta property="og:title" content="Workshop — Ravine" />
-    <meta property="og:description" content="Explore Ravine's features, what is built and planned, properties checked in code, and community feature proposals." />
+    <meta property="og:description" content="Explore Ravine's features and what is built and planned. Propose and upvote features on GitHub." />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://ravine.sh/workshop" />
     <meta property="og:site_name" content="Ravine" />
@@ -115,7 +103,6 @@
           <a class="source-nav" href="https://github.com/amontlabs/ravine">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
         <div class="header-actions">
-          <div class="ws-account-slot" id="workshop-account"></div>
           <div class="theme-switch" data-theme-picker>
             <button class="theme-trigger" type="button" data-theme-trigger aria-label="Color theme" title="Color theme: System" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" stroke="none" /></svg>
@@ -130,7 +117,7 @@
       </header>
       <main id="main" class="workshop">
         <div id="workshop-root"></div>
-        <noscript id="workshop-noscript"><div class="ws-noscript"><p class="ws-quiet">Searching, reading notes, proposing features, voting, commenting, and choosing a color theme need JavaScript.</p></div></noscript>
+        <noscript id="workshop-noscript"><div class="ws-noscript"><p class="ws-quiet">Searching, reading notes, and choosing a color theme need JavaScript.</p></div></noscript>
       </main>
       <footer class="site-footer">
         <p class="footer-meta">
@@ -141,6 +128,7 @@
         <nav aria-label="Footer navigation">
           <a href="https://github.com/amontlabs/ravine/security/advisories/new">Security<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
           <a href="https://github.com/amontlabs/ravine/issues">Report an issue<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://amontlabs.com/legal">Legal<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
       </footer>
     </div>

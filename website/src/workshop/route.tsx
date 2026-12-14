@@ -1,6 +1,6 @@
 // Workshop route controller shared by direct /workshop loads (main.tsx) and client navigation from /.
-// Keeps the React tree and live GitHub state warm in memory when parked off-DOM while pausing
-// SculptureMap and handing back the shared WebGL2 optical chamber synchronously on swap.
+// Keeps the React tree warm in memory when parked off-DOM while pausing SculptureMap and handing
+// back the shared WebGL2 optical chamber synchronously on swap.
 import { StrictMode } from 'react';
 import { flushSync } from 'react-dom';
 import type { Root } from 'react-dom/client';
@@ -17,14 +17,13 @@ const WORKSHOP_SYMBOLS = `<svg class="symbols" xmlns="http://www.w3.org/2000/svg
 
 export const WORKSHOP_META: RouteMetadata = {
   title: 'Workshop — Ravine',
-  description: "Explore Ravine's features, what is built and planned, properties checked in code, and community feature proposals.",
+  description: "Explore Ravine's features and what is built and planned. Propose and upvote features on GitHub.",
   canonical: 'https://ravine.sh/workshop',
 };
 
 export interface WorkshopRouteOptions {
   main: HTMLElement;
   rootEl: HTMLElement;
-  accountSlot: HTMLElement | null;
   data: BuildData;
   loadNotes: () => Promise<Notes>;
   /** Mount immediately (direct /workshop load); false delays mount until first activate (hover prewarm). */
@@ -33,32 +32,30 @@ export interface WorkshopRouteOptions {
 
 export function createWorkshopRoute(options: WorkshopRouteOptions): RouteController {
   const { main, rootEl, data: buildData, loadNotes } = options;
-  let slot: HTMLElement | null = options.accountSlot;
   let reactRoot: Root | null = null;
   let navTick = 0;
 
   const renderTree = (active: boolean) => (
     <StrictMode>
       <Boundary data={buildData}>
-        <App data={buildData} loadNotes={loadNotes} accountSlot={slot} active={active} navTick={navTick} />
+        <App data={buildData} loadNotes={loadNotes} active={active} navTick={navTick} />
       </Boundary>
     </StrictMode>
   );
 
   if (options.mountNow) {
-    reactRoot = takeOver(rootEl, slot, renderTree(true));
+    reactRoot = takeOver(rootEl, renderTree(true));
   }
 
   return {
     page: 'workshop',
     meta: WORKSHOP_META,
     main,
-    activate(_url, ctx) {
+    activate() {
       ensureSymbols(document, WORKSHOP_SYMBOLS);
-      if (ctx.accountSlot !== undefined) slot = ctx.accountSlot;
       navTick += 1;
       if (!reactRoot) {
-        reactRoot = takeOver(rootEl, slot, renderTree(true));
+        reactRoot = takeOver(rootEl, renderTree(true));
         return;
       }
       flushSync(() => reactRoot!.render(renderTree(true)));
@@ -84,7 +81,6 @@ export function loadWorkshopRoute(): RouteController {
   return createWorkshopRoute({
     main,
     rootEl,
-    accountSlot: null,
     data,
     loadNotes,
     mountNow: false,

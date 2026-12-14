@@ -17,7 +17,7 @@ describe('data.ts', () => {
     expect(data.properties.some((p) => p.at.length > 0)).toBe(true);
     expect(data.principles.length).toBeGreaterThan(0);
 
-    const plan = buildPlan(data, null);
+    const plan = buildPlan(data);
     expect(plan.pillars).toHaveLength(7);
     expect(plan.builtFeatures.length).toBeGreaterThan(0);
     expect(plan.validatedCount).toBeGreaterThan(0);
@@ -30,7 +30,7 @@ describe('data.ts', () => {
       const data = readBuildData(REPOSITORY);
       expect(data.hasMap).toBe(false);
       expect(data.parts.length).toBeGreaterThan(0);
-      const plan = buildPlan(data, null);
+      const plan = buildPlan(data);
       expect(plan.hasMap).toBe(false);
       expect(plan.pillars.length).toBeGreaterThan(0);
       const notes = readNotes(REPOSITORY);

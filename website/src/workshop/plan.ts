@@ -1,4 +1,4 @@
-// The Workshop's model: the plan built into the page, merged with live GitHub state.
+// The Workshop's model: the plan as it was when the site was built.
 // Every feature, decision, guarantee, and count comes straight from plan/ via tools/plan/model.
 import { entryStatus as modelStatus } from '../../../tools/plan/model/index.js';
 import type { Verdict } from '../../../tools/plan/model/status.js';
@@ -71,44 +71,16 @@ export interface BuildData {
   hasMap: boolean;
 }
 
-export type ProposalKind = 'suggestion' | 'technical';
-
-export interface LiveIssue {
-  kind: 'entry' | ProposalKind;
-  entry: string | null;
-  title: string;
-  state: 'open' | 'closed';
-  reason: null | 'completed' | 'not_planned';
-  up: number;
-  comments: number;
-  author: string;
-  bot: boolean;
-  createdAt: string;
-  closedAt: string | null;
-}
-
-export interface LiveState {
-  repo: string;
-  fetchedAt: string;
-  issues: Record<string, LiveIssue>;
-  threads?: Record<string, number>;
-  old?: boolean;
-}
-
-export type RowKind = 'entry' | ProposalKind;
-
 export interface Row {
   key: string;
   id: string;
-  kind: RowKind;
-  of: Entry['kind'] | null;
+  of: Entry['kind'];
   name: string;
   what: string | null;
   /** Curated short headline for technical decisions, or null. */
   headline: string | null;
   /** Curated short one-line summary for technical decisions, or null. */
   summary: string | null;
-  issue: number | null;
   status: Status;
   stage: string | null;
   part: string | null;
@@ -118,14 +90,8 @@ export interface Row {
   by: 'agents' | null;
   started: string | null;
   built: string | null;
-  author: string | null;
-  up: number | null;
-  comments: number | null;
   replaces: string[];
   replacedBy: string | null;
-  date: string | null;
-  closedAt: string | null;
-  closed: boolean;
 }
 
 export interface PillarDef {
@@ -169,10 +135,6 @@ export interface Plan {
   builtFeatures: Row[];
   /** Seven product capability areas mapped 1-to-1 to the interactive sculpture. */
   pillars: PillarGroup[];
-  /** Community feature proposals (workshop:suggestion). */
-  featureProposals: Row[];
-  /** Community technical proposals (workshop:technical). */
-  technicalProposals: Row[];
   /** Guarantees (plan properties), validated first. */
   guarantees: Guarantee[];
   validatedCount: number;
@@ -395,13 +357,6 @@ export function entryStatuses(entries: Entry[]): Map<string, Status> {
   }));
 }
 
-// Only the plan says what is built: a proposal the plan takes is shown as its entry. A proposal's issue closed as
-// "completed" says nothing, since its author, a visitor, can close it with either reason.
-function proposalStatus(live: LiveIssue): Status {
-  if (live.state === 'closed' && live.reason === 'not_planned') return 'dropped';
-  return 'undecided';
-}
-
 export function featurePip(row: Row): 'built' | 'building' | 'plan' {
   if (row.status === 'built') return 'built';
   if (row.status === 'building') return 'building';
@@ -432,24 +387,8 @@ export function clientBuildData(data: BuildData): BuildData {
   };
 }
 
-export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: ReadonlySet<string> = new Set()): Plan {
-  const issues = live?.issues ?? {};
-  const threads = live?.threads ?? {};
-  const threadNumbers = new Set(Object.values(threads));
+export function buildPlan(data: BuildData): Plan {
   const statuses = entryStatuses(data.entries);
-
-  const attachLive = (row: Row) => {
-    const issue = row.issue === null ? undefined : issues[row.issue];
-    if (issue) {
-      row.up = issue.up;
-      row.comments = issue.comments;
-      row.closedAt = issue.closedAt;
-      row.closed = row.kind === 'entry' && (issue.state === 'closed' || closedKeys.has(row.key));
-    } else if (live && row.kind === 'entry') {
-      row.up = 0;
-      row.comments = 0;
-    }
-  };
 
   const entryRows: Row[] = [];
   for (const entry of data.entries) {
@@ -458,13 +397,11 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
     const row: Row = {
       key: `entry-${entry.id}`,
       id: entry.id,
-      kind: 'entry',
       of: entry.kind,
       name: entry.name,
       what: entry.what,
       headline: isDecision ? decisionHeadline(entry.id, entry.name) : null,
       summary: isDecision ? decisionSummary(entry.id, entry.what) : null,
-      issue: Number.isSafeInteger(threads[entry.id]) ? threads[entry.id] : null,
       status,
       stage: entry.stage,
       part: entry.part,
@@ -474,16 +411,9 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
       by: entry.by,
       started: entry.started,
       built: entry.built,
-      author: null,
-      up: null,
-      comments: null,
       replaces: isDecision && status !== 'dropped' ? entry.replaces : [],
       replacedBy: entry.replacedBy,
-      date: null,
-      closedAt: null,
-      closed: false,
     };
-    attachLive(row);
     entryRows.push(row);
   }
 
@@ -554,47 +484,6 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
 
   const pillars = [...curatedPillars, ...fallbackPillars];
 
-  const makeProposals = (kind: ProposalKind): Row[] => {
-    const out: Row[] = [];
-    for (const [key, issue] of Object.entries(issues)) {
-      if (issue.kind !== kind) continue;
-      const number = Number(key);
-      if (threadNumbers.has(number)) continue;
-      const row: Row = {
-        key: `issue-${number}`,
-        id: `issue-${number}`,
-        kind,
-        of: null,
-        name: issue.title,
-        what: null,
-        headline: null,
-        summary: null,
-        issue: number,
-        status: proposalStatus(issue),
-        stage: null,
-        part: null,
-        n: null,
-        notes: false,
-        verdict: null,
-        by: null,
-        started: null,
-        built: null,
-        author: issue.author,
-        up: issue.up,
-        comments: issue.comments,
-        replaces: [],
-        replacedBy: null,
-        date: issue.createdAt,
-        closedAt: issue.closedAt,
-        closed: issue.state === 'closed',
-      };
-      out.push(row);
-    }
-    const dropped = (row: Row) => (row.status === 'dropped' ? 1 : 0);
-    out.sort((a, b) => dropped(a) - dropped(b) || (b.up ?? 0) - (a.up ?? 0) || (a.issue ?? 0) - (b.issue ?? 0));
-    return out;
-  };
-
   return {
     parts,
     partById,
@@ -603,17 +492,11 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
     activeFeatures,
     builtFeatures,
     pillars,
-    featureProposals: makeProposals('suggestion'),
-    technicalProposals: makeProposals('technical'),
     guarantees,
     validatedCount,
     principles: data.principles,
     hasMap: data.hasMap,
   };
-}
-
-export function allRows(plan: Plan): Row[] {
-  return [...plan.features, ...plan.decisions, ...plan.featureProposals, ...plan.technicalProposals];
 }
 
 /** Finds the capability pillar containing a given plan part id. */
@@ -663,26 +546,4 @@ export function pillarHighlights(pillar: PillarGroup): Row[] {
   for (const id of pillar.highlights) add(byId.get(id));
   for (const row of pillar.features) add(row);
   return picked;
-}
-
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-export function shortDate(iso: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
-  if (!match) return '';
-  return `${Number(match[3])} ${MONTHS[Number(match[2]) - 1]}`;
-}
-
-export function relativeTime(iso: string, now = Date.now()): string {
-  const then = Date.parse(iso);
-  if (Number.isNaN(then)) return '';
-  const days = Math.floor((now - then) / 86_400_000);
-  if (days <= 0) {
-    const hours = Math.floor((now - then) / 3_600_000);
-    if (hours <= 0) return 'just now';
-    return hours === 1 ? '1 hour ago' : `${hours} hours ago`;
-  }
-  if (days === 1) return 'yesterday';
-  if (days < 30) return `${days} days ago`;
-  return shortDate(iso);
 }

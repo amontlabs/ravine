@@ -1,19 +1,17 @@
-// Text written on GitHub by anyone (issue bodies, comments) goes through `inline`: it must stay fast on hostile text.
+// A feature's text goes through `inline`: it must stay fast on any text.
 import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { CUTS } from '../../server/issues.mjs';
 import { inline, RichText } from './RichText';
 
 describe('RichText on hostile text', () => {
-  it('reads a body and 100 comments of nothing but "[" in linear time', () => {
-    // The largest texts the server hands out: a body cut at CUTS.body and 100 comments cut at CUTS.comment, each one
-    // line, so that the whole of each is one call of `inline`. Linear work is a few milliseconds; work quadratic in a
-    // line's length is over a second on a fast machine, and the page re-renders every open thread on each keystroke.
-    const body = '['.repeat(CUTS.body);
-    const comment = '['.repeat(CUTS.comment);
+  it('reads 20,000 "[" on one line, and 100 lines of 5,000, in linear time', () => {
+    // Each line is one call of `inline`. Linear work is a few milliseconds; work quadratic in a line's length is
+    // over a second on a fast machine.
+    const long = '['.repeat(20_000);
+    const short = '['.repeat(5000);
     const started = performance.now();
-    inline(body, 'body');
-    for (let i = 0; i < 100; i += 1) inline(comment, `c${i}`);
+    inline(long, 'long');
+    for (let i = 0; i < 100; i += 1) inline(short, `s${i}`);
     const elapsed = performance.now() - started;
     expect(elapsed, `${elapsed.toFixed(0)} ms`).toBeLessThan(250);
   });

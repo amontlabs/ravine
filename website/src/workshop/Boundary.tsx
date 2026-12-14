@@ -42,7 +42,7 @@ function PlainList({ rows }: { rows: Row[] }) {
 function PlainPlan({ data }: { data: BuildData }) {
   let plan: ReturnType<typeof buildPlan> | null = null;
   try {
-    plan = buildPlan(data, null);
+    plan = buildPlan(data);
   } catch {
     plan = null;
   }

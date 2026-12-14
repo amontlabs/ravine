@@ -23,9 +23,7 @@
     "../tools/workshop/**/*.js",
     "../tools/design/**/*.mjs",
     "../tools/ci/**/*.mjs",
-    "server/**/*.mjs",
-    "scripts/**/*.mjs",
-    "api/**/*.cjs"
+    "scripts/**/*.mjs"
   ],
   "exclude": [
     "**/node_modules/**",

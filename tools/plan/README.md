@@ -156,7 +156,7 @@ replaced decision.
 | `model/` | Names, key orders, the canonical form and the statuses. Imports no `node:` module, so the site can use it. |
 | `read/` | Reads `plan/` from a directory or a git ref into one plan object. |
 | `check/` | `checkFiles(files, { exists })` for a tree, `checkChange(files, baseFiles)` against the merged plan, `formatProblem`. |
-| `write/` | `take(files, id)` and `drop(files, id)`: pure functions, files in and changed files out, and `verdictSubject`, the subject of the commit that records a verdict. The Workshop's Take and Drop call them as they are (`website/server/verdicts.mjs`). |
+| `write/` | `take(files, id)` and `drop(files, id)`: pure functions, files in and changed files out, and `verdictSubject`, the subject of the commit that records a verdict. |
 | `history/` | `readSteps(root)` reads from git the commits that changed an entry, and `entryHistory(steps)` turns them into each entry's changes, and `ownerRuled(steps)` into the ids of the entries that held a verdict with no `by` in any step. `readSteps(root, ref)` reads the history as of `ref` (`HEAD` by default). `readVersions(root, refs, { exclude })` reads every text an entry's file held in any commit reachable from `refs` and not from `exclude`, on merged branches too, or null when the history is not whole, `ownerVerdicts(versions)` the ids of the entries the owner ruled on, against which the agents' verdict is checked, and `decidedVerdicts(versions)` the ids of every entry decided in those commits, whose file must stay. None is a command. `entryHistory` and the names it uses import no `node:` module, so the site can use them. |
 | `cli/` | The command: arguments, the checkout, git. |
 | `bin/plan` | The entry point. |

@@ -16,11 +16,9 @@ function mount() {
   const rootEl = document.getElementById('workshop-root');
   if (!rootEl) return;
   const main = document.querySelector<HTMLElement>('main#main') ?? rootEl.parentElement ?? document.body;
-  const slot = document.getElementById('workshop-account');
   const initial = createWorkshopRoute({
     main,
     rootEl,
-    accountSlot: slot,
     data,
     loadNotes,
     mountNow: true,
@@ -37,10 +35,4 @@ function mount() {
   }
 }
 
-const params = new URLSearchParams(location.search);
-if (import.meta.env.DEV && params.has('fixture')) {
-  void import('./devFixture').then(({ installFixture }) => {
-    installFixture(data, params);
-    mount();
-  });
-} else mount();
+mount();

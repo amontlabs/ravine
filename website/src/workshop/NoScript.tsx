@@ -3,7 +3,7 @@
 import { buildPlan, featureBadge } from './plan';
 import type { BuildData, Row } from './plan';
 
-export const NOSCRIPT_LINE = 'Searching, reading notes, proposing features, voting, commenting, and choosing a color theme need JavaScript.';
+export const NOSCRIPT_LINE = 'Searching, reading notes, and choosing a color theme need JavaScript.';
 
 function plainStatus(row: Row): string {
   if (row.of === 'feature') return featureBadge(row);
@@ -11,7 +11,7 @@ function plainStatus(row: Row): string {
 }
 
 export function NoScript({ data }: { data: BuildData }) {
-  const plan = buildPlan(data, null);
+  const plan = buildPlan(data);
   const wholeDecisions = plan.decisions.filter((d) => d.part === null && d.status !== 'dropped' && d.status !== 'replaced');
   return (
     <div className="ws-noscript">

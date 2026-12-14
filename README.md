@@ -46,12 +46,13 @@ Verification runs alongside the code:
 - **Fuzzing & hostile tests** — Guest-facing parsers are fuzzed ([`engine/test/fuzz_test.zig`](engine/test/fuzz_test.zig)), and hostile suites ([`engine/test/auth_hostile.zig`](engine/test/auth_hostile.zig)) attack the boundaries directly.
 - **Upfront TLA+ checks (`tools/tla/tlc`)** — Multi-process recovery protocols are model-checked before implementation, with specs and counterexample reports archived in [`research/`](research/2026-12-01-linux-vm-hostile-design-and-tla/README.md) while permanent checks run in Zig.
 
-## What works today
+## Status
 
-Ravine is in **heavy development**. Expect rough edges, breaking changes, no security guarantees and no data migration between versions — do not keep anything in Ravine that is not backed up.
+Ravine is an **early preview** and has not had an outside security audit yet. Expect breaking changes without migrations between versions, and back up anything you keep in it.
 
-- **Built (MVP, 18 features):** Linux VMs on Apple Silicon Macs (`libkrun` + arm64 Linux 6.12 + `gvproxy`), `ravine-engine`, `ravine-helper`, `ravine` CLI, native Swift `Ravine.app`, open/limited/closed network modes, off-computer secret placeholders, automatic copy-on-write checkpoints/restore/forks, outside disk & model-traffic recording, probe report matching, and JSON-lines receipts.
-- **Planned next:** macOS guest VMs, plain-text recipes, boundary rules & held calls, classifiers & precautions, isolated extensions. Track every item in the [Workshop](https://ravine.sh/workshop#built).
+See what is built and planned in the [Workshop](https://ravine.sh/workshop#built), or download the latest preview from [Releases](https://github.com/amontlabs/ravine/releases).
+
+## Build from source
 
 ```sh
 # Build the Zig engine, helper, CLI and C client library
@@ -83,7 +84,7 @@ To prepare the Linux VM kernel, `libkrun`, `gvproxy` and Ubuntu arm64 base image
 | [`tools/`](tools/) | `plan` CLI, Workshop GitHub tooling, design sync, TLC wrapper and CI checks |
 | [`research/`](research/README.md) | Dated engineering reports, TLA+ trial logs, audits and prototypes cited by the plan |
 
-Follow what is [built](https://ravine.sh/workshop#built), [planned](https://ravine.sh/workshop#planned), and [proposed by the community](https://ravine.sh/workshop#proposed) in the Workshop (signed-in visitors can upvote, comment and propose ideas); full properties, verification links and architecture decisions live in [`plan/`](plan/README.md).
+Follow what is [built](https://ravine.sh/workshop#built) and [planned](https://ravine.sh/workshop#planned) in the Workshop. Feature proposals are [GitHub issues](https://github.com/amontlabs/ravine/issues?q=is%3Aissue+is%3Aopen+label%3Aworkshop%3Asuggestion) labelled `workshop:suggestion`, where anyone can propose, discuss and upvote. Full properties, verification links and architecture decisions live in [`plan/`](plan/README.md).
 
 ## Sponsors
 

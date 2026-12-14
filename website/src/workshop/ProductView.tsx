@@ -1,15 +1,14 @@
 // Single-view Workshop body: interactive particle sculpture, 7 capability areas (orthogonal Area × Status),
-// and Community proposals.
+// and the links to the community's proposals on GitHub.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { loginUrl } from './api';
-import { featureBadge, featurePip, pillarForPart, relativeTime } from './plan';
+import { entryGitHubUrl, entryNotesGitHubUrl, PROPOSALS_URL, PROPOSE_URL } from './links';
+import { Markdown } from './Markdown';
+import { featureBadge, featurePip, pillarForPart } from './plan';
 import type { PillarGroup, Plan, Row } from './plan';
 import type { FeatureLens } from './routes';
 import { SculptureMap } from './SculptureMap';
 import { CodeName, RichText } from './RichText';
-import { Thread } from './Thread';
-import type { PendingProposal, Workshop } from './useWorkshop';
-import { UpMark } from './UpMark';
+import type { NotesLoader } from './useNotes';
 
 function sortFeatures(rows: Row[]): Row[] {
   const rank = (row: Row) => {
@@ -25,8 +24,7 @@ function matchesSearch(row: Row, needle: string, partTitle: string, pillarTitle:
     || (row.what?.toLowerCase().includes(needle) ?? false)
     || row.id.toLowerCase().includes(needle)
     || partTitle.toLowerCase().includes(needle)
-    || pillarTitle.toLowerCase().includes(needle)
-    || (row.author?.toLowerCase().includes(needle) ?? false);
+    || pillarTitle.toLowerCase().includes(needle);
 }
 
 export function ProductView({
@@ -40,9 +38,7 @@ export function ProductView({
   onLens,
   onSearch,
   onToggleRow,
-  onOpenPropose,
-  workshop,
-  returnHash,
+  notes,
 }: {
   plan: Plan;
   areaId: string | null;
@@ -54,9 +50,7 @@ export function ProductView({
   onLens: (lens: FeatureLens) => void;
   onSearch: (q: string) => void;
   onToggleRow: (key: string) => void;
-  onOpenPropose: () => void;
-  workshop: Workshop;
-  returnHash: string;
+  notes: NotesLoader;
 }) {
   const [hoveredArea, setHoveredArea] = useState<string | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
@@ -150,8 +144,6 @@ export function ProductView({
 
   const trimmed = search.trim();
   const needle = trimmed.toLowerCase();
-  const pendingProps = workshop.proposalsSending.filter((p) => p.kind === 'suggestion');
-  const proposalCount = plan.featureProposals.length + pendingProps.length;
   const activePillar: PillarGroup | null = areaId ? plan.pillars.find((p) => p.id === areaId) ?? null : null;
 
   const statusLens: 'all' | 'built' | 'planned' = lens === 'built' ? 'built' : lens === 'planned' ? 'planned' : 'all';
@@ -161,14 +153,11 @@ export function ProductView({
   const plannedScope = scopeFeatures.filter((f) => f.status !== 'built');
 
   const searchMatches: Row[] = needle
-    ? [
-        ...sortFeatures(plan.activeFeatures).filter((f) => {
-          const partTitle = f.part ? plan.partById.get(f.part)?.part.title ?? '' : '';
-          const pilTitle = pillarForPart(plan, f.part)?.title ?? '';
-          return matchesSearch(f, needle, partTitle, pilTitle);
-        }),
-        ...plan.featureProposals.filter((p) => matchesSearch(p, needle, '', '')),
-      ]
+    ? sortFeatures(plan.activeFeatures).filter((f) => {
+        const partTitle = f.part ? plan.partById.get(f.part)?.part.title ?? '' : '';
+        const pilTitle = pillarForPart(plan, f.part)?.title ?? '';
+        return matchesSearch(f, needle, partTitle, pilTitle);
+      })
     : [];
 
   let headTitle = 'Capabilities';
@@ -297,8 +286,7 @@ export function ProductView({
               openRows={openRows}
               onToggleRow={onToggleRow}
               onSelectArea={(id) => { onSearch(''); onSelectArea(id); }}
-              workshop={workshop}
-              returnHash={returnHash}
+              notes={notes}
             />
           ) : (
             <div className="ws-empty-bar">
@@ -322,8 +310,7 @@ export function ProductView({
                   openRows={openRows}
                   onToggleRow={onToggleRow}
                   onSelectArea={onSelectArea}
-                  workshop={workshop}
-                  returnHash={returnHash}
+                  notes={notes}
                   hideAreaLink
                   hideStatusTag
                 />
@@ -338,8 +325,7 @@ export function ProductView({
                   openRows={openRows}
                   onToggleRow={onToggleRow}
                   onSelectArea={onSelectArea}
-                  workshop={workshop}
-                  returnHash={returnHash}
+                  notes={notes}
                   hideAreaLink
                   hideStatusTag
                 />
@@ -353,8 +339,7 @@ export function ProductView({
                 openRows={openRows}
                 onToggleRow={onToggleRow}
                 onSelectArea={onSelectArea}
-                workshop={workshop}
-                returnHash={returnHash}
+                notes={notes}
               />
             )}
           </div>
@@ -366,8 +351,7 @@ export function ProductView({
               openRows={openRows}
               onToggleRow={onToggleRow}
               onSelectArea={onSelectArea}
-              workshop={workshop}
-              returnHash={returnHash}
+              notes={notes}
               hideStatusTag
             />
           ) : (
@@ -381,8 +365,7 @@ export function ProductView({
               openRows={openRows}
               onToggleRow={onToggleRow}
               onSelectArea={onSelectArea}
-              workshop={workshop}
-              returnHash={returnHash}
+              notes={notes}
               hideStatusTag
             />
           ) : (
@@ -438,86 +421,27 @@ export function ProductView({
         )}
       </section>
 
-      {/* Persistent Community proposals band */}
+      {/* Proposals live on GitHub: the band holds the two links to them. */}
       {!needle ? (
         <section id="ws-proposals" className="ws-band ws-prop-band" aria-label="Community proposals">
           <div className="ws-band-head">
             <div className="ws-band-head-left">
               <h2 className="ws-band-title">Community proposals</h2>
-              <span className="ws-band-sub">
-                {workshop.waiting && proposalCount === 0
-                  ? 'Loading from GitHub…'
-                  : workshop.offline && !workshop.liveOk && proposalCount === 0
-                    ? 'Live proposals unavailable'
-                    : `${proposalCount} open on GitHub`}
-              </span>
             </div>
-            <button type="button" className="ws-btn-soft" aria-haspopup="dialog" onClick={onOpenPropose}>
-              + Propose<span className="ws-wide"> a feature</span>
-            </button>
+            <a className="ws-btn-soft" href={PROPOSE_URL} target="_blank" rel="noopener noreferrer" aria-label="Propose a feature on GitHub">
+              <span>+ Propose<span className="ws-wide"> a feature</span></span><svg className="out" aria-hidden="true"><use href="#out" /></svg>
+            </a>
           </div>
-          <ProposalsList
-            pending={pendingProps}
-            rows={plan.featureProposals}
-            openRows={openRows}
-            onToggleRow={onToggleRow}
-            workshop={workshop}
-            returnHash={returnHash}
-            waiting={workshop.waiting}
-            emptyText={
-              workshop.offline && !workshop.liveOk
-                ? 'Live proposals are unavailable right now. Retry above or browse open issues on GitHub.'
-                : 'No feature proposals yet. Open one above to start a thread on GitHub.'
-            }
-          />
+          <a className="ws-prop-row" href={PROPOSALS_URL} target="_blank" rel="noopener noreferrer">
+            <span className="ws-row-title">
+              <b>Open proposals on GitHub</b>
+              <span className="ws-row-sub">Browse, discuss and upvote</span>
+            </span>
+            <svg className="out" aria-hidden="true"><use href="#out" /></svg>
+          </a>
         </section>
       ) : null}
     </div>
-  );
-}
-
-/** Inline upvote button rendered on Planned features, Open decisions, and Community proposals. */
-export function RowVoteControl({
-  row,
-  workshop,
-  returnHash,
-}: {
-  row: Row;
-  workshop: Workshop;
-  returnHash: string;
-}) {
-  const votes = workshop.voteCountOf(row);
-  const voteOn = workshop.voteOnOf(row);
-  const voting = workshop.votePending.has(row.key);
-  const rowLabel = row.headline ?? row.name;
-  const countSuffix = votes !== null ? ` (${votes})` : '';
-
-  if (workshop.me) {
-    return (
-      <button
-        type="button"
-        className="ws-row-vote"
-        aria-label={`Upvote ${rowLabel}${countSuffix}`}
-        aria-pressed={voteOn}
-        data-tip={voteOn ? 'Remove your upvote' : 'Upvote to help prioritize'}
-        disabled={!workshop.liveOk || voting || row.closed}
-        onClick={() => void workshop.toggleVote(row)}
-      >
-        <UpMark />
-        <span>{votes ?? '–'}</span>
-      </button>
-    );
-  }
-  return (
-    <a
-      className="ws-row-vote"
-      href={loginUrl(returnHash)}
-      aria-label={`Sign in with GitHub to upvote ${rowLabel}${countSuffix}`}
-      data-tip="Sign in with GitHub to upvote"
-    >
-      <UpMark />
-      <span>{votes ?? '–'}</span>
-    </a>
   );
 }
 
@@ -527,16 +451,14 @@ function GroupedFeatureList({
   openRows,
   onToggleRow,
   onSelectArea,
-  workshop,
-  returnHash,
+  notes,
 }: {
   rows: Row[];
   plan: Plan;
   openRows: ReadonlySet<string>;
   onToggleRow: (key: string) => void;
   onSelectArea: (areaId: string) => void;
-  workshop: Workshop;
-  returnHash: string;
+  notes: NotesLoader;
 }) {
   const built = rows.filter((r) => r.status === 'built');
   const building = rows.filter((r) => r.status === 'building');
@@ -555,8 +477,7 @@ function GroupedFeatureList({
         openRows={openRows}
         onToggleRow={onToggleRow}
         onSelectArea={onSelectArea}
-        workshop={workshop}
-        returnHash={returnHash}
+        notes={notes}
         hideAreaLink
       />
     );
@@ -577,11 +498,9 @@ function GroupedFeatureList({
             openRows={openRows}
             onToggleRow={onToggleRow}
             onSelectArea={onSelectArea}
-            workshop={workshop}
-            returnHash={returnHash}
+            notes={notes}
             hideAreaLink
             hideStatusTag
-            reserveVoteSlot={planned.length > 0 || building.length > 0}
           />
         </div>
       ))}
@@ -595,47 +514,38 @@ function FeatureRowList({
   openRows,
   onToggleRow,
   onSelectArea,
-  workshop,
-  returnHash,
+  notes,
   hideAreaLink = false,
   hideStatusTag = false,
-  reserveVoteSlot = false,
 }: {
   rows: Row[];
   plan: Plan;
   openRows: ReadonlySet<string>;
   onToggleRow: (key: string) => void;
   onSelectArea: (areaId: string) => void;
-  workshop: Workshop;
-  returnHash: string;
+  notes: NotesLoader;
   hideAreaLink?: boolean;
   hideStatusTag?: boolean;
-  reserveVoteSlot?: boolean;
 }) {
-  const hasAnyVote = reserveVoteSlot || rows.some((r) => r.kind !== 'entry' || r.status !== 'built');
   return (
     <ul className="ws-rows">
       {rows.map((row) => {
         const isOpen = openRows.has(row.key);
         const pillar = pillarForPart(plan, row.part);
-        const isProposal = row.kind !== 'entry';
-        const showInlineVote = !isOpen && (isProposal || row.status !== 'built');
         return (
           <li key={row.key} id={row.key} className={`ws-row-item${isOpen ? ' is-open' : ''}`}>
-            <div className={`ws-row-line${showInlineVote ? ' has-vote' : hasAnyVote ? ' is-no-vote' : ''}`}>
+            <div className="ws-row-line">
               <button
                 type="button"
                 className="ws-row-btn"
                 aria-expanded={isOpen}
                 onClick={() => onToggleRow(row.key)}
               >
-                <i className={`ws-pip ${isProposal ? 'open' : featurePip(row)}`} title={isProposal ? 'Proposed' : featureBadge(row)} />
+                <i className={`ws-pip ${featurePip(row)}`} title={featureBadge(row)} />
                 <span className="ws-row-main">
                   <span className="ws-row-title">
                     <b><CodeName text={row.name} /></b>
-                    {isProposal && row.author ? (
-                      <span className="ws-row-sub">by {row.author}</span>
-                    ) : !hideAreaLink && pillar ? (
+                    {!hideAreaLink && pillar ? (
                       <span className="ws-row-sub">{pillar.short}</span>
                     ) : null}
                   </span>
@@ -644,46 +554,22 @@ function FeatureRowList({
                   ) : null}
                 </span>
                 <span className="ws-row-end">
-                  {row.comments ? (
-                    <span className="ws-hint ws-votes">
-                      <CommentMark />
-                      {row.comments}
-                    </span>
-                  ) : null}
                   {!hideStatusTag ? (
-                    <span className={`ws-tag${isProposal ? ' is-open' : row.status === 'built' ? ' is-built' : ''}`}>
-                      {isProposal ? 'Proposed' : featureBadge(row)}
+                    <span className={`ws-tag${row.status === 'built' ? ' is-built' : ''}`}>
+                      {featureBadge(row)}
                     </span>
                   ) : null}
                   <Chevron />
                 </span>
               </button>
-              {showInlineVote ? (
-                <RowVoteControl row={row} workshop={workshop} returnHash={returnHash} />
-              ) : null}
             </div>
             {isOpen ? (
-              <div className="ws-row-panel">
-                {row.what ? <RichText text={row.what} className="ws-row-what" /> : null}
-                <div className="ws-row-meta">
-                  {!hideAreaLink && pillar ? (
-                    <button type="button" className="ws-inline-link" onClick={() => onSelectArea(pillar.id)}>
-                      {pillar.num} {pillar.short} →
-                    </button>
-                  ) : pillar ? (
-                    <span>{pillar.num} {pillar.short}</span>
-                  ) : null}
-                  {row.status === 'built' && row.built ? <span>Built {row.built}</span> : null}
-                  {row.author ? <span>Proposed by {row.author}{row.date ? ` · ${relativeTime(row.date)}` : ''}</span> : null}
-                </div>
-                <Thread
-                  row={row}
-                  workshop={workshop}
-                  returnHash={returnHash}
-                  placeholder={isProposal ? 'Add a comment on this proposal…' : 'Add a comment on this feature…'}
-                  showPlanLink={!isProposal}
-                />
-              </div>
+              <RowPanel
+                row={row}
+                pillar={pillar}
+                notes={notes}
+                onSelectArea={hideAreaLink ? null : onSelectArea}
+              />
             ) : null}
           </li>
         );
@@ -692,108 +578,75 @@ function FeatureRowList({
   );
 }
 
-export function ProposalsList({
-  pending,
-  rows,
-  openRows,
-  onToggleRow,
-  workshop,
-  returnHash,
-  waiting = false,
-  emptyText,
+/** What an open row shows: the feature's text, where it sits, and its notes and file in the plan. */
+function RowPanel({
+  row,
+  pillar,
+  notes,
+  onSelectArea,
 }: {
-  pending: PendingProposal[];
-  rows: Row[];
-  openRows: ReadonlySet<string>;
-  onToggleRow: (key: string) => void;
-  workshop: Workshop;
-  returnHash: string;
-  waiting?: boolean;
-  emptyText: string;
+  row: Row;
+  pillar: PillarGroup | null;
+  notes: NotesLoader;
+  /** Null inside a focused area, where the area is named but is no link. */
+  onSelectArea: ((areaId: string) => void) | null;
 }) {
-  if (pending.length === 0 && rows.length === 0) {
-    if (waiting) {
-      return (
-        <div className="ws-ph-list" role="status" aria-label="Loading proposals from GitHub">
-          <span className="ws-ph ws-ph-row" aria-hidden="true" />
-          <span className="ws-ph ws-ph-row is-short" aria-hidden="true" />
-        </div>
-      );
-    }
-    return <p className="ws-empty">{emptyText}</p>;
-  }
+  const [notesOpen, setNotesOpen] = useState(false);
+  const notesUrl = entryNotesGitHubUrl(row);
+  const noteText = typeof notes.notes === 'object' ? notes.notes[row.id] : undefined;
+
+  const toggleNotes = () => {
+    const next = !notesOpen;
+    setNotesOpen(next);
+    if (next) notes.wantNotes();
+  };
+
   return (
-    <ul className="ws-rows">
-      {pending.map((item) => (
-        <li key={`sending-${item.id}`} className="ws-row-item is-sending">
-          <div className="ws-row-line is-no-vote">
-            <div className="ws-row-btn">
-              <i className="ws-pip open" />
-              <span className="ws-row-main">
-                <span className="ws-row-title">
-                  <b>{item.title}</b>
-                  <span className="ws-row-sub">by {item.author}</span>
-                </span>
-              </span>
-              <span className="ws-tag is-open">Sending…</span>
-            </div>
-          </div>
-        </li>
-      ))}
-      {rows.map((row) => {
-        const isOpen = openRows.has(row.key);
-        const showInlineVote = !isOpen && row.status !== 'built';
-        return (
-          <li key={row.key} id={row.key} className={`ws-row-item${isOpen ? ' is-open' : ''}`}>
-            <div className={`ws-row-line${showInlineVote ? ' has-vote' : ' is-no-vote'}`}>
-              <button
-                type="button"
-                className="ws-row-btn"
-                aria-expanded={isOpen}
-                onClick={() => onToggleRow(row.key)}
-              >
-                <i className={`ws-pip ${row.status === 'built' ? 'built' : 'open'}`} />
-                <span className="ws-row-main">
-                  <span className="ws-row-title">
-                    <b><CodeName text={row.name} /></b>
-                    {row.author ? (
-                      <span className="ws-row-sub">by {row.author}{row.date ? ` · ${relativeTime(row.date)}` : ''}</span>
-                    ) : null}
-                  </span>
-                </span>
-                <span className="ws-row-end">
-                  {row.comments ? (
-                    <span className="ws-hint ws-votes">
-                      <CommentMark />
-                      {row.comments}
-                    </span>
-                  ) : null}
-                  {row.status === 'built' || row.status === 'dropped' ? (
-                    <span className={`ws-tag${row.status === 'built' ? ' is-built' : ' is-open'}`}>
-                      {row.status === 'built' ? 'Built' : 'Declined'}
-                    </span>
-                  ) : null}
-                  <Chevron />
-                </span>
-              </button>
-              {showInlineVote ? (
-                <RowVoteControl row={row} workshop={workshop} returnHash={returnHash} />
-              ) : null}
-            </div>
-            {isOpen ? (
-              <div className="ws-row-panel">
-                <Thread
-                  row={row}
-                  workshop={workshop}
-                  returnHash={returnHash}
-                  placeholder="Add a comment on this proposal…"
-                />
-              </div>
+    <div className="ws-row-panel">
+      {row.what ? <RichText text={row.what} className="ws-row-what" /> : null}
+      <div className="ws-row-meta">
+        {pillar && onSelectArea ? (
+          <button type="button" className="ws-inline-link" onClick={() => onSelectArea(pillar.id)}>
+            {pillar.num} {pillar.short} →
+          </button>
+        ) : pillar ? (
+          <span>{pillar.num} {pillar.short}</span>
+        ) : null}
+        {row.status === 'built' && row.built ? <span>Built {row.built}</span> : null}
+        {row.notes ? (
+          <button type="button" className="ws-inline-link" onClick={toggleNotes} aria-expanded={notesOpen}>
+            {notesOpen ? 'Hide design notes' : 'Design notes'}
+          </button>
+        ) : null}
+        <a className="ws-inline-link ws-ext-link" href={entryGitHubUrl(row)} target="_blank" rel="noopener noreferrer">
+          Source spec<svg className="out" aria-hidden="true"><use href="#out" /></svg>
+        </a>
+      </div>
+
+      {notesOpen ? (
+        <div className="ws-notes-box">
+          <div className="ws-notes-hd">
+            <span className="ws-hint">Internal design notes</span>
+            {notesUrl ? (
+              <a className="ws-inline-link ws-ext-link" href={notesUrl} target="_blank" rel="noopener noreferrer">
+                Read full notes on GitHub<svg className="out" aria-hidden="true"><use href="#out" /></svg>
+              </a>
             ) : null}
-          </li>
-        );
-      })}
-    </ul>
+          </div>
+          <div className="ws-notes-scroll" tabIndex={0} role="region" aria-label="Internal design notes">
+            {notes.notes === undefined || notes.notes === 'loading' ? (
+              <p className="ws-hint">Loading notes…</p>
+            ) : notes.notes === 'error' || notes.notes === 'changed' ? (
+              <p className="ws-hint">Notes could not load. Reload the page to try again.</p>
+            ) : noteText ? (
+              <Markdown text={noteText} />
+            ) : (
+              <p className="ws-hint">No additional notes.</p>
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -802,14 +655,6 @@ export function Chevron() {
   return (
     <svg className="ws-chev" viewBox="0 0 12 12" aria-hidden="true">
       <path d="M4.25 2.5 7.75 6l-3.5 3.5" />
-    </svg>
-  );
-}
-
-function CommentMark() {
-  return (
-    <svg className="ws-cm" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M2 2.5h8a1 1 0 0 1 1 1v4.8a1 1 0 0 1-1 1H5.5L3 11V9.3H2a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1Z" />
     </svg>
   );
 }

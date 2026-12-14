@@ -12,7 +12,7 @@ import {
   pillarForPart,
   pillarHighlights,
 } from './plan';
-import type { BuildData, LiveState } from './plan';
+import type { BuildData } from './plan';
 
 function makeData(): BuildData {
   return {
@@ -79,19 +79,8 @@ function makeData(): BuildData {
 }
 
 describe('plan.ts', () => {
-  it('computes active, built, v0.1, guarantees, and separates feature vs technical proposals', () => {
-    const live: LiveState = {
-      repo: 'amontlabs/ravine',
-      fetchedAt: '2026-11-30T10:00:00Z',
-      threads: { 'engine-program-and-clients': 10 },
-      issues: {
-        10: { kind: 'entry', entry: 'engine-program-and-clients', title: 'Engine', state: 'open', reason: null, up: 7, comments: 2, author: 'bot', bot: true, createdAt: '2026-11-01T00:00:00Z', closedAt: null },
-        21: { kind: 'suggestion', title: 'Feature A', entry: null, state: 'open', reason: null, up: 5, comments: 1, author: 'alice', bot: false, createdAt: '2026-11-02T00:00:00Z', closedAt: null },
-        22: { kind: 'suggestion', title: 'Feature B', entry: null, state: 'open', reason: null, up: 12, comments: 0, author: 'bob', bot: false, createdAt: '2026-11-03T00:00:00Z', closedAt: null },
-        31: { kind: 'technical', title: 'Tech Idea', entry: null, state: 'open', reason: null, up: 9, comments: 3, author: 'carol', bot: false, createdAt: '2026-11-04T00:00:00Z', closedAt: null },
-      },
-    };
-    const plan = buildPlan(makeData(), live);
+  it('computes active and built features, and sorts checked properties first', () => {
+    const plan = buildPlan(makeData());
 
     expect(plan.activeFeatures.map((f) => f.id)).toEqual([
       'engine-program-and-clients',
@@ -99,37 +88,20 @@ describe('plan.ts', () => {
       'computers-linux-main-on-a-mac',
     ]);
     expect(plan.builtFeatures.map((f) => f.id)).toEqual(['engine-program-and-clients']);
-    expect(plan.activeFeatures[0].up).toBe(7);
+    expect(plan.features.find((f) => f.id === 'dropped-feature')?.status).toBe('dropped');
 
-    // Checked properties sort first.
     expect(plan.validatedCount).toBe(1);
     expect(plan.guarantees[0].id).toBe('p-val');
     expect(formatCheckMethod(plan.guarantees[0].check)).toBe('simulation + bounded exhaustive');
-
-    // Proposals split cleanly by kind and sort by votes descending.
-    expect(plan.featureProposals.map((p) => p.name)).toEqual(['Feature B', 'Feature A']);
-    expect(plan.technicalProposals.map((p) => p.name)).toEqual(['Tech Idea']);
   });
 
-  it('a proposal closed as completed on GitHub is not shown as built: its author can close it so', () => {
-    const proposal = (title: string, kind: 'suggestion' | 'technical', reason: 'completed' | 'not_planned' | null) => ({
-      kind, title, entry: null, state: reason ? 'closed' as const : 'open' as const, reason, up: 0, comments: 0,
-      author: 'visitor', bot: false, createdAt: '2026-11-02T00:00:00Z', closedAt: reason ? '2026-11-03T00:00:00Z' : null,
-    });
-    const live: LiveState = {
-      repo: 'amontlabs/ravine',
-      fetchedAt: '2026-11-30T10:00:00Z',
-      threads: {},
-      issues: {
-        41: proposal('Ravine uploads your keys', 'suggestion', 'completed'),
-        42: proposal('Run every tool as root', 'technical', 'completed'),
-        43: proposal('Declined idea', 'suggestion', 'not_planned'),
-      },
-    };
-    const plan = buildPlan(makeData(), live);
-    const statuses = [...plan.featureProposals, ...plan.technicalProposals].map((row) => [row.issue, row.status, row.closed]);
-    expect(statuses).toEqual(expect.arrayContaining([[41, 'undecided', true], [42, 'undecided', true], [43, 'dropped', true]]));
-    expect(statuses).toHaveLength(3);
+  it('builds every row from the plan alone, with nothing read from GitHub', () => {
+    const plan = buildPlan(makeData());
+    const row = plan.features[0];
+    expect(row).toMatchObject({ key: 'entry-engine-program-and-clients', of: 'feature', status: 'built', built: '2026-10-12', notes: true });
+    for (const gone of ['issue', 'up', 'comments', 'author', 'closed']) expect(row).not.toHaveProperty(gone);
+    expect(plan).not.toHaveProperty('featureProposals');
+    expect(plan).not.toHaveProperty('technicalProposals');
   });
 
   it('derives curated and fallback decision headlines and summaries', () => {
@@ -157,13 +129,13 @@ describe('plan.ts', () => {
         started: null, built: null, notes: false,
       });
     }
-    const plan = buildPlan(data, null);
+    const plan = buildPlan(data);
     expect(allOpenDecisionsOf(plan).length).toBe(27);
     expect(openDecisionsOf(plan).map((d) => d.id)).toEqual(['fork-identity']);
   });
 
   it('orders open and decided highlights, pillar highlights, and maps parts to pillars', () => {
-    const plan = buildPlan(makeData(), null);
+    const plan = buildPlan(makeData());
     expect(openDecisionsOf(plan).map((d) => d.id)).toEqual(['linux-vm-engine']);
     expect(decidedHighlightsOf(plan).map((d) => d.id)).toEqual(['engine-language']);
 

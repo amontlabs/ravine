@@ -1,27 +1,18 @@
-// Ravine Workshop: one concise public view of Ravine's features, progress,
-// and community feature proposals backed by GitHub issues.
+// Ravine Workshop: one concise public view of Ravine's features and progress, drawn from the plan built into
+// the page. Proposals, their discussion and their votes are links to GitHub.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { repoAddress } from '../../../tools/workshop/model/index.js';
-import { loginUrl } from './api';
-import type { Me } from './api';
+import { PLAN_URL, PROPOSE_URL } from './links';
 import { buildPlan } from './plan';
 import type { BuildData, Notes } from './plan';
 import { ProductView } from './ProductView';
-import { ProposeSheet, REOPEN_PROPOSE_KEY } from './ProposeSheet';
 import { defaultRoute, parseRoute, toHash } from './routes';
 import type { FeatureLens, RouteState } from './routes';
-import { useWorkshop } from './useWorkshop';
+import { useNotes } from './useNotes';
 
 export interface AppProps {
   data: BuildData;
   /** Lazy-loaded notes chunk (`virtual:workshop-notes`). */
   loadNotes?: () => Promise<Notes>;
-  /**
-   * Element in the site header that holds sign-in / signed-in login;
-   * `false` during build-time prerender (prerender.tsx renders Account into the header separately).
-   */
-  accountSlot?: Element | null | false;
   /** False while the Workshop route is parked off-DOM during client navigation. */
   active?: boolean;
   /** Monotonic counter bumped by the shell router when re-activating Workshop at a URL. */
@@ -30,7 +21,6 @@ export interface AppProps {
 
 const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
-const ACCOUNT_WIDTH = 'ravine-workshop-account-width';
 const noNotes = () => Promise.resolve({});
 
 function scrollBehavior(): ScrollBehavior {
@@ -40,50 +30,20 @@ function scrollBehavior(): ScrollBehavior {
   return 'smooth';
 }
 
-export function Account({
-  me,
-  signIn,
-  onSignOut,
-}: {
-  me: Me | null | undefined;
-  signIn: string;
-  onSignOut?: () => void;
-}) {
-  if (me === undefined) return <span key="placeholder" className="ws-ph ws-ph-account" aria-hidden="true" />;
-  if (me) {
-    return (
-      <span key="account" className="ws-account">
-        <span className="ws-login" title={me.login}>{me.login}</span>
-        <button type="button" className="ws-link" onClick={onSignOut}>Sign out</button>
-      </span>
-    );
-  }
-  return (
-    <span key="signin" className="ws-signin-wrap">
-      <a className="button small" href={signIn}>
-        <span>Sign in<span className="ws-wide"> with GitHub</span></span>
-      </a>
-    </span>
-  );
-}
+export function App({ data, loadNotes = noNotes, active = true, navTick = 0 }: AppProps) {
+  const plan = useMemo(() => buildPlan(data), [data]);
 
-export function App({ data, loadNotes = noNotes, accountSlot, active = true, navTick = 0 }: AppProps) {
   const [route, setRoute] = useState<RouteState>(() => {
-    const initialPlan = buildPlan(data, null);
     if (typeof window === 'undefined') return defaultRoute();
-    return parseRoute(window.location.hash, initialPlan);
+    return parseRoute(window.location.hash, plan);
   });
 
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(() =>
     route.openKey ? new Set([route.openKey]) : new Set(),
   );
-  const [proposeOpen, setProposeOpen] = useState(false);
   const [featSearch, setFeatSearch] = useState('');
 
-  const workshop = useWorkshop(data, openRows, loadNotes);
-  const { plan } = workshop;
-
-  const returnHash = useMemo(() => toHash(route), [route]);
+  const notes = useNotes(loadNotes);
 
   const updateRoute = useCallback((next: RouteState, push = false) => {
     setRoute(next);
@@ -96,31 +56,14 @@ export function App({ data, loadNotes = noNotes, accountSlot, active = true, nav
     else window.history.replaceState(null, '', target);
   }, []);
 
-  // Reopen the Propose dialog when returning from GitHub sign-in; clear stale key if auth resolved signed-out.
-  useEffect(() => {
-    if (typeof window === 'undefined' || workshop.me === undefined) return;
-    try {
-      const saved = sessionStorage.getItem(REOPEN_PROPOSE_KEY);
-      if (!saved) return;
-      sessionStorage.removeItem(REOPEN_PROPOSE_KEY);
-      if (workshop.me) setProposeOpen(true);
-    } catch {
-      // Storage is optional.
-    }
-  }, [workshop.me]);
-
-  // Scroll deep-linked rows (#area/<id>/<feature>, #suggested/<n>) or sections (#checked, #proposed) into view once per navigation.
+  // Scroll deep-linked rows (#area/<id>/<feature>) or the proposals links (#proposed) into view once per navigation.
   const lastScrolledKeyRef = useRef<string | null>(null);
   const lastScrolledTargetRef = useRef<string | null>(null);
-  const focusOpenKeyRef = useRef<string | null>(null);
 
   // Re-sync route state synchronously when returning to Workshop via client navigation.
   const prevNavTickRef = useRef(navTick);
   useIsoLayoutEffect(() => {
-    if (!active) {
-      setProposeOpen(false);
-      return;
-    }
+    if (!active) return;
     if (navTick === prevNavTickRef.current) return;
     prevNavTickRef.current = navTick;
     if (typeof window === 'undefined') return;
@@ -162,10 +105,6 @@ export function App({ data, loadNotes = noNotes, accountSlot, active = true, nav
         if (el) {
           lastScrolledKeyRef.current = key;
           el.scrollIntoView?.({ behavior: 'auto', block: 'center' });
-          if (focusOpenKeyRef.current === key) {
-            focusOpenKeyRef.current = null;
-            el.querySelector<HTMLElement>('.ws-row-btn')?.focus({ preventScroll: true });
-          }
         }
       });
       return () => cancelAnimationFrame(id);
@@ -174,40 +113,14 @@ export function App({ data, loadNotes = noNotes, accountSlot, active = true, nav
     if (route.scrollTo) {
       const targetKey = route.scrollTo;
       if (lastScrolledTargetRef.current === targetKey) return;
-      const target = route.scrollTo;
       const id = requestAnimationFrame(() => {
         lastScrolledTargetRef.current = targetKey;
-        const behavior = scrollBehavior();
-        if (target === 'proposals') {
-          document.getElementById('ws-proposals')?.scrollIntoView?.({ behavior, block: 'start' });
-        }
+        document.getElementById('ws-proposals')?.scrollIntoView?.({ behavior: scrollBehavior(), block: 'start' });
       });
       return () => cancelAnimationFrame(id);
     }
     lastScrolledTargetRef.current = null;
-  }, [active, route.openKey, route.scrollTo, route.area, plan.featureProposals.length]);
-
-  // Keep account slot attributes and remembered width synchronized with site header.
-  useEffect(() => {
-    if (!active || !accountSlot) return;
-    if (workshop.me === undefined) {
-      accountSlot.removeAttribute('data-account');
-      accountSlot.setAttribute('aria-busy', 'true');
-    } else {
-      accountSlot.setAttribute('data-account', workshop.me ? 'in' : 'out');
-      accountSlot.removeAttribute('aria-busy');
-    }
-    if (!workshop.me) return;
-    const login = accountSlot.querySelector<HTMLElement>('.ws-login');
-    const out = accountSlot.querySelector<HTMLElement>('.ws-link');
-    if (!login || !out || login.scrollWidth <= 0 || out.offsetWidth <= 0) return;
-    const width = Math.min(200, Math.ceil(login.scrollWidth + 12 + out.offsetWidth));
-    try {
-      localStorage.setItem(ACCOUNT_WIDTH, String(width));
-    } catch {
-      // Storage is optional.
-    }
-  }, [active, accountSlot, workshop.me]);
+  }, [active, route.openKey, route.scrollTo, route.area]);
 
   const selectArea = (areaId: string | null) => {
     // Preserve status lens (All / Built / Planned) orthogonally across area transitions.
@@ -228,31 +141,8 @@ export function App({ data, loadNotes = noNotes, accountSlot, active = true, nav
     });
   };
 
-  const handleProposalSubmitted = (issueNumber: number) => {
-    const key = `issue-${issueNumber}`;
-    focusOpenKeyRef.current = key;
-    setProposeOpen(false);
-    setOpenRows((cur) => new Set(cur).add(key));
-    setFeatSearch('');
-    updateRoute({ area: null, lens: 'all', scrollTo: 'proposals', openKey: key }, true);
-  };
-
-  const repoUrl = repoAddress(workshop.live.state?.repo ?? 'amontlabs/ravine');
-
-  const account = (
-    <Account
-      me={workshop.me}
-      signIn={loginUrl(returnHash)}
-      onSignOut={() => void workshop.signOut()}
-    />
-  );
-
   return (
     <div className="ws">
-      {accountSlot ? createPortal(account, accountSlot) : accountSlot === false ? null : (
-        <div className="ws-inline-account">{account}</div>
-      )}
-
       {/* Single calm Workshop bar: title, concise status counts, walkthrough link, and + Propose */}
       <header className="ws-head">
         <div className="ws-head-left">
@@ -269,43 +159,17 @@ export function App({ data, loadNotes = noNotes, accountSlot, active = true, nav
             <span>Overview</span>
             <span className="ws-overview-dur">2:40</span>
           </a>
-          <button
-            type="button"
+          <a
             className="ws-btn-soft ws-propose-trigger"
-            aria-haspopup="dialog"
-            aria-expanded={proposeOpen}
-            onClick={() => setProposeOpen((open) => !open)}
+            href={PROPOSE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Propose a feature on GitHub"
           >
-            + Propose
-          </button>
+            + Propose<svg className="out" aria-hidden="true"><use href="#out" /></svg>
+          </a>
         </div>
       </header>
-
-      {/* Quiet inline status banners */}
-      {workshop.signinFailed ? (
-        <div className="ws-banner" role="status">
-          Sign-in did not complete. Try signing in again, or comment directly on GitHub.
-        </div>
-      ) : null}
-      {workshop.notice ? (
-        <div className="ws-banner" role="status">{workshop.notice}</div>
-      ) : null}
-      {workshop.offline && !workshop.liveOk ? (
-        <div className="ws-banner" role="status">
-          <span>Showing the built plan without live GitHub counts.</span>
-          <button type="button" className="ws-inline-link" onClick={workshop.retry}>Retry</button>
-        </div>
-      ) : null}
-
-      {/* Accessible single-form proposal dialog */}
-      {proposeOpen ? (
-        <ProposeSheet
-          onClose={() => setProposeOpen(false)}
-          onSubmitted={handleProposalSubmitted}
-          workshop={workshop}
-          returnHash={returnHash}
-        />
-      ) : null}
 
       <div className="ws-body">
         <ProductView
@@ -319,9 +183,7 @@ export function App({ data, loadNotes = noNotes, accountSlot, active = true, nav
           onLens={openLens}
           onSearch={setFeatSearch}
           onToggleRow={toggleRow}
-          onOpenPropose={() => setProposeOpen(true)}
-          workshop={workshop}
-          returnHash={returnHash}
+          notes={notes}
         />
       </div>
 
@@ -333,12 +195,10 @@ export function App({ data, loadNotes = noNotes, accountSlot, active = true, nav
           <span className="ws-video-sep" aria-hidden="true">·</span>
           <a href="/?watch=architecture">Technical overview (4:19)</a>
         </div>
-        <a className="ws-ext-link" href={`${repoUrl}/tree/main/plan`} target="_blank" rel="noopener noreferrer">
+        <a className="ws-ext-link" href={PLAN_URL} target="_blank" rel="noopener noreferrer">
           Full plan, properties &amp; decisions on GitHub<svg className="out" aria-hidden="true"><use href="#out" /></svg>
         </a>
       </div>
-
-      <span className="sr-only" aria-live="polite">{workshop.announce}</span>
     </div>
   );
 }
