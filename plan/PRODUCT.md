@@ -50,8 +50,8 @@ The first user is the owner, on a Mac (`who-it-is-for`). The MVP starts with a L
 the Mac, one settled engine API driving the Swift Mac app and the `ravine` command, boundary secret
 placeholders, the outside record, disk checkpoints and forks, model calls at the boundary, and
 receipts with copy and export (`mvp-scope`). Where computers run beyond the user's first machine:
-`where-it-runs` (with `where-computers-run` still to decide). The sentence for the home page:
-`one-sentence`. What Ravine cannot see from outside is still to decide: `what-ravine-cannot-see`.
+`where-computers-run`. The sentence for the home page: `one-sentence`. What Ravine cannot see from
+outside is still to decide: `what-ravine-cannot-see`.
 
 ## Why it is so
 
