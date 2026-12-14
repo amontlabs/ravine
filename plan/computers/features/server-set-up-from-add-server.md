@@ -16,3 +16,12 @@ An agent's part, 13 December 2026.
   are never edited; the app hands over that single line to paste.
 - **Secrets disclosure:** Linux servers store secrets in their own data folder where root on that
   server can read them; Add server states this plainly once the server is live.
+
+## Protocol model
+
+An agent's part, 14 December 2026. Cross-machine SSH preflight gating, SHA-256 verified staged
+transfer prior to `chmod +x` and atomic swap, refusal to overwrite a foreign `~/.local/bin/ravine`
+file, systemd user service startup, SSH transport drops, and post-setup server CA key signing are
+modeled in `research/2026-12-14-server-setup-and-upgrade-tla/` (`ServerSetupAndUpgrade.tla`:
+208 generated / 151 distinct states, graph depth 19, 20/20 actions covered, 3 planted faults caught,
+TLC exit 0).

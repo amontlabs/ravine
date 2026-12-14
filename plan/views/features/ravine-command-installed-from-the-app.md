@@ -11,3 +11,10 @@ An agent's part, 13 December 2026.
   Apple Silicon or `/usr/local/bin`) so no shell-profile edit is needed; falls back to
   `~/.local/bin/ravine` only when no existing `PATH` directory is user-writable.
 - Never runs with sudo and never overwrites an existing file or foreign symlink.
+
+## Protocol model
+
+An agent's part, 14 December 2026. None of the four triggers in `guides/protocol-models.md` applies:
+CLI link management (`engine/src/io/cli_link.zig`) is a single-process local `lstat`/`readlink`/
+`symlink` check and atomic link operation with no cross-process protocol, multi-step durable crash
+recovery, racing external actors, or non-trivial temporal liveness.

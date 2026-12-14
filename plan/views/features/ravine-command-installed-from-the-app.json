@@ -45,5 +45,6 @@
     "verdict": "take",
     "why": "Keeps CLI linking optional and out of onboarding while avoiding the default macOS ~/.local/bin PATH trap whenever a user-writable PATH directory like /opt/homebrew/bin exists."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-14"
 }

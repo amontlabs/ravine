@@ -21,3 +21,14 @@ An agent's part, 13 December 2026.
   `~/.local/bin/ravine`, `~/.config/systemd/user/ravine-engine.service`) with no sudo, the app runs
   uninstall directly over SSH from `Remove server` (`Uninstall and remove`) instead of making the
   user copy-paste a terminal command.
+
+## Protocol model
+
+An agent's part, 14 December 2026. In-place v1-to-v2 engine restart with surviving computer helpers
+in their systemd scopes (`KillMode=process`, `--systemd-scope`) and backward-compatible lease
+adoption, fail-closed refusal of newer breaking servers without downgrade, SSH drop recovery, and
+non-root uninstall preserving `~/.local/share/ravine` are modeled in
+`research/2026-12-14-server-setup-and-upgrade-tla/` (`ServerSetupAndUpgrade.tla`: 208 generated /
+151 distinct states, graph depth 19, 20/20 actions covered, 3 planted faults caught, TLC exit 0),
+alongside the SSH relay handshake and version rejection model in
+`research/2026-12-10-multi-host-and-recipes-tla/` (`MultiHostRelay.tla`).
