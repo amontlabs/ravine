@@ -261,7 +261,12 @@ test "resolveInVm reads guest resolve.log from ext4 when resolved.json is missin
         fn spawn(ctx: *anyopaque, launch: *const builder.BuildLaunch) builder.RunnerError!builder.BuildChild {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.saw_network_stage = std.mem.indexOf(u8, launch.script, "stage='network'") != null;
-            self.saw_batch_eval = std.mem.indexOf(u8, launch.script, "eval_nixpkgs_batch") != null;
+            self.saw_batch_eval = std.mem.indexOf(u8, launch.script, "eval_nixpkgs_batch") != null and
+                std.mem.indexOf(u8, launch.script, "nix_attrs = \"[\" + \" \".join(") != null and
+                std.mem.indexOf(u8, launch.script, "builtins.unsafeDiscardStringContext") != null and
+                std.mem.indexOf(u8, launch.script, "\"extra-platforms\", \"aarch64-linux x86_64-linux\"") != null and
+                std.mem.indexOf(u8, launch.script, "env.get(\"__json\")") != null and
+                std.mem.indexOf(u8, launch.script, "pattern.replace(\"{arch}\", t)") != null;
             const img = fixtures.readFile(launch.disk_path) catch return error.RunnerFailed;
             defer gpa.free(img);
             image.makeFile(img, 15, 29, 28, "resolve.log", "ravine-resolve: failed at stage nix-install (exit 35)\n") catch return error.RunnerFailed;

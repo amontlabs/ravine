@@ -60,6 +60,7 @@ test "a flake declares locked nixpkgs inputs with narHash, scopes allowUnfreePre
     try expectHolds(flake, "pkgs_a.fetchurl {");
     try expectHolds(flake, "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-unknown-linux-musl.tar.gz");
     try expectHolds(flake, "mkdir -p \"$out/libexec/codex\" \"$out/bin\"");
+    try expectHolds(flake, "if [ \"$count\" -eq 1 ]; then");
     try expectHolds(flake, "ln -s \"$target\" \"$out/bin/codex\"");
     try expectLacks(flake, "allowUnfree = true");
 }
@@ -166,6 +167,7 @@ test "the build script installs Nix, builds pure, puts ~/.local/bin before the p
     try expectHolds(script, "--pure-eval");
     try expectHolds(script, "--no-write-lock-file");
     try expectHolds(script, "export PATH=\"$HOME/.local/bin:/nix/var/nix/profiles/ravine/bin:$PATH\"");
+    try expectHolds(script, "/etc/profile.d/ravine.sh");
     try expectHolds(script, "built-" ++ lock.content_hash);
     try expectHolds(script, "systemctl poweroff || poweroff || true");
     try testing.expectError(error.FlakeEndsScript, nix.buildScriptAlloc(gpa, "RAVINE_FLAKE_END", nix.default_nix_version, &lock.content_hash));

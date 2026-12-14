@@ -882,6 +882,7 @@ pub fn writeResolveScript(
         \\    if not attrs:
         \\        return {}
         \\    ref = f"github:NixOS/nixpkgs/{rev}?narHash={nar_hash}"
+        \\    nix_attrs = "[" + " ".join(json.dumps(a) for a in attrs) + "]"
         \\    expr = (
         \\        'let pkgs = import (builtins.getFlake ' + json.dumps(ref) + ') '
         \\        '{ system = ' + json.dumps(nix_sys) + '; config.allowUnfree = true; }; '
@@ -892,15 +893,19 @@ pub fn writeResolveScript(
         \\        'let res = builtins.tryEval ( '
         \\        '  let meta = val.meta or {}; lic = meta.license or {}; '
         \\        '      isUnfree = (meta.unfree or false) || (if builtins.isList lic then builtins.any (x: !(x.free or true)) lic else if builtins.isAttrs lic then !(lic.free or true) else false); '
-        \\        '      drv = val.drvPath; out = val.outPath; '
+        \\        '      drv = builtins.unsafeDiscardStringContext val.drvPath; '
+        \\        '      out = builtins.unsafeDiscardStringContext val.outPath; '
         \\        '      ver = val.version or (builtins.parseDrvName (val.name or "")).version; '
         \\        '  in builtins.seq drv (builtins.seq out { found = true; version = ver; unfree = isUnfree; inherit drv out; }) '
         \\        '); in if res.success then res.value else { found = false; }; '
-        \\        'in builtins.listToAttrs (map (a: { name = a; value = evalOne a; }) ' + json.dumps(attrs) + ')'
+        \\        'in builtins.listToAttrs (map (a: { name = a; value = evalOne a; }) ' + nix_attrs + ')'
         \\    )
         \\    p = run([NIX, *NIX_FLAGS, "eval", "--impure", "--json", "--expr", expr], check=False)
         \\    if p.returncode != 0:
-        \\        return {a: {"found": False, "err": p.stderr.strip()[-400:]} for a in attrs}
+        \\        lines = [ln.strip() for ln in p.stderr.splitlines() if ln.strip() and not set(ln.strip()) <= {"^", "~"}]
+        \\        err = " | ".join(lines)[:400] or p.stderr.strip()[:400]
+        \\        print(f"ravine-resolve: nix eval failed ({nix_sys}): {err}", flush=True)
+        \\        return {a: {"found": False, "err": err} for a in attrs}
         \\    return json.loads(p.stdout)
         \\
         \\def is_cached(out_path):
@@ -908,7 +913,11 @@ pub fn writeResolveScript(
         \\    return p.returncode == 0
         \\
         \\def inspect_uncached(drv_path):
-        \\    p = run([NIX, *NIX_FLAGS, "build", "--dry-run", f"{drv_path}^*"], check=False)
+        \\    p = run([NIX, *NIX_FLAGS, "build", "--dry-run", "--option", "extra-platforms", "aarch64-linux x86_64-linux", f"{drv_path}^*"], check=False)
+        \\    if p.returncode != 0:
+        \\        lines = [ln.strip() for ln in p.stderr.splitlines() if ln.strip()]
+        \\        err = " | ".join(lines)[:300] or f"exit {p.returncode}"
+        \\        return False, [], f"dry-run failed for {drv_path}: {err}"
         \\    to_build = []
         \\    in_build = False
         \\    for line in (p.stderr + "\n" + p.stdout).splitlines():
@@ -933,15 +942,29 @@ pub fn writeResolveScript(
         \\        for _, body in shown.items():
         \\            outs = body.get("outputs", {})
         \\            env = body.get("env", {})
+        \\            sa = {}
+        \\            if isinstance(body.get("structuredAttrs"), dict):
+        \\                sa = body["structuredAttrs"]
+        \\            elif isinstance(env.get("__json"), str) and env["__json"]:
+        \\                try:
+        \\                    parsed_sa = json.loads(env["__json"])
+        \\                    if isinstance(parsed_sa, dict):
+        \\                        sa = parsed_sa
+        \\                except Exception:
+        \\                    pass
         \\            is_fod = any(isinstance(v, dict) and v.get("hash") for v in outs.values())
         \\            if is_fod:
         \\                urls = []
-        \\                if env.get("urls"):
-        \\                    urls.extend(env["urls"].split())
-        \\                elif env.get("url"):
-        \\                    urls.append(env["url"])
+        \\                raw_urls = sa.get("urls") if "urls" in sa else env.get("urls")
+        \\                if isinstance(raw_urls, list):
+        \\                    urls.extend(u for u in raw_urls if isinstance(u, str))
+        \\                elif isinstance(raw_urls, str) and raw_urls.strip():
+        \\                    urls.extend(raw_urls.split())
+        \\                raw_url = sa.get("url") if "url" in sa else env.get("url")
+        \\                if not urls and isinstance(raw_url, str) and raw_url.strip():
+        \\                    urls.append(raw_url.strip())
         \\                if not urls:
-        \\                    return False, [], f"uncached fetch derivation {drv} states no download URL"
+        \\                    return False, [], f"uncached fetch derivation {drv} states no download URL (env={sorted(env.keys())[:8]}, sa={sorted(sa.keys())[:8]})"
         \\                first_https = next((u for u in urls if u.startswith("https://")), None)
         \\                if not first_https:
         \\                    return False, [], f"uncached fetch derivation {drv} has no https URL"
@@ -994,8 +1017,12 @@ pub fn writeResolveScript(
         \\            continue
         \\        if any(o in low for o in bad_os):
         \\            continue
-        \\        if pattern and not fnmatch.fnmatchcase(name, pattern):
-        \\            continue
+        \\        if pattern:
+        \\            if "{arch}" in pattern:
+        \\                if not any(fnmatch.fnmatchcase(name, pattern.replace("{arch}", t)) for t in arch_tokens):
+        \\                    continue
+        \\            elif not fnmatch.fnmatchcase(name, pattern):
+        \\                continue
         \\        if "linux" not in low:
         \\            continue
         \\        if not any(t in low for t in arch_tokens):
@@ -1105,7 +1132,11 @@ pub fn writeResolveScript(
         \\        if failed:
         \\            pkg_out.append(failed)
         \\        elif not found_any:
-        \\            pkg_out.append({"name": pkg["name"], "status": "not_found", "detail": f"attribute {pkg['name']} not found in nixpkgs"})
+        \\            err = eval_cache.get((rev, "arm64"), {}).get(pkg["name"], {}).get("err") or eval_cache.get((rev, "x86_64"), {}).get(pkg["name"], {}).get("err") or ""
+        \\            if err:
+        \\                pkg_out.append({"name": pkg["name"], "status": "download_failed", "detail": f"nix eval failed: {err}"})
+        \\            else:
+        \\                pkg_out.append({"name": pkg["name"], "status": "not_found", "detail": f"attribute {pkg['name']} not found in nixpkgs"})
         \\        else:
         \\            pkg_out.append(entry)
         \\    elif origin == "github":

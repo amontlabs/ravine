@@ -313,11 +313,18 @@ pub fn validateResolved(recipe: *const Recipe, resolved: *const Resolved) bool {
                 if (ld.arm64 == null and ld.x86_64 == null) return false;
                 var prefix_buf: [catalog.repo_max + 32]u8 = undefined;
                 const want_prefix = std.fmt.bufPrint(&prefix_buf, "/{s}/releases/download/", .{gh.repo}) catch return false;
-                for ([_]?DirectArch{ ld.arm64, ld.x86_64 }) |maybe| {
+                for (std.enums.values(Arch)) |arch| {
+                    const maybe = switch (arch) {
+                        .arm64 => ld.arm64,
+                        .x86_64 => ld.x86_64,
+                    };
                     const da = maybe orelse continue;
                     const parsed = catalog.parseHttpsUrl(da.url) orelse return false;
                     if (!std.mem.eql(u8, parsed.host, "github.com")) return false;
                     if (!std.mem.startsWith(u8, parsed.path, want_prefix)) return false;
+                    if (gh.asset) |pat| {
+                        if (!catalog.assetMatch(pat, arch, catalog.binBasename(parsed.path))) return false;
+                    }
                     if (!validDirectArch(da, parsed.host)) return false;
                 }
             },
@@ -565,8 +572,10 @@ fn writeDirectPackage(w: *Writer, rp: *const toml.Package, lp: *const ResolvedPa
             } else {
                 try w.print("            {s} \"$src\" -C \"$out/libexec/{s}\"\n", .{ unpack, rp.name });
             }
-            // Locate the executable in the unpacked directory (at root or inside a single
-            // top-level folder), check it is a regular file (never a symlink), and link it.
+            // Locate the executable in the unpacked directory (at root, inside a single
+            // top-level folder, or — when bin was not explicitly overridden — as the sole
+            // regular file in the archive, e.g. `codex-aarch64-unknown-linux-musl`). Check it
+            // is a regular file (never a symlink) and link it under `$out/bin/<cmd>`.
             try w.print(
                 \\            root="$out/libexec/{[name]s}"
                 \\            target="$root/{[bin]s}"
@@ -578,6 +587,32 @@ fn writeDirectPackage(w: *Writer, rp: *const toml.Package, lp: *const ResolvedPa
                 \\                fi
                 \\              done
                 \\            fi
+                \\
+            , .{ .name = rp.name, .bin = bin_path });
+            const has_explicit_bin = switch (rp.origin) {
+                .nixpkgs => false,
+                .github => |g| g.bin != null,
+                .url => |u| u.bin != null,
+            };
+            if (!has_explicit_bin) {
+                try w.writeAll(
+                    \\            if [ ! -e "$target" ]; then
+                    \\              only=""
+                    \\              count=0
+                    \\              for f in "$root"/*; do
+                    \\                if [ -f "$f" ] && [ ! -L "$f" ]; then
+                    \\                  only="$f"
+                    \\                  count=$((count + 1))
+                    \\                fi
+                    \\              done
+                    \\              if [ "$count" -eq 1 ]; then
+                    \\                target="$only"
+                    \\              fi
+                    \\            fi
+                    \\
+                );
+            }
+            try w.print(
                 \\            [ -f "$target" ] && [ ! -L "$target" ] || {{ echo "missing executable {[bin]s} in {[name]s}" >&2; exit 1; }}
                 \\            chmod 0755 "$target"
                 \\            ln -s "$target" "$out/bin/{[cmd]s}"
@@ -1147,9 +1182,15 @@ pub fn writeBuildScript(w: *Writer, flake: []const u8, nix_version: []const u8, 
         \\cat > {[profile_script]s} <<'RAVINE_PROFILE_END'
         \\# Made by Ravine: what the computer's recipe added.
         \\# ~/.local/bin precedes the recipe profile so intentional local installs win (`computer-keeps-its-lock`).
-        \\export PATH="$HOME/.local/bin:{[profile]s}/bin:$PATH"
+        \\case ":$PATH:" in
+        \\  *":$HOME/.local/bin:{[profile]s}/bin:"*) ;;
+        \\  *) export PATH="$HOME/.local/bin:{[profile]s}/bin:$PATH" ;;
+        \\esac
         \\RAVINE_PROFILE_END
         \\chmod 0644 {[profile_script]s}
+        \\if [ -f /etc/profile.d/ravine.sh ] && ! grep -q '{[profile_script]s}' /etc/profile.d/ravine.sh; then
+        \\  printf '\n[ -r {[profile_script]s} ] && . {[profile_script]s}\n' >> /etc/profile.d/ravine.sh
+        \\fi
         \\
         \\stage='identity'
         \\# The seed is saved now, by its own unit, so that powering off does not write it again.

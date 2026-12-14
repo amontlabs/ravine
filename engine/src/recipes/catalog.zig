@@ -272,11 +272,20 @@ fn validRepoSegment(seg: []const u8) bool {
 }
 
 /// Whether `text` is a glob pattern for disambiguating a GitHub release asset filename.
+/// Allows `[A-Za-z0-9._-+*]` and the literal `{arch}` architecture placeholder.
 pub fn validAssetPattern(text: []const u8) bool {
     if (text.len == 0 or text.len > asset_filter_max) return false;
     if (std.mem.indexOf(u8, text, "..") != null) return false;
-    for (text) |b| {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '{') {
+            if (!std.mem.startsWith(u8, text[i..], "{arch}")) return false;
+            i += "{arch}".len;
+            continue;
+        }
+        const b = text[i];
         if (!(std.ascii.isAlphanumeric(b) or b == '.' or b == '_' or b == '-' or b == '+' or b == '*')) return false;
+        i += 1;
     }
     return true;
 }
@@ -415,6 +424,44 @@ pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     return pi == pattern.len;
 }
 
+/// Matches a GitHub release asset filename against `pattern` for `arch`. When `pattern`
+/// contains `{arch}`, it expands against the architecture's standard filename tokens
+/// (`aarch64`/`arm64` for arm64; `x86_64`/`amd64`/`x64` for x86_64).
+pub fn assetMatch(pattern: []const u8, arch: Arch, text: []const u8) bool {
+    if (std.mem.indexOf(u8, pattern, "{arch}") == null) return globMatch(pattern, text);
+    const tokens: []const []const u8 = switch (arch) {
+        .arm64 => &.{ "aarch64", "arm64" },
+        .x86_64 => &.{ "x86_64", "amd64", "x64" },
+    };
+    for (tokens) |tok| {
+        var buf: [asset_filter_max * 2]u8 = undefined;
+        var out_len: usize = 0;
+        var i: usize = 0;
+        var ok = true;
+        while (i < pattern.len) {
+            if (std.mem.startsWith(u8, pattern[i..], "{arch}")) {
+                if (out_len + tok.len > buf.len) {
+                    ok = false;
+                    break;
+                }
+                @memcpy(buf[out_len..][0..tok.len], tok);
+                out_len += tok.len;
+                i += "{arch}".len;
+            } else {
+                if (out_len >= buf.len) {
+                    ok = false;
+                    break;
+                }
+                buf[out_len] = pattern[i];
+                out_len += 1;
+                i += 1;
+            }
+        }
+        if (ok and globMatch(buf[0..out_len], text)) return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
@@ -528,4 +575,13 @@ test "github specs, direct https URLs, bin paths and globs are parsed strictly" 
     try testing.expect(globMatch("*-musl.tar.gz", "codex-aarch64-unknown-linux-musl.tar.gz"));
     try testing.expect(!globMatch("*-musl.tar.gz", "codex-aarch64-unknown-linux-gnu.tar.gz"));
     try testing.expect(globMatch("codex*", "codex"));
+
+    try testing.expect(validAssetPattern("codex-{arch}-unknown-linux-musl.tar.gz"));
+    try testing.expect(!validAssetPattern("codex-{os}-unknown-linux-musl.tar.gz"));
+    try testing.expect(!validAssetPattern("codex-{arch"));
+    try testing.expect(!validAssetPattern("codex-arch}"));
+    try testing.expect(assetMatch("codex-{arch}-unknown-linux-musl.tar.gz", .arm64, "codex-aarch64-unknown-linux-musl.tar.gz"));
+    try testing.expect(assetMatch("codex-{arch}-unknown-linux-musl.tar.gz", .x86_64, "codex-x86_64-unknown-linux-musl.tar.gz"));
+    try testing.expect(!assetMatch("codex-{arch}-unknown-linux-musl.tar.gz", .arm64, "codex-app-server-aarch64-unknown-linux-musl.tar.gz"));
+    try testing.expect(!assetMatch("codex-{arch}-unknown-linux-musl.tar.gz", .arm64, "codex-x86_64-unknown-linux-musl.tar.gz"));
 }
