@@ -3,5 +3,6 @@
   "answer": "Ravine is designed against a hostile agent and every boundary is tested as it is built; further hardening and an outside audit come once the product's shape is settled.",
   "replaces": [
     "security-is-not-the-focus"
-  ]
+  ],
+  "verdict": "take"
 }
