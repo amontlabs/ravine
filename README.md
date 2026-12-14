@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/80ca2159-e91f-4cd6-a1d2-61432219eb5d
 
 ## Why Ravine
 
-In Anthropic's [Claude Code study](https://claude.com/blog/auto-mode-default-in-claude-code), users approved **97%** of permission prompts, and human review caught **13.6%** of dangerous commands. Prompt instructions rely on self-policing; auto-mode classifiers guess what to allow and can be tricked; same-machine hooks, logs and keys live in the system the agent controls, where it can read, tamper with or bypass them.
+In Anthropic's [Claude Code study](https://claude.com/blog/auto-mode-default-in-claude-code) of 1,053 testers, human review caught only **13.6%** of planted dangerous commands. Prompt instructions rely on self-policing; auto-mode classifiers guess what to allow and can be tricked; same-machine hooks, logs and keys live in the system the agent controls, where it can read, tamper with or bypass them.
 
 | | Probabilistic (guesses) | Deterministic (rules and facts) |
 |---|---|---|

@@ -324,7 +324,7 @@ describe('live trilogy stage', () => {
     expect(document.querySelector('[data-stage-controls]')?.getAttribute('aria-hidden')).toBe('false');
     expect(playSpy).toHaveBeenCalledTimes(1);
 
-    controller.seek(9.0);
+    controller.seek(11.0);
     expect(sub.textContent).toBe('Prompt instructions rely on self-policing.');
     expect(sub.classList.contains('is-visible')).toBe(true);
 

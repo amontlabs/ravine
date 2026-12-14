@@ -23,7 +23,7 @@
           "before": 0.3,
           "after": 0.65,
           "lines": [
-            "In Anthropic's study, users approved 97% of permission prompts until approvals lost meaning and got turned off. Prompt instructions rely on self-policing. Auto-mode classifiers guess what to allow and can still be tricked. Same-machine hooks break when the agent controls the system.",
+            "In Anthropic's study, human review caught only 13.6% of dangerous commands, until permission prompts lost meaning and got turned off. Prompt instructions rely on self-policing. Auto-mode classifiers guess what to allow and can still be tricked. Same-machine hooks break when the agent controls the system.",
             "Agents need computers of their own, and a plain virtual machine isn't enough. Inside a plain VM, keys still live on disk, outbound calls leave unchecked and you only have the agent's word for what happened."
           ]
         },
@@ -87,7 +87,7 @@
           "before": 0.15,
           "after": 0.35,
           "lines": [
-            "Users approve 97% of agent permission prompts, then turn them off. Prompt instructions rely on self-policing, classifiers get tricked and same-machine hooks break.",
+            "In Anthropic's study, humans caught only 13.6% of dangerous agent commands, then turned permission prompts off. Prompt instructions rely on self-policing, classifiers get tricked and same-machine hooks break.",
             "Plain VMs still keep keys inside, leave outbound calls unchecked and give you only the agent's word."
           ]
         },
