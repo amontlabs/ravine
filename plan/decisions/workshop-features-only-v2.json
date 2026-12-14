@@ -4,5 +4,6 @@
   "replaces": [
     "workshop-features-only"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "workshop-static-direct-to-github"
 }
