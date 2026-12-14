@@ -4,7 +4,7 @@
 
 Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top.
 
-https://github.com/user-attachments/assets/80ca2159-e91f-4cd6-a1d2-61432219eb5d
+https://github.com/user-attachments/assets/956afdd9-d73b-4d36-b254-5399af09c780
 
 [Website](https://ravine.sh) · [Workshop](https://ravine.sh/workshop) · [Product overview (2:40)](https://ravine.sh/?watch=overview) · [Technical overview (4:19)](https://ravine.sh/?watch=architecture)
 
