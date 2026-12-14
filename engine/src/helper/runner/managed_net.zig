@@ -1110,6 +1110,15 @@ test "an allowed, read provider host is held to the model-host rules, and anothe
         .{ .host = "api.anthropic.com", .request = "POST /v1/messages/batches HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"requests\":[]}", .why = "model-call-not-read" },
         .{ .host = "api.anthropic.com", .request = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: 88\r\n\r\n" ++
             "{\"model\":\"m\",\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}],\"messages\":[]}", .why = "tool-the-provider-runs" },
+        // The same request compressed: the boundary reads it as it unpacks it, and refuses it the
+        // same. One in a coding the boundary does not unpack is not read, and not sent.
+        .{ .host = "api.anthropic.com", .request = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 92\r\n\r\n" ++
+            "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x13\xab\x56\xca\xcd\x4f\x49\xcd\x51\xb2\x52\xca\x55\xd2\x51\x2a\xc9\xcf\xcf\x29\x56\xb2\x8a\xae\x56\x2a\xa9\x2c\x48\x05\x0a\x96\xa7\x26\xc5\x17\xa7\x26\x16\x25\x67\xc4\x1b\x19\x18\x99\x1a\x18\x1b\x98\x02\x95\xe5\x25\xe6\xa2\x4a\x2a\xd5\xc6\xea\x28\xe5\xa6\x16\x17\x27\xa6\xa7\x82\xf4\xc7\xd6\x02\x00\x47\xd3\x99\x61\x58\x00\x00\x00", .why = "tool-the-provider-runs" },
+        .{ .host = "api.anthropic.com", .request = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Encoding: gzip, br\r\nContent-Length: 92\r\n\r\n" ++
+            "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x13\xab\x56\xca\xcd\x4f\x49\xcd\x51\xb2\x52\xca\x55\xd2\x51\x2a\xc9\xcf\xcf\x29\x56\xb2\x8a\xae\x56\x2a\xa9\x2c\x48\x05\x0a\x96\xa7\x26\xc5\x17\xa7\x26\x16\x25\x67\xc4\x1b\x19\x18\x99\x1a\x18\x1b\x98\x02\x95\xe5\x25\xe6\xa2\x4a\x2a\xd5\xc6\xea\x28\xe5\xa6\x16\x17\x27\xa6\xa7\x82\xf4\xc7\xd6\x02\x00\x47\xd3\x99\x61\x58\x00\x00\x00", .why = "model-call-not-read" },
+        // A picture by address, which Anthropic would fetch from a host the computer does not reach.
+        .{ .host = "api.anthropic.com", .request = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: 134\r\n\r\n" ++
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://unlisted.example/x.png\"}}]}]}", .why = "tool-the-provider-runs" },
         .{ .host = "api.openai.com", .request = "GET /v1/realtime HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
             "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", .why = "websocket-not-read-before-sending" },
         // A form's answer with the program's own token, on a host no decoder reads calls to, and

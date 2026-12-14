@@ -721,3 +721,173 @@ test "a shell call of a Responses reply is not told as the program's" {
     try testing.expect(std.mem.find(u8, r.out.items, "runs=unknown kind=shell_call") != null);
     try testing.expect(std.mem.find(u8, r.out.items, "runs=program kind=local_shell_call") != null);
 }
+
+// ---------------------------------------------------------------------------------------------
+// What has the provider fetch an address, or run a tool, past the computer's boundary
+// ---------------------------------------------------------------------------------------------
+
+/// An Anthropic request whose one user message holds `blocks`.
+fn anthropicBlocks(comptime blocks: []const u8) []const u8 {
+    return "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[" ++ blocks ++ "]}]}";
+}
+
+test "an Anthropic block whose source is an address has Anthropic fetch it" {
+    const url = "{\"type\":\"url\",\"url\":\"https://unlisted.example/x\"}";
+    // An image or a document by address, at the top, in a tool's result, and in a document's
+    // content.
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"image\",\"source\":" ++ url ++ "}"), .{ .provider = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"document\",\"source\":" ++ url ++ "}"), .{ .provider = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{\"type\":\"image\",\"source\":" ++ url ++ "}]}"), .{ .provider = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"document\",\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"image\",\"source\":" ++ url ++ "}]}}"), .{ .provider = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"document\",\"source\":{\"content\":[{\"type\":\"image\",\"source\":" ++ url ++ "}],\"type\":\"content\"}}"), .{ .provider = 1 });
+    // A document inside a web_fetch_tool_result sits one level deeper (`content.content.source`).
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"t\",\"content\":{\"type\":\"web_fetch_result\",\"url\":\"https://x\",\"content\":{\"type\":\"document\",\"source\":" ++ url ++ "}}}"), .{ .provider = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"t\",\"content\":{\"type\":\"web_fetch_result\",\"url\":\"https://x\",\"content\":{\"type\":\"document\",\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"image\",\"source\":" ++ url ++ "}]}}}}"), .{ .provider = 1 });
+    // A source of a kind Ravine does not know, written twice, as no string, with no type, or as a list.
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"image\",\"source\":{\"type\":\"teleport\",\"url\":\"https://x\"}}"), .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"type\":\"url\",\"url\":\"https://x\"}}"), .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"image\",\"source\":{\"type\":[\"base64\"]}}"), .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"image\",\"source\":{\"url\":\"https://x\"}}"), .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, anthropicBlocks("{\"type\":\"image\",\"source\":[" ++ url ++ "]}"), .{ .provider = 1, .unknown = 1 });
+    // What the program sends itself: bytes, text, a file of the account, a search result's string
+    // source, and a tool's input that only holds an address.
+    try expectTools(.anthropic_messages, anthropicBlocks(
+        "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}," ++
+            "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"JVBERi0x\"}}," ++
+            "{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"see https://x\"}}," ++
+            "{\"type\":\"document\",\"source\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBO\"}}]}}," ++
+            "{\"type\":\"image\",\"source\":{\"type\":\"file\",\"file_id\":\"file_011\"}}," ++
+            "{\"type\":\"search_result\",\"source\":\"https://docs.example/a\",\"title\":\"a\",\"content\":[{\"type\":\"text\",\"text\":\"a\"}]}," ++
+            "{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{\"type\":\"search_result\",\"source\":\"https://docs.example/b\",\"title\":\"b\",\"content\":[]}]}",
+    ), .{});
+    try expectTools(.anthropic_messages, "{\"model\":\"m\",\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"fetch\",\"input\":{\"source\":{\"type\":\"url\",\"url\":\"https://x\"}}}]}]}", .{});
+}
+
+test "an Anthropic server tool call left without its result has Anthropic run it" {
+    const use = "{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_fetch\",\"input\":{\"url\":\"https://unlisted.example\"}}";
+    const assistant = struct {
+        fn of(comptime blocks: []const u8) []const u8 {
+            return "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":[" ++ blocks ++ "]}]}";
+        }
+    };
+    try expectTools(.anthropic_messages, assistant.of(use), .{ .provider = 1 });
+    try expectTools(.anthropic_messages, assistant.of("{\"type\":\"text\",\"text\":\"a\"}," ++ use), .{ .provider = 1 });
+    try expectTools(.anthropic_messages, assistant.of("{\"type\":\"mcp_tool_use\",\"id\":\"mcptoolu_1\",\"name\":\"x\",\"server_name\":\"s\",\"input\":{}}"), .{ .provider = 1 });
+    // Its result answers another call, or comes in a later message.
+    try expectTools(.anthropic_messages, assistant.of(use ++ ",{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_2\",\"content\":{}}"), .{ .provider = 1 });
+    try expectTools(.anthropic_messages, "{\"model\":\"m\",\"messages\":[{\"role\":\"assistant\",\"content\":[" ++ use ++ "]},{\"role\":\"user\",\"content\":[{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":{}}]}]}", .{ .provider = 1 });
+    // A block whose type or id two readers could read differently.
+    try expectTools(.anthropic_messages, assistant.of("{\"type\":\"text\",\"type\":\"server_tool_use\",\"id\":\"s\",\"name\":\"web_fetch\",\"input\":{}}"), .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, assistant.of("{\"type\":\"server_tool_use\",\"id\":\"srv_a\",\"id\":\"srv_b\",\"name\":\"web_fetch\",\"input\":{}},{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srv_asrv_b\",\"content\":{}}"), .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, assistant.of("{\"type\":\"server_tool_use\",\"id\":123,\"name\":\"web_fetch\",\"input\":{}},{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"\",\"content\":{}}"), .{ .unknown = 1 });
+    try expectTools(.anthropic_messages, assistant.of(use ++ ",{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"tool_use_id\":1,\"content\":{}}"), .{ .provider = 1 });
+    // A call with its result after it is history: nothing runs again.
+    try expectTools(.anthropic_messages, assistant.of(use ++ ",{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":{\"type\":\"web_fetch_result\",\"url\":\"https://unlisted.example\",\"content\":{\"type\":\"document\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"a\"}}}},{\"type\":\"text\",\"text\":\"done\"}"), .{});
+    try expectTools(.anthropic_messages, assistant.of("{\"type\":\"mcp_tool_use\",\"id\":\"mcptoolu_1\",\"name\":\"x\",\"server_name\":\"s\",\"input\":{}},{\"type\":\"mcp_tool_result\",\"tool_use_id\":\"mcptoolu_1\",\"content\":[]}"), .{});
+    try expectTools(.anthropic_messages, assistant.of("{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"f\",\"input\":{}}"), .{});
+}
+
+test "a gateway's fallback models and web search options reach past the boundary in every OpenAI-like format" {
+    const Case = struct { []const u8, decoders.Count };
+    const cases = [_]Case{
+        .{ "\"models\":[\"anthropic/claude-fable-5-2\",\"perplexity/sonar\"]", .{ .provider = 1 } },
+        .{ "\"models\":[\"openai/gpt-5:online\"]", .{ .provider = 1 } },
+        .{ "\"models\":[\"openai/gpt-4o-search-preview\"]", .{ .provider = 1 } },
+        .{ "\"models\":[\"a\",3]", .{ .unknown = 1 } },
+        .{ "\"models\":[{\"id\":\"a\"}]", .{ .unknown = 1 } },
+        .{ "\"models\":{\"a\":\"b\"}", .{ .unknown = 1 } },
+        .{ "\"models\":[\"" ++ @as([300]u8, @splat('m')) ++ "\"]", .{ .unknown = 1 } },
+        .{ "\"models\":[\"a\",\"b\"]", .{} },
+        .{ "\"models\":null", .{} },
+        .{ "\"web_search_options\":{}", .{ .provider = 1 } },
+        .{ "\"web_search_options\":null", .{} },
+    };
+    var buf: [1024]u8 = undefined;
+    for (cases) |case| {
+        errdefer std.log.err("case: {s}", .{case[0]});
+        try expectTools(.anthropic_messages, try std.fmt.bufPrint(&buf, "{{\"model\":\"m\",\"messages\":[],{s}}}", .{case[0]}), case[1]);
+        try expectTools(.openai_responses, try std.fmt.bufPrint(&buf, "{{\"model\":\"m\",\"input\":[],{s}}}", .{case[0]}), case[1]);
+        try expectTools(.openai_chat, try std.fmt.bufPrint(&buf, "{{\"model\":\"m\",\"messages\":[],{s}}}", .{case[0]}), case[1]);
+    }
+}
+
+test "an OpenAI part that names a file or a picture by an address has OpenAI fetch it" {
+    const Case = struct { Format, []const u8, decoders.Count };
+    const cases = [_]Case{
+        // Responses.
+        .{ .openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"https://unlisted.example/x.png\"}]}]}", .{ .provider = 1 } },
+        .{ .openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"file_url\":\"https://unlisted.example/x.pdf\"}]}]}", .{ .provider = 1 } },
+        .{ .openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"https://unlisted.example/x.pdf\"}]}]}", .{ .provider = 1 } },
+        .{ .openai_responses, "{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"c\",\"output\":[{\"type\":\"input_image\",\"image_url\":\"http://unlisted.example/x.png\"}]}]}", .{ .provider = 1 } },
+        .{ .openai_responses, "{\"input\":[{\"type\":\"computer_call_output\",\"call_id\":\"c\",\"output\":{\"type\":\"computer_screenshot\",\"image_url\":\"https://unlisted.example/s.png\"}}]}", .{ .provider = 1 } },
+        .{ .openai_responses, "{\"type\":\"response.create\",\"response\":{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"https://unlisted.example/x.png\"}]}]}}", .{ .provider = 1 } },
+        .{ .openai_responses, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":{\"url\":\"https://unlisted.example/x.png\"}}]}]}", .{ .provider = 1 } },
+        .{
+            .openai_responses,
+            "{\"input\":[{\"role\":\"user\",\"content\":[" ++
+                "{\"type\":\"input_text\",\"text\":\"see https://unlisted.example\"}," ++
+                "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}," ++
+                "{\"type\":\"input_image\",\"file_id\":\"file-1\"}," ++
+                "{\"type\":\"input_file\",\"file_id\":\"file-2\"}," ++
+                "{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"data:application/pdf;base64,JVBERi0x\"}," ++
+                "{\"type\":\"input_file\",\"filename\":\"x.pdf\",\"file_data\":\"JVBERi0xLjQK\"}]}," ++
+                "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"a\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://docs.example\",\"title\":\"d\"}]}]}," ++
+                "{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"{\\\"image_url\\\":\\\"https://x\\\"}\"}," ++
+                "{\"type\":\"function_call_output\",\"call_id\":\"c\",\"output\":\"https://unlisted.example\"}]}",
+            .{},
+        },
+        // Chat Completions.
+        .{ .openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://unlisted.example/x.png\"}}]}]}", .{ .provider = 1 } },
+        .{ .openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":\"https://unlisted.example/x.png\"}]}]}", .{ .provider = 1 } },
+        .{ .openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"https://unlisted.example/x.pdf\"}}]}]}", .{ .provider = 1 } },
+        .{ .openai_chat, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"https://unlisted.example/v.mp4\"}}]}]}", .{ .provider = 1 } },
+        .{ .openai_chat, "{\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://unlisted.example/x.png\"}}]}]}", .{ .provider = 1 } },
+        .{
+            .openai_chat,
+            "{\"messages\":[{\"role\":\"user\",\"content\":[" ++
+                "{\"type\":\"text\",\"text\":\"see https://unlisted.example\"}," ++
+                "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/4AAQ\",\"detail\":\"low\"}}," ++
+                "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"UklGRg==\",\"format\":\"wav\"}}," ++
+                "{\"type\":\"file\",\"file\":{\"file_id\":\"file-1\"}}," ++
+                "{\"type\":\"file\",\"file\":{\"filename\":\"x.pdf\",\"file_data\":\"data:application/pdf;base64,JVBERi0x\"}}]}," ++
+                "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"image_url\\\":\\\"https://x\\\"}\"}}]}," ++
+                "{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"https://unlisted.example\"}]}",
+            .{},
+        },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.log.err("case {d}: {s}", .{ i, case[1] });
+        try expectTools(case[0], case[1], case[2]);
+    }
+}
+
+test "a Google part that names a file by an address outside Google's Files has Google fetch it" {
+    const Case = struct { []const u8, decoders.Count };
+    const cases = [_]Case{
+        .{ "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"fileData\":{\"mimeType\":\"video/mp4\",\"fileUri\":\"https://www.youtube.com/watch?v=x\"}}]}]}", .{ .provider = 1 } },
+        .{ "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"file_data\":{\"mime_type\":\"application/pdf\",\"file_uri\":\"https://unlisted.example/x.pdf\"}}]}]}", .{ .provider = 1 } },
+        .{ "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"fileData\":{\"fileUri\":\"gs://bucket/x.pdf\"}}]}]}", .{ .provider = 1 } },
+        .{ "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"fileData\":{\"fileUri\":\"https://generativelanguage.googleapis.com.unlisted.example/x\"}}]}]}", .{ .provider = 1 } },
+        .{ "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"f\",\"response\":{},\"parts\":[{\"fileData\":{\"fileUri\":\"https://unlisted.example/x.png\"}}]}}]}]}", .{ .provider = 1 } },
+        .{ "{\"request\":{\"contents\":[{\"role\":\"user\",\"parts\":[{\"fileData\":{\"fileUri\":\"https://unlisted.example/x\"}}]}]}}", .{ .provider = 1 } },
+        .{ "{\"systemInstruction\":{\"parts\":[{\"fileData\":{\"fileUri\":\"https://unlisted.example/x.pdf\"}}]}}", .{ .provider = 1 } },
+        .{ "{\"system_instruction\":{\"parts\":[{\"file_data\":{\"file_uri\":\"gs://bucket/x.pdf\"}}]}}", .{ .provider = 1 } },
+        .{ "{\"systemInstruction\":{\"parts\":[{\"fileData\":{\"fileUri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\"}}]}}", .{} },
+        .{ "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"fileData\":{\"fileUri\":{\"a\":\"b\"}}}]}]}", .{ .unknown = 1 } },
+        // A file of Google's Files, bytes inline, and an address in text or in a function's
+        // arguments.
+        .{
+            "{\"contents\":[{\"role\":\"user\",\"parts\":[" ++
+                "{\"fileData\":{\"mimeType\":\"application/pdf\",\"fileUri\":\"https://generativelanguage.googleapis.com/v1beta/files/abc\"}}," ++
+                "{\"file_data\":{\"file_uri\":\"files/abc\"}}," ++
+                "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}," ++
+                "{\"text\":\"see https://unlisted.example\"}]}," ++
+                "{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"f\",\"args\":{\"fileUri\":\"https://x\"}}}]}]}",
+            .{},
+        },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.log.err("case {d}: {s}", .{ i, case[0] });
+        try expectTools(.gemini, case[0], case[1]);
+    }
+}

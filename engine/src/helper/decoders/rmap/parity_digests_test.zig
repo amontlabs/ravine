@@ -425,7 +425,7 @@ pub const bodies = [_]u64{
     0xbb6279ae37972382,
     0x13d8e429ef5c772d,
     0x70cadd5dab1ac84a,
-    0x66644fc8cc64a2fb,
+    0xc335206252ce214d,
     0x8501235b86194cf8,
     0x4eeab5e10d584731,
     0xc2bb617c28d04b9d,
@@ -608,7 +608,7 @@ pub const bodies = [_]u64{
     0x2f73bd6456f8f62c,
     0x96996562228a1ffd,
     0x8d87de61a128395b,
-    0x2e04907ae656734b,
+    0x4e3ab33e6115aa01,
     0xedb124fa37bed401,
 };
 pub const mutated = [_]u64{
@@ -618,7 +618,7 @@ pub const mutated = [_]u64{
     0xbaa53aab8ff9bdff,
     0xc55d3fea90fa7693,
     0x4cadd3f82d63ca03,
-    0x4a5e760f48c3a505,
+    0x9c9ac65962611407,
     0x014971ab1c272735,
     0xc1bb75e86e419be6,
     0xf2fd44bb4b4569a3,

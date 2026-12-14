@@ -13,7 +13,7 @@ framing json, events, messages
 request {
   scratch 256
   twice model, stream, reasoning_effort, service_tier, messages, tools, max_tokens,
-    max_completion_tokens, web_search_options, plugins
+    max_completion_tokens, web_search_options, plugins, models
 
   doc counter messages
   doc text role 16
@@ -53,6 +53,33 @@ request {
   # Any value but `null` asks the provider to search the web for the model.
   on begin number bool web_search_options { declare provider "web_search_options" }
   on string web_search_options if last { declare provider "web_search_options" }
+
+  # A gateway's models to fall back on, each read as `model` is.
+  on string models {
+    whole {
+      if cut { declare unknown "models" }
+      else if text contains_ci "-search" or text ends_ci ":online" or text basename_starts_ci "sonar" {
+        declare provider "search_model"
+      }
+    }
+  }
+  on begin models if object or at(1) { declare unknown "models" }
+  on number bool models { declare unknown "models" }
+  on null models if at(1) { declare unknown "models" }
+
+  # A part that names a picture or a file by an address has the provider fetch it, from outside
+  # the hosts the computer reaches: `image_url` or any other `*_url`, as a string or as an
+  # object's `url`, and a file's `file_data` that is no bytes. Bytes inline (`data:`, or
+  # `file_data` in base64) and a file of the account (`file_id`) are sent with the request.
+  on string messages.content.annotations.url { }
+  on string messages.content.*, messages.content.*.*
+      if key ends "_url" or key == "url" "file_data" {
+    whole {
+      if not text starts_ci "data:" {
+        if not key == "file_data" or text contains_ci ":" { declare provider "url_source" }
+      }
+    }
+  }
 
   on begin messages if object and at(1) {
     add messages 1

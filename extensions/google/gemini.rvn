@@ -67,6 +67,22 @@ request {
   on begin number bool cachedContent, cached_content { declare unknown "cachedContent" }
   on string cachedContent, cached_content if last { declare unknown "cachedContent" }
 
+  # A part that names a file by an address outside Google's Files (a video's page, a bucket, any
+  # web address) has Google fetch it, from outside the hosts the computer reaches. A file of
+  # Google's Files and bytes inline (`inlineData`) are sent with the request.
+  on string (contents|systemInstruction|system_instruction).parts.(fileData|file_data).(fileUri|file_uri),
+      contents.parts.(functionResponse|function_response).parts.(fileData|file_data).(fileUri|file_uri) {
+    whole {
+      if not text starts "https://generativelanguage.googleapis.com/" "files/" {
+        declare provider "url_source"
+      }
+    }
+  }
+  on begin number bool (contents|systemInstruction|system_instruction).parts.(fileData|file_data).(fileUri|file_uri),
+      contents.parts.(functionResponse|function_response).parts.(fileData|file_data).(fileUri|file_uri) {
+    declare unknown "fileUri"
+  }
+
   on begin contents if object and at(1) { add contents 1 }
   on begin contents.parts if object and at(2) { reset has_result, id, name, bytes }
   on begin contents.parts.functionResponse { set has_result }

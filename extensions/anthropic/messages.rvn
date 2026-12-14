@@ -10,13 +10,25 @@ framing json, events, messages
 request {
   scratch 256
   twice model, stream, max_tokens, thinking, output_config, effort, speed, service_tier,
-    messages, tools, budget_tokens, mcp_servers, plugins
+    messages, tools, budget_tokens, mcp_servers, plugins, models, web_search_options
 
   doc counter messages
   # The content block being read: its type, the call it answers, and its size.
   doc text kind 32
   doc text id 128
   doc counter bytes
+  # The block's type and id, read so that two readers agree on them. Of the last call of a tool
+  # Anthropic runs: its id, whether it is still open, and whether the block being read is its
+  # result, named once.
+  doc slot block.kind 40
+  doc slot block.id 128
+  doc text use.id 128
+  doc flag use.open
+  doc flag use.answered
+  doc flag use.named
+  # The source of a block, and of a block in a document's content.
+  doc slot source.kind 32
+  doc slot inner.kind 32
   # The tool, the MCP server or the plugin being read.
   doc slot tool.kind 64
   doc text tool.name 128
@@ -32,6 +44,27 @@ request {
   classify plugin of tool.kind {
     == "web" -> provider
     else -> unknown
+  }
+
+  # A call of a tool Anthropic runs, sent back with no result right after it, is one Anthropic
+  # runs when the turn goes on.
+  proc unanswered {
+    if use.open { declare provider "server_tool_use" }
+    unset use.open
+  }
+  proc server_call {
+    if use.answered and block.kind ends "_tool_result" { unset use.open }
+    do unanswered
+    if block.kind == "server_tool_use" "mcp_tool_use" {
+      if block.id one and not block.id == "" {
+        set use.open
+        set use.id = block.id
+      } else {
+        declare unknown "content"
+      }
+    } else if block.kind unclear or block.kind cut {
+      declare unknown "content"
+    }
   }
 
   # A tool is an object of `tools`, read to its end. Anything else there is no tool a reader
@@ -64,11 +97,62 @@ request {
   on string plugins.id { take tool.kind  add tool.name piece }
   on begin number bool null plugins.id { take tool.kind }
 
+  # A gateway's models to fall back on, each read as `model` is.
+  on string models {
+    whole {
+      if cut { declare unknown "models" }
+      else if text contains_ci "-search" or text ends_ci ":online" or text basename_starts_ci "sonar" {
+        declare provider "search_model"
+      }
+    }
+  }
+  on begin models if object or at(1) { declare unknown "models" }
+  on number bool models { declare unknown "models" }
+  on null models if at(1) { declare unknown "models" }
+
+  # Any value but `null` asks a gateway to search the web for the model.
+  on begin number bool web_search_options { declare provider "web_search_options" }
+  on string web_search_options if last { declare provider "web_search_options" }
+
+  # A block's source: bytes, text, blocks or a file of the account are sent with the request;
+  # an address is one Anthropic fetches, from outside the hosts the computer reaches.
+  on begin messages.content.source, messages.content.content.source, messages.content.content.content.source {
+    if object { reset source.kind } else { declare unknown "source" }
+  }
+  on end messages.content.source, messages.content.content.source, messages.content.content.content.source if object {
+    if not source.kind == "base64" "text" "content" "file" {
+      if source.kind == "url" { declare provider "url_source" } else { declare unknown "source" }
+    }
+  }
+  on string begin number bool null messages.content.source.type, messages.content.content.source.type,
+      messages.content.content.content.source.type {
+    take source.kind
+  }
+  on begin messages.content.source.content.source, messages.content.content.source.content.source,
+      messages.content.content.content.source.content.source {
+    if object { reset inner.kind } else { declare unknown "source" }
+  }
+  on end messages.content.source.content.source, messages.content.content.source.content.source,
+      messages.content.content.content.source.content.source if object {
+    if not inner.kind == "base64" "text" "file" {
+      if inner.kind == "url" { declare provider "url_source" } else { declare unknown "source" }
+    }
+  }
+  on string begin number bool null messages.content.source.content.source.type,
+      messages.content.content.source.content.source.type,
+      messages.content.content.content.source.content.source.type {
+    take inner.kind
+  }
+
   on begin messages if object and at(1) { add messages 1 }
-  on begin messages.content if object and at(2) { reset kind, id, bytes }
+  on end messages if object and at(1) { do unanswered }
+  on begin messages.content if object and at(2) {
+    reset kind, id, bytes, block.kind, block.id, use.answered, use.named
+  }
   on begin messages.content.content { capture }
   on end messages.content if object and at(2) {
     if kind == "tool_result" { account tool_result id=id bytes=bytes cut=id.cut }
+    do server_call
   }
 
   on string model {
@@ -85,8 +169,17 @@ request {
   on string output_config.effort { whole { fact effort text } }
   on string speed, service_tier { whole { fact speed text } }
   on string metadata.user_id { whole { account client_tag text } }
-  on string messages.content.type { add kind piece }
-  on string messages.content.tool_use_id { add id piece }
+  on string messages.content.type { take block.kind  add kind piece }
+  on begin number bool null messages.content.type { take block.kind }
+  on string begin number bool null messages.content.id { take block.id }
+  on string messages.content.tool_use_id {
+    add id piece
+    whole {
+      if use.named { unset use.answered } else if use.id == text { set use.answered }
+      set use.named
+    }
+  }
+  on begin number bool null messages.content.tool_use_id { unset use.answered  set use.named }
   on string messages.content.content { add bytes len }
   on number max_tokens { fact max_output count }
   on number thinking.budget_tokens { fact thinking_budget count }
@@ -94,6 +187,7 @@ request {
 
   on raw { add bytes len }
   on document end {
+    do unanswered
     account messages messages
     fact tools declared
   }
