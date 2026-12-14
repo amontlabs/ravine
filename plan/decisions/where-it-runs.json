@@ -1,5 +1,6 @@
 {
   "asks": "Where do computers run?",
   "answer": "Ravine is not limited to devices the user owns. Computers run on the user's own machine first, then on a shared server or in a cloud, and Ravine will probably offer a cloud of its own.",
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "where-computers-run"
 }
