@@ -1,0 +1,7 @@
+{
+  "asks": "What does the public Workshop show, and where do visitors propose, discuss and vote on features?",
+  "answer": "The Workshop is a single static page at ravine.sh/workshop, built from plan/ when the site is built, for understanding Ravine's features and where development stands—without a Technical view, a decision browser, or a Checked in code property ledger. It presents the interactive particle sculpture of the seven capability areas (Computers, Outside record, Rules & secrets, Rewind & forks, Extensions, App & CLI, and Engine & checks) linked to the searchable Capabilities list. Features show as Built, Building, or Planned without release target badges such as v0.1. Formal properties, verification test files, architecture decisions, and the full plan live in plan/ on GitHub. The page has no GitHub sign-in, no session cookie, no server API and no GitHub App. Feature proposals, their discussion and their votes happen on GitHub issues labelled workshop:suggestion: the page links to a new issue with that label and to the list of open ones. Decisions are taken through the plan tool, not in the browser.",
+  "replaces": [
+    "workshop-features-only-v2"
+  ]
+}
