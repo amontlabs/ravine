@@ -1,0 +1,12 @@
+{
+  "name": "Pages for an outside audit",
+  "what": "Before an outside audit, Ravine keeps three pages made from the plan and the source. One gives each property with its check and what the check does not look at. One lists every part that has to be right for a property to hold, such as the helper, libkrun and the kernel Ravine builds, with what a defect in it would break. One places Ravine's properties and its known gaps against MITRE ATLAS and the OWASP Top 10 for LLM Applications.",
+  "needs": [
+    "readers-of-computer-bytes-listed",
+    "promises-with-passing-checks"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "`when-security-hardening-comes` plans an outside audit, and an auditor's first days otherwise go to rebuilding these three pages from the code."
+  }
+}

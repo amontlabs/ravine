@@ -1,0 +1,11 @@
+{
+  "name": "Every reader of a computer's bytes, listed",
+  "what": "One file lists every place where code outside a computer reads bytes the computer chose: its disk, the report ring, the console, each protocol the boundary reads, the host service channel, SSH, and a fetch of its commits. For each it names the first code that reads them, the process and account that code runs in, what a bug there would reach, and the fuzz test of that reader. A check compares the list with the source, so a reader that is not listed fails the build.",
+  "needs": [
+    "fuzz-untrusted-parsers"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "`fuzz-untrusted-parsers` says every parser of bytes a computer controls is fuzzed, and without a checked list nothing shows that a new one was left out."
+  }
+}

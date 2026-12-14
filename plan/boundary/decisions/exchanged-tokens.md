@@ -79,3 +79,16 @@ token refresher to the first HTTP request's cancelable context (`oauth/grant.go`
 completion and breaks the first post-expiry refresh), match stubbed endpoints by exact scheme, host,
 port, method and path (normalized ASCII lowercase), and keep Ravine's response scrubbing active on
 every host receiving minted tokens.
+
+## A rotated refresh token kept across a restart (14 December 2026)
+
+An agent's part, 14 December 2026, read in `AlexanderMattTurner/agent-glovebox` (commit `da77411`);
+not measured here. The answer is unchanged.
+
+"Measured" above shows Microsoft spending the old refresh token at each refresh. Ravine then holds
+the only live one, so it has to survive a restart: if the helper stops after a refresh and starts
+again from the token you first entered, that token is spent (HTTP 400) and you sign in again. The
+rotated token is written to the Mac's store before the answer goes back to the computer, under a
+key made from a digest of the login you entered. A restart finds it under the same digest. When
+you enter a new login, its digest differs, so the new login is used and the old rotated token is
+dropped.

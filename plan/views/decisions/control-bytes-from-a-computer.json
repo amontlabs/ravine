@@ -1,0 +1,4 @@
+{
+  "asks": "What does Ravine do with terminal control bytes in text a computer chose?",
+  "answer": "Wherever the `ravine` command or the app prints text a computer chose, such as a report, a file name, a process's command line or the output of a command Ravine ran inside, every control byte is shown escaped (`\\x1b`), so the text reads as it was written and changes nothing in your terminal. A terminal session you open into a computer is the exception: full-screen programs need those bytes, and they pass. In that session your own terminal app decides what they may do, and Ravine says so where it offers the session."
+}

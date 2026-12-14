@@ -1,0 +1,7 @@
+{
+  "asks": "What is checked about a host before Ravine ships it in a host group, a preset or an extension?",
+  "answer": "Three questions, asked as an agent that controls the computer. Can it make the host fetch an address it chooses? Can it read back, from somewhere else, what it sent to the host? Can it make the host run code it submits? The answers are kept in a file beside the lists, and a check refuses a shipped host that has none. Ravine shows them where you allow a group or enable a preset. A host that fetches any address is left out of a group that works without it.",
+  "needs": [
+    "network-modes-v4"
+  ]
+}

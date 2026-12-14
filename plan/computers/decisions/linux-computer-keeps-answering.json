@@ -1,0 +1,4 @@
+{
+  "asks": "What keeps a Linux computer answering when a program inside uses all its memory, or starts processes without end?",
+  "answer": "Two settings Ravine makes in every Linux computer at boot. The kernel keeps in memory every page used in the last second and, once it cannot, ends the largest process, so a full computer loses one process and is not left frozen. The processes started over SSH and by agent programs share one limit on their number, which leaves a reserve for the system's own processes, `sshd` and Ravine's probe. Both are defaults against accidents: an agent with `sudo` can change them, and Ravine's stop, pause and restore work from outside whatever the computer does."
+}

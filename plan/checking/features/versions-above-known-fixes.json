@@ -1,0 +1,8 @@
+{
+  "name": "Pinned versions above known fixes",
+  "what": "One file lists, for each program Ravine pins around a computer (the Linux kernel it builds, libkrun, gvproxy) and for the kernel of a Linux server, the vulnerabilities that matter to a computer's edge and the first version that fixes each. A check refuses a build that pins a version below one of them. On a server whose kernel is below one, and on a Mac whose macOS is, Ravine warns and names the fix.",
+  "suggest": {
+    "verdict": "take",
+    "why": "A computer's edge is only as good as the oldest of these programs, and nothing today says that a pin, or a server's kernel, has fallen behind a published fix."
+  }
+}

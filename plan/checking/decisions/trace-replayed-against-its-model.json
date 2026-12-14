@@ -1,0 +1,7 @@
+{
+  "asks": "Is the engine's code ever checked against the TLA+ model written before it?",
+  "answer": "Once, when the code of a modelled protocol is first built. The events of its real acceptance run are written out as a trace, and TLC replays that trace against the dated model: every step of the code has to be a step the model allows. A copy of the trace changed to break the protocol has to be refused. The trace, the changed copy and the result go in a new dated folder under `research/`. Nothing is added to CI, and no model is kept in step with later code, as `protocol-model-before-code-v2` says.",
+  "needs": [
+    "protocol-model-before-code-v2"
+  ]
+}

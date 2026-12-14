@@ -1,0 +1,11 @@
+{
+  "name": "Helpers confined on a Linux server",
+  "what": "On a Linux server, each computer's helper runs under a Unix account of its own that owns nothing else. It sees only its computer's files and `/dev/kvm`, through a mount tree of its own and Landlock rules, and it cannot create user namespaces. A helper that a computer has taken over reaches no other computer's disk, record or secrets, and none of the server's own files.",
+  "needs": [
+    "linux-server-host"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "The helper is the first program outside a computer that reads what the computer sends, and on a server it runs beside every other computer's helper; `when-security-hardening-comes` places this once the product's shape is settled."
+  }
+}

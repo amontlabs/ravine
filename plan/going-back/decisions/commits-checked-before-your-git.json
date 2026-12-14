@@ -1,0 +1,7 @@
+{
+  "asks": "What reads the commits fetched from a computer before Git on your Mac uses them?",
+  "answer": "Ravine fetches them into a scratch repository first, in a process of its own. That process reads no Git configuration of yours or of the Mac, and runs with every hook, helper, filter, pager and transport that Git could start switched off. Git checks every object strictly there, and Ravine checks each branch name. Then the objects enter your repository, and its branches move in one transaction: all of them, or none. A fetch that fails a check changes nothing in your repository and says which check failed.",
+  "needs": [
+    "what-a-fork-is-given"
+  ]
+}

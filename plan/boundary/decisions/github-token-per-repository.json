@@ -1,0 +1,7 @@
+{
+  "asks": "What credential does a computer get for its GitHub repository?",
+  "answer": "A token Ravine makes for that one repository, through a GitHub App you install on your account or organization. The App's key stays on your Mac. The boundary holds each token, which GitHub ends after one hour, and the computer holds a placeholder for it. The App asks for no permission on workflow files or repository settings. You name the repository when you give a computer this access, and Ravine keeps that outside the computer, so a remote changed inside gets no token for another repository. Ravine revokes a token when it makes the next one and when the computer stops. A personal access token you paste stays possible, as any other secret.",
+  "needs": [
+    "secret-placeholder-v2"
+  ]
+}

@@ -19,3 +19,9 @@ The options:
 
 Recommended: build it. Ravine treats the agent as hostile, so its promises have to be tried by an
 agent that is.
+
+## An attacker that was not scripted (14 December 2026)
+
+An agent's part, 14 December 2026. Every test here is an attack written in advance.
+`breakout-attempts-by-a-model` adds a model that has read Ravine's source and chooses its own
+attacks in a real computer; a breach it finds becomes a test of this feature.

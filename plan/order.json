@@ -479,6 +479,7 @@
         "going-back-on-a-shared-main",
         "fork-identity",
         "what-a-fork-is-given",
+        "commits-checked-before-your-git",
         "forks-of-running-linux",
         "fork-per-system",
         "publishing-measurements",
@@ -535,6 +536,7 @@
         "ssh-keys",
         "exchanged-tokens",
         "cloud-credentials",
+        "github-token-per-repository",
         "signing-keys-re-signed",
         "blockchain-keys",
         "apple-keys-in-a-computer",
@@ -586,6 +588,7 @@
         "checkpoint-trigger-rules",
         "alert-only-on-a-change",
         "low-memory",
+        "linux-computer-keeps-answering",
         "low-disk",
         "new-host-alert-is-a-rule",
         "hosts-already-seen",
@@ -599,6 +602,7 @@
         "made-undoable",
         "rule-states-its-worst-case",
         "no-read-freely-preset",
+        "shipped-hosts-checked",
         "opinion-is-a-value",
         "who-fixes-the-values",
         "classifier-mechanics",
@@ -620,6 +624,7 @@
         "computer-reads-its-record",
         "following-the-work",
         "terminal-from-a-run",
+        "control-bytes-from-a-computer",
         "agent-summary-checked",
         "what-a-receipt-holds",
         "author-from-traffic",
@@ -720,7 +725,11 @@
         "agent-programs-conversation-in-a-fork",
         "agent-programs-leaving-ravine",
         "hostile-tests-on-the-real-thing",
+        "breakout-attempts-by-a-model",
         "parsers-fuzzed-and-compared",
+        "readers-of-computer-bytes-listed",
+        "versions-above-known-fixes",
+        "trace-replayed-against-its-model",
         "limits-on-a-secret",
         "custom-secret-places-and-tombstones",
         "files-between-computers",
@@ -786,6 +795,7 @@
       "line": "Ideas that are not for now.",
       "entries": [
         "linux-server-host",
+        "helper-confined-on-a-linux-server",
         "main-on-several-devices",
         "moving-main",
         "teams",
@@ -842,7 +852,8 @@
         "accounts-per-computer",
         "t3-code-integration",
         "agent-programs-updated-everywhere",
-        "spend-split-and-forecast"
+        "spend-split-and-forecast",
+        "pages-for-an-outside-audit"
       ]
     }
   ]
