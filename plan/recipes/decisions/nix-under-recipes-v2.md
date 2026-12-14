@@ -60,6 +60,16 @@ Verified live on an Apple Silicon Mac (Ubuntu 26.04 `arm64` base, Nix `2.31.3`, 
   `=`) succeeded under `nix build --pure-eval --no-write-lock-file`. Final `/nix` inside the booted
   computer measured `5.0G` (under the 6 GiB tripwire), and `nix show-config` confirmed
   `sandbox = true` even with `build-users-group =` empty.
-- **Unverified / pending:** live `--host devbox` (`x86_64` KVM) resolve and build, explicit
-  branch-membership check against an older commit on `devbox`, and `/nix/store` size when two
-  distinct nixpkgs commits coexist in one built disk.
+- **Branch-membership check & two-commit `/nix/store` overhead:** verified live inside the
+  isolated resolve and build VMs using `compare/nixpkgs-unstable...<rev>?per_page=1` (`status` in
+  `behind`/`identical` and `ahead_by == 0`, checked before fetching or evaluating any explicit
+  commit):
+  - Off-branch commit (`nixos-24.11` tip `50ab793786d9`) refused fail-closed in 41s without
+    fetching or evaluating its tarball (`not on branch nixpkgs-unstable`).
+  - Real 1-month-older `nixpkgs-unstable` commit (`22b55d6f8398`, 19,552 commits behind HEAD)
+    accepted and locked beside HEAD (`nixpkgs: [a, b]`).
+  - Apples-to-apples build (`nodejs_26` + `lychee`): 1-commit resolve 50s / build 38s / `/nix`
+    **963 MiB** vs 2-commit (1 month apart) resolve 78s (+28s) / build 62s (+24s) / `/nix`
+    **1,520 MiB** (**+557 MiB** overhead; both binaries ran cleanly side by side).
+- **Unverified / pending:** live `--host devbox` (`x86_64` Linux KVM) build, boot, and update
+  (no `devbox` access from this Mac).
