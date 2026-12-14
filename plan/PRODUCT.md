@@ -46,7 +46,7 @@ agents.
 
 ## For
 
-The first user is polarzero, on a Mac (`who-it-is-for`). The MVP starts with a Linux computer on
+The first user is the owner, on a Mac (`who-it-is-for`). The MVP starts with a Linux computer on
 the Mac, one settled engine API driving the Swift Mac app and the `ravine` command, boundary secret
 placeholders, the outside record, disk checkpoints and forks, model calls at the boundary, and
 receipts with copy and export (`mvp-scope`). Where computers run beyond the user's first machine:
@@ -73,7 +73,7 @@ receipts with copy and export (`mvp-scope`). Where computers run beyond the user
 - **Every addition answers the same questions** (`questions-for-an-addition`): what kind each of
   its actions is (`kind-before-design`), what triggers it, and what its bad paths are
   (`bad-paths-principle`, still to decide).
-- **How much security work comes now:** `security-is-not-the-focus`.
+- **Boundary testing and outside audit:** `when-security-hardening-comes`.
 
 What Ravine is not: `what-ravine-is-not`. What it does not build is still to decide:
 `what-ravine-does-not-build`.
