@@ -43,6 +43,23 @@ fresh agents):
 - Hydra caches `omp`, `codex` and `lychee` for both `aarch64-linux` and `x86_64-linux`, and does
   not cache unfree packages (`claude-code`, `antigravity-cli`).
 - Branch membership check addresses the GitHub fork-commit supply-chain note in `recipe-audit.md`.
-- Unverified until live Mac build-VM measurement: exact Nix 2.31.3 `nix build --dry-run` +
-  `nix derivation show` filtering for uncached derivations, branch-membership verification inside
-  the resolve VM, and `/nix/store` overhead when two commits coexist in one recipe.
+
+Verified live on an Apple Silicon Mac (Ubuntu 26.04 `arm64` base, Nix `2.31.3`, 14 December 2026):
+- **Resolve (`ravine recipe add ravine-dev`):** 82s cold inside an isolated resolve VM across 7
+  packages (`antigravity-cli 1.5.29`, `claude-code 2.1.337`, `codex 0.177.4`, `lychee 0.24.2`,
+  `nodejs_26 26.14.0`, `omp 19.5.0`, `zig_0_17 0.17.1`) for both `arm64` and `x86_64`, locking
+  `nixpkgs-unstable` commit `5845f98838c97f955775009bea141c8e442b692c`
+  (`sha256-9VCZAHS3oQT7vzDKhjNkBHUmtvBx/83xRaDsR0+qYyc=`) across 8 build hosts.
+- **Stated downloads inspection:** `pkgs.fetchurl` in `nixpkgs-unstable` uses
+  `__structuredAttrs = true` (`urls` lives in `env.__json` / `structuredAttrs`), and cross-arch
+  dry-run from `aarch64-linux` requires `--option extra-platforms "aarch64-linux x86_64-linux"`.
+  Both `antigravity-cli` and `claude-code` resolved cleanly for `arm64` and `x86_64`; `lychee`,
+  `nodejs_26`, `omp`, and `zig_0_17` substituted directly from `cache.nixos.org`.
+- **Build (`ravine recipe build ravine-dev`):** 87s cold (91s on clean rebuild), 0s warm cache hit,
+  `lock.json` byte-for-byte unchanged. `github:NixOS/nixpkgs/<rev>?narHash=...` (including `/`, `+`,
+  `=`) succeeded under `nix build --pure-eval --no-write-lock-file`. Final `/nix` inside the booted
+  computer measured `5.0G` (under the 6 GiB tripwire), and `nix show-config` confirmed
+  `sandbox = true` even with `build-users-group =` empty.
+- **Unverified / pending:** live `--host devbox` (`x86_64` KVM) resolve and build, explicit
+  branch-membership check against an older commit on `devbox`, and `/nix/store` size when two
+  distinct nixpkgs commits coexist in one built disk.

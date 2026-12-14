@@ -41,3 +41,20 @@ Verified live on 12 December 2026 (fresh Neon and Fable adversarial reviews):
   as `engine/src/recipes/nix.zig:93` assumed).
 - polarzero, 13 December 2026: agreed to unified `[packages]` with nixpkgs unfree + `github:` /
   `https://` escape hatches and no `[tools]` section.
+
+Verified live on an Apple Silicon Mac (Ubuntu 26.04 `arm64`, 14 December 2026):
+- All 7 commands from `ravine-dev` ran cleanly from `/nix/var/nix/profiles/ravine/bin`: `zig`
+  (`0.17.1`), `node` (`v26.14.0`), `lychee` (`0.24.2`), `omp` (`omp/19.5.0`), `claude`
+  (`2.1.337 (Claude Code)`, wrapper sets `DISABLE_AUTOUPDATER='1'`), `agy` (`1.5.29`), and `codex`
+  (`codex-cli 0.177.4`).
+- `openai/codex` publishes 6 Linux musl archives per architecture (`codex-*`, `codex-app-server-*`,
+  `codex-exec-server-*`, etc.). A bare `*` glob (`codex-*-unknown-linux-musl.tar.gz`) triggered
+  live `AmbiguousAsset` refusal naming all 6 matches; `asset = "codex-{arch}-unknown-linux-musl.tar.gz"`
+  matched uniquely for both `arm64` and `x86_64`, and the sole-file archive fallback linked
+  `codex-aarch64-unknown-linux-musl` to `$out/bin/codex`.
+- Fail-closed checks verified live: flipping 1 byte of `codex`'s `sha256` made `ravine recipe add --lock`
+  refuse (`lock_mismatch`); omitting the redirect target `release-assets.githubusercontent.com` from
+  a direct URL lock's hosts caused the build to fail at fetch with no disk kept; and a mismatched
+  `sha256` on a valid canonical lock caused the build to fail at `fetchurl` with no disk kept and
+  `lock.json` byte-for-byte unchanged.
+- **Unverified / pending:** live `x86_64` build and execution on `--host devbox`.

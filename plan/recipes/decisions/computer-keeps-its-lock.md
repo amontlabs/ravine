@@ -34,3 +34,14 @@ already what B would switch.
 polarzero, 13 December 2026: agreed to keep background auto-updaters off and let users or agents
 update intentionally inside a computer when needed. Also noted a future app UX idea: showing a
 computer's packages with one-click update actions and flagging when a computer is behind its recipe.
+
+Verified live on an Apple Silicon Mac (Ubuntu 26.04 `arm64`, 14 December 2026):
+- First check exposed that non-login `ssh <computer> '<cmd>'` and `ravine-run` sourced only
+  `/etc/profile.d/ravine.sh` (via `~/.bashrc` and `BASH_ENV`), missing `/etc/profile.d/ravine-recipe.sh`.
+- After `nix.zig`'s build script wired `/etc/profile.d/ravine.sh` to source `/etc/profile.d/ravine-recipe.sh`
+  with an idempotent `PATH` guard, `PATH` began with `/home/ravine/.local/bin:/nix/var/nix/profiles/ravine/bin:`
+  in login shells, non-login `ssh dev2 '<cmd>'`, and `ravine-run`.
+- Placing an executable stub at `~/.local/bin/claude` overrode `/nix/var/nix/profiles/ravine/bin/claude`
+  in login shells, non-login SSH commands, and `ravine-run`.
+- After updating `update-demo` (`codex` `0.177.3 -> 0.177.4`), existing computer `u1` still ran
+  `codex-cli 0.177.3` while new computer `u2` ran `codex-cli 0.177.4`.

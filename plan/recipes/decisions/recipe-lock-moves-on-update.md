@@ -28,3 +28,11 @@ on their prior locked commit.
 
 polarzero, 13 December 2026: agreed that pinned packages should stay put on `ravine recipe update`
 rather than blocking the rest of the recipe from updating.
+
+Verified live on an Apple Silicon Mac (14 December 2026):
+- Starting from `update-demo` locked at `codex 0.177.3` (`asks: "latest"`) and `lychee 0.24.2`
+  (`asks: "0.24.2"`, nixpkgs `5845f98838c9`), running `ravine recipe update update-demo codex --yes`
+  completed in 36s, moved only `codex` to `0.177.4`, kept `lychee 0.24.2` and nixpkgs commit
+  `5845f98838c9` untouched, left running computer `u1` on `codex-cli 0.177.3`, and built new
+  computer `u2` with `codex-cli 0.177.4`.
+- **Unverified / pending:** live `--host devbox` update flow.
