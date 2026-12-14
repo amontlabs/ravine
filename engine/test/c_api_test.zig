@@ -3305,82 +3305,7 @@ fn everyFunction() !void {
         defer _ = lib("ravine_buf_free")(&manifest_out);
         try checkManifestAnswer(shipped, bufText(&manifest_out));
     }
-    {
-        try testing.expectEqual(@as(u16, api.version), lib("ravine_client_protocol_version")(a));
-        var ver_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_version_info")(&ver_out));
-        defer _ = lib("ravine_buf_free")(&ver_out);
-        try expectHolds(bufText(&ver_out), "\"protocol\":9");
-
-        var inc_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        var cfg_buf: sys.PathBuf = undefined;
-        const missing_cfg = try sys.pathZ(&cfg_buf, "{s}/no-ssh-config", .{data});
-        try expectOk(lib("ravine_ssh_include_state")(str(data), str(missing_cfg), &inc_out));
-        defer _ = lib("ravine_buf_free")(&inc_out);
-        try expectHolds(bufText(&inc_out), "\"local\":\"absent\",\"remote\":\"absent\",\"error\":null");
-
-        var inc_cfg_buf: sys.PathBuf = undefined;
-        const tmp_ssh_cfg = try sys.pathZ(&inc_cfg_buf, "{s}/tmp-ssh-config", .{data});
-        var inc_inst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_ssh_include_install")(str(data), str(tmp_ssh_cfg), &inc_inst_out));
-        defer _ = lib("ravine_buf_free")(&inc_inst_out);
-        try expectHolds(bufText(&inc_inst_out), "\"state\":\"first\"");
-        var inc_un_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_ssh_include_uninstall")(str(data), str(tmp_ssh_cfg), &inc_un_out));
-        defer _ = lib("ravine_buf_free")(&inc_un_out);
-        try expectHolds(bufText(&inc_un_out), "\"state\":\"absent\"");
-
-        var cli_home_buf: sys.PathBuf = undefined;
-        const cli_home = try sys.pathZ(&cli_home_buf, "{s}/cli-home", .{data});
-        try sys.mkdirPrivate(cli_home);
-        var cli_bin_buf: sys.PathBuf = undefined;
-        const cli_bin = try sys.pathZ(&cli_bin_buf, "{s}/cli-bin", .{data});
-        try sys.mkdirPrivate(cli_bin);
-        try sys.writeFileAtomic(data, "fake-ravine", "#!/bin/sh\necho ok\n");
-        var fake_app_buf: sys.PathBuf = undefined;
-        const fake_app = try sys.pathZ(&fake_app_buf, "{s}/fake-ravine", .{data});
-        var cli_st_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_cli_link_state")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_st_out));
-        defer _ = lib("ravine_buf_free")(&cli_st_out);
-        try expectHolds(bufText(&cli_st_out), "\"status\":\"absent\"");
-        var cli_in_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_cli_link_install")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_in_out));
-        defer _ = lib("ravine_buf_free")(&cli_in_out);
-        try expectHolds(bufText(&cli_in_out), "\"status\":\"linked\"");
-        var cli_rm_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_cli_link_remove")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_rm_out));
-        defer _ = lib("ravine_buf_free")(&cli_rm_out);
-        try expectHolds(bufText(&cli_rm_out), "\"status\":\"absent\"");
-
-        var sync_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_host_sync_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &sync_out));
-        defer _ = lib("ravine_buf_free")(&sync_out);
-        try expectHolds(bufText(&sync_out), "\"ok\":false");
-        try expectHolds(bufText(&sync_out), "\"error\":\"unknown_host\"");
-        var drop_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_host_drop_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &drop_out));
-        defer _ = lib("ravine_buf_free")(&drop_out);
-        try expectHolds(bufText(&drop_out), "\"ok\":true");
-        var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
-        defer _ = lib("ravine_buf_free")(&plat_out);
-        try expectHolds(bufText(&plat_out), "\"ok\":false");
-
-        var chk_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_server_check")(str("me@devbox"), no_str, no_str, str("/usr/bin/false"), &chk_out));
-        defer _ = lib("ravine_buf_free")(&chk_out);
-        try expectHolds(bufText(&chk_out), "\"outcome\":\"unreachable\"");
-        var inst_bundle_buf: sys.PathBuf = undefined;
-        const inst_bundle = try makeServerFakeBundle(data, &inst_bundle_buf);
-        var inst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_server_install")(str("me@devbox"), no_str, str("0.2.0"), str(inst_bundle), str("/usr/bin/false"), null, null, &inst_out));
-        defer _ = lib("ravine_buf_free")(&inst_out);
-        try expectHolds(bufText(&inst_out), "\"outcome\":\"failed\"");
-        var uninst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
-        try expectOk(lib("ravine_server_uninstall")(str("me@devbox"), no_str, str("/usr/bin/false"), &uninst_out));
-        defer _ = lib("ravine_buf_free")(&uninst_out);
-        try expectHolds(bufText(&uninst_out), "\"outcome\":\"failed\"");
-    }
+    try everyFunctionLooseAndServer(a, data);
 
     try expectOk(lib("ravine_client_close")(a));
     open = false;
@@ -3397,6 +3322,83 @@ fn everyFunction() !void {
     }
     engine_stopped = true;
     try r.stop(gpa);
+}
+
+/// Out-of-line helper so `everyFunction()`'s own test-harness stack frame does not pin 24 KiB of
+/// path buffers on the 256 KiB thread stack during engine mutation calls.
+noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const u8) !void {
+    try testing.expectEqual(@as(u16, api.version), lib("ravine_client_protocol_version")(a));
+    var ver_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_version_info")(&ver_out));
+    defer _ = lib("ravine_buf_free")(&ver_out);
+    try expectHolds(bufText(&ver_out), "\"protocol\":9");
+
+    var cfg_buf: sys.PathBuf = undefined;
+    const missing_cfg = try sys.pathZ(&cfg_buf, "{s}/no-ssh-config", .{data});
+    var inc_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_ssh_include_state")(str(data), str(missing_cfg), &inc_out));
+    defer _ = lib("ravine_buf_free")(&inc_out);
+    try expectHolds(bufText(&inc_out), "\"local\":\"absent\",\"remote\":\"absent\",\"error\":null");
+
+    var path_a: sys.PathBuf = undefined;
+    const tmp_ssh_cfg = try sys.pathZ(&path_a, "{s}/tmp-ssh-config", .{data});
+    var inc_inst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_ssh_include_install")(str(data), str(tmp_ssh_cfg), &inc_inst_out));
+    defer _ = lib("ravine_buf_free")(&inc_inst_out);
+    try expectHolds(bufText(&inc_inst_out), "\"state\":\"first\"");
+    var inc_un_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_ssh_include_uninstall")(str(data), str(tmp_ssh_cfg), &inc_un_out));
+    defer _ = lib("ravine_buf_free")(&inc_un_out);
+    try expectHolds(bufText(&inc_un_out), "\"state\":\"absent\"");
+
+    var path_b: sys.PathBuf = undefined;
+    var path_c: sys.PathBuf = undefined;
+    const cli_home = try sys.pathZ(&path_a, "{s}/cli-home", .{data});
+    try sys.mkdirPrivate(cli_home);
+    const cli_bin = try sys.pathZ(&path_b, "{s}/cli-bin", .{data});
+    try sys.mkdirPrivate(cli_bin);
+    try sys.writeFileAtomic(data, "fake-ravine", "#!/bin/sh\necho ok\n");
+    const fake_app = try sys.pathZ(&path_c, "{s}/fake-ravine", .{data});
+    var cli_st_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_cli_link_state")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_st_out));
+    defer _ = lib("ravine_buf_free")(&cli_st_out);
+    try expectHolds(bufText(&cli_st_out), "\"status\":\"absent\"");
+    var cli_in_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_cli_link_install")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_in_out));
+    defer _ = lib("ravine_buf_free")(&cli_in_out);
+    try expectHolds(bufText(&cli_in_out), "\"status\":\"linked\"");
+    var cli_rm_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_cli_link_remove")(str(fake_app), str(cli_bin), str(cli_home), false, &cli_rm_out));
+    defer _ = lib("ravine_buf_free")(&cli_rm_out);
+    try expectHolds(bufText(&cli_rm_out), "\"status\":\"absent\"");
+
+    var sync_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_host_sync_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &sync_out));
+    defer _ = lib("ravine_buf_free")(&sync_out);
+    try expectHolds(bufText(&sync_out), "\"ok\":false");
+    try expectHolds(bufText(&sync_out), "\"error\":\"unknown_host\"");
+    var drop_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_host_drop_ssh")(str(data), str("devbox"), str("/usr/local/bin/ravine"), str(missing_cfg), &drop_out));
+    defer _ = lib("ravine_buf_free")(&drop_out);
+    try expectHolds(bufText(&drop_out), "\"ok\":true");
+    var plat_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_host_platform")(str("me@devbox"), str("/usr/bin/false"), &plat_out));
+    defer _ = lib("ravine_buf_free")(&plat_out);
+    try expectHolds(bufText(&plat_out), "\"ok\":false");
+
+    var chk_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_server_check")(str("me@devbox"), no_str, no_str, str("/usr/bin/false"), &chk_out));
+    defer _ = lib("ravine_buf_free")(&chk_out);
+    try expectHolds(bufText(&chk_out), "\"outcome\":\"unreachable\"");
+    const inst_bundle = try makeServerFakeBundle(data, &path_a);
+    var inst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_server_install")(str("me@devbox"), no_str, str("0.2.0"), str(inst_bundle), str("/usr/bin/false"), null, null, &inst_out));
+    defer _ = lib("ravine_buf_free")(&inst_out);
+    try expectHolds(bufText(&inst_out), "\"outcome\":\"failed\"");
+    var uninst_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(lib("ravine_server_uninstall")(str("me@devbox"), no_str, str("/usr/bin/false"), &uninst_out));
+    defer _ = lib("ravine_buf_free")(&uninst_out);
+    try expectHolds(bufText(&uninst_out), "\"outcome\":\"failed\"");
 }
 
 /// An extension of someone else's: a host it allows and reads, a rule that holds the deletes it

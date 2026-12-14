@@ -2128,7 +2128,7 @@ pub fn encodeEventsV8(events: *const Events, buf: []u8) EncodeError![]u8 {
     return w.written();
 }
 
-pub fn decodeEventsV8(bytes: []const u8, out: *Events) DecodeError!void {
+pub noinline fn decodeEventsV8(bytes: []const u8, out: *Events) DecodeError!void {
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     var r: Reader = .{ .bytes = bytes };
     try decodeInto(HistoryId, &r, &out.history);
@@ -2163,7 +2163,7 @@ pub fn encodeReplyBodyV8(body: *const ReplyBody, buf: []u8) EncodeError![]u8 {
     return w.written();
 }
 
-pub fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeError!void {
+pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeError!void {
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
     var r: Reader = .{ .bytes = bytes };
     const Tag = std.meta.Tag(ReplyBody);
