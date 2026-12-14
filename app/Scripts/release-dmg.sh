@@ -150,6 +150,15 @@ fi
 
 verify_hardened_bundle "$bundle" "release-dmg.sh"
 
+# Release DMGs always ship the bundled Linux x86_64 server payload (`server-set-up-from-add-server`),
+# even when `--skip-build` reuses a pre-built app bundle.
+linux_res="$bundle/Contents/Resources/linux_x86_64"
+if [[ ! -d "$linux_res" ]]; then
+  echo "release-dmg.sh: $bundle is missing Contents/Resources/linux_x86_64 (run app/Scripts/stage-linux-server.sh and rebuild)" >&2
+  exit 1
+fi
+"$here/stage-linux-server.sh" --check --out "$linux_res" >/dev/null
+
 bundle_version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$bundle/Contents/Info.plist")"
 arch="$(uname -m)"
 if [[ -z "$out_dmg" ]]; then

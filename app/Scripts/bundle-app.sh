@@ -57,9 +57,11 @@ if [[ "$sign_id" != "-" ]]; then
   resolve_engine_provisionprofile "$sign_team" "bundle-app.sh"
 fi
 
-# VM runtime assets (built from vm/ or staged via vm/stage.sh into app/.vm-out/).
-# Fail fast before compiling engine or Swift when a release build (or RAVINE_REQUIRE_VM_RUNTIME=1)
-# is missing any required VM runtime asset.
+# VM runtime assets (built from vm/ or staged via vm/stage.sh into app/.vm-out/) and Linux x86_64
+# server payload (staged via app/Scripts/stage-linux-server.sh into app/.linux-x86_64-out/).
+# Fail fast before compiling engine or Swift when a release build (or explicit RAVINE_REQUIRE_*=1)
+# is missing any required asset, or when a Linux server staging directory exists but is incomplete
+# or fails ELF validation.
 vm_out="$app/.vm-out"
 opt_gvproxy="${RAVINE_BUNDLE_GVPROXY:-$vm_out/gvproxy}"
 opt_libkrun="${RAVINE_BUNDLE_LIBKRUN:-$vm_out/libkrun.dylib}"
@@ -79,6 +81,33 @@ if [[ "$require_vm" == "1" ]]; then
     echo "bundle-app.sh: run vm/stage.sh (or vm/stage.sh --from-source) first" >&2
     exit 1
   fi
+fi
+
+linux_x86_64_out="${RAVINE_LINUX_BUNDLE_DIR:-$app/.linux-x86_64-out}"
+linux_payload=(ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux)
+require_linux="${RAVINE_REQUIRE_LINUX_BUNDLE:-0}"
+if [[ "$config" == "release" ]]; then
+  require_linux=1
+fi
+bundle_linux=0
+if [[ -d "$linux_x86_64_out" ]]; then
+  linux_missing=()
+  for f in "${linux_payload[@]}"; do
+    [[ -s "$linux_x86_64_out/$f" ]] || linux_missing+=("$f")
+  done
+  if [[ ${#linux_missing[@]} -gt 0 ]]; then
+    echo "bundle-app.sh: incomplete Linux x86_64 server bundle in $linux_x86_64_out (missing: ${linux_missing[*]})" >&2
+    echo "bundle-app.sh: run app/Scripts/stage-linux-server.sh first" >&2
+    exit 1
+  fi
+  "$here/stage-linux-server.sh" --check --out "$linux_x86_64_out" >/dev/null
+  bundle_linux=1
+elif [[ "$require_linux" == "1" ]]; then
+  echo "bundle-app.sh: missing Linux x86_64 server bundle directory: $linux_x86_64_out" >&2
+  echo "bundle-app.sh: run app/Scripts/stage-linux-server.sh first" >&2
+  exit 1
+else
+  echo "bundle-app.sh: note: $linux_x86_64_out not staged (run app/Scripts/stage-linux-server.sh to bundle Linux server installs)" >&2
 fi
 
 if [[ "${RAVINE_SKIP_ENGINE_LIB:-0}" != "1" ]]; then
@@ -171,26 +200,16 @@ fi
 if [[ -f "$opt_kernel" ]]; then
   cp "$opt_kernel" "$bundle/Contents/Resources/Image"
 fi
-# Optional Linux x86_64 server payload (staged in app/.linux-x86_64-out/).
-# Skip cleanly when absent (like app/.vm-out/ in debug mode) so debug builds do not fail without
-# Linux binaries; when present and complete, copy as non-executable (0644) data resources so
-# macOS codesigning seals them cleanly in Contents/Resources/linux_x86_64/.
-linux_x86_64_out="$app/.linux-x86_64-out"
-if [[ -d "$linux_x86_64_out" ]]; then
-  linux_payload=(ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux)
-  linux_missing=()
+# Linux x86_64 server payload (staged in app/.linux-x86_64-out/ via stage-linux-server.sh;
+# required for release builds, optional in debug when the directory is absent). Copy as
+# non-executable (0644) data resources so macOS codesigning and notarization seal them cleanly
+# in Contents/Resources/linux_x86_64/.
+if [[ "$bundle_linux" == "1" ]]; then
+  mkdir -p "$bundle/Contents/Resources/linux_x86_64"
   for f in "${linux_payload[@]}"; do
-    [[ -f "$linux_x86_64_out/$f" ]] || linux_missing+=("$f")
+    cp "$linux_x86_64_out/$f" "$bundle/Contents/Resources/linux_x86_64/$f"
+    chmod 0644 "$bundle/Contents/Resources/linux_x86_64/$f"
   done
-  if [[ ${#linux_missing[@]} -eq 0 ]]; then
-    mkdir -p "$bundle/Contents/Resources/linux_x86_64"
-    for f in "${linux_payload[@]}"; do
-      cp "$linux_x86_64_out/$f" "$bundle/Contents/Resources/linux_x86_64/$f"
-      chmod 0644 "$bundle/Contents/Resources/linux_x86_64/$f"
-    done
-  else
-    echo "bundle-app.sh: note: skipping $linux_x86_64_out (missing: ${linux_missing[*]})" >&2
-  fi
 fi
 # Never bundle an ~800 MB Ubuntu disk.raw in release builds; ravine-engine downloads and prepares
 # <data>/base/disk.raw on first Linux computer setup. Debug builds allow an explicit opt-in via

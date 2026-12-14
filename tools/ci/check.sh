@@ -734,9 +734,10 @@ swift_boundary_selfcheck() {
 # into app/.zig-out, the package and its tests with every warning an error, every test, and the
 # signed bundle, built with the same flags so nothing is compiled twice.
 mac_app() {
-  # The boundary needs only perl, so it holds on every system the check runs on.
+  # The boundary and Linux bundle script checks need only perl/python3, so they hold on every OS.
   swift_boundary_selfcheck || return 1
   swift_boundary_check "$ROOT/app/Sources" || return 1
+  "$ROOT/app/Scripts/test-linux-bundle.sh" || return 1
   if [ "$(uname -s)" != "Darwin" ]; then
     echo "mac-app: skipped on $(uname -s) (macOS only)"
     return 0

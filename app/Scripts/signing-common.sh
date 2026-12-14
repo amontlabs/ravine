@@ -314,4 +314,19 @@ verify_hardened_bundle() {
       return 1
     fi
   fi
+
+  local linux_res="$bundle/Contents/Resources/linux_x86_64"
+  if [[ -d "$linux_res" ]]; then
+    local lf
+    for lf in ravine ravine-engine ravine-helper libkrun.so gvproxy vmlinux; do
+      if [[ ! -s "$linux_res/$lf" ]]; then
+        echo "$caller: Contents/Resources/linux_x86_64 is missing $lf" >&2
+        return 1
+      fi
+      if [[ -x "$linux_res/$lf" ]]; then
+        echo "$caller: Contents/Resources/linux_x86_64/$lf must be non-executable (0644) for notarization" >&2
+        return 1
+      fi
+    done
+  fi
 }

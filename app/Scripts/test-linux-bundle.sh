@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Automated planted-fault checks for app/Scripts/stage-linux-server.sh and the Linux server bundle
+# guards in app/Scripts/bundle-app.sh. Needs only bash and python3 (no Zig or network).
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+stage="$here/stage-linux-server.sh"
+bundle="$here/bundle-app.sh"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/ravine-linux-bundle-test.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+# Helper: synthesize a minimal valid ELF64 little-endian file with optional DT_NEEDED entries.
+make_elf() {
+  local out="$1" e_type="$2" e_machine="$3"
+  shift 3
+  python3 - "$out" "$e_type" "$e_machine" "$@" <<'PY'
+import struct
+import sys
+
+out_path = sys.argv[1]
+e_type = int(sys.argv[2])
+e_machine = int(sys.argv[3])
+needed = sys.argv[4:]
+
+# Sections: 0=NULL, 1=.dynstr (SHT_STRTAB=3), 2=.dynamic (SHT_DYNAMIC=6)
+strtab = bytearray(b"\x00")
+offsets = []
+for name in needed:
+    offsets.append(len(strtab))
+    strtab.extend(name.encode("utf-8") + b"\x00")
+
+dyn = bytearray()
+for off in offsets:
+    dyn.extend(struct.pack("<qQ", 1, off))  # DT_NEEDED
+dyn.extend(struct.pack("<qQ", 0, 0))  # DT_NULL
+
+ehdr_size = 64
+str_off = ehdr_size
+dyn_off = str_off + len(strtab)
+if dyn_off % 8:
+    pad = 8 - (dyn_off % 8)
+    strtab.extend(b"\x00" * pad)
+    dyn_off = str_off + len(strtab)
+shoff = dyn_off + len(dyn)
+
+e_ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
+ehdr = struct.pack(
+    "<16sHHIQQQIHHHHHH",
+    e_ident,
+    e_type,
+    e_machine,
+    1,
+    0,
+    0,
+    shoff,
+    0,
+    ehdr_size,
+    0,
+    0,
+    64,
+    3,
+    0,
+)
+
+sh0 = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+sh1 = struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0)
+sh2 = struct.pack("<IIQQQQIIQQ", 0, 6, 0, 0, dyn_off, len(dyn), 1, 0, 8, 16)
+
+with open(out_path, "wb") as f:
+    f.write(ehdr + bytes(strtab) + bytes(dyn) + sh0 + sh1 + sh2)
+PY
+}
+
+# 1. Valid 6-file x86_64 Linux server bundle passes --check (both full and --bins-only).
+valid="$tmp/valid"
+mkdir -p "$valid"
+make_elf "$valid/ravine" 3 62 libc.so.6
+make_elf "$valid/ravine-engine" 3 62 libc.so.6 libm.so.6
+make_elf "$valid/ravine-helper" 3 62 libc.so.6 libm.so.6
+make_elf "$valid/libkrun.so" 3 62 libc.so.6 libgcc_s.so.1 libm.so.6
+make_elf "$valid/gvproxy" 2 62
+make_elf "$valid/vmlinux" 2 62
+
+"$stage" --check --out "$valid" >/dev/null
+"$stage" --check --bins-only --out "$valid" >/dev/null
+
+# 2. Planted fault: missing file fails --check.
+missing="$tmp/missing"
+cp -R "$valid" "$missing"
+rm -f "$missing/vmlinux"
+if "$stage" --check --out "$missing" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted a bundle missing vmlinux" >&2
+  exit 1
+fi
+
+# 3. Planted fault: non-ELF file fails --check.
+non_elf="$tmp/non-elf"
+cp -R "$valid" "$non_elf"
+printf 'not an elf binary\n' >"$non_elf/ravine-helper"
+if "$stage" --check --out "$non_elf" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted a non-ELF ravine-helper" >&2
+  exit 1
+fi
+
+# 4. Planted fault: wrong architecture (aarch64, e_machine=183) fails --check.
+wrong_arch="$tmp/wrong-arch"
+cp -R "$valid" "$wrong_arch"
+make_elf "$wrong_arch/ravine" 3 183 libc.so.6
+if "$stage" --check --out "$wrong_arch" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted an aarch64 ELF binary" >&2
+  exit 1
+fi
+
+# 5. Planted fault: disallowed dynamic library (libssl.so.3 on ravine-helper, libc on static gvproxy).
+bad_dep="$tmp/bad-dep"
+cp -R "$valid" "$bad_dep"
+make_elf "$bad_dep/ravine-helper" 3 62 libc.so.6 libssl.so.3
+if "$stage" --check --out "$bad_dep" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted ravine-helper dynamically linking libssl.so.3" >&2
+  exit 1
+fi
+
+bad_gvproxy="$tmp/bad-gvproxy"
+cp -R "$valid" "$bad_gvproxy"
+make_elf "$bad_gvproxy/gvproxy" 3 62 libc.so.6
+if "$stage" --check --out "$bad_gvproxy" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --check accepted dynamically linked gvproxy" >&2
+  exit 1
+fi
+
+# 6. Planted fault: unsafe optimize mode refused.
+if "$stage" --optimize fast --bins-only --out "$tmp/unused" >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: --optimize fast was accepted" >&2
+  exit 1
+fi
+
+# 7. bundle-app.sh release fails fast when Linux server bundle is missing (even if Mac VM runtime exists).
+fake_vm="$tmp/fake-vm"
+mkdir -p "$fake_vm"
+printf 'x' >"$fake_vm/libkrun.dylib"
+printf '#!/bin/sh\n' >"$fake_vm/gvproxy"
+chmod +x "$fake_vm/gvproxy"
+printf 'x' >"$fake_vm/Image"
+
+if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
+   RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
+   RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+   RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
+   "$bundle" release >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: bundle-app.sh release succeeded without Linux server bundle" >&2
+  exit 1
+fi
+
+# 8. bundle-app.sh debug fails fast on an incomplete or invalid Linux server bundle dir (never skips silently).
+if RAVINE_LINUX_BUNDLE_DIR="$missing" \
+   "$bundle" debug >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: bundle-app.sh debug silently skipped an incomplete Linux bundle dir" >&2
+  exit 1
+fi
+if RAVINE_LINUX_BUNDLE_DIR="$bad_dep" \
+   "$bundle" debug >/dev/null 2>&1; then
+  echo "test-linux-bundle.sh: bundle-app.sh debug accepted a Linux bundle with disallowed DT_NEEDED" >&2
+  exit 1
+fi
+
+echo "test-linux-bundle.sh: all checks passed"

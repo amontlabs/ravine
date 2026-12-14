@@ -150,6 +150,8 @@ pub fn build(b: *std.Build) void {
     // every table, wraps the ring and evicts sessions.
     const limits_profile = b.option(LimitsProfile, "limits_profile", "Limits of the core's tables: prod (default) or tiny") orelse .prod;
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name holds this text") orelse &.{};
+    // Strip DWARF debug info only when requested (e.g. bundled Linux server binaries pushed over SSH).
+    const strip = b.option(bool, "strip", "Strip debug info from built modules") orelse false;
     // A step whose result is cached says no count: the check runs every step again, so that each
     // says how many tests it ran (`every-check-runs`).
     const rerun = b.option(bool, "rerun", "Run every test step again, even when its result is cached") orelse false;
@@ -170,9 +172,10 @@ pub fn build(b: *std.Build) void {
     const native: Native = .{
         .homebrew = b.option([]const u8, "homebrew", "Prefix that holds zstd and brotli on macOS (default /opt/homebrew)") orelse "/opt/homebrew",
         .tls = b.option([]const u8, "tls", "Prefix of OpenSSL on macOS (default <homebrew>/opt/openssl@3.6)"),
+        .boundary_prefix = b.option([]const u8, "boundary_prefix", "Prefix holding static include/ and lib/ archives (OpenSSL, zstd, brotli, zlib) for non-macOS builds"),
     };
 
-    const made = makeModules(b, target, optimize, limits_profile, paths, header_mod, native);
+    const made = makeModules(b, target, optimize, limits_profile, strip, paths, header_mod, native);
 
     // `gvguard`, gvproxy's guard as a program of its own, and its path for the helper's tests.
     // Its module is gvproxy's file alone, so that the helper's module, which the tests import
@@ -252,7 +255,7 @@ pub fn build(b: *std.Build) void {
     const run_sim = b.addRunArtifact(sim_exe);
     run_sim.addArgs(&sim_args);
     b.step("sim", "Run the simulator over a range of seeds").dependOn(&run_sim.step);
-    const engine_tiny = engineModule(b, target, optimize, .tiny);
+    const engine_tiny = engineModule(b, target, optimize, .tiny, strip);
     const sim_tiny_mod = b.createModule(.{
         .root_source_file = b.path("sim/sim.zig"),
         .target = target,
@@ -311,14 +314,24 @@ pub fn build(b: *std.Build) void {
 
     // `ravine-engine`, the engine's program.
     const engine_exe = b.addExecutable(.{ .name = "ravine-engine", .root_module = moduleOf(made, "main_engine") });
-    b.installArtifact(engine_exe);
+    const install_engine = b.addInstallArtifact(engine_exe, .{});
+    b.getInstallStep().dependOn(&install_engine.step);
 
     // `ravine-helper`, the helper of a computer, and gvproxy's guard as `--gvproxy-guard`.
     const helper_exe = b.addExecutable(.{ .name = "ravine-helper", .root_module = moduleOf(made, "main_helper") });
-    b.installArtifact(helper_exe);
+    const install_helper = b.addInstallArtifact(helper_exe, .{});
+    b.getInstallStep().dependOn(&install_helper.step);
 
     // `ravine`, the command.
-    b.installArtifact(ravine_exe);
+    const install_ravine = b.addInstallArtifact(ravine_exe, .{});
+    b.getInstallStep().dependOn(&install_ravine.step);
+
+    // `server-bins`: the three programs pushed to a Linux server (`ravine`, `ravine-engine`,
+    // `ravine-helper`), without `libravine_client.a`.
+    const server_bins = b.step("server-bins", "Build ravine, ravine-engine and ravine-helper without libravine_client");
+    server_bins.dependOn(&install_engine.step);
+    server_bins.dependOn(&install_helper.step);
+    server_bins.dependOn(&install_ravine.step);
 
     // `libravine_client`, the client's C interface, and its header.
     const lib = b.addLibrary(.{ .linkage = .static, .name = "ravine_client", .root_module = moduleOf(made, "ravine_client") });
@@ -376,6 +389,7 @@ fn makeModules(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     profile: LimitsProfile,
+    strip: bool,
     paths: *std.Build.Step.Options,
     header: *std.Build.Module,
     native: Native,
@@ -386,7 +400,7 @@ fn makeModules(
     var made: [modules.len]*std.Build.Module = undefined;
     for (modules, 0..) |m, i| {
         if (std.mem.eql(u8, m.name, "engine")) {
-            made[i] = engineModule(b, target, optimize, profile);
+            made[i] = engineModule(b, target, optimize, profile, strip);
             continue;
         }
         const mod = b.createModule(.{
@@ -394,6 +408,7 @@ fn makeModules(
             .target = target,
             .optimize = optimize,
             .link_libc = m.libc,
+            .strip = strip,
         });
         for (m.imports) |name| {
             // A module imports only modules listed before it.
@@ -445,14 +460,18 @@ const Native = struct {
     homebrew: []const u8,
     /// OpenSSL's prefix; null for Homebrew's `openssl@3.6`.
     tls: ?[]const u8,
+    /// Optional prefix holding static `include/` and `lib/` archives (OpenSSL, zstd, brotli, zlib)
+    /// for non-macOS builds, so Linux server binaries cross-compile from macOS and carry no
+    /// runtime dependency on host TLS or compression shared libraries.
+    boundary_prefix: ?[]const u8,
 };
 
 /// Links the boundary's C into `mod`: its TLS glue over OpenSSL 3 and its decoders' glue over
 /// zlib, zstd and brotli; with `tests`, also the compressors its tests make replies with, and
 /// brotli's encoder they use. On macOS, OpenSSL, zstd and brotli are Homebrew's static archives
-/// (`brew install openssl@3.6 zstd brotli`) and zlib the system's; elsewhere every one is the
-/// system's (`libssl-dev libzstd-dev libbrotli-dev zlib1g-dev` on Debian and Ubuntu, which CI
-/// installs).
+/// (`brew install openssl@3.6 zstd brotli`) and zlib the system's; elsewhere, `-Dboundary_prefix`
+/// links static archives from that prefix when set, or otherwise every one is the system's
+/// (`libssl-dev libzstd-dev libbrotli-dev zlib1g-dev` on Debian and Ubuntu, which CI installs).
 fn linkBoundary(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, native: Native, tests: bool) void {
     const flags: []const []const u8 = &.{ "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror" };
     const shipped = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c" };
@@ -476,6 +495,16 @@ fn linkBoundary(b: *std.Build, mod: *std.Build.Module, target: std.Build.Resolve
             }
         }
         mod.linkSystemLibrary("z", .{});
+    } else if (native.boundary_prefix) |prefix| {
+        mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) });
+        for (glue) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
+        for ([_][]const u8{ "libssl.a", "libcrypto.a", "libzstd.a" }) |lib| {
+            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib", lib }) });
+        }
+        for (brotli) |lib| {
+            mod.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/lib{s}.a", .{ prefix, lib }) });
+        }
+        mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib", "libz.a" }) });
     } else {
         for (glue) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
         for ([_][]const u8{ "ssl", "crypto", "zstd", "z" }) |lib| mod.linkSystemLibrary(lib, .{});
@@ -484,13 +513,14 @@ fn linkBoundary(b: *std.Build, mod: *std.Build.Module, target: std.Build.Resolve
 }
 
 /// The engine's module, built with the limits of `profile`.
-fn engineModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, profile: LimitsProfile) *std.Build.Module {
+fn engineModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, profile: LimitsProfile, strip: bool) *std.Build.Module {
     const options = b.addOptions();
     options.addOption(LimitsProfile, "limits_profile", profile);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/engine.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
     });
     mod.addOptions("build_options", options);
     return mod;

@@ -80,7 +80,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.25'
+          go-version: '1.26'
+          cache: false
       - name: Verify host architecture and toolchains
         run: |
           test "$(uname -m)" = "arm64"
@@ -90,7 +91,10 @@ jobs:
       - name: Patch, test and build libkrun.dylib
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          vm/libkrun/verify-patches.sh --test --keep "$RUNNER_TEMP/libkrun"
+          # GitHub-hosted macOS runners are VMs without nested Hypervisor.framework, so run
+          # the non-hypervisor crate tests here and build libkrun.dylib directly.
+          vm/libkrun/verify-patches.sh --keep "$RUNNER_TEMP/libkrun"
+          (cd "$RUNNER_TEMP/libkrun" && cargo test -p krun-utils && cargo test -p krun-arch && cargo test -p krun-devices --features blk,net)
           (cd "$RUNNER_TEMP/libkrun" && cargo build --release -p libkrun --features blk,net,ffi)
           cp "$RUNNER_TEMP/libkrun/target/release/libkrun.dylib" "$RUNNER_TEMP/out/libkrun.dylib"
           chmod 0755 "$RUNNER_TEMP/out/libkrun.dylib"
@@ -169,7 +173,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.25'
+          go-version: '1.26'
+          cache: false
       - name: Install kernel build dependencies
         run: |
           sudo apt-get update

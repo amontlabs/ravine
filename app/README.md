@@ -13,6 +13,7 @@ and let an agent drive it.
 | `Sources/RavineAppUI` | The SwiftUI and AppKit views, `AppKitTracerBridge` and the accessibility identifiers |
 | `Sources/RavineApp` | The `@main` entry point, which only starts the app |
 | `Scripts/build-engine-lib.sh` | Builds the engine's library and `ravine-engine` into `app/.zig-out` |
+| `Scripts/stage-linux-server.sh` | Cross-compiles the Linux x86_64 server binaries and stages the 6-file Linux payload into `app/.linux-x86_64-out` |
 | `Scripts/bundle-app.sh` | Builds `app/.build/Ravine.app` (ad hoc by default, or Developer ID signed) |
 | `Scripts/release-dmg.sh` | Builds a Developer ID signed, notarized and stapled release DMG |
 | `Scripts/launch-traced.sh` | Starts `Ravine.app` with tracing on and data of its own |
@@ -31,9 +32,12 @@ This builds `app/.build/Ravine.app` with `ravine-helper` (signed with the hyperv
 under `Contents/MacOS/`, `ravine-engine` wrapped in `Contents/Helpers/RavineEngine.app` (so signed
 releases embed a Developer ID provisioning profile for the macOS Data Protection Keychain), `ravine`
 under `Contents/Helpers/` (avoiding a case-insensitive APFS collision with `Contents/MacOS/Ravine`),
-and `Contents/Resources/THIRD_PARTY_NOTICES.txt`. Run `vm/stage.sh` first to stage the pinned VM
-runtime (`libkrun.dylib`, `gvproxy` and the arm64 Linux `Image`) into `app/.vm-out/`; release
-builds (`bundle-app.sh release`) fail if any of those three assets is missing. The bundle is signed
+and `Contents/Resources/THIRD_PARTY_NOTICES.txt`. Run `vm/stage.sh` first to stage the pinned Mac
+VM runtime (`libkrun.dylib`, `gvproxy` and the arm64 Linux `Image`) into `app/.vm-out/`, and run
+`app/Scripts/stage-linux-server.sh` to stage the pinned Linux x86_64 server payload (`ravine`,
+`ravine-engine`, `ravine-helper`, `libkrun.so`, `gvproxy` and `vmlinux`) into
+`app/.linux-x86_64-out/`; release builds (`bundle-app.sh release`) fail if any asset in either
+directory is missing. The bundle is signed
 ad hoc, and its bundle identifier is `com.amontlabs.ravine`.
 
 When `Ravine.app` opens and no engine listens on its data folder, it starts the bundled
@@ -94,10 +98,11 @@ distribution outside the Mac App Store:
      --issuer "<ISSUER_ID>"
    ```
 
-4. Stage the VM runtime assets and build the DMG:
+4. Stage the Mac VM runtime and Linux x86_64 server payload, then build the DMG:
 
    ```sh
    vm/stage.sh
+   app/Scripts/stage-linux-server.sh
    app/Scripts/release-dmg.sh
    ```
 
