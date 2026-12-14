@@ -38,3 +38,7 @@ client profile and a residential IP address, giving them demand beyond Xcode and
 and datacenter hosts (`linux-server-host`, `forks-on-a-cloud-machine`) carry stricter provider
 reputation scoring on consumer subscription logins, so API keys remain the primary path on remote
 servers.
+
+## Removal of hosted cloud clause (14 December 2026)
+
+On 14 December 2026, the owner dropped the "will probably offer a cloud of its own" clause because commercial hosting plans are business material (tracked in Linear) rather than a product-architecture decision in `plan/`.
