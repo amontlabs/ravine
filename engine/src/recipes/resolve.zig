@@ -871,12 +871,12 @@ pub fn writeResolveScript(
         \\    return locked["rev"], locked["narHash"]
         \\
         \\def check_on_branch(rev, branch):
-        \\    url = f"https://api.github.com/repos/NixOS/nixpkgs/compare/{rev}...{branch}"
+        \\    url = f"https://api.github.com/repos/NixOS/nixpkgs/compare/{branch}...{rev}?per_page=1"
         \\    p = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-H", "Accept: application/vnd.github+json", url], check=False)
         \\    if p.returncode != 0:
         \\        return False
         \\    data = json.loads(p.stdout)
-        \\    return data.get("status") in ("behind", "identical")
+        \\    return data.get("status") in ("behind", "identical") and data.get("ahead_by") == 0
         \\
         \\def eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys):
         \\    if not attrs:
@@ -1079,31 +1079,38 @@ pub fn writeResolveScript(
         \\head_rev, head_hash = flake_meta(f"github:NixOS/nixpkgs/{branch}")
         \\explicit_map = {}
         \\explicit_out = []
+        \\branch_rejected = False
         \\for pkg in req["packages"]:
         \\    if pkg["origin"] == "nixpkgs" and pkg.get("rev"):
         \\        r = pkg["rev"]
         \\        if r not in explicit_map:
-        \\            er, eh = flake_meta(f"github:NixOS/nixpkgs/{r}")
-        \\            ok_branch = check_on_branch(er, branch)
-        \\            explicit_map[r] = (er, eh, ok_branch)
-        \\            explicit_out.append({"rev": er, "nar_hash": eh, "on_branch": ok_branch})
+        \\            ok_branch = check_on_branch(r, branch)
+        \\            if not ok_branch:
+        \\                explicit_map[r] = (r, "", False)
+        \\                explicit_out.append({"rev": r, "nar_hash": "", "on_branch": False})
+        \\                branch_rejected = True
+        \\            else:
+        \\                er, eh = flake_meta(f"github:NixOS/nixpkgs/{r}")
+        \\                explicit_map[r] = (er, eh, True)
+        \\                explicit_out.append({"rev": er, "nar_hash": eh, "on_branch": True})
         \\
         \\# Batch-evaluate all nixpkgs packages per (commit, arch) so nixpkgs is imported at most twice per commit.
-        \\by_commit = {}
-        \\for pkg in req["packages"]:
-        \\    if pkg["origin"] == "nixpkgs":
-        \\        if pkg.get("rev"):
-        \\            rev, nar_hash, _ = explicit_map[pkg["rev"]]
-        \\        else:
-        \\            rev, nar_hash = head_rev, head_hash
-        \\        by_commit.setdefault((rev, nar_hash), []).append(pkg["name"])
         \\eval_cache = {}
-        \\for (rev, nar_hash), attrs in by_commit.items():
-        \\    for arch, nix_sys in (("arm64", "aarch64-linux"), ("x86_64", "x86_64-linux")):
-        \\        eval_cache[(rev, arch)] = eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys)
+        \\if not branch_rejected:
+        \\    by_commit = {}
+        \\    for pkg in req["packages"]:
+        \\        if pkg["origin"] == "nixpkgs":
+        \\            if pkg.get("rev"):
+        \\                rev, nar_hash, _ = explicit_map[pkg["rev"]]
+        \\            else:
+        \\                rev, nar_hash = head_rev, head_hash
+        \\            by_commit.setdefault((rev, nar_hash), []).append(pkg["name"])
+        \\    for (rev, nar_hash), attrs in by_commit.items():
+        \\        for arch, nix_sys in (("arm64", "aarch64-linux"), ("x86_64", "x86_64-linux")):
+        \\            eval_cache[(rev, arch)] = eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys)
         \\
         \\pkg_out = []
-        \\for pkg in req["packages"]:
+        \\for pkg in ([] if branch_rejected else req["packages"]):
         \\    origin = pkg["origin"]
         \\    if origin == "nixpkgs":
         \\        if pkg.get("rev"):

@@ -266,7 +266,9 @@ test "resolveInVm reads guest resolve.log from ext4 when resolved.json is missin
                 std.mem.indexOf(u8, launch.script, "builtins.unsafeDiscardStringContext") != null and
                 std.mem.indexOf(u8, launch.script, "\"extra-platforms\", \"aarch64-linux x86_64-linux\"") != null and
                 std.mem.indexOf(u8, launch.script, "env.get(\"__json\")") != null and
-                std.mem.indexOf(u8, launch.script, "pattern.replace(\"{arch}\", t)") != null;
+                std.mem.indexOf(u8, launch.script, "pattern.replace(\"{arch}\", t)") != null and
+                std.mem.indexOf(u8, launch.script, "compare/{branch}...{rev}?per_page=1") != null and
+                std.mem.indexOf(u8, launch.script, "data.get(\"ahead_by\") == 0") != null;
             const img = fixtures.readFile(launch.disk_path) catch return error.RunnerFailed;
             defer gpa.free(img);
             image.makeFile(img, 15, 29, 28, "resolve.log", "ravine-resolve: failed at stage nix-install (exit 35)\n") catch return error.RunnerFailed;
