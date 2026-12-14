@@ -154,6 +154,7 @@ fn isPublicV4(ip: u32) bool {
         .{ 0x64400000, 10 }, // shared address space (carrier-grade NAT)
         .{ 0x7F000000, 8 }, // loopback
         .{ 0xA9FE0000, 16 }, // link-local, cloud metadata
+        .{ 0xA83F8110, 32 }, // Azure's WireServer: a host's own service at a public address
         .{ 0xAC100000, 12 }, // private
         .{ 0xC0000000, 24 }, // IETF protocol assignments
         .{ 0xC0000200, 24 }, // documentation
@@ -234,6 +235,13 @@ test "addresses a name may not open" {
     // The special IPv4 ranges `network-modes-v2` names.
     for ([_][]const u8{ "192.0.0.170:443", "192.0.0.171:443", "198.18.0.0:443" }) |text| {
         try t.expect(!isPublic(Address.parse(text).?));
+    }
+    // Azure's WireServer, a host's own service at an address of public space, and its neighbours,
+    // which are public.
+    try t.expect(!isPublic(Address.parse("168.63.129.16:80").?));
+    try t.expect(!isPublic6(v6.of("::ffff:168.63.129.16")));
+    for ([_][]const u8{ "168.63.129.15:80", "168.63.129.17:80" }) |text| {
+        try t.expect(isPublic(Address.parse(text).?));
     }
     // An IPv6 address reads and writes back, and is held to the IPv6 rule.
     const a6 = Address.parse("[fe80::1]:443").?;

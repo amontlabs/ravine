@@ -391,10 +391,10 @@ fn bindTo(fd: net.Fd, v6: bool, ifi: *const Interface) Error!void {
 // ---- Addresses never reached ----------------------------------------------------------------
 
 /// Whether the boundary refuses to connect to `a`, whoever named it: an address no name may open
-/// (`net.isPublic`: private, shared, loopback, link-local and cloud metadata, NAT64, 6to4,
-/// `198.18.0.0/15`, `192.0.0.0/24`, multicast, unspecified, broadcast, an IPv4-mapped one by
-/// the IPv4 address it carries), one of this Mac's own addresses, or one on a network it is
-/// attached to (`host-networks`).
+/// (`net.isPublic`: private, shared, loopback, link-local and cloud metadata, Azure's WireServer
+/// `168.63.129.16/32`, NAT64, 6to4, `198.18.0.0/15`, `192.0.0.0/24`, multicast, unspecified,
+/// broadcast, an IPv4-mapped one by the IPv4 address it carries), one of this Mac's own addresses,
+/// or one on a network it is attached to (`host-networks`).
 pub fn isDeniedIp(a: net.Address) bool {
     if (!net.isPublic(a)) return true;
     return host_addrs.contains(a);

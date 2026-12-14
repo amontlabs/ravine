@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ravine <ravine@localhost>
+Date: Mon, 14 Dec 2026 14:36:59 +0100
+Subject: [PATCH] outbound: refuse Azure's WireServer, 168.63.129.16, in
+ every mode
+
+168.63.129.16 is Azure's WireServer. On an Azure machine it answers for
+the host itself: its agent's configuration, health probes and DNS. It
+sits in public address space, so no private or host deny entry covers
+it. It is refused for every computer, before and after NAT, whatever
+its mode, as the other always-denied destinations are.
+---
+ pkg/outbound/deny.go      | 5 ++++-
+ pkg/outbound/deny_test.go | 4 ++++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/outbound/deny.go b/pkg/outbound/deny.go
+index f247ea47..cd6fe078 100644
+--- a/pkg/outbound/deny.go
++++ b/pkg/outbound/deny.go
+@@ -43,13 +43,16 @@ var privatePrefixes = []netip.Prefix{
+ //   - 198.18.0.0/15 is where proxy and VPN apps on the host answer for the names they intercept
+ //     ("fake IP" DNS), and benchmark networks;
+ //   - 192.0.0.0/24 holds 192.0.0.170 and 192.0.0.171, the names a host resolves to find its NAT64
+-//     prefix, and other addresses the IETF assigns to special uses.
++//     prefix, and other addresses the IETF assigns to special uses;
++//   - 168.63.129.16/32 is Azure's WireServer: on an Azure machine it answers for the host itself
++//     (its agent's configuration, health probes, DNS), from an address in public space.
+ var alwaysDenied = []netip.Prefix{
+ 	netip.MustParsePrefix("64:ff9b::/96"),
+ 	netip.MustParsePrefix("64:ff9b:1::/48"),
+ 	netip.MustParsePrefix("2002::/16"),
+ 	netip.MustParsePrefix("198.18.0.0/15"),
+ 	netip.MustParsePrefix("192.0.0.0/24"),
++	netip.MustParsePrefix("168.63.129.16/32"),
+ }
+ 
+ // AlwaysDenied refuses a request whose destination, before or after NAT translation, is one that
+diff --git a/pkg/outbound/deny_test.go b/pkg/outbound/deny_test.go
+index c1b11d4e..d4811f85 100644
+--- a/pkg/outbound/deny_test.go
++++ b/pkg/outbound/deny_test.go
+@@ -138,6 +138,10 @@ var _ = ginkgo.Describe("outbound deny list", func() {
+ 		ginkgo.Entry("NAT64 discovery", "192.0.0.170:443", true),
+ 		ginkgo.Entry("NAT64 discovery, second", "192.0.0.171:443", true),
+ 		ginkgo.Entry("IPv4-mapped form", "[::ffff:198.18.0.1]:443", true),
++		ginkgo.Entry("Azure WireServer", "168.63.129.16:80", true),
++		ginkgo.Entry("Azure WireServer, IPv4-mapped", "[::ffff:168.63.129.16]:32526", true),
++		ginkgo.Entry("next to Azure WireServer, below", "168.63.129.15:80", false),
++		ginkgo.Entry("next to Azure WireServer, above", "168.63.129.17:80", false),
+ 		ginkgo.Entry("the internet", "203.0.113.10:443", false),
+ 		ginkgo.Entry("the internet over IPv6", "[2001:db8::1]:443", false),
+ 		ginkgo.Entry("next to 198.18/15", "198.20.0.1:443", false),
