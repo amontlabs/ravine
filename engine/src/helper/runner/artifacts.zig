@@ -73,7 +73,21 @@ pub const registry = [_]Artifact{
         .kind = .api_consumed,
         .writer = "src/ssh/config.zig via src/drivers/helper.zig",
         .consumer = "macOS ssh client via Include / computers.ssh_info",
-        .purpose = "Managed SSH Host aliases for reaching running computers",
+        .purpose = "Managed SSH Host aliases for reaching local computers",
+    },
+    .{
+        .pattern = "ssh/remote.conf",
+        .kind = .api_consumed,
+        .writer = "src/ssh/include.zig (ensureMasterConfig) and src/ssh/fleet.zig",
+        .consumer = "ssh client via ssh/ravine.conf Include for reaching computers on remote servers",
+        .purpose = "Managed SSH Host aliases and CA CertificateFile entries for registered servers",
+    },
+    .{
+        .pattern = "ssh/ravine.conf",
+        .kind = .api_consumed,
+        .writer = "src/ssh/include.zig (ensureMasterConfig) via src/drivers/helper.zig",
+        .consumer = "User ~/.ssh/config single Include line (`server-set-up-from-add-server`)",
+        .purpose = "Master Ravine SSH config including ssh/config and ssh/remote.conf",
     },
     .{
         .pattern = "computers/<id>/lease",
@@ -751,7 +765,7 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
     const c = "computers/c-00000000c0ffee01/";
     // A computer missing its folder.
     try std.testing.expectError(error.MissingComputerFolder, verifyDataDir(gpa, dir.path(), id));
-    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", "ssh/config", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
+    for ([_][]const u8{ c ++ "lease", c ++ "lock", c ++ "disk.raw", c ++ "ckpt-000000000001.idx", c ++ "ckpt-000000000001.data", c ++ "ssh/known_hosts", c ++ "opinions.jsonl", c ++ "imports/000000000000005e.sending", c ++ "imports/000000000000005e.staged", "ssh/config", "ssh/remote.conf", "ssh/ravine.conf", "LAYOUT", "engine/state.a", "record/h1/c1/x", "secrets.vault", "secrets.key", ".ravine-reflink-probe.src", "recipes/claims/web.lock", "recipes/claims/.taken-00000000c0ffee01/disk.raw", "recipes/cache/arm64-a1/disk.raw", "rb/computers/c-0000000000000001/disk.raw" }) |rel| try plant(dir.path(), rel);
     // The control socket, a socket indeed.
     var hb: sys.PathBuf = undefined;
     try sys.mkdirPrivate(try sys.pathZ(&hb, "{s}/h", .{dir.path()}));
