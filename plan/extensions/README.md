@@ -46,6 +46,7 @@ The next ones are proposed in `first-extensions-that-ship`, still to decide:
 - What it receives of a request and of its response: `request-content-to-an-extension`,
   `response-to-an-extension`.
 - What the ask shows when it holds: `explanation-in-an-ask`.
+- Whether an extension can propose rules for a computer: `extension-proposes-rules`.
 - How an agent says what it is about to do: `declaration-is-a-report`.
 - A trial on live work before it protects: `extension-tried-live`.
 - How heavy its computer is: `small-computer-for-an-extension`.

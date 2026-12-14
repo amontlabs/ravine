@@ -1,0 +1,16 @@
+{
+  "asks": "May an extension propose rules for a computer?",
+  "answer": "Yes, through a tool that shows, with no new kind of tool added. An extension whose manifest names this tool may submit structured rule data (`rules-are-data`) to add, change or remove rules on the computers the user chose when installing it, never on the extension's own computer and never changing any extension's manifest or tools. Proposing is protective and asynchronous: it changes nothing until you accept (`proposed-rule-changes-nothing`), never holds a request and never ranks with blocking asks. Every use of the tool is recorded as a fact naming the extension, its version, the target computer and the proposed rule data. Before you can accept, Ravine computes the change from the rule data against the computer's current rules and shows what each rule would add, change or remove, together with every new grant, including when removing a deny or a hold opens access (`rule-set-shows-grants`). Any reason the extension attaches is shown separately as the extension's words, beside the record lines it pointed at (`extension-points-at-the-record`). You can accept all, accept a subset or dismiss, and only what you accept takes effect as your own rule change. Pending proposals per extension are bounded and deduplicated against active and already-pending rules. Uses of the tool that target an ungranted computer or the extension's own computer, touch any extension's manifest or tools, cite lines the extension may not read, carry invalid or forbidden rules, or exceed the pending limit are refused, and each refusal is a fact. Removing or upgrading the extension clears its unaccepted proposals while keeping any rules you already accepted.",
+  "needs": [
+    "extension-tools",
+    "what-an-extension-never-does",
+    "extension-points-at-the-record",
+    "ravine-proposes-rules",
+    "rules-are-data",
+    "rule-set-shows-grants"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Lets audit and triage extensions propose host allowlists, deny rules or rule cleanups for one-click user review without breaking `no-tool-grants-or-destroys` or `grant-needs-a-fact-or-you`."
+  }
+}
