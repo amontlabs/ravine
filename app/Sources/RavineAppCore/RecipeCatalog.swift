@@ -2,8 +2,8 @@ import Foundation
 
 // What the app shows of the recipes Ravine keeps (`made-from-a-recipe`, `recipe-stored-by-ravine`):
 // each one registered under `{data}/recipes/definitions/<name>/`, as its two files say it.
-// `lock.json`, which `ravine` writes as JSON, gives the system, the packages and the coding agents;
-// `recipe.toml` gives the hosts the recipe allows and the secrets it needs
+// `lock.json` (lock_version 2), which `ravine` writes as JSON, gives the system, nixpkgs commit(s)
+// and locked packages; `recipe.toml` gives the hosts the recipe allows and the secrets it needs
 // (`recipe-names-its-needs`). Reading them changes nothing, and decides nothing: whether a computer
 // can be made from a recipe is the preflight `ravine` runs when it is asked to make one.
 
@@ -25,21 +25,25 @@ public enum ComputerSource: Hashable, Sendable {
     }
 }
 
-/// A package or a coding agent a recipe adds, with the version it pins.
+/// A package a recipe adds, with the exact version its lock pins.
 public struct RecipeItem: Equatable, Sendable {
     public let name: String
     public let version: String
+    public let origin: String
+    public let isUnfree: Bool
 
-    public init(name: String, version: String) {
+    public init(name: String, version: String, origin: String = "nixpkgs", isUnfree: Bool = false) {
         self.name = name
         self.version = version
+        self.origin = origin
+        self.isUnfree = isUnfree
     }
 }
 
 /// One line of what the dialog shows of a recipe before a computer is made from it.
 public struct RecipeSummaryRow: Equatable, Sendable, Identifiable {
     public enum Kind: String, Sendable, CaseIterable {
-        case system, packages, agents, hosts, secrets
+        case system, packages, hosts, secrets
     }
 
     public let kind: Kind
@@ -59,12 +63,11 @@ public struct RecipeEntry: Equatable, Sendable, Identifiable {
     public let name: String
     public let system: String
     public let packages: [RecipeItem]
-    public let agents: [RecipeItem]
     /// The hosts a computer made from it may reach.
     public let allowedHosts: [String]
     /// The secrets it needs: named here, attached by the person.
     public let requiredSecrets: [String]
-    /// What names the disk built from it, with the Nix and nixpkgs its lock pins.
+    /// What names the disk built from it, with the Nix and primary nixpkgs commit its lock pins.
     public let contentHash: String
     public let nixVersion: String
     public let nixpkgsRev: String
@@ -76,7 +79,6 @@ public struct RecipeEntry: Equatable, Sendable, Identifiable {
         [
             RecipeSummaryRow(kind: .system, title: "System", values: [system]),
             RecipeSummaryRow(kind: .packages, title: "Packages", values: packages.map { "\($0.name) \($0.version)" }),
-            RecipeSummaryRow(kind: .agents, title: "Agents", values: agents.map { "\($0.name) \($0.version)" }),
             RecipeSummaryRow(kind: .hosts, title: "Allowed hosts", values: allowedHosts),
             RecipeSummaryRow(kind: .secrets, title: "Secrets needed", values: requiredSecrets),
         ]
@@ -138,33 +140,46 @@ public struct RecipeCatalog: Sendable {
         return FileManager.default.contents(atPath: path)
     }
 
-    /// What `lock.json` holds that the dialog shows.
+    /// What v2 `lock.json` holds that the dialog shows.
     private struct Lock: Decodable {
-        struct Item: Decodable {
-            let name: String
-            let version: String
+        struct Commit: Decodable {
+            let id: String
+            let branch: String
+            let rev: String
+            let nar_hash: String
         }
 
+        struct Item: Decodable {
+            let name: String
+            let origin: String
+            let asks: String
+            let version: String
+            let licence: String?
+        }
+
+        let lock_version: Int
         let system: String
         let nix_version: String
-        let nixpkgs_rev: String
+        let nixpkgs: [Commit]
         let packages: [Item]
-        let agents: [Item]
         let content_hash: String
     }
 
-    /// The entry the two files give, or nil when either does not read.
+    /// The entry the two files give, or nil when either does not read or is not lock_version 2.
     static func entry(name: String, recipe: String, lock: Data) -> RecipeEntry? {
         guard let held = try? JSONDecoder().decode(Lock.self, from: lock),
+              held.lock_version == 2,
+              let primary = held.nixpkgs.first,
               let hosts = RecipeText.strings(in: recipe, section: "rules", key: "allow"),
               let secrets = RecipeText.strings(in: recipe, section: "secrets", key: "require")
         else { return nil }
         return RecipeEntry(
             name: name, system: held.system,
-            packages: held.packages.map { RecipeItem(name: $0.name, version: $0.version) },
-            agents: held.agents.map { RecipeItem(name: $0.name, version: $0.version) },
+            packages: held.packages.map {
+                RecipeItem(name: $0.name, version: $0.version, origin: $0.origin, isUnfree: $0.licence == "unfree")
+            },
             allowedHosts: hosts, requiredSecrets: secrets,
-            contentHash: held.content_hash, nixVersion: held.nix_version, nixpkgsRev: held.nixpkgs_rev)
+            contentHash: held.content_hash, nixVersion: held.nix_version, nixpkgsRev: primary.rev)
     }
 }
 

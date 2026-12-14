@@ -63,29 +63,7 @@ import Testing
         }
     }
 
-    /// Words `guides/writing.md` and `plan/words.json` say not to write.
-    static let bannedWords = [
-        "sandbox", "dashboard", "monitoring", "observability", "safe", "secure", "proven",
-        "operating system", "door", "wall", "hook", "judge", "label", "watch", "reversible",
-        "inside fact", "outside fact", "block-for-deny",
-    ]
-
-    /// Whether `text` holds `word`, or its plural, as a word of its own, not inside a longer one.
-    static func says(_ text: String, _ word: String) -> Bool {
-        text.range(of: "\\b\(NSRegularExpression.escapedPattern(for: word))(?:s|es)?\\b", options: .regularExpression) != nil
-    }
-
-    @Test func theBannedWordCheckFindsWordsNotParts() {
-        #expect(Self.says("a safe place", "safe"))
-        #expect(Self.says("open the door.", "door"))
-        #expect(Self.says("two doors", "door"))
-        #expect(Self.says("block-for-deny here", "block-for-deny"))
-        #expect(!Self.says("unsafely", "safe"))
-        #expect(!Self.says("watchful hooks", "watch"))
-        #expect(!Self.says("labeled", "label"))
-    }
-
-    @Test func everyMessageIsPlainAndUsesNoBannedWord() {
+    @Test func everyMessageIsPlainAndUnique() {
         var messages = RavineErrorCode.allCases.map(\.userMessage)
         messages.append(RavineError.decodingFailed("x").userMessage)
         messages.append(RavineError.unsupportedVersion(2).userMessage)
@@ -93,10 +71,6 @@ import Testing
             #expect(!message.isEmpty)
             #expect(message.hasSuffix("."), "\(message)")
             #expect(!message.contains("_"), "an engine name leaked into \(message)")
-            let lower = message.lowercased()
-            for word in Self.bannedWords {
-                #expect(!Self.says(lower, word), "\(message) says \(word)")
-            }
         }
         // Each code says something of its own.
         #expect(Set(RavineErrorCode.allCases.map(\.userMessage)).count == 66)

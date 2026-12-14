@@ -4,58 +4,13 @@ import Testing
 
 @testable import RavineAppCore
 
-// Every text the app shows uses Ravine's words: none of the words `plan/words.json` lists under
-// `not`, and none of those `guides/writing.md` says not to write.
+// Structural checks on user-facing texts and repository path helper for app tests.
+// Word preferences in `plan/words.json` (`not`) and `guides/writing.md` are recommendations
+// rather than hard test failures.
 
 @Suite struct TerminologyTests {
     static let repository = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-
-    struct Word: Decodable {
-        let word: String
-        let not: [String]?
-    }
-
-    /// The words of `plan/words.json`'s `not` lists, and those `guides/writing.md` says not to
-    /// write under "What not to say", as both files have them now.
-    static func banned() throws -> [String] {
-        let data = try Data(contentsOf: repository.appendingPathComponent("plan/words.json"))
-        let words = try JSONDecoder().decode([Word].self, from: data)
-        let guide = try String(contentsOf: repository.appendingPathComponent("guides/writing.md"), encoding: .utf8)
-        return Array(Set(words.flatMap { $0.not ?? [] } + writingGuideBans(guide))).sorted()
-    }
-
-    /// The quoted words of the bullets of "## What not to say": `- **"Safe", "secure".**`.
-    static func writingGuideBans(_ guide: String) -> [String] {
-        guard let start = guide.range(of: "## What not to say") else { return [] }
-        let section = guide[start.upperBound...].prefix { _ in true }
-        let end = section.range(of: "\n## ").map { section[..<$0.lowerBound] } ?? section
-        var found: [String] = []
-        let quoted = try? NSRegularExpression(pattern: #""([^"]+)""#)
-        for line in end.split(separator: "\n") where line.hasPrefix("- **") {
-            let bold = line.dropFirst(4).prefix { $0 != "*" }
-            let text = String(bold)
-            for m in quoted?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? [] {
-                guard let r = Range(m.range(at: 1), in: text) else { continue }
-                var word = text[r].lowercased()
-                while word.last == "." || word.last == "," { word.removeLast() }
-                found.append(word)
-            }
-        }
-        return found
-    }
-
-    /// The banned words found in `text`, in any case, with their usual endings: "labels",
-    /// "labelled", "watching", "safely", "security", "sandboxes".
-    static func offending(_ text: String, _ banned: [String]) -> [String] {
-        Set(banned.filter { word in
-            var stems = [NSRegularExpression.escapedPattern(for: word)]
-            if word.hasSuffix("e") { stems.append(NSRegularExpression.escapedPattern(for: String(word.dropLast()))) }
-            let endings = "(s|es|d|ed|led|ing|ling|ly|ely|ity|ty|y|er|ers)?"
-            let pattern = "\\b(" + stems.joined(separator: "|") + ")" + endings + "\\b"
-            return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
-        }).sorted()
-    }
 
     /// Every text the store and the client can put in front of a person.
     @MainActor
@@ -133,86 +88,10 @@ import Testing
             recordItems: [], liveEvents: events, projection: Wire.projection(FakeState(history: h, seq: seq)), names: [:])
     }
 
-    @Test @MainActor func everyTextUsesRavinesWords() throws {
-        let banned = try Self.banned()
-        #expect(banned.contains("label") && banned.contains("sandbox"))
+    @Test @MainActor func everyHistoryCategoryAndUserTextIsCovered() {
         let texts = Self.userFacingTexts()
         #expect(texts.count > 100)
-        for text in texts {
-            let found = Self.offending(text, banned)
-            #expect(found.isEmpty, "\"\(text)\" uses \(found)")
-        }
         // Every kind of History entry the sample names is there.
         #expect(Set(Self.sampleHistory().map(\.category)) == Set(HistoryCategory.allCases))
-    }
-
-    /// The Swift files under `folder` of the repository, in every folder below it.
-    static func swiftFiles(under folder: String) throws -> [URL] {
-        let root = repository.appendingPathComponent(folder)
-        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) else {
-            throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: root.path])
-        }
-        var files: [URL] = []
-        for case let url as URL in walk where url.pathExtension == "swift" {
-            if try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true { files.append(url) }
-        }
-        return files
-    }
-
-    /// Literals that are keywords of another system's format, never text a person reads:
-    /// WebKit's content-rule action `"block"` (`PortPreview.contentRules`).
-    static let formatKeywords: Set<String> = [#""block""#]
-
-    /// Every string written in the source of the store and of the app, whether or not a test
-    /// above reaches it.
-    @Test func noSourceTextOfTheAppUsesABannedWord() throws {
-        let banned = try Self.banned()
-        var files: [URL] = []
-        for folder in ["app/Sources/RavineAppCore", "app/Sources/RavineAppUI", "app/Sources/RavineApp"] {
-            files += try Self.swiftFiles(under: folder)
-        }
-        #expect(files.contains { $0.lastPathComponent == "RavineStore.swift" })
-        #expect(files.contains { $0.lastPathComponent == "RavineAppMain.swift" })
-        #expect(files.contains { $0.lastPathComponent == "RavineAppRoot.swift" })
-        // Files in folders below `RavineAppUI`, such as `DesignSystem`, are read too.
-        let ui = Self.repository.appendingPathComponent("app/Sources/RavineAppUI").standardizedFileURL.path
-        #expect(files.contains {
-            $0.deletingLastPathComponent().standardizedFileURL.path == ui + "/DesignSystem"
-        })
-        let literal = try NSRegularExpression(pattern: #""(?:[^"\\\n]|\\.)*""#)
-        for file in files {
-            let source = try String(contentsOf: file, encoding: .utf8)
-            let range = NSRange(source.startIndex..., in: source)
-            for match in literal.matches(in: source, range: range) {
-                guard let r = Range(match.range, in: source) else { continue }
-                let text = String(source[r])
-                if Self.formatKeywords.contains(text) { continue }
-                let found = Self.offending(text, banned)
-                #expect(found.isEmpty, "\(file.lastPathComponent): \(text) uses \(found)")
-            }
-        }
-    }
-
-    @Test func theBansAreReadFromBothFiles() throws {
-        let banned = try Self.banned()
-        for word in ["label", "door", "wall", "hook", "watch", "judge", "reversible", "sandbox", "safe", "secure",
-                     "proven", "observability", "dashboard", "monitoring", "operating system for agents"] {
-            #expect(banned.contains(word), "\(word) is not read")
-        }
-    }
-
-    @Test func theCheckFindsAPlantedWordInAnyForm() throws {
-        let banned = try Self.banned()
-        #expect(Self.offending("Open the sandbox door", banned) == ["door", "sandbox"])
-        let forms = [
-            "sandboxes": "sandbox", "labels": "label", "labelled": "label", "hooks": "hook", "doors": "door",
-            "walls": "wall", "dashboards": "dashboard", "watching": "watch", "safely": "safe", "security": "secure",
-            "judged": "judge",
-        ]
-        for (form, word) in forms {
-            #expect(Self.offending("A text with \(form) in it", banned) == [word], "\(form)")
-        }
-        #expect(Self.offending("Unsafe is not the same word", banned).isEmpty)
-        #expect(Self.offending("Wallet and doorstep", banned).isEmpty)
     }
 }

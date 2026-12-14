@@ -1,0 +1,13 @@
+{
+  "asks": "When does a recipe's lock change?",
+  "answer": "Only when you ask. `ravine recipe update <recipe>` resolves the lock again: the newest commit of `nixpkgs-unstable`, and the newest version of every package the recipe marks `latest`. `ravine recipe update <recipe> <package>` moves that one package — whether from nixpkgs, GitHub or a direct address — and nothing else. A package pinned to an exact version stays at its earlier locked commit or address if `nixpkgs-unstable` has moved past it, instead of blocking the rest of the update; if the newest commit still holds that exact version, it coalesces onto the newest commit. Ravine shows what would change, old version beside new, along with any new licence, checksum or build host, and writes the new lock after your yes. Adding a recipe again after editing it resolves only the lines that changed. Nothing else moves a lock: not a build, not a new computer, not time. On a fresh `add` with no prior lock, an exact version the newest commit does not hold is refused by name and line, and the old lock (if any) stays.",
+  "needs": [
+    "nix-under-recipes-v2",
+    "packages-from-outside-nixpkgs"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "You decide when versions move, single-package updates work uniformly for every package, and exact pins stay put instead of freezing the whole recipe."
+  },
+  "verdict": "take"
+}

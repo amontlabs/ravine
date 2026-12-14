@@ -1,13 +1,13 @@
 //! The builder (`builder.zig`) on the machine's own disk, with a stand-in for the build
-//! computer: the two scenarios of `made-from-a-recipe`, a built disk refused for what it holds
+//! computer: the four scenarios of `made-from-a-recipe`, a built disk refused for what it holds
 //! or lacks, a build stopped at every call, two callers at once, and what a stopped build left.
 //!
 //! The stand-in (`FakeBuild`) does to a real ext4 image what the build script does in a guest:
-//! it fetches each agent the flake names from a table of vendor files and holds it to the
-//! flake's hash, as Nix's fixed-output fetch does, removes the identity files, and writes the
-//! marker. The builder's own check then reads that image with the storage's ext4 reader. No
-//! virtual machine runs here: what a real guest does with the script is not shown by these
-//! tests.
+//! it enforces the build launch's `allow_hosts` on every fetch (including redirects), holds each
+//! direct package the flake names to its locked SHA-256 as Nix's fixed-output fetch does,
+//! removes the identity files, and writes the marker. The builder's own check then reads that
+//! image with the storage's ext4 reader. No virtual machine runs here: what a real guest does
+//! with the script is not shown by these tests.
 
 const std = @import("std");
 const io = @import("io");
@@ -18,6 +18,7 @@ const preflight = @import("preflight.zig");
 const nix = @import("nix.zig");
 const toml = @import("toml.zig");
 const catalog = @import("catalog.zig");
+const resolve = @import("resolve.zig");
 const fixtures = @import("fixtures_test.zig");
 
 const testing = std.testing;
@@ -101,8 +102,12 @@ fn buildOnDisk(img: []u8, hash: *const [nix.hash_hex_len]u8, leaves: Leaves) !vo
 // The stand-in build computer
 // ---------------------------------------------------------------------------------------------
 
-/// A file a vendor serves.
-const VendorFile = struct { url: []const u8, bytes: []const u8 };
+/// A file a vendor serves, with an optional redirect host enforced against `launch.allow_hosts`.
+const VendorFile = struct {
+    url: []const u8,
+    bytes: []const u8,
+    redirect_host: ?[]const u8 = null,
+};
 
 fn hexOf(bytes: []const u8) [nix.hash_hex_len]u8 {
     var digest: [Sha256.digest_length]u8 = undefined;
@@ -110,55 +115,91 @@ fn hexOf(bytes: []const u8) [nix.hash_hex_len]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-const claude_arm64 = "the claude program, for arm64\n";
-const claude_x86_64 = "the claude program, for x86_64\n";
-const codex_arm64 = "the codex archive, for arm64\n";
-const codex_x86_64 = "the codex archive, for x86_64\n";
+const codex_arm64_v1 = "the codex archive v1, for arm64\n";
+const codex_x86_64_v1 = "the codex archive v1, for x86_64\n";
+const codex_arm64_v2 = "the codex archive v2, for arm64\n";
+const codex_x86_64_v2 = "the codex archive v2, for x86_64\n";
 
-/// What the vendors serve for the versions the recipes of these tests pin.
-const vendor = [_]VendorFile{
-    .{ .url = "https://downloads.claude.ai/claude-code-releases/2.1.345/linux-arm64/claude", .bytes = claude_arm64 },
-    .{ .url = "https://downloads.claude.ai/claude-code-releases/2.1.345/linux-x64/claude", .bytes = claude_x86_64 },
-    .{ .url = "https://github.com/openai/codex/releases/download/rust-v0.50.0/codex-aarch64-unknown-linux-musl.tar.gz", .bytes = codex_arm64 },
-    .{ .url = "https://github.com/openai/codex/releases/download/rust-v0.50.0/codex-x86_64-unknown-linux-musl.tar.gz", .bytes = codex_x86_64 },
+const codex_url_arm64_v1 = "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-unknown-linux-musl.tar.gz";
+const codex_url_x86_64_v1 = "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-unknown-linux-musl.tar.gz";
+const codex_url_arm64_v2 = "https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-aarch64-unknown-linux-musl.tar.gz";
+const codex_url_x86_64_v2 = "https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-x86_64-unknown-linux-musl.tar.gz";
+
+const vendor_default = [_]VendorFile{
+    .{ .url = codex_url_arm64_v1, .bytes = codex_arm64_v1, .redirect_host = "release-assets.githubusercontent.com" },
+    .{ .url = codex_url_x86_64_v1, .bytes = codex_x86_64_v1, .redirect_host = "release-assets.githubusercontent.com" },
+    .{ .url = codex_url_arm64_v2, .bytes = codex_arm64_v2, .redirect_host = "release-assets.githubusercontent.com" },
+    .{ .url = codex_url_x86_64_v2, .bytes = codex_x86_64_v2, .redirect_host = "release-assets.githubusercontent.com" },
 };
 
-/// A recipe of packages, both agents, a computer, rules and secrets, with the checksums given
-/// for Claude Code and the right ones for Codex.
-fn recipeWith(claude_arm64_hex: []const u8, claude_x86_64_hex: []const u8) ![]u8 {
-    const codex_arm64_hex = hexOf(codex_arm64);
-    const codex_x86_64_hex = hexOf(codex_x86_64);
-    return std.fmt.allocPrint(gpa,
-        \\system = "ubuntu-26.04"
-        \\
-        \\[packages]
-        \\node = "22"
-        \\python = "3.13"
-        \\git = "latest"
-        \\
-        \\[agents]
-        \\claude-code = {{ version = "2.1.345", sha256_arm64 = "{s}", sha256_x86_64 = "{s}" }}
-        \\codex = {{ version = "0.50.0", sha256_arm64 = "{s}", sha256_x86_64 = "{s}" }}
-        \\
-        \\[computer]
-        \\cpus = 4
-        \\memory = "8G"
-        \\disk = "8G"
-        \\
-        \\[rules]
-        \\allow = ["api.anthropic.com", "github.com"]
-        \\
-        \\[secrets]
-        \\require = ["GITHUB_TOKEN"]
-        \\
-    , .{ claude_arm64_hex, claude_x86_64_hex, &codex_arm64_hex, &codex_x86_64_hex });
+const claude_arm64_dl = [_][]const u8{"https://downloads.claude.ai/claude-code-releases/2.1.337/linux-arm64/claude.zst"};
+const claude_x86_dl = [_][]const u8{"https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude.zst"};
+const agy_arm64_dl = [_][]const u8{"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29/cli_linux_arm64.tar.gz"};
+const agy_x86_dl = [_][]const u8{"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29/cli_linux_x64.tar.gz"};
+const codex_hosts = [_][]const u8{ "github.com", "release-assets.githubusercontent.com" };
+
+/// Builds a `nix.OwnedResolved` matching `fixtures.full` with the real SHA-256 of `vendor_default`
+/// for `codex` (or custom arm64 hex when testing mismatch).
+fn fullResolvedWith(codex_arm64_hex: *const [nix.hash_hex_len]u8) !nix.OwnedResolved {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena_state.deinit();
+    const a = arena_state.allocator();
+    const commits = try a.dupe(nix.NixpkgsCommit, &.{fixtures.commit_a});
+    const x86_hex = hexOf(codex_x86_64_v1);
+    const pkgs = try a.dupe(nix.ResolvedPackage, &.{
+        .{
+            .name = "antigravity-cli",
+            .version = "1.5.29",
+            .kind = .{ .nixpkgs = .{
+                .nixpkgs_index = 0,
+                .unfree = true,
+                .arm64 = .{ .prebuilt = false, .downloads = &agy_arm64_dl },
+                .x86_64 = .{ .prebuilt = false, .downloads = &agy_x86_dl },
+            } },
+        },
+        .{
+            .name = "claude-code",
+            .version = "2.1.337",
+            .kind = .{ .nixpkgs = .{
+                .nixpkgs_index = 0,
+                .unfree = true,
+                .arm64 = .{ .prebuilt = false, .downloads = &claude_arm64_dl },
+                .x86_64 = .{ .prebuilt = false, .downloads = &claude_x86_dl },
+            } },
+        },
+        .{
+            .name = "codex",
+            .version = "0.177.4",
+            .kind = .{ .direct = .{
+                .arm64 = .{ .url = codex_url_arm64_v1, .sha256 = codex_arm64_hex.*, .hosts = &codex_hosts },
+                .x86_64 = .{ .url = codex_url_x86_64_v1, .sha256 = x86_hex, .hosts = &codex_hosts },
+            } },
+        },
+        .{
+            .name = "lychee",
+            .version = "0.24.2",
+            .kind = .{ .nixpkgs = .{ .nixpkgs_index = 0, .unfree = false, .arm64 = .{ .prebuilt = true }, .x86_64 = .{ .prebuilt = true } } },
+        },
+        .{
+            .name = "nodejs_26",
+            .version = "26.14.0",
+            .kind = .{ .nixpkgs = .{ .nixpkgs_index = 0, .unfree = false, .arm64 = .{ .prebuilt = true }, .x86_64 = .{ .prebuilt = true } } },
+        },
+        .{
+            .name = "zig_0_17",
+            .version = "0.17.1",
+            .kind = .{ .nixpkgs = .{ .nixpkgs_index = 0, .unfree = false, .arm64 = .{ .prebuilt = true }, .x86_64 = .{ .prebuilt = true } } },
+        },
+    });
+    return .{
+        .arena = arena_state,
+        .value = .{ .nix_version = nix.default_nix_version, .nixpkgs = commits, .packages = pkgs },
+    };
 }
 
-/// The recipe whose checksums are the ones of what the vendors serve.
-fn validRecipe() ![]u8 {
-    const arm64_hex = hexOf(claude_arm64);
-    const x86_64_hex = hexOf(claude_x86_64);
-    return recipeWith(&arm64_hex, &x86_64_hex);
+fn validFullResolved() !nix.OwnedResolved {
+    const arm64_hex = hexOf(codex_arm64_v1);
+    return fullResolvedWith(&arm64_hex);
 }
 
 const Mode = enum {
@@ -178,7 +219,7 @@ const Mode = enum {
 
 /// What the last launch held, kept for the test to look at.
 const Seen = struct {
-    hosts: [nix.build_hosts.len][]const u8 = undefined,
+    hosts: [nix.build_hosts_max][]const u8 = undefined,
     host_count: usize = 0,
     script: []u8 = &.{},
     arch: catalog.Arch = .arm64,
@@ -191,7 +232,7 @@ const Seen = struct {
 
 const FakeBuild = struct {
     mode: Mode = .ok,
-    vendor: []const VendorFile = &vendor,
+    vendor: []const VendorFile = &vendor_default,
     /// The base system's disk, to say whether a build was handed a copy of it.
     base: []const u8 = &.{},
     /// How many times `poll` says the computer still runs before it says how it ended.
@@ -234,7 +275,15 @@ const FakeBuild = struct {
         return .{ .ctx = self, .poll_fn = doPoll, .kill_and_wait_fn = doKill };
     }
 
-    /// The build as the script runs it: each fetch held to its hash, then the disk.
+    fn hostAllowed(allow_hosts: []const []const u8, host: []const u8) bool {
+        for (allow_hosts) |h| {
+            if (std.mem.eql(u8, h, host)) return true;
+        }
+        return false;
+    }
+
+    /// The build as the script runs it: each direct fetch checked against `allow_hosts` (and any
+    /// redirect host) and held to its locked SHA-256, then the disk.
     fn build(self: *FakeBuild, launch: *const builder.BuildLaunch) !bool {
         var log: std.ArrayList(u8) = .empty;
         defer log.deinit(gpa);
@@ -248,15 +297,27 @@ const FakeBuild = struct {
         try log.appendSlice(gpa, "ravine-recipe: building the recipe\n");
         var fetches = Fetches.of(launch.script, launch.arch);
         while (fetches.next()) |fetch| {
-            const served: ?[]const u8 = for (self.vendor) |file| {
-                if (std.mem.eql(u8, file.url, fetch.url)) break file.bytes;
+            if (catalog.parseHttpsUrl(fetch.url)) |parsed| {
+                if (!hostAllowed(launch.allow_hosts, parsed.host)) {
+                    try log.print(gpa, "error: blocked fetch for '{s}': host '{s}' is not allowed\nravine-recipe: failed at stage nix-build (exit 1)\n", .{ fetch.url, parsed.host });
+                    return false;
+                }
+            }
+            const served: ?VendorFile = for (self.vendor) |file| {
+                if (std.mem.eql(u8, file.url, fetch.url)) break file;
             } else null;
-            const bytes = served orelse {
+            const file = served orelse {
                 try log.print(gpa, "error: unable to download '{s}': HTTP error 404\nravine-recipe: failed at stage nix-build (exit 1)\n", .{fetch.url});
                 return false;
             };
+            if (file.redirect_host) |rhost| {
+                if (!hostAllowed(launch.allow_hosts, rhost)) {
+                    try log.print(gpa, "error: unable to download '{s}': redirect to unapproved host '{s}' blocked\nravine-recipe: failed at stage nix-build (exit 1)\n", .{ fetch.url, rhost });
+                    return false;
+                }
+            }
             var sri: [nix.sri_len]u8 = undefined;
-            const served_hex = hexOf(bytes);
+            const served_hex = hexOf(file.bytes);
             const got = nix.sriOf(&sri, &served_hex);
             if (!std.mem.eql(u8, got, fetch.hash)) {
                 try log.print(gpa, "error: hash mismatch in fixed-output derivation for '{s}':\n         specified: {s}\n            got:    {s}\nravine-recipe: failed at stage nix-build (exit 1)\n", .{ fetch.url, fetch.hash, got });
@@ -331,16 +392,11 @@ const Fetches = struct {
 // The machine, with its flushes left out, a call that fails, and a list of what was done
 // ---------------------------------------------------------------------------------------------
 
-/// The machine itself behind `sys.Sys`, for these tests: a flush is noted and not made, since
-/// nothing here cuts the power (`store_test.zig` does, on the simulated machine); the `fail_at`-th
-/// call fails; and after it every call does when the process `dies` there, as the calls of a
-/// process that is gone.
 const TestSys = struct {
     calls: u64 = 0,
     fail_at: u64 = 0,
     dies: bool = false,
     dead: bool = false,
-    /// Flushes and renames, in order: `flush <file>`, `flushdir <dir>`, `rename <from> -> <to>`.
     trace: std.ArrayList([]u8) = .empty,
     open_files: std.AutoHashMapUnmanaged(sys.Fd, []u8) = .empty,
 
@@ -360,7 +416,6 @@ const TestSys = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    /// Counts a call, and says whether it fails.
     fn struck(self: *TestSys) bool {
         if (self.dead) return true;
         self.calls += 1;
@@ -374,7 +429,6 @@ const TestSys = struct {
         self.trace.append(gpa, line) catch @panic("out of memory in a test");
     }
 
-    /// The index of the first line of the trace at or after `from` that is `line`.
     fn indexOf(self: *const TestSys, from: usize, line: []const u8) ?usize {
         for (self.trace.items[from..], from..) |had, i| {
             if (std.mem.eql(u8, had, line)) return i;
@@ -423,7 +477,6 @@ const TestSys = struct {
         if (of(ctx).struck()) return error.OpenFailed;
         return sys.real.openDir(path);
     }
-    /// A descriptor is closed whatever became of the process: the system closes a dead one's.
     fn close(ctx: *anyopaque, fd: sys.Fd) void {
         const self = of(ctx);
         if (self.open_files.fetchRemove(fd)) |had| gpa.free(had.value);
@@ -579,12 +632,10 @@ const Harness = struct {
         };
     }
 
-    /// The path of `leaf` in the entry of `key`.
     fn entry(h: *const Harness, buf: *sys.PathBuf, key: *const store.CacheKey, leaf: []const u8) ![:0]const u8 {
         return store.cachePath(buf, h.dataDir(), key, leaf);
     }
 
-    /// A new, empty folder for a computer.
     fn computer(h: *const Harness, buf: *sys.PathBuf, name: []const u8) ![:0]const u8 {
         var computers_buf: sys.PathBuf = undefined;
         try sys.mkdirPrivate(try sys.pathZ(&computers_buf, "{s}/computers", .{h.dataDir()}));
@@ -593,7 +644,6 @@ const Harness = struct {
         return dir;
     }
 
-    /// The disk a build of `hash` leaves, as bytes.
     fn builtDisk(h: *const Harness, hash: *const [nix.hash_hex_len]u8) ![]u8 {
         const img = try gpa.dupe(u8, h.base);
         errdefer gpa.free(img);
@@ -605,7 +655,6 @@ const Harness = struct {
         return store.published(&sys.real, gpa, h.dataDir(), key, "base-1");
     }
 
-    /// What the entry's folder holds, but the lock: sorted names joined by spaces.
     fn entryNames(h: *const Harness, key: *const store.CacheKey) ![]u8 {
         var buf: sys.PathBuf = undefined;
         const names = try sys.listDir(gpa, try h.entry(&buf, key, ""));
@@ -629,8 +678,8 @@ const Harness = struct {
 /// What a published entry's folder holds, and nothing else.
 const published_names = "build.log build.sh disk.raw flake.nix lock.json meta.json";
 
-fn keyOf(plan: *const preflight.Plan) !store.CacheKey {
-    var lock = try nix.lockAlloc(gpa, plan.recipe, &nix.Pin.pinned);
+fn keyOf(plan: *const preflight.Plan, resolved: *const nix.Resolved) !store.CacheKey {
+    var lock = try nix.lockAlloc(gpa, plan.recipe, resolved);
     defer lock.deinit(gpa);
     return .{ .arch = plan.arch, .content_hash = lock.content_hash };
 }
@@ -649,7 +698,6 @@ fn expectLacks(text: []const u8, part: []const u8) !void {
     }
 }
 
-/// The first `len` bytes of the file at `path`.
 fn headOf(path: [:0]const u8, len: usize) ![]u8 {
     const fd = try sys.open(path, .read);
     defer sys.close(fd);
@@ -660,7 +708,7 @@ fn headOf(path: [:0]const u8, len: usize) ![]u8 {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The scenarios of `made-from-a-recipe`
+// The four scenarios of `made-from-a-recipe`
 // ---------------------------------------------------------------------------------------------
 
 test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
@@ -672,26 +720,27 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     var fake: FakeBuild = .{};
     defer fake.deinit();
     const cfg = h.config(&s, &fake);
-    const source = try validRecipe();
-    defer gpa.free(source);
+    var resolved = try validFullResolved();
+    defer resolved.deinit();
 
-    // Given a valid recipe that names packages, resources and allowed hosts; when it is
-    // registered, its preflight plan is made, and two computers are made from it.
+    // Given a valid Ravine TOML recipe naming free nixpkgs packages, unfree nixpkgs packages,
+    // a direct GitHub package, resources, and allowed hosts; when it is registered, preflighted,
+    // and two computers are made from it.
     const registry: store.Registry = .{ .s = &s, .data_dir = h.dataDir() };
     var diag: toml.Diagnostic = .{};
-    const registered = try registry.register(gpa, "dev", source, &nix.Pin.pinned, &diag);
+    const registered = try registry.register(gpa, "dev", fixtures.full, &resolved.value, &diag);
     var loaded = try registry.load(gpa, "dev");
     defer loaded.deinit(gpa);
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, loaded.source, .arm64, mac);
+    const plan = try preflight.check(report, loaded.source, &loaded.resolved.value, .arm64, mac);
 
     var build: builder.Report = .{};
-    const first = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.pin, &build);
+    const first = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build);
     var dir_a_buf: sys.PathBuf = undefined;
     const dir_a = try h.computer(&dir_a_buf, "c-000000000000000a");
     const a = try builder.stamp(gpa, &cfg, &first.key, dir_a, plan.disk_mib);
-    const second = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.pin, &build);
+    const second = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build);
     var dir_b_buf: sys.PathBuf = undefined;
     const dir_b = try h.computer(&dir_b_buf, "c-000000000000000b");
     const b = try builder.stamp(gpa, &cfg, &second.key, dir_b, plan.disk_mib);
@@ -710,16 +759,24 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     defer gpa.free(base_now);
     try testing.expectEqualSlices(u8, h.base, base_now);
 
-    // It could reach the hosts a build may, and none the recipe allows its computer alone.
+    // It could reach only the hosts the build needs (Nix + unfree stated downloads + direct hosts),
+    // and none the recipe allows its computer alone (`api.anthropic.com`).
     const hosts = fake.seen.hosts[0..fake.seen.host_count];
     try testing.expectEqual(plan.build_hosts.slice().len, hosts.len);
-    for (hosts) |host| try testing.expect(nix.isBuildHost(host));
-    for (hosts) |host| try testing.expect(!std.mem.eql(u8, host, "api.anthropic.com"));
+    for (hosts) |host| {
+        try testing.expect(plan.build_hosts.contains(host));
+        try testing.expect(!std.mem.eql(u8, host, "api.anthropic.com"));
+    }
+    try testing.expect(plan.build_hosts.contains("downloads.claude.ai"));
+    try testing.expect(plan.build_hosts.contains("storage.googleapis.com"));
+    try testing.expect(plan.build_hosts.contains("release-assets.githubusercontent.com"));
     // It was handed no secret: the script names none, and a launch has no member for one.
     for ([_][]const u8{ "GITHUB_TOKEN", "api.anthropic.com", "SECRET", "TOKEN" }) |refused| try expectLacks(fake.seen.script, refused);
-    // The build is Nix's, evaluated pure, of the recipe's flake.
+    // The build is Nix's, evaluated pure, of the recipe's flake with scoped unfree predicate.
     try expectHolds(fake.seen.script, "--pure-eval");
-    try expectHolds(fake.seen.script, "pkgs.\"nodejs_22\"\n");
+    try expectHolds(fake.seen.script, "pkgs_a.\"nodejs_26\"\n");
+    try expectHolds(fake.seen.script, "allowUnfreePredicate");
+    try expectHolds(fake.seen.script, "$HOME/.local/bin:/nix/var/nix/profiles/ravine/bin:$PATH");
     try expectHolds(fake.seen.script, "built-" ++ registered.content_hash);
 
     // The disk is kept whole, with what it was built from, and nothing a build leaves half done.
@@ -760,10 +817,10 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     _ = ts.indexOf(rename_at, try std.fmt.bufPrint(&line_buf, "flushdir {s}", .{entry_dir})) orelse return error.TestUnexpectedResult;
 
     // then: fresh-identity-per-computer. Each computer has a token of its own, durable in its
-    // folder before its disk: what its guest makes its machine id and SSH host key for.
+    // folder before its disk.
     for ([_]builder.Stamped{ a, b }) |stamped| {
         for (stamped.token) |digit| try testing.expect(std.ascii.isDigit(digit) or (digit >= 'a' and digit <= 'f'));
-        try testing.expectEqual(@as(u64, 8 * 1024 * 1024 * 1024), stamped.disk_bytes);
+        try testing.expectEqual(@as(u64, 20 * 1024 * 1024 * 1024), stamped.disk_bytes);
     }
     try testing.expect(!std.mem.eql(u8, &a.token, &b.token));
     for ([_]struct { [:0]const u8, builder.Stamped }{ .{ dir_a, a }, .{ dir_b, b } }) |made| {
@@ -772,9 +829,7 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
         defer gpa.free(token);
         try testing.expectEqualStrings(&made[1].token, token);
         const computer_disk = try sys.pathZ(&path_buf, "{s}/disk.raw", .{made[0]});
-        // Its disk is the kept disk, grown to what the recipe asks, with nothing of the base
-        // system's identity or the build's on it.
-        try testing.expectEqual(@as(u64, 8 * 1024 * 1024 * 1024), (try sys.stat(computer_disk)).size);
+        try testing.expectEqual(@as(u64, 20 * 1024 * 1024 * 1024), (try sys.stat(computer_disk)).size);
         const head = try headOf(computer_disk, kept.len);
         defer gpa.free(head);
         try testing.expectEqualSlices(u8, kept, head);
@@ -791,7 +846,6 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
         var path_buf: sys.PathBuf = undefined;
         const fd = try sys.open(try sys.pathZ(&path_buf, "{s}/disk.raw", .{dir_a}), .write_existing);
         defer sys.close(fd);
-        // In a block of the file system that no file of the disk uses.
         try sys.pwriteAll(fd, "computer a was here", 60 * image.block_size);
         const kept_after = try fixtures.readFile(disk_path);
         defer gpa.free(kept_after);
@@ -812,13 +866,12 @@ test "recipe-builds-in-isolated-vm-and-stamps-unique-computers" {
     const token_after = try fixtures.readFile(try sys.pathZ(&path_buf, "{s}/fork.token", .{dir_a}));
     defer gpa.free(token_after);
     try testing.expectEqualStrings(&a.token, token_after);
-    // Nothing of a copy is left in the entry.
     const names_after = try h.entryNames(&first.key);
     defer gpa.free(names_after);
     try testing.expectEqualStrings(published_names, names_after);
 }
 
-test "recipe-preflight-refuses-unknown-capability-or-bad-checksum" {
+test "recipe-preflight-refuses-unknown-capability-or-bad-package" {
     var h = try Harness.init();
     defer h.deinit();
     var ts: TestSys = .{};
@@ -832,106 +885,300 @@ test "recipe-preflight-refuses-unknown-capability-or-bad-checksum" {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
 
-    const good = try validRecipe();
-    defer gpa.free(good);
-
-    // Given a recipe with an unsupported capability, an unknown key, or a checksum that is not
-    // one; when its preflight is run. then: refused-fail-closed. Each gives no plan and names
-    // its line, and a build takes a plan: there is nothing to build from and no computer.
-    const arm64_hex = hexOf(claude_arm64);
-    const x86_64_hex = hexOf(claude_x86_64);
+    // Given a recipe with an unsupported capability, unknown key, [agents]/[tools], nested
+    // [packages.foo], or bad direct URL; when preflight runs. then: refused-fail-closed.
     const Case = struct { from: []const u8, to: []const u8, line: u32, reason: toml.Reason, key: []const u8 };
     const unreadable = [_]Case{
-        .{ .from = "[packages]\n", .to = "pieces = [\"claude-code\"]\n[packages]\n", .line = 3, .reason = .pieces, .key = "pieces" },
+        .{ .from = "[packages]\n", .to = "modules = [\"rust\"]\n[packages]\n", .line = 4, .reason = .modules, .key = "modules" },
+        .{ .from = "[packages]\n", .to = "pieces = [\"claude-code\"]\n[packages]\n", .line = 4, .reason = .pieces, .key = "pieces" },
         .{ .from = "cpus = 4\n", .to = "cpus = 4\ngpu = 1\n", .line = 14, .reason = .unknown_key, .key = "gpu" },
         .{ .from = "[rules]\n", .to = "[mounts]\nhome = \"/Users/me\"\n[rules]\n", .line = 17, .reason = .unknown_section, .key = "mounts" },
-        .{ .from = &arm64_hex, .to = "not-a-checksum", .line = 9, .reason = .agent_sha256, .key = "sha256_arm64" },
-        .{ .from = arm64_hex[0..63], .to = arm64_hex[0..62], .line = 9, .reason = .agent_sha256, .key = "sha256_arm64" },
+        .{ .from = "[rules]\n", .to = "[agents]\nclaude-code = \"latest\"\n[rules]\n", .line = 17, .reason = .agents_section, .key = "agents" },
+        .{ .from = "[rules]\n", .to = "[tools]\ncodex = \"github:openai/codex\"\n[rules]\n", .line = 17, .reason = .tools_section, .key = "tools" },
+        .{ .from = "[rules]\n", .to = "[packages.codex]\nfrom = \"github:openai/codex\"\n[rules]\n", .line = 17, .reason = .nested_package, .key = "packages" },
+        .{ .from = "codex = \"github:openai/codex\"\n", .to = "codex = \"http://example.com/codex\"\n", .line = 10, .reason = .package_url, .key = "codex" },
     };
     for (unreadable) |case| {
-        const source = try std.mem.replaceOwned(u8, gpa, good, case.from, case.to);
+        const source = try std.mem.replaceOwned(u8, gpa, fixtures.full, case.from, case.to);
         defer gpa.free(source);
-        try testing.expect(!std.mem.eql(u8, source, good));
-        try testing.expectError(error.Unreadable, preflight.check(report, source, .arm64, mac));
+        try testing.expect(!std.mem.eql(u8, source, fixtures.full));
+        try testing.expectError(error.Unreadable, preflight.check(report, source, null, .arm64, mac));
         const diag = report.outcome.unreadable;
         try testing.expectEqual(case.reason, diag.reason);
         try testing.expectEqual(case.line, diag.line);
         try testing.expectEqualStrings(case.key, diag.key);
-        // What the person is told names the line.
         out.clearRetainingCapacity();
         try report.writeText(&out.writer);
         var line_buf: [32]u8 = undefined;
         try expectHolds(out.written(), try std.fmt.bufPrint(&line_buf, "  line {d}, ", .{case.line}));
         try expectHolds(out.written(), "No computer is made from this recipe:\n");
     }
-    // A recipe that gives no checksum for the architecture the computer runs on.
+
+    // Direct URL targeting a non-public host or missing the computer's architecture is refused.
     {
-        var given_buf: [128]u8 = undefined;
-        const given = try std.fmt.bufPrint(&given_buf, "sha256_arm64 = \"{s}\", ", .{&arm64_hex});
-        const source = try std.mem.replaceOwned(u8, gpa, good, given, "");
-        defer gpa.free(source);
-        try testing.expect(!std.mem.eql(u8, source, good));
-        try testing.expectError(error.Refused, preflight.check(report, source, .arm64, mac));
+        const bad_host =
+            \\system = "ubuntu-26.04"
+            \\[packages]
+            \\codex = "https://127.0.0.1/codex.tar.gz"
+            \\
+        ;
+        try testing.expectError(error.Refused, preflight.check(report, bad_host, null, .arm64, mac));
         const problems = report.outcome.refused.slice();
         try testing.expectEqual(@as(usize, 1), problems.len);
-        try testing.expectEqual(preflight.Reason.agent_checksum_missing, problems[0].reason);
-        try testing.expectEqual(@as(u32, 9), problems[0].line);
-        try testing.expectEqualStrings("claude-code", problems[0].subject);
+        try testing.expectEqual(preflight.Reason.host_loopback, problems[0].reason);
+        try testing.expectEqualStrings("127.0.0.1", problems[0].subject);
     }
-    // No refusal reached a build: nothing was started, and no folder was made for a disk.
+    {
+        const missing_arch =
+            \\system = "ubuntu-26.04"
+            \\[packages]
+            \\codex = { x86_64 = "https://example.com/codex-x86_64.tar.gz" }
+            \\
+        ;
+        try testing.expectError(error.Refused, preflight.check(report, missing_arch, null, .arm64, mac));
+        const problems = report.outcome.refused.slice();
+        try testing.expectEqual(@as(usize, 1), problems.len);
+        try testing.expectEqual(preflight.Reason.package_arch_missing, problems[0].reason);
+        try testing.expectEqualStrings("codex", problems[0].subject);
+    }
+
+    // Ambiguous GitHub release and uncached nixpkgs with unstated downloads fail closed in resolver.
+    {
+        const recipe = try gpa.create(toml.Recipe);
+        defer gpa.destroy(recipe);
+        var diag: toml.Diagnostic = .{};
+        try toml.parseInto(recipe, fixtures.full, &diag);
+        var res_report: resolve.Report = .{};
+        const ambig =
+            "{\"nixpkgs_head\":{\"rev\":\"" ++ fixtures.rev_a ++ "\",\"nar_hash\":\"" ++ fixtures.nar_a ++ "\"}," ++
+            "\"packages\":[{\"name\":\"codex\",\"status\":\"ambiguous_asset\",\"detail\":\"multiple arm64 assets\"}]}";
+        try testing.expectError(error.AmbiguousAsset, resolve.parseAndMerge(gpa, recipe, null, .add, .all, ambig, &res_report));
+        try testing.expectEqualStrings("codex", res_report.package());
+
+        const unstated =
+            "{\"nixpkgs_head\":{\"rev\":\"" ++ fixtures.rev_a ++ "\",\"nar_hash\":\"" ++ fixtures.nar_a ++ "\"}," ++
+            "\"packages\":[{\"name\":\"claude-code\",\"status\":\"unstated_downloads\",\"detail\":\"uncached compile\"}]}";
+        try testing.expectError(error.UnstatedDownloads, resolve.parseAndMerge(gpa, recipe, null, .add, .all, unstated, &res_report));
+        try testing.expectEqualStrings("claude-code", res_report.package());
+    }
+
+    // No refusal reached a build: nothing was started, and no folder was made for a lock or disk.
     try testing.expectEqual(@as(u32, 0), fake.spawns.load(.acquire));
     var recipes_buf: sys.PathBuf = undefined;
     try testing.expect(!fixtures.exists(try sys.pathZ(&recipes_buf, "{s}/recipes", .{h.dataDir()})));
 
-    // A recipe whose checksum is one, and is not the checksum of what the vendor serves: its
-    // preflight has nothing to refuse, and its build does, as the fixed-output fetch fails.
-    const wrong = try recipeWith(fixtures.sha_a, &x86_64_hex);
-    defer gpa.free(wrong);
-    const wrong_plan = try preflight.check(report, wrong, .arm64, mac);
-    const wrong_key = try keyOf(wrong_plan);
-    var build: builder.Report = .{};
-    try testing.expectError(error.BuildFailed, builder.ensureBuilt(gpa, &cfg, wrong_plan, &nix.Pin.pinned, &build));
-    try testing.expectEqual(builder.Report.Failure.exited, build.failure);
-    try testing.expectEqualStrings("nix-build", build.stage());
-    // The failure names the download and both checksums.
-    try expectHolds(build.logTail(), "hash mismatch in fixed-output derivation for 'https://downloads.claude.ai/claude-code-releases/2.1.345/linux-arm64/claude'");
-    var sri: [nix.sri_len]u8 = undefined;
-    try expectHolds(build.logTail(), nix.sriOf(&sri, fixtures.sha_a));
-    try expectHolds(build.logTail(), nix.sriOf(&sri, &arm64_hex));
-    // No disk is kept, and no computer is made from the recipe.
-    try testing.expect(!try h.published(&wrong_key));
-    var path_buf: sys.PathBuf = undefined;
-    try testing.expect(!fixtures.exists(try h.entry(&path_buf, &wrong_key, store.disk_file)));
-    try testing.expect(!fixtures.exists(try h.entry(&path_buf, &wrong_key, store.disk_tmp_file)));
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try h.computer(&dir_buf, "c-0000000000000001");
-    try testing.expectError(error.NotBuilt, builder.stamp(gpa, &cfg, &wrong_key, dir, wrong_plan.disk_mib));
-    try testing.expect(!fixtures.exists(try sys.pathZ(&path_buf, "{s}/disk.raw", .{dir})));
-    try testing.expect(!fixtures.exists(try sys.pathZ(&path_buf, "{s}/fork.token", .{dir})));
-    // A vendor that no longer serves the version fails the build the same way.
-    fake.vendor = vendor[1..];
-    const gone_plan = try preflight.check(report, good, .arm64, mac);
-    try testing.expectError(error.BuildFailed, builder.ensureBuilt(gpa, &cfg, gone_plan, &nix.Pin.pinned, &build));
-    try expectHolds(build.logTail(), "unable to download 'https://downloads.claude.ai/claude-code-releases/2.1.345/linux-arm64/claude'");
-    const gone_key = try keyOf(gone_plan);
-    try testing.expect(!try h.published(&gone_key));
-    fake.vendor = &vendor;
-
-    // contrast: the recipe with the checksums of what the vendors serve passes preflight and
-    // builds, with the same build computer, and a computer is made from it.
-    const plan = try preflight.check(report, good, .arm64, mac);
+    // contrast: the valid recipe with free nixpkgs, unfree stated-download nixpkgs, and an
+    // unambiguous direct package passes preflight, builds, and stamps a computer.
+    var resolved = try validFullResolved();
+    defer resolved.deinit();
+    const plan = try preflight.check(report, fixtures.full, &resolved.value, .arm64, mac);
     out.clearRetainingCapacity();
     try report.writeText(&out.writer);
-    try expectHolds(out.written(), "A computer of ubuntu-26.04 on arm64\n");
-    const spawns_before = fake.spawns.load(.acquire);
-    const built = try builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build);
+    try expectHolds(out.written(), "A computer of ubuntu-26.04 on arm64 (Nix ");
+    try expectHolds(out.written(), "Read before you say yes\n");
+    var build: builder.Report = .{};
+    const built = try builder.ensureBuilt(gpa, &cfg, plan, &resolved.value, &build);
     try testing.expect(built.built);
     try testing.expectEqual(builder.Report.Failure.none, build.failure);
-    try testing.expectEqual(spawns_before + 1, fake.spawns.load(.acquire));
     try testing.expect(try h.published(&built.key));
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try h.computer(&dir_buf, "c-0000000000000001");
     const stamped = try builder.stamp(gpa, &cfg, &built.key, dir, plan.disk_mib);
+    var path_buf: sys.PathBuf = undefined;
     try testing.expect(fixtures.exists(try sys.pathZ(&path_buf, "{s}/disk.raw", .{dir})));
     try testing.expectEqual(@as(usize, builder.token_len), stamped.token.len);
+}
+
+test "package-download-differs-from-the-lock" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var ts: TestSys = .{};
+    defer ts.deinit();
+    const s = ts.ops();
+    var fake: FakeBuild = .{};
+    defer fake.deinit();
+    const cfg = h.config(&s, &fake);
+    const registry: store.Registry = .{ .s = &s, .data_dir = h.dataDir() };
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+
+    // Register a recipe with a valid lock.
+    var resolved = try validFullResolved();
+    defer resolved.deinit();
+    var diag: toml.Diagnostic = .{};
+    _ = try registry.register(gpa, "dev", fixtures.full, &resolved.value, &diag);
+    var loaded = try registry.load(gpa, "dev");
+    defer loaded.deinit(gpa);
+    const lock_before = try gpa.dupe(u8, loaded.lock_text);
+    defer gpa.free(lock_before);
+    const plan = try preflight.check(report, loaded.source, &loaded.resolved.value, .arm64, mac);
+    const key = try keyOf(plan, &loaded.resolved.value);
+
+    var build: builder.Report = .{};
+    var path_buf: sys.PathBuf = undefined;
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try h.computer(&dir_buf, "c-0000000000000001");
+
+    // 1. Upstream now serves different bytes for `codex` than the lock's SHA-256.
+    const tampered_vendor = [_]VendorFile{
+        .{ .url = codex_url_arm64_v1, .bytes = "tampered bytes served by upstream\n", .redirect_host = "release-assets.githubusercontent.com" },
+    };
+    fake.vendor = &tampered_vendor;
+    try testing.expectError(error.BuildFailed, builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build));
+    try testing.expectEqual(builder.Report.Failure.exited, build.failure);
+    try testing.expectEqualStrings("nix-build", build.stage());
+    // then: names-the-package & checksum mismatch.
+    try expectHolds(build.logTail(), codex_url_arm64_v1);
+    try expectHolds(build.logTail(), "hash mismatch");
+    // then: no-disk-kept.
+    try testing.expect(!try h.published(&key));
+    try testing.expect(!fixtures.exists(try h.entry(&path_buf, &key, store.disk_file)));
+    try testing.expectError(error.NotBuilt, builder.stamp(gpa, &cfg, &key, dir, plan.disk_mib));
+    // then: lock-unchanged.
+    var after_mismatch = try registry.load(gpa, "dev");
+    defer after_mismatch.deinit(gpa);
+    try testing.expectEqualStrings(lock_before, after_mismatch.lock_text);
+
+    // 2. Upstream now redirects `codex` to an unapproved host (`evil.example.com`).
+    const redirect_vendor = [_]VendorFile{
+        .{ .url = codex_url_arm64_v1, .bytes = codex_arm64_v1, .redirect_host = "evil.example.com" },
+    };
+    fake.vendor = &redirect_vendor;
+    try testing.expectError(error.BuildFailed, builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build));
+    try expectHolds(build.logTail(), "unapproved host 'evil.example.com'");
+    try testing.expect(!try h.published(&key));
+    var after_redirect = try registry.load(gpa, "dev");
+    defer after_redirect.deinit(gpa);
+    try testing.expectEqualStrings(lock_before, after_redirect.lock_text);
+
+    // contrast: with the bytes and approved redirect host the lock names, the same build succeeds.
+    fake.vendor = &vendor_default;
+    const built = try builder.ensureBuilt(gpa, &cfg, plan, &loaded.resolved.value, &build);
+    try testing.expect(built.built);
+    try testing.expect(try h.published(&built.key));
+    _ = try builder.stamp(gpa, &cfg, &built.key, dir, plan.disk_mib);
+    try testing.expect(fixtures.exists(try sys.pathZ(&path_buf, "{s}/disk.raw", .{dir})));
+}
+
+test "lock-moves-only-on-update" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var ts: TestSys = .{};
+    defer ts.deinit();
+    const s = ts.ops();
+    var fake: FakeBuild = .{};
+    defer fake.deinit();
+    const cfg = h.config(&s, &fake);
+    const registry: store.Registry = .{ .s = &s, .data_dir = h.dataDir() };
+    const report = try gpa.create(preflight.Report);
+    defer gpa.destroy(report);
+
+    const src =
+        \\system = "ubuntu-26.04"
+        \\
+        \\[packages]
+        \\nodejs_26 = "latest"
+        \\lychee = "0.24.2"
+        \\codex = "github:openai/codex"
+        \\
+    ;
+    const recipe = try gpa.create(toml.Recipe);
+    defer gpa.destroy(recipe);
+    var diag: toml.Diagnostic = .{};
+    try toml.parseInto(recipe, src, &diag);
+
+    const codex_arm_v1 = hexOf(codex_arm64_v1);
+    const codex_x86_v1 = hexOf(codex_x86_64_v1);
+    const codex_arm_v2 = hexOf(codex_arm64_v2);
+    const codex_x86_v2 = hexOf(codex_x86_64_v2);
+
+    const guest_v1 = try std.fmt.allocPrint(gpa,
+        \\{{
+        \\  "nixpkgs_head": {{ "rev": "{s}", "nar_hash": "{s}" }},
+        \\  "packages": [
+        \\    {{ "name": "codex", "status": "ok", "version": "0.177.4",
+        \\      "arm64": {{ "url": "{s}", "sha256": "{s}", "hosts": ["github.com", "release-assets.githubusercontent.com"] }},
+        \\      "x86_64": {{ "url": "{s}", "sha256": "{s}", "hosts": ["github.com", "release-assets.githubusercontent.com"] }} }},
+        \\    {{ "name": "lychee", "status": "ok", "version": "0.24.2", "unfree": false, "arm64": {{ "prebuilt": true }}, "x86_64": {{ "prebuilt": true }} }},
+        \\    {{ "name": "nodejs_26", "status": "ok", "version": "26.14.0", "unfree": false, "arm64": {{ "prebuilt": true }}, "x86_64": {{ "prebuilt": true }} }}
+        \\  ]
+        \\}}
+    , .{ fixtures.rev_a, fixtures.nar_a, codex_url_arm64_v1, &codex_arm_v1, codex_url_x86_64_v1, &codex_x86_v1 });
+    defer gpa.free(guest_v1);
+
+    const guest_v2 = try std.fmt.allocPrint(gpa,
+        \\{{
+        \\  "nixpkgs_head": {{ "rev": "{s}", "nar_hash": "{s}" }},
+        \\  "packages": [
+        \\    {{ "name": "codex", "status": "ok", "version": "0.179.0",
+        \\      "arm64": {{ "url": "{s}", "sha256": "{s}", "hosts": ["github.com", "release-assets.githubusercontent.com"] }},
+        \\      "x86_64": {{ "url": "{s}", "sha256": "{s}", "hosts": ["github.com", "release-assets.githubusercontent.com"] }} }},
+        \\    {{ "name": "lychee", "status": "ok", "version": "0.25.0", "unfree": false, "arm64": {{ "prebuilt": true }}, "x86_64": {{ "prebuilt": true }} }},
+        \\    {{ "name": "nodejs_26", "status": "ok", "version": "26.15.1", "unfree": false, "arm64": {{ "prebuilt": true }}, "x86_64": {{ "prebuilt": true }} }}
+        \\  ]
+        \\}}
+    , .{ fixtures.rev_b, fixtures.nar_b, codex_url_arm64_v2, &codex_arm_v2, codex_url_x86_64_v2, &codex_x86_v2 });
+    defer gpa.free(guest_v2);
+
+    // 1. Add, build, and stamp the first computer.
+    var res_report: resolve.Report = .{};
+    var res1 = try resolve.parseAndMerge(gpa, recipe, null, .add, .all, guest_v1, &res_report);
+    defer res1.deinit();
+    const reg1 = try registry.register(gpa, "dev", src, &res1.value, &diag);
+    var loaded1 = try registry.load(gpa, "dev");
+    defer loaded1.deinit(gpa);
+    const lock1 = try gpa.dupe(u8, loaded1.lock_text);
+    defer gpa.free(lock1);
+
+    const plan1 = try preflight.check(report, loaded1.source, &loaded1.resolved.value, .arm64, mac);
+    var build: builder.Report = .{};
+    const b1 = try builder.ensureBuilt(gpa, &cfg, plan1, &loaded1.resolved.value, &build);
+    try testing.expect(b1.built);
+    var dir1_buf: sys.PathBuf = undefined;
+    const dir1 = try h.computer(&dir1_buf, "c-0000000000000001");
+    _ = try builder.stamp(gpa, &cfg, &b1.key, dir1, plan1.disk_mib);
+
+    // then: build-does-not-move-the-lock (building again reuses the kept disk and leaves lock unchanged).
+    const b1_again = try builder.ensureBuilt(gpa, &cfg, plan1, &loaded1.resolved.value, &build);
+    try testing.expect(!b1_again.built);
+    try testing.expectEqual(@as(u32, 1), fake.spawns.load(.acquire));
+    var reloaded1 = try registry.load(gpa, "dev");
+    defer reloaded1.deinit(gpa);
+    try testing.expectEqualStrings(lock1, reloaded1.lock_text);
+
+    // 2. Upstream moves all three forward; user runs `update` and stamps a second computer.
+    var res2 = try resolve.parseAndMerge(gpa, recipe, &loaded1.resolved.value, .update, .all, guest_v2, &res_report);
+    defer res2.deinit();
+    const reg2 = try registry.register(gpa, "dev", src, &res2.value, &diag);
+    var loaded2 = try registry.load(gpa, "dev");
+    defer loaded2.deinit(gpa);
+
+    // then: update-moves-latest-and-keeps-pin.
+    try testing.expect(!std.mem.eql(u8, &reg1.content_hash, &reg2.content_hash));
+    try testing.expectEqualStrings("26.15.1", loaded2.resolved.value.findPackage("nodejs_26").?.version);
+    try testing.expectEqualStrings("0.179.0", loaded2.resolved.value.findPackage("codex").?.version);
+    try testing.expectEqualStrings("0.24.2", loaded2.resolved.value.findPackage("lychee").?.version);
+    try testing.expectEqual(@as(usize, 2), loaded2.resolved.value.nixpkgs.len);
+
+    const plan2 = try preflight.check(report, loaded2.source, &loaded2.resolved.value, .arm64, mac);
+    const b2 = try builder.ensureBuilt(gpa, &cfg, plan2, &loaded2.resolved.value, &build);
+    try testing.expect(b2.built);
+    try testing.expectEqual(@as(u32, 2), fake.spawns.load(.acquire));
+    var dir2_buf: sys.PathBuf = undefined;
+    const dir2 = try h.computer(&dir2_buf, "c-0000000000000002");
+    _ = try builder.stamp(gpa, &cfg, &b2.key, dir2, plan2.disk_mib);
+
+    // then: old-computer-untouched (computer 1's disk still carries the old hash marker while
+    // computer 2's disk carries the new hash marker).
+    var p1_buf: sys.PathBuf = undefined;
+    var p2_buf: sys.PathBuf = undefined;
+    const disk1 = try sys.pathZ(&p1_buf, "{s}/disk.raw", .{dir1});
+    const disk2 = try sys.pathZ(&p2_buf, "{s}/disk.raw", .{dir2});
+    var checked: builder.Report = .{};
+    try builder.checkDisk(gpa, disk1, &reg1.content_hash, &checked);
+    try testing.expectError(error.DiskRefused, builder.checkDisk(gpa, disk1, &reg2.content_hash, &checked));
+    try builder.checkDisk(gpa, disk2, &reg2.content_hash, &checked);
+    try testing.expectError(error.DiskRefused, builder.checkDisk(gpa, disk2, &reg1.content_hash, &checked));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -939,7 +1186,6 @@ test "recipe-preflight-refuses-unknown-capability-or-bad-checksum" {
 // ---------------------------------------------------------------------------------------------
 
 test "what a build computer is started with has no member for a secret" {
-    // A member added to a launch is added here too, where it is read.
     const want = [_][]const u8{ "disk_path", "script", "script_path", "allow_hosts", "arch", "content_hash", "cpus", "mem_mib", "log_path" };
     const names = @typeInfo(builder.BuildLaunch).@"struct".field_names;
     try testing.expectEqual(want.len, names.len);
@@ -964,11 +1210,11 @@ test "a built disk that holds an identity, lacks its marker or was not unmounted
         const cfg = h.config(&s, &fake);
         const report = try gpa.create(preflight.Report);
         defer gpa.destroy(report);
-        const plan = try preflight.check(report, fixtures.packages_only, .arm64, mac);
-        const key = try keyOf(plan);
+        const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+        const key = try keyOf(plan, &fixtures.packages_only_resolved);
 
         var build: builder.Report = .{};
-        try testing.expectError(error.DiskRefused, builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build));
+        try testing.expectError(error.DiskRefused, builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build));
         try testing.expectEqual(case.failure, build.failure);
         try testing.expectEqualStrings(case.refused, build.refused);
         try testing.expect(!try h.published(&key));
@@ -977,9 +1223,8 @@ test "a built disk that holds an identity, lacks its marker or was not unmounted
         try testing.expect(!fixtures.exists(try h.entry(&path_buf, &key, store.disk_tmp_file)));
         try testing.expect(!fixtures.exists(try h.entry(&path_buf, &key, store.meta_file)));
 
-        // The same recipe, built by a computer that does all of it, is kept.
         fake.mode = .ok;
-        const built = try builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build);
+        const built = try builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build);
         try testing.expect(built.built);
         try testing.expect(try h.published(&key));
         try testing.expectEqual(@as(u32, 2), fake.spawns.load(.acquire));
@@ -993,19 +1238,16 @@ test "each identity file a kept disk may not hold is one the check finds" {
     var path_buf: sys.PathBuf = undefined;
     const path = try sys.pathZ(&path_buf, "{s}/disk.raw", .{h.tmp.path()});
 
-    // The built disk passes, and the base system's own disk does not.
     const built = try h.builtDisk(&hash);
     defer gpa.free(built);
     try fixtures.writeFile(path, built);
     var report: builder.Report = .{};
     try builder.checkDisk(gpa, path, &hash, &report);
     try testing.expectError(error.DiskRefused, builder.checkDisk(gpa, h.basePath(), &hash, &report));
-    // A marker of another recipe is not this recipe's.
     report = .{};
     try testing.expectError(error.DiskRefused, builder.checkDisk(gpa, path, fixtures.sha_b, &report));
     try testing.expectEqual(builder.Report.Failure.disk_unfinished, report.failure);
 
-    // One identity file put back at a time.
     const Planted = struct { dir: u64, name: []const u8, path: []const u8 };
     const planted = [_]Planted{
         .{ .dir = dbus_block, .name = "machine-id", .path = "/var/lib/dbus/machine-id" },
@@ -1030,7 +1272,6 @@ test "each identity file a kept disk may not hold is one the check finds" {
         try testing.expectEqualStrings(plant.path, report.refused);
     }
 
-    // What is no file system at all.
     try fixtures.writeFile(path, "not a disk");
     report = .{};
     try testing.expectError(error.DiskRefused, builder.checkDisk(gpa, path, &hash, &report));
@@ -1045,57 +1286,51 @@ test "a build computer that cannot start, never ends, or is called off keeps not
     const s = ts.ops();
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, .arm64, mac);
-    const key = try keyOf(plan);
+    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    const key = try keyOf(plan, &fixtures.packages_only_resolved);
     var build: builder.Report = .{};
     var path_buf: sys.PathBuf = undefined;
 
-    // It cannot start: what it said is in the report.
     {
         var fake: FakeBuild = .{ .mode = .cannot_start };
         defer fake.deinit();
         const cfg = h.config(&s, &fake);
-        try testing.expectError(error.BuildFailed, builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build));
+        try testing.expectError(error.BuildFailed, builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build));
         try testing.expectEqual(builder.Report.Failure.runner, build.failure);
         try expectHolds(build.logTail(), "libkrun is not there");
         try testing.expectEqual(@as(u32, 0), fake.kills.load(.acquire));
     }
-    // It never powers off: it is ended once the build's time is up.
     {
         var fake: FakeBuild = .{ .mode = .hangs };
         defer fake.deinit();
         var cfg = h.config(&s, &fake);
         cfg.build_timeout_ms = 20;
-        try testing.expectError(error.BuildTimedOut, builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build));
+        try testing.expectError(error.BuildTimedOut, builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build));
         try testing.expectEqual(builder.Report.Failure.timed_out, build.failure);
         try testing.expectEqual(@as(u32, 1), fake.kills.load(.acquire));
     }
-    // It is called off while it runs: it is ended.
     {
         var stop: std.atomic.Value(bool) = .init(false);
         var fake: FakeBuild = .{ .mode = .hangs, .stop_flag = &stop, .stop_after = 3 };
         defer fake.deinit();
         var cfg = h.config(&s, &fake);
         cfg.stopping = &stop;
-        try testing.expectError(error.Cancelled, builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build));
+        try testing.expectError(error.Cancelled, builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build));
         try testing.expectEqual(@as(u32, 1), fake.kills.load(.acquire));
-        // Called off before it starts, no computer is started.
-        try testing.expectError(error.Cancelled, builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build));
+        try testing.expectError(error.Cancelled, builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build));
         try testing.expectEqual(@as(u32, 1), fake.spawns.load(.acquire));
     }
-    // The base system's disk is not there.
     {
         var fake: FakeBuild = .{};
         defer fake.deinit();
         var cfg = h.config(&s, &fake);
         cfg.base_disk_path = "/nonexistent/base/disk.raw";
-        try testing.expectError(error.BaseMissing, builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build));
+        try testing.expectError(error.BaseMissing, builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build));
         try testing.expectEqual(@as(u32, 0), fake.spawns.load(.acquire));
     }
     try testing.expect(!try h.published(&key));
     try testing.expect(!fixtures.exists(try h.entry(&path_buf, &key, store.disk_file)));
     try testing.expect(!fixtures.exists(try h.entry(&path_buf, &key, store.disk_tmp_file)));
-    // A recipe that was never built has no disk to copy.
     var dir_buf: sys.PathBuf = undefined;
     var fake: FakeBuild = .{};
     defer fake.deinit();
@@ -1114,12 +1349,10 @@ test "what a stopped build left is removed by the next, and a disk kept for anot
     var cfg = h.config(&s, &fake);
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, .arm64, mac);
-    const key = try keyOf(plan);
+    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    const key = try keyOf(plan, &fixtures.packages_only_resolved);
     var build: builder.Report = .{};
 
-    // A disk half built, a copy never moved to its computer, a file never renamed into place,
-    // and a disk with nothing that says what it was built from.
     var path_buf: sys.PathBuf = undefined;
     for ([_][]const u8{ "recipes", "recipes/cache" }) |dir| try sys.mkdirPrivate(try sys.pathZ(&path_buf, "{s}/{s}", .{ h.dataDir(), dir }));
     try sys.mkdirPrivate(try h.entry(&path_buf, &key, ""));
@@ -1128,14 +1361,14 @@ test "what a stopped build left is removed by the next, and a disk kept for anot
     }
     try testing.expect(!try h.published(&key));
 
-    const first = try builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build);
+    const first = try builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build);
     try testing.expect(first.built);
     try testing.expect(try h.published(&key));
-    // A recipe with no agent is built in a computer that reaches no vendor of one.
+    // A recipe with only prebuilt free nixpkgs packages reaches only Nix's 5 base hosts.
     try testing.expectEqual(@as(usize, 5), fake.seen.host_count);
     for (fake.seen.hosts[0..fake.seen.host_count]) |host| {
         try testing.expect(!std.mem.eql(u8, host, "downloads.claude.ai"));
-        try testing.expect(!std.mem.eql(u8, host, "objects.githubusercontent.com"));
+        try testing.expect(!std.mem.eql(u8, host, "release-assets.githubusercontent.com"));
     }
     const names = try h.entryNames(&key);
     defer gpa.free(names);
@@ -1146,26 +1379,23 @@ test "what a stopped build left is removed by the next, and a disk kept for anot
     defer gpa.free(want);
     try testing.expectEqualSlices(u8, want, kept);
 
-    // The same recipe on another base system: the disk kept for the first is not this one's.
     cfg.base_id = "base-2";
-    const again = try builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build);
+    const again = try builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build);
     try testing.expect(again.built);
     try testing.expectEqual(@as(u32, 2), fake.spawns.load(.acquire));
     try testing.expect(!try h.published(&key));
     try testing.expect(try store.published(&sys.real, gpa, h.dataDir(), &key, "base-2"));
-    // And kept for that base, it is found.
-    const found = try builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build);
+    const found = try builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build);
     try testing.expect(!found.built);
     try testing.expectEqual(@as(u32, 2), fake.spawns.load(.acquire));
 
-    // Another architecture and another recipe each have a disk of their own.
-    const x86 = try preflight.check(report, fixtures.packages_only, .x86_64, mac);
-    const x86_built = try builder.ensureBuilt(gpa, &cfg, x86, &nix.Pin.pinned, &build);
+    const x86 = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .x86_64, mac);
+    const x86_built = try builder.ensureBuilt(gpa, &cfg, x86, &fixtures.packages_only_resolved, &build);
     try testing.expect(x86_built.built);
     try testing.expectEqual(catalog.Arch.x86_64, fake.seen.arch);
     try testing.expectEqualStrings(&key.content_hash, &x86_built.key.content_hash);
-    const other = try preflight.check(report, fixtures.bare, .arm64, mac);
-    const other_built = try builder.ensureBuilt(gpa, &cfg, other, &nix.Pin.pinned, &build);
+    const other = try preflight.check(report, fixtures.bare, &fixtures.bare_resolved, .arm64, mac);
+    const other_built = try builder.ensureBuilt(gpa, &cfg, other, &fixtures.bare_resolved, &build);
     try testing.expect(other_built.built);
     try testing.expect(!std.mem.eql(u8, &key.content_hash, &other_built.key.content_hash));
     try testing.expectEqual(@as(u32, 4), fake.spawns.load(.acquire));
@@ -1174,14 +1404,13 @@ test "what a stopped build left is removed by the next, and a disk kept for anot
 const Struck = enum { fails, dies };
 
 test "a build stopped at any call leaves no disk or the whole one, and the next build keeps it" {
-    const source = try validRecipe();
-    defer gpa.free(source);
+    var resolved = try validFullResolved();
+    defer resolved.deinit();
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, source, .arm64, mac);
-    const key = try keyOf(plan);
+    const plan = try preflight.check(report, fixtures.full, &resolved.value, .arm64, mac);
+    const key = try keyOf(plan, &resolved.value);
 
-    // How many calls a build makes.
     const calls: u64 = blk: {
         var h = try Harness.init();
         defer h.deinit();
@@ -1192,7 +1421,7 @@ test "a build stopped at any call leaves no disk or the whole one, and the next 
         defer fake.deinit();
         const cfg = h.config(&s, &fake);
         var build: builder.Report = .{};
-        _ = try builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build);
+        _ = try builder.ensureBuilt(gpa, &cfg, plan, &resolved.value, &build);
         break :blk ts.calls;
     };
     try testing.expect(calls > 30);
@@ -1216,9 +1445,8 @@ test "a build stopped at any call leaves no disk or the whole one, and the next 
             const s = ts.ops();
             const cfg = h.config(&s, &fake);
             var build: builder.Report = .{};
-            const done = if (builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build)) |_| true else |_| false;
+            const done = if (builder.ensureBuilt(gpa, &cfg, plan, &resolved.value, &build)) |_| true else |_| false;
 
-            // A disk under the kept disk's name is the whole built disk, with what says so.
             if (fixtures.exists(disk_path)) {
                 const kept = try fixtures.readFile(disk_path);
                 defer gpa.free(kept);
@@ -1229,15 +1457,13 @@ test "a build stopped at any call leaves no disk or the whole one, and the next 
                 try testing.expect(!try h.published(&key));
                 kept_none += 1;
             }
-            // A build that returned kept its disk.
             if (done) try testing.expect(try h.published(&key));
 
-            // The next process, with nothing failing, finds the disk or builds it.
             var next: TestSys = .{};
             defer next.deinit();
             const next_s = next.ops();
             const next_cfg = h.config(&next_s, &fake);
-            _ = try builder.ensureBuilt(gpa, &next_cfg, plan, &nix.Pin.pinned, &build);
+            _ = try builder.ensureBuilt(gpa, &next_cfg, plan, &resolved.value, &build);
             try testing.expect(try h.published(&key));
             const kept = try fixtures.readFile(disk_path);
             defer gpa.free(kept);
@@ -1246,12 +1472,10 @@ test "a build stopped at any call leaves no disk or the whole one, and the next 
             defer gpa.free(names);
             try testing.expectEqualStrings(published_names, names);
             try testing.expect(fake.spawns.load(.acquire) <= 2);
-            // And a computer is made from it.
             var dir_buf: sys.PathBuf = undefined;
             _ = try builder.stamp(gpa, &next_cfg, &key, try h.computer(&dir_buf, "c-0000000000000003"), 0);
         }
     }
-    // The sweep stopped builds before the disk was kept, and after.
     try testing.expect(kept_none > 0);
     try testing.expect(kept_whole > 0);
 }
@@ -1259,8 +1483,8 @@ test "a build stopped at any call leaves no disk or the whole one, and the next 
 test "a copy for a computer stopped at any call leaves the folder with no disk or the whole one" {
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, .arm64, mac);
-    const key = try keyOf(plan);
+    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
+    const key = try keyOf(plan, &fixtures.packages_only_resolved);
 
     var h = try Harness.init();
     defer h.deinit();
@@ -1274,7 +1498,7 @@ test "a copy for a computer stopped at any call leaves the folder with no disk o
         const s = ts.ops();
         const cfg = h.config(&s, &fake);
         var build: builder.Report = .{};
-        _ = try builder.ensureBuilt(gpa, &cfg, plan, &nix.Pin.pinned, &build);
+        _ = try builder.ensureBuilt(gpa, &cfg, plan, &fixtures.packages_only_resolved, &build);
     }
     const kept = try fixtures.readFile(kept_path);
     defer gpa.free(kept);
@@ -1307,7 +1531,6 @@ test "a copy for a computer stopped at any call leaves the folder with no disk o
             var path_buf: sys.PathBuf = undefined;
             const computer_disk = try sys.pathZ(&path_buf, "{s}/disk.raw", .{dir});
             if (fixtures.exists(computer_disk)) {
-                // The disk is whole, and its token was there before it.
                 const disk = try fixtures.readFile(computer_disk);
                 defer gpa.free(disk);
                 try testing.expectEqualSlices(u8, kept, disk[0..kept.len]);
@@ -1321,7 +1544,6 @@ test "a copy for a computer stopped at any call leaves the folder with no disk o
                 try testing.expect(!done);
                 without += 1;
             }
-            // The kept disk is as it was, whatever became of the copy.
             const kept_now = try fixtures.readFile(kept_path);
             defer gpa.free(kept_now);
             try testing.expectEqualSlices(u8, kept, kept_now);
@@ -1330,7 +1552,6 @@ test "a copy for a computer stopped at any call leaves the folder with no disk o
     try testing.expect(with_disk > 0);
     try testing.expect(without > 0);
 
-    // The next copy sweeps what the stopped ones left in the entry.
     var ts: TestSys = .{};
     defer ts.deinit();
     const s = ts.ops();
@@ -1355,7 +1576,7 @@ const Caller = struct {
         const s = ts.ops();
         const cfg = c.h.config(&s, c.fake);
         var build: builder.Report = .{};
-        const entry = builder.ensureBuilt(gpa, &cfg, c.plan, &nix.Pin.pinned, &build) catch |err| {
+        const entry = builder.ensureBuilt(gpa, &cfg, c.plan, &fixtures.packages_only_resolved, &build) catch |err| {
             std.debug.print("a caller's build failed: {t}\n", .{err});
             return;
         };
@@ -1366,13 +1587,12 @@ const Caller = struct {
 test "two callers at once build a recipe once, and the second finds it kept" {
     var h = try Harness.init();
     defer h.deinit();
-    // A build that takes long enough for the second caller to wait on it.
     var fake: FakeBuild = .{ .running_polls = 40 };
     defer fake.deinit();
     fake.base = h.base;
     const report = try gpa.create(preflight.Report);
     defer gpa.destroy(report);
-    const plan = try preflight.check(report, fixtures.packages_only, .arm64, mac);
+    const plan = try preflight.check(report, fixtures.packages_only, &fixtures.packages_only_resolved, .arm64, mac);
 
     var callers = [_]Caller{ .{ .h = &h, .fake = &fake, .plan = plan }, .{ .h = &h, .fake = &fake, .plan = plan } };
     var threads: [callers.len]std.Thread = undefined;
@@ -1380,10 +1600,9 @@ test "two callers at once build a recipe once, and the second finds it kept" {
     for (threads) |thread| thread.join();
 
     try testing.expectEqual(@as(u32, 1), fake.spawns.load(.acquire));
-    // One built it, the other found it.
     const first_built = callers[0].built orelse return error.TestUnexpectedResult;
     const second_built = callers[1].built orelse return error.TestUnexpectedResult;
     try testing.expect(first_built != second_built);
-    const key = try keyOf(plan);
+    const key = try keyOf(plan, &fixtures.packages_only_resolved);
     try testing.expect(try h.published(&key));
 }

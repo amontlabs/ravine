@@ -1,16 +1,18 @@
 {
   "name": "A computer made from a recipe",
-  "what": "A Linux computer starts blank, as a bare Ubuntu machine, and its recipe says what goes in it. Ravine makes the whole working Linux computer from the recipe: a pinned Ubuntu base system, then a layer built by Nix inside an isolated, secret-free blank computer (with coding agents fetched by pinned version and checksum), cached once per host and cloned with fresh machine identity for every new computer. When creating a computer on a remote host, the recipe and its version lock travel with the create call. Ravine keeps the recipe as a property of the computer, not as a folder in one of your repositories. macOS computers made from a recipe live in `macos-made-from-a-recipe`.",
+  "what": "A Linux computer starts blank, as a bare Ubuntu machine, and its recipe says what goes in it. Ravine makes the whole working Linux computer from the recipe: a pinned Ubuntu base system, then a layer built by Nix inside an isolated, secret-free blank computer (with approved unfree nixpkgs packages and direct GitHub or https packages fetched at the versions and checksums the recipe's lock holds), cached once per host and cloned with fresh machine identity for every new computer. When creating a computer on a remote host, the recipe and its version lock travel with the create call. Ravine keeps the recipe as a property of the computer, not as a folder in one of your repositories. macOS computers made from a recipe live in `macos-made-from-a-recipe`.",
   "needs": [
     "blank-computer",
     "what-a-recipe-sets-up",
     "recipe-stored-by-ravine",
     "no-project-folder",
-    "nix-under-recipes",
+    "nix-under-recipes-v2",
     "recipe-shape",
-    "recipe-format",
+    "recipe-format-v2",
     "nix-store-shared",
-    "claude-code-fetched-by-recipe",
+    "packages-from-outside-nixpkgs",
+    "recipe-lock-moves-on-update",
+    "computer-keeps-its-lock",
     "meanings-for-recipes",
     "computer-image",
     "computers-linux-main-on-a-mac",
@@ -26,8 +28,8 @@
         "helper",
         "guest"
       ],
-      "given": "A valid Ravine TOML recipe naming Linux packages, resources, and allowed hosts.",
-      "when": "The user registers the recipe, approves the preflight plan, and creates two computers from it.",
+      "given": "A valid Ravine TOML recipe naming free nixpkgs packages, an unfree nixpkgs package, a direct github or https package, resources, and allowed hosts.",
+      "when": "The user adds the recipe, approves the preflight plan once, and creates two computers from it.",
       "then": [
         {
           "id": "isolated-build-and-cache",
@@ -35,27 +37,78 @@
         },
         {
           "id": "fresh-identity-per-computer",
-          "check": "Each stamped computer receives its own machine-id, SSH host key, and declared network rules."
+          "check": "Each stamped computer receives its own machine-id, SSH host key, and declared network rules without repeating build confirmation."
         }
       ]
     },
     {
-      "id": "recipe-preflight-refuses-unknown-capability-or-bad-checksum",
+      "id": "recipe-preflight-refuses-unknown-capability-or-bad-package",
       "kind": "failure",
       "surfaces": [
         "cli",
         "engine"
       ],
-      "given": "A TOML recipe with an unsupported capability, unknown key, or mismatched coding-agent SHA-256 checksum.",
-      "when": "The user runs recipe preflight or attempts to create a computer from the recipe.",
-      "contrast": "A valid recipe with matching checksums passes preflight and builds cleanly.",
+      "given": "A TOML recipe with an unsupported capability, an unknown key, an `[agents]` or `[tools]` section, a direct package whose address is not a plain https address of a public host, an ambiguous GitHub release, or an uncached nixpkgs package whose downloads Nix does not state.",
+      "when": "The user runs recipe preflight or attempts to add the recipe.",
+      "contrast": "A valid recipe with prebuilt free packages, stated-download unfree packages, and unambiguous direct packages passes preflight.",
       "then": [
         {
           "id": "refused-fail-closed",
-          "check": "Ravine fails closed, names the offending line or checksum mismatch, and creates no computer."
+          "check": "Ravine fails closed, names the offending line or package, and writes no lock and creates no computer."
         }
       ],
-      "at": "engine/src/recipes/builder_test.zig::recipe-preflight-refuses-unknown-capability-or-bad-checksum"
+      "at": "engine/src/recipes/builder_test.zig::recipe-preflight-refuses-unknown-capability-or-bad-package"
+    },
+    {
+      "id": "package-download-differs-from-the-lock",
+      "kind": "failure",
+      "surfaces": [
+        "cli",
+        "engine",
+        "helper"
+      ],
+      "given": "A registered recipe whose lock holds a package's SHA-256 and approved build hosts, and an upstream address that now serves other bytes or redirects to an unapproved host.",
+      "when": "The user builds the recipe.",
+      "contrast": "With the bytes and approved hosts the lock names, the same build ends with a kept disk.",
+      "then": [
+        {
+          "id": "no-disk-kept",
+          "check": "The build fails at the fetch, no disk enters the cache and no computer is made."
+        },
+        {
+          "id": "names-the-package",
+          "check": "Ravine names the package and says why its download failed."
+        },
+        {
+          "id": "lock-unchanged",
+          "check": "The lock is byte for byte what it was."
+        }
+      ]
+    },
+    {
+      "id": "lock-moves-only-on-update",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A registered recipe with a `latest` nixpkgs package, a pinned nixpkgs package, and a `latest` direct GitHub package, a computer made from it, and upstream moving all three forward.",
+      "when": "The user builds the recipe again, runs `ravine recipe update`, approves, and makes a second computer.",
+      "then": [
+        {
+          "id": "build-does-not-move-the-lock",
+          "check": "Building again changes nothing in the lock and reuses the kept disk."
+        },
+        {
+          "id": "update-moves-latest-and-keeps-pin",
+          "check": "After the update the lock moves the `latest` packages forward while the pinned nixpkgs package stays on its earlier locked commit without blocking the update."
+        },
+        {
+          "id": "old-computer-untouched",
+          "check": "The first computer still holds the old versions; the second holds the new ones."
+        }
+      ],
+      "at": "engine/src/recipes/builder_test.zig::lock-moves-only-on-update"
     }
   ],
   "suggest": {

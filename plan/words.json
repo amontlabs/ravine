@@ -230,8 +230,11 @@
     "means": "A value a computer can use and cannot read."
   },
   {
-    "word": "piece",
-    "means": "A text that adds one thing to a computer, such as an agent program or a tool. A recipe includes pieces, and a piece makes no computer by itself."
+    "word": "module",
+    "means": "A text that adds one thing to a computer, such as an agent program or computer use. A recipe includes modules, and a module makes no computer by itself.",
+    "not": [
+      "piece"
+    ]
   },
   {
     "word": "server",
@@ -240,5 +243,13 @@
   {
     "word": "host",
     "means": "A network address a computer reaches through its boundary, such as api.anthropic.com."
+  },
+  {
+    "word": "lock",
+    "means": "The exact resolved record of a recipe: each package's commit or download address, version, checksum and build hosts."
+  },
+  {
+    "word": "package",
+    "means": "One program a recipe adds to a computer, at a version."
   }
 ]

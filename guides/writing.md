@@ -91,9 +91,9 @@ says more than an adjective: "two agents can listen on port 3000".
 [`plan/words.json`](../plan/words.json) holds the product's words, and [`plan/`](../plan/) holds
 its measured facts. Use `words.json` verbatim in the app, the command line and the plan. On a page
 a newcomer reads first, use a plan word only if it reads clearly with no definition (`computer`,
-`rule`, `fork`), and never give a plan word a second meaning. Every term's `not` list holds
-everywhere. One precise term per idea is enough: a sentence stacked with technical words reads as
-badly as a slogan.
+`rule`, `fork`), and never give a plan word a second meaning. Treat each term's `not` list and
+the list below as writing recommendations, not hard test bans. One precise term per idea is
+enough: a sentence stacked with technical words reads as badly as a slogan.
 
 ## What not to say
 

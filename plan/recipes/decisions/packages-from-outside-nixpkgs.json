@@ -1,0 +1,17 @@
+{
+  "asks": "Where do proprietary packages and programs outside nixpkgs come from in a recipe?",
+  "answer": "Ravine knows no coding agent or vendor by name and ships no copy of any. Proprietary (unfree) programs packaged in nixpkgs, such as Claude Code or the Antigravity CLI, are written as ordinary entries in `[packages]`: nixpkgs supplies their reviewed download addresses, checksums and linking, the preflight plan flags their licence and vendor download hosts for your yes, and the build allows only those named unfree packages. Programs absent from or newer than nixpkgs are written in the same `[packages]` table as a GitHub release (`github:owner/repo`, auto-matching Linux arm64 and x86_64 assets and refusing when ambiguous) or a direct https address (per-architecture when needed). At `add` or `update`, Ravine resolves each direct package to an exact version, per-architecture SHA-256 checksums and download hosts inside the isolated resolve computer, and flags first-seen checksums in the plan. The build fetches every direct package inside the isolated build computer, holds it to the lock's checksum, and unpacks archives whole into the package's own store folder with its executable linked on PATH. If a download fails, redirects to an unapproved host, or differs from the lock's checksum, the recipe is not built, no disk is kept, and Ravine names the package and why.",
+  "needs": [
+    "nix-store-shared",
+    "nix-under-recipes-v2",
+    "recipe-format-v2"
+  ],
+  "replaces": [
+    "claude-code-fetched-by-recipe"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "One package model covers free nixpkgs, proprietary nixpkgs with reviewed hashes, and direct GitHub or https releases, with no vendor list hardcoded in the engine."
+  },
+  "verdict": "take"
+}

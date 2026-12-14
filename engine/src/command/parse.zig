@@ -351,7 +351,8 @@ pub const RecipePaths = struct {
 };
 
 pub const RecipeArgs = union(enum) {
-    add: struct { name: []const u8, file: []const u8 },
+    add: struct { name: []const u8, file: []const u8, lock: ?[]const u8, yes: bool, paths: RecipePaths },
+    update: struct { name: []const u8, package: ?[]const u8, yes: bool, paths: RecipePaths },
     list,
     show: []const u8,
     plan: struct { source: []const u8, arch: ?recipes.catalog.Arch },
@@ -993,6 +994,8 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
     var words: [3][]const u8 = undefined;
     var len: usize = 0;
     var help = false;
+    var yes = false;
+    var lock_path: ?[]const u8 = null;
     var paths: RecipePaths = .{};
     var has_paths = false;
     var arch: ?recipes.catalog.Arch = null;
@@ -1015,9 +1018,15 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
                 req.json = true;
                 continue;
             }
+            if (std.mem.eql(u8, word, "--yes") or std.mem.eql(u8, word, "-y")) {
+                if (yes) return req;
+                yes = true;
+                continue;
+            }
             inline for (.{
                 .{ "--data", &req.data },
                 .{ "--host", &req.host },
+                .{ "--lock", &lock_path },
                 .{ "--helper", &paths.helper },
                 .{ "--base-disk", &paths.base_disk },
                 .{ "--kernel", &paths.kernel },
@@ -1027,7 +1036,7 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
                 if (flagValue(args, &i, pair[0])) |value| {
                     if (value.len == 0 or isFlag(value) or pair[1].* != null) return req;
                     pair[1].* = value;
-                    if (comptime !std.mem.eql(u8, pair[0], "--data") and !std.mem.eql(u8, pair[0], "--host")) has_paths = true;
+                    if (comptime !std.mem.eql(u8, pair[0], "--data") and !std.mem.eql(u8, pair[0], "--host") and !std.mem.eql(u8, pair[0], "--lock")) has_paths = true;
                     continue :args_loop;
                 }
             }
@@ -1053,12 +1062,12 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
     if (len == 0) return req;
     const action = words[0];
     if (sameName(action, "plan")) {
-        if (len != 2 or has_paths or req.host != null or disk_mib != null) return req;
+        if (len != 2 or has_paths or req.host != null or disk_mib != null or lock_path != null or yes) return req;
         return withWhat(req, .{ .recipe = .{ .plan = .{ .source = words[1], .arch = arch } } });
     }
     if (req.json or arch != null) return req;
     if (sameName(action, "build")) {
-        if (len != 2 or disk_mib != null) return req;
+        if (len != 2 or disk_mib != null or lock_path != null or yes) return req;
         if (req.host) |host| {
             if (std.mem.eql(u8, host, fleet.local_name)) {
                 req.host = null;
@@ -1066,14 +1075,23 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
         }
         return withWhat(req, .{ .recipe = .{ .build = .{ .name = words[1], .paths = paths } } });
     }
-    if (has_paths or req.host != null) return req;
+    if (req.host != null) return req;
+    if (sameName(action, "add")) {
+        if (len != 3 or disk_mib != null) return req;
+        return withWhat(req, .{ .recipe = .{ .add = .{ .name = words[1], .file = words[2], .lock = lock_path, .yes = yes, .paths = paths } } });
+    }
+    if (lock_path != null) return req;
+    if (sameName(action, "update")) {
+        if ((len != 2 and len != 3) or disk_mib != null) return req;
+        return withWhat(req, .{ .recipe = .{ .update = .{ .name = words[1], .package = if (len == 3) words[2] else null, .yes = yes, .paths = paths } } });
+    }
+    if (has_paths or yes) return req;
     if (sameName(action, "stamp")) {
         if (len != 3) return req;
         return withWhat(req, .{ .recipe = .{ .stamp = .{ .name = words[1], .dir = words[2], .disk_mib = disk_mib } } });
     }
     if (disk_mib != null) return req;
     if (len == 1 and sameName(action, "list")) return withWhat(req, .{ .recipe = .list });
-    if (len == 3 and sameName(action, "add")) return withWhat(req, .{ .recipe = .{ .add = .{ .name = words[1], .file = words[2] } } });
     if (len == 2 and sameName(action, "show")) return withWhat(req, .{ .recipe = .{ .show = words[1] } });
     if (len == 2 and sameName(action, "remove")) return withWhat(req, .{ .recipe = .{ .remove = words[1] } });
     if (len == 2 and sameName(action, "import_and_build")) return withWhat(req, .{ .recipe = .{ .import_and_build = words[1] } });

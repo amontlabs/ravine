@@ -1,0 +1,19 @@
+{
+  "asks": "In which format is a recipe written?",
+  "answer": "A recipe is a short file in TOML. It names the system, the modules it includes (once `recipes-of-pieces` is built), a single flat `[packages]` table, and the rules, secrets, channels and resources its computer needs. By default a package is written by its nixpkgs attribute with either an exact version or `latest`; a package absent from or newer than nixpkgs is written in the same `[packages]` table as a GitHub release (`github:owner/repo` or `github:owner/repo@version`) or a direct https address (expanding inline only when per-architecture addresses or an asset filter is needed). Proprietary (unfree) nixpkgs packages use the same plain syntax and are surfaced for approval in the plan rather than requiring extra syntax in the recipe. When adding or updating a recipe, Ravine runs a fail-closed preflight plan that lists every resolved version, any unfree licence, any checksum seen for the first time, every host the build reaches and which package asks for it, and every requested host, secret, channel and resource, for your yes once; creating a computer from an already-approved recipe does not ask again. If a recipe names direct addresses outside nixpkgs, Ravine asks before reaching those hosts to resolve them. It names any line it cannot use, and refuses to start if a required capability cannot be satisfied.",
+  "needs": [
+    "recipe-modules",
+    "nix-under-recipes-v2"
+  ],
+  "replaces": [
+    "recipe-format"
+  ],
+  "adds": [
+    "package"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "One flat [packages] list keeps recipes short and human-readable, uses familiar github: and https:// escape hatches, and approves once at add or update instead of nagging at create."
+  },
+  "verdict": "take"
+}

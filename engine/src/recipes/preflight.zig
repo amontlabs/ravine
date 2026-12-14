@@ -1,17 +1,14 @@
-//! The preflight plan of a recipe (`recipe-format`, `recipe-names-its-needs`): everything the
-//! recipe asks, resolved for one architecture and one host, to show before a computer is made.
+//! The preflight plan of a recipe (`recipe-format-v2`, `recipe-names-its-needs`,
+//! `packages-from-outside-nixpkgs`): everything the recipe asks, optionally enriched with its
+//! resolved v2 lock, for one architecture and one host, shown before a recipe is added or
+//! updated.
 //!
-//! A plan lists each package with the nixpkgs attribute it resolves to, each coding agent with
-//! the URL it is fetched from and the SHA-256 its download is held to, the hosts the build
-//! reaches, the hosts the computer may reach, the secrets it needs, and its CPUs, memory and
-//! disk. Making a plan changes nothing: the rules it shows are switched on when the computer
-//! is made.
-//!
-//! A recipe that cannot be used gives no plan. `plan` fails closed and says every line it
+//! Making a plan changes nothing: the rules it shows are switched on when a computer is made.
+//! A recipe that cannot be used gives no plan; `plan` fails closed and reports every line it
 //! cannot use, not the first one alone:
-//! - a coding agent with no SHA-256 for the architecture the computer runs on;
-//! - a host the computer may not be allowed: this machine itself, a name or an address only a
-//!   private network knows, or an address in place of a name;
+//! - a package with no build or URL for the target architecture;
+//! - a host (in `[rules] allow` or a direct package URL) that is loopback, private or an IP address;
+//! - more distinct build hosts than the helper's lease can hold (`nix.build_hosts_max`);
 //! - more CPUs, memory or disk than the host can give.
 //!
 //! Nothing here reaches the system or allocates.
@@ -24,7 +21,9 @@ const nix = @import("nix.zig");
 const Writer = std.Io.Writer;
 const Recipe = toml.Recipe;
 const Arch = catalog.Arch;
-const Agent = catalog.Agent;
+
+pub const HostClass = catalog.HostClass;
+pub const classifyHost = catalog.classifyHost;
 
 /// What a computer gets where its recipe says nothing.
 pub const default_cpus: u8 = 4;
@@ -44,20 +43,22 @@ pub const HostBounds = struct {
 
 /// Why a line of a recipe cannot be used.
 pub const Reason = enum {
-    agent_checksum_missing,
+    package_arch_missing,
     host_loopback,
     host_private,
     host_address,
+    too_many_build_hosts,
     cpus_exceed_host,
     memory_exceeds_host,
     disk_exceeds_host,
 
     pub fn text(r: Reason) []const u8 {
         return switch (r) {
-            .agent_checksum_missing => "the recipe gives no SHA-256 of this agent's download for the computer's architecture",
-            .host_loopback => "this host is the computer itself: a rule allows hosts outside it",
-            .host_private => "this is a name or an address of a private network, which a recipe cannot allow",
-            .host_address => "this is an address: a rule allows a host by its name",
+            .package_arch_missing => "this package is not offered for the computer's architecture",
+            .host_loopback => "this host is the computer itself: a recipe cannot allow or download from loopback",
+            .host_private => "this is a name or an address of a private network, which a recipe cannot allow or download from",
+            .host_address => "this is an address: a recipe names hosts by DNS name",
+            .too_many_build_hosts => "this recipe needs more distinct build hosts than a build computer's lease allows",
             .cpus_exceed_host => "this host does not have that many CPUs",
             .memory_exceeds_host => "this host does not have that much memory",
             .disk_exceeds_host => "this host does not have that much free disk",
@@ -66,15 +67,11 @@ pub const Reason = enum {
 };
 
 pub const Problem = struct {
-    /// The line of the recipe; 0 for a default the recipe does not write.
+    /// The line of the recipe; 0 for a default or whole-recipe bound.
     line: u32,
     reason: Reason,
-    /// The agent, the host or the key the reason is about: a slice of the recipe's source or a
-    /// constant.
     subject: []const u8,
 
-    /// `line 14, claude-code: the recipe gives no SHA-256 ...`. What the recipe does not write,
-    /// a default the host cannot give, has no line.
     pub fn write(p: *const Problem, w: *Writer) Writer.Error!void {
         if (p.line != 0) try w.print("line {d}, ", .{p.line});
         try w.print("{s}: {s}", .{ p.subject, p.reason.text() });
@@ -86,8 +83,7 @@ pub const Problems = struct {
     buf: [max]Problem = undefined,
     len: usize = 0,
 
-    /// Each host, each agent and each of the three resources can be one problem.
-    pub const max = toml.limits.hosts_max + catalog.agent_count + 3;
+    pub const max = toml.limits.hosts_max + toml.limits.packages_max + 4;
 
     pub fn slice(p: *const Problems) []const Problem {
         return p.buf[0..p.len];
@@ -100,173 +96,136 @@ pub const Problems = struct {
     }
 };
 
-/// Where a host a recipe names is.
-pub const HostClass = enum {
-    /// A name of the public internet.
-    public,
-    /// The computer itself.
-    loopback,
-    /// A name or an address that only a private network knows, or that no network routes.
-    private,
-    /// An address of the public internet, in any form a resolver reads one.
-    address,
-};
-
-/// The four numbers of an IPv4 address written as such; null for any other text.
-fn dottedQuad(host: []const u8) ?[4]u8 {
-    var out: [4]u8 = undefined;
-    var n: usize = 0;
-    var labels = std.mem.splitScalar(u8, host, '.');
-    while (labels.next()) |label| {
-        if (n == 4 or label.len == 0 or label.len > 3) return null;
-        if (label.len > 1 and label[0] == '0') return null;
-        var value: u16 = 0;
-        for (label) |b| {
-            if (!std.ascii.isDigit(b)) return null;
-            value = value * 10 + (b - '0');
-        }
-        if (value > 255) return null;
-        out[n] = @intCast(value);
-        n += 1;
-    }
-    return if (n == 4) out else null;
-}
-
-/// Whether `label` is a number as a resolver reads one: digits, or `0x` and hex digits.
-fn numeric(label: []const u8) bool {
-    if (label.len == 0) return false;
-    if (label.len > 2 and label[0] == '0' and label[1] == 'x') {
-        for (label[2..]) |b| {
-            if (!std.ascii.isHex(b)) return false;
-        }
-        return true;
-    }
-    for (label) |b| {
-        if (!std.ascii.isDigit(b)) return false;
-    }
-    return true;
-}
-
-/// The ends of names that only a private network answers for.
-const private_suffixes = [_][]const u8{ ".local", ".localdomain", ".internal", ".lan", ".home", ".corp", ".intranet", ".private", ".home.arpa" };
-
-/// Where `host`, a name `toml.validHost` took, is: judged by the name as written, never by
-/// what it resolves to.
-pub fn classifyHost(host: []const u8) HostClass {
-    if (dottedQuad(host)) |a| {
-        if (a[0] == 127) return .loopback;
-        const private = a[0] == 0 or a[0] == 10 or
-            (a[0] == 100 and a[1] >= 64 and a[1] <= 127) or
-            (a[0] == 169 and a[1] == 254) or
-            (a[0] == 172 and a[1] >= 16 and a[1] <= 31) or
-            (a[0] == 192 and a[1] == 168) or
-            (a[0] == 192 and a[1] == 0 and a[2] == 0) or
-            (a[0] == 198 and (a[1] == 18 or a[1] == 19)) or
-            a[0] >= 224;
-        return if (private) .private else .address;
-    }
-    const last_dot = std.mem.lastIndexOfScalar(u8, host, '.');
-    const last = if (last_dot) |i| host[i + 1 ..] else host;
-    // `2130706433`, `127.1` and `0x7f.1` are addresses to a resolver, and this machine among
-    // them: no public name ends in a number, so each is refused as an address.
-    if (numeric(last)) return .address;
-    if (std.mem.eql(u8, host, "localhost") or std.mem.endsWith(u8, host, ".localhost")) return .loopback;
-    if (last_dot == null) return .private;
-    for (private_suffixes) |suffix| {
-        if (std.mem.endsWith(u8, host, suffix)) return .private;
-    }
-    return .public;
-}
-
-/// A coding agent as the build fetches it for the plan's architecture.
-pub const PlannedAgent = struct {
-    agent: Agent,
-    version: []const u8,
-    /// The checksum its download is held to: 64 hex digits.
-    sha256: []const u8,
-    line: u32,
-    url_buf: [catalog.url_max]u8,
-    url_len: u8,
-
-    pub fn url(a: *const PlannedAgent) []const u8 {
-        return a.url_buf[0..a.url_len];
-    }
-};
-
-/// A recipe resolved for one architecture and one host. It holds a pointer to its recipe, which
-/// outlives it.
+/// A recipe planned for one architecture and one host, optionally with resolved lock facts.
+/// Holds pointers to `recipe` (and `resolved`, if given), which outlive it.
 pub const Plan = struct {
     recipe: *const Recipe,
+    resolved: ?*const nix.Resolved = null,
     arch: Arch,
-    agent_buf: [catalog.agent_count]PlannedAgent = undefined,
-    agent_count: usize = 0,
-    /// The hosts the build reaches, and no other.
+    /// The hosts the build reaches, with attribution for each.
     build_hosts: nix.BuildHosts,
     cpus: u8,
     memory_mib: u64,
     disk_mib: u64,
+    /// True when showing a fresh lock before registration (trust-on-first-use notice).
+    first_seen_checksums: bool = false,
 
     pub fn packages(p: *const Plan) []const toml.Package {
         return p.recipe.packages();
     }
 
-    pub fn agents(p: *const Plan) []const PlannedAgent {
-        return p.agent_buf[0..p.agent_count];
-    }
-
-    /// The hosts the computer may reach once it is made.
     pub fn allow(p: *const Plan) []const toml.Entry {
         return p.recipe.allow();
     }
 
-    /// The secrets the computer needs.
     pub fn secrets(p: *const Plan) []const toml.Entry {
         return p.recipe.secrets();
+    }
+
+    pub fn unfreeCount(p: *const Plan) usize {
+        const res = p.resolved orelse return 0;
+        var n: usize = 0;
+        for (res.packages) |*lp| {
+            if (lp.isUnfree()) n += 1;
+        }
+        return n;
+    }
+
+    pub fn directCount(p: *const Plan) usize {
+        return p.recipe.direct_count;
     }
 };
 
 pub const Error = error{
-    /// The recipe cannot be used as it is: `Problems` says each line and why.
     Refused,
 };
 
-/// The plan of `recipe` for a computer of `arch` on a host that can give `bounds`. On
-/// `Refused`, `problems` holds every line that cannot be used, in the recipe's order of
-/// agents, hosts, then resources.
-pub fn plan(recipe: *const Recipe, arch: Arch, bounds: HostBounds, problems: *Problems) Error!Plan {
+fn hostProblem(host: []const u8) ?Reason {
+    return switch (classifyHost(host)) {
+        .public => null,
+        .loopback => .host_loopback,
+        .private => .host_private,
+        .address => .host_address,
+    };
+}
+
+/// Plans `recipe` (with optional `resolved` lock) for `arch` on a host with `bounds`.
+pub fn plan(recipe: *const Recipe, resolved: ?*const nix.Resolved, arch: Arch, bounds: HostBounds, problems: *Problems) Error!Plan {
     problems.* = .{};
     var out: Plan = .{
         .recipe = recipe,
+        .resolved = resolved,
         .arch = arch,
-        .build_hosts = nix.buildHosts(recipe),
+        .build_hosts = .{},
         .cpus = recipe.computer.cpus orelse default_cpus,
         .memory_mib = recipe.computer.memory_mib orelse default_memory_mib,
         .disk_mib = recipe.computer.disk_mib orelse default_disk_mib,
     };
-    for (recipe.agents()) |*a| {
-        const digest = a.digest(arch) orelse {
-            problems.add(.{ .line = a.line, .reason = .agent_checksum_missing, .subject = a.agent.name() });
-            continue;
-        };
-        const slot = &out.agent_buf[out.agent_count];
-        slot.* = .{ .agent = a.agent, .version = a.version, .sha256 = digest, .line = a.line, .url_buf = undefined, .url_len = 0 };
-        slot.url_len = @intCast(catalog.agentUrl(&slot.url_buf, a.agent, a.version, arch).len);
-        out.agent_count += 1;
+
+    for (recipe.packages(), 0..) |*rp, i| {
+        switch (rp.origin) {
+            .url => {
+                if (rp.directUrl(arch)) |u| {
+                    if (catalog.parseHttpsUrl(u)) |parsed| {
+                        if (hostProblem(parsed.host)) |reason| {
+                            problems.add(.{ .line = rp.line, .reason = reason, .subject = parsed.host });
+                        }
+                    }
+                } else {
+                    problems.add(.{ .line = rp.line, .reason = .package_arch_missing, .subject = rp.name });
+                }
+            },
+            .nixpkgs, .github => {},
+        }
+        if (resolved) |res| {
+            if (i < res.packages.len) {
+                const lp = &res.packages[i];
+                if (!lp.hasArch(arch)) {
+                    // Avoid duplicate missing-arch problem when `.url` already recorded it.
+                    if (rp.origin != .url) {
+                        problems.add(.{ .line = rp.line, .reason = .package_arch_missing, .subject = rp.name });
+                    }
+                } else switch (lp.kind) {
+                    .nixpkgs => {
+                        if (lp.nixpkgsArch(arch)) |na| {
+                            for (na.downloads) |dl| {
+                                if (catalog.parseHttpsUrl(dl)) |parsed| {
+                                    if (hostProblem(parsed.host)) |reason| {
+                                        problems.add(.{ .line = rp.line, .reason = reason, .subject = parsed.host });
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .direct => {
+                        if (lp.directArch(arch)) |da| {
+                            for (da.hosts) |h| {
+                                if (hostProblem(h)) |reason| {
+                                    problems.add(.{ .line = rp.line, .reason = reason, .subject = h });
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
     }
+
+    out.build_hosts = nix.buildHosts(recipe, resolved, arch) catch blk: {
+        problems.add(.{ .line = 0, .reason = .too_many_build_hosts, .subject = "build_hosts" });
+        break :blk .{};
+    };
+
     for (recipe.allow()) |host| {
-        const reason: Reason = switch (classifyHost(host.text)) {
-            .public => continue,
-            .loopback => .host_loopback,
-            .private => .host_private,
-            .address => .host_address,
-        };
-        problems.add(.{ .line = host.line, .reason = reason, .subject = host.text });
+        if (hostProblem(host.text)) |reason| {
+            problems.add(.{ .line = host.line, .reason = reason, .subject = host.text });
+        }
     }
-    // What the recipe leaves to Ravine's default is held to the host too: a default the host
-    // cannot give makes no computer either.
+
     if (out.cpus > bounds.cpus) problems.add(.{ .line = recipe.computer.cpus_line, .reason = .cpus_exceed_host, .subject = "cpus" });
     if (out.memory_mib > bounds.memory_mib) problems.add(.{ .line = recipe.computer.memory_line, .reason = .memory_exceeds_host, .subject = "memory" });
     if (out.disk_mib > bounds.disk_mib) problems.add(.{ .line = recipe.computer.disk_line, .reason = .disk_exceeds_host, .subject = "disk" });
+
     if (problems.len != 0) return error.Refused;
     return out;
 }
@@ -276,15 +235,11 @@ pub fn plan(recipe: *const Recipe, arch: Arch, bounds: HostBounds, problems: *Pr
 // ---------------------------------------------------------------------------------------------
 
 pub const CheckError = error{
-    /// The text is not a recipe: `Report.outcome.unreadable` says the line and why.
     Unreadable,
-    /// The recipe cannot be used: `Report.outcome.refused` says each line and why.
     Refused,
 };
 
-/// A recipe's text read and planned: the plan, or why there is none. It holds the recipe its
-/// plan points to, so it stays where it is while its plan is used, and its texts are slices of
-/// the source it was checked from.
+/// A recipe's text read and planned: the plan, or why there is none.
 pub const Report = struct {
     recipe: Recipe = .{},
     outcome: Outcome = .{ .unreadable = .{} },
@@ -295,7 +250,6 @@ pub const Report = struct {
         refused: Problems,
     };
 
-    /// The plan as text, or why there is none.
     pub fn writeText(r: *const Report, w: *Writer) Writer.Error!void {
         switch (r.outcome) {
             .plan => |*p| try writePlanText(p, w),
@@ -308,7 +262,6 @@ pub const Report = struct {
         }
     }
 
-    /// The plan as one line of JSON, or why there is none: `"ok"` says which.
     pub fn writeJson(r: *const Report, w: *Writer) Writer.Error!void {
         switch (r.outcome) {
             .plan => |*p| try writePlanJson(p, w),
@@ -318,9 +271,8 @@ pub const Report = struct {
     }
 };
 
-/// Reads `source` and plans it for a computer of `arch` on a host that can give `bounds`,
-/// into `report`. The plan it returns is `report`'s own.
-pub fn check(report: *Report, source: []const u8, arch: Arch, bounds: HostBounds) CheckError!*const Plan {
+/// Reads `source` and plans it (with optional `resolved` lock) for `arch` and `bounds`.
+pub fn check(report: *Report, source: []const u8, resolved: ?*const nix.Resolved, arch: Arch, bounds: HostBounds) CheckError!*const Plan {
     report.* = .{};
     var diag: toml.Diagnostic = .{};
     toml.parseInto(&report.recipe, source, &diag) catch |err| switch (err) {
@@ -332,7 +284,7 @@ pub fn check(report: *Report, source: []const u8, arch: Arch, bounds: HostBounds
         error.InvalidValue,
         error.MissingSystem,
         error.UnknownSystem,
-        error.PiecesNotSupported,
+        error.ModulesNotSupported,
         error.TooMany,
         => {
             report.outcome = .{ .unreadable = diag };
@@ -340,7 +292,7 @@ pub fn check(report: *Report, source: []const u8, arch: Arch, bounds: HostBounds
         },
     };
     var problems: Problems = .{};
-    const made = plan(&report.recipe, arch, bounds, &problems) catch |err| switch (err) {
+    const made = plan(&report.recipe, resolved, arch, bounds, &problems) catch |err| switch (err) {
         error.Refused => {
             report.outcome = .{ .refused = problems };
             return error.Refused;
@@ -354,24 +306,110 @@ pub fn check(report: *Report, source: []const u8, arch: Arch, bounds: HostBounds
 // The plan as a person reads it
 // ---------------------------------------------------------------------------------------------
 
-/// Writes the plan as text for a person to read before they say yes.
 pub fn writePlanText(p: *const Plan, w: *Writer) Writer.Error!void {
-    try w.print("A computer of {s} on {s}\n", .{ p.recipe.system.name(), p.arch.name() });
-
-    try w.print("\nPackages, built by Nix: {d}\n", .{p.packages().len});
-    for (p.packages()) |*pkg| {
-        try w.print("  {s} {s}", .{ pkg.name, pkg.version });
-        if (!std.mem.eql(u8, pkg.name, pkg.attr())) try w.print(" (nixpkgs {s})", .{pkg.attr()});
-        try w.writeAll("\n");
+    try w.print("A computer of {s} on {s}", .{ p.recipe.system.name(), p.arch.name() });
+    if (p.resolved) |res| {
+        try w.print(" (Nix {s})", .{res.nix_version});
     }
+    try w.writeAll("\n");
 
-    try w.print("\nCoding agents, fetched from their vendor and held to a SHA-256: {d}\n", .{p.agents().len});
-    for (p.agents()) |*a| {
-        try w.print("  {s} {s}\n    {s}\n    sha256 {s}\n", .{ a.agent.name(), a.version, a.url(), a.sha256 });
+    try w.print("\nPackages: {d}\n", .{p.packages().len});
+    for (p.packages(), 0..) |*rp, i| {
+        const lp: ?*const nix.ResolvedPackage = if (p.resolved) |res| (if (i < res.packages.len) &res.packages[i] else null) else null;
+        try w.print("  {s}", .{rp.name});
+        if (lp) |resolved_pkg| {
+            try w.print("  {s}", .{resolved_pkg.version});
+            if (rp.asks.len != 0) try w.print(" (asks {s})", .{rp.asks});
+            switch (resolved_pkg.kind) {
+                .nixpkgs => |n| {
+                    const commit = &p.resolved.?.nixpkgs[n.nixpkgs_index];
+                    try w.print("  nixpkgs @ {s}", .{commit.rev[0..12]});
+                    if (n.unfree) try w.writeAll(", UNFREE");
+                    if (resolved_pkg.nixpkgsArch(p.arch)) |na| {
+                        if (na.prebuilt) {
+                            try w.writeAll(", prebuilt");
+                        } else {
+                            try w.writeAll(", downloads from");
+                            for (na.downloads, 0..) |dl, di| {
+                                if (di != 0) try w.writeAll(",");
+                                if (catalog.parseHttpsUrl(dl)) |parsed| {
+                                    try w.print(" {s}", .{parsed.host});
+                                } else {
+                                    try w.print(" {s}", .{dl});
+                                }
+                            }
+                        }
+                    } else {
+                        try w.print(", not offered for {s}", .{p.arch.name()});
+                    }
+                    try w.writeAll("\n");
+                },
+                .direct => {
+                    switch (rp.origin) {
+                        .github => |g| try w.print("  github:{s}", .{g.repo}),
+                        .url => try w.writeAll("  direct url"),
+                        .nixpkgs => {},
+                    }
+                    if (p.first_seen_checksums) try w.writeAll(", checksum first seen now");
+                    try w.writeAll("\n");
+                    if (resolved_pkg.directArch(p.arch)) |da| {
+                        try w.print("    {s}\n    sha256 {s}\n", .{ da.url, &da.sha256 });
+                    }
+                },
+            }
+        } else {
+            switch (rp.origin) {
+                .nixpkgs => |n| {
+                    try w.print("  {s}  nixpkgs", .{rp.asks});
+                    if (n.rev) |rev| try w.print(" @ {s}", .{rev[0..12]});
+                    try w.writeAll(" (unresolved)\n");
+                },
+                .github => |g| try w.print("  {s}  github:{s} (unresolved)\n", .{ rp.asks, g.repo }),
+                .url => {
+                    if (rp.asks.len != 0) try w.print("  {s}", .{rp.asks});
+                    if (rp.directUrl(p.arch)) |u| {
+                        try w.print("  {s} (unresolved)\n", .{u});
+                    } else {
+                        try w.writeAll("  direct url (unresolved)\n");
+                    }
+                },
+            }
+        }
     }
 
     try w.print("\nHosts the build reaches, in a computer with no secret: {d}\n", .{p.build_hosts.slice().len});
-    for (p.build_hosts.slice()) |h| try w.print("  {s}\n", .{h});
+    for (p.build_hosts.slice()) |host| {
+        try w.print("  {s} (", .{host});
+        var first = true;
+        for (p.build_hosts.entries()) |e| {
+            if (!std.mem.eql(u8, e.host, host)) continue;
+            if (!first) try w.writeAll(", ");
+            try w.writeAll(e.asked_by);
+            first = false;
+        }
+        try w.writeAll(")\n");
+    }
+
+    const unfree_n = p.unfreeCount();
+    const direct_n = p.directCount();
+    if (unfree_n != 0 or (direct_n != 0 and p.first_seen_checksums)) {
+        try w.writeAll("\nRead before you say yes\n");
+        if (unfree_n != 0) {
+            try w.print("  {d} unfree package{s} under vendor licence:", .{ unfree_n, if (unfree_n == 1) "" else "s" });
+            if (p.resolved) |res| {
+                var first = true;
+                for (res.packages) |*lp| {
+                    if (!lp.isUnfree()) continue;
+                    try w.print("{s} {s}", .{ if (first) "" else ",", lp.name });
+                    first = false;
+                }
+            }
+            try w.writeAll("\n");
+        }
+        if (direct_n != 0 and p.first_seen_checksums) {
+            try w.print("  {d} direct package checksum{s} seen for the first time at resolve.\n", .{ direct_n, if (direct_n == 1) "" else "s" });
+        }
+    }
 
     const c = p.recipe.computer;
     try w.writeAll("\nThe computer\n");
@@ -390,7 +428,6 @@ fn defaultNote(is_default: bool) []const u8 {
     return if (is_default) " (Ravine's default)" else "";
 }
 
-/// Writes why a recipe gives no plan: each line that cannot be used.
 pub fn writeProblemsText(problems: *const Problems, w: *Writer) Writer.Error!void {
     try w.writeAll("No computer is made from this recipe:\n");
     for (problems.slice()) |*problem| {
@@ -404,7 +441,6 @@ pub fn writeProblemsText(problems: *const Problems, w: *Writer) Writer.Error!voi
 // The plan as JSON
 // ---------------------------------------------------------------------------------------------
 
-/// Writes the plan as one JSON object on one line, `"ok": true` first.
 pub fn writePlanJson(p: *const Plan, w: *Writer) Writer.Error!void {
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
@@ -414,37 +450,53 @@ pub fn writePlanJson(p: *const Plan, w: *Writer) Writer.Error!void {
     try jw.write(p.recipe.system.name());
     try jw.objectField("arch");
     try jw.write(p.arch.name());
+    if (p.resolved) |res| {
+        try jw.objectField("nix_version");
+        try jw.write(res.nix_version);
+    }
 
     try jw.objectField("packages");
     try jw.beginArray();
-    for (p.packages()) |*pkg| {
+    for (p.packages(), 0..) |*rp, i| {
+        const lp: ?*const nix.ResolvedPackage = if (p.resolved) |res| (if (i < res.packages.len) &res.packages[i] else null) else null;
         try jw.beginObject();
         try jw.objectField("name");
-        try jw.write(pkg.name);
-        try jw.objectField("version");
-        try jw.write(pkg.version);
-        try jw.objectField("attr");
-        try jw.write(pkg.attr());
+        try jw.write(rp.name);
+        try jw.objectField("origin");
+        try jw.write(switch (rp.origin) {
+            .nixpkgs => "nixpkgs",
+            .github => "github",
+            .url => "url",
+        });
+        try jw.objectField("asks");
+        try jw.write(rp.asks);
+        if (lp) |resolved_pkg| {
+            try jw.objectField("version");
+            try jw.write(resolved_pkg.version);
+            switch (resolved_pkg.kind) {
+                .nixpkgs => |n| {
+                    const commit = &p.resolved.?.nixpkgs[n.nixpkgs_index];
+                    try jw.objectField("nixpkgs_rev");
+                    try jw.write(@as([]const u8, &commit.rev));
+                    try jw.objectField("licence");
+                    try jw.write(if (n.unfree) "unfree" else "free");
+                    if (resolved_pkg.nixpkgsArch(p.arch)) |na| {
+                        try jw.objectField("prebuilt");
+                        try jw.write(na.prebuilt);
+                    }
+                },
+                .direct => {
+                    if (resolved_pkg.directArch(p.arch)) |da| {
+                        try jw.objectField("url");
+                        try jw.write(da.url);
+                        try jw.objectField("sha256");
+                        try jw.write(@as([]const u8, &da.sha256));
+                    }
+                },
+            }
+        }
         try jw.objectField("line");
-        try jw.write(pkg.line);
-        try jw.endObject();
-    }
-    try jw.endArray();
-
-    try jw.objectField("agents");
-    try jw.beginArray();
-    for (p.agents()) |*a| {
-        try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(a.agent.name());
-        try jw.objectField("version");
-        try jw.write(a.version);
-        try jw.objectField("url");
-        try jw.write(a.url());
-        try jw.objectField("sha256");
-        try jw.write(a.sha256);
-        try jw.objectField("line");
-        try jw.write(a.line);
+        try jw.write(rp.line);
         try jw.endObject();
     }
     try jw.endArray();
@@ -452,6 +504,18 @@ pub fn writePlanJson(p: *const Plan, w: *Writer) Writer.Error!void {
     try jw.objectField("build_hosts");
     try jw.beginArray();
     for (p.build_hosts.slice()) |h| try jw.write(h);
+    try jw.endArray();
+
+    try jw.objectField("build_host_sources");
+    try jw.beginArray();
+    for (p.build_hosts.entries()) |e| {
+        try jw.beginObject();
+        try jw.objectField("host");
+        try jw.write(e.host);
+        try jw.objectField("asked_by");
+        try jw.write(e.asked_by);
+        try jw.endObject();
+    }
     try jw.endArray();
 
     try jw.objectField("computer");
@@ -478,7 +542,6 @@ pub fn writePlanJson(p: *const Plan, w: *Writer) Writer.Error!void {
     try w.writeAll("\n");
 }
 
-/// Writes why a recipe gives no plan as one JSON object on one line, `"ok": false` first.
 pub fn writeProblemsJson(problems: *const Problems, w: *Writer) Writer.Error!void {
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
@@ -503,8 +566,6 @@ pub fn writeProblemsJson(problems: *const Problems, w: *Writer) Writer.Error!voi
     try w.writeAll("\n");
 }
 
-/// Writes why a recipe could not be read as one JSON object on one line, in the shape
-/// `writeProblemsJson` gives.
 pub fn writeDiagnosticJson(diag: *const toml.Diagnostic, w: *Writer) Writer.Error!void {
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();

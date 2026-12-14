@@ -4,5 +4,6 @@
   "needs": [
     "nix-store-shared"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "packages-from-outside-nixpkgs"
 }

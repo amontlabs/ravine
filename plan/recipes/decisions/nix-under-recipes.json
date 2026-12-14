@@ -4,5 +4,6 @@
   "needs": [
     "recipe-pieces"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "nix-under-recipes-v2"
 }

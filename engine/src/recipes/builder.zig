@@ -89,7 +89,7 @@ pub const BuildLaunch = struct {
     script: []const u8,
     /// The same script as a file.
     script_path: [:0]const u8,
-    /// The only hosts the build computer may reach, each one of `nix.build_hosts`.
+    /// The only hosts the build computer may reach, each one approved in the preflight plan.
     allow_hosts: []const []const u8,
     arch: Arch,
     /// The hash the build's marker is named for.
@@ -394,12 +394,13 @@ fn readLog(cfg: *const Config, log_path: [:0]const u8, report: *Report) void {
     report.stage_len = @intCast(name.len);
 }
 
-/// Makes sure the disk of `plan`'s recipe at `pin` is kept for `plan`'s architecture, building
-/// it when it is not. `report` says what a failure found.
-pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const preflight.Plan, pin: *const nix.Pin, report: *Report) Error!Entry {
+/// Makes sure the disk of `plan`'s recipe at `resolved` is kept for `plan`'s architecture,
+/// building it when it is not. `report` says what a failure found.
+pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const preflight.Plan, resolved: *const nix.Resolved, report: *Report) Error!Entry {
     report.* = .{};
     const s = cfg.s;
-    var lock = try nix.lockAlloc(gpa, plan.recipe, pin);
+    const pin = resolved.primaryPin() orelse return error.IoFailed;
+    var lock = try nix.lockAlloc(gpa, plan.recipe, resolved);
     defer lock.deinit(gpa);
     const key: store.CacheKey = .{ .arch = plan.arch, .content_hash = lock.content_hash };
 
@@ -436,9 +437,9 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     if (!store.nonEmptyFile(s, base)) return error.BaseMissing;
 
     // The flake, the lock and the script, kept beside the disk for whoever reads what was built.
-    const flake = try nix.flakeAlloc(gpa, plan.recipe, pin);
+    const flake = try nix.flakeAlloc(gpa, plan.recipe, resolved);
     defer gpa.free(flake);
-    const script = nix.buildScriptAlloc(gpa, flake, pin, &lock.content_hash) catch |err| switch (err) {
+    const script = nix.buildScriptAlloc(gpa, flake, resolved.nix_version, &lock.content_hash) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FlakeEndsScript => {
             report.failure = .script;
@@ -454,7 +455,10 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
     errdefer unlinkQuiet(s, tmp);
 
     const hosts = plan.build_hosts.slice();
-    for (hosts) |host| std.debug.assert(nix.isBuildHost(host));
+    for (hosts) |host| {
+        std.debug.assert(plan.build_hosts.contains(host));
+        std.debug.assert(catalog.classifyHost(host) == .public);
+    }
     const launch: BuildLaunch = .{
         .disk_path = tmp,
         .script = script,
@@ -472,7 +476,7 @@ pub fn ensureBuilt(gpa: std.mem.Allocator, cfg: *const Config, plan: *const pref
 
     // Publish: what the disk was built from, then the disk itself, whole.
     const built = s.stat(tmp) catch return error.IoFailed;
-    const meta = store.Meta.init(key, pin.*, cfg.base_id, built.size) catch return error.IoFailed;
+    const meta = store.Meta.init(key, pin, cfg.base_id, built.size) catch return error.IoFailed;
     store.writeMeta(s, dir, &meta) catch return error.IoFailed;
     try flushFile(s, tmp);
     s.rename(tmp, disk) catch return error.IoFailed;

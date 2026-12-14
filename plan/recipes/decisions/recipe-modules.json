@@ -1,0 +1,15 @@
+{
+  "asks": "Is a recipe made of modules?",
+  "answer": "A recipe is made of modules that combine. A module adds one thing to a computer, such as an agent program, a development stack, or computer use, and it makes no computer by itself. A recipe names a system and the modules it includes, and a module can include other modules. When two modules set the same thing differently, the recipe is refused, and Ravine names both modules.",
+  "replaces": [
+    "recipe-pieces"
+  ],
+  "adds": [
+    "module"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Module is the standard term for a composable configuration block, without colliding with preset or the vague word piece."
+  },
+  "verdict": "take"
+}

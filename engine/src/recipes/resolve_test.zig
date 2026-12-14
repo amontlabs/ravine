@@ -1,0 +1,345 @@
+//! The resolver (`resolve.zig`): reading `resolved.json` from ext4, untrusted JSON validation,
+//! exact-pin survival & coalescing on update, single-package updates, refusal cases, and
+//! isolated-VM resolution via a stand-in `BuildRunner`.
+
+const std = @import("std");
+const io = @import("io");
+const storage = @import("storage");
+const resolve = @import("resolve.zig");
+const toml = @import("toml.zig");
+const nix = @import("nix.zig");
+const builder = @import("builder.zig");
+const store = @import("store.zig");
+const preflight = @import("preflight.zig");
+const fixtures = @import("fixtures_test.zig");
+
+const testing = std.testing;
+const gpa = testing.allocator;
+const sys = io.sys;
+const image = storage.image;
+
+fn read(source: []const u8) !*toml.Recipe {
+    const recipe = try gpa.create(toml.Recipe);
+    errdefer gpa.destroy(recipe);
+    var diag: toml.Diagnostic = .{};
+    try toml.parseInto(recipe, source, &diag);
+    return recipe;
+}
+
+const recipe_update_src =
+    \\system = "ubuntu-26.04"
+    \\
+    \\[packages]
+    \\nodejs_26 = "latest"
+    \\lychee = "0.24.2"
+    \\codex = "github:openai/codex"
+    \\
+;
+
+const initial_guest_json =
+    \\{
+    \\  "nixpkgs_head": { "rev": "
+++ fixtures.rev_a ++ "\", \"nar_hash\": \"" ++ fixtures.nar_a ++ "\" },\n" ++
+    \\  "packages": [
+    \\    {
+    \\      "name": "codex", "status": "ok", "version": "0.177.4",
+    \\      "arm64": { "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-unknown-linux-musl.tar.gz", "sha256": "
+++ fixtures.sha_b ++ "\", \"hosts\": [\"github.com\", \"release-assets.githubusercontent.com\"] },\n" ++
+    \\      "x86_64": { "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-unknown-linux-musl.tar.gz", "sha256": "
+++ fixtures.sha_a ++ "\", \"hosts\": [\"github.com\", \"release-assets.githubusercontent.com\"] }\n" ++
+    \\    },
+    \\    { "name": "lychee", "status": "ok", "version": "0.24.2", "unfree": false, "arm64": { "prebuilt": true }, "x86_64": { "prebuilt": true } },
+    \\    { "name": "nodejs_26", "status": "ok", "version": "26.14.0", "unfree": false, "arm64": { "prebuilt": true }, "x86_64": { "prebuilt": true } }
+    \\  ]
+    \\}
+;
+
+const moved_guest_json =
+    \\{
+    \\  "nixpkgs_head": { "rev": "
+++ fixtures.rev_b ++ "\", \"nar_hash\": \"" ++ fixtures.nar_b ++ "\" },\n" ++
+    \\  "packages": [
+    \\    {
+    \\      "name": "codex", "status": "ok", "version": "0.179.0",
+    \\      "arm64": { "url": "https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-aarch64-unknown-linux-musl.tar.gz", "sha256": "
+++ fixtures.sha_d ++ "\", \"hosts\": [\"github.com\", \"release-assets.githubusercontent.com\"] },\n" ++
+    \\      "x86_64": { "url": "https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-x86_64-unknown-linux-musl.tar.gz", "sha256": "
+++ fixtures.sha_c ++ "\", \"hosts\": [\"github.com\", \"release-assets.githubusercontent.com\"] }\n" ++
+    \\    },
+    \\    { "name": "lychee", "status": "ok", "version": "0.25.0", "unfree": false, "arm64": { "prebuilt": true }, "x86_64": { "prebuilt": true } },
+    \\    { "name": "nodejs_26", "status": "ok", "version": "26.15.1", "unfree": false, "arm64": { "prebuilt": true }, "x86_64": { "prebuilt": true } }
+    \\  ]
+    \\}
+;
+
+test "update moves latest packages forward while keeping pinned nixpkgs packages on their earlier commit" {
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var report: resolve.Report = .{};
+
+    // Initial add locks all three on commit_a.
+    var first = try resolve.parseAndMerge(gpa, recipe, null, .add, .all, initial_guest_json, &report);
+    defer first.deinit();
+    try testing.expectEqual(@as(usize, 1), first.value.nixpkgs.len);
+    try testing.expectEqualStrings(fixtures.rev_a, &first.value.nixpkgs[0].rev);
+
+    // Full update: nixpkgs-unstable moved to commit_b with nodejs_26 26.15.1 and lychee 0.25.0,
+    // and codex moved to 0.179.0. Pinned lychee 0.24.2 stays on commit_a instead of blocking!
+    var updated = try resolve.parseAndMerge(gpa, recipe, &first.value, .update, .all, moved_guest_json, &report);
+    defer updated.deinit();
+    try testing.expectEqual(@as(usize, 2), updated.value.nixpkgs.len);
+    try testing.expectEqualStrings(fixtures.rev_b, &updated.value.nixpkgs[0].rev);
+    try testing.expectEqualStrings(fixtures.rev_a, &updated.value.nixpkgs[1].rev);
+
+    const codex = updated.value.findPackage("codex").?;
+    try testing.expectEqualStrings("0.179.0", codex.version);
+    const node = updated.value.findPackage("nodejs_26").?;
+    try testing.expectEqualStrings("26.15.1", node.version);
+    try testing.expectEqual(@as(u8, 0), node.kind.nixpkgs.nixpkgs_index);
+    const lychee = updated.value.findPackage("lychee").?;
+    try testing.expectEqualStrings("0.24.2", lychee.version);
+    try testing.expectEqual(@as(u8, 1), lychee.kind.nixpkgs.nixpkgs_index);
+
+    // Single-package update of `codex` moves ONLY `codex`, keeping commit_a and nodejs_26 26.14.0.
+    var one = try resolve.parseAndMerge(gpa, recipe, &first.value, .update, .{ .one = "codex" }, moved_guest_json, &report);
+    defer one.deinit();
+    try testing.expectEqual(@as(usize, 1), one.value.nixpkgs.len);
+    try testing.expectEqualStrings(fixtures.rev_a, &one.value.nixpkgs[0].rev);
+    try testing.expectEqualStrings("0.179.0", one.value.findPackage("codex").?.version);
+    try testing.expectEqualStrings("26.14.0", one.value.findPackage("nodejs_26").?.version);
+    try testing.expectEqualStrings("0.24.2", one.value.findPackage("lychee").?.version);
+}
+
+test "parseAndMerge refuses unmet pins on fresh add, ambiguous assets, unstated downloads and fork commits" {
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var report: resolve.Report = .{};
+
+    // Fresh add where nixpkgs holds 0.25.0 for pinned lychee = "0.24.2" -> PinUnsatisfied.
+    try testing.expectError(error.PinUnsatisfied, resolve.parseAndMerge(gpa, recipe, null, .add, .all, moved_guest_json, &report));
+    try testing.expectEqualStrings("lychee", report.package());
+    try testing.expect(std.mem.indexOf(u8, report.detail(), "0.24.2") != null);
+
+    // Ambiguous GitHub release asset.
+    const ambig_json =
+        "{\"nixpkgs_head\":{\"rev\":\"" ++ fixtures.rev_a ++ "\",\"nar_hash\":\"" ++ fixtures.nar_a ++ "\"}," ++
+        "\"packages\":[{\"name\":\"codex\",\"status\":\"ambiguous_asset\",\"detail\":\"multiple arm64 assets matched: a.tar.gz, b.tar.gz\"}]}";
+    try testing.expectError(error.AmbiguousAsset, resolve.parseAndMerge(gpa, recipe, null, .add, .all, ambig_json, &report));
+    try testing.expectEqualStrings("codex", report.package());
+
+    // Unstated downloads / uncached compile.
+    const unstated_json =
+        "{\"nixpkgs_head\":{\"rev\":\"" ++ fixtures.rev_a ++ "\",\"nar_hash\":\"" ++ fixtures.nar_a ++ "\"}," ++
+        "\"packages\":[" ++
+        "{\"name\":\"codex\",\"status\":\"ok\",\"version\":\"0.177.4\",\"arm64\":{\"url\":\"https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-arm64.tar.gz\",\"sha256\":\"" ++ fixtures.sha_b ++ "\",\"hosts\":[\"github.com\"]}}," ++
+        "{\"name\":\"lychee\",\"status\":\"unstated_downloads\",\"detail\":\"requires building 12 uncached derivations from source\"}" ++
+        "]}";
+    try testing.expectError(error.UnstatedDownloads, resolve.parseAndMerge(gpa, recipe, null, .add, .all, unstated_json, &report));
+    try testing.expectEqualStrings("lychee", report.package());
+
+    // Explicit nixpkgs commit not on branch -> BranchUnverified.
+    const explicit_recipe = try read("system = \"ubuntu-26.04\"\n[packages]\nlychee = { version = \"0.24.2\", nixpkgs = \"" ++ fixtures.rev_b ++ "\" }\n");
+    defer gpa.destroy(explicit_recipe);
+    const fork_json =
+        "{\"nixpkgs_head\":{\"rev\":\"" ++ fixtures.rev_a ++ "\",\"nar_hash\":\"" ++ fixtures.nar_a ++ "\"}," ++
+        "\"explicit_commits\":[{\"rev\":\"" ++ fixtures.rev_b ++ "\",\"nar_hash\":\"" ++ fixtures.nar_b ++ "\",\"on_branch\":false}],\"packages\":[]}";
+    try testing.expectError(error.BranchUnverified, resolve.parseAndMerge(gpa, explicit_recipe, null, .add, .all, fork_json, &report));
+}
+
+test "readExt4RegularFile reads resolved.json from a clean ext4 image and refuses missing or oversized files" {
+    var tmp = try fixtures.TmpDir.init();
+    defer tmp.deinit();
+
+    const img = try gpa.alloc(u8, 64 * image.block_size);
+    defer gpa.free(img);
+    try image.format(img, true);
+    try image.makeDir(img, 11, 25, image.root_ino, image.root_block, "var");
+    try image.makeDir(img, 12, 26, 11, 25, "lib");
+    try image.makeDir(img, 13, 27, 12, 26, "ravine");
+    try image.makeDir(img, 14, 28, 13, 27, "recipe");
+    try image.makeFile(img, 15, 29, 28, "resolved.json", initial_guest_json);
+
+    var path_buf: sys.PathBuf = undefined;
+    const disk = try sys.pathZ(&path_buf, "{s}/disk.raw", .{tmp.path()});
+    try fixtures.writeFile(disk, img);
+
+    const bytes = try resolve.readExt4RegularFile(gpa, disk, resolve.guest_output_path, resolve.output_max);
+    defer gpa.free(bytes);
+    try testing.expectEqualStrings(initial_guest_json, bytes);
+
+    try testing.expectError(error.NotFound, resolve.readExt4RegularFile(gpa, disk, "/var/lib/ravine/recipe/missing.json", resolve.output_max));
+    try testing.expectError(error.TooLarge, resolve.readExt4RegularFile(gpa, disk, resolve.guest_output_path, 10));
+}
+
+test "resolveInVm runs the stand-in resolve computer, reads resolved.json, and removes the transient disk" {
+    var tmp = try fixtures.TmpDir.init();
+    defer tmp.deinit();
+
+    const base_img = try gpa.alloc(u8, 64 * image.block_size);
+    defer gpa.free(base_img);
+    try image.format(base_img, true);
+    try image.makeDir(base_img, 11, 25, image.root_ino, image.root_block, "var");
+    try image.makeDir(base_img, 12, 26, 11, 25, "lib");
+    try image.makeDir(base_img, 13, 27, 12, 26, "ravine");
+    try image.makeDir(base_img, 14, 28, 13, 27, "recipe");
+
+    var base_buf: sys.PathBuf = undefined;
+    const base_path = try sys.pathZ(&base_buf, "{s}/base.raw", .{tmp.path()});
+    try fixtures.writeFile(base_path, base_img);
+
+    const FakeResolve = struct {
+        spawns: u32 = 0,
+        saw_release_assets: bool = false,
+
+        fn spawn(ctx: *anyopaque, launch: *const builder.BuildLaunch) builder.RunnerError!builder.BuildChild {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.spawns += 1;
+            for (launch.allow_hosts) |h| {
+                if (std.mem.eql(u8, h, "release-assets.githubusercontent.com")) self.saw_release_assets = true;
+            }
+            const img = fixtures.readFile(launch.disk_path) catch return error.RunnerFailed;
+            defer gpa.free(img);
+            image.makeFile(img, 15, 29, 28, "resolved.json", initial_guest_json) catch return error.RunnerFailed;
+            fixtures.writeFile(launch.disk_path, img) catch return error.RunnerFailed;
+            return .{ .ctx = self, .poll_fn = poll, .kill_and_wait_fn = kill };
+        }
+        fn poll(_: *anyopaque) builder.ChildStatus {
+            return .exited_ok;
+        }
+        fn kill(_: *anyopaque) void {}
+    };
+
+    var fake: FakeResolve = .{};
+    const cfg: builder.Config = .{
+        .data_dir = tmp.path(),
+        .base_disk_path = base_path,
+        .base_id = "base-1",
+        .runner = .{ .ctx = &fake, .spawn_fn = FakeResolve.spawn },
+        .poll_ms = 1,
+    };
+
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var vm: resolve.VmResolver = .{ .cfg = &cfg };
+    var report: resolve.Report = .{};
+    var resolved = try vm.resolver().resolve(gpa, recipe, null, .add, .all, &report);
+    defer resolved.deinit();
+
+    try testing.expectEqual(@as(u32, 1), fake.spawns);
+    try testing.expect(fake.saw_release_assets);
+    try testing.expectEqualStrings("0.177.4", resolved.value.findPackage("codex").?.version);
+    try testing.expectEqualStrings("0.24.2", resolved.value.findPackage("lychee").?.version);
+
+    // Transient resolve disk, script and log were cleaned up.
+    var rdir_buf: sys.PathBuf = undefined;
+    const rdir = try sys.pathZ(&rdir_buf, "{s}/recipes/resolve", .{tmp.path()});
+    const leftover = try sys.listDir(gpa, rdir);
+    defer sys.freeNames(gpa, leftover);
+    try testing.expectEqual(@as(usize, 0), leftover.len);
+}
+
+test "resolveInVm reads guest resolve.log from ext4 when resolved.json is missing" {
+    var tmp = try fixtures.TmpDir.init();
+    defer tmp.deinit();
+
+    const base_img = try gpa.alloc(u8, 64 * image.block_size);
+    defer gpa.free(base_img);
+    try image.format(base_img, true);
+    try image.makeDir(base_img, 11, 25, image.root_ino, image.root_block, "var");
+    try image.makeDir(base_img, 12, 26, 11, 25, "lib");
+    try image.makeDir(base_img, 13, 27, 12, 26, "ravine");
+    try image.makeDir(base_img, 14, 28, 13, 27, "recipe");
+
+    var base_buf: sys.PathBuf = undefined;
+    const base_path = try sys.pathZ(&base_buf, "{s}/base.raw", .{tmp.path()});
+    try fixtures.writeFile(base_path, base_img);
+
+    const FailingResolve = struct {
+        saw_network_stage: bool = false,
+        saw_batch_eval: bool = false,
+
+        fn spawn(ctx: *anyopaque, launch: *const builder.BuildLaunch) builder.RunnerError!builder.BuildChild {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_network_stage = std.mem.indexOf(u8, launch.script, "stage='network'") != null;
+            self.saw_batch_eval = std.mem.indexOf(u8, launch.script, "eval_nixpkgs_batch") != null and
+                std.mem.indexOf(u8, launch.script, "nix_attrs = \"[\" + \" \".join(") != null and
+                std.mem.indexOf(u8, launch.script, "builtins.unsafeDiscardStringContext") != null and
+                std.mem.indexOf(u8, launch.script, "\"extra-platforms\", \"aarch64-linux x86_64-linux\"") != null and
+                std.mem.indexOf(u8, launch.script, "env.get(\"__json\")") != null and
+                std.mem.indexOf(u8, launch.script, "pattern.replace(\"{arch}\", t)") != null and
+                std.mem.indexOf(u8, launch.script, "compare/{branch}...{rev}?per_page=1") != null and
+                std.mem.indexOf(u8, launch.script, "data.get(\"ahead_by\") == 0") != null;
+            const img = fixtures.readFile(launch.disk_path) catch return error.RunnerFailed;
+            defer gpa.free(img);
+            image.makeFile(img, 15, 29, 28, "resolve.log", "ravine-resolve: failed at stage nix-install (exit 35)\n") catch return error.RunnerFailed;
+            fixtures.writeFile(launch.disk_path, img) catch return error.RunnerFailed;
+            return .{ .ctx = self, .poll_fn = poll, .kill_and_wait_fn = kill };
+        }
+        fn poll(_: *anyopaque) builder.ChildStatus {
+            return .exited_ok;
+        }
+        fn kill(_: *anyopaque) void {}
+    };
+
+    var failing: FailingResolve = .{};
+    const cfg: builder.Config = .{
+        .data_dir = tmp.path(),
+        .base_disk_path = base_path,
+        .base_id = "base-1",
+        .runner = .{ .ctx = &failing, .spawn_fn = FailingResolve.spawn },
+        .poll_ms = 1,
+    };
+
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var vm: resolve.VmResolver = .{ .cfg = &cfg };
+    var report: resolve.Report = .{};
+    try testing.expectError(error.ResolveFailed, vm.resolver().resolve(gpa, recipe, null, .add, .all, &report));
+    try testing.expect(failing.saw_network_stage);
+    try testing.expect(failing.saw_batch_eval);
+    try testing.expect(std.mem.indexOf(u8, report.logTail(), "failed at stage nix-install") != null);
+}
+
+test "registering and updating a recipe moves latest packages while old locks stay verifiable" {
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var report: resolve.Report = .{};
+
+    // 1. Register recipe with initial lock.
+    var tmp = try fixtures.TmpDir.init();
+    defer tmp.deinit();
+    const registry: store.Registry = .{ .s = &sys.real, .data_dir = tmp.path() };
+    var first = try resolve.parseAndMerge(gpa, recipe, null, .add, .all, initial_guest_json, &report);
+    defer first.deinit();
+    var diag: toml.Diagnostic = .{};
+    const reg1 = try registry.register(gpa, "dev", recipe_update_src, &first.value, &diag);
+
+    // then: build-does-not-move-the-lock (re-reading / re-hashing same lock gives identical hash).
+    var loaded1 = try registry.load(gpa, "dev");
+    defer loaded1.deinit(gpa);
+    try testing.expectEqualStrings(&reg1.content_hash, &loaded1.content_hash);
+    const lock_before = try gpa.dupe(u8, loaded1.lock_text);
+    defer gpa.free(lock_before);
+
+    // 2. Run update when upstream moved all three packages.
+    var updated = try resolve.parseAndMerge(gpa, recipe, &loaded1.resolved.value, .update, .all, moved_guest_json, &report);
+    defer updated.deinit();
+    const reg2 = try registry.register(gpa, "dev", recipe_update_src, &updated.value, &diag);
+
+    // then: update-moves-latest-and-keeps-pin
+    var loaded2 = try registry.load(gpa, "dev");
+    defer loaded2.deinit(gpa);
+    try testing.expect(!std.mem.eql(u8, &reg1.content_hash, &reg2.content_hash));
+    try testing.expectEqualStrings("26.15.1", loaded2.resolved.value.findPackage("nodejs_26").?.version);
+    try testing.expectEqualStrings("0.179.0", loaded2.resolved.value.findPackage("codex").?.version);
+    try testing.expectEqualStrings("0.24.2", loaded2.resolved.value.findPackage("lychee").?.version);
+    try testing.expectEqual(@as(usize, 2), loaded2.resolved.value.nixpkgs.len);
+
+    // then: old-computer-untouched (lock_before still verifies cleanly against the same recipe
+    // and keeps its distinct content hash and cache key from reg2).
+    var old_verified = try nix.verifyLock(gpa, recipe, lock_before);
+    defer old_verified.deinit();
+    try testing.expectEqualStrings("26.14.0", old_verified.resolved.value.findPackage("nodejs_26").?.version);
+    try testing.expectEqualStrings("0.177.4", old_verified.resolved.value.findPackage("codex").?.version);
+    try testing.expect(!std.mem.eql(u8, &old_verified.content_hash, &reg2.content_hash));
+}
