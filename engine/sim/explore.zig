@@ -2164,86 +2164,344 @@ fn enumerate(gpa: std.mem.Allocator, state: *const State, list: *std.ArrayList(i
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------------------------
+fn sumOf(counts: *const std.EnumArray(api.ErrorCode, u64)) u64 {
+    var sum: u64 = 0;
+    for (std.enums.values(api.ErrorCode)) |code| sum += counts.get(code);
+    return sum;
+}
 
-const testing = std.testing;
-
-test "the search holds thousands of states, every law holds on every move, and every race is met" {
-    const e = try Explorer(.none).init(testing.allocator, .{});
-    defer e.deinit();
-    const report = try e.run();
-    if (report.found != null) {
-        try e.printFound();
-        return error.TestUnexpectedResult;
+/// Checks the accounting invariants that hold for every completed search with no broken law,
+/// whatever `states_max` it ran with.
+fn verifyReportAccounting(report: *const Report, expected_states: usize, log: bool) !void {
+    if (report.found != null) return error.ViolationFound;
+    if (report.states != expected_states) {
+        if (log) std.debug.print("explore: held {d} states, expected {d}\n", .{ report.states, expected_states });
+        return error.StatesMismatch;
     }
-    // Thousands of states, each one of a kind, and every move from each of them.
-    try testing.expectEqual(e.options.states_max, report.states);
-    try testing.expect(report.transitions > 800_000);
-    try testing.expect(report.met_again > 500_000 and report.left_out > 0);
-    // Complete to two moves from a start, and it holds states one move deeper: the bound was
-    // met among those.
-    try testing.expectEqual(@as(usize, 2), report.complete_depth);
-    try testing.expectEqual(@as(usize, 3), report.max_depth);
-    try testing.expect(report.probes > 50_000);
-    for (std.enums.values(Race)) |race| {
-        if (raceIsMet(race) and report.races.get(race) == 0) {
-            std.debug.print("explore: never met: {s}\n", .{@tagName(race)});
-            return error.TestUnexpectedResult;
-        }
+    if (report.cov.laws.get(.state_holds_its_invariants) < report.transitions) {
+        if (log) std.debug.print("explore: state_holds_its_invariants checked {d} times, fewer than {d} transitions\n", .{
+            report.cov.laws.get(.state_holds_its_invariants),
+            report.transitions,
+        });
+        return error.InvariantCountTooLow;
     }
-    // Every law read from one transition met a move that is one of its cases, and the one that
-    // reads every state was counted on every move.
-    for (laws.transition_laws) |entry| {
-        if (report.cov.laws.get(entry.law) == 0) {
-            std.debug.print("explore: no move was a case of: {s}\n", .{@tagName(entry.law)});
-            return error.TestUnexpectedResult;
-        }
-    }
-    try testing.expect(report.cov.laws.get(.state_holds_its_invariants) >= report.transitions);
     // A law of calls is counted once for each call it speaks of, and for no other move: the law
     // of sessions for each register from your Mac, the laws of accepted and of refused calls for
     // each call the core carried out, one or the other.
-    try testing.expectEqual(report.states, report.cov.laws.get(.sessions_evict_the_one_used_longest_ago));
+    if (report.cov.laws.get(.sessions_evict_the_one_used_longest_ago) != report.states) {
+        if (log) std.debug.print("explore: sessions_evict_the_one_used_longest_ago checked {d} times, expected {d}\n", .{
+            report.cov.laws.get(.sessions_evict_the_one_used_longest_ago),
+            report.states,
+        });
+        return error.SessionEvictionCountMismatch;
+    }
     var accepted_calls: u64 = 0;
     var refused_calls: u64 = 0;
     for (std.enums.values(coverage.CallKind)) |kind| {
         accepted_calls += report.cov.calls.get(kind).get(.accepted);
         refused_calls += report.cov.calls.get(kind).get(.refused);
     }
-    try testing.expectEqual(accepted_calls, report.cov.laws.get(.accepted_call_does_what_it_answers));
-    try testing.expectEqual(refused_calls, report.cov.laws.get(.refused_call_changes_only_its_session));
-    try testing.expectEqual(accepted_calls + refused_calls, report.cov.laws.get(.call_is_refused_for_a_reason_that_holds));
-    try testing.expectEqual(refused_calls, sumOf(&report.refused));
+    if (report.cov.laws.get(.accepted_call_does_what_it_answers) != accepted_calls) {
+        if (log) std.debug.print("explore: accepted_call_does_what_it_answers checked {d} times, expected {d}\n", .{
+            report.cov.laws.get(.accepted_call_does_what_it_answers),
+            accepted_calls,
+        });
+        return error.AcceptedLawCountMismatch;
+    }
+    if (report.cov.laws.get(.refused_call_changes_only_its_session) != refused_calls) {
+        if (log) std.debug.print("explore: refused_call_changes_only_its_session checked {d} times, expected {d}\n", .{
+            report.cov.laws.get(.refused_call_changes_only_its_session),
+            refused_calls,
+        });
+        return error.RefusedLawCountMismatch;
+    }
+    if (report.cov.laws.get(.call_is_refused_for_a_reason_that_holds) != accepted_calls + refused_calls) {
+        if (log) std.debug.print("explore: call_is_refused_for_a_reason_that_holds checked {d} times, expected {d}\n", .{
+            report.cov.laws.get(.call_is_refused_for_a_reason_that_holds),
+            accepted_calls + refused_calls,
+        });
+        return error.ReasonLawCountMismatch;
+    }
+    if (sumOf(&report.refused) != refused_calls) {
+        if (log) std.debug.print("explore: refused total {d}, expected {d}\n", .{ sumOf(&report.refused), refused_calls });
+        return error.RefusedTotalMismatch;
+    }
 
     // Every failure a call was refused with: a call refused with it was sent again.
     for (std.enums.values(api.ErrorCode)) |code| {
         if (report.refused.get(code) != 0 and report.refused_again.get(code) == 0) {
-            std.debug.print("explore: no call refused with {s} was sent again\n", .{@tagName(code)});
-            return error.TestUnexpectedResult;
+            if (log) std.debug.print("explore: no call refused with {s} was sent again\n", .{@tagName(code)});
+            return error.RefusedNotRetried;
         }
     }
-    try testing.expect(report.refused_again.get(.unknown_computer) > 100);
-    try testing.expect(report.refused.get(.unknown_computer) > refused_again_stride * (report.refused_again.get(.unknown_computer) - 1));
-    try testing.expect(report.sent_again > report.states);
+    if (report.refused_again.get(.unknown_computer) == 0 or
+        report.refused.get(.unknown_computer) <= refused_again_stride * (report.refused_again.get(.unknown_computer) - 1))
+    {
+        if (log) std.debug.print("explore: refused_again stride check failed for unknown_computer ({d} refused, {d} sent again)\n", .{
+            report.refused.get(.unknown_computer),
+            report.refused_again.get(.unknown_computer),
+        });
+        return error.RefusedStrideMismatch;
+    }
+    if (report.sent_again <= report.states) {
+        if (log) std.debug.print("explore: sent_again {d} did not exceed {d} states\n", .{ report.sent_again, report.states });
+        return error.SentAgainTooLow;
+    }
+}
+
+/// Verifies every bound, race, law, accounting, and coverage gate on a full default-bound
+/// (`Options{}`) search report, under both `prod` and `tiny` limits profiles.
+pub fn verifyFullReport(report: *const Report) !void {
+    return verifyFullReportInner(report, true);
+}
+
+fn verifyFullReportInner(report: *const Report, log: bool) !void {
+    const default_states_max = (Options{}).states_max;
+    try verifyReportAccounting(report, default_states_max, log);
+
+    // Thousands of states, each one of a kind, and every move from each of them.
+    if (report.transitions <= 800_000) {
+        if (log) std.debug.print("explore: transitions {d}, expected > 800000\n", .{report.transitions});
+        return error.TransitionsTooLow;
+    }
+    if (report.met_again <= 500_000 or report.left_out == 0) {
+        if (log) std.debug.print("explore: met_again {d}, left_out {d} (expected > 500000 and > 0)\n", .{ report.met_again, report.left_out });
+        return error.MetAgainOrLeftOutTooLow;
+    }
+    // Complete to two moves from a start, and it holds states one move deeper: the bound was
+    // met among those.
+    if (report.complete_depth != 2 or report.max_depth != 3) {
+        if (log) std.debug.print("explore: complete_depth {d}, max_depth {d} (expected 2 and 3)\n", .{ report.complete_depth, report.max_depth });
+        return error.DepthMismatch;
+    }
+    if (report.probes <= 50_000) {
+        if (log) std.debug.print("explore: probes {d}, expected > 50000\n", .{report.probes});
+        return error.ProbesTooLow;
+    }
+    for (std.enums.values(Race)) |race| {
+        if (raceIsMet(race) and report.races.get(race) == 0) {
+            if (log) std.debug.print("explore: never met: {s}\n", .{@tagName(race)});
+            return error.RaceNotMet;
+        }
+    }
+    // Every law read from one transition met a move that is one of its cases, and the one that
+    // reads every state was counted on every move.
+    for (laws.transition_laws) |entry| {
+        if (report.cov.laws.get(entry.law) == 0) {
+            if (log) std.debug.print("explore: no move was a case of: {s}\n", .{@tagName(entry.law)});
+            return error.TransitionLawNotMet;
+        }
+    }
+    if (report.refused_again.get(.unknown_computer) <= 100) {
+        if (log) std.debug.print("explore: refused_again.unknown_computer {d}, expected > 100\n", .{report.refused_again.get(.unknown_computer)});
+        return error.UnknownComputerRetriesTooLow;
+    }
 
     // Every cell of the moves table, every event, the eviction of a session among them, every
     // effect, every way a call is accepted and every end of every operation: all that a history
     // can meet of these lists, the search met.
     var cov = report.cov;
-    try testing.expect(cov.events.get(.session_evicted) > 0);
+    if (cov.events.get(.session_evicted) == 0) {
+        if (log) std.debug.print("explore: never met: session_evicted\n", .{});
+        return error.SessionEvictedNotMet;
+    }
     var missing: usize = 0;
     inline for (.{ coverage.Family.cells, .events, .effects, .works, .failures, .accepted, .failed }) |family| {
         var i: usize = 0;
         while (coverage.bucketAt(&cov, family, i)) |bucket| : (i += 1) {
             if (bucket.tracked and bucket.hits.* == 0) {
-                std.debug.print("explore: never met: {s}\n", .{bucket.name.slice()});
+                if (log) std.debug.print("explore: never met: {s}\n", .{bucket.name.slice()});
                 missing += 1;
             }
         }
     }
-    try testing.expectEqual(@as(usize, 0), missing);
+    if (missing != 0) return error.CoverageBucketNotMet;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "the search holds its smoke bound, every law holds on every move, and report accounting holds" {
+    // Full 20,000-state search and `verifyFullReport` run in `zig build sim` (`prod`) and
+    // `zig build sim-tiny` (`tiny`); this unit test bounds the search to a fast smoke budget
+    // so `zig build test` proves transition laws, settling, retries, and report accounting
+    // without repeating the full 20,000-state BFS.
+    const e = try Explorer(.none).init(testing.allocator, .{ .states_max = 500 });
+    defer e.deinit();
+    const report = try e.run();
+    if (report.found != null) {
+        try e.printFound();
+        return error.TestUnexpectedResult;
+    }
+    try verifyReportAccounting(report, e.options.states_max, true);
+    try testing.expect(report.transitions > 10_000);
+    try testing.expect(report.met_again > 5_000 and report.left_out > 0);
+    try testing.expect(report.complete_depth >= 1);
+    try testing.expect(report.max_depth >= 2);
+    try testing.expect(report.probes > 1_000);
+    try testing.expect(report.cov.events.get(.session_evicted) > 0);
+}
+
+test "verifyFullReport accepts a complete report and rejects missing races, laws, coverage, or accounting" {
+    var r: Report = .{
+        .states = (Options{}).states_max,
+        .transitions = 900_000,
+        .met_again = 600_000,
+        .left_out = 1,
+        .complete_depth = 2,
+        .max_depth = 3,
+        .probes = 60_000,
+        .sent_again = (Options{}).states_max + 1,
+    };
+    for (std.enums.values(Race)) |race| {
+        if (raceIsMet(race)) r.races.set(race, 1);
+    }
+    for (laws.transition_laws) |entry| r.cov.laws.set(entry.law, 1);
+    r.cov.laws.set(.state_holds_its_invariants, r.transitions);
+    r.cov.laws.set(.sessions_evict_the_one_used_longest_ago, r.states);
+    r.cov.calls.getPtr(.computers_setup).set(.accepted, 10);
+    r.cov.calls.getPtr(.computers_setup).set(.refused, 4_000);
+    r.cov.laws.set(.accepted_call_does_what_it_answers, 10);
+    r.cov.laws.set(.refused_call_changes_only_its_session, 4_000);
+    r.cov.laws.set(.call_is_refused_for_a_reason_that_holds, 4_010);
+    r.refused.set(.unknown_computer, 4_000);
+    r.refused_again.set(.unknown_computer, 101);
+    r.cov.events.set(.session_evicted, 1);
+    inline for (.{ coverage.Family.cells, .events, .effects, .works, .failures, .accepted, .failed }) |family| {
+        var i: usize = 0;
+        while (coverage.bucketAt(&r.cov, family, i)) |bucket| : (i += 1) {
+            if (bucket.tracked) bucket.hits.* = 1;
+        }
+    }
+    try verifyFullReport(&r);
+
+    // Planted faults: each gate in `verifyFullReport` and `verifyReportAccounting` must reject its
+    // own missing case with its distinct error (never masked by an earlier check).
+    {
+        var bad = r;
+        bad.found = .{ .law = .state_holds_its_invariants, .detail = "planted", .depth = 1, .node = 0, .move = 0 };
+        try testing.expectError(error.ViolationFound, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.states -= 1;
+        try testing.expectError(error.StatesMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.laws.set(.state_holds_its_invariants, r.transitions - 1);
+        try testing.expectError(error.InvariantCountTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.laws.set(.sessions_evict_the_one_used_longest_ago, r.states - 1);
+        try testing.expectError(error.SessionEvictionCountMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.laws.set(.accepted_call_does_what_it_answers, 9);
+        try testing.expectError(error.AcceptedLawCountMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.laws.set(.refused_call_changes_only_its_session, 3_999);
+        try testing.expectError(error.RefusedLawCountMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.laws.set(.call_is_refused_for_a_reason_that_holds, 4_009);
+        try testing.expectError(error.ReasonLawCountMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.refused.set(.unknown_computer, 3_999);
+        try testing.expectError(error.RefusedTotalMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.refused_again.set(.unknown_computer, 0);
+        try testing.expectError(error.RefusedNotRetried, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        // refused = 4000, stride = 32: 32 * (126 - 1) = 4000 -> fails `<=`.
+        bad.refused_again.set(.unknown_computer, 126);
+        try testing.expectError(error.RefusedStrideMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.sent_again = r.states;
+        try testing.expectError(error.SentAgainTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.transitions = 800_000;
+        bad.cov.laws.set(.state_holds_its_invariants, bad.transitions);
+        try testing.expectError(error.TransitionsTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.met_again = 500_000;
+        try testing.expectError(error.MetAgainOrLeftOutTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.left_out = 0;
+        try testing.expectError(error.MetAgainOrLeftOutTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.complete_depth = 1;
+        try testing.expectError(error.DepthMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.max_depth = 2;
+        try testing.expectError(error.DepthMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.probes = 50_000;
+        try testing.expectError(error.ProbesTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.races.set(.failed_setup_leaves_nothing, 0);
+        try testing.expectError(error.RaceNotMet, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        // Pick a transition law not checked earlier by `verifyReportAccounting`.
+        bad.cov.laws.set(laws.transition_laws[1].law, 0);
+        try testing.expectError(error.TransitionLawNotMet, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.refused_again.set(.unknown_computer, 100);
+        try testing.expectError(error.UnknownComputerRetriesTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.events.set(.session_evicted, 0);
+        try testing.expectError(error.SessionEvictedNotMet, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        var cleared = false;
+        var i: usize = 0;
+        while (coverage.bucketAt(&bad.cov, .cells, i)) |bucket| : (i += 1) {
+            if (bucket.tracked) {
+                bucket.hits.* = 0;
+                cleared = true;
+                break;
+            }
+        }
+        try testing.expect(cleared);
+        try testing.expectError(error.CoverageBucketNotMet, verifyFullReportInner(&bad, false));
+    }
 }
 
 test "planted in the core: the search finds a repeat that runs again, and one with other content that is not refused" {
@@ -2305,12 +2563,6 @@ test "planted: a core that runs a repeat again is found by a refused call sent a
     const found = report.found orelse return error.TestUnexpectedResult;
     try testing.expectEqual(laws.Law.repeated_call_does_nothing_twice, found.law);
     try testing.expectEqual(@as(usize, 0), report.sent_again - sumOf(&report.refused_again));
-}
-
-fn sumOf(counts: *const std.EnumArray(api.ErrorCode, u64)) u64 {
-    var sum: u64 = 0;
-    for (std.enums.values(api.ErrorCode)) |code| sum += counts.get(code);
-    return sum;
 }
 
 test "two states that differ only by the numbers of their ids are one state" {
