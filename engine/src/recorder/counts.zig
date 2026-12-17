@@ -1549,6 +1549,7 @@ test "RavineRecordCounts, bounded and exhaustive: every path of a source and the
     const Seed = struct {
         w: World,
         depth: usize,
+        path: [128]u8 = undefined,
     };
 
     var shards: [shard_count]Shard = @splat(.{});
@@ -1574,6 +1575,7 @@ test "RavineRecordCounts, bounded and exhaustive: every path of a source and the
     while (q_head < queue.items.len and queue.items.len - q_head < 256) {
         const cur = queue.items[q_head];
         q_head += 1;
+        @memcpy(seed_x.path[0..cur.depth], cur.path[0..cur.depth]);
         var cur_w = cur.w;
         cur_w.fix(&seed_x.fields);
         var i: usize = 0;
@@ -1591,7 +1593,9 @@ test "RavineRecordCounts, bounded and exhaustive: every path of a source and the
             seed_x.depth_max = @max(seed_x.depth_max, cur.depth + 1);
             next_w.fix(&seed_x.fields);
             seed_x.liveness(&next_w) catch |err| return seed_x.failed(err, cur.depth + 1, "liveness");
-            try queue.append(testing.allocator, .{ .w = next_w, .depth = cur.depth + 1 });
+            var next_seed: Seed = .{ .w = next_w, .depth = cur.depth + 1 };
+            @memcpy(next_seed.path[0 .. cur.depth + 1], seed_x.path[0 .. cur.depth + 1]);
+            try queue.append(testing.allocator, next_seed);
         }
     }
 
@@ -1642,6 +1646,7 @@ test "RavineRecordCounts, bounded and exhaustive: every path of a source and the
                     const idx = self.next_seed.fetchAdd(1, .monotonic);
                     if (idx >= self.seeds.len) return;
                     const s = &self.seeds[idx];
+                    @memcpy(self.ex.path[0..s.depth], s.path[0..s.depth]);
                     self.frames[s.depth].copyActive(&s.w, &self.ex.fields);
                     self.dfs(&self.frames[s.depth], s.depth) catch |err| {
                         self.abort.store(true, .release);
@@ -1656,14 +1661,19 @@ test "RavineRecordCounts, bounded and exhaustive: every path of a source and the
         defer testing.allocator.free(workers);
         for (workers) |*w| {
             w.* = .{
-                .frames = try testing.allocator.alloc(World, 128),
+                .frames = &.{},
                 .shards = &shards,
                 .seeds = remaining,
                 .next_seed = &next_seed,
                 .abort = &abort,
             };
         }
-        defer for (workers) |*w| testing.allocator.free(w.frames);
+        defer for (workers) |*w| {
+            if (w.frames.len > 0) testing.allocator.free(w.frames);
+        };
+        for (workers) |*w| {
+            w.frames = try testing.allocator.alloc(World, 128);
+        }
 
         var threads: [workers_max]std.Thread = undefined;
         var spawned: usize = 0;

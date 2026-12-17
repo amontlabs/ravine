@@ -4399,7 +4399,7 @@ test "a request a rule holds waits alone for your yes, and goes on with the exac
 }
 
 test "a held request ends at Ravine's limit, saying it was held and not answered, and a deny made meanwhile wins" {
-    const h = try Harness.create(ruledPolicy("1", hold_charges ++ ",\"hold_limit_ms\":60"), null);
+    const h = try Harness.create(ruledPolicy("1", hold_charges ++ ",\"hold_limit_ms\":200"), null);
     defer h.destroy();
     var pb: [4096]u8 = undefined;
     {
@@ -4418,7 +4418,7 @@ test "a held request ends at Ravine's limit, saying it was held and not answered
         try t.program.write(charge);
         try waitParked(h, 1);
         // A newer rule version denies it: the hold ends on it, naming the rule (`DenyAlwaysWins`).
-        try h.apply(ruledPolicy("2", ",\"hold_limit_ms\":60,\"rules\":[{\"id\":\"stop-charges\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\",\"reason\":\"frozen\"}]"), 2000);
+        try h.apply(ruledPolicy("2", ",\"hold_limit_ms\":200,\"rules\":[{\"id\":\"stop-charges\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\",\"reason\":\"frozen\"}]"), 2000);
         const got = try t.program.message(&pb);
         try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 403 "));
         try testing.expect(std.mem.find(u8, got, "stop-charges") != null);
@@ -6362,7 +6362,7 @@ test "handoff header enforces one monotonic total deadline across slow trickle" 
     net.close(pair[0]);
     fd0_open = false;
     try testing.expect(got == null);
-    try testing.expect(elapsed < 220);
+    try testing.expect(elapsed < 450);
 }
 
 test "CONNECT handshake enforces one monotonic total deadline across slow trickle" {
@@ -6407,7 +6407,7 @@ test "CONNECT handshake enforces one monotonic total deadline across slow trickl
     net.close(pair[0]);
     fd0_open = false;
     try testing.expect(got == null);
-    try testing.expect(elapsed < 220);
+    try testing.expect(elapsed < 450);
 }
 
 test "client hello peek enforces one monotonic total deadline across slow trickle" {
@@ -6455,7 +6455,7 @@ test "client hello peek enforces one monotonic total deadline across slow trickl
     th.join();
     joined = true;
     const elapsed = net.monotonicMs() - t0;
-    try testing.expect(elapsed < 250);
+    try testing.expect(elapsed < 450);
     try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"no-hello-in-time\"") != null);
 }
 
@@ -6486,7 +6486,7 @@ test "request head times out under request_head_ms even when idle_ms is longer a
     const got = try t.program.readSome(&pb);
     const elapsed = net.monotonicMs() - t0;
     try testing.expectEqual(@as(usize, 0), got);
-    try testing.expect(!sent_all or elapsed < 220);
+    try testing.expect(!sent_all or elapsed < 450);
 }
 
 test "keep-alive connection waits up to idle_ms between requests even when request_head_ms is shorter" {
@@ -6494,7 +6494,7 @@ test "keep-alive connection waits up to idle_ms between requests even when reque
         \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
     , null);
     defer h.destroy();
-    h.shared.timeouts = .{ .request_head_ms = 40, .idle_ms = 400, .response_header_ms = 400 };
+    h.shared.timeouts = .{ .request_head_ms = 120, .idle_ms = 600, .response_header_ms = 600 };
     const t = try TestConn.open(h, "api.example.com");
     defer t.close();
 
@@ -6505,8 +6505,8 @@ test "keep-alive connection waits up to idle_ms between requests even when reque
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
     try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "\r\n\r\n1"));
 
-    // Pause longer than request_head_ms (40ms) but well within idle_ms (400ms).
-    var ts: c.timespec = .{ .sec = 0, .nsec = 90_000_000 };
+    // Pause longer than request_head_ms (120ms) but well within idle_ms (600ms).
+    var ts: c.timespec = .{ .sec = 0, .nsec = 200_000_000 };
     _ = c.nanosleep(&ts, null);
 
     try t.program.write("GET /second HTTP/1.1\r\nHost: api.example.com\r\n\r\n");

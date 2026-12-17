@@ -40,23 +40,26 @@ pub const Tmp = struct {
     }
 
     fn removeNode(gpa: std.mem.Allocator, p: [:0]const u8) bool {
-        if (c.unlink(p.ptr) == 0) return true;
-        var names = sys.listDir(gpa, p) catch blk: {
-            sys.chmod(p, 0o700) catch return false;
-            break :blk sys.listDir(gpa, p) catch return false;
+        const info = sys.stat(p) catch |err| switch (err) {
+            error.NotFound => return true,
+            else => return false,
         };
+        switch (info.kind) {
+            .directory => {},
+            .file, .socket, .symlink, .other => return c.unlink(p.ptr) == 0,
+        }
+        // Real directory (never a symlink): restore owner rwx before recursing so non-directory
+        // children (including symlinks) unlink cleanly without ever following symlinks.
+        if ((info.mode & 0o700) != 0o700) {
+            sys.chmod(p, 0o700) catch return false;
+        }
+        const names = sys.listDir(gpa, p) catch return false;
         defer sys.freeNames(gpa, names);
         for (names) |name| {
             var child_buf: sys.PathBuf = undefined;
             const child = sys.pathZ(&child_buf, "{s}/{s}", .{ p, name }) catch return false;
-            if (!removeNode(gpa, child)) {
-                sys.chmod(p, 0o700) catch return false;
-                if (!removeNode(gpa, child)) return false;
-            }
+            if (!removeNode(gpa, child)) return false;
         }
-        _ = &names;
-        if (c.rmdir(p.ptr) == 0) return true;
-        sys.chmod(p, 0o700) catch return false;
         return c.rmdir(p.ptr) == 0;
     }
 

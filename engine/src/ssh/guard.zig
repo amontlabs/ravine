@@ -757,8 +757,10 @@ test "model: whatever options are combined, the check refuses exactly when one o
             err: ?anyerror = null,
             mismatch_refused: bool = false,
             refused_reason: ?Reason = null,
-            refused_key: []const u8 = "",
-            refused_value: []const u8 = "",
+            refused_key_buf: [256]u8 = undefined,
+            refused_key_len: usize = 0,
+            refused_value_buf: [512]u8 = undefined,
+            refused_value_len: usize = 0,
         } = null,
 
         fn run(w: *@This()) void {
@@ -788,13 +790,16 @@ test "model: whatever options are combined, the check refuses exactly when one o
                     .refused => |r| {
                         w.refused_runs += 1;
                         if (!c.model_refused) {
-                            w.failed = .{
+                            var fail: @TypeOf(w.failed.?) = .{
                                 .index = i,
                                 .mismatch_refused = true,
                                 .refused_reason = r.reason,
-                                .refused_key = r.key,
-                                .refused_value = r.value,
                             };
+                            fail.refused_key_len = @min(r.key.len, fail.refused_key_buf.len);
+                            @memcpy(fail.refused_key_buf[0..fail.refused_key_len], r.key[0..fail.refused_key_len]);
+                            fail.refused_value_len = @min(r.value.len, fail.refused_value_buf.len);
+                            @memcpy(fail.refused_value_buf[0..fail.refused_value_len], r.value[0..fail.refused_value_len]);
+                            w.failed = fail;
                             return;
                         }
                     },
@@ -823,21 +828,31 @@ test "model: whatever options are combined, the check refuses exactly when one o
 
     var refused_runs: usize = 0;
     var allowed_runs: usize = 0;
+    var leak_failed = false;
+    var first_failed: ?usize = null;
     for (0..joined) |i| {
-        try testing.expect(workers[i].gpa.deinit() == .ok);
-        if (workers[i].failed) |f| {
-            if (f.err) |err| return err;
-            const c = &cases[f.index];
-            if (f.refused_reason) |reason| {
-                std.debug.print("refused {t} {s} {s}, but the model allows: {any}\n", .{ reason, f.refused_key, f.refused_value, c.args[0..c.n] });
-            } else {
-                std.debug.print("allowed, but the model refuses: {any}\n", .{c.args[0..c.n]});
-            }
-            return error.TestUnexpectedResult;
-        }
+        if (workers[i].gpa.deinit() != .ok) leak_failed = true;
+        if (first_failed == null and workers[i].failed != null) first_failed = i;
         allowed_runs += workers[i].allowed_runs;
         refused_runs += workers[i].refused_runs;
     }
+    if (first_failed) |idx| {
+        const f = &workers[idx].failed.?;
+        if (f.err) |err| return err;
+        const c = &cases[f.index];
+        if (f.refused_reason) |reason| {
+            std.debug.print("refused {t} {s} {s}, but the model allows: {any}\n", .{
+                reason,
+                f.refused_key_buf[0..f.refused_key_len],
+                f.refused_value_buf[0..f.refused_value_len],
+                c.args[0..c.n],
+            });
+        } else {
+            std.debug.print("allowed, but the model refuses: {any}\n", .{c.args[0..c.n]});
+        }
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(!leak_failed);
     // Both sides of the model were exercised.
     try testing.expect(refused_runs > 20);
     try testing.expect(allowed_runs > 20);

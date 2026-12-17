@@ -1494,12 +1494,21 @@ test "an import has a thread of its own: a hung one holds no worker, is the same
     const pid_path = try b.tmp.sub(&pid_buf, "ssh.pid");
     var waited_us: u64 = 0;
     var step_us: u64 = 250;
-    while (!exists(pid_path) and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expect(exists(pid_path));
-    sys.sleepMs(5);
-    const pid_text = try readAll(pid_path);
-    defer testing.allocator.free(pid_text);
-    const pid = try std.fmt.parseInt(c.pid_t, std.mem.trimEnd(u8, pid_text, "\n"), 10);
+    var pid: c.pid_t = 0;
+    while (waited_us < 10_000_000) {
+        if (readAll(pid_path)) |pid_text| {
+            defer testing.allocator.free(pid_text);
+            const trimmed = std.mem.trim(u8, pid_text, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (std.fmt.parseInt(c.pid_t, trimmed, 10)) |parsed| {
+                    pid = parsed;
+                    break;
+                } else |_| {}
+            }
+        } else |_| {}
+        waited_us += backoffUs(&step_us, 2_000);
+    }
+    try testing.expect(pid > 0);
     // The only worker answers another effect meanwhile.
     try testing.expectEqual(ok, try b.run(.{ .open_link = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init("https://example.com/login") } }));
 
@@ -1996,8 +2005,8 @@ test "on Linux: a helper is started in its computer's scope through systemd-run,
         const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
         var log_buf: sys.PathBuf = undefined;
         const log = try sys.pathZ(&log_buf, "{s}/helper.log", .{dir});
-        var waited: u32 = 0;
-        while (waited < 5_000) : (waited += 5) {
+        var waited_us: u64 = 0;
+        while (waited_us < 5_000_000) : (waited_us += 500) {
             const said = try readAll(log);
             defer testing.allocator.free(said);
             if (holds(said, "out\n") and holds(said, "err\n")) break;

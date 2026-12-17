@@ -244,6 +244,7 @@ pub const PoolAllocator = struct {
                 const slot = self.buckets[b][self.counts[b]];
                 self.buckets[b][self.counts[b]] = null;
                 if (slot) |ptr| {
+                    @memset(ptr[0..len], undefined);
                     self.live_allocs += 1;
                     return ptr;
                 }
@@ -261,19 +262,40 @@ pub const PoolAllocator = struct {
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
         const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
         if (bucketFor(memory.len, alignment) != null or bucketFor(new_len, alignment) != null) return false;
-        return self.backing.rawResize(memory, alignment, new_len, ra);
+        if (!self.backing.rawResize(memory, alignment, new_len, ra)) return false;
+        if (memory.len > 0 and new_len == 0) {
+            std.debug.assert(self.live_allocs > 0);
+            self.live_allocs -= 1;
+        } else if (memory.len == 0 and new_len > 0) {
+            self.live_allocs += 1;
+        }
+        return true;
     }
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
         const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
         if (bucketFor(memory.len, alignment) != null or bucketFor(new_len, alignment) != null) return null;
-        return self.backing.rawRemap(memory, alignment, new_len, ra);
+        const ptr = self.backing.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        if (memory.len > 0 and new_len == 0) {
+            std.debug.assert(self.live_allocs > 0);
+            self.live_allocs -= 1;
+        } else if (memory.len == 0 and new_len > 0) {
+            self.live_allocs += 1;
+        }
+        return ptr;
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
-        if (memory.len > 0) self.live_allocs -= 1;
+        if (memory.len > 0) {
+            std.debug.assert(self.live_allocs > 0);
+            self.live_allocs -= 1;
+        }
         if (bucketFor(memory.len, alignment)) |b| {
+            for (0..self.counts[b]) |i| {
+                std.debug.assert(self.buckets[b][i] != memory.ptr);
+            }
+            @memset(memory, undefined);
             if (self.counts[b] < cap_per_bucket) {
                 self.buckets[b][self.counts[b]] = memory.ptr;
                 self.counts[b] += 1;

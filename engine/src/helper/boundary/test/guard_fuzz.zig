@@ -75,9 +75,7 @@ fn fuzz(runs: u64, seed: u64, fixed: bool) ![codings.len]Tally {
     };
     const Runner = struct {
         fn run(worker_idx: usize, n_workers: usize, w_gpa: std.mem.Allocator, ctx: Ctx) anyerror!void {
-            const per = ctx.runs / n_workers + @intFromBool(worker_idx < ctx.runs % n_workers);
-            if (per == 0) return;
-            ctx.shard_tallies[worker_idx] = try fuzzShard(w_gpa, per, ctx.seed +% @as(u64, worker_idx) *% 0x9e3779b97f4a7c15, ctx.fixed);
+            ctx.shard_tallies[worker_idx] = try fuzzShard(w_gpa, worker_idx, n_workers, ctx.runs, ctx.seed, ctx.fixed);
         }
     };
     try @import("parallel_test.zig").parallelWorkers(16, runs, Ctx{
@@ -100,9 +98,7 @@ fn fuzz(runs: u64, seed: u64, fixed: bool) ![codings.len]Tally {
     return total;
 }
 
-fn fuzzShard(w_gpa: std.mem.Allocator, runs: u64, seed: u64, fixed: bool) ![codings.len]Tally {
-    var prng = std.Random.DefaultPrng.init(seed);
-    const r = prng.random();
+fn fuzzShard(w_gpa: std.mem.Allocator, worker_idx: usize, n_workers: usize, runs: u64, seed: u64, fixed: bool) ![codings.len]Tally {
     var tallies: [codings.len]Tally = @splat(.{});
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(w_gpa);
@@ -118,8 +114,10 @@ fn fuzzShard(w_gpa: std.mem.Allocator, runs: u64, seed: u64, fixed: bool) ![codi
     defer w_gpa.free(scratch);
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+/=.";
 
-    var run: u64 = 0;
-    while (run < runs) : (run += 1) {
+    var run: u64 = worker_idx;
+    while (run < runs) : (run += n_workers) {
+        var prng = std.Random.DefaultPrng.init(seed +% run *% 0x9e3779b97f4a7c15);
+        const r = prng.random();
         // The value.
         var value_buf: [64]u8 = undefined;
         const value = value_buf[0 .. 16 + r.uintLessThan(usize, 49)];

@@ -2207,7 +2207,7 @@ test "forward guard: any method, a head split across writes, and a guest that sp
     // A request the guard lets through, sent once the guest spoke, does not reach it.
     var own_req: [256]u8 = undefined;
     const own = try std.fmt.bufPrint(&own_req, "GET /own HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ rig.guest_port, rig.host_port });
-    try testing.expect(std.mem.startsWith(u8, try sendLate(rig.host_port, 10, own, &out), "HTTP/1.1 400 "));
+    try testing.expect(std.mem.startsWith(u8, try sendLate(rig.host_port, 50, own, &out), "HTTP/1.1 400 "));
     try testing.expect(!rig.guest.saw("/evil-"));
     try testing.expect(!rig.guest.saw("/split"));
     try testing.expect(!rig.guest.saw("/own"));
@@ -2300,7 +2300,7 @@ test "forward guard: a guest that greets with an HTTP reply never reaches a clie
         // A preconnected socket: the browser sends its request a moment after it connected,
         // before and after the guest's greeting could have been passed on.
         for (0..10) |i| {
-            const got = try sendLate(rig.host_port, if (i % 2 == 0) 10 else 270, loopback, &out);
+            const got = try sendLate(rig.host_port, if (i % 2 == 0) 20 else 350, loopback, &out);
             try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 421 "));
             try testing.expect(std.mem.indexOf(u8, got, "owned") == null);
             try testing.expect(std.ascii.findIgnoreCase(got, "200 OK") == null);
@@ -2308,7 +2308,7 @@ test "forward guard: a guest that greets with an HTTP reply never reaches a clie
         // Its own name passes the guard, but a server that spoke first is no HTTP server.
         var own_req: [256]u8 = undefined;
         const own = try std.fmt.bufPrint(&own_req, "GET /own HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ rig.guest_port, rig.host_port });
-        const got = try sendLate(rig.host_port, 10, own, &out);
+        const got = try sendLate(rig.host_port, 50, own, &out);
         try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 "));
         try testing.expect(std.mem.indexOf(u8, got, "owned") == null);
         try testing.expect(!rig.guest.saw("/own"));
