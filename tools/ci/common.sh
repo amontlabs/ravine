@@ -307,9 +307,37 @@ cleanup_all() {
   fi
 }
 
-trap 'cleanup_all' EXIT
-trap 'cleanup_all; exit 130' INT
-trap 'cleanup_all; exit 143' TERM
+if [ "${RAVINE_NO_TRAPS:-0}" != "1" ]; then
+  trap 'cleanup_all' EXIT
+  trap 'cleanup_all; exit 130' INT
+  trap 'cleanup_all; exit 143' TERM
+fi
+
+# zig_target_flags: prints the unified -Dtarget=... flag on macOS so engine builds/tests,
+# app/Scripts/build-engine-lib.sh, and e2e-engine all hit the exact same Zig object cache.
+zig_target_flags() {
+  [ "$(uname -s)" = "Darwin" ] || return 0
+  case "$(uname -m)" in
+    arm64) printf '%s\n' "-Dtarget=aarch64-macos.15.0" ;;
+    x86_64) printf '%s\n' "-Dtarget=x86_64-macos.15.0" ;;
+    *) die "unsupported macOS architecture: $(uname -m)" ;;
+  esac
+}
+
+# cpu_count: prints the host logical CPU count, defaulting to 2 if unavailable.
+cpu_count() {
+  local n=""
+  if command -v nproc >/dev/null 2>&1; then
+    n=$(nproc 2>/dev/null || true)
+  elif command -v sysctl >/dev/null 2>&1; then
+    n=$(sysctl -n hw.ncpu 2>/dev/null || true)
+  fi
+  case "$n" in
+    '' | *[!0-9]*) printf '2\n' ;;
+    0) printf '2\n' ;;
+    *) printf '%s\n' "$n" ;;
+  esac
+}
 
 setup_ramdisk() {
   [ "$(uname -s)" = "Darwin" ] || return 0

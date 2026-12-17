@@ -342,14 +342,20 @@ pub fn build(b: *std.Build) void {
     // its own step installs it: it is not a product, and `zig build` never installs it.
     const e2e_exe = b.addExecutable(.{ .name = "ravine-e2e-engine", .root_module = moduleOf(made, "e2e_engine") });
     const install_e2e = b.addInstallArtifact(e2e_exe, .{});
-    // `zig build test` compiles it, its `main` among it, and installs nothing.
-    test_step.dependOn(&e2e_exe.step);
+    // `test` compiles `e2e_engine`, `acceptance`, `acceptance_linux`, `bench` under `prod` so they
+    // never bitrot; `tiny` runs only tests that depend on `limits_profile` and skips re-compiling
+    // these non-tested executables.
+    if (limits_profile == .prod) {
+        test_step.dependOn(&e2e_exe.step);
+    }
     b.step("e2e-engine", "Build the test-only E2E engine harness, the engine with a mock driver").dependOn(&install_e2e.step);
 
     // `acceptance`, the real-stack macOS VM acceptance runner. `zig build test` compiles it so it
     // never bitrots; `zig build acceptance` runs it (or `-Dacceptance_mode=list|self-check`).
     const acceptance_exe = b.addExecutable(.{ .name = "ravine-acceptance", .root_module = moduleOf(made, "acceptance") });
-    test_step.dependOn(&acceptance_exe.step);
+    if (limits_profile == .prod) {
+        test_step.dependOn(&acceptance_exe.step);
+    }
     const run_acceptance = b.addRunArtifact(acceptance_exe);
     const acceptance_mode = b.option([]const u8, "acceptance_mode", "Mode for `zig build acceptance`: run (default), list, or self-check") orelse "run";
     if (std.mem.eql(u8, acceptance_mode, "list")) {
@@ -361,7 +367,9 @@ pub fn build(b: *std.Build) void {
     b.step("acceptance", "Run real-stack macOS VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance.step);
 
     const acceptance_linux_exe = b.addExecutable(.{ .name = "ravine-acceptance-linux", .root_module = moduleOf(made, "acceptance_linux") });
-    test_step.dependOn(&acceptance_linux_exe.step);
+    if (limits_profile == .prod) {
+        test_step.dependOn(&acceptance_linux_exe.step);
+    }
     const run_acceptance_linux = b.addRunArtifact(acceptance_linux_exe);
     if (std.mem.eql(u8, acceptance_mode, "list")) {
         run_acceptance_linux.addArg("--list");
@@ -374,7 +382,9 @@ pub fn build(b: *std.Build) void {
     // `bench`, which measures what reads of a large record cost the engine. `zig build test`
     // compiles it and runs nothing; `zig build bench -Dbench=reads -Dbench_n=20000` runs it.
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = moduleOf(made, "bench") });
-    test_step.dependOn(&bench_exe.step);
+    if (limits_profile == .prod) {
+        test_step.dependOn(&bench_exe.step);
+    }
     const run_bench = b.addRunArtifact(bench_exe);
     const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup or vault (default reads)") orelse "reads";
     const bench_n = b.option(u64, "bench_n", "Lines of the record, scopes, or secrets `zig build bench` measures with (default 20000)") orelse 20000;

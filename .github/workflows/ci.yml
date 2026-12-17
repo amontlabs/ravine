@@ -1,6 +1,6 @@
 name: CI
 
-# The whole check, the same script the merge gate runs.
+# Parallel cached check orchestration matching tools/ci/check.sh.
 on:
   push:
     branches: [main]
@@ -16,15 +16,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: Check
+  fast:
+    name: Fast checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The plan check reads the whole history to tell what the owner ruled on.
+          # The plan and commits checks read full git history.
           fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -45,6 +45,25 @@ jobs:
           lychee=$(find "$RUNNER_TEMP/lychee" -type f -name lychee | head -n 1)
           test -x "$lychee"
           echo "LYCHEE=$lychee" >> "$GITHUB_ENV"
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: check-cache-${{ runner.os }}-fast-${{ github.sha }}
+          restore-keys: |
+            check-cache-${{ runner.os }}-fast-
+      - run: tools/ci/check.sh fast-gate
+
+  engine-tests:
+    name: Engine tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
       - name: Install Zig
         env:
           ZIG_VERSION: 0.17.1
@@ -62,18 +81,69 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
-      - run: tools/ci/check.sh
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            engine/.zig-cache
+            ~/.cache/zig
+            ~/.cache/ravine/check-cache
+          key: engine-tests-${{ runner.os }}-${{ hashFiles('engine/build.zig.zon', 'engine/build.zig') }}-${{ github.sha }}
+          restore-keys: |
+            engine-tests-${{ runner.os }}-${{ hashFiles('engine/build.zig.zon', 'engine/build.zig') }}-
+            engine-tests-${{ runner.os }}-
+      - run: tools/ci/check.sh engine-tests
+
+  engine-sims:
+    name: Engine simulators
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Install Zig
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          test -x "$RUNNER_TEMP/zig/zig"
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Install the boundary's C libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            engine/.zig-cache
+            ~/.cache/zig
+            ~/.cache/ravine/check-cache
+          key: engine-sims-${{ runner.os }}-${{ hashFiles('engine/build.zig.zon', 'engine/build.zig') }}-${{ github.sha }}
+          restore-keys: |
+            engine-sims-${{ runner.os }}-${{ hashFiles('engine/build.zig.zon', 'engine/build.zig') }}-
+            engine-sims-${{ runner.os }}-
+      - run: tools/ci/check.sh engine-sims
 
   # The Mac app: its package, its tests and its signed bundle, which only macOS builds. The app
   # calls macOS 26 SDK APIs (`.glassEffect`), so the runner must ship the macOS 26 SDK.
   app-macos:
     name: Mac app
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
       - name: Install Zig
         env:
           ZIG_VERSION: 0.17.1
@@ -88,11 +158,24 @@ jobs:
       # On macOS the boundary links Homebrew's static OpenSSL, zstd and brotli from /opt/homebrew
       # and the SDK's zlib (`linkBoundary` in engine/build.zig).
       - name: Install the boundary's C libraries
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
         run: |
           brew install openssl@3.6 zstd brotli
           test -f /opt/homebrew/opt/openssl@3.6/lib/libssl.a
           test -f /opt/homebrew/lib/libzstd.a
           test -f /opt/homebrew/lib/libbrotlidec.a
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            engine/.zig-cache
+            ~/.cache/zig
+            app/.build
+            ~/.cache/ravine/check-cache
+          key: app-macos-${{ runner.os }}-${{ hashFiles('app/Package.swift', 'engine/build.zig.zon', 'engine/build.zig') }}-${{ github.sha }}
+          restore-keys: |
+            app-macos-${{ runner.os }}-${{ hashFiles('app/Package.swift', 'engine/build.zig.zon', 'engine/build.zig') }}-
+            app-macos-${{ runner.os }}-
       - name: Show the Swift and Xcode toolchain
         run: |
           swift --version
