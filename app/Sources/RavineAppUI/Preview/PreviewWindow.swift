@@ -311,6 +311,7 @@ final class PreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDel
 
 /// The web view settings of a computer's preview: its own web data, every request through the
 /// computer's preview proxy, and nothing of the page that reaches the network around it.
+@MainActor
 enum PreviewWebConfiguration {
     static func make(history: String, computer: UInt64, proxyPort: UInt16) -> WKWebViewConfiguration {
         let data = WKWebsiteDataStore(forIdentifier: PortPreview.dataStoreID(history: history, computer: computer))
