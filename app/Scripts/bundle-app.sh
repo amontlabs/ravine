@@ -122,8 +122,21 @@ for required in ravine-engine ravine-helper ravine; do
   fi
 done
 
+copy_fast() {
+  local src="$1" dst="$2"
+  cp -c "$src" "$dst" 2>/dev/null || cp "$src" "$dst"
+}
+
 cd "$app"
-bin_dir="$(swift build -c "$config" --show-bin-path -Xswiftc -warnings-as-errors)"
+if [[ -n "${RAVINE_SWIFT_BIN_DIR:-}" ]]; then
+  if [[ ! -d "$RAVINE_SWIFT_BIN_DIR" ]]; then
+    echo "bundle-app.sh: RAVINE_SWIFT_BIN_DIR is not a directory: $RAVINE_SWIFT_BIN_DIR" >&2
+    exit 1
+  fi
+  bin_dir="$RAVINE_SWIFT_BIN_DIR"
+else
+  bin_dir="$(swift build -c "$config" --show-bin-path -Xswiftc -warnings-as-errors)"
+fi
 # SwiftPM does not count the archive among the link's inputs: a program older than the archive
 # is removed, so swift build links it again with the archive as it is now.
 archive="$app/.zig-out/lib/libravine_client.a"
@@ -144,16 +157,16 @@ mkdir -p \
   "$bundle/Contents/Resources" \
   "$engine_bundle/Contents/MacOS"
 
-cp "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"
-cp "$zig_bin/ravine-helper" "$bundle/Contents/MacOS/ravine-helper"
+copy_fast "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"
+copy_fast "$zig_bin/ravine-helper" "$bundle/Contents/MacOS/ravine-helper"
 # Place `ravine-engine` in its own app-like helper bundle so Developer ID builds can embed a
 # provisioning profile authorizing the macOS Data Protection Keychain (`secret-values-v2`),
 # whether started by `Ravine.app`, the CLI or `launchd`.
-cp "$zig_bin/ravine-engine" "$engine_bundle/Contents/MacOS/ravine-engine"
+copy_fast "$zig_bin/ravine-engine" "$engine_bundle/Contents/MacOS/ravine-engine"
 cp "$app/Resources/RavineEngine-Info.plist" "$engine_bundle/Contents/Info.plist"
 # Place the `ravine` CLI in `Contents/Helpers/ravine`, never `Contents/MacOS/ravine`: on default
 # case-insensitive APFS, `Contents/MacOS/ravine` overwrites `Contents/MacOS/Ravine` (the Mac app).
-cp "$zig_bin/ravine" "$bundle/Contents/Helpers/ravine"
+copy_fast "$zig_bin/ravine" "$bundle/Contents/Helpers/ravine"
 if ! cmp -s "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"; then
   echo "bundle-app.sh: Contents/MacOS/Ravine was overwritten (case-insensitive collision)" >&2
   exit 1
@@ -183,11 +196,12 @@ if [[ ! -d "$ui_bundle" ]]; then
   echo "bundle-app.sh: missing $ui_bundle" >&2
   exit 1
 fi
-cp -R "$ui_bundle" "$bundle/Contents/Resources/"
+cp -Rc "$ui_bundle" "$bundle/Contents/Resources/" 2>/dev/null ||
+  cp -R "$ui_bundle" "$bundle/Contents/Resources/"
 
 if [[ -f "$opt_libkrun" ]]; then
   mkdir -p "$bundle/Contents/Frameworks"
-  cp "$opt_libkrun" "$bundle/Contents/Frameworks/libkrun.dylib"
+  copy_fast "$opt_libkrun" "$bundle/Contents/Frameworks/libkrun.dylib"
   chmod 0755 "$bundle/Contents/Frameworks/libkrun.dylib"
   install_name_tool -id @executable_path/../Frameworks/libkrun.dylib \
     "$bundle/Contents/Frameworks/libkrun.dylib"
@@ -195,12 +209,12 @@ if [[ -f "$opt_libkrun" ]]; then
     "$bundle/Contents/Frameworks/libkrun.dylib"
 fi
 if [[ -x "$opt_gvproxy" ]]; then
-  cp "$opt_gvproxy" "$bundle/Contents/MacOS/gvproxy"
+  copy_fast "$opt_gvproxy" "$bundle/Contents/MacOS/gvproxy"
   sign_executable "$sign_id" "com.amontlabs.ravine.gvproxy" \
     "$bundle/Contents/MacOS/gvproxy"
 fi
 if [[ -f "$opt_kernel" ]]; then
-  cp "$opt_kernel" "$bundle/Contents/Resources/Image"
+  copy_fast "$opt_kernel" "$bundle/Contents/Resources/Image"
 fi
 # Linux x86_64 server payload (staged in app/.linux-x86_64-out/ via stage-linux-server.sh;
 # required for release builds, optional in debug when the directory is absent). Copy as
@@ -209,7 +223,7 @@ fi
 if [[ "$bundle_linux" == "1" ]]; then
   mkdir -p "$bundle/Contents/Resources/linux_x86_64"
   for f in "${linux_payload[@]}"; do
-    cp "$linux_x86_64_out/$f" "$bundle/Contents/Resources/linux_x86_64/$f"
+    copy_fast "$linux_x86_64_out/$f" "$bundle/Contents/Resources/linux_x86_64/$f"
     chmod 0644 "$bundle/Contents/Resources/linux_x86_64/$f"
   done
 fi
@@ -217,8 +231,7 @@ fi
 # <data>/base/disk.raw on first Linux computer setup. Debug builds allow an explicit opt-in via
 # RAVINE_BUNDLE_BASE_DISK for offline development, including sibling SSH base keys when present.
 if [[ "$config" == "debug" && -n "${RAVINE_BUNDLE_BASE_DISK:-}" && -f "${RAVINE_BUNDLE_BASE_DISK}" ]]; then
-  cp -c "$RAVINE_BUNDLE_BASE_DISK" "$bundle/Contents/Resources/disk.raw" 2>/dev/null ||
-    cp "$RAVINE_BUNDLE_BASE_DISK" "$bundle/Contents/Resources/disk.raw"
+  copy_fast "$RAVINE_BUNDLE_BASE_DISK" "$bundle/Contents/Resources/disk.raw"
   base_dir="$(dirname "$RAVINE_BUNDLE_BASE_DISK")"
   if [[ -f "$base_dir/id_ed25519" ]]; then
     cp "$base_dir/id_ed25519" "$bundle/Contents/Resources/id_ed25519"
