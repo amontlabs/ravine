@@ -1403,7 +1403,7 @@ test "a failure or a crash at any call of the recorder never loses a committed l
     const effects = std.enums.values(io.sim_sys.Effect);
     const seeds = [_]u64{ 1, 2 };
     const total_tasks: usize = @intCast(seeds.len * total * effects.len);
-    const workers_max = 8;
+    const workers_max = 16;
     const cpus = std.Thread.getCpuCount() catch 1;
     const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
     var next_task: std.atomic.Value(usize) = .init(0);
@@ -1420,7 +1420,9 @@ test "a failure or a crash at any call of the recorder never loses a committed l
         err: ?anyerror = null,
 
         fn run(self: *@This(), calls_n: u64, task_count: usize, next: *std.atomic.Value(usize), stop: *std.atomic.Value(usize)) void {
-            const alloc = self.dbg.allocator();
+            var pool = @import("recorder_test.zig").PoolAllocator.init(self.dbg.allocator());
+            defer pool.deinit();
+            const alloc = pool.allocator();
             while (true) {
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= task_count or idx >= stop.load(.acquire)) return;
@@ -1635,7 +1637,7 @@ test "a start after a failed call makes what it finds durable before it commits 
     const stops = [_]?u64{ 0, 1, null };
     const per_k = effects.len * crashes.len * stops.len;
     const total_tasks: usize = @intCast(total * per_k);
-    const workers_max = 8;
+    const workers_max = 16;
     const cpus = std.Thread.getCpuCount() catch 1;
     const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
     var next_task: std.atomic.Value(usize) = .init(0);
@@ -1654,7 +1656,9 @@ test "a start after a failed call makes what it finds durable before it commits 
         err: ?anyerror = null,
 
         fn run(self: *@This(), task_count: usize, next: *std.atomic.Value(usize), stop_flag: *std.atomic.Value(usize)) void {
-            const alloc = self.dbg.allocator();
+            var pool = @import("recorder_test.zig").PoolAllocator.init(self.dbg.allocator());
+            defer pool.deinit();
+            const alloc = pool.allocator();
             while (true) {
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= task_count or idx >= stop_flag.load(.acquire)) return;
@@ -1910,6 +1914,10 @@ fn expectSameReadsWith(gpa: std.mem.Allocator, ops: *const sys.Sys, scope: *cons
         seq += b.lines;
     }
     try testing.expectEqual(scope.next_seq, seq);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
     for (0..200) |_| {
         const span: i64 = @intCast(lines + 200);
         const q: Query = .{
@@ -1925,10 +1933,8 @@ fn expectSameReadsWith(gpa: std.mem.Allocator, ops: *const sys.Sys, scope: *cons
             .after_seq = if (r.boolean()) r.uintAtMost(u64, lines + 2) else null,
             .byte_budget = if (r.boolean()) r.intRangeAtMost(usize, 1, 200_000) else null,
         };
-        var want: std.ArrayList(u8) = .empty;
-        defer want.deinit(gpa);
-        var got: std.ArrayList(u8) = .empty;
-        defer got.deinit(gpa);
+        want.clearRetainingCapacity();
+        got.clearRetainingCapacity();
         const want_page = try queryWithSys(gpa, ops, scope.dirZ(), scope.computer, q, &want);
         const got_page = try scope.query(gpa, q, &got);
         testing.expectEqual(want_page, got_page) catch |err| {
@@ -1953,15 +1959,57 @@ test "a scope's reads from its blocks are the reads of its whole record, as it w
         // Segments of 200 KiB, of several blocks each.
         scope.segment_size_max = 200 << 10;
         try writePadded(&scope, 1, 1500, r, null);
-        try expectSameReads(&ops, &scope, r);
+        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
+            fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
+                var threads: [16]std.Thread = undefined;
+                var spawned: usize = 0;
+                defer for (0..spawned) |i| threads[i].join();
+                for (0..n) |i| {
+                    threads[i] = try std.Thread.spawn(.{}, struct {
+                        fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                            f(c, idx);
+                        }
+                    }.call, .{ step, ctx, i });
+                    spawned += 1;
+                }
+            }
+        }.spawn);
         try writePadded(&scope, 1501, 3000, r, null);
-        try expectSameReads(&ops, &scope, r);
+        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
+            fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
+                var threads: [16]std.Thread = undefined;
+                var spawned: usize = 0;
+                defer for (0..spawned) |i| threads[i].join();
+                for (0..n) |i| {
+                    threads[i] = try std.Thread.spawn(.{}, struct {
+                        fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                            f(c, idx);
+                        }
+                    }.call, .{ step, ctx, i });
+                    spawned += 1;
+                }
+            }
+        }.spawn);
         try testing.expect(scope.segment > 2 and scope.blocks.items.len > scope.segment);
     }
     // Started again: the blocks are made from the files.
     var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
     defer scope.close();
-    try expectSameReads(&ops, &scope, r);
+    try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                        f(c, idx);
+                    }
+                }.call, .{ step, ctx, i });
+                spawned += 1;
+            }
+        }
+    }.spawn);
     // A line read where a walk found it is the same line.
     const Last = struct {
         at: ?Located = null,
@@ -2126,13 +2174,41 @@ test "lines longer than a block, up to the longest a line may be, read from the 
         try scope.commit();
         try testing.expect(scope.segment >= 4);
         try expectBlocksWhole(&scope);
-        try expectSameReads(&ops, &scope, r);
+        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
+            fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
+                var threads: [16]std.Thread = undefined;
+                var spawned: usize = 0;
+                defer for (0..spawned) |i| threads[i].join();
+                for (0..n) |i| {
+                    threads[i] = try std.Thread.spawn(.{}, struct {
+                        fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                            f(c, idx);
+                        }
+                    }.call, .{ step, ctx, i });
+                    spawned += 1;
+                }
+            }
+        }.spawn);
     }
     // Started again: the blocks made from the files are the blocks written.
     var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
     defer scope.close();
     try expectBlocksWhole(&scope);
-    try expectSameReads(&ops, &scope, r);
+    try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                        f(c, idx);
+                    }
+                }.call, .{ step, ctx, i });
+                spawned += 1;
+            }
+        }
+    }.spawn);
     try sim.expectNoLeaks();
 }
 
@@ -2195,7 +2271,7 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
     const total = (try cleanRun()).calls;
     const effects = std.enums.values(io.sim_sys.Effect);
     const total_tasks: usize = @intCast(total * effects.len);
-    const workers_max = 8;
+    const workers_max = 16;
     const cpus = std.Thread.getCpuCount() catch 1;
     const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
     var next_task: std.atomic.Value(usize) = .init(0);
@@ -2211,94 +2287,104 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         err: ?anyerror = null,
 
         fn run(self: *@This(), task_count: usize, next: *std.atomic.Value(usize), stop_flag: *std.atomic.Value(usize)) void {
-            const gpa = self.dbg.allocator();
+            var pool = @import("recorder_test.zig").PoolAllocator.init(self.dbg.allocator());
+            defer pool.deinit();
+            const gpa = pool.allocator();
             while (true) {
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= task_count or idx >= stop_flag.load(.acquire)) return;
-                const k: u64 = @intCast(idx / effects.len + 1);
-                const effect = effects[idx % effects.len];
-                // Independent deterministic per-case seed (idx 0 starts at 17) so parallel workers
-                // never share PRNG state while each `(k, effect)` stays reproducible.
-                var prng: std.Random.DefaultPrng = .init(17 +% @as(u64, @intCast(idx)) *% 0x9e3779b97f4a7c15);
-                const r = prng.random();
-                var sim: SimSys = .init(gpa, .{ .seed = 3 *% 104_729 +% k });
-                defer sim.deinit();
-                sim.mkdirDurable("/rec");
-                sim.fault = .{ .at = k, .effect = effect };
-                const ops = sim.ops();
-                var w: Writer = .{};
-                if (w.runWith(gpa, &ops)) |_| {} else |err| switch (err) {
-                    error.WriteFailed, error.ReadFailed => {},
-                    else => {
+                {
+                    const k: u64 = @intCast(idx / effects.len + 1);
+                    const effect = effects[idx % effects.len];
+                    // Independent deterministic per-case seed (idx 0 starts at 17) so parallel workers
+                    // never share PRNG state while each `(k, effect)` stays reproducible.
+                    var prng: std.Random.DefaultPrng = .init(17 +% @as(u64, @intCast(idx)) *% 0x9e3779b97f4a7c15);
+                    const r = prng.random();
+                    var sim: SimSys = .init(gpa, .{ .seed = 3 *% 104_729 +% k });
+                    defer sim.deinit();
+                    sim.mkdirDurable("/rec");
+                    sim.fault = .{ .at = k, .effect = effect };
+                    const ops = sim.ops();
+                    var w: Writer = .{};
+                    if (w.runWith(gpa, &ops)) |_| {} else |err| switch (err) {
+                        error.WriteFailed, error.ReadFailed => {},
+                        else => {
+                            self.err = err;
+                            self.fail_idx = idx;
+                            _ = stop_flag.fetchMin(idx, .acq_rel);
+                            return;
+                        },
+                    }
+                    sim.restart();
+                    var scope = Scope.openWithSys(gpa, &ops, "/rec/c1", 1) catch |err| {
                         self.err = err;
                         self.fail_idx = idx;
                         _ = stop_flag.fetchMin(idx, .acq_rel);
                         return;
-                    },
-                }
-                sim.restart();
-                var scope = Scope.openWithSys(gpa, &ops, "/rec/c1", 1) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                defer scope.close();
-                scope.segment_size_max = Writer.segment_size;
-                expectBlocksWhole(&scope) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    self.fail_k = k;
-                    self.fail_effect = effect;
-                    self.fail_phase = .start;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                expectSameReadsWith(gpa, &ops, &scope, r) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                // Lines written after the start follow the last line it kept, in its block or the next,
-                // across a segment's end.
-                for (0..4) |_| {
-                    const n = scope.next_seq;
-                    scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n }) catch |err| {
+                    };
+                    defer scope.close();
+                    scope.segment_size_max = Writer.segment_size;
+                    expectBlocksWhole(&scope) catch |err| {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        self.fail_k = k;
+                        self.fail_effect = effect;
+                        self.fail_phase = .start;
+                        _ = stop_flag.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                    expectSameReadsWith(gpa, &ops, &scope, r) catch |err| {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        _ = stop_flag.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                    // Lines written after the start follow the last line it kept, in its block or the next,
+                    // across a segment's end.
+                    for (0..4) |_| {
+                        const n = scope.next_seq;
+                        scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n }) catch |err| {
+                            self.err = err;
+                            self.fail_idx = idx;
+                            _ = stop_flag.fetchMin(idx, .acq_rel);
+                            return;
+                        };
+                    }
+                    scope.commit() catch |err| {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        _ = stop_flag.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                    expectBlocksWhole(&scope) catch |err| {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        self.fail_k = k;
+                        self.fail_effect = effect;
+                        self.fail_phase = .after;
+                        _ = stop_flag.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                    expectSameReadsWith(gpa, &ops, &scope, r) catch |err| {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        _ = stop_flag.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                    scope.closeFd();
+                    sim.expectNoLeaks() catch |err| {
                         self.err = err;
                         self.fail_idx = idx;
                         _ = stop_flag.fetchMin(idx, .acq_rel);
                         return;
                     };
                 }
-                scope.commit() catch |err| {
-                    self.err = err;
+                if (pool.live_allocs != 0) {
+                    self.err = error.MemoryLeak;
                     self.fail_idx = idx;
                     _ = stop_flag.fetchMin(idx, .acq_rel);
                     return;
-                };
-                expectBlocksWhole(&scope) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    self.fail_k = k;
-                    self.fail_effect = effect;
-                    self.fail_phase = .after;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                expectSameReadsWith(gpa, &ops, &scope, r) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                scope.closeFd();
-                sim.expectNoLeaks() catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
+                }
                 self.local_runs += 1;
             }
         }

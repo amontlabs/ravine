@@ -843,9 +843,9 @@ pub const Watchdog = struct {
 
     fn watch(w: *Watchdog) void {
         var waited: u32 = 0;
-        while (waited < w.ms) : (waited += 10) {
+        while (waited < w.ms) : (waited += 1) {
             if (w.done.load(.acquire)) return;
-            sys.sleepMs(10);
+            sys.sleepMs(1);
         }
         w.flag.store(true, .release);
     }
@@ -1148,14 +1148,15 @@ test "a session past its deadline is killed, its whole group with it" {
     var stop: std.atomic.Value(bool) = .init(false);
     // A child that never reads and never prints, with a grandchild in its group.
     const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30 & sleep 30" }, &.{"PATH=/usr/bin:/bin"});
-    var s = Session.begin(proc, &stop, .{ .first_ms = 200, .stall_ms = 200 });
+    var s = Session.begin(proc, &stop, .{ .first_ms = 60, .stall_ms = 60 });
     try testing.expectError(error.TimedOut, s.finish());
     // Nothing of the group is left.
-    sys.sleepMs(50);
+    var left: usize = 0;
+    while (left < 50 and c.kill(-proc.pid, @fromBackingInt(@intCast(0))) == 0) : (left += 1) sys.sleepMs(1);
     try testing.expect(c.kill(-proc.pid, @fromBackingInt(@intCast(0))) != 0);
     // A child that reads nothing: the stream's writes end at the first deadline.
     const proc2 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30" }, &.{"PATH=/usr/bin:/bin"});
-    var s2 = Session.begin(proc2, &stop, .{ .first_ms = 200, .stall_ms = 200 });
+    var s2 = Session.begin(proc2, &stop, .{ .first_ms = 60, .stall_ms = 60 });
     const big = try testing.allocator.alloc(u8, 4 << 20);
     defer testing.allocator.free(big);
     @memset(big, 0);
@@ -1174,10 +1175,10 @@ test "a child that prints and never takes the stream is ended by its deadlines, 
     var dog: Watchdog = .{ .flag = &stop, .ms = 10_000 };
     try dog.start();
     defer dog.stop();
-    const chatter = "while :; do printf x; sleep 0.05; done";
+    const chatter = "while :; do printf x; sleep 0.01; done";
     // While the stream is written: what the child prints never moves the clock on.
     const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", chatter }, &.{"PATH=/usr/bin:/bin"});
-    var s = Session.begin(proc, &stop, .{ .first_ms = 300, .stall_ms = 300 });
+    var s = Session.begin(proc, &stop, .{ .first_ms = 80, .stall_ms = 80 });
     const big = try testing.allocator.alloc(u8, 4 << 20);
     defer testing.allocator.free(big);
     @memset(big, 0);
@@ -1186,7 +1187,7 @@ test "a child that prints and never takes the stream is ended by its deadlines, 
     s.abort();
     // Once the input is closed, waiting for its end: the same.
     const proc2 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "cat >/dev/null; " ++ chatter }, &.{"PATH=/usr/bin:/bin"});
-    var s2 = Session.begin(proc2, &stop, .{ .first_ms = 300, .stall_ms = 300 });
+    var s2 = Session.begin(proc2, &stop, .{ .first_ms = 80, .stall_ms = 80 });
     try testing.expectError(error.TimedOut, s2.finish());
     try testing.expect(!stop.load(.acquire));
 }
@@ -1206,9 +1207,9 @@ test "a child that takes the stream slowly but steadily is ended by the session'
     var dog: Watchdog = .{ .flag = &stop, .ms = 10_000 };
     try dog.start();
     defer dog.stop();
-    const slow = "while :; do dd bs=4096 count=1 of=/dev/null 2>/dev/null; sleep 0.02; done";
+    const slow = "while :; do dd bs=4096 count=1 of=/dev/null 2>/dev/null; sleep 0.01; done";
     const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", slow }, &.{"PATH=/usr/bin:/bin"});
-    var s = Session.begin(proc, &stop, .{ .first_ms = 2_000, .stall_ms = 2_000, .total_ms = 800 });
+    var s = Session.begin(proc, &stop, .{ .first_ms = 400, .stall_ms = 400, .total_ms = 120 });
     const big = try testing.allocator.alloc(u8, 16 << 20);
     defer testing.allocator.free(big);
     @memset(big, 0);

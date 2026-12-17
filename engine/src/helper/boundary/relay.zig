@@ -4342,7 +4342,7 @@ test "a request that asks its host to take another method or path goes on to a h
 
 test "a request that asks its host to take another method is held by a hold rule on that method" {
     const h = try Harness.create(ruledPolicy("1",
-        \\,"hold_limit_ms":300,"rules":[{"id":"ask-deletes","action":"hold","host":"api.example.com","method":"DELETE"}]
+        \\,"hold_limit_ms":60,"rules":[{"id":"ask-deletes","action":"hold","host":"api.example.com","method":"DELETE"}]
     ), null);
     defer h.destroy();
     var pb: [4096]u8 = undefined;
@@ -4399,7 +4399,7 @@ test "a request a rule holds waits alone for your yes, and goes on with the exac
 }
 
 test "a held request ends at Ravine's limit, saying it was held and not answered, and a deny made meanwhile wins" {
-    const h = try Harness.create(ruledPolicy("1", hold_charges ++ ",\"hold_limit_ms\":300"), null);
+    const h = try Harness.create(ruledPolicy("1", hold_charges ++ ",\"hold_limit_ms\":200"), null);
     defer h.destroy();
     var pb: [4096]u8 = undefined;
     {
@@ -4418,7 +4418,7 @@ test "a held request ends at Ravine's limit, saying it was held and not answered
         try t.program.write(charge);
         try waitParked(h, 1);
         // A newer rule version denies it: the hold ends on it, naming the rule (`DenyAlwaysWins`).
-        try h.apply(ruledPolicy("2", ",\"hold_limit_ms\":300,\"rules\":[{\"id\":\"stop-charges\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\",\"reason\":\"frozen\"}]"), 2000);
+        try h.apply(ruledPolicy("2", ",\"hold_limit_ms\":200,\"rules\":[{\"id\":\"stop-charges\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\",\"reason\":\"frozen\"}]"), 2000);
         const got = try t.program.message(&pb);
         try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 403 "));
         try testing.expect(std.mem.find(u8, got, "stop-charges") != null);
@@ -5852,8 +5852,13 @@ test "stopping the listener cuts a connection waiting on its host's TLS handshak
     const fd = try handOffAndHold(path, net.Address.loopback(net.boundPort(silent)), "example.com");
     defer net.close(fd);
     // Let it reach the host's handshake.
-    var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
-    _ = c.nanosleep(&ts, null);
+    for (0..250) |_| {
+        if (l.workers.active() >= 1) break;
+        var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+    var settle: c.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+    _ = c.nanosleep(&settle, null);
     try testing.expectEqual(@as(usize, 1), l.workers.active());
     const t0 = net.monotonicMs();
     l.stop();
@@ -6320,7 +6325,6 @@ test "leaf certificate cache stays bounded and frees rotated certificates in pla
 test "handoff header enforces one monotonic total deadline across slow trickle" {
     var pair: [2]net.Fd = undefined;
     try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
-    defer net.close(pair[0]);
     try net.setNonBlocking(pair[0]);
     if (@hasDecl(c.SO, "NOSIGPIPE")) {
         const one: c_int = 1;
@@ -6330,22 +6334,33 @@ test "handoff header enforces one monotonic total deadline across slow trickle" 
     const Trickle = struct {
         fd: net.Fd,
         bytes: [28]u8,
+        stop: std.atomic.Value(bool) = .init(false),
         fn run(self: *@This()) void {
             defer net.close(self.fd);
             for (self.bytes) |b| {
-                var ts: c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+                if (self.stop.load(.acquire)) return;
+                var ts: c.timespec = .{ .sec = 0, .nsec = 8_000_000 };
                 _ = c.nanosleep(&ts, null);
+                if (self.stop.load(.acquire)) return;
                 const rc = c.send(self.fd, &b, 1, if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0);
                 if (rc <= 0) return;
             }
         }
     };
-    var trick: Trickle = .{ .fd = pair[1], .bytes = hdr };
+    var trick: Trickle = .{ .bytes = hdr, .fd = pair[1] };
     const th = try std.Thread.spawn(.{}, Trickle.run, .{&trick});
-    defer th.join();
+    var fd0_open = true;
+    defer {
+        trick.stop.store(true, .release);
+        if (fd0_open) net.close(pair[0]);
+        th.join();
+    }
     const t0 = net.monotonicMs();
-    const got = readHandoff(pair[0], -1, 180);
+    const got = readHandoff(pair[0], -1, 70);
     const elapsed = net.monotonicMs() - t0;
+    trick.stop.store(true, .release);
+    net.close(pair[0]);
+    fd0_open = false;
     try testing.expect(got == null);
     try testing.expect(elapsed < 450);
 }
@@ -6353,7 +6368,6 @@ test "handoff header enforces one monotonic total deadline across slow trickle" 
 test "CONNECT handshake enforces one monotonic total deadline across slow trickle" {
     var pair: [2]net.Fd = undefined;
     try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
-    defer net.close(pair[0]);
     try net.setNonBlocking(pair[0]);
     if (@hasDecl(c.SO, "NOSIGPIPE")) {
         const one: c_int = 1;
@@ -6363,11 +6377,14 @@ test "CONNECT handshake enforces one monotonic total deadline across slow trickl
     const Trickle = struct {
         fd: net.Fd,
         bytes: []const u8,
+        stop: std.atomic.Value(bool) = .init(false),
         fn run(self: *@This()) void {
             defer net.close(self.fd);
             for (self.bytes) |b| {
-                var ts: c.timespec = .{ .sec = 0, .nsec = 15_000_000 };
+                if (self.stop.load(.acquire)) return;
+                var ts: c.timespec = .{ .sec = 0, .nsec = 6_000_000 };
                 _ = c.nanosleep(&ts, null);
+                if (self.stop.load(.acquire)) return;
                 const rc = c.send(self.fd, &b, 1, if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0);
                 if (rc <= 0) return;
             }
@@ -6375,12 +6392,20 @@ test "CONNECT handshake enforces one monotonic total deadline across slow trickl
     };
     var trick: Trickle = .{ .fd = pair[1], .bytes = req };
     const th = try std.Thread.spawn(.{}, Trickle.run, .{&trick});
-    defer th.join();
+    var fd0_open = true;
+    defer {
+        trick.stop.store(true, .release);
+        if (fd0_open) net.close(pair[0]);
+        th.join();
+    }
     var name_buf: [256]u8 = undefined;
     var port: u16 = 0;
     const t0 = net.monotonicMs();
-    const got = readConnect(pair[0], &name_buf, &port, -1, 180);
+    const got = readConnect(pair[0], &name_buf, &port, -1, 70);
     const elapsed = net.monotonicMs() - t0;
+    trick.stop.store(true, .release);
+    net.close(pair[0]);
+    fd0_open = false;
     try testing.expect(got == null);
     try testing.expect(elapsed < 450);
 }
@@ -6390,7 +6415,7 @@ test "client hello peek enforces one monotonic total deadline across slow trickl
         \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
     , null);
     defer h.destroy();
-    h.shared.timeouts.handshake_ms = 180;
+    h.shared.timeouts.handshake_ms = 70;
     var pair: [2]net.Fd = undefined;
     try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
     try net.setNonBlocking(pair[0]);
@@ -6420,7 +6445,7 @@ test "client hello peek enforces one monotonic total deadline across slow trickl
         if (!joined) th.join();
     }
     for (hello.items) |b| {
-        var ts: c.timespec = .{ .sec = 0, .nsec = 15_000_000 };
+        var ts: c.timespec = .{ .sec = 0, .nsec = 6_000_000 };
         _ = c.nanosleep(&ts, null);
         const rc = c.send(pair[1], &b, 1, if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0);
         if (rc <= 0) break;
@@ -6430,7 +6455,7 @@ test "client hello peek enforces one monotonic total deadline across slow trickl
     th.join();
     joined = true;
     const elapsed = net.monotonicMs() - t0;
-    try testing.expect(elapsed < 600);
+    try testing.expect(elapsed < 450);
     try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"no-hello-in-time\"") != null);
 }
 
@@ -6439,7 +6464,7 @@ test "request head times out under request_head_ms even when idle_ms is longer a
         \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
     , null);
     defer h.destroy();
-    h.shared.timeouts = .{ .request_head_ms = 200, .idle_ms = 2000, .response_header_ms = 2000 };
+    h.shared.timeouts = .{ .request_head_ms = 70, .idle_ms = 500, .response_header_ms = 500 };
     const t = try TestConn.open(h, "api.example.com");
     defer t.close();
 
@@ -6447,7 +6472,7 @@ test "request head times out under request_head_ms even when idle_ms is longer a
     try t.program.write("GET /slowloris HTTP/1.1\r\nHost: api.example.com\r\n");
     var sent_all = true;
     for (0..12) |_| {
-        var ts: c.timespec = .{ .sec = 0, .nsec = 40_000_000 };
+        var ts: c.timespec = .{ .sec = 0, .nsec = 15_000_000 };
         _ = c.nanosleep(&ts, null);
         const line = "X-Pad: a\r\n";
         const flags: c_int = if (@hasDecl(c.MSG, "NOSIGPIPE")) 0 else if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0;
@@ -6469,7 +6494,7 @@ test "keep-alive connection waits up to idle_ms between requests even when reque
         \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
     , null);
     defer h.destroy();
-    h.shared.timeouts = .{ .request_head_ms = 150, .idle_ms = 1000, .response_header_ms = 1000 };
+    h.shared.timeouts = .{ .request_head_ms = 120, .idle_ms = 600, .response_header_ms = 600 };
     const t = try TestConn.open(h, "api.example.com");
     defer t.close();
 
@@ -6480,8 +6505,8 @@ test "keep-alive connection waits up to idle_ms between requests even when reque
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
     try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "\r\n\r\n1"));
 
-    // Pause longer than request_head_ms (150ms) but well within idle_ms (1000ms).
-    var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    // Pause longer than request_head_ms (120ms) but well within idle_ms (600ms).
+    var ts: c.timespec = .{ .sec = 0, .nsec = 200_000_000 };
     _ = c.nanosleep(&ts, null);
 
     try t.program.write("GET /second HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
@@ -6495,7 +6520,7 @@ test "slow upstream reply header succeeds within response_header_ms even when it
         \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
     , null);
     defer h.destroy();
-    h.shared.timeouts = .{ .request_head_ms = 500, .idle_ms = 150, .response_header_ms = 1000 };
+    h.shared.timeouts = .{ .request_head_ms = 200, .idle_ms = 40, .response_header_ms = 400 };
     const t = try TestConn.open(h, "api.example.com");
     defer t.close();
 
@@ -6503,8 +6528,8 @@ test "slow upstream reply header succeeds within response_header_ms even when it
     var pb: [4096]u8 = undefined;
     try t.program.write("GET /slow-llm HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
     _ = try t.host.message(&hb);
-    // Delay longer than idle_ms (150ms) but well within response_header_ms (1000ms).
-    var ts: c.timespec = .{ .sec = 0, .nsec = 320_000_000 };
+    // Delay longer than idle_ms (40ms) but well within response_header_ms (400ms).
+    var ts: c.timespec = .{ .sec = 0, .nsec = 90_000_000 };
     _ = c.nanosleep(&ts, null);
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     const got = try t.program.message(&pb);

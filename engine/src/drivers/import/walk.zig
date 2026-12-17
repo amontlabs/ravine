@@ -1428,14 +1428,18 @@ extern "c" fn mkfifo(path: [*:0]const u8, mode: c.mode_t) c_int;
 const Walked = struct {
     summary: Summary,
     archive: []u8,
+    gpa: std.mem.Allocator = testing.allocator,
 
     fn deinit(w: *Walked) void {
-        testing.allocator.free(w.archive);
+        w.gpa.free(w.archive);
     }
 };
 
 fn walkTo(source: []const u8, opts: *const Options) (Error || error{TestUnexpectedResult})!Walked {
-    const gpa = testing.allocator;
+    return walkToWith(testing.allocator, source, opts);
+}
+
+fn walkToWith(gpa: std.mem.Allocator, source: []const u8, opts: *const Options) (Error || error{TestUnexpectedResult})!Walked {
     var root = try Root.open(gpa, source, opts);
     defer root.close();
     const p = try plan(gpa, &root, opts);
@@ -1445,7 +1449,7 @@ fn walkTo(source: []const u8, opts: *const Options) (Error || error{TestUnexpect
     // The plan counts by `fstatat` alone: what the stream sends is never more.
     try testing.expect(summary.files + summary.dirs + summary.links <= p.entries);
     try testing.expect(summary.repositories == p.summary.repositories);
-    return .{ .summary = summary, .archive = out.toOwnedSlice() catch return error.OutOfMemory };
+    return .{ .summary = summary, .archive = out.toOwnedSlice() catch return error.OutOfMemory, .gpa = gpa };
 }
 
 /// One entry of an extracted tree, read back.
@@ -1610,127 +1614,180 @@ fn makeSocket(at: [:0]const u8) !void {
 }
 
 test "files imported: the walk sends exactly what a reference filter keeps, over random trees" {
-    const gpa = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x00C0_FFEE_2026);
-    const r = prng.random();
-    const names = [_][]const u8{ "a", "b", "c.txt", "d.log", ".env", ".env.local", ".envrc", ".Env.prod", "sub", "x" };
-    const pattern_pool = [_][]const u8{ "*.log", "b", "/a", "sub/", "x", "!d.log", "*.txt", "a/**", "**/b", "[ab]", ".env*", "!b", "c.*", "sub/x", "#c", "s?b" };
-    const link_pool = [_][]const u8{ "a", "../a", "../../outside/secret", "sub/../c.txt", "/etc/hosts", "", "./b", "x/../../..", ".." };
-    for (0..30) |case| {
-        var tmp = try fixture.Tmp.make();
-        defer tmp.remove();
-        const a = tmp.arena.allocator();
-        const repo = try tmp.mkdir("repo");
-        _ = try tmp.mkdir("repo/root");
-        _ = try tmp.mkdir("outside");
-        _ = try tmp.writeFile("outside/secret", "THE-SECRET-OUTSIDE");
-        try fixture.expectRun(&.{ "git", "init", "-q", repo });
-        const root_path = try tmp.path("repo/root");
-        const fold = try fixture.caseInsensitive(root_path);
-        var nodes: std.ArrayList(Node) = .empty;
-        var dirs: std.ArrayList([]const u8) = .empty;
-        try dirs.append(a, "");
-        // Patterns at the top of the repository, above the root.
-        if (r.boolean()) _ = try tmp.writeFile("repo/.gitignore", try std.fmt.allocPrint(a, "{s}\nroot/{s}\n", .{ pattern_pool[r.uintLessThan(usize, pattern_pool.len)], names[r.uintLessThan(usize, names.len)] }));
-        var made: usize = 0;
-        while (made < 35) : (made += 1) {
-            const parent = dirs.items[r.uintLessThan(usize, dirs.items.len)];
-            const name = names[r.uintLessThan(usize, names.len)];
-            const rel = if (parent.len == 0) name else try std.fmt.allocPrint(a, "{s}/{s}", .{ parent, name });
-            const abs = try tmp.join("repo/root", rel);
-            if (fixture.lexists(abs)) continue;
-            const roll = r.uintLessThan(u8, 20);
-            if (roll < 6 and std.mem.count(u8, rel, "/") < 3) {
-                if (c.mkdir(abs.ptr, 0o755) != 0) return error.TestUnexpectedResult;
-                try nodes.append(a, .{ .rel = rel, .kind = .dir });
-                try dirs.append(a, rel);
-            } else if (roll < 14) {
-                const data = try std.fmt.allocPrint(a, "content of {s} #{d}\n", .{ rel, case });
-                _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/root/{s}", .{rel}), data);
-                try nodes.append(a, .{ .rel = rel, .kind = .file, .data = data });
-            } else if (roll < 17) {
-                const text = link_pool[r.uintLessThan(usize, link_pool.len)];
-                // Linux makes no link to nothing (`symlink(2)` refuses an empty target), so no
-                // tree there holds one: the case goes without it.
-                if (is_linux and text.len == 0) {
-                    try testing.expectError(error.SymlinkFailed, fixture.symlink(text, abs));
-                    continue;
+    const cases: usize = 30;
+    const workers_max = 16;
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_workers = @min(workers_max, @min(cases, @max(cpus, @as(usize, 1))));
+    var next_case: std.atomic.Value(usize) = .init(0);
+
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        next: *std.atomic.Value(usize) = undefined,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const w_gpa = self.dbg.allocator();
+            while (true) {
+                const case = self.next.fetchAdd(1, .monotonic);
+                if (case >= cases) return;
+                self.runCase(w_gpa, case) catch |err| {
+                    self.err = err;
+                    return;
+                };
+            }
+        }
+
+        fn runCase(self: *@This(), w_gpa: std.mem.Allocator, case: usize) !void {
+            _ = self;
+            var prng = std.Random.DefaultPrng.init(0x00C0_FFEE_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
+            const r = prng.random();
+            const names = [_][]const u8{ "a", "b", "c.txt", "d.log", ".env", ".env.local", ".envrc", ".Env.prod", "sub", "x" };
+            const pattern_pool = [_][]const u8{ "*.log", "b", "/a", "sub/", "x", "!d.log", "*.txt", "a/**", "**/b", "[ab]", ".env*", "!b", "c.*", "sub/x", "#c", "s?b" };
+            const link_pool = [_][]const u8{ "a", "../a", "../../outside/secret", "sub/../c.txt", "/etc/hosts", "", "./b", "x/../../..", ".." };
+
+            var tmp = try fixture.Tmp.makeWith(w_gpa);
+            defer tmp.remove();
+            const a = tmp.arena.allocator();
+            const repo = try tmp.mkdir("repo");
+            _ = try tmp.mkdir("repo/root");
+            _ = try tmp.mkdir("outside");
+            _ = try tmp.writeFile("outside/secret", "THE-SECRET-OUTSIDE");
+            try fixture.expectRun(&.{ "git", "init", "-q", repo });
+            const root_path = try tmp.path("repo/root");
+            const fold = try fixture.caseInsensitive(root_path);
+            var nodes: std.ArrayList(Node) = .empty;
+            var dirs: std.ArrayList([]const u8) = .empty;
+            try dirs.append(a, "");
+            // Patterns at the top of the repository, above the root.
+            if (r.boolean()) _ = try tmp.writeFile("repo/.gitignore", try std.fmt.allocPrint(a, "{s}\nroot/{s}\n", .{ pattern_pool[r.uintLessThan(usize, pattern_pool.len)], names[r.uintLessThan(usize, names.len)] }));
+            var made: usize = 0;
+            while (made < 35) : (made += 1) {
+                const parent = dirs.items[r.uintLessThan(usize, dirs.items.len)];
+                const name = names[r.uintLessThan(usize, names.len)];
+                const rel = if (parent.len == 0) name else try std.fmt.allocPrint(a, "{s}/{s}", .{ parent, name });
+                const abs = try tmp.join("repo/root", rel);
+                if (fixture.lexists(abs)) continue;
+                const roll = r.uintLessThan(u8, 20);
+                if (roll < 6 and std.mem.count(u8, rel, "/") < 3) {
+                    if (c.mkdir(abs.ptr, 0o755) != 0) return error.TestUnexpectedResult;
+                    try nodes.append(a, .{ .rel = rel, .kind = .dir });
+                    try dirs.append(a, rel);
+                } else if (roll < 14) {
+                    const data = try std.fmt.allocPrint(a, "content of {s} #{d}\n", .{ rel, case });
+                    _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/root/{s}", .{rel}), data);
+                    try nodes.append(a, .{ .rel = rel, .kind = .file, .data = data });
+                } else if (roll < 17) {
+                    const text = link_pool[r.uintLessThan(usize, link_pool.len)];
+                    // Linux makes no link to nothing (`symlink(2)` refuses an empty target), so no
+                    // tree there holds one: the case goes without it.
+                    if (is_linux and text.len == 0) {
+                        try testing.expectError(error.SymlinkFailed, fixture.symlink(text, abs));
+                        continue;
+                    }
+                    try fixture.symlink(text, abs);
+                    try nodes.append(a, .{ .rel = rel, .kind = .link, .data = text });
+                } else if (roll < 19) {
+                    if (mkfifo(abs.ptr, 0o644) != 0) return error.TestUnexpectedResult;
+                    try nodes.append(a, .{ .rel = rel, .kind = .fifo });
+                } else {
+                    makeSocket(abs) catch continue;
+                    try nodes.append(a, .{ .rel = rel, .kind = .socket });
                 }
-                try fixture.symlink(text, abs);
-                try nodes.append(a, .{ .rel = rel, .kind = .link, .data = text });
-            } else if (roll < 19) {
-                if (mkfifo(abs.ptr, 0o644) != 0) return error.TestUnexpectedResult;
-                try nodes.append(a, .{ .rel = rel, .kind = .fifo });
-            } else {
-                makeSocket(abs) catch continue;
-                try nodes.append(a, .{ .rel = rel, .kind = .socket });
             }
-        }
-        // A `.gitignore` in some folders of the root.
-        for (dirs.items) |d| {
-            if (r.uintLessThan(u8, 3) == 0) continue;
-            var text: std.ArrayList(u8) = .empty;
-            for (0..1 + r.uintLessThan(usize, 3)) |_| {
-                try text.appendSlice(a, pattern_pool[r.uintLessThan(usize, pattern_pool.len)]);
-                try text.append(a, '\n');
+            // A `.gitignore` in some folders of the root.
+            for (dirs.items) |d| {
+                if (r.uintLessThan(u8, 3) == 0) continue;
+                var text: std.ArrayList(u8) = .empty;
+                for (0..1 + r.uintLessThan(usize, 3)) |_| {
+                    try text.appendSlice(a, pattern_pool[r.uintLessThan(usize, pattern_pool.len)]);
+                    try text.append(a, '\n');
+                }
+                const rel = if (d.len == 0) ".gitignore" else try std.fmt.allocPrint(a, "{s}/.gitignore", .{d});
+                if (fixture.lexists(try tmp.join("repo/root", rel))) continue;
+                _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/root/{s}", .{rel}), text.items);
+                try nodes.append(a, .{ .rel = rel, .kind = .file, .data = text.items });
             }
-            const rel = if (d.len == 0) ".gitignore" else try std.fmt.allocPrint(a, "{s}/.gitignore", .{d});
-            if (fixture.lexists(try tmp.join("repo/root", rel))) continue;
-            _ = try tmp.writeFile(try std.fmt.allocPrint(a, "repo/root/{s}", .{rel}), text.items);
-            try nodes.append(a, .{ .rel = rel, .kind = .file, .data = text.items });
-        }
-        // Folders before what they hold, as a walk reaches them.
-        std.mem.sort(Node, nodes.items, {}, struct {
-            fn lt(_: void, x: Node, y: Node) bool {
-                return std.mem.order(u8, x.rel, y.rel) == .lt;
-            }
-        }.lt);
+            // Folders before what they hold, as a walk reaches them.
+            std.mem.sort(Node, nodes.items, {}, struct {
+                fn lt(_: void, x: Node, y: Node) bool {
+                    return std.mem.order(u8, x.rel, y.rel) == .lt;
+                }
+            }.lt);
 
-        // What git says is ignored, path by path.
-        var input: std.ArrayList(u8) = .empty;
-        for (nodes.items) |n| {
-            try input.appendSlice(a, "root/");
-            try input.appendSlice(a, n.rel);
-            try input.append(a, 0);
-        }
-        const case_opt = if (fold) "core.ignoreCase=true" else "core.ignoreCase=false";
-        const home = try tmp.mkdir("home");
-        const ran = try fixture.run(gpa, &.{ "git", "-C", repo, "-c", "core.excludesFile=/dev/null", "-c", case_opt, "check-ignore", "--no-index", "-v", "-n", "-z", "--stdin" }, input.items, home);
-        defer gpa.free(ran.out);
-        var ignored: std.StringHashMapUnmanaged(void) = .empty;
-        var fields = std.mem.splitScalar(u8, ran.out, 0);
-        while (fields.next()) |source| {
-            if (source.len == 0 and fields.peek() == null) break;
-            _ = fields.next().?;
-            const pattern = fields.next().?;
-            const path = fields.next().?;
-            if (pattern.len > 0 and pattern[0] != '!') try ignored.put(a, try a.dupe(u8, path["root/".len..]), {});
-        }
-
-        const opts: Options = .{ .include_env = r.uintLessThan(u8, 4) == 0, .include_ignored = r.uintLessThan(u8, 4) == 0, .home = home };
-        var want: std.StringArrayHashMapUnmanaged(Got) = .empty;
-        const want_summary = try reference(a, nodes.items, &ignored, opts, fold, &want);
-        var walked = try walkTo(root_path, &opts);
-        defer walked.deinit();
-        try testing.expect(std.mem.indexOf(u8, walked.archive, "THE-SECRET-OUTSIDE") == null);
-        var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
-        try extract(&tmp, walked.archive, "out", &got);
-        for (want.keys(), want.values()) |k, v| {
-            const g = got.get(k) orelse {
-                std.debug.print("case {d}: {s} missing from the archive\n", .{ case, k });
-                return error.TestUnexpectedResult;
-            };
-            try testing.expectEqual(v.kind, g.kind);
-            try testing.expectEqualStrings(v.data, g.data);
-        }
-        for (got.keys()) |k| {
-            if (!want.contains(k)) {
-                std.debug.print("case {d}: {s} sent, the reference leaves it behind\n", .{ case, k });
-                return error.TestUnexpectedResult;
+            // What git says is ignored, path by path.
+            var input: std.ArrayList(u8) = .empty;
+            for (nodes.items) |n| {
+                try input.appendSlice(a, "root/");
+                try input.appendSlice(a, n.rel);
+                try input.append(a, 0);
             }
+            const case_opt = if (fold) "core.ignoreCase=true" else "core.ignoreCase=false";
+            const home = try tmp.mkdir("home");
+            const ran = try fixture.run(w_gpa, &.{ "git", "-C", repo, "-c", "core.excludesFile=/dev/null", "-c", case_opt, "check-ignore", "--no-index", "-v", "-n", "-z", "--stdin" }, input.items, home);
+            defer w_gpa.free(ran.out);
+            var ignored: std.StringHashMapUnmanaged(void) = .empty;
+            var fields = std.mem.splitScalar(u8, ran.out, 0);
+            while (fields.next()) |source| {
+                if (source.len == 0 and fields.peek() == null) break;
+                _ = fields.next().?;
+                const pattern = fields.next().?;
+                const path = fields.next().?;
+                if (pattern.len > 0 and pattern[0] != '!') try ignored.put(a, try a.dupe(u8, path["root/".len..]), {});
+            }
+
+            const opts: Options = .{ .include_env = r.uintLessThan(u8, 4) == 0, .include_ignored = r.uintLessThan(u8, 4) == 0, .home = home };
+            var want: std.StringArrayHashMapUnmanaged(Got) = .empty;
+            const want_summary = try reference(a, nodes.items, &ignored, opts, fold, &want);
+            var walked = try walkToWith(w_gpa, root_path, &opts);
+            defer walked.deinit();
+            try testing.expect(std.mem.indexOf(u8, walked.archive, "THE-SECRET-OUTSIDE") == null);
+            var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
+            try extract(&tmp, walked.archive, "out", &got);
+            for (want.keys(), want.values()) |k, v| {
+                const g = got.get(k) orelse {
+                    std.debug.print("case {d}: {s} missing from the archive\n", .{ case, k });
+                    return error.TestUnexpectedResult;
+                };
+                try testing.expectEqual(v.kind, g.kind);
+                try testing.expectEqualStrings(v.data, g.data);
+            }
+            for (got.keys()) |k| {
+                if (!want.contains(k)) {
+                    std.debug.print("case {d}: {s} sent, the reference leaves it behind\n", .{ case, k });
+                    return error.TestUnexpectedResult;
+                }
+            }
+            try testing.expectEqual(want_summary, walked.summary);
         }
-        try testing.expectEqual(want_summary, walked.summary);
+    };
+
+    var workers: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    var deinited = false;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        if (!deinited) {
+            for (0..n_workers) |i| _ = workers[i].dbg.deinit();
+        }
     }
+    for (0..n_workers) |i| {
+        workers[i] = .{ .next = &next_case };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+
+    deinited = true;
+    var leaked = false;
+    for (0..n_workers) |i| {
+        if (workers[i].dbg.deinit() == .leak) leaked = true;
+    }
+    for (workers[0..n_workers]) |w| {
+        if (w.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
 }
 
 test "files imported: a link to a file outside the folder is left behind, and the file's bytes never sent" {

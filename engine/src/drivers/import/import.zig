@@ -554,8 +554,8 @@ test "a computer that prints without end once it took the archive ends the impor
     try m.dir("app");
     try m.file("app/f", "one\n");
     var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .chatter = .stage } });
-    ctx.stage_deadlines.first_ms = 300;
-    ctx.stage_deadlines.stall_ms = 300;
+    ctx.stage_deadlines.first_ms = 80;
+    ctx.stage_deadlines.stall_ms = 80;
     // Past this bound the test would end the import itself, as `stopping`.
     var dog: guest.Watchdog = .{ .flag = &m.stopping, .ms = 10_000 };
     try dog.start();

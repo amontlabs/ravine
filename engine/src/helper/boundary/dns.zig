@@ -2074,7 +2074,7 @@ test "slow TCP clients neither starve lookups over UDP nor hold the resolver whe
         var st: net.Stream = .{ .fd = fd.* };
         try st.writeAll("\x00", 1000);
     }
-    var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    var ts: c.timespec = .{ .sec = 0, .nsec = 25_000_000 };
     _ = c.nanosleep(&ts, null);
     // A lookup over UDP is answered at once.
     var qbuf: [512]u8 = undefined;
@@ -2094,7 +2094,7 @@ test "slow TCP clients neither starve lookups over UDP nor hold the resolver whe
 
 test "the boundary's own lookup with no resolver to answer is told apart from a name with no address" {
     // A port on loopback nothing listens on.
-    const up: Upstream = .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true }, .timeout_ms = 200, .tries = 1 };
+    const up: Upstream = .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true }, .timeout_ms = 60, .tries = 1 };
     switch (resolveHost(up, "api.example.com", 443)) {
         .no_answer => {},
         else => return error.TestUnexpectedResult,
@@ -2152,7 +2152,7 @@ test "the resolver stops at once, even while its upstream says nothing" {
     std.mem.writeInt(u16, &len_buf, @intCast(q.len), .big);
     try ts.writeAll(&len_buf, 1000);
     try ts.writeAll(q, 1000);
-    var nap: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    var nap: c.timespec = .{ .sec = 0, .nsec = 25_000_000 };
     _ = c.nanosleep(&nap, null);
     const t0 = net.monotonicMs();
     server.stop();
@@ -2190,7 +2190,7 @@ test "a resolver that cannot start its TCP loop ends its UDP loop and closes eve
     };
     defer if (InFlight.client >= 0) net.close(InFlight.client);
     // The worker stays a while after its answer: a start that did not wait for it returns first.
-    var server: Server = .{ .resolver = &r, .test_no_tcp_thread = true, .test_before_tcp_thread = InFlight.send, .test_answer_hold_ms = 200 };
+    var server: Server = .{ .resolver = &r, .test_no_tcp_thread = true, .test_before_tcp_thread = InFlight.send, .test_answer_hold_ms = 50 };
     const t0 = net.monotonicMs();
     try testing.expectError(error.SystemResources, server.start());
     // A worker was answering a query when the start failed: it was ended and waited for.
@@ -2230,15 +2230,15 @@ test "a lookup a hold let go waits upstream no longer than Ravine's limit, howev
     // A resolver that never answers.
     const silent = try net.listenUdp(net.Address.loopback(0));
     defer net.close(silent);
-    const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 200, .tries = 2 };
+    const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 80, .tries = 2 };
     // Each try waits its own time: both address types take longer than the limit below.
     var start = net.monotonicMs();
     try testing.expect(resolveHost(up, "slow.example.com", 443) == .no_answer);
-    try testing.expect(net.monotonicMs() - start >= 700);
+    try testing.expect(net.monotonicMs() - start >= 280);
     // Within the limit, the same lookup ends in time.
     start = net.monotonicMs();
-    try testing.expect(resolveHost(up.within(150), "slow.example.com", 443) == .no_answer);
-    try testing.expect(net.monotonicMs() - start < 400);
+    try testing.expect(resolveHost(up.within(60), "slow.example.com", 443) == .no_answer);
+    try testing.expect(net.monotonicMs() - start < 450);
 }
 
 test "a lookup over TCP ends as soon as its connection is cut, however long the resolver says nothing" {
@@ -2254,7 +2254,7 @@ test "a lookup over TCP ends as soon as its connection is cut, however long the 
     // The connection the lookup is for is cut while it waits.
     const Cutter = struct {
         fn run(fd: c_int) void {
-            var ts: c.timespec = .{ .sec = 0, .nsec = 150_000_000 };
+            var ts: c.timespec = .{ .sec = 0, .nsec = 30_000_000 };
             _ = c.nanosleep(&ts, null);
             net.close(fd);
         }

@@ -961,11 +961,11 @@ test "a mock driver's observation under way holds up the engine taking its sink 
     // The sink is busy: the observation waits for it, on the driver's thread.
     sink.mutex.lock();
     const observer = try std.Thread.spawn(.{}, Threads.observe, .{&mock});
-    sys.sleepMs(100);
+    sys.sleepMs(50);
     // The engine stops: once `attach(null)` returns, it frees the sink.
     var detached: std.atomic.Value(bool) = .init(false);
     const detacher = try std.Thread.spawn(.{}, Threads.detach, .{ &mock, &detached });
-    sys.sleepMs(100);
+    sys.sleepMs(50);
     const returned_first = detached.load(.acquire);
     sink.mutex.unlock();
     observer.join();

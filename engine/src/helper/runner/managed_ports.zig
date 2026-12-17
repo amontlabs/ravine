@@ -2092,8 +2092,19 @@ const Recorder = struct {
         var got: usize = 0;
         var answered = false;
         while (got < buf.len) {
-            const wait: i32 = if (answered) 300 else 3000;
-            if (!(io.socket.pollReadable(conn, wait) catch false)) break;
+            const total_wait: u64 = if (answered) 80 else 600;
+            const begin = nowMs();
+            var readable = false;
+            while (!r.stopping.load(.acquire)) {
+                const elapsed = nowMs() - begin;
+                if (elapsed >= total_wait) break;
+                const left = total_wait - elapsed;
+                if (io.socket.pollReadable(conn, @intCast(@min(left, 20))) catch false) {
+                    readable = true;
+                    break;
+                }
+            }
+            if (!readable) break;
             const n = c.recv(conn, buf[got..].ptr, buf.len - got, 0);
             if (n <= 0) break;
             r.record(buf[got..][0..@intCast(n)]);
@@ -2146,7 +2157,7 @@ const GuardRig = struct {
         defer sys.close(fd);
         io.socket.setTimeouts(fd, 5000);
         for (parts, 0..) |p, i| {
-            if (i > 0) sys.sleepMs(50);
+            if (i > 0) sys.sleepMs(10);
             try sendAll(fd, p);
         }
         _ = c.shutdown(fd, c.SHUT.WR);
@@ -2289,7 +2300,7 @@ test "forward guard: a guest that greets with an HTTP reply never reaches a clie
         // A preconnected socket: the browser sends its request a moment after it connected,
         // before and after the guest's greeting could have been passed on.
         for (0..10) |i| {
-            const got = try sendLate(rig.host_port, if (i % 2 == 0) 50 else 400, loopback, &out);
+            const got = try sendLate(rig.host_port, if (i % 2 == 0) 20 else 350, loopback, &out);
             try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 421 "));
             try testing.expect(std.mem.indexOf(u8, got, "owned") == null);
             try testing.expect(std.ascii.findIgnoreCase(got, "200 OK") == null);

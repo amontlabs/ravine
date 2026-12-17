@@ -1152,37 +1152,69 @@ test "StrictestWinsOrderFree: every set of rules over two hosts, in every order,
     const lists = [_][]const []const u8{ &.{}, &.{"h1.example"} };
     var prng = std.Random.DefaultPrng.init(20261208);
     const random = prng.random();
-    var checked: usize = 0;
-    // Every subset of the universe: 4096 sets.
-    var mask: u32 = 0;
-    while (mask < (1 << universe.len)) : (mask += 1) {
-        var set: [12]Rule = undefined;
-        var len: usize = 0;
-        for (universe, 0..) |r, i| if (mask & (@as(u32, 1) << @intCast(i)) != 0) {
-            set[len] = r;
+    const mask_count: usize = 1 << universe.len;
+    const MaskItem = struct { set: [12]Rule, shuffled: [12]Rule, reversed: [12]Rule, len: u8 };
+    const items = try testing.allocator.alloc(MaskItem, mask_count);
+    defer testing.allocator.free(items);
+    for (items, 0..) |*item, mask| {
+        var len: u8 = 0;
+        for (universe, 0..) |r, i| if (mask & (@as(usize, 1) << @intCast(i)) != 0) {
+            item.set[len] = r;
             len += 1;
         };
-        var shuffled = set;
-        random.shuffle(Rule, shuffled[0..len]);
-        var reversed = set;
-        std.mem.reverse(Rule, reversed[0..len]);
-        for ([_]Mode{ .open, .limited, .closed }) |mode| for (lists) |list| for ([_]bool{ false, true }) |ask| for (facts) |f| {
-            const want = strictest(mode, list, ask, set[0..len], f);
-            const got = decide(mode, list, ask, set[0..len], f);
-            try testing.expectEqual(want, got.action);
-            // The same verdict, naming the same rule, in any order.
-            for ([_][]const Rule{ shuffled[0..len], reversed[0..len] }) |other| {
-                const o = decide(mode, list, ask, other, f);
-                try testing.expectEqual(got.action, o.action);
-                switch (got.by) {
-                    .rule => |i| try testing.expectEqualStrings(set[i].id, other[o.by.rule].id),
-                    else => try testing.expectEqual(std.meta.activeTag(got.by), std.meta.activeTag(o.by)),
+        item.len = len;
+        item.shuffled = item.set;
+        random.shuffle(Rule, item.shuffled[0..len]);
+        item.reversed = item.set;
+        std.mem.reverse(Rule, item.reversed[0..len]);
+    }
+    var checked: std.atomic.Value(usize) = .init(0);
+    var next: std.atomic.Value(usize) = .init(0);
+    const Ctx = struct {
+        items: []const MaskItem,
+        lists: []const []const []const u8,
+        facts: []const Facts,
+        next: *std.atomic.Value(usize),
+        checked: *std.atomic.Value(usize),
+    };
+    const Runner = struct {
+        fn run(_: usize, _: usize, _: std.mem.Allocator, ctx: Ctx) anyerror!void {
+            var local_checked: usize = 0;
+            while (true) {
+                const start = ctx.next.fetchAdd(64, .monotonic);
+                if (start >= ctx.items.len) break;
+                const end = @min(start + 64, ctx.items.len);
+                for (ctx.items[start..end]) |*item| {
+                    const len: usize = item.len;
+                    for ([_]Mode{ .open, .limited, .closed }) |mode| for (ctx.lists) |list| for ([_]bool{ false, true }) |ask| for (ctx.facts) |f| {
+                        const want = strictest(mode, list, ask, item.set[0..len], f);
+                        const got = decide(mode, list, ask, item.set[0..len], f);
+                        try testing.expectEqual(want, got.action);
+                        // The same verdict, naming the same rule, in any order.
+                        for ([_][]const Rule{ item.shuffled[0..len], item.reversed[0..len] }) |other| {
+                            const o = decide(mode, list, ask, other, f);
+                            try testing.expectEqual(got.action, o.action);
+                            switch (got.by) {
+                                .rule => |i| try testing.expectEqualStrings(item.set[i].id, other[o.by.rule].id),
+                                else => try testing.expectEqual(std.meta.activeTag(got.by), std.meta.activeTag(o.by)),
+                            }
+                        }
+                        local_checked += 1;
+                    };
                 }
             }
-            checked += 1;
-        };
-    }
-    try testing.expect(checked > 100_000);
+            _ = ctx.checked.fetchAdd(local_checked, .monotonic);
+        }
+    };
+    const parallel = @import("test/parallel_test.zig");
+    try parallel.parallelWorkers(16, mask_count, Ctx{
+        .items = items,
+        .lists = &lists,
+        .facts = &facts,
+        .next = &next,
+        .checked = &checked,
+    }, Runner.run);
+    try testing.expect(checked.load(.monotonic) > 100_000);
 }
 
 test "tool rules never take part in the verdict on a request, the list, or a host denied whole" {
@@ -1211,31 +1243,56 @@ test "tool rules never take part in the verdict on a request, the list, or a hos
         .{ .host = "h1.example", .method = "GET", .path = "/", .overridden = .{ .method = true } },
         .{ .host = "h2.example", .method = "POST", .path = "/", .overridden = .{ .path = true } },
     };
-    var mask: u32 = 0;
-    while (mask < (1 << universe.len)) : (mask += 1) {
-        var set: [12 + 18]Rule = undefined;
-        var len: usize = 0;
-        for (universe, 0..) |r, i| if (mask & (@as(u32, 1) << @intCast(i)) != 0) {
-            set[len] = r;
-            len += 1;
-        };
-        const plain = set[0..len];
-        @memcpy(set[len..][0..tool_rules.len], &tool_rules);
-        const with_tools = set[0 .. len + tool_rules.len];
-        for ([_]Mode{ .open, .limited, .closed }) |mode| for ([_]bool{ false, true }) |ask| for (facts) |f| {
-            const want = decide(mode, &.{"h1.example"}, ask, plain, f);
-            const got = decide(mode, &.{"h1.example"}, ask, with_tools, f);
-            try testing.expectEqual(want.action, got.action);
-            switch (want.by) {
-                .rule => |i| try testing.expectEqualStrings(plain[i].id, with_tools[got.by.rule].id),
-                else => try testing.expectEqual(std.meta.activeTag(want.by), std.meta.activeTag(got.by)),
+    const mask_count: usize = 1 << universe.len;
+    var next: std.atomic.Value(usize) = .init(0);
+    const Ctx = struct {
+        universe: []const Rule,
+        tool_rules: []const Rule,
+        hosts: []const []const u8,
+        facts: []const Facts,
+        next: *std.atomic.Value(usize),
+    };
+    const Runner = struct {
+        fn run(_: usize, _: usize, _: std.mem.Allocator, ctx: Ctx) anyerror!void {
+            while (true) {
+                const start = ctx.next.fetchAdd(64, .monotonic);
+                if (start >= mask_count) break;
+                const end = @min(start + 64, mask_count);
+                for (start..end) |mask| {
+                    var set: [12 + 18]Rule = undefined;
+                    var len: usize = 0;
+                    for (ctx.universe, 0..) |r, i| if (mask & (@as(usize, 1) << @intCast(i)) != 0) {
+                        set[len] = r;
+                        len += 1;
+                    };
+                    const plain = set[0..len];
+                    @memcpy(set[len..][0..ctx.tool_rules.len], ctx.tool_rules);
+                    const with_tools = set[0 .. len + ctx.tool_rules.len];
+                    for ([_]Mode{ .open, .limited, .closed }) |mode| for ([_]bool{ false, true }) |ask| for (ctx.facts) |f| {
+                        const want = decide(mode, &.{"h1.example"}, ask, plain, f);
+                        const got = decide(mode, &.{"h1.example"}, ask, with_tools, f);
+                        try testing.expectEqual(want.action, got.action);
+                        switch (want.by) {
+                            .rule => |i| try testing.expectEqualStrings(plain[i].id, with_tools[got.by.rule].id),
+                            else => try testing.expectEqual(std.meta.activeTag(want.by), std.meta.activeTag(got.by)),
+                        }
+                    };
+                    for (ctx.hosts) |h| {
+                        try testing.expectEqual(listed(&.{}, plain, h), listed(&.{}, with_tools, h));
+                        try testing.expectEqual(hostDenied(plain, h), hostDenied(with_tools, h));
+                    }
+                }
             }
-        };
-        for (hosts) |h| {
-            try testing.expectEqual(listed(&.{}, plain, h), listed(&.{}, with_tools, h));
-            try testing.expectEqual(hostDenied(plain, h), hostDenied(with_tools, h));
         }
-    }
+    };
+    const parallel = @import("test/parallel_test.zig");
+    try parallel.parallelWorkers(16, mask_count, Ctx{
+        .universe = &universe,
+        .tool_rules = &tool_rules,
+        .hosts = &hosts,
+        .facts = &facts,
+        .next = &next,
+    }, Runner.run);
 }
 
 test "a model call's tools: each by the strictest tool rule that matches it, denied when none does, and the call by the strictest tool" {
@@ -1885,30 +1942,61 @@ test "StrictestWinsOrderFree: every set of service rules, field matchers among t
     };
     var prng = std.Random.DefaultPrng.init(20261210);
     const random = prng.random();
-    var checked: usize = 0;
-    var mask: u32 = 0;
-    while (mask < (1 << universe.len)) : (mask += 1) {
-        var set: [13]Rule = undefined;
-        var len: usize = 0;
-        for (universe, 0..) |r, i| if (mask & (@as(u32, 1) << @intCast(i)) != 0) {
-            set[len] = r;
+    const mask_count: usize = 1 << universe.len;
+    const MaskItem = struct { set: [13]Rule, shuffled: [13]Rule, reversed: [13]Rule, len: u8 };
+    const items = try testing.allocator.alloc(MaskItem, mask_count);
+    defer testing.allocator.free(items);
+    for (items, 0..) |*item, mask| {
+        var len: u8 = 0;
+        for (universe, 0..) |r, i| if (mask & (@as(usize, 1) << @intCast(i)) != 0) {
+            item.set[len] = r;
             len += 1;
         };
-        var shuffled = set;
-        random.shuffle(Rule, shuffled[0..len]);
-        var reversed = set;
-        std.mem.reverse(Rule, reversed[0..len]);
-        for ([_]u16{ 11434, 8080 }) |port| for (facts) |f| {
-            const want = serviceSpec(set[0..len], port, f);
-            for ([_][]const Rule{ set[0..len], shuffled[0..len], reversed[0..len] }) |order| {
-                const got = decideService(order, port, f);
-                try testing.expectEqual(want.action, got.action);
-                try expectNamed(want.rule, order, got.rule);
-            }
-            checked += 1;
-        };
+        item.len = len;
+        item.shuffled = item.set;
+        random.shuffle(Rule, item.shuffled[0..len]);
+        item.reversed = item.set;
+        std.mem.reverse(Rule, item.reversed[0..len]);
     }
-    try testing.expect(checked > 100_000);
+    var checked: std.atomic.Value(usize) = .init(0);
+    var next: std.atomic.Value(usize) = .init(0);
+    const Ctx = struct {
+        items: []const MaskItem,
+        facts: []const ServiceFacts,
+        next: *std.atomic.Value(usize),
+        checked: *std.atomic.Value(usize),
+    };
+    const Runner = struct {
+        fn run(_: usize, _: usize, _: std.mem.Allocator, ctx: Ctx) anyerror!void {
+            var local_checked: usize = 0;
+            while (true) {
+                const start = ctx.next.fetchAdd(64, .monotonic);
+                if (start >= ctx.items.len) break;
+                const end = @min(start + 64, ctx.items.len);
+                for (ctx.items[start..end]) |*item| {
+                    const len: usize = item.len;
+                    for ([_]u16{ 11434, 8080 }) |port| for (ctx.facts) |f| {
+                        const want = serviceSpec(item.set[0..len], port, f);
+                        for ([_][]const Rule{ item.set[0..len], item.shuffled[0..len], item.reversed[0..len] }) |order| {
+                            const got = decideService(order, port, f);
+                            try testing.expectEqual(want.action, got.action);
+                            try expectNamed(want.rule, order, got.rule);
+                        }
+                        local_checked += 1;
+                    };
+                }
+            }
+            _ = ctx.checked.fetchAdd(local_checked, .monotonic);
+        }
+    };
+    const parallel = @import("test/parallel_test.zig");
+    try parallel.parallelWorkers(16, mask_count, Ctx{
+        .items = items,
+        .facts = &facts,
+        .next = &next,
+        .checked = &checked,
+    }, Runner.run);
+    try testing.expect(checked.load(.monotonic) > 100_000);
 }
 
 /// That `got`, an index in `rules`, names the rule whose id is `want`, or none when `want` is null.

@@ -464,90 +464,142 @@ fn randomPattern(r: std.Random, buf: []u8) []const u8 {
 }
 
 test "the matcher agrees with git check-ignore on random patterns and paths" {
-    const gpa = testing.allocator;
-    var prng = std.Random.DefaultPrng.init(0x1A0E_2026);
-    const r = prng.random();
-    const names = [_][]const u8{ "a", "b", "ab", "x.txt", "y.log", "d" };
-    for (0..12) |_| {
-        var tmp = try fixture.Tmp.make();
-        defer tmp.remove();
-        const top = try tmp.mkdir("repo");
-        const home = try tmp.mkdir("home");
-        try fixture.expectRun(&.{ "git", "init", "-q", top });
-        const fold = try fixture.caseInsensitive(top);
-        // A tree of folders and files, every path kept with its kind.
-        var paths: std.ArrayList([]const u8) = .empty;
-        defer paths.deinit(gpa);
-        var dirs: std.ArrayList([]const u8) = .empty;
-        defer dirs.deinit(gpa);
-        try dirs.append(gpa, "");
-        var made: usize = 0;
-        while (made < 40) : (made += 1) {
-            const parent = dirs.items[r.uintLessThan(usize, dirs.items.len)];
-            const name = names[r.uintLessThan(usize, names.len)];
-            const rel = if (parent.len == 0) try tmp.arena.allocator().dupe(u8, name) else try std.fmt.allocPrint(tmp.arena.allocator(), "{s}/{s}", .{ parent, name });
-            if (fixture.lexists(try tmp.join("repo", rel))) continue;
-            if (std.mem.count(u8, rel, "/") < 3 and r.boolean()) {
-                _ = try tmp.mkdir(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{rel}));
-                try dirs.append(gpa, rel);
-            } else {
-                _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{rel}), "x");
-            }
-            try paths.append(gpa, rel);
-        }
-        // Pattern files in some folders, and the repository's own exclude file.
-        var set = Set.init(gpa);
-        defer set.deinit();
-        var files: std.ArrayList(struct { base: []const u8, bytes: []const u8 }) = .empty;
-        defer files.deinit(gpa);
-        for (dirs.items) |d| {
-            if (r.uintLessThan(u8, 3) == 0 and d.len > 0) continue;
-            var text: std.ArrayList(u8) = .empty;
-            for (0..1 + r.uintLessThan(usize, 5)) |_| {
-                var pb: [128]u8 = undefined;
-                try text.appendSlice(tmp.arena.allocator(), randomPattern(r, &pb));
-                try text.append(tmp.arena.allocator(), '\n');
-            }
-            const rel = if (d.len == 0) ".gitignore" else try std.fmt.allocPrint(tmp.arena.allocator(), "{s}/.gitignore", .{d});
-            _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{rel}), text.items);
-            try files.append(gpa, .{ .base = d, .bytes = text.items });
-            try paths.append(gpa, rel);
-        }
-        var exclude: [256]u8 = undefined;
-        const ex = randomPattern(r, &exclude);
-        _ = try tmp.writeFile("repo/.git/info/exclude", ex);
-        var exclude_list: std.ArrayList(Pattern) = .empty;
-        defer exclude_list.deinit(gpa);
-        try parse(gpa, &exclude_list, "", ex);
+    const cases: usize = 12;
+    const workers_max = 12;
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_workers = @min(workers_max, @min(cases, @max(cpus, @as(usize, 1))));
+    var next_case: std.atomic.Value(usize) = .init(0);
 
-        // What git says of each path.
-        var input: std.ArrayList(u8) = .empty;
-        defer input.deinit(gpa);
-        for (paths.items) |p| {
-            try input.appendSlice(gpa, p);
-            try input.append(gpa, 0);
-        }
-        var cfg: [64]u8 = undefined;
-        const case_opt = try std.fmt.bufPrint(&cfg, "core.ignoreCase={s}", .{if (fold) "true" else "false"});
-        const ran = try fixture.run(gpa, &.{ "git", "-C", top, "-c", "core.excludesFile=/dev/null", "-c", case_opt, "check-ignore", "--no-index", "-v", "-n", "-z", "--stdin" }, input.items, home);
-        defer gpa.free(ran.out);
-        var fields = std.mem.splitScalar(u8, ran.out, 0);
-        var seen: usize = 0;
-        while (fields.next()) |source| {
-            if (source.len == 0 and fields.peek() == null) break;
-            _ = fields.next().?;
-            const pattern = fields.next().?;
-            const path = fields.next().?;
-            const git_ignored = pattern.len > 0 and pattern[0] != '!';
-            const ours = try modelDecide(gpa, files.items, exclude_list.items, path, &tmp, fold);
-            if (git_ignored != ours) {
-                std.debug.print("disagree on {s}: git {} (pattern {s} from {s}), ours {}\n", .{ path, git_ignored, pattern, source, ours });
-                return error.TestUnexpectedResult;
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        next: *std.atomic.Value(usize) = undefined,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const w_gpa = self.dbg.allocator();
+            const names = [_][]const u8{ "a", "b", "ab", "x.txt", "y.log", "d" };
+            while (true) {
+                const case = self.next.fetchAdd(1, .monotonic);
+                if (case >= cases) return;
+                self.runCase(w_gpa, &names, case) catch |err| {
+                    self.err = err;
+                    return;
+                };
             }
-            seen += 1;
         }
-        try testing.expectEqual(paths.items.len, seen);
+
+        fn runCase(self: *@This(), w_gpa: std.mem.Allocator, names: []const []const u8, case: usize) !void {
+            _ = self;
+            var prng = std.Random.DefaultPrng.init(0x1A0E_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
+            const r = prng.random();
+            var tmp = try fixture.Tmp.makeWith(w_gpa);
+            defer tmp.remove();
+            const top = try tmp.mkdir("repo");
+            const home = try tmp.mkdir("home");
+            try fixture.expectRun(&.{ "git", "init", "-q", top });
+            const fold = try fixture.caseInsensitive(top);
+            // A tree of folders and files, every path kept with its kind.
+            var paths: std.ArrayList([]const u8) = .empty;
+            defer paths.deinit(w_gpa);
+            var dirs: std.ArrayList([]const u8) = .empty;
+            defer dirs.deinit(w_gpa);
+            try dirs.append(w_gpa, "");
+            var made: usize = 0;
+            while (made < 40) : (made += 1) {
+                const parent = dirs.items[r.uintLessThan(usize, dirs.items.len)];
+                const name = names[r.uintLessThan(usize, names.len)];
+                const rel = if (parent.len == 0) try tmp.arena.allocator().dupe(u8, name) else try std.fmt.allocPrint(tmp.arena.allocator(), "{s}/{s}", .{ parent, name });
+                if (fixture.lexists(try tmp.join("repo", rel))) continue;
+                if (std.mem.count(u8, rel, "/") < 3 and r.boolean()) {
+                    _ = try tmp.mkdir(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{rel}));
+                    try dirs.append(w_gpa, rel);
+                } else {
+                    _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{rel}), "x");
+                }
+                try paths.append(w_gpa, rel);
+            }
+            // Pattern files in some folders, and the repository's own exclude file.
+            var set = Set.init(w_gpa);
+            defer set.deinit();
+            var files: std.ArrayList(struct { base: []const u8, bytes: []const u8 }) = .empty;
+            defer files.deinit(w_gpa);
+            for (dirs.items) |d| {
+                if (r.uintLessThan(u8, 3) == 0 and d.len > 0) continue;
+                var text: std.ArrayList(u8) = .empty;
+                for (0..1 + r.uintLessThan(usize, 5)) |_| {
+                    var pb: [128]u8 = undefined;
+                    try text.appendSlice(tmp.arena.allocator(), randomPattern(r, &pb));
+                    try text.append(tmp.arena.allocator(), '\n');
+                }
+                const rel = if (d.len == 0) ".gitignore" else try std.fmt.allocPrint(tmp.arena.allocator(), "{s}/.gitignore", .{d});
+                _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "repo/{s}", .{rel}), text.items);
+                try files.append(w_gpa, .{ .base = d, .bytes = text.items });
+                try paths.append(w_gpa, rel);
+            }
+            var exclude: [256]u8 = undefined;
+            const ex = randomPattern(r, &exclude);
+            _ = try tmp.writeFile("repo/.git/info/exclude", ex);
+            var exclude_list: std.ArrayList(Pattern) = .empty;
+            defer exclude_list.deinit(w_gpa);
+            try parse(w_gpa, &exclude_list, "", ex);
+
+            // What git says of each path.
+            var input: std.ArrayList(u8) = .empty;
+            defer input.deinit(w_gpa);
+            for (paths.items) |p| {
+                try input.appendSlice(w_gpa, p);
+                try input.append(w_gpa, 0);
+            }
+            var cfg: [64]u8 = undefined;
+            const case_opt = try std.fmt.bufPrint(&cfg, "core.ignoreCase={s}", .{if (fold) "true" else "false"});
+            const ran = try fixture.run(w_gpa, &.{ "git", "-C", top, "-c", "core.excludesFile=/dev/null", "-c", case_opt, "check-ignore", "--no-index", "-v", "-n", "-z", "--stdin" }, input.items, home);
+            defer w_gpa.free(ran.out);
+            var fields = std.mem.splitScalar(u8, ran.out, 0);
+            var seen: usize = 0;
+            while (fields.next()) |source| {
+                if (source.len == 0 and fields.peek() == null) break;
+                _ = fields.next().?;
+                const pattern = fields.next().?;
+                const path = fields.next().?;
+                const git_ignored = pattern.len > 0 and pattern[0] != '!';
+                const ours = try modelDecide(w_gpa, files.items, exclude_list.items, path, &tmp, fold);
+                if (git_ignored != ours) {
+                    std.debug.print("disagree on {s}: git {} (pattern {s} from {s}), ours {}\n", .{ path, git_ignored, pattern, source, ours });
+                    return error.TestUnexpectedResult;
+                }
+                seen += 1;
+            }
+            try testing.expectEqual(paths.items.len, seen);
+        }
+    };
+
+    var workers: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    var deinited = false;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        if (!deinited) {
+            for (0..n_workers) |i| _ = workers[i].dbg.deinit();
+        }
     }
+    for (0..n_workers) |i| {
+        workers[i] = .{ .next = &next_case };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+
+    deinited = true;
+    var leaked = false;
+    for (0..n_workers) |i| {
+        if (workers[i].dbg.deinit() == .leak) leaked = true;
+    }
+    for (workers[0..n_workers]) |w| {
+        if (w.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
 }
 
 /// The walk's reading of `path`: ignored when a folder above it is, else what the lists in force

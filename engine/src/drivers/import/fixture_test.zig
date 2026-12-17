@@ -12,10 +12,14 @@ const testing = std.testing;
 /// A directory a test makes and removes, with every path it hands out kept until then.
 pub const Tmp = struct {
     arena: std.heap.ArenaAllocator,
-    root: []const u8,
+    root: [:0]const u8,
 
     pub fn make() !Tmp {
-        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        return makeWith(testing.allocator);
+    }
+
+    pub fn makeWith(gpa: std.mem.Allocator) !Tmp {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
         var rnd: [8]u8 = undefined;
         try sys.randomBytes(&rnd);
@@ -26,10 +30,37 @@ pub const Tmp = struct {
     }
 
     pub fn remove(t: *Tmp) void {
-        // Folders a test made unreadable are opened again first, so that all of it goes.
-        if (run(testing.allocator, &.{ "/bin/chmod", "-R", "u+rwx", t.root }, "", null)) |r| testing.allocator.free(r.out) else |err| leftBehind(t.root, err);
-        if (run(testing.allocator, &.{ "/bin/rm", "-rf", t.root }, "", null)) |r| testing.allocator.free(r.out) else |err| leftBehind(t.root, err);
+        const gpa = t.arena.child_allocator;
+        if (!removeNode(gpa, t.root)) {
+            // Folders a test made unreadable are opened again first, so that all of it goes.
+            if (run(gpa, &.{ "/bin/chmod", "-R", "u+rwx", t.root }, "", null)) |r| gpa.free(r.out) else |err| leftBehind(t.root, err);
+            if (run(gpa, &.{ "/bin/rm", "-rf", t.root }, "", null)) |r| gpa.free(r.out) else |err| leftBehind(t.root, err);
+        }
         t.arena.deinit();
+    }
+
+    fn removeNode(gpa: std.mem.Allocator, p: [:0]const u8) bool {
+        const info = sys.stat(p) catch |err| switch (err) {
+            error.NotFound => return true,
+            else => return false,
+        };
+        switch (info.kind) {
+            .directory => {},
+            .file, .socket, .symlink, .other => return c.unlink(p.ptr) == 0,
+        }
+        // Real directory (never a symlink): restore owner rwx before recursing so non-directory
+        // children (including symlinks) unlink cleanly without ever following symlinks.
+        if ((info.mode & 0o700) != 0o700) {
+            sys.chmod(p, 0o700) catch return false;
+        }
+        const names = sys.listDir(gpa, p) catch return false;
+        defer sys.freeNames(gpa, names);
+        for (names) |name| {
+            var child_buf: sys.PathBuf = undefined;
+            const child = sys.pathZ(&child_buf, "{s}/{s}", .{ p, name }) catch return false;
+            if (!removeNode(gpa, child)) return false;
+        }
+        return c.rmdir(p.ptr) == 0;
     }
 
     /// The path of `rel` under the directory, ended by a zero byte.

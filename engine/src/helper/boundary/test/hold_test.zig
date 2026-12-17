@@ -428,6 +428,10 @@ const Step = enum { arrive, arrive_too, answer, answer_too, version, rule, end, 
 
 /// One random history from `seed`, with `planted` faults: the laws it broke.
 fn history(dir: *TmpDir, seed: u64, planted: Planted) !Laws {
+    return historyWith(testing.allocator, dir, seed, planted);
+}
+
+fn historyWith(gpa: std.mem.Allocator, dir: *TmpDir, seed: u64, planted: Planted) !Laws {
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
     var rules: Rules = .{};
@@ -436,7 +440,7 @@ fn history(dir: *TmpDir, seed: u64, planted: Planted) !Laws {
     // The log is the helper's for one computer: a new history starts from none.
     dir.remove();
     if (std.c.mkdir(dir.path.ptr, 0o700) != 0) return error.MkdirFailed;
-    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    var t = try Table.init(gpa, rules.hooks(), 1, dir.path);
     defer t.deinit();
     t.faults = planted.table;
     var version: u64 = 1;
@@ -555,7 +559,7 @@ fn history(dir: *TmpDir, seed: u64, planted: Planted) !Laws {
                 carried = @splat(null);
                 const v = t.version;
                 t.deinit();
-                t = try Table.init(testing.allocator, rules.hooks(), v, dir.path);
+                t = try Table.init(gpa, rules.hooks(), v, dir.path);
                 t.faults = planted.table;
             },
         }
@@ -586,13 +590,23 @@ fn history(dir: *TmpDir, seed: u64, planted: Planted) !Laws {
 }
 
 test "random histories keep every law of the protocol model, through crashes, limits and late versions" {
-    var dir: TmpDir = .{};
-    try dir.make("model");
-    defer dir.remove();
-    for (0..12) |round| {
-        const laws = try history(&dir, 0x20261208 + round, .{});
-        try laws.check();
-    }
+    const parallel = @import("parallel_test.zig");
+    const rounds: usize = 12;
+    var next: std.atomic.Value(usize) = .init(0);
+    const Runner = struct {
+        fn run(_: usize, _: usize, gpa: std.mem.Allocator, next_p: *std.atomic.Value(usize)) anyerror!void {
+            var dir: TmpDir = .{};
+            try dir.make("model");
+            defer dir.remove();
+            while (true) {
+                const round = next_p.fetchAdd(1, .monotonic);
+                if (round >= rounds) return;
+                const laws = try historyWith(gpa, &dir, 0x20261208 + round, .{});
+                try laws.check();
+            }
+        }
+    };
+    try parallel.parallelWorkers(12, rounds, &next, Runner.run);
 }
 
 /// One history with no fault, no limit and no deny, from `seed`: every released request is
@@ -666,9 +680,7 @@ test "with no fault, no limit and no deny, every parked request you answer with 
 }
 
 test "each law reports a history whose table or relay was planted with a fault that breaks it" {
-    var dir: TmpDir = .{};
-    try dir.make("planted");
-    defer dir.remove();
+    const parallel = @import("parallel_test.zig");
     const cases = [_]struct { law: Law, planted: Planted }{
         .{ .law = .answer_version_fence, .planted = .{ .table = .{ .ignore_version = true } } },
         .{ .law = .deny_always_wins, .planted = .{ .table = .{ .release_under_deny = true } } },
@@ -680,26 +692,45 @@ test "each law reports a history whose table or relay was planted with a fault t
         .{ .law = .approval_binds_exact_body, .planted = .{ .relay = .{ .forward_other_body = true } } },
         .{ .law = .always_deny_no_upstream, .planted = .{ .relay = .{ .skip_deny_check = true } } },
     };
-    for (cases) |case| {
-        var found = false;
-        for (0..12) |round| {
-            const laws = try history(&dir, 0x20261208 + round, case.planted);
-            if (laws.broken.contains(case.law)) {
-                found = true;
-                break;
+    var next: std.atomic.Value(usize) = .init(0);
+    const Ctx = struct {
+        cases: []const @TypeOf(cases[0]),
+        next: *std.atomic.Value(usize),
+    };
+    const Runner = struct {
+        fn run(_: usize, _: usize, gpa: std.mem.Allocator, ctx: Ctx) anyerror!void {
+            var dir: TmpDir = .{};
+            try dir.make("planted");
+            defer dir.remove();
+            while (true) {
+                const idx = ctx.next.fetchAdd(1, .monotonic);
+                if (idx >= ctx.cases.len + 1) return;
+                if (idx == ctx.cases.len) {
+                    var found = false;
+                    for (0..12) |round| {
+                        const laws = try progress(0x20261209 + round, .{ .hold_released = true });
+                        if (laws.broken.contains(.no_fault_progress)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    try testing.expect(found);
+                } else {
+                    const case = ctx.cases[idx];
+                    var found = false;
+                    for (0..12) |round| {
+                        const laws = try historyWith(gpa, &dir, 0x20261208 + round, case.planted);
+                        if (laws.broken.contains(case.law)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    try testing.expect(found);
+                }
             }
         }
-        try testing.expect(found);
-    }
-    var found = false;
-    for (0..12) |round| {
-        const laws = try progress(0x20261209 + round, .{ .hold_released = true });
-        if (laws.broken.contains(.no_fault_progress)) {
-            found = true;
-            break;
-        }
-    }
-    try testing.expect(found);
+    };
+    try parallel.parallelWorkers(10, cases.len + 1, Ctx{ .cases = &cases, .next = &next }, Runner.run);
 }
 
 // --- Round-1 review: each case below failed before its fix.
