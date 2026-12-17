@@ -50,6 +50,8 @@ npm_deps() {
 # EXIT/INT/TERM before the RAM disk is unmounted.
 RAVINE_BG_PIDS=()
 RAVINE_TEMP_DIRS=()
+RAVINE_READY_FILE=
+RAVINE_IN_BG_WORKER=0
 RAVINE_RAMDISK_DEV=
 RAVINE_RAMDISK_CONTAINER=
 RAVINE_RAMDISK_MNT=
@@ -80,13 +82,16 @@ descendants_of() {
 # waits for them to exit (escalating to SIGKILL after 2 s), and reaps direct children.
 stop_bg_jobs() {
   [ "${#RAVINE_BG_PIDS[@]}" -gt 0 ] || return 0
-  local pid d all_pids=() alive=() next_alive=() tries=0 any_alive
+  local pid d all_pids=() alive=() next_alive=() tries=0 any_alive use_pgid=1
+  [ "${RAVINE_IN_BG_WORKER:-0}" = "1" ] && use_pgid=0
   for pid in "${RAVINE_BG_PIDS[@]}"; do
     all_pids+=("$pid")
     while IFS= read -r d; do
       [ -n "$d" ] && all_pids+=("$d")
     done < <(descendants_of "$pid")
-    kill -TERM -- "-$pid" 2>/dev/null || true
+    if [ "$use_pgid" -eq 1 ]; then
+      kill -TERM -- "-$pid" 2>/dev/null || true
+    fi
   done
   if [ "${#all_pids[@]}" -gt 0 ]; then
     kill -TERM "${all_pids[@]}" 2>/dev/null || true
@@ -108,22 +113,24 @@ stop_bg_jobs() {
     else
       alive=()
     fi
-    for pid in "${RAVINE_BG_PIDS[@]}"; do
-      if kill -0 -- "-$pid" 2>/dev/null; then
-        any_alive=1
-        # If the leader exited while members of its process group remain (e.g. spawned inside a
-        # TERM handler), signal the group again so late children exit promptly.
-        if ! kill -0 "$pid" 2>/dev/null; then
-          kill -TERM -- "-$pid" 2>/dev/null || true
+    if [ "$use_pgid" -eq 1 ]; then
+      for pid in "${RAVINE_BG_PIDS[@]}"; do
+        if kill -0 -- "-$pid" 2>/dev/null; then
+          any_alive=1
+          # If the leader exited while members of its process group remain (e.g. spawned inside a
+          # TERM handler), signal the group again so late children exit promptly.
+          if ! kill -0 "$pid" 2>/dev/null; then
+            kill -TERM -- "-$pid" 2>/dev/null || true
+          fi
         fi
-      fi
-    done
+      done
+    fi
     [ "$any_alive" -eq 0 ] && break
     sleep 0.1
     tries=$((tries + 1))
   done
   for pid in "${RAVINE_BG_PIDS[@]}"; do
-    if kill -0 -- "-$pid" 2>/dev/null; then
+    if [ "$use_pgid" -eq 1 ] && kill -0 -- "-$pid" 2>/dev/null; then
       kill -KILL -- "-$pid" 2>/dev/null || true
     fi
     while IFS= read -r d; do
@@ -300,6 +307,10 @@ cleanup_ramdisk() {
 }
 
 cleanup_all() {
+  if [ -n "${RAVINE_READY_FILE:-}" ]; then
+    touch "$RAVINE_READY_FILE" 2>/dev/null || true
+    RAVINE_READY_FILE=
+  fi
   stop_bg_jobs
   cleanup_temp_dirs
   if [ -n "$RAVINE_RAMDISK_MNT" ] || [ -n "$RAVINE_RAMDISK_CONTAINER" ] || [ -n "$RAVINE_RAMDISK_DEV" ]; then
@@ -307,9 +318,37 @@ cleanup_all() {
   fi
 }
 
-trap 'cleanup_all' EXIT
-trap 'cleanup_all; exit 130' INT
-trap 'cleanup_all; exit 143' TERM
+if [ "${RAVINE_NO_TRAPS:-0}" != "1" ]; then
+  trap 'cleanup_all' EXIT
+  trap 'cleanup_all; exit 130' INT
+  trap 'cleanup_all; exit 143' TERM
+fi
+
+# zig_target_flags: prints the unified -Dtarget=... flag on macOS so engine builds/tests,
+# app/Scripts/build-engine-lib.sh, and e2e-engine all hit the exact same Zig object cache.
+zig_target_flags() {
+  [ "$(uname -s)" = "Darwin" ] || return 0
+  case "$(uname -m)" in
+    arm64) printf '%s\n' "-Dtarget=aarch64-macos.15.0" ;;
+    x86_64) printf '%s\n' "-Dtarget=x86_64-macos.15.0" ;;
+    *) die "unsupported macOS architecture: $(uname -m)" ;;
+  esac
+}
+
+# cpu_count: prints the host logical CPU count, defaulting to 2 if unavailable.
+cpu_count() {
+  local n=""
+  if command -v nproc >/dev/null 2>&1; then
+    n=$(nproc 2>/dev/null || true)
+  elif command -v sysctl >/dev/null 2>&1; then
+    n=$(sysctl -n hw.ncpu 2>/dev/null || true)
+  fi
+  case "$n" in
+    '' | *[!0-9]*) printf '2\n' ;;
+    0) printf '2\n' ;;
+    *) printf '%s\n' "$n" ;;
+  esac
+}
 
 setup_ramdisk() {
   [ "$(uname -s)" = "Darwin" ] || return 0

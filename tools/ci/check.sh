@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # The whole check of this repository. CI and the merge gate both run it.
 #
-#   check.sh          every part, in order
-#   check.sh PART     one part: deps, typecheck, tests, build, engine, app, plan, design, commits, links or acceptance
+#   check.sh          every part, in parallel waves with content-addressed caching
+#   check.sh PART     one part: all, parallel, fast-gate, deps, typecheck, tests, build,
+#                     engine, engine-tests, engine-sims, app, plan, design, commits, links or acceptance
 #
+# Set RAVINE_NO_CACHE=1 to bypass the content-addressed verdict cache (tools/ci/cache.mjs).
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
 # The engine and app parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
 # The app part checks the Swift boundary everywhere; the rest of it runs on macOS only, with swift
@@ -15,24 +17,90 @@ ZIG_VERSION=0.17.1
 WEBSITE=$ROOT/website
 ENGINE=$ROOT/engine
 
+RAVINE_CACHE_KEY=
+
+cache_get() {
+  local scope=$1 out rc
+  RAVINE_CACHE_KEY=
+  [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 1
+  out=$(node "$ROOT/tools/ci/cache.mjs" get "$scope" --print-key 2>/dev/null)
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if [ "${#out}" -eq 64 ] && [[ "$out" =~ ^[0-9a-f]{64}$ ]]; then
+    RAVINE_CACHE_KEY=$out
+  fi
+  return 1
+}
+
+cache_put() {
+  local scope=$1 verdict=$2 count=$3 expected_key=${4:-}
+  [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 0
+  if [ -z "$expected_key" ]; then
+    return 0
+  fi
+  node "$ROOT/tools/ci/cache.mjs" put "$scope" --expected-key "$expected_key" --verdict "$verdict" --count "$count" >/dev/null || true
+}
+
+# website_needs_deps: exits 0 if any website npm-backed check needs to run (cache miss or RAVINE_NO_CACHE=1).
+website_needs_deps() {
+  [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 0
+  local scope
+  for scope in website-typecheck website-tests website-build; do
+    if ! node "$ROOT/tools/ci/cache.mjs" get "$scope" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 deps() { step website-deps npm_deps "$WEBSITE"; }
 
-typecheck() { step website-typecheck npm --prefix "$WEBSITE" run typecheck; }
+typecheck_check() {
+  local key_before=""
+  if cache_get website-typecheck; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+  npm --prefix "$WEBSITE" run typecheck || return 1
+  cache_put website-typecheck "tsc --noEmit && tsc -p tsconfig.tools.json --noEmit: ok" 2 "$key_before"
+}
+
+typecheck() { step website-typecheck typecheck_check; }
 
 # run_step_bg NAME LOG COMMAND...: runs one check in its own process group in the background,
 # capturing its output in LOG and recording its PID/PGID in RAVINE_LAST_BG_PID.
-# Resets parent cleanup traps in the worker subshell so only the main shell tears down shared state.
+# Worker subshells never touch parent state or RAM disks (reusing the parent's TMPDIR/ATELIER_TMP
+# when a RAM disk is active) and clean up only their own child jobs and temporary files on exit.
 run_step_bg() {
-  local name=$1 log=$2
+  local name=$1 log=$2 parent_has_ramdisk=0
   shift 2
+  [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
   set -m
   (
-    trap - EXIT INT TERM
+    RAVINE_IN_BG_WORKER=1
     RAVINE_BG_PIDS=()
     RAVINE_TEMP_DIRS=()
+    RAVINE_READY_FILE=
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
+    if [ "$parent_has_ramdisk" -eq 1 ]; then
+      export RAVINE_NO_RAMDISK=1
+    fi
+    worker_cleanup() {
+      if [ -n "${RAVINE_READY_FILE:-}" ]; then
+        touch "$RAVINE_READY_FILE" 2>/dev/null || true
+        RAVINE_READY_FILE=
+      fi
+      stop_bg_jobs
+      cleanup_temp_dirs
+    }
+    trap 'worker_cleanup' EXIT
+    trap 'worker_cleanup; exit 130' INT
+    trap 'worker_cleanup; exit 143' TERM
     local started=$SECONDS
     echo "== $name: $*"
     if "$@"; then
@@ -46,12 +114,26 @@ run_step_bg() {
   set +m
 }
 
+vitest_worker_flags() {
+  local cpus workers
+  cpus=$(cpu_count)
+  if [ "$cpus" -le 2 ]; then
+    workers=2
+  elif [ "$cpus" -gt 8 ]; then
+    workers=8
+  else
+    workers=$cpus
+  fi
+  printf '%s\n' "--maxWorkers=$workers"
+}
+
 # Every test suite, run concurrently and reported in order: the verdict check, the website's
 # (node --test, then vitest), the plan tool's, the Workshop tool's, and the CI checks verifier's.
 tests() {
   prefer_direct_git
   setup_ramdisk
-  local dir names pids logs i pid
+  local dir names pids logs i pid vw
+  vw=$(vitest_worker_flags)
   names=(tests-verdict website-tests plan-tests workshop-tests ci-checks-tests)
   dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-tests-par.XXXXXX") || { failed+=(tests); return 1; }
   RAVINE_TEMP_DIRS+=("$dir")
@@ -59,11 +141,11 @@ tests() {
   pids=()
   run_step_bg tests-verdict "${logs[0]}" node_tests_selfcheck
   pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  run_step_bg website-tests "${logs[1]}" node_suite 2 "$WEBSITE" -- --maxWorkers=2
+  run_step_bg website-tests "${logs[1]}" cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
   pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  run_step_bg plan-tests "${logs[2]}" node_suite 1 "$ROOT/tools/plan"
+  run_step_bg plan-tests "${logs[2]}" cached_node_suite plan-tests 1 "$ROOT/tools/plan"
   pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  run_step_bg workshop-tests "${logs[3]}" node_suite 1 "$ROOT/tools/workshop"
+  run_step_bg workshop-tests "${logs[3]}" cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
   pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
   run_step_bg ci-checks-tests "${logs[4]}" ci_checks_suite
   pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
@@ -80,16 +162,28 @@ tests() {
 }
 
 ci_checks_suite() {
+  local key_before=""
+  if cache_get ci-checks-tests; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
   (
-    local log log_q status
+    local log log_q status verdict count
     log=$(mktemp "${TMPDIR:-/tmp}/ravine-ci-checks-tests.XXXXXX") || exit 1
     log_q=$(printf '%q' "$log")
     trap "rm -f $log_q" EXIT
+    trap "rm -f $log_q; exit 130" INT
     trap "rm -f $log_q; exit 143" TERM
-    node --test "$ROOT/tools/ci/verify-checks.test.mjs" 2>&1 | tee "$log"
+    node --test "$ROOT/tools/ci/verify-checks.test.mjs" "$ROOT/tools/ci/cache.test.mjs" 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}
-    if [ "$status" -eq 0 ] && ! node_tests_verdict "$log" 1 | sed 's|^|tools/ci: |'; then
-      status=1
+    if [ "$status" -eq 0 ]; then
+      if verdict=$(node_tests_verdict "$log" 1); then
+        printf 'tools/ci: %s\n' "$verdict"
+        count=$(node_tests_count "$log")
+        cache_put ci-checks-tests "tools/ci: $verdict" "$count" "$key_before"
+      else
+        status=1
+      fi
     fi
     exit "$status"
   )
@@ -123,6 +217,10 @@ node_tests_runs() {
       print "vitest", total, passed, 0, left, failing; next
     }
   '
+}
+
+node_tests_count() {
+  node_tests_runs "$1" | awk '{ sum += $3 } END { print sum + 0 }'
 }
 
 # node_tests_verdict LOG RUNS: fails unless LOG holds RUNS runs of node --test or vitest, each of
@@ -166,6 +264,7 @@ node_tests_selfcheck() {
     dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-node-selfcheck.XXXXXX") || exit 1
     dir_q=$(printf '%q' "$dir")
     trap "rm -rf $dir_q" EXIT
+    trap "rm -rf $dir_q; exit 130" INT
     trap "rm -rf $dir_q; exit 143" TERM
     # suite NAME [TEXT...]: a suite with one test file per TEXT, run by node --test into NAME.log.
     suite() {
@@ -210,25 +309,66 @@ node_tests_selfcheck() {
 
 # node_suite RUNS DIR [ARG...]: runs DIR's npm test with ARGs and prints what it printed. It fails
 # unless the run passed and its RUNS runs of node --test and vitest each ran tests
-# (`node_tests_verdict`).
+# (`node_tests_verdict`). When RAVINE_NODE_VERDICT_FILE is set, writes `<count>\t<verdict>` to it.
 node_suite() {
   (
-    local runs=$1 dir=$2 log log_q status
+    local runs=$1 dir=$2 log log_q status verdict count
     shift 2
     log=$(mktemp "${TMPDIR:-/tmp}/ravine-node-tests.XXXXXX") || exit 1
     log_q=$(printf '%q' "$log")
     trap "rm -f $log_q" EXIT
+    trap "rm -f $log_q; exit 130" INT
     trap "rm -f $log_q; exit 143" TERM
     npm --prefix "$dir" test "$@" 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}
-    if [ "$status" -eq 0 ] && ! node_tests_verdict "$log" "$runs" | sed "s|^|${dir#"$ROOT"/}: |"; then
-      status=1
+    if [ "$status" -eq 0 ]; then
+      if verdict=$(node_tests_verdict "$log" "$runs"); then
+        printf '%s: %s\n' "${dir#"$ROOT"/}" "$verdict"
+        if [ -n "${RAVINE_NODE_VERDICT_FILE:-}" ]; then
+          count=$(node_tests_count "$log")
+          printf '%s\t%s\n' "$count" "${dir#"$ROOT"/}: $verdict" >"$RAVINE_NODE_VERDICT_FILE"
+        fi
+      else
+        status=1
+      fi
     fi
     exit "$status"
   )
 }
 
-build() { step website-build npm --prefix "$WEBSITE" run build; }
+# cached_node_suite SCOPE RUNS DIR [ARG...]: cache-aware wrapper around node_suite.
+cached_node_suite() {
+  local scope=$1 runs=$2 dir=$3 key_before="" verdict_file line count verdict
+  shift 3
+  if cache_get "$scope"; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+  verdict_file=$(mktemp "${TMPDIR:-/tmp}/ravine-node-verdict.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$verdict_file")
+  if RAVINE_NODE_VERDICT_FILE=$verdict_file node_suite "$runs" "$dir" "$@"; then
+    line=$(cat "$verdict_file")
+    rm -f "$verdict_file"
+    count=${line%%$'\t'*}
+    verdict=${line#*$'\t'}
+    cache_put "$scope" "$verdict" "$count" "$key_before"
+  else
+    rm -f "$verdict_file"
+    return 1
+  fi
+}
+
+build_check() {
+  local key_before=""
+  if cache_get website-build; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+  npm --prefix "$WEBSITE" run build || return 1
+  cache_put website-build "vite build && prerender: ok" 1 "$key_before"
+}
+
+build() { step website-build build_check; }
 
 # zig_present ZIG: fails unless ZIG is installed at ZIG_VERSION.
 zig_present() {
@@ -244,90 +384,192 @@ zig_present() {
   fi
 }
 
-zig_engine() {
-  local zig=${ZIG:-zig} log_dir p1 p2 s1 s2
-  zig_present "$zig" || return 1
-  setup_ramdisk
-  # In order: the check of how test steps are counted, the header as C reads it, the build, the
-  # source check (which also checks every test the tree holds runs and enforces `.tiny = false`
-  # exclusions), then in two bounded parallel waves: (1) every test with release limits alongside
-  # all six simulators concurrently, and (2) every limit-dependent test with tiny limits alongside
-  # the C interface built for debugging (whose frames are the largest, and must fit the stack of a
-  # thread an app starts).
-  zig_tests_selfcheck || return 1
-  log_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || return 1
-  RAVINE_TEMP_DIRS+=("$log_dir")
-  (cd "$ENGINE" && cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/ravine_client.h) || { rm -rf "$log_dir"; return 1; }
-  (cd "$ENGINE" && "$zig" build) || { rm -rf "$log_dir"; return 1; }
-  (cd "$ENGINE" && "$zig" build check-source) || { rm -rf "$log_dir"; return 1; }
+# zig_engine_preflight ZIG TARGET_FLAG: checks header, builds default artifacts, and runs check-source.
+zig_engine_preflight() {
+  local zig=$1 target_flag=${2:-}
+  (cd "$ENGINE" && "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsyntax-only include/ravine_client.h) || return 1
+  (cd "$ENGINE" && "$zig" build ${target_flag:+"$target_flag"}) || return 1
+  (cd "$ENGINE" && "$zig" build check-source ${target_flag:+"$target_flag"}) || return 1
+}
 
-  set -m
-  (
-    trap - EXIT INT TERM
+# zig_engine_tests: C header, build, source check, prod tests, tiny tests, and debug C-API tests.
+# Used directly by CI's engine-tests job and check.sh engine-tests.
+zig_engine_tests() {
+  local zig=${ZIG:-zig} target_flag key_before="" log_dir p1 p2 s1 s2 prod_n tiny_n count parent_has_ramdisk=0
+  prefer_direct_git
+  zig_present "$zig" || return 1
+  zig_tests_selfcheck || return 1
+  if cache_get engine-tests; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+  setup_ramdisk
+  [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
+  target_flag=$(zig_target_flags)
+
+  if [ -n "${CI:-}" ]; then
+    echo "== engine-tests: preflight"
+    zig_engine_preflight "$zig" "$target_flag" || return 1
+    echo "== engine-tests: prod tests"
+    (cd "$ENGINE" && zig_tests "$zig" ${target_flag:+"$target_flag"}) || return 1
+    echo "== engine-tests: tiny tests"
+    (cd "$ENGINE" && zig_tests "$zig" ${target_flag:+"$target_flag"} -Dlimits_profile=tiny) || return 1
+    echo "== engine-tests: debug C-API tests"
+    (cd "$ENGINE" && "$zig" build test-c-api --summary all -Drerun=true ${target_flag:+"$target_flag"} -Doptimize=debug) || return 1
+  else
+    zig_engine_preflight "$zig" "$target_flag" || return 1
+    (cd "$ENGINE" && zig_tests "$zig" ${target_flag:+"$target_flag"}) || return 1
+
+    log_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-tests-par.XXXXXX") || return 1
+    RAVINE_TEMP_DIRS+=("$log_dir")
+    [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set -m
+    (
+      trap - EXIT INT TERM
+      RAVINE_BG_PIDS=()
+      RAVINE_TEMP_DIRS=()
+      RAVINE_READY_FILE=
+      RAVINE_RAMDISK_DEV=
+      RAVINE_RAMDISK_CONTAINER=
+      RAVINE_RAMDISK_MNT=
+      [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+      cd "$ENGINE" && zig_tests "$zig" ${target_flag:+"$target_flag"} -Dlimits_profile=tiny
+    ) </dev/null >"$log_dir/tiny.log" 2>&1 &
+    p1=$!
+    RAVINE_BG_PIDS=("$p1")
+    (
+      trap - EXIT INT TERM
+      RAVINE_BG_PIDS=()
+      RAVINE_TEMP_DIRS=()
+      RAVINE_READY_FILE=
+      RAVINE_RAMDISK_DEV=
+      RAVINE_RAMDISK_CONTAINER=
+      RAVINE_RAMDISK_MNT=
+      [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+      cd "$ENGINE" && "$zig" build test-c-api ${target_flag:+"$target_flag"} -Doptimize=debug
+    ) </dev/null >"$log_dir/capi.log" 2>&1 &
+    p2=$!
+    RAVINE_BG_PIDS+=("$p2")
+    [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set +m
+    wait "$p1"; s1=$?
+    wait "$p2"; s2=$?
     RAVINE_BG_PIDS=()
-    RAVINE_TEMP_DIRS=()
-    RAVINE_RAMDISK_DEV=
-    RAVINE_RAMDISK_CONTAINER=
-    RAVINE_RAMDISK_MNT=
-    cd "$ENGINE" && zig_tests "$zig"
-  ) </dev/null >"$log_dir/prod.log" 2>&1 &
-  p1=$!
-  RAVINE_BG_PIDS=("$p1")
-  (
-    trap - EXIT INT TERM
-    RAVINE_BG_PIDS=()
-    RAVINE_TEMP_DIRS=()
-    RAVINE_RAMDISK_DEV=
-    RAVINE_RAMDISK_CONTAINER=
-    RAVINE_RAMDISK_MNT=
-    cd "$ENGINE" && "$zig" build sims
-  ) </dev/null >"$log_dir/sims.log" 2>&1 &
-  p2=$!
-  RAVINE_BG_PIDS+=("$p2")
-  set +m
-  wait "$p1"; s1=$?
-  wait "$p2"; s2=$?
-  RAVINE_BG_PIDS=()
-  if [ "$s1" -ne 0 ]; then cat "$log_dir/prod.log" >&2; else cat "$log_dir/prod.log"; fi
-  if [ "$s2" -ne 0 ]; then cat "$log_dir/sims.log" >&2; else cat "$log_dir/sims.log"; fi
-  if [ "$s1" -ne 0 ] || [ "$s2" -ne 0 ]; then
+    if [ "$s1" -ne 0 ]; then cat "$log_dir/tiny.log" >&2; else cat "$log_dir/tiny.log"; fi
+    if [ "$s2" -ne 0 ]; then cat "$log_dir/capi.log" >&2; else cat "$log_dir/capi.log"; fi
     rm -rf "$log_dir"
-    return 1
+    if [ "$s1" -ne 0 ] || [ "$s2" -ne 0 ]; then
+      return 1
+    fi
   fi
 
-  set -m
+  prod_n=$(tested_roots prod)
+  tiny_n=$(tested_roots tiny)
+  count=$((prod_n + tiny_n + 1))
+  cache_put engine-tests "engine-tests: prod=$prod_n steps, tiny=$tiny_n steps, debug C-API ok" "$count" "$key_before"
+}
+
+# zig_engine_sims: builds and runs all six deterministic simulators concurrently.
+# Used directly by CI's engine-sims job and check.sh engine-sims.
+zig_engine_sims() {
+  local zig=${ZIG:-zig} target_flag key_before=""
+  prefer_direct_git
+  zig_present "$zig" || return 1
+  if cache_get engine-sims; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+  setup_ramdisk
+  target_flag=$(zig_target_flags)
+  if [ -n "${CI:-}" ]; then
+    echo "== engine-sims: running sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim"
+    (cd "$ENGINE" && "$zig" build sims --summary all ${target_flag:+"$target_flag"}) || return 1
+  else
+    (cd "$ENGINE" && "$zig" build sims ${target_flag:+"$target_flag"}) || return 1
+  fi
+  cache_put engine-sims "6 simulators (sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim) ok" 6 "$key_before"
+}
+
+# zig_engine [READY_FILE]: full engine suite with pipelined Wave A (prod -> tiny) and Wave B
+# (sims -> test-c-api debug) to eliminate idle gaps between waves. When READY_FILE is supplied,
+# touches READY_FILE once preflight `zig build` finishes (or on early failure/cache hit/exit trap)
+# so `app` can immediately compile against the warm unified Zig object cache without deadlocking.
+zig_engine() {
+  local ready_file=${1:-} zig=${ZIG:-zig} target_flag key_before="" log_dir p1 p2 s1 s2 prod_n tiny_n count parent_has_ramdisk=0
+  if [ -n "$ready_file" ]; then
+    RAVINE_READY_FILE=$ready_file
+  fi
+  signal_ready() {
+    if [ -n "$ready_file" ]; then
+      touch "$ready_file" 2>/dev/null || true
+      RAVINE_READY_FILE=
+    fi
+  }
+  prefer_direct_git
+  if ! zig_present "$zig" || ! zig_tests_selfcheck; then
+    signal_ready
+    return 1
+  fi
+  if cache_get engine; then
+    signal_ready
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+  setup_ramdisk
+  [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
+  target_flag=$(zig_target_flags)
+  if ! zig_engine_preflight "$zig" "$target_flag"; then
+    signal_ready
+    return 1
+  fi
+  signal_ready
+
+  log_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$log_dir")
+  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set -m
   (
     trap - EXIT INT TERM
     RAVINE_BG_PIDS=()
     RAVINE_TEMP_DIRS=()
+    RAVINE_READY_FILE=
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
-    cd "$ENGINE" && zig_tests "$zig" -Dlimits_profile=tiny
-  ) </dev/null >"$log_dir/tiny.log" 2>&1 &
+    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+    cd "$ENGINE" &&
+      zig_tests "$zig" ${target_flag:+"$target_flag"} &&
+      zig_tests "$zig" ${target_flag:+"$target_flag"} -Dlimits_profile=tiny
+  ) </dev/null >"$log_dir/tests.log" 2>&1 &
   p1=$!
   RAVINE_BG_PIDS=("$p1")
   (
     trap - EXIT INT TERM
     RAVINE_BG_PIDS=()
     RAVINE_TEMP_DIRS=()
+    RAVINE_READY_FILE=
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
-    cd "$ENGINE" && "$zig" build test-c-api -Doptimize=debug
-  ) </dev/null >"$log_dir/capi.log" 2>&1 &
+    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+    cd "$ENGINE" &&
+      "$zig" build sims ${target_flag:+"$target_flag"} &&
+      "$zig" build test-c-api ${target_flag:+"$target_flag"} -Doptimize=debug
+  ) </dev/null >"$log_dir/sims_capi.log" 2>&1 &
   p2=$!
   RAVINE_BG_PIDS+=("$p2")
-  set +m
+  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set +m
   wait "$p1"; s1=$?
   wait "$p2"; s2=$?
   RAVINE_BG_PIDS=()
-  if [ "$s1" -ne 0 ]; then cat "$log_dir/tiny.log" >&2; else cat "$log_dir/tiny.log"; fi
-  if [ "$s2" -ne 0 ]; then cat "$log_dir/capi.log" >&2; else cat "$log_dir/capi.log"; fi
+  if [ "$s1" -ne 0 ]; then cat "$log_dir/tests.log" >&2; else cat "$log_dir/tests.log"; fi
+  if [ "$s2" -ne 0 ]; then cat "$log_dir/sims_capi.log" >&2; else cat "$log_dir/sims_capi.log"; fi
   rm -rf "$log_dir"
   if [ "$s1" -ne 0 ] || [ "$s2" -ne 0 ]; then
     return 1
   fi
+
+  prod_n=$(tested_roots prod)
+  tiny_n=$(tested_roots tiny)
+  count=$((prod_n + tiny_n + 6 + 1))
+  cache_put engine "engine: prod=$prod_n steps, tiny=$tiny_n steps, 6 sims, debug C-API ok" "$count" "$key_before"
 }
 
 # tested_roots [prod|tiny] [BUILD_ZIG]: how many modules of BUILD_ZIG's table run their tests for
@@ -381,6 +623,7 @@ zig_tests_selfcheck() {
     dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-selfcheck.XXXXXX") || exit 1
     dir_q=$(printf '%q' "$dir")
     trap "rm -rf $dir_q" EXIT
+    trap "rm -rf $dir_q; exit 130" INT
     trap "rm -rf $dir_q; exit 143" TERM
     log="$dir/summary.log"
     fake_build="$dir/build.zig"
@@ -445,11 +688,17 @@ zig_tests() {
     log=$(mktemp "${TMPDIR:-/tmp}/ravine-engine-tests.XXXXXX") || exit 1
     log_q=$(printf '%q' "$log")
     trap "rm -f $log_q" EXIT
+    trap "rm -f $log_q; exit 130" INT
     trap "rm -f $log_q; exit 143" TERM
-    "$zig" build test --summary all -Drerun=true "$@" >"$log" 2>&1
-    status=$?
+    if [ -n "${CI:-}" ]; then
+      "$zig" build test --summary all -Drerun=true "$@" 2>&1 | tee "$log"
+      status=${PIPESTATUS[0]}
+    else
+      "$zig" build test --summary all -Drerun=true "$@" >"$log" 2>&1
+      status=$?
+    fi
     if [ "$status" -ne 0 ]; then
-      cat "$log" >&2
+      [ -n "${CI:-}" ] || cat "$log" >&2
     elif ! tests_verdict "$log" "$expected" | sed "s/^/zig build test $*: /"; then
       echo "zig build test $*: the test steps did not all run" >&2
       status=1
@@ -459,6 +708,8 @@ zig_tests() {
 }
 
 engine() { step engine zig_engine; }
+engine_tests() { step engine-tests zig_engine_tests; }
+engine_sims() { step engine-sims zig_engine_sims; }
 
 # The marks Swift Testing starts its own lines with: a test or suite started, passed, failed,
 # passed with a known issue, did not run to its end (skipped or cancelled), and details.
@@ -514,152 +765,305 @@ swift_tests_failures() {
 # skipped, an XCTest failure XCTExpectFailure expected, one with no summary, and one whose only
 # summary is a line a test printed. It also checks that `swift_tests_failures` drops parameterised
 # `◇` lines containing `error:` while keeping Swift Testing, XCTest, SwiftPM and fatal failures.
-swift_tests_selfcheck() {
-  local log status=0 out i
-  log=$(mktemp "${TMPDIR:-/tmp}/ravine-app-selfcheck.XXXXXX") || return 1
-  swift_run() {
-    printf '\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds\n'
-    printf '◇ Test run started.\n'
-    printf '%s\n' "$@"
-  }
-  taken() {
-    swift_run "$@" >"$log"
-    swift_tests_verdict "$log" >/dev/null 2>&1
-  }
-  taken '◇ Test "restore is skipped: the head holds" started.' 'engine: Test connection skipped.' \
-    '✔ Test "restore is skipped: the head holds" passed after 0.001 seconds.' '✔ Test a() passed after 0.001 seconds.' \
-    '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' ||
-    { echo "check.sh: a run whose every test passed was refused" >&2; status=1; }
-  taken '✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.' &&
-    { echo "check.sh: a run that held no test was taken" >&2; status=1; }
-  taken '➜ Test b() skipped: "off"' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-    { echo "check.sh: a run with a skipped test was taken" >&2; status=1; }
-  taken '➜ Suite S skipped.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-    { echo "check.sh: a run with a skipped suite was taken" >&2; status=1; }
-  taken '➜ Test c() was cancelled after 0.001 seconds: "not now"' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-    { echo "check.sh: a run with a cancelled test was taken" >&2; status=1; }
-  taken '━ Test k() passed after 0.001 seconds with 1 known issue.' \
-    '━ Test run with 2 tests in 1 suite passed after 0.001 seconds with 1 known issue.' &&
-    { echo "check.sh: a run with a known issue was taken" >&2; status=1; }
-  taken '✘ Test a() failed after 0.001 seconds with 1 issue.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-    { echo "check.sh: a run with a failed test was taken" >&2; status=1; }
-  taken "Test Case '-[T.X testSkip]' skipped (0.001 seconds)." \
-    '	 Executed 1 test, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.001) seconds' \
-    '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-    { echo "check.sh: a run with an XCTest test skipped was taken" >&2; status=1; }
-  taken 'XCTExpectFailure: matcher accepted Assertion Failure at T.swift:4: XCTAssertEqual failed: ("1") is not equal to ("2")' \
-    "T.swift:4: Expected failure in -[T.X testKnown]: XCTAssertEqual failed: (\"1\") is not equal to (\"2\")Reason: (known bug)" \
-    "Test Case '-[T.X testKnown]' passed (0.001 seconds)." \
-    '	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds' \
-    '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-    { echo "check.sh: a run with an XCTest expected failure was taken" >&2; status=1; }
-  taken '✔ Test a() passed after 0.001 seconds.' &&
-    { echo "check.sh: a run with no summary was taken" >&2; status=1; }
-  taken '✔ Test a() passed after 0.001 seconds.' 'engine: ✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-    { echo "check.sh: a run whose only summary a test printed was taken" >&2; status=1; }
-  : >"$log"
-  for i in $(seq 1 100); do
-    printf '◇ Test case passing 3 arguments from → "a", to → "b", error → badVersion at v to malformedManifestsAreRefused(from:to:error:) started.\n' >>"$log"
-    printf '✔ Test case passing 3 arguments from → "a", to → "b", error → badVersion at v to malformedManifestsAreRefused(from:to:error:) passed after 0.001 seconds.\n' >>"$log"
-  done
-  printf 'engine: error: expected negative check\n' >>"$log"
-  printf '\033[31m✘\033[0m Test foo() recorded an issue at T.swift:9:5: Expectation failed\n' >>"$log"
-  printf '↳ first sync timed out\n' >>"$log"
-  printf '✘ Test foo() failed after 5.001 seconds with 1 issue.\n' >>"$log"
-  printf 'T.swift:4: error: -[T.X testBad] : XCTAssertEqual failed\n' >>"$log"
-  printf "Test Case '-[T.X testBad]' failed (0.002 seconds).\n" >>"$log"
-  printf 'error: no tests found\n' >>"$log"
-  printf 'App.swift:12: Fatal error: unexpected nil\n' >>"$log"
-  out=$(swift_tests_failures "$log")
-  if printf '%s\n' "$out" | grep -qE '^(◇|✔|➜) |engine: error:'; then
-    echo "check.sh: swift_tests_failures kept a progress or benign log line" >&2
-    status=1
-  fi
-  for i in 'Test foo() recorded an issue' '↳ first sync timed out' 'Test foo() failed' \
-    'T.swift:4: error:' "Test Case '-[T.X testBad]' failed" 'error: no tests found' 'Fatal error: unexpected nil'; do
-    if ! printf '%s\n' "$out" | grep -Fq "$i"; then
-      echo "check.sh: swift_tests_failures missed: $i" >&2
-      status=1
-    fi
-  done
-  rm -f "$log"
-  return "$status"
+# swift_test_targets PACKAGE_SWIFT: prints each active `.testTarget(name: "...")` declared in
+# PACKAGE_SWIFT (ignoring // and nested /* ... */ comments), sorted cleanly.
+swift_test_targets() {
+  local manifest=$1
+  [ -f "$manifest" ] || { echo "swift test: missing manifest $manifest" >&2; return 1; }
+  perl -e '
+    use strict;
+    use warnings;
+    my $file = shift @ARGV;
+    open my $fh, "<", $file or die "swift test: cannot open $file: $!\n";
+    my $t = do { local $/; <$fh> };
+    close $fh;
+    $t =~ s/\r\n/\n/g;
+    my $o = "";
+    pos($t) = 0;
+    while (pos($t) < length $t) {
+      if ($t =~ /\G\/\*/gc) {
+        my $depth = 1;
+        while ($depth && pos($t) < length $t) {
+          if ($t =~ /\G\/\*/gc) { $depth++ }
+          elsif ($t =~ /\G\*\//gc) { $depth-- }
+          elsif ($t =~ /\G\n/gc) { $o .= "\n" }
+          else { $t =~ /\G./gcs }
+        }
+        $o .= " ";
+      }
+      elsif ($t =~ /\G\/\/[^\n]*/gc) { }
+      elsif ($t =~ /\G("(?:\\.|[^"\\])*")/gcs) { $o .= $1 }
+      elsif ($t =~ /\G([^\/*"]+)/gc) { $o .= $1 }
+      else { $t =~ /\G(.)/gcs; $o .= $1 }
+    }
+    my @targets;
+    my %seen;
+    while ($o =~ /\.testTarget\s*\(\s*name\s*:\s*"([^"]+)"/gs) {
+      if (!$seen{$1}++) { push @targets, $1; }
+    }
+    if (!@targets) {
+      print STDERR "swift test: no .testTarget(name: ...) found in $file\n";
+      exit 1;
+    }
+    for my $name (sort @targets) {
+      print "$name\n";
+    }
+  ' "$manifest"
 }
 
-# swift_tests APP: runs the tests already built in APP, and fails unless they all passed, at least
-# one ran and none was skipped (`swift_tests_verdict`). What swift test printed goes to a file
-# removed when the subshell ends. On a failure, the lines that name what failed come first, then
-# the end of the run.
-swift_tests() {
+swift_tests_selfcheck() {
   (
-    local log log_q status
-    log=$(mktemp "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
-    log_q=$(printf '%q' "$log")
-    trap "rm -f $log_q" EXIT
-    trap "rm -f $log_q; exit 143" TERM
-    (cd "$1" && swift test --skip-build) >"$log" 2>&1
-    status=$?
-    if [ "$status" -ne 0 ]; then
-      echo "swift test failed; what failed:" >&2
-      swift_tests_failures "$log" >&2
-      echo "the end of the run:" >&2
-      tail -n 60 "$log" >&2
-      exit "$status"
+    local dir dir_q log fake_pkg status=0 out i parsed
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-selfcheck.XXXXXX") || exit 1
+    dir_q=$(printf '%q' "$dir")
+    trap "rm -rf $dir_q" EXIT
+    trap "rm -rf $dir_q; exit 130" INT
+    trap "rm -rf $dir_q; exit 143" TERM
+    log="$dir/run.log"
+    fake_pkg="$dir/Package.swift"
+    swift_run() {
+      printf '\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds\n'
+      printf '◇ Test run started.\n'
+      printf '%s\n' "$@"
+    }
+    taken() {
+      swift_run "$@" >"$log"
+      swift_tests_verdict "$log" >/dev/null 2>&1
+    }
+    taken '◇ Test "restore is skipped: the head holds" started.' 'engine: Test connection skipped.' \
+      '✔ Test "restore is skipped: the head holds" passed after 0.001 seconds.' '✔ Test a() passed after 0.001 seconds.' \
+      '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' ||
+      { echo "check.sh: a run whose every test passed was refused" >&2; status=1; }
+    taken '✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.' &&
+      { echo "check.sh: a run that held no test was taken" >&2; status=1; }
+    taken '➜ Test b() skipped: "off"' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+      { echo "check.sh: a run with a skipped test was taken" >&2; status=1; }
+    taken '➜ Suite S skipped.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+      { echo "check.sh: a run with a skipped suite was taken" >&2; status=1; }
+    taken '➜ Test c() was cancelled after 0.001 seconds: "not now"' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+      { echo "check.sh: a run with a cancelled test was taken" >&2; status=1; }
+    taken '━ Test k() passed after 0.001 seconds with 1 known issue.' \
+      '━ Test run with 2 tests in 1 suite passed after 0.001 seconds with 1 known issue.' &&
+      { echo "check.sh: a run with a known issue was taken" >&2; status=1; }
+    taken '✘ Test a() failed after 0.001 seconds with 1 issue.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+      { echo "check.sh: a run with a failed test was taken" >&2; status=1; }
+    taken "Test Case '-[T.X testSkip]' skipped (0.001 seconds)." \
+      '	 Executed 1 test, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.001) seconds' \
+      '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+      { echo "check.sh: a run with an XCTest test skipped was taken" >&2; status=1; }
+    taken 'XCTExpectFailure: matcher accepted Assertion Failure at T.swift:4: XCTAssertEqual failed: ("1") is not equal to ("2")' \
+      "T.swift:4: Expected failure in -[T.X testKnown]: XCTAssertEqual failed: (\"1\") is not equal to (\"2\")Reason: (known bug)" \
+      "Test Case '-[T.X testKnown]' passed (0.001 seconds)." \
+      '	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds' \
+      '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+      { echo "check.sh: a run with an XCTest expected failure was taken" >&2; status=1; }
+    taken '✔ Test a() passed after 0.001 seconds.' &&
+      { echo "check.sh: a run with no summary was taken" >&2; status=1; }
+    taken '✔ Test a() passed after 0.001 seconds.' 'engine: ✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+      { echo "check.sh: a run whose only summary a test printed was taken" >&2; status=1; }
+    : >"$log"
+    for i in $(seq 1 100); do
+      printf '◇ Test case passing 3 arguments from → "a", to → "b", error → badVersion at v to malformedManifestsAreRefused(from:to:error:) started.\n' >>"$log"
+      printf '✔ Test case passing 3 arguments from → "a", to → "b", error → badVersion at v to malformedManifestsAreRefused(from:to:error:) passed after 0.001 seconds.\n' >>"$log"
+    done
+    printf 'engine: error: expected negative check\n' >>"$log"
+    printf '\033[31m✘\033[0m Test foo() recorded an issue at T.swift:9:5: Expectation failed\n' >>"$log"
+    printf '↳ first sync timed out\n' >>"$log"
+    printf '✘ Test foo() failed after 5.001 seconds with 1 issue.\n' >>"$log"
+    printf 'T.swift:4: error: -[T.X testBad] : XCTAssertEqual failed\n' >>"$log"
+    printf "Test Case '-[T.X testBad]' failed (0.002 seconds).\n" >>"$log"
+    printf 'error: no tests found\n' >>"$log"
+    printf 'App.swift:12: Fatal error: unexpected nil\n' >>"$log"
+    out=$(swift_tests_failures "$log")
+    if printf '%s\n' "$out" | grep -qE '^(◇|✔|➜) |engine: error:'; then
+      echo "check.sh: swift_tests_failures kept a progress or benign log line" >&2
+      status=1
     fi
-    if ! swift_tests_verdict "$log" | sed 's/^/swift test: /'; then
-      tail -n 60 "$log" >&2
-      exit 1
+    for i in 'Test foo() recorded an issue' '↳ first sync timed out' 'Test foo() failed' \
+      'T.swift:4: error:' "Test Case '-[T.X testBad]' failed" 'error: no tests found' 'Fatal error: unexpected nil'; do
+      if ! printf '%s\n' "$out" | grep -Fq "$i"; then
+        echo "check.sh: swift_tests_failures missed: $i" >&2
+        status=1
+      fi
+    done
+
+    cat >"$fake_pkg" <<'EOF'
+let package = Package(
+    targets: [
+        // .testTarget(name: "CommentedOutTests"),
+        /* outer /* inner */ .testTarget(name: "BlockCommentTests"), */
+        .testTarget(
+            name: "AlphaTests",
+            dependencies: []
+        ),
+        .testTarget(name: "BetaTests"),
+    ]
+)
+EOF
+    parsed=$(swift_test_targets "$fake_pkg" | tr '\n' ',')
+    if [ "$parsed" != "AlphaTests,BetaTests," ]; then
+      echo "check.sh: swift_test_targets parsed '$parsed', expected 'AlphaTests,BetaTests,'" >&2
+      status=1
     fi
+    printf 'let package = Package(targets: [])\n' >"$fake_pkg"
+    if swift_test_targets "$fake_pkg" >/dev/null 2>&1; then
+      echo "check.sh: swift_test_targets accepted a manifest with zero test targets" >&2
+      status=1
+    fi
+    parsed=$(swift_test_targets "$ROOT/app/Package.swift" | tr '\n' ',')
+    if [ -z "$parsed" ] || ! printf '%s' "$parsed" | grep -Fq 'RavineAppTests,'; then
+      echo "check.sh: swift_test_targets failed on app/Package.swift (got '$parsed')" >&2
+      status=1
+    fi
+    exit "$status"
   )
 }
 
-# swift_strip_comments FILE: prints FILE with its Swift comments and the text of its string
-# literals blanked out, so every line keeps its number. A line comment goes; a block comment, which
-# nests, becomes one space and its own newlines; a string keeps its quotes and its newlines and the
-# rest of its text turns into spaces, so a //, /*, ; or import inside one counts for nothing. The
-# code of an interpolation, \( ... ) or \#( ... ) in a raw string, is code again, strings and
-# parentheses inside it included, until the parenthesis that closes it.
-swift_strip_comments() {
-  perl -e '
-    local $/; my $t = <>; my $o = ""; pos($t) = 0;
-    my $blank = sub { my $s = shift; $s =~ s/[^\n]/ /g; $s };
-    # The open contexts, innermost last: ["code", open parentheses, inside an interpolation] or
-    # ["string", number of #, multi-line].
-    my @st = (["code", 0, 0]);
-    while (pos($t) < length $t) {
-      my $top = $st[-1];
-      if ($top->[0] eq "code") {
-        if ($t =~ /\G\/\*/gc) {
-          my $depth = 1;
-          while ($depth && pos($t) < length $t) {
-            if ($t =~ /\G\/\*/gc) { $depth++ }
-            elsif ($t =~ /\G\*\//gc) { $depth-- }
-            elsif ($t =~ /\G\n/gc) { $o .= "\n" }
-            else { $t =~ /\G./gcs }
-          }
-          $o .= " ";
-        }
-        elsif ($t =~ /\G\/\/[^\n]*/gc) { }
-        elsif ($t =~ /\G(#*)"""/gc) { $o .= "$1\"\"\""; push @st, ["string", length $1, 1] }
-        elsif ($t =~ /\G(#*)"/gc) { $o .= "$1\""; push @st, ["string", length $1, 0] }
-        elsif ($t =~ /\G\(/gc) { $top->[1]++; $o .= "(" }
-        elsif ($t =~ /\G\)/gc) {
-          if ($top->[2] && $top->[1] == 0) { pop @st } elsif ($top->[1] > 0) { $top->[1]-- }
-          $o .= ")";
-        }
-        else { $t =~ /\G(.)/gcs; $o .= $1 }
-      } else {
-        my $h = "#" x $top->[1];
-        my $close = ($top->[2] ? "\"\"\"" : "\"") . $h;
-        if ($t =~ /\G\Q$close\E/gc) { $o .= $close; pop @st }
-        elsif ($t =~ /\G\\\Q$h\E\(/gc) { $o .= "\\$h("; push @st, ["code", 0, 1] }
-        elsif ($t =~ /\G(\\\Q$h\E.)/gcs) { $o .= $blank->($1) }
-        elsif ($t =~ /\G\n/gc) { $o .= "\n"; pop @st unless $top->[2] }
-        else { $t =~ /\G./gcs; $o .= " " }
-      }
+# swift_tests APP [VERDICT_FILE]: runs declared `.testTarget` bundles in APP concurrently via
+# `swiftpm-testing-helper` and `swiftpm-xctest-helper` on 6+ CPU hosts (falling back to serial
+# `swift test --skip-build` on low-core runners or if either helper is unavailable), validates every
+# target log with `swift_tests_verdict`, and optionally records `<total_count>\t<verdict>` to VERDICT_FILE.
+swift_tests() {
+  (
+    local app=$1 verdict_file=${2:-} bin_dir swift_bin tc_usr helper xctest_helper dev_dir plat cpus targets_raw
+    local targets=() bundle tgt exe logs=() names=() i status=0 total=0 combined="" summary n
+    swift_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
+    swift_test_pids=()
+    cleanup_swift_tests() {
+      local p d kill_list=()
+      if [ "${#swift_test_pids[@]}" -gt 0 ]; then
+        for p in "${swift_test_pids[@]}"; do
+          kill_list+=("$p")
+          while IFS= read -r d; do
+            [ -n "$d" ] && kill_list+=("$d")
+          done < <(descendants_of "$p")
+        done
+        kill -TERM "${kill_list[@]}" 2>/dev/null || true
+        for p in "${swift_test_pids[@]}"; do
+          wait "$p" 2>/dev/null || true
+        done
+        swift_test_pids=()
+      fi
+      if [ -n "${swift_test_dir:-}" ]; then
+        rm -rf "$swift_test_dir" 2>/dev/null || true
+        swift_test_dir=
+      fi
     }
-    print $o;
-  ' "$1"
+    trap 'cleanup_swift_tests' EXIT
+    trap 'cleanup_swift_tests; exit 130' INT
+    trap 'cleanup_swift_tests; exit 143' TERM
+
+    cpus=$(cpu_count)
+    bin_dir=$(cd "$app" && swift build --show-bin-path -Xswiftc -warnings-as-errors) || exit 1
+    swift_bin=$(xcrun --find swift 2>/dev/null || true)
+    tc_usr=""
+    [ -n "$swift_bin" ] && tc_usr=$(dirname "$(dirname "$swift_bin")")
+    helper="${tc_usr:+$tc_usr/libexec/swift/pm/swiftpm-testing-helper}"
+    xctest_helper="${tc_usr:+$tc_usr/libexec/swift/pm/swiftpm-xctest-helper}"
+    dev_dir=$(xcode-select -p 2>/dev/null || true)
+    plat="${dev_dir:+$dev_dir/Platforms/MacOSX.platform/Developer}"
+
+    if [ "$cpus" -ge 6 ] && [ -x "$helper" ] && [ -x "$xctest_helper" ] && [ -d "$plat/Library/Frameworks" ] && [ -d "$plat/usr/lib" ]; then
+      targets_raw=$(swift_test_targets "$app/Package.swift") || exit 1
+      while IFS= read -r tgt; do
+        [ -n "$tgt" ] && targets+=("$tgt")
+      done <<< "$targets_raw"
+      if [ "${#targets[@]}" -eq 0 ]; then
+        echo "swift test: no test targets declared in $app/Package.swift" >&2
+        exit 1
+      fi
+
+      for tgt in "${targets[@]}"; do
+        bundle="$bin_dir/$tgt.xctest"
+        exe="$bundle/Contents/MacOS/$tgt"
+        if [ ! -d "$bundle" ] || [ ! -x "$exe" ]; then
+          echo "swift test: missing declared test bundle executable $exe" >&2
+          exit 1
+        fi
+      done
+
+      export DYLD_FRAMEWORK_PATH="$plat/Library/Frameworks${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}"
+      export DYLD_LIBRARY_PATH="$plat/usr/lib:$tc_usr/lib/swift/macosx${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+      i=0
+      for tgt in "${targets[@]}"; do
+        bundle="$bin_dir/$tgt.xctest"
+        exe="$bundle/Contents/MacOS/$tgt"
+        names+=("$tgt")
+        logs+=("$swift_test_dir/$i.log")
+        (
+          cd "$app" || exit 1
+          xc_json="$swift_test_dir/$i.xc.json"
+          SWIFT_TESTING_ENABLED=0 "$xctest_helper" "$bundle" "$xc_json" || exit $?
+          xc_count=$(node -e '
+            const fs = require("node:fs");
+            const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (!d || typeof d !== "object" || !Array.isArray(d.tests)) {
+              throw new Error("invalid xctest discovery JSON: missing tests array");
+            }
+            process.stdout.write(String(d.tests.length));
+          ' "$xc_json") || exit $?
+          if [ "$xc_count" -gt 0 ]; then
+            SWIFT_TESTING_ENABLED=0 xcrun xctest "$bundle" || exit $?
+          fi
+          "$helper" --test-bundle-path "$exe" "$exe" --testing-library swift-testing
+        ) >"$swift_test_dir/$i.log" 2>&1 &
+        swift_test_pids+=("$!")
+        i=$((i + 1))
+      done
+
+      i=0
+      for pid in "${swift_test_pids[@]}"; do
+        tgt=${names[$i]}
+        if ! wait "$pid"; then
+          echo "swift test failed ($tgt); what failed:" >&2
+          swift_tests_failures "${logs[$i]}" >&2
+          echo "the end of the run ($tgt):" >&2
+          tail -n 60 "${logs[$i]}" >&2
+          status=1
+        elif ! summary=$(swift_tests_verdict "${logs[$i]}"); then
+          echo "swift test verdict failed ($tgt):" >&2
+          tail -n 60 "${logs[$i]}" >&2
+          status=1
+        else
+          n=$(printf '%s\n' "$summary" | sed -E 's/^Test run with ([0-9]+) tests?.*/\1/')
+          total=$((total + n))
+          combined="${combined:+$combined; }$tgt: $summary"
+        fi
+        i=$((i + 1))
+      done
+      swift_test_pids=()
+      [ "$status" -eq 0 ] || exit "$status"
+      printf 'swift test: %s\n' "$combined"
+      if [ -n "$verdict_file" ]; then
+        printf '%s\t%s\n' "$total" "swift test: $combined" >"$verdict_file"
+      fi
+    else
+      local log="$swift_test_dir/serial.log"
+      if [ -n "${CI:-}" ]; then
+        (cd "$app" && swift test --skip-build) 2>&1 | tee "$log"
+        status=${PIPESTATUS[0]}
+      else
+        (cd "$app" && swift test --skip-build) >"$log" 2>&1
+        status=$?
+      fi
+      if [ "$status" -ne 0 ]; then
+        echo "swift test failed; what failed:" >&2
+        swift_tests_failures "$log" >&2
+        echo "the end of the run:" >&2
+        tail -n 60 "$log" >&2
+        exit "$status"
+      fi
+      if ! summary=$(swift_tests_verdict "$log"); then
+        tail -n 60 "$log" >&2
+        exit 1
+      fi
+      printf 'swift test: %s\n' "$summary"
+      if [ -n "$verdict_file" ]; then
+        total=$(printf '%s\n' "$summary" | sed -E 's/^Test run with ([0-9]+) tests?.*/\1/')
+        printf '%s\t%s\n' "$total" "swift test: $summary" >"$verdict_file"
+      fi
+    fi
+  )
 }
 
 # swift_boundary_check SOURCES: fails when a Swift file anywhere under SOURCES/RavineClient or
@@ -668,24 +1072,90 @@ swift_strip_comments() {
 # SwiftUI.Color), a submodule (AppKit.NSImage), or ended or preceded by a semicolon (import
 # Foundation; import SwiftUI). Those two targets hold no view, so the client and the store build
 # and test without the UI frameworks; an import in a comment or a string does not count.
+# Uses a single perl process across all matched `.swift` files.
 swift_boundary_check() {
-  local sources=$1 dir file hits found=0
-  local pattern='(^|;)[[:space:]]*(@[A-Za-z_]+(\([^)]*\))?[[:space:]]+)*((public|package|internal|fileprivate|private|open)[[:space:]]+)?import[[:space:]]+((typealias|struct|class|enum|protocol|let|var|func)[[:space:]]+)?(AppKit|SwiftUI)([.;[:space:]]|$)'
+  local sources=$1 dir
   for dir in RavineClient RavineAppCore; do
     if [ ! -d "$sources/$dir" ]; then
       echo "swift boundary: no $sources/$dir" >&2
       return 1
     fi
-    while IFS= read -r -d '' file; do
-      hits=$(swift_strip_comments "$file" | grep -nE "$pattern") || continue
-      printf '%s\n' "$hits" | sed "s|^|${file#"$sources/"}:|" >&2
-      found=1
-    done < <(find "$sources/$dir" -type f -name '*.swift' -print0)
   done
-  if [ "$found" -ne 0 ]; then
-    echo "swift boundary: RavineClient and RavineAppCore import neither AppKit nor SwiftUI" >&2
-    return 1
-  fi
+  find "$sources/RavineClient" "$sources/RavineAppCore" -type f -name '*.swift' -print0 | perl -e '
+    use strict;
+    use warnings;
+    my $sources = shift @ARGV;
+    $sources =~ s{/+$}{};
+    my $pattern = qr/(?:^|;)[ \t]*(?:\@[A-Za-z_]+(?:\([^)]*\))?[ \t]+)*(?:(?:public|package|internal|fileprivate|private|open)[ \t]+)?import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?(AppKit|SwiftUI)(?:[.; \t]|$)/;
+    local $/ = "\0";
+    my $blank = sub { my $s = shift; $s =~ s/[^\n]/ /g; $s };
+    my $found = 0;
+    my $scanned = 0;
+    while (my $file = <STDIN>) {
+      chomp $file;
+      next if $file eq "";
+      $scanned++;
+      open my $fh, "<", $file or die "swift boundary: cannot open $file: $!\n";
+      my $t = do { local $/; <$fh> };
+      close $fh;
+      my $o = "";
+      pos($t) = 0;
+      my @st = (["code", 0, 0]);
+      while (pos($t) < length $t) {
+        my $top = $st[-1];
+        if ($top->[0] eq "code") {
+          if ($t =~ /\G\/\*/gc) {
+            my $depth = 1;
+            while ($depth && pos($t) < length $t) {
+              if ($t =~ /\G\/\*/gc) { $depth++ }
+              elsif ($t =~ /\G\*\//gc) { $depth-- }
+              elsif ($t =~ /\G\n/gc) { $o .= "\n" }
+              else { $t =~ /\G./gcs }
+            }
+            $o .= " ";
+          }
+          elsif ($t =~ /\G\/\/[^\n]*/gc) { }
+          elsif ($t =~ /\G(#*)"""/gc) { $o .= "$1\"\"\""; push @st, ["string", length $1, 1] }
+          elsif ($t =~ /\G(#*)"/gc) { $o .= "$1\""; push @st, ["string", length $1, 0] }
+          elsif ($t =~ /\G\(/gc) { $top->[1]++; $o .= "(" }
+          elsif ($t =~ /\G\)/gc) {
+            if ($top->[2] && $top->[1] == 0) { pop @st } elsif ($top->[1] > 0) { $top->[1]-- }
+            $o .= ")";
+          }
+          elsif ($t =~ /\G([^\/*"()#]+)/gc) { $o .= $1 }
+          else { $t =~ /\G(.)/gcs; $o .= $1 }
+        } else {
+          my $h = "#" x $top->[1];
+          my $close = ($top->[2] ? "\"\"\"" : "\"") . $h;
+          if ($t =~ /\G\Q$close\E/gc) { $o .= $close; pop @st }
+          elsif ($t =~ /\G\\\Q$h\E\(/gc) { $o .= "\\$h("; push @st, ["code", 0, 1] }
+          elsif ($t =~ /\G(\\\Q$h\E.)/gcs) { $o .= $blank->($1) }
+          elsif ($t =~ /\G\n/gc) { $o .= "\n"; pop @st unless $top->[2] }
+          elsif ($t =~ /\G([^"\\#\n]+)/gc) { $o .= " " x length($1) }
+          else { $t =~ /\G./gcs; $o .= " " }
+        }
+      }
+      my $rel = $file;
+      $rel =~ s{^\Q$sources/\E}{};
+      $o =~ s/\r//g;
+      my $lineno = 0;
+      for my $line (split /\n/, $o, -1) {
+        $lineno++;
+        if ($line =~ $pattern) {
+          print STDERR "$rel:$lineno:$line\n";
+          $found = 1;
+        }
+      }
+    }
+    if ($scanned == 0) {
+      print STDERR "swift boundary: no swift files under $sources/RavineClient or $sources/RavineAppCore\n";
+      exit 1;
+    }
+    if ($found) {
+      print STDERR "swift boundary: RavineClient and RavineAppCore import neither AppKit nor SwiftUI\n";
+      exit 1;
+    }
+  ' "$sources"
 }
 
 # swift_boundary_selfcheck: the boundary check catches what it must (`check-must-catch-a-fault`).
@@ -694,55 +1164,71 @@ swift_boundary_check() {
 # import ended or preceded by a semicolon, one after a /* held in a string inside an interpolation,
 # a file in a subfolder, and a tree missing one of the targets.
 swift_boundary_selfcheck() {
-  local tree status=0
-  tree=$(mktemp -d "${TMPDIR:-/tmp}/ravine-boundary-selfcheck.XXXXXX") || return 1
-  clean_tree() {
-    rm -rf "$tree/RavineClient" "$tree/RavineAppCore"
-    mkdir -p "$tree/RavineClient" "$tree/RavineAppCore"
-    printf '%s\n' 'import Foundation' '// import AppKit' '/* outer /* inner */' 'import SwiftUI' '*/' \
-      'let glob = "src/*.swift" // a /* here opens nothing' 'import Observation' 'import AppKitLike' >"$tree/RavineClient/A.swift"
-    printf '%s\n' 'import Foundation' '  // @preconcurrency import SwiftUI' 'let s = "import AppKit"' \
-      'let t = "a; import SwiftUI"' 'let u = "\(f("/*")) and \(g(")")); import AppKit"' \
-      'let v = #"\(x); import AppKit \#(y)"#' 'let w = """' 'import SwiftUI' '"""' 'import Observation;' \
-      >"$tree/RavineAppCore/B.swift"
-  }
-  refused() {
-    swift_boundary_check "$tree" >/dev/null 2>&1 && { echo "check.sh: the swift boundary took $1" >&2; status=1; }
+  (
+    local tree tree_q status=0
+    tree=$(mktemp -d "${TMPDIR:-/tmp}/ravine-boundary-selfcheck.XXXXXX") || exit 1
+    tree_q=$(printf '%q' "$tree")
+    trap "rm -rf $tree_q" EXIT
+    trap "rm -rf $tree_q; exit 130" INT
+    trap "rm -rf $tree_q; exit 143" TERM
+    clean_tree() {
+      rm -rf "$tree/RavineClient" "$tree/RavineAppCore"
+      mkdir -p "$tree/RavineClient" "$tree/RavineAppCore"
+      printf '%s\n' 'import Foundation' '// import AppKit' '/* outer /* inner */' 'import SwiftUI' '*/' \
+        'let glob = "src/*.swift" // a /* here opens nothing' 'import Observation' 'import AppKitLike' >"$tree/RavineClient/A.swift"
+      printf '%s\n' 'import Foundation' '  // @preconcurrency import SwiftUI' 'let s = "import AppKit"' \
+        'let t = "a; import SwiftUI"' 'let u = "\(f("/*")) and \(g(")")); import AppKit"' \
+        'let v = #"\(x); import AppKit \#(y)"#' 'let w = """' 'import SwiftUI' '"""' 'import Observation;' \
+        >"$tree/RavineAppCore/B.swift"
+    }
+    refused() {
+      swift_boundary_check "$tree" >/dev/null 2>&1 && { echo "check.sh: the swift boundary took $1" >&2; status=1; }
+      clean_tree
+    }
     clean_tree
-  }
-  clean_tree
-  swift_boundary_check "$tree" >/dev/null 2>&1 || { echo "check.sh: the swift boundary refused a clean tree" >&2; status=1; }
-  printf 'import AppKit\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit"
-  printf 'import SwiftUI\n' >>"$tree/RavineAppCore/B.swift"; refused "import SwiftUI"
-  printf '@preconcurrency import AppKit\n' >>"$tree/RavineAppCore/B.swift"; refused "@preconcurrency import AppKit"
-  printf 'public import SwiftUI\n' >>"$tree/RavineClient/A.swift"; refused "public import SwiftUI"
-  printf 'import struct SwiftUI.Color\n' >>"$tree/RavineAppCore/B.swift"; refused "import struct SwiftUI.Color"
-  printf 'import AppKit.NSImage\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit.NSImage"
-  printf '/* a */ import AppKit\n' >>"$tree/RavineClient/A.swift"; refused "an import after a closed comment"
-  printf 'import AppKit;\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit;"
-  printf 'import Foundation; import SwiftUI\n' >>"$tree/RavineAppCore/B.swift"; refused "import Foundation; import SwiftUI"
-  printf '%s\n' 'let s = "\(f("/*"))"' 'import SwiftUI' >>"$tree/RavineClient/A.swift"
-  refused "an import after a /* in a string inside an interpolation"
-  mkdir -p "$tree/RavineAppCore/Deep" && printf 'import SwiftUI\n' >"$tree/RavineAppCore/Deep/C.swift"; refused "an import in a subfolder"
-  rm -rf "$tree/RavineAppCore"; refused "a tree with no RavineAppCore"
-  rm -rf "$tree"
-  return "$status"
+    swift_boundary_check "$tree" >/dev/null 2>&1 || { echo "check.sh: the swift boundary refused a clean tree" >&2; status=1; }
+    printf 'import AppKit\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit"
+    printf 'import AppKit\r\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit with CRLF"
+    printf 'import SwiftUI\n' >>"$tree/RavineAppCore/B.swift"; refused "import SwiftUI"
+    printf 'import SwiftUI\r\n' >>"$tree/RavineAppCore/B.swift"; refused "import SwiftUI with CRLF"
+    printf '@preconcurrency import AppKit\n' >>"$tree/RavineAppCore/B.swift"; refused "@preconcurrency import AppKit"
+    printf 'public import SwiftUI\n' >>"$tree/RavineClient/A.swift"; refused "public import SwiftUI"
+    printf 'import struct SwiftUI.Color\n' >>"$tree/RavineAppCore/B.swift"; refused "import struct SwiftUI.Color"
+    printf 'import AppKit.NSImage\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit.NSImage"
+    printf '/* a */ import AppKit\n' >>"$tree/RavineClient/A.swift"; refused "an import after a closed comment"
+    printf 'import AppKit;\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit;"
+    printf 'import Foundation; import SwiftUI\n' >>"$tree/RavineAppCore/B.swift"; refused "import Foundation; import SwiftUI"
+    printf '%s\n' 'let s = "\(f("/*"))"' 'import SwiftUI' >>"$tree/RavineClient/A.swift"
+    refused "an import after a /* in a string inside an interpolation"
+    mkdir -p "$tree/RavineAppCore/Deep" && printf 'import SwiftUI\n' >"$tree/RavineAppCore/Deep/C.swift"; refused "an import in a subfolder"
+    rm -rf "$tree/RavineAppCore"; refused "a tree with no RavineAppCore"
+    exit "$status"
+  )
+}
+
+app_cross_os() {
+  swift_boundary_selfcheck || return 1
+  swift_boundary_check "$ROOT/app/Sources" || return 1
+  "$ROOT/app/Scripts/test-linux-bundle.sh"
 }
 
 # The Mac app: its Swift boundary everywhere (`swift_boundary_check`); then, on macOS only, the
 # verdict's own check, the engine's library and its E2E harness
 # into app/.zig-out, the package and its tests with every warning an error, every test, and the
-# signed bundle, built with the same flags so nothing is compiled twice.
+# signed bundle, built with the same unified target flags so nothing is compiled twice.
 mac_app() {
-  # The boundary and Linux bundle script checks need only perl/python3, so they hold on every OS.
-  swift_boundary_selfcheck || return 1
-  swift_boundary_check "$ROOT/app/Sources" || return 1
-  "$ROOT/app/Scripts/test-linux-bundle.sh" || return 1
+  local wait_file=${1:-} engine_pid=${2:-} key_before=""
+  if cache_get app; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+  app_cross_os || return 1
   if [ "$(uname -s)" != "Darwin" ]; then
+    cache_put app "mac-app cross-OS checks (swift boundary + linux bundle) ok" 3 "$key_before"
     echo "mac-app: skipped on $(uname -s) (macOS only)"
     return 0
   fi
-  local zig=${ZIG:-zig} app=$ROOT/app
+  local zig=${ZIG:-zig} app=$ROOT/app target_flag verdict_file verdict_line count verdict
   if ! command -v swift >/dev/null 2>&1; then
     echo "swift is not installed; install Xcode or its command line tools" >&2
     return 1
@@ -750,18 +1236,38 @@ mac_app() {
   zig_present "$zig" || return 1
   setup_ramdisk
   swift_tests_selfcheck || return 1
+  if [ -n "$wait_file" ]; then
+    while [ ! -f "$wait_file" ]; do
+      if [ -n "$engine_pid" ]; then
+        if ! kill -0 "$engine_pid" 2>/dev/null; then
+          break
+        fi
+        case "$(ps -o stat= -p "$engine_pid" 2>/dev/null || true)" in
+          "" | *Z*) break ;;
+        esac
+      fi
+      sleep 0.1
+    done
+  fi
+  target_flag=$(zig_target_flags)
   ZIG=$zig "$app/Scripts/build-engine-lib.sh" safe || return 1
-  (cd "$ENGINE" && "$zig" build e2e-engine --prefix "$app/.zig-out") || return 1
+  (cd "$ENGINE" && "$zig" build e2e-engine ${target_flag:+"$target_flag"} --prefix "$app/.zig-out") || return 1
   (cd "$app" && swift build --build-tests -Xswiftc -warnings-as-errors) || return 1
-  swift_tests "$app" || return 1
-  RAVINE_SKIP_ENGINE_LIB=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug || return 1
-  codesign --verify "$app/.build/Ravine.app"
+  verdict_file=$(mktemp "${TMPDIR:-/tmp}/ravine-app-verdict.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$verdict_file")
+  swift_tests "$app" "$verdict_file" || { rm -f "$verdict_file"; return 1; }
+  verdict_line=$(cat "$verdict_file")
+  rm -f "$verdict_file"
+  count=${verdict_line%%$'\t'*}
+  verdict=${verdict_line#*$'\t'}
+  RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug || return 1
+  codesign --verify "$app/.build/Ravine.app" || return 1
+  cache_put app "$verdict" "$count" "$key_before"
 }
 
 app() { step app mac_app; }
 
-# The plan of this checkout: the command looks for plan/ from the directory it runs in,
-# and verify-checks confirms every file::test_name check reference exists and is uncommented.
+# The plan of this checkout: always run live because governance depends on git history/HEAD.
 plan_check() {
   (cd "$ROOT" && "$ROOT/tools/plan/bin/plan" check) || return 1
   node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT"
@@ -793,7 +1299,7 @@ acceptance_check() {
     echo "acceptance: skipped on $(uname -s) (macOS real-VM acceptance only)"
     return 0
   fi
-  local zig=${ZIG:-zig} manifest vm_out cached_disk="$HOME/.cache/ravine/acceptance-base/disk.raw"
+  local zig=${ZIG:-zig} manifest vm_out cached_disk="$HOME/.cache/ravine/acceptance-base/disk.raw" target_flag
   zig_present "$zig" || return 1
   vm_out=$(acceptance_vm_out) || return 1
   local base_disk=${RAVINE_BASE_DISK:-}
@@ -806,7 +1312,8 @@ acceptance_check() {
   [ -n "$base_disk" ] || [ ! -f "$cached_disk" ] || base_disk="$cached_disk"
 
   # Build the live engine, CLI, and hypervisor-entitled helper binaries used by the acceptance runner.
-  (cd "$ENGINE" && "$zig" build) || return 1
+  target_flag=$(zig_target_flags)
+  (cd "$ENGINE" && "$zig" build ${target_flag:+"$target_flag"}) || return 1
   codesign --force --sign - --entitlements "$ENGINE/entitlements/ravine-helper.plist" "$ENGINE/zig-out/bin/ravine-helper" || return 1
 
   manifest=$(mktemp "${TMPDIR:-/tmp}/ravine-executed-checks.XXXXXX") || return 1
@@ -820,7 +1327,7 @@ acceptance_check() {
       RAVINE_KERNEL="$kernel" \
       RAVINE_LIBKRUN="$libkrun" \
       RAVINE_GVPROXY="$gvproxy" \
-      "$zig" build acceptance
+      "$zig" build acceptance ${target_flag:+"$target_flag"}
   ) || return 1
   if [ -f "$manifest" ]; then
     node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT" --manifest "$manifest" --manifest-scope engine/test/acceptance/acceptance_runner.zig
@@ -833,13 +1340,30 @@ acceptance() { step acceptance acceptance_check; }
 
 # Shared design definitions: generated HTML workbench and Swift files must match design/*.json.
 design_check() {
+  local key_before="" verdict_file line count verdict
+  if cache_get design; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
   node "$ROOT/tools/design/sync.mjs" --check || return 1
-  node_suite 1 "$ROOT/tools/design"
+  verdict_file=$(mktemp "${TMPDIR:-/tmp}/ravine-design-verdict.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$verdict_file")
+  if RAVINE_NODE_VERDICT_FILE=$verdict_file node_suite 1 "$ROOT/tools/design"; then
+    line=$(cat "$verdict_file")
+    rm -f "$verdict_file"
+    count=${line%%$'\t'*}
+    verdict=${line#*$'\t'}
+    cache_put design "design sync: ok; $verdict" "$count" "$key_before"
+  else
+    rm -f "$verdict_file"
+    return 1
+  fi
 }
 
 design() { step design-check design_check; }
 
 # Every non-merge commit on HEAD must follow Conventional Commits with the 11 standard types.
+# Always run live because it reads git history directly.
 commits_check() {
   local pat='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9._,/-]+\))?!?: [^[:space:]]'
   local total=0 bad=0 sha subj
@@ -868,7 +1392,7 @@ commits() { step commits commits_check; }
 # Relative links in every tracked Markdown file, offline so web links never
 # make the check flaky.
 lychee_links() {
-  local lychee=${LYCHEE:-lychee} version files=()
+  local lychee=${LYCHEE:-lychee} version key_before="" files=()
   if ! command -v "$lychee" >/dev/null 2>&1; then
     echo "lychee $LYCHEE_VERSION is not installed (https://github.com/lycheeverse/lychee/releases/tag/lychee-v$LYCHEE_VERSION); put it on PATH or set LYCHEE" >&2
     return 1
@@ -878,21 +1402,94 @@ lychee_links() {
     echo "lychee $LYCHEE_VERSION is required, found: $version" >&2
     return 1
   fi
+  if cache_get links; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
   while IFS= read -r -d '' file; do files+=("$file"); done < <(git -C "$ROOT" ls-files -z -- '*.md')
   if [ "${#files[@]}" -eq 0 ]; then
     echo "no tracked Markdown file found" >&2
     return 1
   fi
-  (cd "$ROOT" && "$lychee" --offline --no-progress "${files[@]}")
+  (cd "$ROOT" && "$lychee" --offline --no-progress "${files[@]}") || return 1
+  cache_put links "lychee $LYCHEE_VERSION: ${#files[@]} markdown files ok" "${#files[@]}" "$key_before"
 }
 
 links() { step links lychee_links; }
 
+# run_parallel_waves MODE: runs fast checks concurrently on ONE shared RAM disk.
+# MODE=fast runs only the fast cross-OS gate (used by CI's `fast` job); MODE=all also launches
+# `engine` alongside the fast wave and starts `app` once `engine`'s `zig build` warms the shared
+# unified Zig object cache.
+run_parallel_waves() {
+  local mode=$1 dir ready_file engine_pid names pids logs i pid vw
+  prefer_direct_git
+  setup_ramdisk
+  vw=$(vitest_worker_flags)
+  if website_needs_deps; then
+    deps
+  fi
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-par-${mode}.XXXXXX") || { failed+=("$mode"); return 1; }
+  RAVINE_TEMP_DIRS+=("$dir")
+  names=()
+  pids=()
+  logs=()
+
+  launch() {
+    local name=$1 idx=${#names[@]}
+    shift
+    names+=("$name")
+    logs+=("$dir/$idx.log")
+    run_step_bg "$name" "$dir/$idx.log" "$@"
+    pid=$RAVINE_LAST_BG_PID
+    pids+=("$pid")
+    RAVINE_BG_PIDS+=("$pid")
+  }
+
+  launch website-typecheck typecheck_check
+  launch tests-verdict node_tests_selfcheck
+  launch website-tests cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
+  launch plan-tests cached_node_suite plan-tests 1 "$ROOT/tools/plan"
+  launch workshop-tests cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
+  launch ci-checks-tests ci_checks_suite
+  launch website-build build_check
+  launch plan-check plan_check
+  launch design-check design_check
+  launch commits commits_check
+  launch links lychee_links
+
+  if [ "$mode" = "fast" ]; then
+    launch app-cross-os app_cross_os
+  else
+    ready_file="$dir/zig-build-ready"
+    launch engine zig_engine "$ready_file"
+    engine_pid=$RAVINE_LAST_BG_PID
+    launch app mac_app "$ready_file" "$engine_pid"
+  fi
+
+  for i in "${!pids[@]}"; do
+    if wait "${pids[$i]}"; then
+      cat "${logs[$i]}"
+    else
+      cat "${logs[$i]}" >&2
+      failed+=("${names[$i]}")
+    fi
+  done
+  RAVINE_BG_PIDS=()
+  rm -rf "$dir"
+}
+
+fast_gate() { run_parallel_waves fast; }
+run_parallel_all() { run_parallel_waves all; }
+
 part=${1:-all}
-[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|engine|app|plan|design|commits|links|acceptance]"
+[ $# -le 1 ] || die "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|plan|design|commits|links|acceptance]"
 case "$part" in
-  all) deps; typecheck; tests; build; engine; app; plan; design; commits; links ;;
+  all | parallel) run_parallel_all ;;
+  fast-gate) fast_gate ;;
+  engine-tests) engine_tests ;;
+  engine-sims) engine_sims ;;
   deps | typecheck | tests | build | engine | app | plan | design | commits | links | acceptance) "$part" ;;
-  *) die "unknown part '$part' (deps, typecheck, tests, build, engine, app, plan, design, commits, links or acceptance)" ;;
+  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, plan, design, commits, links or acceptance)" ;;
 esac
 finish

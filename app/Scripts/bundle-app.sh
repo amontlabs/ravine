@@ -131,7 +131,9 @@ if [[ -f "$bin_dir/RavineApp" && "$archive" -nt "$bin_dir/RavineApp" ]]; then
   rm -f "$bin_dir/RavineApp"
 fi
 # Every warning is an error, as in tools/ci/check.sh: the same flags build each module once.
-swift build -c "$config" --product RavineApp -Xswiftc -warnings-as-errors
+if [[ "${RAVINE_SKIP_SWIFT_BUILD:-0}" != "1" || ! -x "$bin_dir/RavineApp" ]]; then
+  swift build -c "$config" --product RavineApp -Xswiftc -warnings-as-errors
+fi
 
 bundle="$app/.build/Ravine.app"
 engine_bundle="$bundle/Contents/Helpers/RavineEngine.app"

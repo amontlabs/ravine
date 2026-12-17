@@ -29,25 +29,26 @@ esac
 zig="${ZIG:-zig}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 app="$(cd "$here/.." && pwd)"
-engine="$(cd "$app/../engine" && pwd)"
+repo="$(cd "$app/.." && pwd)"
+engine="$repo/engine"
 out="$app/.zig-out"
 archive="$out/lib/libravine_client.a"
 
-# The same version as `platforms` in app/Package.swift.
-macos_min="15.0"
-case "$(uname -m)" in
-  arm64) arch="aarch64" ;;
-  x86_64) arch="x86_64" ;;
-  *)
-    echo "build-engine-lib.sh: no build for $(uname -m)" >&2
-    exit 1
-    ;;
-esac
+# Use the shared zig_target_flags() helper from tools/ci/common.sh (matching `platforms` in
+# app/Package.swift) so engine checks, build-engine-lib.sh, and e2e-engine share one Zig cache.
+RAVINE_NO_TRAPS=1 source "$repo/tools/ci/common.sh"
+set -euo pipefail
+
+target_flag="$(zig_target_flags)"
+if [[ -z "$target_flag" ]]; then
+  echo "build-engine-lib.sh: no macOS target for $(uname -s)/$(uname -m)" >&2
+  exit 1
+fi
 
 before=""
 if [[ -f "$archive" ]]; then before="$(shasum -a 256 "$archive")"; fi
 
-(cd "$engine" && "$zig" build -Dtarget="$arch-macos.$macos_min" -Doptimize="$optimize" --prefix "$out")
+(cd "$engine" && "$zig" build "$target_flag" -Doptimize="$optimize" --prefix "$out")
 
 for made in lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin/ravine-helper bin/ravine; do
   if [[ ! -f "$out/$made" ]]; then
@@ -63,5 +64,9 @@ if [[ "$(shasum -a 256 "$archive")" != "$before" ]]; then
     rm -f "$app/.build/$config/RavineApp"
     rm -rf "$app/.build/$config/RavinePackageTests.xctest"
   done
+  for config in Debug Release; do
+    rm -f "$app/.build/out/Products/$config/RavineApp"
+    rm -rf "$app/.build/out/Products/$config/"*Tests.xctest
+  done
 fi
-echo "built $archive ($optimize, $arch-macos.$macos_min)"
+echo "built $archive ($optimize, ${target_flag#-Dtarget=})"
