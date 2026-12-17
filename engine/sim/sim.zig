@@ -110,6 +110,98 @@ pub fn Sim(comptime core_fault: core.Planted) type {
 // The command
 // ---------------------------------------------------------------------------------------------
 
+const SeedViolation = struct {
+    seed: u64,
+    violation: world.Violation,
+};
+
+fn runSeeds(gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, total: *coverage.Coverage) !?SeedViolation {
+    if (count == 0) return null;
+    if (count == 1) {
+        var sim = try Sim(.none).init(gpa, .{});
+        defer sim.deinit();
+        if (try sim.run(first, steps)) |v| return .{ .seed = first, .violation = v };
+        total.add(&sim.world.cov);
+        return null;
+    }
+
+    const workers_max = 16;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @min(workers_max, @min(@as(usize, @intCast(@min(count, workers_max))), @max(cpus, 1)));
+    var next_idx: std.atomic.Value(u64) = .init(0);
+    var stop_at: std.atomic.Value(u64) = .init(count);
+
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        cov: coverage.Coverage = .{},
+        fail_idx: u64 = std.math.maxInt(u64),
+        violation: world.Violation = undefined,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), first_seed: u64, seed_count: u64, step_count: u64, next: *std.atomic.Value(u64), stop: *std.atomic.Value(u64)) void {
+            const alloc = self.dbg.allocator();
+            var sim = Sim(.none).init(alloc, .{}) catch |err| {
+                self.err = err;
+                _ = stop.fetchMin(0, .acq_rel);
+                return;
+            };
+            defer sim.deinit();
+
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= seed_count or idx >= stop.load(.acquire)) return;
+                const seed = first_seed + idx;
+                const v = sim.run(seed, step_count) catch |err| {
+                    self.err = err;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                if (v) |viol| {
+                    self.fail_idx = idx;
+                    self.violation = viol;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                }
+                self.cov.add(&sim.world.cov);
+            }
+        }
+    };
+
+    const workers = try gpa.alloc(Worker, n_workers);
+    defer gpa.free(workers);
+    @memset(workers, .{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &workers[i], first, count, steps, &next_idx, &stop_at }) catch null;
+    }
+    workers[0].run(first, count, steps, &next_idx, &stop_at);
+    for (1..n_workers) |i| {
+        if (threads[i - 1]) |th| th.join();
+    }
+
+    var leaked = false;
+    for (workers[0..n_workers]) |*w| {
+        if (w.dbg.deinit() == .leak) leaked = true;
+    }
+    for (workers[0..n_workers]) |*w| {
+        if (w.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
+
+    var win_idx: u64 = count;
+    var win_violation: world.Violation = undefined;
+    for (workers[0..n_workers]) |*w| {
+        if (w.fail_idx < win_idx) {
+            win_idx = w.fail_idx;
+            win_violation = w.violation;
+        }
+    }
+    if (win_idx < count) return .{ .seed = first + win_idx, .violation = win_violation };
+
+    for (workers[0..n_workers]) |*w| total.add(&w.cov);
+    return null;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4) usage();
@@ -119,16 +211,13 @@ pub fn main(init: std.process.Init) !void {
     if (count == 0 or steps == 0) usage();
     const end = std.math.add(u64, first, count) catch usage();
 
-    var sim = try Sim(.none).init(init.gpa, .{});
-    defer sim.deinit();
     var total: coverage.Coverage = .{};
-    var seed = first;
-    while (seed < end) : (seed += 1) {
-        if (try sim.run(seed, steps)) |violation| {
-            try report(&sim, violation, seed, steps);
-            std.process.exit(1);
-        }
-        total.add(&sim.world.cov);
+    if (try runSeeds(init.gpa, first, count, steps, &total)) |fail| {
+        var sim = try Sim(.none).init(init.gpa, .{});
+        defer sim.deinit();
+        const violation = (try sim.run(fail.seed, steps)) orelse fail.violation;
+        try report(&sim, violation, fail.seed, steps);
+        std.process.exit(1);
     }
     std.debug.print("sim: seeds {d} to {d}, {d} steps each: every law held over {d} inputs\n", .{ first, end - 1, steps, total.inputs });
     total.printSummary();
@@ -218,15 +307,10 @@ const fixed_seeds = 48;
 const fixed_steps = 24000;
 
 test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
-    var sim = try Sim(.none).init(testing.allocator, .{});
-    defer sim.deinit();
     var total: coverage.Coverage = .{};
-    for (1..fixed_seeds + 1) |seed| {
-        if (try sim.run(seed, fixed_steps)) |v| {
-            printViolation("fixed seeds", seed, v);
-            return error.TestUnexpectedResult;
-        }
-        total.add(&sim.world.cov);
+    if (try runSeeds(testing.allocator, 1, fixed_seeds, fixed_steps, &total)) |fail| {
+        printViolation("fixed seeds", fail.seed, fail.violation);
+        return error.TestUnexpectedResult;
     }
     try testing.expectEqual(@as(u64, fixed_seeds * (fixed_steps + 1)), total.steps);
     // A check that never meets its case checks nothing (`every-check-runs`).

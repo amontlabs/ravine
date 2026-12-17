@@ -378,6 +378,7 @@ pub fn World(comptime core_fault: core.Planted) type {
         closed_ports: std.AutoHashMapUnmanaged(u64, void) = .empty,
         next_history: u128 = first_history,
         awake: u64 = 0,
+        before_valid: bool = false,
 
         request: *api.Request,
         call: *api.MutationCall,
@@ -545,6 +546,7 @@ pub fn World(comptime core_fault: core.Planted) type {
 
         /// The engine's files are lost, or there were none: a new history begins.
         fn newHistory(w: *Self) !void {
+            w.before_valid = false;
             w.next_history += 1;
             w.state.init(ids.make(ids.HistoryId, w.next_history));
             // Every other history shows each line of an ask at once, so answers meet lines as
@@ -591,6 +593,7 @@ pub fn World(comptime core_fault: core.Planted) type {
 
         /// The engine stops; it starts again from its saved state and its log.
         fn stopAndStart(w: *Self, reconnect: u8) !void {
+            w.before_valid = false;
             var slots = w.log_views[0..w.log_high];
             if (w.plants(.replay_dropped_a_slot) and w.log_pos > 0) slots = w.log_views[0 .. w.log_pos - 1];
             const replayed = codec.replay(core_fault, w.state, w.save_a[0..w.saved_len], slots) catch |err| return w.fail(.restart_rebuilds_the_same_state, @errorName(err));
@@ -656,7 +659,8 @@ pub fn World(comptime core_fault: core.Planted) type {
                 },
                 .none, .torn_write, .after_flush => {},
             }
-            laws.snapshot(w.before, w.state);
+            if (!w.before_valid) laws.snapshot(w.before, w.state);
+            w.before_valid = false;
             const answered = policyAnswered(w.state, &in.body);
             const launched = helperChanged(w.state, &in.body);
             var out: core.Outputs = undefined;
@@ -671,6 +675,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.checkBindings();
             if (w.violation != null) return .lost;
             if (!out.changed) {
+                w.before_valid = true;
                 w.cov.record(&t);
                 return w.taken(answered, .{ .out = out, .reply_lost = false });
             }

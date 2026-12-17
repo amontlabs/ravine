@@ -178,6 +178,8 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
 const Canon = struct {
     state: *const State,
     hasher: std.hash.Wyhash = .init(0xca_0e),
+    buf: [64]u8 = undefined,
+    len: usize = 0,
     /// The checkpoints the state names, lowest first.
     checkpoints: [checkpoints_max]u64 = undefined,
     named: usize = 0,
@@ -203,7 +205,7 @@ const Canon = struct {
             }
         }
         for (state.failed_checkpoints.constSlice()) |id| c.name(id);
-        std.mem.sort(u64, c.checkpoints[0..c.named], {}, std.sort.asc(u64));
+        std.sort.insertion(u64, c.checkpoints[0..c.named], {}, std.sort.asc(u64));
         const info = @typeInfo(State).@"struct";
         inline for (info.field_names, info.field_types) |field_name, F| {
             switch (comptime @field(readings, field_name)) {
@@ -216,6 +218,7 @@ const Canon = struct {
         c.put(&.{@intFromBool(state.next.checkpoint - 1 > c.named)});
         // Whether the table of sessions is full: a register then pushes one out.
         c.put(&.{@intFromBool(state.sessions.len == limits.sessions)});
+        c.flush();
         return c.hasher.final();
     }
 
@@ -228,7 +231,25 @@ const Canon = struct {
     }
 
     fn put(c: *Canon, bytes: []const u8) void {
-        c.hasher.update(bytes);
+        if (c.len + bytes.len <= c.buf.len) {
+            @memcpy(c.buf[c.len..][0..bytes.len], bytes);
+            c.len += bytes.len;
+            return;
+        }
+        c.flush();
+        if (bytes.len >= c.buf.len) {
+            c.hasher.update(bytes);
+        } else {
+            @memcpy(c.buf[0..bytes.len], bytes);
+            c.len = bytes.len;
+        }
+    }
+
+    fn flush(c: *Canon) void {
+        if (c.len > 0) {
+            c.hasher.update(c.buf[0..c.len]);
+            c.len = 0;
+        }
     }
 
     fn place(c: *Canon, at: ?usize) void {
@@ -828,43 +849,542 @@ const Node = struct {
 
 const no_parent: u32 = std.math.maxInt(u32);
 
+const SeenContext = struct {
+    pub fn hash(_: SeenContext, k: u64) u64 {
+        return k;
+    }
+    pub fn eql(_: SeenContext, a: u64, b: u64) bool {
+        return a == b;
+    }
+};
+const SeenMap = std.HashMapUnmanaged(u64, void, SeenContext, std.hash_map.default_max_load_percentage);
+
 pub fn Explorer(comptime core_fault: core.Planted) type {
     return struct {
         const Self = @This();
+        const max_workers = 16;
+
+        const Scratch = struct {
+            gpa: std.mem.Allocator,
+            state: *State,
+            base: *State,
+            back: *State,
+            before: *laws.Before,
+            after: *laws.Before,
+            base_view: *Projection,
+            follower: *Follower,
+            out: core.Outputs = .{},
+            moves: std.ArrayList(input.Body) = .empty,
+            probe: *input.Body,
+            answer_a: *reads.Answer,
+            answer_b: *reads.Answer,
+            encoded: []u8,
+            saved_a: []u8,
+            saved_b: []u8,
+
+            fn init(gpa: std.mem.Allocator, arena: std.mem.Allocator) !Scratch {
+                return .{
+                    .gpa = gpa,
+                    .state = try arena.create(State),
+                    .base = try arena.create(State),
+                    .back = try arena.create(State),
+                    .before = try arena.create(laws.Before),
+                    .after = try arena.create(laws.Before),
+                    .base_view = try arena.create(Projection),
+                    .follower = try arena.create(Follower),
+                    .probe = try arena.create(input.Body),
+                    .answer_a = try arena.create(reads.Answer),
+                    .answer_b = try arena.create(reads.Answer),
+                    .encoded = try arena.alloc(u8, comptime api.maxEncodedSize(State)),
+                    .saved_a = try arena.alloc(u8, core.codec.state_size_max),
+                    .saved_b = try arena.alloc(u8, core.codec.state_size_max),
+                };
+            }
+
+            fn loadBytes(s: *Scratch, encoded_bytes: []const u8) !void {
+                api.decodeAll(State, encoded_bytes, s.base) catch |err| switch (err) {
+                    error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.NodeDamaged,
+                };
+                laws.snapshot(s.before, s.base);
+                same.project(s.base_view, s.base);
+                same.copyState(s.state, s.base);
+            }
+
+            fn setFound(found: *?Found, law: laws.Law, detail: []const u8, depth: usize, node: usize, move: ?usize) void {
+                if (found.* == null) found.* = .{ .law = law, .detail = detail, .depth = depth, .node = node, .move = move };
+            }
+
+            fn step(s: *Scratch, body: *const input.Body, before: *const laws.Before, cov: *coverage.Coverage, found: *?Found, at_node: usize, at_move: ?usize, depth: usize) !?laws.Transition {
+                const in = try input.fromLog(body);
+                try core.applyPlanted(core_fault, s.state, &in, &s.out);
+                const t: laws.Transition = .{ .before = before, .after = s.state, .input = body, .out = &s.out };
+                if (laws.checkTransition(&t, &cov.laws)) |broken| {
+                    setFound(found, broken.law, broken.detail, depth, at_node, at_move);
+                    return null;
+                }
+                return t;
+            }
+
+            fn checkNew(s: *Scratch, cov: *coverage.Coverage, found: *?Found, at_node: usize, at_move: ?usize, depth: usize) !void {
+                if (laws.tablesReadBack(s.state, s.back, s.saved_b, 0)) |detail| {
+                    setFound(found, .saved_state_round_trips, detail, depth, at_node, at_move);
+                    return;
+                }
+                const saved = try core.codec.encodeState(s.state, 1, s.saved_a);
+                if (laws.readsBack(saved, 1, s.state, s.back, s.saved_b)) |detail| {
+                    setFound(found, .saved_state_round_trips, detail, depth, at_node, at_move);
+                    return;
+                }
+                cov.checked(.saved_state_round_trips);
+
+                const view = s.follower.view();
+                const computer = if (s.state.computers.len > 0) s.state.computers.items[0].id else ids.make(ids.ComputerId, 1);
+                const asked = [_]api.ReadCall{
+                    .{ .engine = .status },
+                    .{ .computers = .list },
+                    .{ .computers = .{ .get = .{ .computer = computer } } },
+                    .{ .network = .{ .list_hosts = .{ .computer = computer } } },
+                    .{ .secrets = .{ .list = .{ .after = null } } },
+                    .{ .links = .{ .list_pending = .{ .after = null } } },
+                    .{ .ports = .{ .list = .{ .computer = null } } },
+                    .{ .ports = .{ .list = .{ .computer = computer } } },
+                };
+                for (&asked) |*call| {
+                    const bucket = coverage.reads.indexOf(call) orelse return error.ReadNotOfTheCore;
+                    if (reads.agrees(s.state, view, call, s.answer_a, s.answer_b)) |detail| {
+                        setFound(found, .read_agrees_with_state, detail, depth, at_node, at_move);
+                        return;
+                    }
+                    cov.checked(.read_agrees_with_state);
+                    cov.reads[bucket] += 1;
+                }
+            }
+
+            fn sendAgain(s: *Scratch, request: *const input.Request, cov: *coverage.Coverage, probes: *u64, sent_again: *u64, found: *?Found, at_node: usize, at_move: ?usize, depth: usize) !void {
+                sent_again.* += 1;
+                const other: input.Call = .{ .computers_start = .{ .computer = ids.make(ids.ComputerId, std.math.maxInt(u32)) } };
+                const sends = [_]struct { number: u64, other_content: bool }{
+                    .{ .number = request.number, .other_content = false },
+                    .{ .number = request.number, .other_content = true },
+                    .{ .number = request.number - 1, .other_content = false },
+                    .{ .number = request.number + 2, .other_content = false },
+                };
+                for (sends) |send| {
+                    if (send.number == 0) continue;
+                    var again = request.*;
+                    again.number = send.number;
+                    if (send.other_content) {
+                        again.call = other;
+                        again.content_hash = api.digest(input.Call, &other);
+                    }
+                    s.probe.* = .{ .request = again };
+                    laws.snapshot(s.after, s.state);
+                    probes.* += 1;
+                    const t = try s.step(s.probe, s.after, cov, found, at_node, at_move, depth) orelse return;
+                    if (t.out.changed) {
+                        setFound(found, .repeated_call_does_nothing_twice, "a call sent again changed the state", depth, at_node, at_move);
+                        return;
+                    }
+                }
+            }
+
+            fn settle(s: *Scratch, cov: *coverage.Coverage, probes: *u64, found: *?Found, at_node: usize, depth: usize) !void {
+                const under_way = s.state.operations.len != 0;
+                const pending = s.state.links.len != 0;
+                var answers: usize = 0;
+                while (s.state.operations.len > 0 and answers < laws.bounds.drain_answers) : (answers += 1) {
+                    const op = &s.state.operations.items[0];
+                    s.probe.* = .{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .ok } };
+                    laws.snapshot(s.after, s.state);
+                    probes.* += 1;
+                    _ = try s.step(s.probe, s.after, cov, found, at_node, null, depth) orelse return;
+                }
+                if (laws.operationsEnded(s.state)) |detail| {
+                    setFound(found, .operations_end_once_drivers_answer, detail, depth, at_node, null);
+                    return;
+                }
+                if (under_way) cov.checked(.operations_end_once_drivers_answer);
+                const awake = s.state.awake_ns + limits.link_ttl_ns;
+                var ticks: usize = 0;
+                while (ticks < laws.bounds.expiry_ticks) : (ticks += 1) {
+                    s.probe.* = .{ .clock = .{ .awake_ns = awake } };
+                    laws.snapshot(s.after, s.state);
+                    probes.* += 1;
+                    _ = try s.step(s.probe, s.after, cov, found, at_node, null, depth) orelse return;
+                    const due = s.out.deadline_awake_ns orelse break;
+                    if (due > awake) break;
+                }
+                if (laws.linksResolved(s.state)) |detail| {
+                    setFound(found, .links_resolve_once_their_time_passed, detail, depth, at_node, null);
+                    return;
+                }
+                if (pending) cov.checked(.links_resolve_once_their_time_passed);
+            }
+        };
+
+        const CandState = struct {
+            move: u16,
+            is_request: bool,
+            hash: u64,
+            start: usize,
+            len: u32,
+        };
+
+        const RefusalRec = struct {
+            move: u16,
+            code: api.ErrorCode,
+        };
+
+        const NodeRec = struct {
+            cand_start: u32,
+            cand_end: u32,
+            ref_start: u32,
+            ref_end: u32,
+        };
+
+        const NodeSlot = struct {
+            worker: u16,
+            rec: u32,
+        };
+
+        const PhaseBItem = struct {
+            parent: u32,
+            move: u16,
+            is_new: bool,
+            send_again: bool,
+            refused_code: ?api.ErrorCode,
+        };
+
+        const GroupRange = struct {
+            start: u32,
+            end: u32,
+        };
+
+        const PhaseACtx = struct {
+            nodes: []const Node,
+            bytes: []const u8,
+            seen: *const SeenMap,
+            states_full: bool,
+            batch_start: usize,
+            batch_len: usize,
+            node_slots: []NodeSlot,
+            next_rel: std.atomic.Value(usize),
+            stop_rel: std.atomic.Value(usize),
+        };
+
+        const PhaseBCtx = struct {
+            nodes: []const Node,
+            bytes: []const u8,
+            items: []const PhaseBItem,
+            groups: []const GroupRange,
+            next_grp: std.atomic.Value(usize),
+            stop_grp: std.atomic.Value(usize),
+        };
+
+        const WorkerSlot = struct {
+            owned: bool = false,
+            dbg: std.heap.DebugAllocator(.{}) = .init,
+            arena: std.heap.ArenaAllocator = undefined,
+            scratch_storage: Scratch = undefined,
+            scratch: ?*Scratch = null,
+            recs: std.ArrayList(NodeRec) = .empty,
+            cands: std.ArrayList(CandState) = .empty,
+            cand_bytes: std.ArrayList(u8) = .empty,
+            refusals: std.ArrayList(RefusalRec) = .empty,
+            transitions: u64 = 0,
+            met_again: u64 = 0,
+            left_out: u64 = 0,
+            probes: u64 = 0,
+            sent_again: u64 = 0,
+            cov: coverage.Coverage = .{},
+            races: Races = .initFill(0),
+            found: ?Found = null,
+            fail_item: usize = std.math.maxInt(usize),
+            err: ?anyerror = null,
+
+            fn ensureOwned(w: *WorkerSlot) !void {
+                if (w.scratch != null) return;
+                w.owned = true;
+                const gpa = w.dbg.allocator();
+                w.arena = std.heap.ArenaAllocator.init(gpa);
+                errdefer w.arena.deinit();
+                w.scratch_storage = try Scratch.init(gpa, w.arena.allocator());
+                w.scratch = &w.scratch_storage;
+            }
+
+            fn deinitSlot(w: *WorkerSlot, main_gpa: std.mem.Allocator) bool {
+                if (!w.owned) {
+                    w.recs.deinit(main_gpa);
+                    w.cands.deinit(main_gpa);
+                    w.cand_bytes.deinit(main_gpa);
+                    w.refusals.deinit(main_gpa);
+                    return false;
+                }
+                if (w.scratch != null) {
+                    const gpa = w.dbg.allocator();
+                    w.recs.deinit(gpa);
+                    w.cands.deinit(gpa);
+                    w.cand_bytes.deinit(gpa);
+                    w.refusals.deinit(gpa);
+                    w.scratch_storage.moves.deinit(gpa);
+                    w.arena.deinit();
+                    w.scratch = null;
+                }
+                return w.dbg.deinit() == .leak;
+            }
+
+            fn resetWaveA(w: *WorkerSlot) void {
+                w.recs.clearRetainingCapacity();
+                w.cands.clearRetainingCapacity();
+                w.cand_bytes.clearRetainingCapacity();
+                w.refusals.clearRetainingCapacity();
+                w.transitions = 0;
+                w.met_again = 0;
+                w.left_out = 0;
+                w.probes = 0;
+                w.sent_again = 0;
+                w.cov = .{};
+                w.races = .initFill(0);
+                w.found = null;
+                w.err = null;
+            }
+
+            fn resetWaveB(w: *WorkerSlot) void {
+                w.probes = 0;
+                w.sent_again = 0;
+                w.cov = .{};
+                w.found = null;
+                w.fail_item = std.math.maxInt(usize);
+                w.err = null;
+            }
+
+            fn runPhaseA(w: *WorkerSlot, worker_id: u16, ctx: *PhaseACtx) void {
+                const s = w.scratch.?;
+                while (true) {
+                    const rel = ctx.next_rel.fetchAdd(1, .monotonic);
+                    if (rel >= ctx.batch_len or rel >= ctx.stop_rel.load(.acquire)) return;
+                    const head = ctx.batch_start + rel;
+                    const node = ctx.nodes[head];
+                    // Cross-branch `restored` state in BFS is per-transition; reset it per node
+                    // so `Report.cov.stress.checkpoint_after_restore` never depends on worker schedule.
+                    w.cov.restored.len = 0;
+                    s.loadBytes(ctx.bytes[node.start..][0..node.len]) catch |err| {
+                        w.err = err;
+                        _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                        return;
+                    };
+                    s.settle(&w.cov, &w.probes, &w.found, head, node.depth) catch |err| {
+                        w.err = err;
+                        _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                        return;
+                    };
+                    if (w.found != null) {
+                        _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                        return;
+                    }
+                    same.rewindState(s.state, s.base);
+
+                    enumerate(s.gpa, s.base, &s.moves) catch |err| {
+                        w.err = err;
+                        _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                        return;
+                    };
+                    s.follower.resetTo(s.base_view);
+                    var follower_dirty = false;
+                    var base_view_checked = false;
+
+                    const cand_start: u32 = @intCast(w.cands.items.len);
+                    const ref_start: u32 = @intCast(w.refusals.items.len);
+                    const move_depth: usize = @as(usize, node.depth) + 1;
+
+                    for (s.moves.items, 0..) |*body, index| {
+                        w.transitions += 1;
+                        const t = (s.step(body, s.before, &w.cov, &w.found, head, index, move_depth) catch |err| {
+                            w.err = err;
+                            _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                            return;
+                        }) orelse {
+                            _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                            return;
+                        };
+                        w.cov.restored.len = 0;
+                        w.cov.record(&t);
+                        noteRaces(&t, &w.races);
+                        noteSessionsAndLinks(&t, &w.races);
+                        if (!t.out.changed) {
+                            if (!base_view_checked) {
+                                if (!laws.shows(s.base_view, t.after)) {
+                                    Scratch.setFound(&w.found, .client_follows_every_event, "a client that applied every event shows another state than the engine's", move_depth, head, index);
+                                }
+                                s.base_view.check() catch |err| Scratch.setFound(&w.found, .state_holds_its_invariants, @errorName(err), move_depth, head, index);
+                                base_view_checked = true;
+                                if (w.found != null) {
+                                    _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                                    return;
+                                }
+                            }
+                            // `unchanged_input_leaves_no_trace` verified `s.state` equals `s.base`,
+                            // whose canonical hash is already in `ctx.seen`.
+                            w.met_again += 1;
+                            continue;
+                        }
+                        if (follower_dirty) s.follower.resetTo(s.base_view);
+                        follower_dirty = true;
+                        if (laws.follow(s.follower, &t)) |detail| Scratch.setFound(&w.found, .client_follows_every_event, detail, move_depth, head, index);
+                        s.follower.view().check() catch |err| Scratch.setFound(&w.found, .state_holds_its_invariants, @errorName(err), move_depth, head, index);
+                        if (w.found != null) {
+                            _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                            return;
+                        }
+                        if (t.out.events != null) w.cov.checked(.client_follows_every_event);
+
+                        const is_request = body.* == .request;
+                        const refused: ?api.ErrorCode = if (is_request) (if (laws.replyOf(&t)) |reply| laws.refusalOf(reply) else null) else null;
+                        if (refused) |code| {
+                            // `refusedCallChangesOnlyItsSession` verified only the caller's session
+                            // changed, which `Canon` leaves out, so the state stays in `ctx.seen`.
+                            w.met_again += 1;
+                            w.refusals.append(s.gpa, .{ .move = @intCast(index), .code = code }) catch |err| {
+                                w.err = err;
+                                _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                                return;
+                            };
+                            same.rewindSessionOnly(s.state, s.base);
+                            continue;
+                        }
+
+                        const h = Canon.hash(s.state);
+                        if (ctx.states_full) {
+                            if (ctx.seen.contains(h)) {
+                                w.met_again += 1;
+                            } else {
+                                w.left_out += 1;
+                            }
+                        } else if (ctx.seen.contains(h)) {
+                            w.met_again += 1;
+                        } else {
+                            const enc = api.encodeToBuffer(State, s.state, s.encoded) catch |err| {
+                                w.err = err;
+                                _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                                return;
+                            };
+                            const byte_start = w.cand_bytes.items.len;
+                            w.cand_bytes.appendSlice(s.gpa, enc) catch |err| {
+                                w.err = err;
+                                _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                                return;
+                            };
+                            w.cands.append(s.gpa, .{
+                                .move = @intCast(index),
+                                .is_request = is_request,
+                                .hash = h,
+                                .start = byte_start,
+                                .len = @intCast(enc.len),
+                            }) catch |err| {
+                                w.err = err;
+                                _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                                return;
+                            };
+                        }
+                        same.rewindState(s.state, s.base);
+                    }
+
+                    const rec_idx: u32 = @intCast(w.recs.items.len);
+                    w.recs.append(s.gpa, .{
+                        .cand_start = cand_start,
+                        .cand_end = @intCast(w.cands.items.len),
+                        .ref_start = ref_start,
+                        .ref_end = @intCast(w.refusals.items.len),
+                    }) catch |err| {
+                        w.err = err;
+                        _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
+                        return;
+                    };
+                    ctx.node_slots[rel] = .{ .worker = worker_id, .rec = rec_idx };
+                }
+            }
+
+            fn runPhaseB(w: *WorkerSlot, ctx: *PhaseBCtx) void {
+                const s = w.scratch.?;
+                while (true) {
+                    const grp_idx = ctx.next_grp.fetchAdd(1, .monotonic);
+                    if (grp_idx >= ctx.groups.len or grp_idx >= ctx.stop_grp.load(.acquire)) return;
+                    const grp = ctx.groups[grp_idx];
+                    const items = ctx.items[grp.start..grp.end];
+                    const pnode = ctx.nodes[items[0].parent];
+                    s.loadBytes(ctx.bytes[pnode.start..][0..pnode.len]) catch |err| {
+                        w.err = err;
+                        _ = ctx.stop_grp.fetchMin(grp_idx, .acq_rel);
+                        return;
+                    };
+                    enumerate(s.gpa, s.base, &s.moves) catch |err| {
+                        w.err = err;
+                        _ = ctx.stop_grp.fetchMin(grp_idx, .acq_rel);
+                        return;
+                    };
+                    const move_depth: usize = @as(usize, pnode.depth) + 1;
+                    for (items, 0..) |item, offset| {
+                        const body = &s.moves.items[item.move];
+                        const in = input.fromLog(body) catch |err| {
+                            w.err = err;
+                            _ = ctx.stop_grp.fetchMin(grp_idx, .acq_rel);
+                            return;
+                        };
+                        core.applyPlanted(core_fault, s.state, &in, &s.out) catch |err| {
+                            w.err = err;
+                            _ = ctx.stop_grp.fetchMin(grp_idx, .acq_rel);
+                            return;
+                        };
+                        if (item.is_new) {
+                            s.follower.resetTo(s.base_view);
+                            const t: laws.Transition = .{ .before = s.before, .after = s.state, .input = body, .out = &s.out };
+                            if (laws.follow(s.follower, &t)) |detail| {
+                                Scratch.setFound(&w.found, .client_follows_every_event, detail, move_depth, item.parent, item.move);
+                            }
+                            if (w.found == null) {
+                                s.checkNew(&w.cov, &w.found, item.parent, item.move, move_depth) catch |err| {
+                                    w.err = err;
+                                    _ = ctx.stop_grp.fetchMin(grp_idx, .acq_rel);
+                                    return;
+                                };
+                            }
+                        }
+                        if (w.found == null and item.send_again) {
+                            s.sendAgain(&body.request, &w.cov, &w.probes, &w.sent_again, &w.found, item.parent, item.move, move_depth) catch |err| {
+                                w.err = err;
+                                _ = ctx.stop_grp.fetchMin(grp_idx, .acq_rel);
+                                return;
+                            };
+                        }
+                        if (w.found != null) {
+                            w.fail_item = grp.start + offset;
+                            _ = ctx.stop_grp.fetchMin(grp_idx, .acq_rel);
+                            return;
+                        }
+                        if (item.is_new) {
+                            same.rewindState(s.state, s.base);
+                        } else {
+                            same.rewindSessionOnly(s.state, s.base);
+                        }
+                    }
+                }
+            }
+        };
 
         gpa: std.mem.Allocator,
         arena: std.heap.ArenaAllocator,
         options: Options,
         report: Report = .{},
-
-        /// The state a move is made on, and the state the moves of one node start from.
-        state: *State,
-        base: *State,
-        back: *State,
-        before: *laws.Before,
-        after: *laws.Before,
-        base_view: *Projection,
-        follower: *Follower,
-        out: core.Outputs = .{},
-        moves: std.ArrayList(input.Body) = .empty,
-        probe: *input.Body,
-        answer_a: *reads.Answer,
-        answer_b: *reads.Answer,
-        encoded: []u8,
-        saved_a: []u8,
-        saved_b: []u8,
+        scratch: Scratch,
 
         nodes: std.ArrayList(Node) = .empty,
         bytes: std.ArrayList(u8) = .empty,
-        seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
-        /// The state moves are being made from, and the move being made.
-        at_node: usize = 0,
-        at_move: ?usize = null,
+        seen: SeenMap = .empty,
         /// How many moves from a start the first state left out was.
         cut_depth: ?usize = null,
 
         pub fn init(gpa: std.mem.Allocator, options: Options) !*Self {
-            if (options.states_max < std.enums.values(Root).len) return error.InvalidOptions;
+            if (options.states_max < std.enums.values(Root).len or options.states_max > std.math.maxInt(u32)) return error.InvalidOptions;
             var arena_state = std.heap.ArenaAllocator.init(gpa);
             errdefer arena_state.deinit();
             const arena = arena_state.allocator();
@@ -873,19 +1393,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                 .gpa = gpa,
                 .arena = undefined,
                 .options = options,
-                .state = try arena.create(State),
-                .base = try arena.create(State),
-                .back = try arena.create(State),
-                .before = try arena.create(laws.Before),
-                .after = try arena.create(laws.Before),
-                .base_view = try arena.create(Projection),
-                .follower = try arena.create(Follower),
-                .probe = try arena.create(input.Body),
-                .answer_a = try arena.create(reads.Answer),
-                .answer_b = try arena.create(reads.Answer),
-                .encoded = try arena.alloc(u8, comptime api.maxEncodedSize(State)),
-                .saved_a = try arena.alloc(u8, core.codec.state_size_max),
-                .saved_b = try arena.alloc(u8, core.codec.state_size_max),
+                .scratch = try Scratch.init(gpa, arena),
             };
             e.arena = arena_state;
             return e;
@@ -893,7 +1401,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
 
         pub fn deinit(e: *Self) void {
             const gpa = e.gpa;
-            e.moves.deinit(gpa);
+            e.scratch.moves.deinit(gpa);
             e.nodes.deinit(gpa);
             e.bytes.deinit(gpa);
             e.seen.deinit(gpa);
@@ -901,205 +1409,294 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
             arena.deinit();
         }
 
-        fn fail(e: *Self, law: laws.Law, detail: []const u8, depth: usize) void {
-            if (e.report.found == null) e.report.found = .{ .law = law, .detail = detail, .depth = depth, .node = e.at_node, .move = e.at_move };
-        }
-
-        /// Applies one input to `e.state`, and holds the transition from `before` to every law
-        /// read from one transition.
-        fn step(e: *Self, body: *const input.Body, before: *const laws.Before, depth: usize) !?laws.Transition {
-            const in = try input.fromLog(body);
-            try core.applyPlanted(core_fault, e.state, &in, &e.out);
-            const t: laws.Transition = .{ .before = before, .after = e.state, .input = body, .out = &e.out };
-            if (laws.checkTransition(&t, &e.report.cov.laws)) |broken| {
-                e.fail(broken.law, broken.detail, depth);
-                return null;
-            }
-            return t;
-        }
-
-        /// Holds `e.state` as a new node, if it is a state the search does not hold yet. Gives
-        /// whether it is new.
+        /// Holds `e.scratch.state` as a new node, if it is a state the search does not hold yet.
+        /// Gives whether it is new.
         fn hold(e: *Self, parent: u32, move: usize, depth: usize) !bool {
-            const entry = try e.seen.getOrPut(e.gpa, Canon.hash(e.state));
+            const h = Canon.hash(e.scratch.state);
+            if (e.nodes.items.len >= e.options.states_max) {
+                if (e.seen.contains(h)) {
+                    e.report.met_again += 1;
+                } else {
+                    if (e.cut_depth == null) e.cut_depth = depth;
+                    e.report.left_out += 1;
+                }
+                return false;
+            }
+            const entry = try e.seen.getOrPut(e.gpa, h);
             if (entry.found_existing) {
                 e.report.met_again += 1;
                 return false;
             }
-            if (e.nodes.items.len >= e.options.states_max) {
-                // The bound is met: the state is not held, and is counted each time it is met.
-                _ = e.seen.remove(entry.key_ptr.*);
-                // States are held in the order of their depth, so every state closer to a start
-                // than the first one left out is held.
-                if (e.cut_depth == null) e.cut_depth = depth;
-                e.report.left_out += 1;
-                return false;
-            }
-            const encoded = try api.encodeToBuffer(State, e.state, e.encoded);
+            const encoded = try api.encodeToBuffer(State, e.scratch.state, e.scratch.encoded);
             try e.nodes.append(e.gpa, .{ .start = e.bytes.items.len, .len = @intCast(encoded.len), .parent = parent, .move = @intCast(move), .depth = @intCast(depth) });
             try e.bytes.appendSlice(e.gpa, encoded);
             e.report.max_depth = @max(e.report.max_depth, depth);
             return true;
         }
 
-        /// What only a new state is held to: it is saved and read back the same, and each read
-        /// answered from what a client holds of it is the read answered from it.
-        fn checkNew(e: *Self, depth: usize) !void {
-            if (laws.tablesReadBack(e.state, e.back, e.saved_b, 0)) |detail| return e.fail(.saved_state_round_trips, detail, depth);
-            const saved = try core.codec.encodeState(e.state, 1, e.saved_a);
-            if (laws.readsBack(saved, 1, e.state, e.back, e.saved_b)) |detail| return e.fail(.saved_state_round_trips, detail, depth);
-            e.report.cov.checked(.saved_state_round_trips);
-
-            const view = e.follower.view();
-            const computer = if (e.state.computers.len > 0) e.state.computers.items[0].id else ids.make(ids.ComputerId, 1);
-            const asked = [_]api.ReadCall{
-                .{ .engine = .status },
-                .{ .computers = .list },
-                .{ .computers = .{ .get = .{ .computer = computer } } },
-                .{ .network = .{ .list_hosts = .{ .computer = computer } } },
-                .{ .secrets = .{ .list = .{ .after = null } } },
-                .{ .links = .{ .list_pending = .{ .after = null } } },
-                .{ .ports = .{ .list = .{ .computer = null } } },
-                .{ .ports = .{ .list = .{ .computer = computer } } },
-            };
-            for (&asked) |*call| {
-                // Each is a read the core's tables answer.
-                const bucket = coverage.reads.indexOf(call) orelse return error.ReadNotOfTheCore;
-                if (reads.agrees(e.state, view, call, e.answer_a, e.answer_b)) |detail| return e.fail(.read_agrees_with_state, detail, depth);
-                e.report.cov.checked(.read_agrees_with_state);
-                e.report.cov.reads[bucket] += 1;
+        fn deinitWorkers(slots: []WorkerSlot, main_gpa: std.mem.Allocator) bool {
+            var leaked = false;
+            for (slots) |*s| {
+                if (s.deinitSlot(main_gpa)) leaked = true;
             }
+            return leaked;
         }
 
-        /// A call the search just made, sent again: the same call, the same number with other
-        /// content, an older number, and a number that skips one. Each is held to the laws, the
-        /// law of repeats among them, and none changes the state.
-        fn sendAgain(e: *Self, request: *const input.Request, depth: usize) !void {
-            e.report.sent_again += 1;
-            const other: input.Call = .{ .computers_start = .{ .computer = ids.make(ids.ComputerId, std.math.maxInt(u32)) } };
-            const sends = [_]struct { number: u64, other_content: bool }{
-                .{ .number = request.number, .other_content = false },
-                .{ .number = request.number, .other_content = true },
-                .{ .number = request.number - 1, .other_content = false },
-                .{ .number = request.number + 2, .other_content = false },
-            };
-            for (sends) |send| {
-                // A request carries no number 0.
-                if (send.number == 0) continue;
-                var again = request.*;
-                again.number = send.number;
-                if (send.other_content) {
-                    again.call = other;
-                    again.content_hash = api.digest(input.Call, &other);
+        fn replayPhaseBSequential(e: *Self, items: []const PhaseBItem) !void {
+            var last_parent: u32 = no_parent;
+            for (items) |item| {
+                if (item.parent != last_parent) {
+                    const pnode = e.nodes.items[item.parent];
+                    try e.scratch.loadBytes(e.bytes.items[pnode.start..][0..pnode.len]);
+                    try enumerate(e.gpa, e.scratch.base, &e.scratch.moves);
+                    last_parent = item.parent;
                 }
-                e.probe.* = .{ .request = again };
-                laws.snapshot(e.after, e.state);
-                e.report.probes += 1;
-                const t = try e.step(e.probe, e.after, depth) orelse return;
-                if (t.out.changed) return e.fail(.repeated_call_does_nothing_twice, "a call sent again changed the state", depth);
+                const move_depth: usize = @as(usize, e.nodes.items[item.parent].depth) + 1;
+                const body = &e.scratch.moves.items[item.move];
+                const in = try input.fromLog(body);
+                try core.applyPlanted(core_fault, e.scratch.state, &in, &e.scratch.out);
+                if (item.is_new) {
+                    e.scratch.follower.resetTo(e.scratch.base_view);
+                    const t: laws.Transition = .{ .before = e.scratch.before, .after = e.scratch.state, .input = body, .out = &e.scratch.out };
+                    if (laws.follow(e.scratch.follower, &t)) |detail| {
+                        Scratch.setFound(&e.report.found, .client_follows_every_event, detail, move_depth, item.parent, item.move);
+                    }
+                    if (e.report.found == null) {
+                        try e.scratch.checkNew(&e.report.cov, &e.report.found, item.parent, item.move, move_depth);
+                    }
+                }
+                if (item.refused_code) |code| {
+                    e.report.refused_again.getPtr(code).* += 1;
+                }
+                if (e.report.found == null and item.send_again) {
+                    try e.scratch.sendAgain(&body.request, &e.report.cov, &e.report.probes, &e.report.sent_again, &e.report.found, item.parent, item.move, move_depth);
+                }
+                if (e.report.found != null) break;
+                if (item.is_new) {
+                    same.rewindState(e.scratch.state, e.scratch.base);
+                } else {
+                    same.rewindSessionOnly(e.scratch.state, e.scratch.base);
+                }
             }
-        }
-
-        /// The faults stop on `e.state`: every driver answers, then the clock ticks while the
-        /// core asks. Each liveness law holds within its number.
-        fn settle(e: *Self, depth: usize) !void {
-            // A liveness law is counted when it had something to bring to an end.
-            const under_way = e.state.operations.len != 0;
-            const pending = e.state.links.len != 0;
-            var answers: usize = 0;
-            while (e.state.operations.len > 0 and answers < laws.bounds.drain_answers) : (answers += 1) {
-                const op = &e.state.operations.items[0];
-                e.probe.* = .{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .ok } };
-                laws.snapshot(e.after, e.state);
-                e.report.probes += 1;
-                _ = try e.step(e.probe, e.after, depth) orelse return;
-            }
-            if (laws.operationsEnded(e.state)) |detail| return e.fail(.operations_end_once_drivers_answer, detail, depth);
-            if (under_way) e.report.cov.checked(.operations_end_once_drivers_answer);
-            const awake = e.state.awake_ns + limits.link_ttl_ns;
-            var ticks: usize = 0;
-            while (ticks < laws.bounds.expiry_ticks) : (ticks += 1) {
-                e.probe.* = .{ .clock = .{ .awake_ns = awake } };
-                laws.snapshot(e.after, e.state);
-                e.report.probes += 1;
-                _ = try e.step(e.probe, e.after, depth) orelse return;
-                const due = e.out.deadline_awake_ns orelse break;
-                if (due > awake) break;
-            }
-            if (laws.linksResolved(e.state)) |detail| return e.fail(.links_resolve_once_their_time_passed, detail, depth);
-            if (pending) e.report.cov.checked(.links_resolve_once_their_time_passed);
-        }
-
-        /// Counts a call the core carried out and refused with `code`, and gives whether it is
-        /// one the search sends again: one in `refused_again_stride` of those refused with that
-        /// failure, the first among them.
-        fn againDue(e: *Self, code: api.ErrorCode) bool {
-            e.report.refused.getPtr(code).* += 1;
-            const sent = e.report.refused_again.getPtr(code);
-            if (sent.* * refused_again_stride >= e.report.refused.get(code)) return false;
-            sent.* += 1;
-            return true;
         }
 
         /// Runs the search from every root.
         pub fn run(e: *Self) !*const Report {
+            try e.seen.ensureTotalCapacity(e.gpa, @intCast(e.options.states_max));
+            try e.nodes.ensureTotalCapacity(e.gpa, e.options.states_max);
             for (std.enums.values(Root)) |root| {
                 var b = try Bench.init(e.gpa);
                 defer b.deinit();
                 try build(root, &b);
-                same.copyState(e.state, b.state);
+                same.copyState(e.scratch.state, b.state);
                 if (try e.hold(no_parent, @backingInt(root), 0)) {
-                    same.project(e.base_view, e.state);
-                    e.follower.resetTo(e.base_view);
-                    try e.checkNew(0);
+                    same.project(e.scratch.base_view, e.scratch.state);
+                    e.scratch.follower.resetTo(e.scratch.base_view);
+                    try e.scratch.checkNew(&e.report.cov, &e.report.found, e.nodes.items.len - 1, null, 0);
                 }
             }
 
-            var head: usize = 0;
-            while (head < e.nodes.items.len and e.report.found == null) : (head += 1) {
-                const node = e.nodes.items[head];
-                try e.load(head);
-                e.at_node = head;
-                e.at_move = null;
-                // Every state the search holds settles once the faults stop.
-                same.copyState(e.state, e.base);
-                try e.settle(node.depth);
-                if (e.report.found != null) break;
-                same.rewindState(e.state, e.base);
+            const cpus = std.Thread.getCpuCount() catch 1;
+            const worker_cap = @min(@max(cpus, 1), max_workers);
 
-                try enumerate(e.gpa, e.base, &e.moves);
-                for (e.moves.items, 0..) |*body, index| {
-                    const depth = node.depth + 1;
-                    e.at_move = index;
-                    e.report.transitions += 1;
-                    const t = try e.step(body, e.before, depth) orelse break;
-                    e.report.cov.record(&t);
-                    noteRaces(&t, &e.report.races);
-                    noteSessionsAndLinks(&t, &e.report.races);
-                    // A client that gets every event of the move shows the state it leaves.
-                    e.follower.resetTo(e.base_view);
-                    if (laws.follow(e.follower, &t)) |detail| e.fail(.client_follows_every_event, detail, depth);
-                    e.follower.view().check() catch |err| e.fail(.state_holds_its_invariants, @errorName(err), depth);
-                    if (e.report.found != null) break;
-                    if (t.out.events != null) e.report.cov.checked(.client_follows_every_event);
+            const slots = try e.gpa.alloc(WorkerSlot, worker_cap);
+            defer e.gpa.free(slots);
+            @memset(slots, .{});
+            slots[0].scratch = &e.scratch;
+            var workers_cleaned = false;
+            errdefer if (!workers_cleaned) {
+                _ = deinitWorkers(slots, e.gpa);
+            };
 
-                    const new = try e.hold(@intCast(head), index, depth);
-                    if (new) try e.checkNew(depth);
-                    if (e.report.found != null) break;
-                    switch (body.*) {
-                        // A call the core carried out is sent again when it led to a new state,
-                        // or when it was refused and is one of those the search sends again.
-                        .request => |*r| if (t.out.changed) {
-                            const refused: ?api.ErrorCode = if (laws.replyOf(&t)) |reply| laws.refusalOf(reply) else null;
-                            const again = if (refused) |code| e.againDue(code) else false;
-                            if (new or again) try e.sendAgain(r, depth);
-                        },
-                        .register, .driver, .observation, .clock, .extension_part => {},
+            var node_slots: std.ArrayList(NodeSlot) = .empty;
+            defer node_slots.deinit(e.gpa);
+            var phase_b: std.ArrayList(PhaseBItem) = .empty;
+            defer phase_b.deinit(e.gpa);
+            var groups: std.ArrayList(GroupRange) = .empty;
+            defer groups.deinit(e.gpa);
+
+            var level_start: usize = 0;
+            var level_end: usize = e.nodes.items.len;
+            while (level_start < level_end and e.report.found == null) {
+                const level_depth: usize = e.nodes.items[level_start].depth;
+                var cursor = level_start;
+                while (cursor < level_end and e.report.found == null) {
+                    const states_full = e.nodes.items.len >= e.options.states_max;
+                    const batch_cap: usize = if (states_full) 2048 else 256;
+                    const batch_end = @min(cursor + batch_cap, level_end);
+                    const batch_len = batch_end - cursor;
+                    const active_a = @min(worker_cap, batch_len);
+
+                    try node_slots.resize(e.gpa, batch_len);
+                    for (1..active_a) |i| try slots[i].ensureOwned();
+                    for (slots[0..active_a]) |*s| s.resetWaveA();
+
+                    var ctx_a: PhaseACtx = .{
+                        .nodes = e.nodes.items,
+                        .bytes = e.bytes.items,
+                        .seen = &e.seen,
+                        .states_full = states_full,
+                        .batch_start = cursor,
+                        .batch_len = batch_len,
+                        .node_slots = node_slots.items,
+                        .next_rel = .init(0),
+                        .stop_rel = .init(batch_len),
+                    };
+                    var threads: [max_workers - 1]?std.Thread = @splat(null);
+                    for (1..active_a) |i| {
+                        threads[i - 1] = std.Thread.spawn(.{}, WorkerSlot.runPhaseA, .{ &slots[i], @as(u16, @intCast(i)), &ctx_a }) catch null;
                     }
-                    if (e.report.found != null) break;
-                    same.rewindState(e.state, e.base);
+                    slots[0].runPhaseA(0, &ctx_a);
+                    for (1..active_a) |i| {
+                        if (threads[i - 1]) |th| th.join();
+                    }
+
+                    var win_found: ?Found = null;
+                    for (slots[0..active_a]) |*s| {
+                        if (s.err) |err| return err;
+                        if (s.found) |f| {
+                            if (win_found == null or f.node < win_found.?.node or (f.node == win_found.?.node and (f.move orelse 0) < (win_found.?.move orelse 0))) {
+                                win_found = f;
+                            }
+                        }
+                    }
+                    if (win_found) |f| {
+                        e.report.found = f;
+                        break;
+                    }
+
+                    const move_depth = level_depth + 1;
+                    for (slots[0..active_a]) |*s| {
+                        e.report.transitions += s.transitions;
+                        e.report.met_again += s.met_again;
+                        e.report.left_out += s.left_out;
+                        if (s.left_out > 0 and e.cut_depth == null) e.cut_depth = move_depth;
+                        e.report.probes += s.probes;
+                        e.report.cov.add(&s.cov);
+                        for (std.enums.values(Race)) |r| e.report.races.getPtr(r).* += s.races.get(r);
+                    }
+
+                    phase_b.clearRetainingCapacity();
+                    for (node_slots.items[0..batch_len], 0..) |ns, rel| {
+                        const head: u32 = @intCast(cursor + rel);
+                        const w = &slots[ns.worker];
+                        const rec = w.recs.items[ns.rec];
+                        const cands = w.cands.items[rec.cand_start..rec.cand_end];
+                        const refs = w.refusals.items[rec.ref_start..rec.ref_end];
+                        var ci: usize = 0;
+                        var ri: usize = 0;
+                        while (ci < cands.len or ri < refs.len) {
+                            const take_cand = ri == refs.len or (ci < cands.len and cands[ci].move < refs[ri].move);
+                            if (take_cand) {
+                                const cand = cands[ci];
+                                ci += 1;
+                                if (e.nodes.items.len >= e.options.states_max) {
+                                    if (e.seen.contains(cand.hash)) {
+                                        e.report.met_again += 1;
+                                    } else {
+                                        if (e.cut_depth == null) e.cut_depth = move_depth;
+                                        e.report.left_out += 1;
+                                    }
+                                } else {
+                                    const entry = try e.seen.getOrPut(e.gpa, cand.hash);
+                                    if (entry.found_existing) {
+                                        e.report.met_again += 1;
+                                    } else {
+                                        try e.nodes.append(e.gpa, .{
+                                            .start = e.bytes.items.len,
+                                            .len = cand.len,
+                                            .parent = head,
+                                            .move = cand.move,
+                                            .depth = @intCast(move_depth),
+                                        });
+                                        try e.bytes.appendSlice(e.gpa, w.cand_bytes.items[cand.start..][0..cand.len]);
+                                        e.report.max_depth = @max(e.report.max_depth, move_depth);
+                                        try phase_b.append(e.gpa, .{
+                                            .parent = head,
+                                            .move = cand.move,
+                                            .is_new = true,
+                                            .send_again = cand.is_request,
+                                            .refused_code = null,
+                                        });
+                                    }
+                                }
+                            } else {
+                                const ref = refs[ri];
+                                ri += 1;
+                                const cnt_ptr = e.report.refused.getPtr(ref.code);
+                                cnt_ptr.* += 1;
+                                if ((cnt_ptr.* - 1) % refused_again_stride == 0) {
+                                    try phase_b.append(e.gpa, .{
+                                        .parent = head,
+                                        .move = ref.move,
+                                        .is_new = false,
+                                        .send_again = true,
+                                        .refused_code = ref.code,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if (phase_b.items.len > 0) {
+                        groups.clearRetainingCapacity();
+                        var gi: usize = 0;
+                        while (gi < phase_b.items.len) {
+                            const p = phase_b.items[gi].parent;
+                            var gend = gi + 1;
+                            while (gend < phase_b.items.len and phase_b.items[gend].parent == p) : (gend += 1) {}
+                            try groups.append(e.gpa, .{ .start = @intCast(gi), .end = @intCast(gend) });
+                            gi = gend;
+                        }
+                        const active_b = @min(worker_cap, groups.items.len);
+                        for (1..active_b) |i| try slots[i].ensureOwned();
+                        for (slots[0..active_b]) |*s| s.resetWaveB();
+
+                        var ctx_b: PhaseBCtx = .{
+                            .nodes = e.nodes.items,
+                            .bytes = e.bytes.items,
+                            .items = phase_b.items,
+                            .groups = groups.items,
+                            .next_grp = .init(0),
+                            .stop_grp = .init(groups.items.len),
+                        };
+                        var threads_b: [max_workers - 1]?std.Thread = @splat(null);
+                        for (1..active_b) |i| {
+                            threads_b[i - 1] = std.Thread.spawn(.{}, WorkerSlot.runPhaseB, .{ &slots[i], &ctx_b }) catch null;
+                        }
+                        slots[0].runPhaseB(&ctx_b);
+                        for (1..active_b) |i| {
+                            if (threads_b[i - 1]) |th| th.join();
+                        }
+
+                        var min_fail_item: usize = std.math.maxInt(usize);
+                        for (slots[0..active_b]) |*s| {
+                            if (s.err) |err| return err;
+                            if (s.found != null) min_fail_item = @min(min_fail_item, s.fail_item);
+                        }
+                        if (min_fail_item < phase_b.items.len) {
+                            try e.replayPhaseBSequential(phase_b.items[0 .. min_fail_item + 1]);
+                            break;
+                        }
+                        for (slots[0..active_b]) |*s| {
+                            e.report.probes += s.probes;
+                            e.report.sent_again += s.sent_again;
+                            e.report.cov.add(&s.cov);
+                        }
+                        for (phase_b.items) |item| {
+                            if (item.refused_code) |code| e.report.refused_again.getPtr(code).* += 1;
+                        }
+                    }
+
+                    cursor = batch_end;
                 }
+                level_start = level_end;
+                level_end = e.nodes.items.len;
             }
+
+            workers_cleaned = true;
+            if (deinitWorkers(slots, e.gpa)) return error.MemoryLeak;
+
             e.report.states = e.nodes.items.len;
             // Complete as far as the last depth before the first state left out; with none left
             // out, as far as the search went.
@@ -1110,12 +1707,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
         /// Makes the state of node `index` the one moves start from.
         fn load(e: *Self, index: usize) !void {
             const node = e.nodes.items[index];
-            api.decodeAll(State, e.bytes.items[node.start..][0..node.len], e.base) catch |err| switch (err) {
-                error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.NodeDamaged,
-            };
-            laws.snapshot(e.before, e.base);
-            same.project(e.base_view, e.base);
-            same.copyState(e.state, e.base);
+            try e.scratch.loadBytes(e.bytes.items[node.start..][0..node.len]);
         }
 
         /// Prints how much the search covered.
@@ -1153,16 +1745,16 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
             for (path.items[1..]) |child| {
                 const node = e.nodes.items[child];
                 try e.load(node.parent);
-                try enumerate(e.gpa, e.base, &e.moves);
+                try enumerate(e.gpa, e.scratch.base, &e.scratch.moves);
                 std.debug.print("  {d}. ", .{node.depth});
-                same.print(input.Body, &e.moves.items[node.move]);
+                same.print(input.Body, &e.scratch.moves.items[node.move]);
                 std.debug.print("\n", .{});
             }
             try e.load(found.node);
-            try enumerate(e.gpa, e.base, &e.moves);
+            try enumerate(e.gpa, e.scratch.base, &e.scratch.moves);
             if (found.move) |move| {
                 std.debug.print("  {d}. ", .{found.depth});
-                same.print(input.Body, &e.moves.items[move]);
+                same.print(input.Body, &e.scratch.moves.items[move]);
                 std.debug.print("\n", .{});
             } else {
                 std.debug.print("  then every driver answers and the clock ticks\n", .{});
@@ -1186,14 +1778,15 @@ const Moves = struct {
     }
 
     fn callAs(m: *Moves, origin: api.CallerOrigin, history: ids.HistoryId, session: ids.SessionId, number: u64, c: input.Call) !void {
-        try m.add(.{ .request = .{
+        const slot = try m.list.addOne(m.gpa);
+        slot.* = .{ .request = .{
             .origin = origin,
             .history = history,
             .session = session,
             .number = number,
             .content_hash = api.digest(input.Call, &c),
             .call = c,
-        } });
+        } };
     }
 
     /// A call of the search's session, under its next number.

@@ -138,6 +138,16 @@ pub fn copyState(to: *State, from: *const State) void {
     }
 }
 
+/// Takes `to`, which was a copy of `from` and only changed its `sessions`, `last_input`, and
+/// appended ring slots, back to `from`.
+pub fn rewindSessionOnly(to: *State, from: *const State) void {
+    var seq = from.ring.last + 1;
+    while (seq <= to.ring.last) : (seq += 1) to.ring.slots[slotOf(seq)] = from.ring.slots[slotOf(seq)];
+    to.ring.last = from.ring.last;
+    copyTable(&to.sessions, &from.sessions);
+    to.last_input = from.last_input;
+}
+
 /// Takes `to`, which was a copy of `from` and has since had inputs applied, back to `from`:
 /// every table, and only the slots of the ring those inputs wrote.
 pub fn rewindState(to: *State, from: *const State) void {
@@ -177,9 +187,29 @@ pub fn project(view: *core.projection.Projection, state: *const State) void {
 /// Hashes what is written, to tell two encodings apart without holding them.
 pub const Fingerprint = struct {
     hasher: std.hash.Wyhash = .init(0x51_10),
+    buf: [64]u8 = undefined,
+    len: usize = 0,
 
     pub fn writeAll(self: *Fingerprint, bytes: []const u8) api.EncodeError!void {
-        self.hasher.update(bytes);
+        if (self.len + bytes.len <= self.buf.len) {
+            @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+            return;
+        }
+        self.flush();
+        if (bytes.len >= self.buf.len) {
+            self.hasher.update(bytes);
+        } else {
+            @memcpy(self.buf[0..bytes.len], bytes);
+            self.len = bytes.len;
+        }
+    }
+
+    pub fn flush(self: *Fingerprint) void {
+        if (self.len > 0) {
+            self.hasher.update(self.buf[0..self.len]);
+            self.len = 0;
+        }
     }
 };
 
@@ -190,6 +220,7 @@ pub fn fingerprint(comptime T: type, value: *const T) u64 {
         // A hash has no end, so it never runs out of space.
         error.NoSpace => {},
     };
+    w.flush();
     return w.hasher.final();
 }
 
