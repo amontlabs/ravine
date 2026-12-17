@@ -925,25 +925,29 @@ EOF
 # target log with `swift_tests_verdict`, and optionally records `<total_count>\t<verdict>` to VERDICT_FILE.
 swift_tests() {
   (
-    local app=$1 verdict_file=${2:-} dir bin_dir swift_bin tc_usr helper xctest_helper dev_dir plat cpus targets_raw
-    local targets=() bundle tgt exe pids=() logs=() names=() i status=0 total=0 combined="" summary n
-    dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
+    local app=$1 verdict_file=${2:-} bin_dir swift_bin tc_usr helper xctest_helper dev_dir plat cpus targets_raw
+    local targets=() bundle tgt exe logs=() names=() i status=0 total=0 combined="" summary n
+    swift_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
+    swift_test_pids=()
     cleanup_swift_tests() {
       local p d kill_list=()
-      if [ "${#pids[@]}" -gt 0 ]; then
-        for p in "${pids[@]}"; do
+      if [ "${#swift_test_pids[@]}" -gt 0 ]; then
+        for p in "${swift_test_pids[@]}"; do
           kill_list+=("$p")
           while IFS= read -r d; do
             [ -n "$d" ] && kill_list+=("$d")
           done < <(descendants_of "$p")
         done
         kill -TERM "${kill_list[@]}" 2>/dev/null || true
-        for p in "${pids[@]}"; do
+        for p in "${swift_test_pids[@]}"; do
           wait "$p" 2>/dev/null || true
         done
-        pids=()
+        swift_test_pids=()
       fi
-      [ -n "$dir" ] && rm -rf "$dir" 2>/dev/null || true
+      if [ -n "${swift_test_dir:-}" ]; then
+        rm -rf "$swift_test_dir" 2>/dev/null || true
+        swift_test_dir=
+      fi
     }
     trap 'cleanup_swift_tests' EXIT
     trap 'cleanup_swift_tests; exit 130' INT
@@ -985,10 +989,10 @@ swift_tests() {
         bundle="$bin_dir/$tgt.xctest"
         exe="$bundle/Contents/MacOS/$tgt"
         names+=("$tgt")
-        logs+=("$dir/$i.log")
+        logs+=("$swift_test_dir/$i.log")
         (
           cd "$app" || exit 1
-          xc_json="$dir/$i.xc.json"
+          xc_json="$swift_test_dir/$i.xc.json"
           SWIFT_TESTING_ENABLED=0 "$xctest_helper" "$bundle" "$xc_json" || exit $?
           xc_count=$(node -e '
             const fs = require("node:fs");
@@ -1002,13 +1006,13 @@ swift_tests() {
             SWIFT_TESTING_ENABLED=0 xcrun xctest "$bundle" || exit $?
           fi
           "$helper" --test-bundle-path "$exe" "$exe" --testing-library swift-testing
-        ) >"$dir/$i.log" 2>&1 &
-        pids+=("$!")
+        ) >"$swift_test_dir/$i.log" 2>&1 &
+        swift_test_pids+=("$!")
         i=$((i + 1))
       done
 
       i=0
-      for pid in "${pids[@]}"; do
+      for pid in "${swift_test_pids[@]}"; do
         tgt=${names[$i]}
         if ! wait "$pid"; then
           echo "swift test failed ($tgt); what failed:" >&2
@@ -1027,14 +1031,14 @@ swift_tests() {
         fi
         i=$((i + 1))
       done
-      pids=()
+      swift_test_pids=()
       [ "$status" -eq 0 ] || exit "$status"
       printf 'swift test: %s\n' "$combined"
       if [ -n "$verdict_file" ]; then
         printf '%s\t%s\n' "$total" "swift test: $combined" >"$verdict_file"
       fi
     else
-      local log="$dir/serial.log"
+      local log="$swift_test_dir/serial.log"
       if [ -n "${CI:-}" ]; then
         (cd "$app" && swift test --skip-build) 2>&1 | tee "$log"
         status=${PIPESTATUS[0]}
