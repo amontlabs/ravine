@@ -1,5 +1,5 @@
 import Foundation
-import RavineClient
+@testable import RavineClient
 import Testing
 
 @testable import RavineAppCore
@@ -51,8 +51,22 @@ import Testing
             add("computer_checkpoint", ["checkpoint": cp, "parent": Wire.null(parent), "taken": taken])
         }
 
+        private static let zeros64 = String(repeating: "0", count: 64)
+        private static let computerStateKind = RecordLineKind.event(.computerState)
+
         mutating func work() {
-            add("computer_state", ["state": "running"])
+            let seq = UInt64(lines.count + 1)
+            let eventSeq = computer * 1000 + seq
+            let timeNs: Int64 = 1_764_000_000_000_000_000 + Int64(seq)
+            let timeString = Wire.rfc3339(timeNs)
+            let time = Date(timeIntervalSince1970: TimeInterval(timeNs) / 1_000_000_000)
+            let raw = "{\"computer\":\"c\(computer)\",\"computer_id\":\(computer),\"is\":\"fact\",\"kind\":\"computer_state\",\"prev\":\"\(Self.zeros64)\",\"seq\":\(seq),\"source\":{\"engine_event\":\(eventSeq),\"history\":\"\(ReceiptCutTests.h)\"},\"state\":\"running\",\"time\":\"\(timeString)\",\"v\":1}"
+            lines.append(RecordLine(
+                v: 1, seq: seq, prev: Self.zeros64, time: time, timeString: timeString, timeNs: timeNs,
+                computer: .computer(computer), source: .engineEvent(seq: eventSeq, history: ReceiptCutTests.h),
+                is: .fact, kind: Self.computerStateKind,
+                fields: ["computer_id": .int(Int64(computer)), "state": .string("running")],
+                raw: raw))
         }
 
         var log: RecordLog { RecordLog(lines: lines) }

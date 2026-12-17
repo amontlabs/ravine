@@ -339,12 +339,23 @@ final class FakeEngine: @unchecked Sendable {
     var currentState: FakeState { locked { state } }
     var history: String { locked { state.history } }
 
-    /// Whether the engine had `p`, whole, at its history and event number.
-    func hadState(_ p: RavineProjection) -> Bool {
-        locked { states["\(p.history):\(p.seq)"].map(Wire.projection) == p }
+    private var cachedProjectionByKey: [String: (state: FakeState, projection: RavineProjection)] = [:]
+
+    /// Decoded projection of `s`, cached by history:seq when `s` is unchanged. Called with `cond` held.
+    private func projection(for s: FakeState) -> RavineProjection {
+        let k = key(s)
+        if let hit = cachedProjectionByKey[k], hit.state == s { return hit.projection }
+        let p = Wire.projection(s)
+        cachedProjectionByKey[k] = (s, p)
+        return p
     }
 
-    var currentProjection: RavineProjection { Wire.projection(currentState) }
+    /// Whether the engine had `p`, whole, at its history and event number.
+    func hadState(_ p: RavineProjection) -> Bool {
+        locked { states["\(p.history):\(p.seq)"].map { projection(for: $0) } == p }
+    }
+
+    var currentProjection: RavineProjection { locked { projection(for: state) } }
 
     /// The store showed `p`.
     func noteShown(_ p: RavineProjection) {
@@ -552,7 +563,7 @@ final class FakeEngine: @unchecked Sendable {
         guard let view = states["\(client.cursorHistory):\(client.cursorSeq)"] else {
             throw .failed(.protocolViolation, message: "no view")
         }
-        return Wire.projection(view)
+        return projection(for: view)
     }
 
     func follow(_ client: FakeClient, timeoutMs: Int32) throws(RavineError) -> FollowResult {

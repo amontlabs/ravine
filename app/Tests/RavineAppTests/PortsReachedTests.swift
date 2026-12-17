@@ -218,7 +218,7 @@ import WebKit
 // MARK: - The store against the fake engine
 
 @MainActor
-@Suite(.serialized) struct PortsReachedStoreTests {
+@Suite struct PortsReachedStoreTests {
     func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
         h.engine.autoFinish = true
         await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))

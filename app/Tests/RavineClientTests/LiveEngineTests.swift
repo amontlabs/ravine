@@ -53,11 +53,11 @@ final class EngineUnderTest {
 
     /// Connects once the engine listens, for at most ten seconds.
     func connect() throws -> LiveRavineClient {
-        for _ in 0..<100 {
+        for _ in 0..<2000 {
             let opened = Result { () throws(RavineError) -> LiveRavineClient in try LiveRavineClient.open(dataDirectory: dataDirectory) }
             switch opened {
             case .success(let client): return client
-            case .failure(let error) where error.code == .engineUnreachable: Thread.sleep(forTimeInterval: 0.1)
+            case .failure(let error) where error.code == .engineUnreachable: Thread.sleep(forTimeInterval: 0.005)
             case .failure(let error): throw error
             }
         }
@@ -246,10 +246,12 @@ extension FFI {
             #expect(small.get()?.history == snapshot.history)
 
             // A follow that waits for ever does not hold up a snapshot, and a close wakes it.
+            let followStarted = DispatchSemaphore(value: 0)
             let woke = DispatchSemaphore(value: 0)
             let found = Found<RavineError>()
             Thread {
                 // As the app's follow loop: it waits for ever, again and again, until the close.
+                followStarted.signal()
                 do {
                     while true { _ = try client.follow(timeoutMs: -1) }
                 } catch let error as RavineError {
@@ -259,7 +261,8 @@ extension FFI {
                 }
                 woke.signal()
             }.start()
-            Thread.sleep(forTimeInterval: 0.3)
+            followStarted.wait()
+            Thread.sleep(forTimeInterval: 0.03)
             let during = try client.snapshot()
             #expect(during.history == snapshot.history)
             client.close()

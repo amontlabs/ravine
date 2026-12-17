@@ -25,6 +25,8 @@ final class Harness {
     /// Each projection shown that was not a state the engine had, or went back within a history.
     private(set) var violations: [String] = []
     private var last: RavineProjection?
+    private var nextWaiterId: UInt64 = 0
+    private var waiters: [UInt64: CheckedContinuation<Void, Never>] = [:]
 
     init(
         engine: FakeEngine = FakeEngine(),
@@ -51,8 +53,38 @@ final class Harness {
                 violations.append("went back from \(last.seq) to \(p.seq)")
             }
             last = p
+            self.notifyWaiters()
         }
-        store.connectionObserver = { [unowned self] s in shownStates.append(s) }
+        store.connectionObserver = { [unowned self] s in
+            shownStates.append(s)
+            self.notifyWaiters()
+        }
+    }
+
+    private func notifyWaiters() {
+        guard !waiters.isEmpty else { return }
+        let current = waiters
+        waiters.removeAll(keepingCapacity: true)
+        for (_, c) in current { c.resume() }
+    }
+
+    private func resumeWaiter(_ id: UInt64) {
+        if let c = waiters.removeValue(forKey: id) { c.resume() }
+    }
+
+    private func waitForChange(timeout: Duration) async {
+        nextWaiterId += 1
+        let id = nextWaiterId
+        var timer: Task<Void, Never>?
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            waiters[id] = continuation
+            timer = Task.detached { [weak self] in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                await self?.resumeWaiter(id)
+            }
+        }
+        timer?.cancel()
     }
 
     func start() async throws {
@@ -67,18 +99,24 @@ final class Harness {
     /// EventuallyConverges: the store is live and shows the engine's state, and History, built
     /// off the main actor, holds it.
     func converge(_ what: String, timeout: Duration = .seconds(5)) async throws {
-        try await eventually(what, timeout: timeout) { self.converged }
+        try await eventually(what, timeout: timeout, fallback: .milliseconds(20)) { self.converged }
         await store.historySettled()
     }
 
-    func eventually(_ what: String, timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {
+    func eventually(
+        _ what: String, timeout: Duration = .seconds(5), fallback: Duration = .milliseconds(2),
+        _ condition: () -> Bool
+    ) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
         while !condition() {
             if clock.now > deadline {
                 throw TimedOut(description: "\(what): store \(store.connectionState) at \(store.projection.map { "\($0.history):\($0.seq)" } ?? "none"), engine at \(engine.currentState.history):\(engine.currentState.seq)")
             }
-            try await Task.sleep(for: .microseconds(250))
+            let remaining = deadline - clock.now
+            let step = remaining < fallback ? max(remaining, .microseconds(100)) : fallback
+            await waitForChange(timeout: step)
+            try Task.checkCancellation()
         }
     }
 
@@ -167,7 +205,7 @@ final class Harness {
 }
 
 @MainActor
-@Suite(.serialized) struct StoreStateMachineTests {
+@Suite struct StoreStateMachineTests {
     /// Sets up one stopped computer through the store.
     func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
         h.engine.autoFinish = true
@@ -949,6 +987,7 @@ final class Harness {
         #expect(h.engine.locked { h.engine.connects } == connectsBefore, "a connection opened before the old handle closed")
         h.engine.releaseClose()
         await stopping.value
+        try await h.eventually("new connection opened") { h.engine.locked { h.engine.connects } == connectsBefore + 1 }
         try await h.converge("live on the new connection")
         #expect(h.engine.locked { h.engine.connects } == connectsBefore + 1)
         await h.stop()
@@ -2795,7 +2834,9 @@ final class Harness {
                 async let d = store.loadRecordHead(computer: c)
                 _ = await (a, b, d)
             }
-            try await Task.sleep(for: .milliseconds(3))
+            try? await h.eventually("a read held", timeout: .milliseconds(50)) {
+                h.engine.locked { h.engine.readsWaiting } >= 1
+            }
             if rng.next() % 2 == 0 { h.engine.rebuild() } else { h.engine.evictSessions() }
             try await h.converge("after the change under slow reads")
             h.engine.locked { h.engine.holdReads = false }
@@ -2892,7 +2933,7 @@ final class Harness {
         var faulted = false
         var released = 0
         for round in 0..<2_000 {
-            try await Task.sleep(for: .microseconds(250))
+            await Task.yield()
             checkReads(h, "gated asks, round \(round)")
             if !faulted && released >= faultAt {
                 faulted = true
@@ -2906,6 +2947,7 @@ final class Harness {
             let gated = h.engine.locked { h.engine.gatedReads }
             if gated.isEmpty {
                 if faulted && ended.count == count { break }
+                try await Task.sleep(for: .microseconds(250), tolerance: .zero)
                 continue
             }
             h.engine.releaseRead(gated[Int(rng.next() % UInt64(gated.count))].id)

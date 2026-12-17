@@ -119,7 +119,7 @@ struct ShellStateTests {
 // ---------------------------------------------------------------------------------------------
 
 @MainActor
-@Suite(.serialized) struct StoreActionViewTests {
+@Suite struct StoreActionViewTests {
     /// Sets up and starts one computer through the store.
     func runningComputer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
         h.engine.autoFinish = true
@@ -642,7 +642,7 @@ struct QuitPolicyTests {
 }
 
 @MainActor
-@Suite(.serialized)
+@Suite
 struct QuitStopCoordinatorTests {
     private func addAndStart(_ h: Harness, _ name: String) async throws -> UInt64 {
         h.engine.autoFinish = true

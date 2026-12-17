@@ -10,7 +10,7 @@ import Testing
 // there, and the counter-audit of `LinkHost.plain(of:)`.
 
 @MainActor
-@Suite(.serialized) struct Wave2AuditReproducerTests {
+@Suite struct Wave2AuditReproducerTests {
     /// Sets up one stopped computer through the store.
     func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
         h.engine.autoFinish = true
@@ -84,7 +84,7 @@ import Testing
         let now = try #require(h.store.projection?.history)
         #expect(now != shownIn)
 
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("wave2f-receipt-1.md").path
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("wave2f-receipt-\(UUID().uuidString).md").path
         let written = await h.store.exportReceipt(1, format: .markdown, destPath: path, history: shownIn)
         #expect(written == .failure(.otherHistory), "receipt 1 of the new history was written as the one shown: \(written)")
         let copied = await h.store.exportReceipt(1, format: .markdown, history: shownIn)

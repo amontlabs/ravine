@@ -8,7 +8,7 @@ import Testing
 /// History's filters are the store's: they stay while a computer is open, and they can name a
 /// computer dropped before the app started.
 @MainActor
-@Suite(.serialized) struct HistoryFilterTests {
+@Suite struct HistoryFilterTests {
     func setUp(_ h: Harness, _ name: String) async throws -> UInt64 {
         h.engine.autoFinish = true
         await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .open))

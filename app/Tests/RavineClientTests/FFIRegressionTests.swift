@@ -50,7 +50,9 @@ extension FFI {
                 }.start()
                 // The call returned from the library with a message to free, and waits there.
                 reached.wait()
+                let stopStarted = DispatchSemaphore(value: 0)
                 Thread {
+                    stopStarted.signal()
                     do {
                         try RavineLibrary.shutdown()
                         stopResult.set("ok")
@@ -59,7 +61,8 @@ extension FFI {
                     }
                     stopDone.signal()
                 }.start()
-                #expect(stopDone.wait(timeout: .now() + 0.3) == .timedOut, "the stop did not wait for the call")
+                stopStarted.wait()
+                #expect(stopDone.wait(timeout: .now() + 0.05) == .timedOut, "the stop did not wait for the call")
                 release.signal()
                 #expect(callDone.wait(timeout: .now() + 5) == .success)
                 #expect(stopDone.wait(timeout: .now() + 5) == .success)
@@ -260,11 +263,14 @@ extension FFI {
             // The stop is about to close the handle in the library, and waits there.
             reached.wait()
             #expect(handle.isClosed)
+            let closeStarted = DispatchSemaphore(value: 0)
             Thread {
+                closeStarted.signal()
                 handle.close()
                 closeDone.signal()
             }.start()
-            #expect(closeDone.wait(timeout: .now() + 0.3) == .timedOut, "close returned before the library closed the handle")
+            closeStarted.wait()
+            #expect(closeDone.wait(timeout: .now() + 0.05) == .timedOut, "close returned before the library closed the handle")
             release.signal()
             #expect(closeDone.wait(timeout: .now() + 5) == .success)
             #expect(stopDone.wait(timeout: .now() + 5) == .success)
@@ -297,11 +303,14 @@ extension FFI {
                 closeDone.signal()
             }.start()
             reached.wait()
+            let stopStarted = DispatchSemaphore(value: 0)
             Thread {
+                stopStarted.signal()
                 try? RavineLibrary.shutdown()
                 stopDone.signal()
             }.start()
-            #expect(stopDone.wait(timeout: .now() + 0.3) == .timedOut, "the stop did not wait for the close")
+            stopStarted.wait()
+            #expect(stopDone.wait(timeout: .now() + 0.05) == .timedOut, "the stop did not wait for the close")
             release.signal()
             #expect(closeDone.wait(timeout: .now() + 5) == .success)
             #expect(stopDone.wait(timeout: .now() + 5) == .success)

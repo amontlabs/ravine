@@ -165,12 +165,17 @@ enum Wire {
     }
 
     static func rfc3339(_ ns: Int64) -> String {
-        let seconds = ns / 1_000_000_000
-        let frac = ns % 1_000_000_000
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone(identifier: "UTC")
-        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        return f.string(from: Date(timeIntervalSince1970: TimeInterval(seconds))) + String(format: ".%09lldZ", frac)
+        var seconds = time_t(ns / 1_000_000_000)
+        var frac = ns % 1_000_000_000
+        if frac < 0 {
+            seconds -= 1
+            frac += 1_000_000_000
+        }
+        var tm = tm()
+        gmtime_r(&seconds, &tm)
+        return String(
+            format: "%04d-%02d-%02dT%02d:%02d:%02d.%09lldZ",
+            tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+            tm.tm_hour, tm.tm_min, tm.tm_sec, frac)
     }
 }

@@ -8,7 +8,7 @@ import Testing
 // event or a new line never holds the app's windows while it is built.
 
 @MainActor
-@Suite(.serialized) struct HistoryBuildTests {
+@Suite struct HistoryBuildTests {
     nonisolated static let perComputer = 10_000
     private nonisolated static let zeros64 = String(repeating: "0", count: 64)
     private nonisolated static let baseTimeNs: Int64 = {
