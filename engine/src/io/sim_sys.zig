@@ -94,6 +94,13 @@ pub const Effect = enum {
     crash_out_of_order,
 };
 
+/// Metadata recorded for a single counted `SimSys` call during clean snapshot builds.
+pub const CallMeta = struct {
+    op: Op,
+    pending_len: u32,
+    zero_write: bool,
+};
+
 pub const Fault = struct {
     /// The call it strikes, counted from 1: among every counted call, or among the calls of
     /// `op` alone.
@@ -132,51 +139,310 @@ const root_node: u32 = 0;
 
 const Kind = enum { file, directory };
 
+/// Fast non-cryptographic 128-bit hasher for canonical simulation state deduplication.
+pub const StateHasher = struct {
+    h1: std.hash.Wyhash = .init(0),
+    h2: std.hash.Wyhash = .init(0x9e3779b97f4a7c15),
+
+    /// Feeds `bytes` into both hash lanes.
+    pub fn update(self: *StateHasher, bytes: []const u8) void {
+        self.h1.update(bytes);
+        self.h2.update(bytes);
+    }
+
+    /// Feeds the raw bytes of `val` into both hash lanes.
+    pub fn int(self: *StateHasher, val: anytype) void {
+        self.update(std.mem.asBytes(&val));
+    }
+
+    /// Returns the 16-byte digest and stores nothing on the heap.
+    pub fn final(self: *StateHasher) [16]u8 {
+        var out: [16]u8 = undefined;
+        const a = self.h1.final();
+        const b = self.h2.final();
+        @memcpy(out[0..8], std.mem.asBytes(&a));
+        @memcpy(out[8..16], std.mem.asBytes(&b));
+        return out;
+    }
+};
+
+const DirItem = struct {
+    node: u32,
+    len: u16,
+    heap: ?[]u8 = null,
+    buf: [inline_cap]u8 = undefined,
+
+    const inline_cap = 42;
+
+    fn init(gpa: Allocator, name: []const u8, node: u32) error{OutOfMemory}!DirItem {
+        if (name.len > std.math.maxInt(u16)) return error.OutOfMemory;
+        var out: DirItem = .{
+            .node = node,
+            .len = @intCast(name.len),
+        };
+        if (name.len <= inline_cap) {
+            @memcpy(out.buf[0..name.len], name);
+        } else {
+            out.heap = try gpa.dupe(u8, name);
+        }
+        return out;
+    }
+
+    fn slice(self: *const DirItem) []const u8 {
+        if (self.heap) |h| return h;
+        return self.buf[0..self.len];
+    }
+
+    fn deinit(self: *DirItem, gpa: Allocator) void {
+        if (self.heap) |h| gpa.free(h);
+    }
+};
+
+/// Sorted directory entries keeping short filenames inline so node clones copy one array.
+const DirEntries = struct {
+    items: std.ArrayList(DirItem) = .empty,
+    has_heap: bool = false,
+
+    const empty: DirEntries = .{};
+
+    fn count(self: *const DirEntries) usize {
+        return self.items.items.len;
+    }
+
+    fn find(self: *const DirEntries, name: []const u8) struct { index: usize, found: bool } {
+        var lo: usize = 0;
+        var hi: usize = self.items.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, self.items.items[mid].slice(), name)) {
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+                .eq => return .{ .index = mid, .found = true },
+            }
+        }
+        return .{ .index = lo, .found = false };
+    }
+
+    fn get(self: *const DirEntries, name: []const u8) ?u32 {
+        const pos = self.find(name);
+        return if (pos.found) self.items.items[pos.index].node else null;
+    }
+
+    fn set(self: *DirEntries, gpa: Allocator, name: []const u8, node: u32) void {
+        const pos = self.find(name);
+        if (pos.found) {
+            self.items.items[pos.index].node = node;
+            return;
+        }
+        const item = DirItem.init(gpa, name, node) catch oom();
+        if (item.heap != null) self.has_heap = true;
+        self.items.insert(gpa, pos.index, item) catch oom();
+    }
+
+    fn remove(self: *DirEntries, gpa: Allocator, name: []const u8) void {
+        const pos = self.find(name);
+        if (!pos.found) return;
+        var removed = self.items.orderedRemove(pos.index);
+        removed.deinit(gpa);
+    }
+
+    fn clone(self: *const DirEntries, gpa: Allocator) error{OutOfMemory}!DirEntries {
+        var out: DirEntries = .{ .has_heap = self.has_heap };
+        errdefer out.deinit(gpa);
+        try out.items.appendSlice(gpa, self.items.items);
+        if (self.has_heap) {
+            for (out.items.items) |*item| item.heap = null;
+            for (self.items.items, 0..) |*src_item, i| {
+                if (src_item.heap) |h| {
+                    out.items.items[i].heap = try gpa.dupe(u8, h);
+                }
+            }
+        }
+        return out;
+    }
+
+    fn deinit(self: *DirEntries, gpa: Allocator) void {
+        if (self.has_heap) {
+            for (self.items.items) |*item| item.deinit(gpa);
+        }
+        self.items.deinit(gpa);
+    }
+
+    fn eql(self: *const DirEntries, other: *const DirEntries) bool {
+        if (self.items.items.len != other.items.items.len) return false;
+        for (self.items.items, other.items.items) |*a, *b| {
+            if (a.node != b.node or !std.mem.eql(u8, a.slice(), b.slice())) return false;
+        }
+        return true;
+    }
+
+    fn copyFrom(self: *DirEntries, gpa: Allocator, src: *const DirEntries) void {
+        if (self.eql(src)) return;
+        if (self.has_heap) {
+            for (self.items.items) |*item| item.deinit(gpa);
+        }
+        self.items.clearRetainingCapacity();
+        self.has_heap = src.has_heap;
+        self.items.appendSlice(gpa, src.items.items) catch oom();
+        if (src.has_heap) {
+            for (self.items.items) |*item| item.heap = null;
+            for (src.items.items, 0..) |*src_item, i| {
+                if (src_item.heap) |h| {
+                    self.items.items[i].heap = gpa.dupe(u8, h) catch oom();
+                }
+            }
+        }
+    }
+};
+
 const Node = struct {
     kind: Kind,
     /// What a read sees.
     data: std.ArrayList(u8) = .empty,
     /// What a crash leaves.
     disk: std.ArrayList(u8) = .empty,
-    /// A directory's entries as reads see them, and as a crash leaves them. Each map owns its
-    /// keys.
-    entries: std.StringArrayHashMapUnmanaged(u32) = .empty,
-    disk_entries: std.StringArrayHashMapUnmanaged(u32) = .empty,
+    /// A directory's entries as reads see them, and as a crash leaves them, kept sorted by
+    /// name so directory clones and canonical hashes avoid per-key allocations.
+    entries: DirEntries = .empty,
+    disk_entries: DirEntries = .empty,
     mode: u32,
     uid: sys.Uid,
     mtime_ns: i128,
     locked_by: ?Fd = null,
 
+    fn clone(n: *const Node, gpa: Allocator) error{OutOfMemory}!Node {
+        var out: Node = .{
+            .kind = n.kind,
+            .mode = n.mode,
+            .uid = n.uid,
+            .mtime_ns = n.mtime_ns,
+            .locked_by = n.locked_by,
+        };
+        errdefer out.deinit(gpa);
+        try out.data.appendSlice(gpa, n.data.items);
+        try out.disk.appendSlice(gpa, n.disk.items);
+        out.entries = try n.entries.clone(gpa);
+        out.disk_entries = try n.disk_entries.clone(gpa);
+        return out;
+    }
+
     fn deinit(n: *Node, gpa: Allocator) void {
         n.data.deinit(gpa);
         n.disk.deinit(gpa);
-        freeEntries(gpa, &n.entries);
-        freeEntries(gpa, &n.disk_entries);
+        n.entries.deinit(gpa);
+        n.disk_entries.deinit(gpa);
     }
 };
 
-fn freeEntries(gpa: Allocator, map: *std.StringArrayHashMapUnmanaged(u32)) void {
-    for (map.keys()) |k| gpa.free(k);
-    map.deinit(gpa);
-}
+/// One entry of one directory set to a node, or removed (borrowed call argument).
+const EntrySpec = struct { dir: u32, name: []const u8, node: ?u32 };
 
-/// One entry of one directory set to a node, or removed.
-const EntryChange = struct { dir: u32, name: []const u8, node: ?u32 };
+/// Owned entry change stored inside `Pending`, keeping short names inline without heap churn.
+const EntryChange = struct {
+    dir: u32,
+    node: ?u32,
+    name_len: u16,
+    name_heap: ?[]u8 = null,
+    name_buf: [inline_cap]u8 = undefined,
+
+    const inline_cap = 48;
+
+    fn init(gpa: Allocator, dir: u32, name: []const u8, node: ?u32) error{OutOfMemory}!EntryChange {
+        var out: EntryChange = .{
+            .dir = dir,
+            .node = node,
+            .name_len = @intCast(name.len),
+        };
+        if (name.len <= inline_cap) {
+            @memcpy(out.name_buf[0..name.len], name);
+        } else {
+            out.name_heap = try gpa.dupe(u8, name);
+        }
+        return out;
+    }
+
+    fn slice(self: *const EntryChange) []const u8 {
+        if (self.name_heap) |h| return h;
+        return self.name_buf[0..self.name_len];
+    }
+
+    fn clone(self: *const EntryChange, gpa: Allocator) error{OutOfMemory}!EntryChange {
+        return init(gpa, self.dir, self.slice(), self.node);
+    }
+
+    fn deinit(self: *EntryChange, gpa: Allocator) void {
+        if (self.name_heap) |h| gpa.free(h);
+    }
+};
+
+/// Owned write change stored inside `Pending`, keeping small writes inline without heap churn.
+const WriteChange = struct {
+    node: u32,
+    offset: u64,
+    len: usize,
+    heap: ?[]u8 = null,
+    buf: [inline_cap]u8 = undefined,
+
+    const inline_cap = 256;
+
+    fn init(gpa: Allocator, node: u32, offset: u64, bytes: []const u8) error{OutOfMemory}!WriteChange {
+        var out: WriteChange = .{
+            .node = node,
+            .offset = offset,
+            .len = bytes.len,
+        };
+        if (bytes.len <= inline_cap) {
+            @memcpy(out.buf[0..bytes.len], bytes);
+        } else {
+            out.heap = try gpa.dupe(u8, bytes);
+        }
+        return out;
+    }
+
+    fn slice(self: *const WriteChange) []const u8 {
+        if (self.heap) |h| return h;
+        return self.buf[0..self.len];
+    }
+
+    fn clone(self: *const WriteChange, gpa: Allocator) error{OutOfMemory}!WriteChange {
+        return init(gpa, self.node, self.offset, self.slice());
+    }
+
+    fn deinit(self: *WriteChange, gpa: Allocator) void {
+        if (self.heap) |h| gpa.free(h);
+    }
+};
 
 /// A change made but not flushed, in the order it was made.
 const Pending = union(enum) {
-    write: struct { node: u32, offset: u64, bytes: []u8 },
+    write: WriteChange,
     truncate: struct { node: u32, len: u64 },
     /// The entries a call changed in one step: one, or the two of a rename.
     entries: struct { first: ?EntryChange, second: ?EntryChange },
 
+    fn clone(p: *const Pending, gpa: Allocator) error{OutOfMemory}!Pending {
+        return switch (p.*) {
+            .write => |*w| .{ .write = try w.clone(gpa) },
+            .truncate => |t| .{ .truncate = t },
+            .entries => |*e| blk: {
+                const first: ?EntryChange = if (e.first) |*c| try c.clone(gpa) else null;
+                errdefer if (first) |c| {
+                    var tmp = c;
+                    tmp.deinit(gpa);
+                };
+                const second: ?EntryChange = if (e.second) |*c| try c.clone(gpa) else null;
+                break :blk .{ .entries = .{ .first = first, .second = second } };
+            },
+        };
+    }
+
     fn deinit(p: *Pending, gpa: Allocator) void {
         switch (p.*) {
-            .write => |w| gpa.free(w.bytes),
+            .write => |*w| w.deinit(gpa),
             .truncate => {},
-            .entries => |e| {
-                if (e.first) |c| gpa.free(c.name);
-                if (e.second) |c| gpa.free(c.name);
+            .entries => |*e| {
+                if (e.first) |*c| c.deinit(gpa);
+                if (e.second) |*c| c.deinit(gpa);
             },
         }
     }
@@ -219,6 +485,10 @@ pub const SimSys = struct {
     /// strikes it: what a process tried to write, whether it then reached the cache whole, cut
     /// short or not at all. Not counted.
     write_hook: ?WriteHook = null,
+    /// Optional trace list capturing `CallMeta` for every non-crashed `enter` call.
+    trace_ops: ?*std.ArrayList(CallMeta) = null,
+    /// Optional snapshot destination filled once right before a `.crash` fault halts.
+    crash_fork: ?*SimSys = null,
 
     pub const WriteHook = struct {
         ctx: *anyopaque,
@@ -247,6 +517,273 @@ pub const SimSys = struct {
         for (self.pending.items) |*p| p.deinit(self.gpa);
         self.pending.deinit(self.gpa);
         self.fds.deinit(self.gpa);
+    }
+
+    /// Returns an independent deep copy of this machine using `gpa`, with `write_hook` cleared.
+    pub fn clone(self: *const SimSys, gpa: Allocator) error{OutOfMemory}!SimSys {
+        var out: SimSys = .{
+            .gpa = gpa,
+            .next_fd = self.next_fd,
+            .calls = self.calls,
+            .op_calls = self.op_calls,
+            .fault = self.fault,
+            .struck = self.struck,
+            .torn_cut = self.torn_cut,
+            .crashed = self.crashed,
+            .bad_closes = self.bad_closes,
+            .wall_ns = self.wall_ns,
+            .awake_ns = self.awake_ns,
+            .uid = self.uid,
+            .prng = self.prng,
+            .cwd = self.cwd,
+            .write_hook = null,
+            .trace_ops = null,
+        };
+        errdefer out.deinit();
+        try out.nodes.ensureTotalCapacity(gpa, self.nodes.items.len);
+        for (self.nodes.items) |*n| {
+            out.nodes.appendAssumeCapacity(try n.clone(gpa));
+        }
+        try out.pending.ensureTotalCapacity(gpa, self.pending.items.len);
+        for (self.pending.items) |*p| {
+            out.pending.appendAssumeCapacity(try p.clone(gpa));
+        }
+        out.fds = try self.fds.clone(gpa);
+        return out;
+    }
+
+    /// Optional filter invoked by `hashCanonicalWith` for regular files when `pending` is empty.
+    /// Returns `true` when it wrote the file's canonical digest into `h`.
+    pub const FileContentHasher = *const fn (name: []const u8, data: []const u8, disk: []const u8, h: *StateHasher) bool;
+
+    fn visitNodeCanonical(
+        self: *const SimSys,
+        raw_id: u32,
+        node_name: []const u8,
+        canon_map: []u32,
+        canon_next: *u32,
+        ignore_new_files: bool,
+        hash_mtime: bool,
+        file_hasher: ?FileContentHasher,
+        h: *StateHasher,
+    ) void {
+        if (canon_map[raw_id] != std.math.maxInt(u32)) return;
+        const cid = canon_next.*;
+        canon_next.* += 1;
+        canon_map[raw_id] = cid;
+
+        const n = &self.nodes.items[raw_id];
+        h.int(@as(u8, @backingInt(n.kind)));
+        h.int(n.mode);
+        h.int(n.uid);
+        if (hash_mtime) h.int(n.mtime_ns);
+        h.int(@as(u8, @intFromBool(n.locked_by != null)));
+        if (n.kind == .file and file_hasher != null and file_hasher.?(node_name, n.data.items, n.disk.items, h)) {
+            // Canonical digest already fed to `h`.
+        } else {
+            h.int(n.data.items.len);
+            h.update(n.data.items);
+            h.int(n.disk.items.len);
+            h.update(n.disk.items);
+        }
+
+        if (n.kind == .directory) {
+            inline for (.{ &n.entries, &n.disk_entries }) |map| {
+                const entries = map.items.items;
+                if (entries.len > 0) {
+                    var kept: usize = entries.len;
+                    var has_new = false;
+                    if (ignore_new_files) {
+                        kept = 0;
+                        for (entries) |*item| {
+                            if (sys.isNewFileName(item.slice())) {
+                                has_new = true;
+                            } else {
+                                kept += 1;
+                            }
+                        }
+                    }
+                    h.int(kept);
+                    h.int(@as(u8, @intFromBool(has_new)));
+                    for (entries) |*item| {
+                        const k = item.slice();
+                        if (ignore_new_files and sys.isNewFileName(k)) continue;
+                        const child = item.node;
+                        h.int(k.len);
+                        h.update(k);
+                        self.visitNodeCanonical(child, k, canon_map, canon_next, ignore_new_files, hash_mtime, file_hasher, h);
+                        h.int(canon_map[child]);
+                    }
+                } else {
+                    h.int(@as(usize, 0));
+                    h.int(@as(u8, 0));
+                }
+            }
+        }
+    }
+
+    /// Hashes the canonical reachable and pending state of this machine into `h`, returning the
+    /// raw-to-canonical node table owned by `gpa` for `hashFd`. When `ignore_new_files` is set and
+    /// `pending` is empty, transient `.new-<hex>` atomic-write filenames removed on restart are
+    /// folded to a single presence bit.
+    pub fn hashCanonical(
+        self: *const SimSys,
+        gpa: Allocator,
+        ignore_new_files: bool,
+        h: *StateHasher,
+    ) error{OutOfMemory}![]u32 {
+        return self.hashCanonicalWith(gpa, ignore_new_files, true, null, h);
+    }
+
+    /// Same as `hashCanonical`, optionally skipping `mtime_ns` and delegating file hashing when
+    /// `pending` is empty.
+    pub fn hashCanonicalWith(
+        self: *const SimSys,
+        gpa: Allocator,
+        ignore_new_files: bool,
+        hash_mtime: bool,
+        file_hasher: ?FileContentHasher,
+        h: *StateHasher,
+    ) error{OutOfMemory}![]u32 {
+        const filter_new = ignore_new_files and self.pending.items.len == 0;
+        const active_file_hasher = if (self.pending.items.len == 0) file_hasher else null;
+        h.int(@as(u8, @intFromBool(self.crashed)));
+        h.int(self.bad_closes);
+        h.int(self.wall_ns);
+        h.int(self.awake_ns);
+        h.int(self.uid);
+
+        const canon_map = try gpa.alloc(u32, self.nodes.items.len);
+        errdefer gpa.free(canon_map);
+        @memset(canon_map, std.math.maxInt(u32));
+        var canon_next: u32 = 0;
+
+        self.visitNodeCanonical(root_node, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+
+        h.int(self.pending.items.len);
+        for (self.pending.items) |*p| {
+            h.int(@as(u8, @backingInt(std.meta.activeTag(p.*))));
+            switch (p.*) {
+                .write => |*w| {
+                    self.visitNodeCanonical(w.node, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+                    h.int(canon_map[w.node]);
+                    h.int(w.offset);
+                    const s = w.slice();
+                    h.int(s.len);
+                    h.update(s);
+                },
+                .truncate => |t| {
+                    self.visitNodeCanonical(t.node, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+                    h.int(canon_map[t.node]);
+                    h.int(t.len);
+                },
+                .entries => |*e| {
+                    inline for (.{ e.first, e.second }) |maybe| {
+                        h.int(@as(u8, @intFromBool(maybe != null)));
+                        if (maybe) |*c| {
+                            self.visitNodeCanonical(c.dir, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+                            h.int(canon_map[c.dir]);
+                            h.int(@as(u8, @intFromBool(c.node != null)));
+                            if (c.node) |cn| {
+                                self.visitNodeCanonical(cn, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+                                h.int(canon_map[cn]);
+                            }
+                            const nm = c.slice();
+                            h.int(nm.len);
+                            h.update(nm);
+                        }
+                    }
+                },
+            }
+        }
+
+        h.int(self.fds.count());
+        h.int(self.openFds());
+        var xor_mix: u64 = 0;
+        var add_mix: u64 = 0;
+        for (self.fds.values()) |f| {
+            var fh: std.hash.Wyhash = .init(0);
+            if (canon_map[f.node] != std.math.maxInt(u32)) {
+                fh.update(&.{1});
+                fh.update(std.mem.asBytes(&canon_map[f.node]));
+            } else {
+                const un = &self.nodes.items[f.node];
+                fh.update(&.{0});
+                fh.update(std.mem.asBytes(&un.mode));
+                fh.update(std.mem.asBytes(&un.data.items.len));
+                fh.update(un.data.items);
+                fh.update(std.mem.asBytes(&un.disk.items.len));
+                fh.update(un.disk.items);
+            }
+            const flags: [4]u8 = .{
+                @intFromBool(f.read),
+                @intFromBool(f.write),
+                @intFromBool(f.append),
+                @intFromBool(f.dead),
+            };
+            fh.update(&flags);
+            fh.update(std.mem.asBytes(&f.offset));
+            const hv = fh.final();
+            xor_mix ^= hv;
+            add_mix +%= hv *% 0x9e3779b97f4a7c15;
+        }
+        h.int(xor_mix);
+        h.int(add_mix);
+        return canon_map;
+    }
+
+    /// Hashes the canonical descriptor properties of `fd` using `canon_map` from `hashCanonical`.
+    pub fn hashFd(self: *const SimSys, fd: Fd, canon_map: []const u32, h: *StateHasher) void {
+        if (fd < 0) {
+            h.int(@as(u8, 0));
+            return;
+        }
+        const f = self.fds.get(fd) orelse {
+            h.int(@as(u8, 1));
+            return;
+        };
+        h.int(@as(u8, 2));
+        if (canon_map[f.node] != std.math.maxInt(u32)) {
+            h.int(@as(u8, 1));
+            h.int(canon_map[f.node]);
+        } else {
+            h.int(@as(u8, 0));
+            const un = &self.nodes.items[f.node];
+            h.int(un.data.items.len);
+            h.update(un.data.items);
+            h.int(un.disk.items.len);
+            h.update(un.disk.items);
+        }
+        h.int(@as(u8, @intFromBool(f.read)));
+        h.int(@as(u8, @intFromBool(f.write)));
+        h.int(@as(u8, @intFromBool(f.append)));
+        h.int(@as(u8, @intFromBool(f.dead)));
+        h.int(f.offset);
+    }
+
+    /// Hashes the readable contents, names, and access permissions of the directory at `path`,
+    /// or returns null when `path` is missing, is not a directory, or holds a subdirectory.
+    pub fn dirContentHash(self: *const SimSys, path: []const u8) ?[16]u8 {
+        const dir_id = self.resolve(path) orelse return null;
+        const dir = &self.nodes.items[dir_id];
+        if (dir.kind != .directory) return null;
+        var h: StateHasher = .{};
+        h.int(dir.mode);
+        h.int(dir.uid);
+        h.int(self.uid);
+        h.int(dir.entries.items.items.len);
+        for (dir.entries.items.items) |*item| {
+            const name = item.slice();
+            const child = &self.nodes.items[item.node];
+            if (child.kind != .file) return null;
+            h.int(name.len);
+            h.update(name);
+            h.int(child.mode);
+            h.int(child.uid);
+            h.int(child.data.items.len);
+            h.update(child.data.items);
+        }
+        return h.final();
     }
 
     /// The machine, as the engine's code takes it.
@@ -278,7 +815,7 @@ pub const SimSys = struct {
         const r = self.prng.random();
         const kept = r.uintAtMost(usize, self.pending.items.len);
         const bytes: u64 = if (kept < self.pending.items.len) switch (self.pending.items[kept]) {
-            .write => |w| r.uintLessThan(u64, w.bytes.len + 1),
+            .write => |*w| r.uintLessThan(u64, w.len + 1),
             .truncate, .entries => 0,
         } else 0;
         self.crashKeeping(kept, bytes);
@@ -299,10 +836,10 @@ pub const SimSys = struct {
     pub fn crashOutOfOrder(self: *SimSys, r: std.Random) void {
         for (self.pending.items) |*p| {
             const keep: Keep = switch (p.*) {
-                .write => |w| switch (r.uintLessThan(u8, 4)) {
+                .write => |*w| switch (r.uintLessThan(u8, 4)) {
                     0 => .lost,
                     1 => .whole,
-                    2 => .{ .cut = r.uintLessThan(u64, w.bytes.len + 1) },
+                    2 => .{ .cut = r.uintLessThan(u64, w.len + 1) },
                     else => .zeros,
                 },
                 .truncate, .entries => if (r.boolean()) .whole else .lost,
@@ -329,7 +866,7 @@ pub const SimSys = struct {
         for (self.nodes.items) |*n| {
             n.data.clearRetainingCapacity();
             n.data.appendSlice(self.gpa, n.disk.items) catch oom();
-            copyEntries(self.gpa, &n.entries, &n.disk_entries);
+            n.entries.copyFrom(self.gpa, &n.disk_entries);
             n.locked_by = null;
         }
         for (self.fds.values()) |*f| f.dead = true;
@@ -443,7 +980,9 @@ pub const SimSys = struct {
         while (stack.pop()) |dir| {
             defer gpa.free(dir.path);
             const node = &self.nodes.items[dir.node];
-            for (node.entries.keys(), node.entries.values()) |name, child| {
+            for (node.entries.items.items) |*item| {
+                const name = item.slice();
+                const child = item.node;
                 const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir.path, name });
                 switch (self.nodes.items[child].kind) {
                     .directory => stack.append(gpa, .{ .node = child, .path = path }) catch |err| {
@@ -477,7 +1016,7 @@ pub const SimSys = struct {
             .directory => {},
         };
         for (self.pending.items) |*p| switch (p.*) {
-            .write => |w| visit(ctx, w.bytes),
+            .write => |*w| visit(ctx, w.slice()),
             .truncate, .entries => {},
         };
     }
@@ -537,9 +1076,20 @@ pub const SimSys = struct {
 
     /// Counts a call and applies the fault that strikes it.
     fn enter(self: *SimSys, op: Op) Plan {
+        return self.enterWrite(op, false);
+    }
+
+    fn enterWrite(self: *SimSys, op: Op, zero_write: bool) Plan {
         if (self.crashed) return .refuse;
         self.calls += 1;
         self.op_calls.getPtr(op).* += 1;
+        if (self.trace_ops) |list| {
+            list.append(self.gpa, .{
+                .op = op,
+                .pending_len = @intCast(self.pending.items.len),
+                .zero_write = zero_write,
+            }) catch oom();
+        }
         const f = self.fault orelse return .go;
         const n = if (f.op) |only| (if (only == op) self.op_calls.get(op) else return .go) else self.calls;
         if (n != f.at) return .go;
@@ -557,6 +1107,10 @@ pub const SimSys = struct {
                 else => .refuse,
             },
             .crash => {
+                if (self.crash_fork) |dst| {
+                    dst.* = self.clone(self.gpa) catch oom();
+                    self.crash_fork = null;
+                }
                 self.crash();
                 return .refuse;
             },
@@ -593,27 +1147,20 @@ pub const SimSys = struct {
         return n;
     }
 
-    fn setEntry(self: *SimSys, map: *std.StringArrayHashMapUnmanaged(u32), name: []const u8, node: u32) void {
-        const gop = map.getOrPut(self.gpa, name) catch oom();
-        if (!gop.found_existing) gop.key_ptr.* = self.gpa.dupe(u8, name) catch oom();
-        gop.value_ptr.* = node;
+    fn setEntry(self: *SimSys, map: *DirEntries, name: []const u8, node: u32) void {
+        map.set(self.gpa, name, node);
     }
 
     /// Changes an entry as reads see it, and keeps the change for the disk.
-    fn changeEntries(self: *SimSys, first: EntryChange, second: ?EntryChange) void {
-        for ([_]?EntryChange{ first, second }) |maybe| {
+    fn changeEntries(self: *SimSys, first: EntrySpec, second: ?EntrySpec) void {
+        for ([_]?EntrySpec{ first, second }) |maybe| {
             const ch = maybe orelse continue;
             const map = &self.nodes.items[ch.dir].entries;
             if (ch.node) |n| self.setEntry(map, ch.name, n) else removeEntry(self.gpa, map, ch.name);
         }
-        const own = struct {
-            fn of(gpa: Allocator, ch: EntryChange) EntryChange {
-                return .{ .dir = ch.dir, .name = gpa.dupe(u8, ch.name) catch oom(), .node = ch.node };
-            }
-        }.of;
         self.pending.append(self.gpa, .{ .entries = .{
-            .first = own(self.gpa, first),
-            .second = if (second) |s| own(self.gpa, s) else null,
+            .first = EntryChange.init(self.gpa, first.dir, first.name, first.node) catch oom(),
+            .second = if (second) |s| EntryChange.init(self.gpa, s.dir, s.name, s.node) catch oom() else null,
         } }) catch oom();
     }
 
@@ -624,25 +1171,28 @@ pub const SimSys = struct {
             .whole, .cut, .zeros => {},
         }
         switch (p.*) {
-            .write => |w| {
+            .write => |*w| {
                 const disk = &self.nodes.items[w.node].disk;
+                const bytes = w.slice();
                 switch (keep) {
                     .lost => {},
-                    .whole => writeAt(self.gpa, disk, w.offset, w.bytes),
-                    .cut => |c| writeAt(self.gpa, disk, w.offset, w.bytes[0..@intCast(@min(c, w.bytes.len))]),
-                    .zeros => if (disk.items.len < w.offset + w.bytes.len) resize(self.gpa, disk, w.offset + w.bytes.len),
+                    .whole => writeAt(self.gpa, disk, w.offset, bytes),
+                    .cut => |c| writeAt(self.gpa, disk, w.offset, bytes[0..@intCast(@min(c, bytes.len))]),
+                    .zeros => if (disk.items.len < w.offset + bytes.len) resize(self.gpa, disk, w.offset + bytes.len),
                 }
             },
             .truncate => |t| resize(self.gpa, &self.nodes.items[t.node].disk, t.len),
-            .entries => |e| for ([_]?EntryChange{ e.first, e.second }) |maybe| {
-                if (maybe) |ch| self.entryToDisk(ch);
+            .entries => |*e| {
+                if (e.first) |*ch| self.entryToDisk(ch);
+                if (e.second) |*ch| self.entryToDisk(ch);
             },
         }
     }
 
-    fn entryToDisk(self: *SimSys, ch: EntryChange) void {
+    fn entryToDisk(self: *SimSys, ch: *const EntryChange) void {
         const map = &self.nodes.items[ch.dir].disk_entries;
-        if (ch.node) |n| self.setEntry(map, ch.name, n) else removeEntry(self.gpa, map, ch.name);
+        const name = ch.slice();
+        if (ch.node) |n| self.setEntry(map, name, n) else removeEntry(self.gpa, map, name);
     }
 
     /// Takes the changes to the bytes and length of `node` not flushed out of the list, in the
@@ -675,12 +1225,12 @@ pub const SimSys = struct {
                 .write, .truncate => {},
                 .entries => |*e| {
                     inline for (.{ "first", "second" }) |side| {
-                        if (@field(e, side)) |ch| if (ch.dir == dir and (only == null or std.mem.eql(u8, ch.name, only.?))) {
+                        if (@field(e, side)) |*ch| if (ch.dir == dir and (only == null or std.mem.eql(u8, ch.slice(), only.?))) {
                             switch (keep) {
                                 .lost => {},
                                 .whole, .cut, .zeros => self.entryToDisk(ch),
                             }
-                            self.gpa.free(ch.name);
+                            ch.deinit(self.gpa);
                             @field(e, side) = null;
                         };
                     }
@@ -694,19 +1244,8 @@ pub const SimSys = struct {
         }
     }
 
-    /// `path` as an absolute path: itself, or under the working directory. Null when too long.
-    fn absolute(self: *const SimSys, buf: *[sys.path_max]u8, path: []const u8) ?[]const u8 {
-        if (path.len > 0 and path[0] == '/') return path;
-        return std.fmt.bufPrint(buf, "{s}/{s}", .{ self.cwd, path }) catch |err| switch (err) {
-            error.NoSpaceLeft => null,
-        };
-    }
-
-    /// The node at `path` as reads see it, or null.
-    fn resolve(self: *const SimSys, path: []const u8) ?u32 {
-        std.debug.assert(path.len > 0);
-        var abs_buf: [sys.path_max]u8 = undefined;
-        const abs = self.absolute(&abs_buf, path) orelse return null;
+    /// The node at `abs` (an absolute path) as reads see it, or null.
+    fn resolveAbs(self: *const SimSys, abs: []const u8) ?u32 {
         var stack: [64]u32 = undefined;
         var depth: usize = 1;
         stack[0] = root_node;
@@ -727,15 +1266,36 @@ pub const SimSys = struct {
         return stack[depth - 1];
     }
 
+    /// Keeps relative-path formatting (and its 4 KiB buffer) out of the hot absolute-path frame.
+    noinline fn resolveRelative(self: *const SimSys, path: []const u8) ?u32 {
+        var abs_buf: [sys.path_max]u8 = undefined;
+        const abs = std.fmt.bufPrint(&abs_buf, "{s}/{s}", .{ self.cwd, path }) catch return null;
+        return self.resolveAbs(abs);
+    }
+
+    /// The node at `path` as reads see it, or null.
+    fn resolve(self: *const SimSys, path: []const u8) ?u32 {
+        std.debug.assert(path.len > 0);
+        if (path[0] == '/') return self.resolveAbs(path);
+        return self.resolveRelative(path);
+    }
+
     const Parent = struct { dir: u32, name: []const u8 };
+
+    noinline fn parentOfRelative(self: *const SimSys, path: []const u8, name: []const u8) error{ NotFound, NotDir }!Parent {
+        var abs_buf: [sys.path_max]u8 = undefined;
+        const abs = std.fmt.bufPrint(&abs_buf, "{s}/{s}", .{ self.cwd, path }) catch return error.NotFound;
+        const dir = self.resolveAbs(std.fs.path.dirnamePosix(abs) orelse "/") orelse return error.NotFound;
+        if (self.nodes.items[dir].kind != .directory) return error.NotDir;
+        return .{ .dir = dir, .name = name };
+    }
 
     /// The directory that holds `path`, which must be there, and the name in it.
     fn parentOf(self: *const SimSys, path: []const u8) error{ NotFound, NotDir }!Parent {
         const name = std.fs.path.basenamePosix(path);
         if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.NotDir;
-        var abs_buf: [sys.path_max]u8 = undefined;
-        const abs = self.absolute(&abs_buf, path) orelse return error.NotFound;
-        const dir = self.resolve(std.fs.path.dirnamePosix(abs) orelse "/") orelse return error.NotFound;
+        if (path[0] != '/') return self.parentOfRelative(path, name);
+        const dir = self.resolveAbs(std.fs.path.dirnamePosix(path) orelse "/") orelse return error.NotFound;
         if (self.nodes.items[dir].kind != .directory) return error.NotDir;
         return .{ .dir = dir, .name = name };
     }
@@ -806,7 +1366,7 @@ pub const SimSys = struct {
         writeAt(self.gpa, &node.data, offset, bytes);
         node.mtime_ns = self.wall_ns;
         if (at == null) f.offset = offset + bytes.len;
-        self.pending.append(self.gpa, .{ .write = .{ .node = f.node, .offset = offset, .bytes = self.gpa.dupe(u8, bytes) catch oom() } }) catch oom();
+        self.pending.append(self.gpa, .{ .write = WriteChange.init(self.gpa, f.node, offset, bytes) catch oom() }) catch oom();
     }
 
     /// A write struck by a torn fault: a part of it reaches the cache, then the machine stops
@@ -913,7 +1473,10 @@ pub const SimSys = struct {
     fn doRealpath(self: *const SimSys, path: []const u8, buf: *[sys.path_max]u8) sys.OpenError![]const u8 {
         _ = self.resolve(path) orelse return error.NotFound;
         var abs_buf: [sys.path_max]u8 = undefined;
-        const abs = self.absolute(&abs_buf, path) orelse return error.NameTooLong;
+        const abs = if (path.len > 0 and path[0] == '/')
+            path
+        else
+            std.fmt.bufPrint(&abs_buf, "{s}/{s}", .{ self.cwd, path }) catch return error.NameTooLong;
         var parts: [64][]const u8 = undefined;
         var depth: usize = 0;
         var it = std.mem.tokenizeScalar(u8, abs, '/');
@@ -983,7 +1546,7 @@ pub const SimSys = struct {
 
     fn open(ctx: *anyopaque, path: [:0]const u8, mode: sys.OpenMode) sys.OpenError!Fd {
         const self = of(ctx);
-        const plan = self.enter(.open);
+        const plan = self.enterWrite(.open, mode == .read);
         if (plan == .refuse) return error.OpenFailed;
         const result = self.doOpen(path, mode, false);
         return self.handedOut(plan, result);
@@ -1022,7 +1585,7 @@ pub const SimSys = struct {
     fn writeAll(ctx: *anyopaque, fd: Fd, bytes: []const u8) sys.WriteError!void {
         const self = of(ctx);
         if (self.write_hook) |h| h.see(h.ctx, bytes);
-        const plan = self.enter(.write);
+        const plan = self.enterWrite(.write, bytes.len == 0);
         switch (plan) {
             .refuse, .drop => return error.WriteFailed,
             .torn => return self.tornWrite(fd, bytes, null),
@@ -1037,7 +1600,7 @@ pub const SimSys = struct {
     fn pwriteAll(ctx: *anyopaque, fd: Fd, bytes: []const u8, offset: u64) sys.WriteError!void {
         const self = of(ctx);
         if (self.write_hook) |h| h.see(h.ctx, bytes);
-        const plan = self.enter(.pwrite);
+        const plan = self.enterWrite(.pwrite, bytes.len == 0);
         switch (plan) {
             .refuse, .drop => return error.WriteFailed,
             .torn => return self.tornWrite(fd, bytes, offset),
@@ -1245,15 +1808,10 @@ pub const SimSys = struct {
             for (names[0..made]) |name| gpa.free(name);
             gpa.free(names);
         }
-        for (node.entries.keys()) |k| {
-            names[made] = try gpa.dupe(u8, k);
+        for (node.entries.items.items) |*item| {
+            names[made] = try gpa.dupe(u8, item.slice());
             made += 1;
         }
-        std.mem.sort([]u8, names, {}, struct {
-            fn lessThan(_: void, a: []u8, b: []u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.lessThan);
         return names;
     }
 
@@ -1268,7 +1826,9 @@ pub const SimSys = struct {
         if (node.kind != .directory) return error.AccessDenied;
         if (!self.allows(n, false)) return error.AccessDenied;
         var held: u32 = 0;
-        for (node.entries.keys(), node.entries.values()) |name, child| {
+        for (node.entries.items.items) |*item| {
+            const name = item.slice();
+            const child = item.node;
             const i = for (names, 0..) |want, i| {
                 if (std.mem.eql(u8, want, name)) break i;
             } else return null;
@@ -1346,18 +1906,8 @@ fn resize(gpa: Allocator, list: *std.ArrayList(u8), len: u64) void {
     if (n > old) @memset(list.items[old..], 0);
 }
 
-fn removeEntry(gpa: Allocator, map: *std.StringArrayHashMapUnmanaged(u32), name: []const u8) void {
-    const kv = map.fetchSwapRemove(name) orelse return;
-    gpa.free(kv.key);
-}
-
-/// Makes `dst` hold the entries of `src`.
-fn copyEntries(gpa: Allocator, dst: *std.StringArrayHashMapUnmanaged(u32), src: *const std.StringArrayHashMapUnmanaged(u32)) void {
-    for (dst.keys()) |k| gpa.free(k);
-    dst.clearRetainingCapacity();
-    for (src.keys(), src.values()) |k, v| {
-        dst.put(gpa, gpa.dupe(u8, k) catch oom(), v) catch oom();
-    }
+fn removeEntry(gpa: Allocator, map: *DirEntries, name: []const u8) void {
+    map.remove(gpa, name);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1815,4 +2365,42 @@ test "the new files writeFileAtomic left before their rename are removed, and no
     }
     try testing.expectEqual(kept.len, files.len);
     for (kept) |p| try testing.expect(sim.exists(p));
+}
+
+test "a cloned simulated machine diverges independently from its snapshot without leaking" {
+    var sim: SimSys = .init(testing.allocator, .{ .seed = 9 });
+    defer sim.deinit();
+    const s = sim.ops();
+    sim.mkdirDurable("/d");
+    try writeFile(&s, "/d/kept", "durable", true);
+    try s.flushDir("/d");
+    const fd = try s.open("/d/open", .read_write_create);
+    try s.writeAll(fd, "pending");
+    try s.rename("/d/kept", "/d/renamed");
+
+    var copy = try sim.clone(testing.allocator);
+    defer copy.deinit();
+    try testing.expectEqual(sim.calls, copy.calls);
+    try testing.expectEqual(sim.pendingCount(), copy.pendingCount());
+    try testing.expectEqualStrings("pending", copy.contents("/d/open").?);
+
+    // Mutate the clone: flush and close on the clone must not alter the original.
+    const cs = copy.ops();
+    try cs.flush(fd);
+    cs.close(fd);
+    try cs.flushDir("/d");
+    copy.crash();
+    copy.restart();
+    try testing.expectEqualStrings("pending", copy.contents("/d/open").?);
+    try testing.expect(copy.exists("/d/renamed"));
+    try copy.expectNoLeaks();
+
+    // Original still has pending writes, open fd, and pre-flush rename.
+    s.close(fd);
+    sim.crash();
+    sim.restart();
+    try testing.expect(!sim.exists("/d/open"));
+    try testing.expect(sim.exists("/d/kept"));
+    try testing.expect(!sim.exists("/d/renamed"));
+    try sim.expectNoLeaks();
 }

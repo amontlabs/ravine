@@ -262,8 +262,137 @@ pub const Options = struct {
     drop_restore_notice: bool = false,
     /// Optional caller-owned runtime buffers (`runtime.Buffers`) reused across simulated restarts.
     buffers: ?loop.runtime.Buffers = null,
+    /// Optional thread-safe cache of immutable verified scope states shared across `sweep` workers.
+    scope_cache: ?*ScopeCheckCache = null,
+    /// Optional thread-safe cache of verified stopped post-finish states shared across `sweep` workers.
+    finish_dedup: ?*FinishDedup = null,
     /// The scripted history `runScenario` and `sweep` run.
     history: []const Action = &scenario,
+};
+
+/// Shared sharded cache of verified post-stop finish states keyed by `canonicalPreHash`.
+const FinishDedup = struct {
+    const shards = 16;
+    const Shard = struct {
+        mu: sys.Mutex = .{},
+        passed: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
+    };
+
+    gpa: Allocator,
+    shard_arr: [shards]Shard = @splat(.{}),
+
+    fn init(gpa: Allocator) FinishDedup {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(self: *FinishDedup) void {
+        for (&self.shard_arr) |*s| s.passed.deinit(self.gpa);
+    }
+
+    fn contains(self: *FinishDedup, h: [16]u8) bool {
+        const idx = h[0] & (shards - 1);
+        const s = &self.shard_arr[idx];
+        s.mu.lock();
+        defer s.mu.unlock();
+        return s.passed.contains(h);
+    }
+
+    fn record(self: *FinishDedup, h: [16]u8) void {
+        const idx = h[0] & (shards - 1);
+        const s = &self.shard_arr[idx];
+        s.mu.lock();
+        defer s.mu.unlock();
+        s.passed.put(self.gpa, h, {}) catch {};
+    }
+};
+
+/// Shared sharded cache of verified and parsed record-scope summaries keyed by exact
+/// `SimSys` directory content digests, keeping zero JSON DOM allocations after first check.
+const ScopeCheckCache = struct {
+    const shard_count = 64;
+
+    const VerifyCached = struct {
+        segments: u32,
+    };
+
+    const CountEntry = struct {
+        id: u64,
+        n: u64,
+    };
+
+    const ReceiptDigest = struct {
+        checkpoint: u64,
+        md_hash: u64,
+    };
+
+    const ScopeAnalysis = struct {
+        counts: []const CountEntry,
+        receipts: []const ReceiptDigest,
+        import_told: []const u64,
+        import_count: u64,
+    };
+
+    const Shard = struct {
+        mu: sys.Mutex = .{},
+        arena: std.heap.ArenaAllocator,
+        verify_map: std.AutoHashMapUnmanaged([16]u8, VerifyCached) = .empty,
+        analysis_map: std.AutoHashMapUnmanaged([16]u8, ScopeAnalysis) = .empty,
+    };
+
+    shards: [shard_count]Shard,
+
+    fn init(gpa: Allocator) ScopeCheckCache {
+        var out: ScopeCheckCache = undefined;
+        for (&out.shards) |*s| {
+            s.* = .{ .arena = .init(gpa) };
+        }
+        return out;
+    }
+
+    fn deinit(self: *ScopeCheckCache) void {
+        for (&self.shards) |*s| {
+            s.arena.deinit();
+        }
+    }
+
+    fn lookupVerify(self: *ScopeCheckCache, key: [16]u8) ?VerifyCached {
+        const s = &self.shards[key[0] & (shard_count - 1)];
+        s.mu.lock();
+        defer s.mu.unlock();
+        return s.verify_map.get(key);
+    }
+
+    fn storeVerify(self: *ScopeCheckCache, key: [16]u8, val: VerifyCached) void {
+        const s = &self.shards[key[0] & (shard_count - 1)];
+        s.mu.lock();
+        defer s.mu.unlock();
+        const a = s.arena.allocator();
+        s.verify_map.put(a, key, val) catch {};
+    }
+
+    fn lookupAnalysis(self: *ScopeCheckCache, key: [16]u8) ?ScopeAnalysis {
+        const s = &self.shards[key[0] & (shard_count - 1)];
+        s.mu.lock();
+        defer s.mu.unlock();
+        return s.analysis_map.get(key);
+    }
+
+    fn storeAnalysis(self: *ScopeCheckCache, key: [16]u8, src: ScopeAnalysis) void {
+        const s = &self.shards[key[0] & (shard_count - 1)];
+        s.mu.lock();
+        defer s.mu.unlock();
+        if (s.analysis_map.contains(key)) return;
+        const a = s.arena.allocator();
+        const counts = a.dupe(CountEntry, src.counts) catch return;
+        const receipts_sl = a.dupe(ReceiptDigest, src.receipts) catch return;
+        const import_told = a.dupe(u64, src.import_told) catch return;
+        s.analysis_map.put(a, key, .{
+            .counts = counts,
+            .receipts = receipts_sl,
+            .import_told = import_told,
+            .import_count = src.import_count,
+        }) catch {};
+    }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -353,6 +482,231 @@ const src_process: u64 = 7;
 
 const Failed = error{Stopped};
 
+/// Per-worker caching allocator backed by `DebugAllocator`, avoiding repeated kernel
+/// `mmap`/`munmap` cycles for large simulation buffers while keeping full leak checking on
+/// `deinit()`.
+const PoolAllocator = struct {
+    backing: Allocator,
+    small_buckets: [small_count][small_cap][*]u8 = undefined,
+    large_buckets: [large_count][large_cap][*]u8 = undefined,
+    counts: [bucket_count]usize = @splat(0),
+
+    const min_size: usize = 16;
+    const max_size: usize = 16 << 20;
+    const small_count: usize = 6; // 16 .. 512
+    const large_count: usize = 15; // 1 KiB .. 16 MiB
+    const bucket_count: usize = small_count + large_count;
+    const small_cap: usize = 8192;
+    const large_cap: usize = 256;
+    const pool_align: std.mem.Alignment = .@"64";
+
+    fn init(backing: Allocator) PoolAllocator {
+        return .{ .backing = backing };
+    }
+
+    fn createOnHeap(backing: Allocator) error{OutOfMemory}!*PoolAllocator {
+        const p = try backing.create(PoolAllocator);
+        p.backing = backing;
+        p.counts = @splat(0);
+        return p;
+    }
+
+    fn destroyOnHeap(self: *PoolAllocator) void {
+        const backing = self.backing;
+        self.deinit();
+        backing.destroy(self);
+    }
+
+    fn capFor(b: usize) usize {
+        return if (b < small_count) small_cap else large_cap;
+    }
+
+    fn bucketSlice(self: *PoolAllocator, b: usize) [][*]u8 {
+        if (b < small_count) return &self.small_buckets[b];
+        return &self.large_buckets[b - small_count];
+    }
+
+    fn deinit(self: *PoolAllocator) void {
+        for (0..bucket_count) |b| {
+            const csize = min_size << @intCast(b);
+            const slice = self.bucketSlice(b);
+            for (slice[0..self.counts[b]]) |ptr| {
+                self.backing.rawFree(ptr[0..csize], pool_align, @returnAddress());
+            }
+            self.counts[b] = 0;
+        }
+    }
+
+    fn allocator(self: *PoolAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn bucketFor(len: usize, alignment: std.mem.Alignment) ?usize {
+        if (len == 0 or len > max_size) return null;
+        if (@backingInt(alignment) > @backingInt(pool_align)) return null;
+        const clamped = @max(len, min_size);
+        const ceil = std.math.ceilPowerOfTwoAssert(usize, clamped);
+        return @ctz(ceil) - @ctz(min_size);
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
+        const b = bucketFor(len, alignment) orelse return self.backing.rawAlloc(len, alignment, ret_addr);
+        if (self.counts[b] > 0) {
+            self.counts[b] -= 1;
+            return self.bucketSlice(b)[self.counts[b]];
+        }
+        const csize = min_size << @intCast(b);
+        return self.backing.rawAlloc(csize, pool_align, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
+        const old_b = bucketFor(memory.len, alignment);
+        const new_b = bucketFor(new_len, alignment);
+        if (old_b != null and new_b != null) return old_b.? == new_b.?;
+        if (old_b == null and new_b == null) {
+            if (memory.len > max_size and new_len <= max_size) return false;
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        return false;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
+        const old_b = bucketFor(memory.len, alignment);
+        const new_b = bucketFor(new_len, alignment);
+        if (old_b != null and new_b != null) {
+            return if (old_b.? == new_b.?) memory.ptr else null;
+        }
+        if (old_b == null and new_b == null) {
+            if (memory.len > max_size and new_len <= max_size) return null;
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
+        const b = bucketFor(memory.len, alignment) orelse {
+            self.backing.rawFree(memory, alignment, ret_addr);
+            return;
+        };
+        if (self.counts[b] < capFor(b)) {
+            self.bucketSlice(b)[self.counts[b]] = memory.ptr;
+            self.counts[b] += 1;
+            return;
+        }
+        const csize = min_size << @intCast(b);
+        self.backing.rawFree(memory.ptr[0..csize], pool_align, ret_addr);
+    }
+};
+
+/// Single-pass Wu-Manber multi-pattern secret scanner for all forms of active secret values.
+const SecretMatcher = struct {
+    const max_needles = 32;
+    const table_size = 4096;
+
+    needles: [max_needles][]const u8 = undefined,
+    count: usize = 0,
+    min_len: usize = std.math.maxInt(usize),
+    use_wu_manber: bool = false,
+    shift: [table_size]u8 = undefined,
+    mask: [table_size]u32 = undefined,
+
+    inline fn hash2(a: u8, b: u8) u12 {
+        return (@as(u12, a) << 4) ^ @as(u12, b);
+    }
+
+    fn initFromNeedles(needles: []const []const u8) SecretMatcher {
+        var m: SecretMatcher = .{};
+        std.debug.assert(needles.len <= max_needles);
+        for (needles) |form| {
+            m.needles[m.count] = form;
+            m.count += 1;
+            if (form.len < m.min_len) m.min_len = form.len;
+        }
+        m.buildTable();
+        return m;
+    }
+
+    fn initFromForms(slices_list: []const []const []u8, active: []const bool) SecretMatcher {
+        var m: SecretMatcher = .{};
+        for (slices_list, active) |forms_slice, on| {
+            if (!on) continue;
+            for (forms_slice) |form| {
+                std.debug.assert(m.count < max_needles);
+                m.needles[m.count] = form;
+                m.count += 1;
+                if (form.len < m.min_len) m.min_len = form.len;
+            }
+        }
+        m.buildTable();
+        return m;
+    }
+
+    fn buildTable(m: *SecretMatcher) void {
+        if (m.count == 0 or m.min_len < 2) return;
+        m.use_wu_manber = true;
+        const cap_shift: usize = @min(m.min_len - 1, 255);
+        const eff_m: usize = cap_shift + 1;
+        @memset(&m.shift, @intCast(cap_shift));
+        @memset(&m.mask, 0);
+        for (m.needles[0..m.count], 0..) |p, idx| {
+            const bit: u32 = @as(u32, 1) << @intCast(idx);
+            var j: usize = 0;
+            while (j < eff_m - 1) : (j += 1) {
+                const h = hash2(p[j], p[j + 1]);
+                const dist: u8 = @intCast((eff_m - 2) - j);
+                if (dist < m.shift[h]) m.shift[h] = dist;
+            }
+            const end_h = hash2(p[eff_m - 2], p[eff_m - 1]);
+            m.shift[end_h] = 0;
+            m.mask[end_h] |= bit;
+        }
+    }
+
+    fn findFirst(self: *const SecretMatcher, bytes: []const u8) ?[]const u8 {
+        if (self.count == 0) return null;
+        if (!self.use_wu_manber) {
+            for (self.needles[0..self.count]) |needle| {
+                if (std.mem.indexOf(u8, bytes, needle) != null) return needle;
+            }
+            return null;
+        }
+        const eff_m: usize = @min(self.min_len - 1, 255) + 1;
+        if (bytes.len < eff_m) return null;
+        var pos: usize = eff_m - 1;
+        while (pos < bytes.len) {
+            const h = hash2(bytes[pos - 1], bytes[pos]);
+            const s = self.shift[h];
+            if (s != 0) {
+                pos += s;
+                continue;
+            }
+            const start = pos - (eff_m - 1);
+            var bits = self.mask[h];
+            while (bits != 0) {
+                const idx = @ctz(bits);
+                bits &= bits - 1;
+                const needle = self.needles[idx];
+                if (start + needle.len <= bytes.len and std.mem.eql(u8, bytes[start .. start + needle.len], needle)) {
+                    return needle;
+                }
+            }
+            pos += 1;
+        }
+        return null;
+    }
+};
+
 pub const World = struct {
     gpa: Allocator,
     machine: *SimSys,
@@ -374,6 +728,7 @@ pub const World = struct {
     harness_calls: u64 = 0,
     /// A call's body, before the runtime seals it.
     body: *[api.body_size_max]u8,
+    owns_body: bool = true,
 
     /// The history the caller and the model follow, and the state's digest after each input of
     /// it: `digests.items[n]` after input `n`.
@@ -411,6 +766,10 @@ pub const World = struct {
     made_aside: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Every form of each value the vault looks for.
     forms: [value_names.len][]const []u8,
+    owns_forms: bool = true,
+    shared_matchers: ?*const [4]SecretMatcher = null,
+    own_matcher: SecretMatcher = .{},
+    own_matcher_mask: u2 = 0,
 
     session: ?u64 = null,
     next_number: u64 = 1,
@@ -464,8 +823,8 @@ pub const World = struct {
         w.owners.deinit(w.gpa);
         w.receipts_seen.deinit(w.gpa);
         w.kc.deinit();
-        for (w.forms) |f| freeForms(w.gpa, f);
-        w.gpa.destroy(w.body);
+        if (w.owns_forms) for (w.forms) |f| freeForms(w.gpa, f);
+        if (w.owns_body) w.gpa.destroy(w.body);
     }
 
     fn noFlush(_: *anyopaque, _: sys.Fd) sys.WriteError!void {}
@@ -505,18 +864,35 @@ pub const World = struct {
         return if (i == 0) w.opts.values.first else w.opts.values.second;
     }
 
+    fn givenMask(given: [value_names.len]bool) u2 {
+        return @as(u2, @intFromBool(given[0])) | (@as(u2, @intFromBool(given[1])) << 1);
+    }
+
+    fn activeMatcher(w: *World) *const SecretMatcher {
+        const mask = givenMask(w.given);
+        if (w.shared_matchers) |shared| return &shared[mask];
+        if (w.own_matcher_mask != mask) {
+            w.own_matcher = SecretMatcher.initFromForms(&w.forms, &w.given);
+            w.own_matcher_mask = mask;
+        }
+        return &w.own_matcher;
+    }
+
     /// Every write the process asks the machine for: none may hold a value it was given, while
     /// a secret it was given for exists.
     fn seeWrite(ctx: *anyopaque, bytes: []const u8) void {
         const w: *World = @ptrCast(@alignCast(ctx));
-        const p = w.proc orelse return;
-        _ = p;
-        for (value_names, w.given, w.forms) |name, given, value_forms| {
-            if (!given) continue;
-            w.stats.bytes_scanned += bytes.len;
-            for (value_forms) |form| {
-                if (std.mem.indexOf(u8, bytes, form) != null) {
-                    w.fail(.secret_never_written, "a write holds a form of the value of {s}: {s}", .{ name, form });
+        if (w.proc == null) return;
+        const given_count: u64 = @as(u64, @intFromBool(w.given[0])) + @as(u64, @intFromBool(w.given[1]));
+        if (given_count == 0) return;
+        w.stats.bytes_scanned += bytes.len * given_count;
+        if (w.activeMatcher().findFirst(bytes) != null) {
+            for (value_names, w.given, w.forms) |name, given, value_forms| {
+                if (!given) continue;
+                for (value_forms) |form| {
+                    if (std.mem.indexOf(u8, bytes, form) != null) {
+                        w.fail(.secret_never_written, "a write holds a form of the value of {s}: {s}", .{ name, form });
+                    }
                 }
             }
         }
@@ -612,20 +988,95 @@ pub const World = struct {
 
     /// The fault, held aside while the simulator checks what the process left, so that it strikes
     /// only the process's own calls: still its `at`-th one.
-    const Held = struct { fault: ?sim_sys.Fault, calls: u64, op_calls: std.EnumArray(sim_sys.Op, u64) };
+    const Held = struct {
+        fault: ?sim_sys.Fault,
+        calls: u64,
+        op_calls: std.EnumArray(sim_sys.Op, u64),
+        trace_ops: ?*std.ArrayList(sim_sys.CallMeta),
+    };
 
     fn holdFault(w: *World) Held {
-        const held: Held = .{ .fault = w.machine.fault, .calls = w.machine.calls, .op_calls = w.machine.op_calls };
+        const held: Held = .{
+            .fault = w.machine.fault,
+            .calls = w.machine.calls,
+            .op_calls = w.machine.op_calls,
+            .trace_ops = w.machine.trace_ops,
+        };
         w.machine.fault = null;
+        w.machine.trace_ops = null;
         return held;
     }
 
     fn releaseFault(w: *World, held: Held) void {
+        w.machine.trace_ops = held.trace_ops;
         w.harness_calls += w.machine.calls - held.calls;
         var f = held.fault orelse return;
         f.at += if (f.op) |op| w.machine.op_calls.get(op) - held.op_calls.get(op) else w.machine.calls - held.calls;
         w.machine.fault = f;
     }
+
+    const ScopeLinesCache = struct {
+        arena: std.heap.ArenaAllocator,
+        entries: std.AutoHashMapUnmanaged(u64, []const receipts.Line) = .empty,
+        analyses: std.AutoHashMapUnmanaged(u64, ScopeCheckCache.ScopeAnalysis) = .empty,
+
+        fn init(gpa: Allocator) ScopeLinesCache {
+            return .{ .arena = .init(gpa) };
+        }
+
+        fn deinit(c: *ScopeLinesCache) void {
+            c.arena.deinit();
+        }
+
+        fn get(c: *ScopeLinesCache, w: *World, h: api.HistoryId, computer: u64) ![]const receipts.Line {
+            if (c.entries.get(computer)) |cached| return cached;
+            const lines = try w.scopeLines(c.arena.allocator(), h, computer);
+            try c.entries.put(c.arena.allocator(), computer, lines);
+            return lines;
+        }
+
+        fn getAnalysis(c: *ScopeLinesCache, w: *World, h: api.HistoryId, computer: u64) ?ScopeCheckCache.ScopeAnalysis {
+            if (c.analyses.get(computer)) |cached| return cached;
+            const sc = w.opts.scope_cache orelse return null;
+            var buf: sys.PathBuf = undefined;
+            const dir = sys.pathZ(&buf, "{s}/record/h{x:0>32}/c{d}", .{ data_path, @backingInt(h), computer }) catch return null;
+            const dir_h = w.machine.dirContentHash(dir) orelse return null;
+            var kh: sim_sys.StateHasher = .{};
+            kh.update(&dir_h);
+            kh.int(computer);
+            kh.int(@backingInt(h));
+            kh.int(@as(u8, @intFromBool(w.opts.drop_restore_notice)));
+            const key = kh.final();
+            if (sc.lookupAnalysis(key)) |hit| {
+                c.analyses.put(c.arena.allocator(), computer, hit) catch {};
+                return hit;
+            }
+            var tmp_state: std.heap.ArenaAllocator = .init(w.gpa);
+            defer tmp_state.deinit();
+            const tmp = tmp_state.allocator();
+            const lines = w.scopeLines(tmp, h, computer) catch return null;
+            var counts_list: std.ArrayList(ScopeCheckCache.CountEntry) = .empty;
+            appendCountEntries(tmp, lines, &counts_list) catch return null;
+            var receipts_list: std.ArrayList(ScopeCheckCache.ReceiptDigest) = .empty;
+            if (!inspectScopeLineage(null, tmp, computer, lines, w.opts.drop_restore_notice, &receipts_list)) return null;
+            var told_list: std.ArrayList(u64) = .empty;
+            const told_res = analyzeImportsLines(tmp, lines, &.{}, &told_list) catch return null;
+            const whole_n = switch (told_res) {
+                .whole => |wn| wn,
+                .broken => return null,
+            };
+            const val: ScopeCheckCache.ScopeAnalysis = .{
+                .counts = counts_list.items,
+                .receipts = receipts_list.items,
+                .import_told = told_list.items,
+                .import_count = whole_n,
+            };
+            sc.storeAnalysis(key, val);
+            const stored = sc.lookupAnalysis(key) orelse return null;
+            c.analyses.put(c.arena.allocator(), computer, stored) catch {};
+            return stored;
+        }
+    };
 
     /// What every start must find.
     fn checkStart(w: *World, p: *Runtime) void {
@@ -656,20 +1107,20 @@ pub const World = struct {
         if (p.recording.engine_scope.last_engine_event != st.ring.last) {
             w.fail(.record_catches_up, "the record holds event {d}, the ring {d}", .{ p.recording.engine_scope.last_engine_event, st.ring.last });
         }
+        var lines_cache: ScopeLinesCache = .init(w.gpa);
+        defer lines_cache.deinit();
         w.verifyRecord(p);
         w.checkVault(p);
-        w.checkAckedLines(p);
-        w.checkLineage(p);
-        w.checkImports(p);
+        w.checkAckedLines(p, &lines_cache);
+        w.checkLineage(p, &lines_cache);
+        w.checkImports(p, &lines_cache);
     }
 
     /// In every computer's record: each import whose end is there is told by exactly one line,
     /// none of an import still under way, and each told done carries its summary.
-    fn checkImports(w: *World, p: *Runtime) void {
+    fn checkImports(w: *World, p: *Runtime, cache: *ScopeLinesCache) void {
         const st = p.state();
-        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+        const arena = cache.arena.allocator();
         var under_way: std.ArrayList(u64) = .empty;
         for (st.operations.constSlice()) |*op| switch (op.work) {
             .import_files => under_way.append(arena, @backingInt(op.id)) catch @panic("out of memory"),
@@ -677,7 +1128,17 @@ pub const World = struct {
         };
         var id: u64 = 1;
         while (id < st.next.computer) : (id += 1) {
-            const lines = w.scopeLines(arena, st.history, id) catch |err| {
+            if (cache.getAnalysis(w, st.history, id)) |cached| {
+                for (cached.import_told) |op| {
+                    if (std.mem.indexOfScalar(u64, under_way.items, op) != null) {
+                        w.fail(.imports_recorded_once, "in the record of computer {d}, operation {d}: the import is told while it is under way", .{ id, op });
+                        return;
+                    }
+                }
+                w.stats.imports_checked += cached.import_count;
+                continue;
+            }
+            const lines = cache.get(w, st.history, id) catch |err| {
                 w.fail(.imports_recorded_once, "the record of computer {d} does not read: {t}", .{ id, err });
                 return;
             };
@@ -741,25 +1202,27 @@ pub const World = struct {
 
     /// Every number the recorder acknowledged to the source is a line of its count in `main`'s
     /// record.
-    fn checkAckedLines(w: *World, p: *Runtime) void {
+    fn checkAckedLines(w: *World, p: *Runtime, cache: *ScopeLinesCache) void {
         const count = w.src_count orelse return;
         if (w.src_acked == 0) return;
         const main_id = computerNamed(p.state(), "main") orelse return;
-        var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
-        defer arena_state.deinit();
-        const lines = w.scopeLines(arena_state.allocator(), p.state().history, @backingInt(main_id)) catch |err| {
-            w.fail(.acked_lines_durable, "the record of main does not read: {t}", .{err});
-            return;
-        };
-        var held: std.DynamicBitSetUnmanaged = std.DynamicBitSetUnmanaged.initEmpty(arena_state.allocator(), w.src_acked + 1) catch @panic("out of memory");
-        for (lines) |*l| {
-            const c = switch (l.object.get("count") orelse continue) {
-                .object => |o| o,
-                else => continue,
+        var held: std.DynamicBitSetUnmanaged = std.DynamicBitSetUnmanaged.initEmpty(cache.arena.allocator(), w.src_acked + 1) catch @panic("out of memory");
+        if (cache.getAnalysis(w, p.state().history, @backingInt(main_id))) |cached| {
+            for (cached.counts) |ce| {
+                if (ce.id != count) continue;
+                if (ce.n <= w.src_acked) held.set(ce.n);
+            }
+        } else {
+            const lines = cache.get(w, p.state().history, @backingInt(main_id)) catch |err| {
+                w.fail(.acked_lines_durable, "the record of main does not read: {t}", .{err});
+                return;
             };
-            if (receipts.intField(c, "id") != count) continue;
-            const n = receipts.intField(c, "n") orelse continue;
-            if (n <= w.src_acked) held.set(n);
+            var counts_list: std.ArrayList(ScopeCheckCache.CountEntry) = .empty;
+            appendCountEntries(cache.arena.allocator(), lines, &counts_list) catch @panic("out of memory");
+            for (counts_list.items) |ce| {
+                if (ce.id != count) continue;
+                if (ce.n <= w.src_acked) held.set(ce.n);
+            }
         }
         var n: u64 = 1;
         while (n <= w.src_acked) : (n += 1) {
@@ -771,106 +1234,143 @@ pub const World = struct {
         }
     }
 
+    fn appendCountEntries(
+        arena: Allocator,
+        lines: []const receipts.Line,
+        out: *std.ArrayList(ScopeCheckCache.CountEntry),
+    ) Allocator.Error!void {
+        for (lines) |*l| {
+            const c = switch (l.object.get("count") orelse continue) {
+                .object => |o| o,
+                else => continue,
+            };
+            const cid = receipts.intField(c, "id") orelse continue;
+            const n = receipts.intField(c, "n") orelse continue;
+            try out.append(arena, .{ .id = cid, .n = n });
+        }
+    }
+
+    fn inspectScopeLineage(
+        w: ?*World,
+        arena: Allocator,
+        id: u64,
+        lines: []const receipts.Line,
+        drop_restore_notice: bool,
+        out_receipts: *std.ArrayList(ScopeCheckCache.ReceiptDigest),
+    ) bool {
+        // The model: the lines each checkpoint taken holds as its own, read in the order the
+        // record holds them, whatever parent its line names. A checkpoint holds the lines
+        // since the checkpoint before it, or since the line that says the computer went back,
+        // with that line. The lines of a source's count are cut by numbers, and left out.
+        var head: ?u64 = null;
+        var stretch: std.ArrayList(u64) = .empty;
+        var own: std.AutoHashMapUnmanaged(u64, []const u64) = .empty;
+        for (lines) |*l| {
+            const is_cp = receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint");
+            const cp = if (is_cp) receipts.intField(l.object, "checkpoint") else null;
+            if (cp == null) {
+                if (receipts.countedOf(l) == null) stretch.append(arena, l.seq) catch @panic("out of memory");
+                continue;
+            }
+            const taken = if (l.object.get("taken")) |v| v == .bool and v.bool else false;
+            if (!taken) {
+                head = cp;
+                stretch.clearRetainingCapacity();
+                stretch.append(arena, l.seq) catch @panic("out of memory");
+                continue;
+            }
+            // Once the computer stands on a checkpoint, the next names it as its parent.
+            if (head) |h| {
+                const named: ?u64 = if (l.object.get("parent")) |v| switch (v) {
+                    .integer => |n| @intCast(n),
+                    else => null,
+                } else null;
+                if (named != h) {
+                    if (w) |world| world.fail(.receipts_follow_lineage, "checkpoint {d} of computer {d} names {?d} as its parent, and the computer stood on {d}", .{ cp.?, id, named, h });
+                    return false;
+                }
+            }
+            stretch.append(arena, l.seq) catch @panic("out of memory");
+            own.put(arena, cp.?, stretch.toOwnedSlice(arena) catch @panic("out of memory")) catch @panic("out of memory");
+            head = cp;
+        }
+        const causal = receipts.causalMarks(arena, lines) catch {
+            if (w) |world| world.fail(.receipts_follow_lineage, "the checkpoints of computer {d} do not read", .{id});
+            return false;
+        };
+        var name_buf: [24]u8 = undefined;
+        const name = recorder.scopeName(&name_buf, id);
+        for (causal) |c| {
+            const r = receipts.receiptAlong(arena, name, lines, causal, null, c.mark.checkpoint) catch |err| {
+                if (w) |world| world.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d}: {t}", .{ c.mark.checkpoint, id, err });
+                return false;
+            };
+            const r_lines: []const receipts.Line = if (drop_restore_notice) blk: {
+                var kept: std.ArrayList(receipts.Line) = .empty;
+                for (r.lines) |*l| {
+                    const notice = std.mem.eql(u8, l.kind, "computer_checkpoint") and !(if (l.object.get("taken")) |v| v == .bool and v.bool else false);
+                    if (!notice) kept.append(arena, l.*) catch @panic("out of memory");
+                }
+                break :blk kept.items;
+            } else r.lines;
+            // `CausalSpanExact`: the lines it holds, but a source's, are those the model
+            // says the checkpoint holds as its own.
+            if (own.get(c.mark.checkpoint)) |want| {
+                var at: usize = 0;
+                for (r_lines) |*l| {
+                    if (receipts.countedOf(l) != null) continue;
+                    if (at == want.len or want[at] != l.seq) {
+                        if (w) |world| world.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} holds line {d}, which the checkpoint does not hold as its own", .{ c.mark.checkpoint, id, l.seq });
+                        return false;
+                    }
+                    at += 1;
+                }
+                if (at != want.len) {
+                    if (w) |world| world.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} leaves out line {d}", .{ c.mark.checkpoint, id, want[at] });
+                    return false;
+                }
+            }
+            // `EndingAtExact`: it ends with the checkpoint's own line.
+            if (r.lines.len == 0 or r.lines[r.lines.len - 1].object.get("checkpoint") == null or receipts.intField(r.lines[r.lines.len - 1].object, "checkpoint") != c.mark.checkpoint) {
+                if (w) |world| world.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} does not end with its line", .{c.mark.checkpoint});
+                return false;
+            }
+            const md = receipts.render(arena, &r, .markdown, true, false) catch @panic("out of memory");
+            const hash = std.hash.Wyhash.hash(0, md);
+            out_receipts.append(arena, .{ .checkpoint = c.mark.checkpoint, .md_hash = hash }) catch @panic("out of memory");
+        }
+        return true;
+    }
+
     /// In every computer's record: each checkpoint taken names the one its computer stood on,
     /// and each receipt cut along the parents is the one first cut.
-    fn checkLineage(w: *World, p: *Runtime) void {
+    fn checkLineage(w: *World, p: *Runtime, cache: *ScopeLinesCache) void {
         const st = p.state();
         var arena_state: std.heap.ArenaAllocator = .init(w.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var id: u64 = 1;
         while (id < st.next.computer) : (id += 1) {
-            _ = arena_state.reset(.retain_capacity);
-            const lines = w.scopeLines(arena, st.history, id) catch |err| {
-                w.fail(.receipts_follow_lineage, "the record of computer {d} does not read: {t}", .{ id, err });
-                return;
-            };
-            // The model: the lines each checkpoint taken holds as its own, read in the order the
-            // record holds them, whatever parent its line names. A checkpoint holds the lines
-            // since the checkpoint before it, or since the line that says the computer went back,
-            // with that line. The lines of a source's count are cut by numbers, and left out.
-            var head: ?u64 = null;
-            var stretch: std.ArrayList(u64) = .empty;
-            var own: std.AutoHashMapUnmanaged(u64, []const u64) = .empty;
-            for (lines) |*l| {
-                const is_cp = receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint");
-                const cp = if (is_cp) receipts.intField(l.object, "checkpoint") else null;
-                if (cp == null) {
-                    if (receipts.countedOf(l) == null) stretch.append(arena, l.seq) catch @panic("out of memory");
-                    continue;
-                }
-                const taken = if (l.object.get("taken")) |v| v == .bool and v.bool else false;
-                if (!taken) {
-                    head = cp;
-                    stretch.clearRetainingCapacity();
-                    stretch.append(arena, l.seq) catch @panic("out of memory");
-                    continue;
-                }
-                // Once the computer stands on a checkpoint, the next names it as its parent.
-                if (head) |h| {
-                    const named: ?u64 = if (l.object.get("parent")) |v| switch (v) {
-                        .integer => |n| @intCast(n),
-                        else => null,
-                    } else null;
-                    if (named != h) {
-                        w.fail(.receipts_follow_lineage, "checkpoint {d} of computer {d} names {?d} as its parent, and the computer stood on {d}", .{ cp.?, id, named, h });
-                        return;
-                    }
-                }
-                stretch.append(arena, l.seq) catch @panic("out of memory");
-                own.put(arena, cp.?, stretch.toOwnedSlice(arena) catch @panic("out of memory")) catch @panic("out of memory");
-                head = cp;
-            }
-            const causal = receipts.causalMarks(arena, lines) catch {
-                w.fail(.receipts_follow_lineage, "the checkpoints of computer {d} do not read", .{id});
-                return;
-            };
-            var name_buf: [24]u8 = undefined;
-            const name = recorder.scopeName(&name_buf, id);
-            for (causal) |c| {
-                const r = receipts.receiptAlong(arena, name, lines, causal, null, c.mark.checkpoint) catch |err| {
-                    w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d}: {t}", .{ c.mark.checkpoint, id, err });
+            const receipt_digests: []const ScopeCheckCache.ReceiptDigest = if (cache.getAnalysis(w, st.history, id)) |cached|
+                cached.receipts
+            else blk: {
+                _ = arena_state.reset(.retain_capacity);
+                const lines = cache.get(w, st.history, id) catch |err| {
+                    w.fail(.receipts_follow_lineage, "the record of computer {d} does not read: {t}", .{ id, err });
                     return;
                 };
-                const r_lines: []const receipts.Line = if (w.opts.drop_restore_notice) blk: {
-                    var kept: std.ArrayList(receipts.Line) = .empty;
-                    for (r.lines) |*l| {
-                        const notice = std.mem.eql(u8, l.kind, "computer_checkpoint") and !(if (l.object.get("taken")) |v| v == .bool and v.bool else false);
-                        if (!notice) kept.append(arena, l.*) catch @panic("out of memory");
-                    }
-                    break :blk kept.items;
-                } else r.lines;
-                // `CausalSpanExact`: the lines it holds, but a source's, are those the model
-                // says the checkpoint holds as its own.
-                if (own.get(c.mark.checkpoint)) |want| {
-                    var at: usize = 0;
-                    for (r_lines) |*l| {
-                        if (receipts.countedOf(l) != null) continue;
-                        if (at == want.len or want[at] != l.seq) {
-                            w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} holds line {d}, which the checkpoint does not hold as its own", .{ c.mark.checkpoint, id, l.seq });
-                            return;
-                        }
-                        at += 1;
-                    }
-                    if (at != want.len) {
-                        w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} leaves out line {d}", .{ c.mark.checkpoint, id, want[at] });
-                        return;
-                    }
-                }
-                // `EndingAtExact`: it ends with the checkpoint's own line.
-                if (r.lines.len == 0 or r.lines[r.lines.len - 1].object.get("checkpoint") == null or receipts.intField(r.lines[r.lines.len - 1].object, "checkpoint") != c.mark.checkpoint) {
-                    w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} does not end with its line", .{c.mark.checkpoint});
-                    return;
-                }
-                const md = receipts.render(arena, &r, .markdown, true, false) catch @panic("out of memory");
-                const hash = std.hash.Wyhash.hash(0, md);
-                const key: ReceiptKey = .{ .history = @backingInt(st.history), .computer = id, .checkpoint = c.mark.checkpoint };
+                var receipts_list: std.ArrayList(ScopeCheckCache.ReceiptDigest) = .empty;
+                if (!inspectScopeLineage(w, arena, id, lines, w.opts.drop_restore_notice, &receipts_list)) return;
+                break :blk receipts_list.items;
+            };
+            for (receipt_digests) |rd| {
+                const key: ReceiptKey = .{ .history = @backingInt(st.history), .computer = id, .checkpoint = rd.checkpoint };
                 const got = w.receipts_seen.getOrPut(w.gpa, key) catch @panic("out of memory");
-                if (got.found_existing and got.value_ptr.* != hash) {
-                    w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} changed", .{ c.mark.checkpoint, id });
+                if (got.found_existing and got.value_ptr.* != rd.md_hash) {
+                    w.fail(.receipts_follow_lineage, "the receipt ending at checkpoint {d} of computer {d} changed", .{ rd.checkpoint, id });
                     return;
                 }
-                got.value_ptr.* = hash;
+                got.value_ptr.* = rd.md_hash;
                 w.stats.receipts_compared += 1;
             }
         }
@@ -946,6 +1446,26 @@ pub const World = struct {
         var i: usize = 0;
         while (i < scopes) : (i += 1) {
             const scope = if (i == 0) &p.recording.engine_scope else p.recording.computers.values()[i - 1];
+            const cache_key: ?[16]u8 = if (w.opts.scope_cache != null) blk: {
+                const dir_h = w.machine.dirContentHash(scope.dirZ()) orelse break :blk null;
+                var h: sim_sys.StateHasher = .{};
+                h.update(&dir_h);
+                h.int(scope.computer);
+                const hd = scope.head();
+                h.int(@as(u8, @intFromBool(hd != null)));
+                if (hd) |m| {
+                    h.int(m.seq);
+                    h.update(&m.hash);
+                }
+                break :blk h.final();
+            } else null;
+            if (cache_key) |ck| {
+                if (w.opts.scope_cache.?.lookupVerify(ck)) |hit| {
+                    w.stats.scopes_verified += 1;
+                    w.stats.segments_rotated += hit.segments -| 1;
+                    continue;
+                }
+            }
             const report = scope.verify() catch |err| {
                 w.fail(.record_verifies, "the record of {d} does not read: {t}", .{ scope.computer, err });
                 return;
@@ -953,7 +1473,7 @@ pub const World = struct {
             w.stats.scopes_verified += 1;
             w.stats.segments_rotated += report.segments -| 1;
             switch (report.outcome) {
-                .intact => {},
+                .intact => if (cache_key) |ck| w.opts.scope_cache.?.storeVerify(ck, .{ .segments = report.segments }),
                 .damaged, .torn_tail, .version_unsupported => w.fail(.record_verifies, "the record of {d} is {t} at segment {?d}", .{ scope.computer, report.outcome, report.bad_segment }),
             }
         }
@@ -1338,7 +1858,11 @@ pub const World = struct {
             // The count is no longer open: what it acknowledged must be in the record before the
             // source forgets it and opens another.
             .stale => {
-                if (w.proc) |p| w.checkAckedLines(p);
+                if (w.proc) |p| {
+                    var lines_cache: ScopeLinesCache = .init(w.gpa);
+                    defer lines_cache.deinit();
+                    w.checkAckedLines(p, &lines_cache);
+                }
                 w.src_count = null;
                 w.src_sent = 0;
                 w.src_acked = 0;
@@ -1378,10 +1902,21 @@ pub const World = struct {
         w.src_acked = 0;
     }
 
+    const PreStartGate = struct {
+        paused: bool = false,
+        tries: usize = 0,
+        is_made: bool = false,
+        made: ?api.MutationCall = null,
+    };
+
     /// Does `action`, starting the process first when it is stopped. A fault that stops it
     /// stops the process as the engine would stop, and the action is done again after the start:
     /// a caller sends its call again with the same number.
     pub fn run(w: *World, action: Action) Failed!void {
+        return w.runWithPreGate(action, null);
+    }
+
+    fn runWithPreGate(w: *World, action: Action, pre_gate: ?*PreStartGate) Failed!void {
         w.step += 1;
         w.stats.actions += 1;
         switch (action) {
@@ -1394,11 +1929,28 @@ pub const World = struct {
             },
             .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .listeners_reported, .observe => {},
         }
+        return w.runRetryLoop(action, 0, false, null, pre_gate);
+    }
+
+    fn runFromRetry(w: *World, action: Action, tries: usize, is_made: bool, made: ?api.MutationCall) Failed!void {
+        return w.runRetryLoop(action, tries, is_made, made, null);
+    }
+
+    fn runRetryLoop(w: *World, action: Action, init_tries: usize, init_is_made: bool, init_made: ?api.MutationCall, pre_gate: ?*PreStartGate) Failed!void {
         // A call is made once: after a stop it is sent again as it was, with the same number.
-        var made: ?api.MutationCall = null;
-        var is_made = false;
-        var tries: usize = 0;
+        var made = init_made;
+        var is_made = init_is_made;
+        var tries = init_tries;
         while (tries < 4) : (tries += 1) {
+            if (tries > init_tries and w.proc == null and w.machine.fault == null and w.history != null and w.violation == null) {
+                if (pre_gate) |gate| {
+                    gate.paused = true;
+                    gate.tries = tries;
+                    gate.is_made = is_made;
+                    gate.made = made;
+                    return;
+                }
+            }
             const p = try w.ensureStarted();
             if (w.violation != null) return error.Stopped;
             w.machine.struck = false;
@@ -1494,9 +2046,23 @@ pub const World = struct {
             if (w.proc == null) _ = w.ensureStarted() catch return;
             w.crash(c);
         } else w.stopClean();
+        var end_h_opt: ?[16]u8 = null;
+        if (w.opts.finish_dedup) |fd| {
+            if (w.violation == null and w.opts.planted == .none and w.machine.fault == null and w.machine.bad_closes == 0 and w.machine.openFds() == 0) {
+                if (canonicalPreHash(w.gpa, w.machine, w, 0, false, null)) |h| {
+                    if (fd.contains(h)) return;
+                    end_h_opt = h;
+                } else |_| {}
+            }
+        }
         _ = w.ensureStarted() catch return;
         w.stopClean();
         if (w.machine.openFds() != 0) w.fail(.descriptors_closed, "{d} descriptors open at the end", .{w.machine.openFds()});
+        if (end_h_opt) |h| {
+            if (w.violation == null and w.machine.bad_closes == 0 and w.machine.openFds() == 0) {
+                if (w.opts.finish_dedup) |fd| fd.record(h);
+            }
+        }
     }
 
     /// Stops the process cleanly. A fault that strikes its save is one more stop: the machine
@@ -2186,6 +2752,1194 @@ pub fn runScenario(gpa: Allocator, opts: Options, fault: ?sim_sys.Fault, end: ?s
     return w.violation;
 }
 
+const CompactState = struct {
+    history: core.ids.HistoryId,
+    last_input: u64,
+    awake_ns: u64,
+    next: @FieldType(core.State, "next"),
+    next_ask_line: u32,
+    ask_gather_ns: u64,
+    realise_due: bool,
+    host_port_from: u16,
+    ring_last: u64,
+    list_lens: [list_fields.len]u16,
+    payload: []u8,
+
+    const list_fields = blk: {
+        const s = @typeInfo(core.State).@"struct";
+        var count: usize = 0;
+        for (s.field_types) |F| {
+            if (@typeInfo(F) == .@"struct" and @hasDecl(F, "Item")) count += 1;
+        }
+        var names: [count][]const u8 = undefined;
+        var idx: usize = 0;
+        for (s.field_names, s.field_types) |fname, F| {
+            if (@typeInfo(F) == .@"struct" and @hasDecl(F, "Item")) {
+                names[idx] = fname;
+                idx += 1;
+            }
+        }
+        break :blk names;
+    };
+
+    comptime {
+        const handled = [_][]const u8{
+            "history",
+            "last_input",
+            "awake_ns",
+            "next",
+            "next_ask_line",
+            "ask_gather_ns",
+            "realise_due",
+            "host_port_from",
+            "ring",
+        };
+        const s = @typeInfo(core.State).@"struct";
+        for (s.field_names, s.field_types) |fname, F| {
+            const is_list = @typeInfo(F) == .@"struct" and @hasDecl(F, "Item");
+            var found = is_list;
+            if (!found) {
+                for (handled) |h| if (std.mem.eql(u8, fname, h)) {
+                    found = true;
+                    break;
+                };
+            }
+            if (!found) @compileError("CompactState missing core.State field: " ++ fname);
+        }
+    }
+
+    fn pack(gpa: Allocator, src: *const core.State) error{OutOfMemory}!CompactState {
+        var list_lens: [list_fields.len]u16 = undefined;
+        var total_bytes: usize = 0;
+        inline for (list_fields, 0..) |fname, i| {
+            const list = &@field(src.*, fname);
+            list_lens[i] = list.len;
+            total_bytes += @as(usize, list.len) * @sizeOf(@TypeOf(list.*).Item);
+        }
+        const ring_count: usize = if (src.ring.last == 0) 0 else @intCast(src.ring.last - src.ring.oldest() + 1);
+        total_bytes += ring_count * @sizeOf(api.EventRecord);
+        const payload = try gpa.alloc(u8, total_bytes);
+        var off: usize = 0;
+        inline for (list_fields, 0..) |fname, i| {
+            const list = &@field(src.*, fname);
+            const slice = list.items[0..list_lens[i]];
+            const bytes = std.mem.sliceAsBytes(slice);
+            @memcpy(payload[off..][0..bytes.len], bytes);
+            off += bytes.len;
+        }
+        if (src.ring.last > 0) {
+            var seq = src.ring.oldest();
+            while (seq <= src.ring.last) : (seq += 1) {
+                const slot = &src.ring.slots[@intCast(seq % core.events.capacity)];
+                const bytes = std.mem.asBytes(slot);
+                @memcpy(payload[off..][0..bytes.len], bytes);
+                off += bytes.len;
+            }
+        }
+        std.debug.assert(off == total_bytes);
+        return .{
+            .history = src.history,
+            .last_input = src.last_input,
+            .awake_ns = src.awake_ns,
+            .next = src.next,
+            .next_ask_line = src.next_ask_line,
+            .ask_gather_ns = src.ask_gather_ns,
+            .realise_due = src.realise_due,
+            .host_port_from = src.host_port_from,
+            .ring_last = src.ring.last,
+            .list_lens = list_lens,
+            .payload = payload,
+        };
+    }
+
+    fn deinit(self: *const CompactState, gpa: Allocator) void {
+        gpa.free(self.payload);
+    }
+
+    fn unpack(self: *const CompactState, dst: *core.State) void {
+        dst.history = self.history;
+        dst.last_input = self.last_input;
+        dst.awake_ns = self.awake_ns;
+        dst.next = self.next;
+        dst.next_ask_line = self.next_ask_line;
+        dst.ask_gather_ns = self.ask_gather_ns;
+        dst.realise_due = self.realise_due;
+        dst.host_port_from = self.host_port_from;
+        dst.ring.last = self.ring_last;
+        var off: usize = 0;
+        inline for (list_fields, 0..) |fname, i| {
+            const list = &@field(dst.*, fname);
+            list.len = self.list_lens[i];
+            const byte_len = @as(usize, self.list_lens[i]) * @sizeOf(@TypeOf(list.*).Item);
+            @memcpy(std.mem.sliceAsBytes(list.items[0..list.len]), self.payload[off..][0..byte_len]);
+            off += byte_len;
+        }
+        if (dst.ring.last > 0) {
+            var seq = dst.ring.oldest();
+            while (seq <= dst.ring.last) : (seq += 1) {
+                const slot = &dst.ring.slots[@intCast(seq % core.events.capacity)];
+                const byte_len = @sizeOf(api.EventRecord);
+                @memcpy(std.mem.asBytes(slot), self.payload[off..][0..byte_len]);
+                off += byte_len;
+            }
+        }
+        std.debug.assert(off == self.payload.len);
+    }
+};
+
+const ScopeSnap = struct {
+    dir: sys.PathBuf,
+    dir_len: usize,
+    computer: u64,
+    segment_size_max: u64,
+    fd: sys.Fd,
+    segment: u32,
+    head_segment: u32,
+    size: u64,
+    next_seq: u64,
+    prev: [32]u8,
+    last_time_ns: ?i64,
+    last_engine_event: u64,
+    dirty: bool,
+    blocks: []const recorder.Block,
+    blocks_unreserved: u64,
+
+    fn capture(gpa: Allocator, s: *const recorder.Scope) error{OutOfMemory}!ScopeSnap {
+        var out: ScopeSnap = .{
+            .dir = undefined,
+            .dir_len = s.dir_len,
+            .computer = s.computer,
+            .segment_size_max = s.segment_size_max,
+            .fd = s.fd,
+            .segment = s.segment,
+            .head_segment = s.head_segment,
+            .size = s.size,
+            .next_seq = s.next_seq,
+            .prev = s.prev,
+            .last_time_ns = s.last_time_ns,
+            .last_engine_event = s.last_engine_event,
+            .dirty = s.dirty,
+            .blocks = try gpa.dupe(recorder.Block, s.blocks.items),
+            .blocks_unreserved = s.blocks_unreserved,
+        };
+        @memcpy(out.dir[0 .. s.dir_len + 1], s.dir[0 .. s.dir_len + 1]);
+        return out;
+    }
+
+    fn deinit(self: *const ScopeSnap, gpa: Allocator) void {
+        gpa.free(self.blocks);
+    }
+
+    fn restore(self: *const ScopeSnap, gpa: Allocator, ops: *const sys.Sys, scratch: *recorder.Scratch) error{OutOfMemory}!recorder.Scope {
+        var blocks: std.ArrayList(recorder.Block) = .empty;
+        errdefer blocks.deinit(gpa);
+        // `Scope.appendLine` asserts `blocks.capacity > blocks.items.len`.
+        try blocks.ensureTotalCapacity(gpa, @max(1024, self.blocks.len + 1));
+        blocks.appendSliceAssumeCapacity(self.blocks);
+        var out: recorder.Scope = .{
+            .gpa = gpa,
+            .ops = ops,
+            .dir = undefined,
+            .dir_len = self.dir_len,
+            .computer = self.computer,
+            .segment_size_max = self.segment_size_max,
+            .fd = self.fd,
+            .segment = self.segment,
+            .head_segment = self.head_segment,
+            .size = self.size,
+            .next_seq = self.next_seq,
+            .prev = self.prev,
+            .last_time_ns = self.last_time_ns,
+            .last_engine_event = self.last_engine_event,
+            .dirty = self.dirty,
+            .blocks = blocks,
+            .scratch = scratch,
+            .blocks_unreserved = self.blocks_unreserved,
+        };
+        @memcpy(out.dir[0 .. self.dir_len + 1], self.dir[0 .. self.dir_len + 1]);
+        return out;
+    }
+};
+
+const VaultEntrySnap = struct {
+    kind: secret_vault.Kind,
+    id: api.SecretId,
+    bytes: []u8,
+};
+
+const ComputerScopeSnap = struct {
+    computer: u64,
+    scope: ScopeSnap,
+};
+
+const CountsSnap = struct {
+    computer: u64,
+    counts: recorder.counts.Counts(recorder.counts.ScopeLog),
+    has_filter: bool,
+};
+
+const RuntimeSnap = struct {
+    dir_root: sys.PathBuf,
+    dir_root_len: usize,
+    dir_lock_fd: sys.Fd,
+    dir_locked: sys.Info,
+    state: CompactState,
+    store_save: u64,
+    store_slots: u64,
+    store_log_fd: sys.Fd,
+    store_newest: @FieldType(loop.store_mod.Store, "newest"),
+    store_save_every: u32,
+    store_replayed: usize,
+    store_last_wall_ns: i64,
+    store_dropped_torn_tail: bool,
+    store_migrated: bool,
+    vault_entries: []VaultEntrySnap,
+    vault_total_entries: usize,
+    uses_own_keychain: bool,
+    own_keychain: keychain.Memory,
+    rec_history: u128,
+    rec_root: sys.PathBuf,
+    rec_root_len: usize,
+    rec_engine_scope: ScopeSnap,
+    rec_computers: []ComputerScopeSnap,
+    rec_used: std.AutoHashMapUnmanaged(u64, u64),
+    rec_tick: u64,
+    rec_segment_size_max: u64,
+    rec_unlabelled_catch_up: bool,
+    rec_counts: []CountsSnap,
+    rec_gated: bool,
+    rec_pending_cuts: @FieldType(loop.recording.Recording, "pending_cuts"),
+    seal_key: [32]u8,
+    item_digest_only: bool,
+    outputs: core.Outputs,
+    awake_base: u64,
+    awake_at_start: u64,
+    clock_due: ?u64,
+    crash_after_flushes: ?u64,
+    record_behind: bool,
+    stats: Runtime.Stats,
+
+    fn capture(gpa: Allocator, rt: *Runtime) error{OutOfMemory}!RuntimeSnap {
+        var state = try CompactState.pack(gpa, rt.store.state);
+        errdefer state.deinit(gpa);
+
+        var v_list: std.ArrayList(VaultEntrySnap) = .empty;
+        errdefer {
+            for (v_list.items) |ve| gpa.free(ve.bytes);
+            v_list.deinit(gpa);
+        }
+        for (rt.vault.entries.items) |e| {
+            if (!e.used) continue;
+            const copy = try gpa.dupe(u8, e.bytes[0..e.len]);
+            v_list.append(gpa, .{ .kind = e.kind, .id = e.id, .bytes = copy }) catch |err| {
+                gpa.free(copy);
+                return err;
+            };
+        }
+        const vault_entries = try v_list.toOwnedSlice(gpa);
+        errdefer {
+            for (vault_entries) |ve| gpa.free(ve.bytes);
+            gpa.free(vault_entries);
+        }
+
+        var own_kc = try rt.own_keychain.clone(gpa);
+        errdefer own_kc.deinit();
+
+        const rec = &rt.recording;
+        const engine_scope = try ScopeSnap.capture(gpa, &rec.engine_scope);
+        errdefer engine_scope.deinit(gpa);
+
+        var c_list = try gpa.alloc(ComputerScopeSnap, rec.computers.count());
+        var c_built: usize = 0;
+        errdefer {
+            for (c_list[0..c_built]) |*cs| cs.scope.deinit(gpa);
+            gpa.free(c_list);
+        }
+        for (rec.computers.keys(), rec.computers.values()) |cid, scope_ptr| {
+            c_list[c_built] = .{ .computer = cid, .scope = try ScopeSnap.capture(gpa, scope_ptr) };
+            c_built += 1;
+        }
+
+        var rec_used = try rec.used.clone(gpa);
+        errdefer rec_used.deinit(gpa);
+
+        var cnt_list = try gpa.alloc(CountsSnap, rec.counts.count());
+        errdefer gpa.free(cnt_list);
+        for (rec.counts.keys(), rec.counts.values(), 0..) |cid, sc_ptr, i| {
+            cnt_list[i] = .{
+                .computer = cid,
+                .counts = sc_ptr.counts,
+                .has_filter = sc_ptr.log.filter != null,
+            };
+        }
+
+        var out: RuntimeSnap = .{
+            .dir_root = undefined,
+            .dir_root_len = rt.dir.root_len,
+            .dir_lock_fd = rt.dir.lock_fd,
+            .dir_locked = rt.dir.locked,
+            .state = state,
+            .store_save = rt.store.save,
+            .store_slots = rt.store.slots,
+            .store_log_fd = rt.store.log_fd,
+            .store_newest = rt.store.newest,
+            .store_save_every = rt.store.save_every,
+            .store_replayed = rt.store.replayed,
+            .store_last_wall_ns = rt.store.last_wall_ns,
+            .store_dropped_torn_tail = rt.store.dropped_torn_tail,
+            .store_migrated = rt.store.migrated,
+            .vault_entries = vault_entries,
+            .vault_total_entries = rt.vault.entries.items.len,
+            .uses_own_keychain = rt.keychain == &rt.own_keychain_iface,
+            .own_keychain = own_kc,
+            .rec_history = rec.history,
+            .rec_root = undefined,
+            .rec_root_len = rec.root_len,
+            .rec_engine_scope = engine_scope,
+            .rec_computers = c_list,
+            .rec_used = rec_used,
+            .rec_tick = rec.tick,
+            .rec_segment_size_max = rec.segment_size_max,
+            .rec_unlabelled_catch_up = rec.unlabelled_catch_up,
+            .rec_counts = cnt_list,
+            .rec_gated = rec.gated,
+            .rec_pending_cuts = rec.pending_cuts,
+            .seal_key = rt.seal_key,
+            .item_digest_only = rt.item_digest_only,
+            .outputs = rt.outputs.*,
+            .awake_base = rt.awake_base,
+            .awake_at_start = rt.awake_at_start,
+            .clock_due = rt.clock_due,
+            .crash_after_flushes = rt.crash_after_flushes,
+            .record_behind = rt.record_behind,
+            .stats = rt.stats,
+        };
+        @memcpy(out.dir_root[0 .. rt.dir.root_len + 1], rt.dir.root[0 .. rt.dir.root_len + 1]);
+        @memcpy(out.rec_root[0 .. rec.root_len + 1], rec.root[0 .. rec.root_len + 1]);
+        return out;
+    }
+
+    fn deinit(self: *RuntimeSnap, gpa: Allocator) void {
+        self.state.deinit(gpa);
+        for (self.vault_entries) |ve| gpa.free(ve.bytes);
+        gpa.free(self.vault_entries);
+        self.own_keychain.deinit();
+        self.rec_engine_scope.deinit(gpa);
+        for (self.rec_computers) |*cs| cs.scope.deinit(gpa);
+        gpa.free(self.rec_computers);
+        self.rec_used.deinit(gpa);
+        gpa.free(self.rec_counts);
+    }
+
+    fn restore(self: *RuntimeSnap, gpa: Allocator, w: *World, buffers: loop.runtime.Buffers) error{OutOfMemory}!*Runtime {
+        const rt = try gpa.create(Runtime);
+        errdefer gpa.destroy(rt);
+
+        const slot_buf = try gpa.create([core.limits.log_slot_size]u8);
+        errdefer gpa.destroy(slot_buf);
+
+        var vault = try secret_vault.Vault.initWithBase(gpa, buffers.vault_base);
+        errdefer vault.deinit();
+        for (self.vault_entries, 0..) |ve, i| {
+            if (i >= vault.entries.items.len) try vault.reserve();
+            const e = vault.entries.items[i];
+            e.used = true;
+            e.kind = ve.kind;
+            e.id = ve.id;
+            @memcpy(e.bytes[0..ve.bytes.len], ve.bytes);
+            e.len = @intCast(ve.bytes.len);
+            e.forms.fill(e.bytes[0..e.len]);
+        }
+        while (vault.entries.items.len < self.vault_total_entries) {
+            try vault.reserve();
+        }
+
+        var own_kc = try self.own_keychain.clone(std.heap.c_allocator);
+        errdefer own_kc.deinit();
+
+        const scratch = try recorder.Scratch.init(gpa);
+        errdefer scratch.deinit();
+
+        const engine_scope = try self.rec_engine_scope.restore(gpa, &w.ops, scratch);
+        errdefer {
+            var tmp_es = engine_scope;
+            tmp_es.blocks.deinit(gpa);
+        }
+
+        var computers: std.AutoArrayHashMapUnmanaged(u64, *recorder.Scope) = .empty;
+        errdefer {
+            for (computers.values()) |s| {
+                s.blocks.deinit(gpa);
+                gpa.destroy(s);
+            }
+            computers.deinit(gpa);
+        }
+        try computers.ensureTotalCapacity(gpa, @max(core.limits.computers, self.rec_computers.len));
+        for (self.rec_computers) |*cs| {
+            const sp = try gpa.create(recorder.Scope);
+            errdefer gpa.destroy(sp);
+            sp.* = try cs.scope.restore(gpa, &w.ops, scratch);
+            computers.putAssumeCapacity(cs.computer, sp);
+        }
+
+        var used = try self.rec_used.clone(gpa);
+        errdefer used.deinit(gpa);
+        if (used.capacity() < core.limits.computers) {
+            try used.ensureTotalCapacity(gpa, core.limits.computers);
+        }
+
+        self.state.unpack(buffers.store.state);
+        buffers.outputs.* = self.outputs;
+
+        rt.* = .{
+            .gpa = gpa,
+            .ops = &w.ops,
+            .dir = .{
+                .ops = &w.ops,
+                .root = undefined,
+                .root_len = self.dir_root_len,
+                .lock_fd = self.dir_lock_fd,
+                .locked = self.dir_locked,
+            },
+            .store = .{
+                .gpa = gpa,
+                .dir = &rt.dir,
+                .ops = &w.ops,
+                .state = buffers.store.state,
+                .save = self.store_save,
+                .slots = self.store_slots,
+                .log_fd = self.store_log_fd,
+                .newest = self.store_newest,
+                .save_every = self.store_save_every,
+                .state_buf = buffers.store.state_buf,
+                .slot_buf = slot_buf,
+                .owns_buffers = false,
+                .replayed = self.store_replayed,
+                .last_wall_ns = self.store_last_wall_ns,
+                .dropped_torn_tail = self.store_dropped_torn_tail,
+                .migrated = self.store_migrated,
+            },
+            .vault = vault,
+            .keychain = undefined,
+            .own_keychain = own_kc,
+            .own_keychain_iface = undefined,
+            .recording = .{
+                .gpa = gpa,
+                .dir = &rt.dir,
+                .vault = &rt.vault,
+                .history = self.rec_history,
+                .root = undefined,
+                .root_len = self.rec_root_len,
+                .engine_scope = engine_scope,
+                .computers = computers,
+                .used = used,
+                .tick = self.rec_tick,
+                .segment_size_max = self.rec_segment_size_max,
+                .unlabelled_catch_up = self.rec_unlabelled_catch_up,
+                .scratch = scratch,
+                .counts = .empty,
+                .gated = self.rec_gated,
+                .pending_cuts = self.rec_pending_cuts,
+            },
+            .seal_key = self.seal_key,
+            .item_digest_only = self.item_digest_only,
+            .outputs = buffers.outputs,
+            .body_buf = buffers.body_buf,
+            .request = buffers.request,
+            .owns_buffers = false,
+            .awake_base = self.awake_base,
+            .awake_at_start = self.awake_at_start,
+            .clock_due = self.clock_due,
+            .crash_after_flushes = self.crash_after_flushes,
+            .record_behind = self.record_behind,
+            .stats = self.stats,
+        };
+        @memcpy(rt.dir.root[0 .. self.dir_root_len + 1], self.dir_root[0 .. self.dir_root_len + 1]);
+        @memcpy(rt.recording.root[0 .. self.rec_root_len + 1], self.rec_root[0 .. self.rec_root_len + 1]);
+        rt.own_keychain_iface = rt.own_keychain.keychain();
+        rt.keychain = if (self.uses_own_keychain) &rt.own_keychain_iface else &w.kc_iface;
+
+        // `rt` is now at its final heap address, so `errdefer` can safely tear down `counts` without
+        // leaving dangling `counts` entries.
+        errdefer {
+            for (rt.recording.counts.values()) |sc| {
+                gpa.free(sc.fields);
+                gpa.destroy(sc);
+            }
+            rt.recording.counts.deinit(gpa);
+        }
+        try rt.recording.counts.ensureTotalCapacity(gpa, self.rec_counts.len);
+        for (self.rec_counts) |*cs| {
+            const sc = try gpa.create(loop.recording.ScopeCounts);
+            errdefer gpa.destroy(sc);
+            sc.fields = try gpa.alloc(u8, 8 * recorder.counts.frame_size_max);
+            const scope_ptr = rt.recording.computers.get(cs.computer).?;
+            sc.log = .{
+                .scope = scope_ptr,
+                .filter = if (cs.has_filter) rt.recording.filter() else null,
+                .gate = &rt.recording.gated,
+            };
+            sc.counts = cs.counts;
+            sc.counts.log = &sc.log;
+            sc.counts.fields_fba = .init(sc.fields);
+            rt.recording.counts.putAssumeCapacity(cs.computer, sc);
+        }
+
+        return rt;
+    }
+};
+
+const ActionSnapshot = struct {
+    action_idx: usize,
+    start_call: u64,
+    end_call: u64,
+    machine: SimSys,
+    lying: sys.Sys.VTable,
+    step: u64,
+    drive_limit: u64,
+    harness_calls: u64,
+    history: ?api.HistoryId,
+    digests: [][32]u8,
+    acked: u64,
+    applied: u64,
+    answered: ?Answer,
+    adding: ?usize,
+    secret_before: u64,
+    given: [value_names.len]bool,
+    owners: []Owner,
+    kc: keychain.Memory,
+    src_count: ?u64,
+    src_sent: u64,
+    src_acked: u64,
+    src_hello_owed: bool,
+    receipts_seen: std.AutoHashMapUnmanaged(ReceiptKey, u64),
+    made_aside: std.AutoHashMapUnmanaged(u64, void),
+    made: std.AutoHashMapUnmanaged(u64, void),
+    session: ?u64,
+    next_number: u64,
+    proc: ?RuntimeSnap,
+
+    fn capture(gpa: Allocator, machine: *const SimSys, w: *World, action_idx: usize, start_call: u64) error{OutOfMemory}!ActionSnapshot {
+        var cloned_machine = try machine.clone(gpa);
+        errdefer cloned_machine.deinit();
+        const digests = try gpa.dupe([32]u8, w.digests.items);
+        errdefer gpa.free(digests);
+        const owners = try gpa.dupe(Owner, w.owners.items);
+        errdefer gpa.free(owners);
+        var kc = try w.kc.clone(gpa);
+        errdefer kc.deinit();
+        var receipts_seen = try w.receipts_seen.clone(gpa);
+        errdefer receipts_seen.deinit(gpa);
+        var made_aside = try w.made_aside.clone(gpa);
+        errdefer made_aside.deinit(gpa);
+        var made = try w.made.clone(gpa);
+        errdefer made.deinit(gpa);
+        const proc: ?RuntimeSnap = if (w.proc) |p| try RuntimeSnap.capture(gpa, p) else null;
+
+        return .{
+            .action_idx = action_idx,
+            .start_call = start_call,
+            .end_call = start_call,
+            .machine = cloned_machine,
+            .lying = w.lying,
+            .step = w.step,
+            .drive_limit = w.drive_limit,
+            .harness_calls = w.harness_calls,
+            .history = w.history,
+            .digests = digests,
+            .acked = w.acked,
+            .applied = w.applied,
+            .answered = w.answered,
+            .adding = w.adding,
+            .secret_before = w.secret_before,
+            .given = w.given,
+            .owners = owners,
+            .kc = kc,
+            .src_count = w.src_count,
+            .src_sent = w.src_sent,
+            .src_acked = w.src_acked,
+            .src_hello_owed = w.src_hello_owed,
+            .receipts_seen = receipts_seen,
+            .made_aside = made_aside,
+            .made = made,
+            .session = w.session,
+            .next_number = w.next_number,
+            .proc = proc,
+        };
+    }
+
+    fn deinit(self: *ActionSnapshot, gpa: Allocator) void {
+        if (self.proc) |*ps| ps.deinit(gpa);
+        self.made.deinit(gpa);
+        self.made_aside.deinit(gpa);
+        self.receipts_seen.deinit(gpa);
+        self.kc.deinit();
+        gpa.free(self.owners);
+        gpa.free(self.digests);
+        self.machine.deinit();
+    }
+};
+
+const SweepSnapshots = struct {
+    total: u64,
+    snaps: []ActionSnapshot,
+    call_to_snap: []u16,
+    call_meta: []sim_sys.CallMeta,
+    clean_actions_done: usize,
+    clean_post_h: [][16]u8,
+
+    fn deinit(self: *SweepSnapshots, gpa: Allocator) void {
+        for (self.snaps) |*s| s.deinit(gpa);
+        gpa.free(self.snaps);
+        gpa.free(self.call_to_snap);
+        gpa.free(self.call_meta);
+        gpa.free(self.clean_post_h);
+    }
+};
+
+fn buildSweepSnapshots(gpa: Allocator, opts: Options) !SweepSnapshots {
+    const buffers = try loop.runtime.Buffers.init(gpa);
+    defer buffers.deinit(gpa);
+    var o = opts;
+    o.buffers = buffers;
+
+    var trace_ops: std.ArrayList(sim_sys.CallMeta) = .empty;
+    errdefer trace_ops.deinit(gpa);
+
+    var machine: SimSys = .init(gpa, .{ .seed = o.seed });
+    defer machine.deinit();
+    var w: World = try .init(gpa, &machine, o);
+    defer w.deinit();
+    w.watch();
+    machine.trace_ops = &trace_ops;
+
+    var snaps: std.ArrayList(ActionSnapshot) = .empty;
+    errdefer {
+        for (snaps.items) |*s| s.deinit(gpa);
+        snaps.deinit(gpa);
+    }
+    try snaps.ensureTotalCapacity(gpa, o.history.len);
+
+    const clean_post_h = try gpa.alloc([16]u8, o.history.len);
+    errdefer gpa.free(clean_post_h);
+    var clean_actions_done: usize = 0;
+
+    for (o.history, 0..) |action, action_idx| {
+        const start_call = machine.calls - w.harness_calls;
+        var snap = try ActionSnapshot.capture(gpa, &machine, &w, action_idx, start_call);
+        var kept = false;
+        errdefer if (!kept) snap.deinit(gpa);
+
+        w.run(action) catch break;
+        clean_post_h[action_idx] = try canonicalStateHash(gpa, &machine, &w);
+        clean_actions_done = action_idx + 1;
+        const end_call = machine.calls - w.harness_calls;
+        if (end_call > start_call) {
+            snap.end_call = end_call;
+            snaps.appendAssumeCapacity(snap);
+            kept = true;
+        } else {
+            snap.deinit(gpa);
+        }
+    }
+    machine.trace_ops = null;
+    if (w.violation) |v| {
+        std.debug.print("the history with no fault breaks {t}: {s}\n", .{ v.property, v.text() });
+        return error.TestUnexpectedResult;
+    }
+
+    const total = machine.calls - w.harness_calls;
+    std.debug.assert(trace_ops.items.len == total);
+    const call_to_snap = try gpa.alloc(u16, @intCast(total + 1));
+    errdefer gpa.free(call_to_snap);
+    @memset(call_to_snap, std.math.maxInt(u16));
+    for (snaps.items, 0..) |*s, si| {
+        const lo: usize = @intCast(s.start_call + 1);
+        const hi: usize = @intCast(s.end_call + 1);
+        @memset(call_to_snap[lo..hi], @intCast(si));
+    }
+
+    return .{
+        .total = total,
+        .snaps = try snaps.toOwnedSlice(gpa),
+        .call_to_snap = call_to_snap,
+        .call_meta = try trace_ops.toOwnedSlice(gpa),
+        .clean_actions_done = clean_actions_done,
+        .clean_post_h = clean_post_h,
+    };
+}
+
+fn isPureReadQuery(meta: sim_sys.CallMeta) bool {
+    return switch (meta.op) {
+        .read, .pread, .stat, .fstat, .list_dir, .files_among, .realpath, .wall_clock, .awake_clock, .open_dir, .lock => true,
+        .open => meta.zero_write,
+        .write, .pwrite, .truncate, .unlink, .rmdir, .rename, .rename_or_swap, .mkdir, .flush, .flush_dir => false,
+    };
+}
+
+fn tornActsAsPreCrash(meta: sim_sys.CallMeta) bool {
+    return switch (meta.op) {
+        .write, .pwrite, .open => meta.zero_write,
+        else => true,
+    };
+}
+
+/// Maps `(meta, effect)` to a canonical representative whose `SimSys.enter` transition is identical.
+fn canonicalEffect(meta: sim_sys.CallMeta, effect: sim_sys.Effect) sim_sys.Effect {
+    return switch (effect) {
+        .fail => .fail,
+        .fail_partial => switch (meta.op) {
+            .write, .pwrite => if (meta.zero_write) .fail else .fail_partial,
+            else => .fail,
+        },
+        .fail_dropping => switch (meta.op) {
+            .flush, .flush_dir => .fail_dropping,
+            else => .fail,
+        },
+        .crash => .crash,
+        .crash_partial, .crash_zero_fill, .crash_out_of_order => if (meta.pending_len == 0) .crash else effect,
+        .crash_after => if (isPureReadQuery(meta) or (meta.pending_len == 0 and (meta.op == .flush or meta.op == .flush_dir or ((meta.op == .write or meta.op == .pwrite) and meta.zero_write)))) .crash else effect,
+        .torn => if (meta.pending_len == 0 and tornActsAsPreCrash(meta)) .crash else effect,
+    };
+}
+
+fn hashVal(h: *sim_sys.StateHasher, val: anytype) void {
+    const T = @TypeOf(val);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => h.update(&.{@intFromBool(val)}),
+        .int, .comptime_int => h.update(std.mem.asBytes(&val)),
+        .@"enum" => |e| hashVal(h, @as(e.tag_type, @backingInt(val))),
+        .optional => {
+            if (val) |x| {
+                h.update(&.{1});
+                hashVal(h, x);
+            } else {
+                h.update(&.{0});
+            }
+        },
+        .array => |a| {
+            if (a.child == u8) {
+                h.update(&val);
+            } else {
+                for (&val) |*elem| hashVal(h, elem.*);
+            }
+        },
+        .@"struct" => |s| {
+            if (comptime @hasDecl(T, "text_kind") and @hasDecl(T, "slice")) {
+                const sl = val.slice();
+                hashVal(h, sl.len);
+                h.update(sl);
+                return;
+            }
+            if (comptime @hasDecl(T, "Item") and @hasField(T, "items") and @hasField(T, "len")) {
+                const sl = val.constSlice();
+                hashVal(h, sl.len);
+                for (sl) |*elem| hashVal(h, elem.*);
+                return;
+            }
+            inline for (s.field_names) |fname| {
+                hashVal(h, @field(val, fname));
+            }
+        },
+        .@"union" => |u| {
+            if (u.tag_type == null) @compileError("hashVal unsupported untagged union: " ++ @typeName(T));
+            hashVal(h, std.meta.activeTag(val));
+            switch (val) {
+                inline else => |payload| hashVal(h, payload),
+            }
+        },
+        else => @compileError("hashVal unsupported type: " ++ @typeName(T)),
+    }
+}
+
+fn hashKeychainMemory(m: *const keychain.Memory, h: *sim_sys.StateHasher) void {
+    hashVal(h, m.locked);
+    hashVal(h, m.refuse_writes);
+    hashVal(h, m.said_store);
+    hashVal(h, m.items.count());
+    var xor_mix: u64 = 0;
+    var add_mix: u64 = 0;
+    for (m.items.keys(), m.items.values()) |k, v| {
+        var wh: std.hash.Wyhash = .init(0);
+        wh.update(std.mem.asBytes(&k.len));
+        wh.update(k);
+        wh.update(std.mem.asBytes(&v.len));
+        wh.update(v);
+        const hv = wh.final();
+        xor_mix ^= hv;
+        add_mix +%= hv *% 0x9e3779b97f4a7c15;
+    }
+    hashVal(h, xor_mix);
+    hashVal(h, add_mix);
+}
+
+fn hashScopeCanonical(machine: *const SimSys, canon_map: []const u32, h: *sim_sys.StateHasher, s: *const recorder.Scope) void {
+    hashVal(h, s.computer);
+    hashVal(h, s.dir_len);
+    h.update(s.dir[0..s.dir_len]);
+    hashVal(h, s.segment_size_max);
+    machine.hashFd(s.fd, canon_map, h);
+    hashVal(h, s.segment);
+    hashVal(h, s.head_segment);
+    hashVal(h, s.size);
+    hashVal(h, s.next_seq);
+    h.update(&s.prev);
+    hashVal(h, s.last_time_ns);
+    hashVal(h, s.last_engine_event);
+    hashVal(h, s.dirty);
+    hashVal(h, s.blocks_unreserved);
+    hashVal(h, s.blocks.items.len);
+    for (s.blocks.items) |*blk| hashVal(h, blk.*);
+}
+
+fn canonicalPreFileHash(name: []const u8, data: []const u8, disk: []const u8, h: *sim_sys.StateHasher) bool {
+    if (!std.mem.endsWith(u8, name, ".ravinerec")) return false;
+    if (!std.mem.eql(u8, data, disk)) return false;
+    const hdr_size = recorder.segment.header_size;
+    if (data.len < hdr_size) {
+        h.int(@as(u8, 10));
+        return true;
+    }
+    _ = recorder.segment.decodeHeader(data[0..hdr_size]) catch {
+        h.int(@as(u8, 11));
+        h.int(data.len == hdr_size);
+        h.update(data[0..hdr_size]);
+        return true;
+    };
+    if (data.len == hdr_size) {
+        h.int(@as(u8, 12));
+        h.update(data);
+        return true;
+    }
+    var frames: recorder.segment.Frames = .{ .bytes = data };
+    var good_end: usize = hdr_size;
+    while (true) {
+        switch (frames.next()) {
+            .line => |l| good_end = l.offset + recorder.segment.frame_header_size + l.bytes.len,
+            .end => {
+                h.int(@as(u8, 13));
+                h.int(data.len);
+                h.update(data);
+                return true;
+            },
+            .torn, .damaged => {
+                h.int(@as(u8, 14));
+                h.int(good_end);
+                h.update(data[0..good_end]);
+                return true;
+            },
+        }
+    }
+}
+
+fn hashWorldBody(
+    h: *sim_sys.StateHasher,
+    gpa: Allocator,
+    machine: *const SimSys,
+    w: *const World,
+    ignore_new_files: bool,
+    file_hasher: ?SimSys.FileContentHasher,
+) error{OutOfMemory}![]u32 {
+    const canon_map = try machine.hashCanonicalWith(gpa, ignore_new_files, false, file_hasher, h);
+    errdefer gpa.free(canon_map);
+
+    hashVal(h, w.step);
+    hashVal(h, w.drive_limit);
+    hashVal(h, w.history);
+    hashVal(h, w.acked);
+    hashVal(h, w.applied);
+    hashVal(h, w.answered);
+    hashVal(h, w.adding);
+    hashVal(h, w.secret_before);
+    hashVal(h, w.given);
+    hashVal(h, w.digests.items.len);
+    for (w.digests.items) |d| h.update(&d);
+    hashVal(h, w.owners.items.len);
+    for (w.owners.items) |ow| hashVal(h, ow);
+    hashKeychainMemory(&w.kc, h);
+    hashVal(h, w.src_count);
+    hashVal(h, w.src_sent);
+    hashVal(h, w.src_acked);
+    hashVal(h, w.src_hello_owed);
+    hashVal(h, w.session);
+    hashVal(h, w.next_number);
+
+    hashVal(h, w.receipts_seen.count());
+    {
+        var xor_mix: u64 = 0;
+        var add_mix: u64 = 0;
+        var it = w.receipts_seen.iterator();
+        while (it.next()) |e| {
+            var wh: std.hash.Wyhash = .init(0);
+            wh.update(std.mem.asBytes(&e.key_ptr.history));
+            wh.update(std.mem.asBytes(&e.key_ptr.computer));
+            wh.update(std.mem.asBytes(&e.key_ptr.checkpoint));
+            wh.update(std.mem.asBytes(e.value_ptr));
+            const hv = wh.final();
+            xor_mix ^= hv;
+            add_mix +%= hv *% 0x9e3779b97f4a7c15;
+        }
+        hashVal(h, xor_mix);
+        hashVal(h, add_mix);
+    }
+
+    inline for (.{ w.made, w.made_aside }) |map| {
+        hashVal(h, map.count());
+        var xor_mix: u64 = 0;
+        var add_mix: u64 = 0;
+        var kit = map.keyIterator();
+        while (kit.next()) |kp| {
+            const hv = std.hash.Wyhash.hash(0, std.mem.asBytes(kp));
+            xor_mix ^= hv;
+            add_mix +%= hv *% 0x9e3779b97f4a7c15;
+        }
+        hashVal(h, xor_mix);
+        hashVal(h, add_mix);
+    }
+
+    return canon_map;
+}
+
+/// Computes a 128-bit digest of the stopped-process retry state before
+/// `World.ensureStarted` reopens `Runtime`.
+fn canonicalPreHash(
+    gpa: Allocator,
+    machine: *const SimSys,
+    w: *const World,
+    tries: usize,
+    is_made: bool,
+    made: ?api.MutationCall,
+) error{OutOfMemory}![16]u8 {
+    var h: sim_sys.StateHasher = .{};
+    const file_hasher: ?SimSys.FileContentHasher = if (w.opts.planted == .none) canonicalPreFileHash else null;
+    const canon_map = try hashWorldBody(&h, gpa, machine, w, true, file_hasher);
+    gpa.free(canon_map);
+    hashVal(&h, tries);
+    hashVal(&h, is_made);
+    hashVal(&h, made);
+    return h.final();
+}
+
+/// Computes a 128-bit digest of every mutable byte affecting subsequent actions
+/// or recovery verification (`SimSys`, `World`, `Runtime`).
+fn canonicalStateHash(gpa: Allocator, machine: *const SimSys, w: *const World) error{OutOfMemory}![16]u8 {
+    var h: sim_sys.StateHasher = .{};
+    const canon_map = try hashWorldBody(&h, gpa, machine, w, false, null);
+    defer gpa.free(canon_map);
+
+    hashVal(&h, w.proc != null);
+    if (w.proc) |rt| {
+        hashVal(&h, rt.dir.root_len);
+        h.update(rt.dir.root[0..rt.dir.root_len]);
+        hashVal(&h, rt.dir.locked);
+        machine.hashFd(rt.dir.lock_fd, canon_map, &h);
+
+        hashVal(&h, rt.store.save);
+        hashVal(&h, rt.store.slots);
+        hashVal(&h, rt.store.newest);
+        hashVal(&h, rt.store.save_every);
+        machine.hashFd(rt.store.log_fd, canon_map, &h);
+        hashVal(&h, rt.store.last_wall_ns);
+        hashVal(&h, rt.store.dropped_torn_tail);
+        hashVal(&h, rt.store.migrated);
+        const st_digest = api.digest(core.State, rt.store.state);
+        h.update(&st_digest);
+
+        h.update(&rt.seal_key);
+        hashVal(&h, rt.item_digest_only);
+        hashVal(&h, rt.awake_base);
+        hashVal(&h, rt.awake_at_start);
+        hashVal(&h, rt.clock_due);
+        hashVal(&h, rt.crash_after_flushes);
+        hashVal(&h, rt.record_behind);
+
+        hashVal(&h, rt.vault.entries.items.len);
+        var active_vault: usize = 0;
+        for (rt.vault.entries.items) |e| {
+            if (!e.used) continue;
+            active_vault += 1;
+            hashVal(&h, e.kind);
+            hashVal(&h, e.id);
+            hashVal(&h, e.len);
+            h.update(e.bytes[0..e.len]);
+        }
+        hashVal(&h, active_vault);
+
+        const uses_own = rt.keychain == &rt.own_keychain_iface;
+        hashVal(&h, uses_own);
+        if (uses_own) hashKeychainMemory(&rt.own_keychain, &h);
+
+        const rec = &rt.recording;
+        hashVal(&h, rec.history);
+        hashVal(&h, rec.root_len);
+        h.update(rec.root[0..rec.root_len]);
+        hashVal(&h, rec.tick);
+        hashVal(&h, rec.segment_size_max);
+        hashVal(&h, rec.unlabelled_catch_up);
+        hashVal(&h, rec.gated);
+        for (&rec.pending_cuts) |*pc| {
+            hashVal(&h, pc.len);
+            if (pc.len > 0) {
+                hashVal(&h, pc.computer);
+                hashVal(&h, pc.op);
+                for (pc.cuts[0..pc.len]) |cut| hashVal(&h, cut);
+            }
+        }
+        hashScopeCanonical(machine, canon_map, &h, &rec.engine_scope);
+
+        hashVal(&h, rec.computers.count());
+        {
+            var xor_mix: u64 = 0;
+            var add_mix: u64 = 0;
+            for (rec.computers.keys(), rec.computers.values()) |cid, sp| {
+                var sh: sim_sys.StateHasher = .{};
+                hashVal(&sh, cid);
+                hashScopeCanonical(machine, canon_map, &sh, sp);
+                const dig = sh.final();
+                const hv = std.mem.readInt(u64, dig[0..8], .little);
+                const hv2 = std.mem.readInt(u64, dig[8..16], .little);
+                xor_mix ^= hv;
+                add_mix +%= hv2;
+            }
+            hashVal(&h, xor_mix);
+            hashVal(&h, add_mix);
+        }
+
+        hashVal(&h, rec.used.count());
+        {
+            var xor_mix: u64 = 0;
+            var add_mix: u64 = 0;
+            var uit = rec.used.iterator();
+            while (uit.next()) |e| {
+                var wh: std.hash.Wyhash = .init(0);
+                wh.update(std.mem.asBytes(e.key_ptr));
+                wh.update(std.mem.asBytes(e.value_ptr));
+                const hv = wh.final();
+                xor_mix ^= hv;
+                add_mix +%= hv *% 0x9e3779b97f4a7c15;
+            }
+            hashVal(&h, xor_mix);
+            hashVal(&h, add_mix);
+        }
+
+        hashVal(&h, rec.counts.count());
+        {
+            var xor_mix: u64 = 0;
+            var add_mix: u64 = 0;
+            for (rec.counts.keys(), rec.counts.values()) |cid, sc| {
+                var ch: sim_sys.StateHasher = .{};
+                hashVal(&ch, cid);
+                hashVal(&ch, sc.log.filter != null);
+                hashVal(&ch, sc.counts.next_count);
+                hashVal(&ch, sc.counts.slots);
+                hashVal(&ch, sc.counts.silence_after_ns);
+                hashVal(&ch, sc.counts.stale_frames);
+                hashVal(&ch, sc.counts.violations);
+                hashVal(&ch, sc.counts.planted);
+                const dig = ch.final();
+                const hv = std.mem.readInt(u64, dig[0..8], .little);
+                const hv2 = std.mem.readInt(u64, dig[8..16], .little);
+                xor_mix ^= hv;
+                add_mix +%= hv2;
+            }
+            hashVal(&h, xor_mix);
+            hashVal(&h, add_mix);
+        }
+    }
+
+    return h.final();
+}
+
+fn restoreWorldFromSnapshot(
+    gpa: Allocator,
+    snap: *ActionSnapshot,
+    opts: Options,
+    shared_forms: *const [value_names.len][]const []u8,
+    shared_matchers: *const [4]SecretMatcher,
+    worker_body: *[api.body_size_max]u8,
+    machine: *SimSys,
+    w: *World,
+) !void {
+    w.* = .{
+        .gpa = gpa,
+        .machine = machine,
+        .opts = opts,
+        .ops = machine.ops(),
+        .lying = snap.lying,
+        .rng = .init(opts.seed ^ 0x5eed_10_0b),
+        .step = snap.step,
+        .drive_limit = snap.drive_limit,
+        .harness_calls = snap.harness_calls,
+        .body = worker_body,
+        .owns_body = false,
+        .history = snap.history,
+        .acked = snap.acked,
+        .applied = snap.applied,
+        .answered = snap.answered,
+        .adding = snap.adding,
+        .secret_before = snap.secret_before,
+        .given = snap.given,
+        .kc = try snap.kc.clone(gpa),
+        .src_count = snap.src_count,
+        .src_sent = snap.src_sent,
+        .src_acked = snap.src_acked,
+        .src_hello_owed = snap.src_hello_owed,
+        .forms = shared_forms.*,
+        .owns_forms = false,
+        .shared_matchers = shared_matchers,
+        .session = snap.session,
+        .next_number = snap.next_number,
+    };
+    errdefer w.deinit();
+
+    try w.digests.appendSlice(gpa, snap.digests);
+    try w.owners.appendSlice(gpa, snap.owners);
+    w.receipts_seen = try snap.receipts_seen.clone(gpa);
+    w.made_aside = try snap.made_aside.clone(gpa);
+    w.made = try snap.made.clone(gpa);
+    w.kc_iface = w.kc.keychain();
+    if (snap.proc) |*ps| {
+        w.proc = try ps.restore(gpa, w, opts.buffers.?);
+    }
+    w.watch();
+}
+
+fn finishWorldSuffix(
+    machine: *SimSys,
+    w: *World,
+    remaining: []const Action,
+    end: ?sim_sys.Crash,
+    stats: *Stats,
+) ?Violation {
+    for (remaining) |action| w.run(action) catch break;
+    w.finish(end);
+    if (w.violation == null) machine.expectNoLeaks() catch |err| w.fail(.descriptors_closed, "{t} at the end", .{err});
+    add(stats, &w.stats);
+    return w.violation;
+}
+
+fn runSuffixFromSnapshot(
+    gpa: Allocator,
+    snap: *ActionSnapshot,
+    opts: Options,
+    shared_forms: *const [value_names.len][]const []u8,
+    shared_matchers: *const [4]SecretMatcher,
+    worker_body: *[api.body_size_max]u8,
+    end: ?sim_sys.Crash,
+    stats: *Stats,
+) !?Violation {
+    var machine = try snap.machine.clone(gpa);
+    defer machine.deinit();
+    machine.prng = .init(opts.seed);
+
+    var w: World = undefined;
+    try restoreWorldFromSnapshot(gpa, snap, opts, shared_forms, shared_matchers, worker_body, &machine, &w);
+    defer w.deinit();
+
+    return finishWorldSuffix(&machine, &w, opts.history[snap.action_idx..], end, stats);
+}
+
 /// The calls the process makes in the scripted history with no fault: its own, none of those
 /// the harness makes to check what it left.
 pub fn cleanCalls(gpa: Allocator, opts: Options) !u64 {
@@ -2203,8 +3957,6 @@ pub fn cleanCalls(gpa: Allocator, opts: Options) !u64 {
     return machine.calls - w.harness_calls;
 }
 
-/// Runs the scripted history once for every `stride`-th call the process makes and every effect,
-/// the fault on that call; after the history, the machine stops again as each kind of crash, or
 const workers_max: usize = 16;
 
 fn workerCount(tasks: usize) usize {
@@ -2212,120 +3964,796 @@ fn workerCount(tasks: usize) usize {
     return @min(workers_max, @min(@max(tasks, 1), @max(cpus, 1)));
 }
 
-/// cleanly. Every fault must strike its call.
-pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violation {
-    const total = try cleanCalls(gpa, opts);
-    if (total == 0) return null;
-    const ends = [_]?sim_sys.Crash{ null, .lose_all, .keep_first, .zero_fill, .out_of_order };
-    const effects = std.enums.values(sim_sys.Effect);
-    const call_slots: usize = @intCast((total - 1) / stride + 1);
-    const total_tasks = call_slots * effects.len;
-    const n_workers = workerCount(total_tasks);
-    var next_task: std.atomic.Value(usize) = .init(0);
-    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+const sweep_ends = [_]?sim_sys.Crash{ null, .lose_all, .keep_first, .zero_fill, .out_of_order };
+const sweep_effects = std.enums.values(sim_sys.Effect);
 
-    const Ctx = struct {
-        opts: Options,
-        stride: u64,
-        total: u64,
-        total_tasks: usize,
-        next_task: *std.atomic.Value(usize),
+const SweepWorkerFail = struct {
+    fail_idx: usize = std.math.maxInt(usize),
+    fail_k: u64 = 0,
+    fail_effect: sim_sys.Effect = .crash,
+    fail_end: ?sim_sys.Crash = null,
+    v: ?Violation = null,
+    err: ?anyerror = null,
+
+    fn record(
+        self: *SweepWorkerFail,
         stop_at: *std.atomic.Value(usize),
-    };
-    const Worker = struct {
-        dbg: std.heap.DebugAllocator(.{}) = .init,
-        local: Stats = .{},
-        fail_idx: usize = std.math.maxInt(usize),
-        fail_k: u64 = 0,
-        fail_effect: sim_sys.Effect = .crash,
-        fail_end: ?sim_sys.Crash = null,
-        v: ?Violation = null,
-        err: ?anyerror = null,
+        idx: usize,
+        k: u64,
+        eff: sim_sys.Effect,
+        end: ?sim_sys.Crash,
+        v: ?Violation,
+        err: ?anyerror,
+    ) void {
+        if (idx < self.fail_idx) {
+            self.fail_idx = idx;
+            self.fail_k = k;
+            self.fail_effect = eff;
+            self.fail_end = end;
+            self.v = v;
+            self.err = err;
+        }
+        _ = stop_at.fetchMin(idx, .acq_rel);
+    }
+};
 
-        fn run(self: *@This(), ctx: *const Ctx) void {
-            const alloc = self.dbg.allocator();
-            const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
-                self.err = err;
-                self.fail_idx = 0;
-                _ = ctx.stop_at.fetchMin(0, .acq_rel);
-                return;
+const SweepJob = struct {
+    const ActionDedup = struct {
+        mu: sys.Mutex = .{},
+        pre_to_post: std.AutoHashMapUnmanaged([16]u8, [16]u8) = .empty,
+        post_seen: std.AutoHashMapUnmanaged([16]u8, u5) = .empty,
+
+        fn deinit(d: *@This(), alloc: Allocator) void {
+            d.pre_to_post.deinit(alloc);
+            d.post_seen.deinit(alloc);
+        }
+
+        fn isPreFullyCovered(d: *@This(), pre_h: [16]u8, ends_here: u5) bool {
+            d.mu.lock();
+            defer d.mu.unlock();
+            const post_h = d.pre_to_post.get(pre_h) orelse return false;
+            const tested = d.post_seen.get(post_h) orelse 0;
+            return (ends_here & ~tested) == 0;
+        }
+
+        fn reservePost(d: *@This(), alloc: Allocator, post_h: [16]u8, ends_here: u5) error{OutOfMemory}!u5 {
+            d.mu.lock();
+            defer d.mu.unlock();
+            const gop = try d.post_seen.getOrPut(alloc, post_h);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            const todo = ends_here & ~gop.value_ptr.*;
+            gop.value_ptr.* |= todo;
+            return todo;
+        }
+
+        fn recordPreAndReservePost(
+            d: *@This(),
+            alloc: Allocator,
+            pre_h: [16]u8,
+            post_h: [16]u8,
+            ends_here: u5,
+        ) error{OutOfMemory}!u5 {
+            d.mu.lock();
+            defer d.mu.unlock();
+            try d.pre_to_post.put(alloc, pre_h, post_h);
+            const gop = try d.post_seen.getOrPut(alloc, post_h);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            const todo = ends_here & ~gop.value_ptr.*;
+            gop.value_ptr.* |= todo;
+            return todo;
+        }
+    };
+
+    const StepDedup = struct {
+        mu: sys.Mutex = .{},
+        seen: std.AutoHashMapUnmanaged([16]u8, u5) = .empty,
+
+        fn deinit(d: *@This(), alloc: Allocator) void {
+            d.seen.deinit(alloc);
+        }
+
+        fn reserve(d: *@This(), alloc: Allocator, h: [16]u8, ends_here: u5) error{OutOfMemory}!u5 {
+            d.mu.lock();
+            defer d.mu.unlock();
+            const gop = try d.seen.getOrPut(alloc, h);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            const todo = ends_here & ~gop.value_ptr.*;
+            gop.value_ptr.* |= todo;
+            return todo;
+        }
+    };
+
+    const Chunk = struct {
+        snap_idx: usize,
+        slot_lo: usize,
+        slot_hi: usize,
+    };
+
+    const PreBucket = struct {
+        snap: ActionSnapshot,
+        pre_h: [16]u8,
+        seed: u64,
+        tries: usize,
+        is_made: bool,
+        made: ?api.MutationCall,
+        ends_mask: u5,
+        rep_idx: usize,
+        rep_k: u64,
+        rep_eff: sim_sys.Effect,
+        end_rep_idx: [sweep_ends.len]usize,
+        end_rep_eff: [sweep_ends.len]sim_sys.Effect,
+    };
+
+    gpa: Allocator,
+    opts: Options,
+    stride: u64,
+    shared_forms: [value_names.len][]const []u8,
+    shared_matchers: [4]SecretMatcher,
+    snap_pool: *PoolAllocator,
+    snapshots: SweepSnapshots,
+    total: u64,
+    call_slots: usize,
+    dedups: []ActionDedup,
+    step_dedups: []StepDedup,
+    scope_cache: ScopeCheckCache,
+    finish_dedup: FinishDedup,
+    chunks: []Chunk,
+    next_chunk: std.atomic.Value(usize),
+    stop_at: std.atomic.Value(usize),
+    clean_ends_mask: std.atomic.Value(u8),
+
+    fn init(self: *SweepJob, gpa: Allocator, opts: Options, stride: u64) !void {
+        self.gpa = gpa;
+        self.opts = opts;
+        self.stride = stride;
+        self.shared_forms[0] = try forms(gpa, opts.values.first);
+        errdefer freeForms(gpa, self.shared_forms[0]);
+        self.shared_forms[1] = try forms(gpa, opts.values.second);
+        errdefer freeForms(gpa, self.shared_forms[1]);
+        for (0..4) |mask| {
+            const active = [2]bool{ mask & 1 != 0, mask & 2 != 0 };
+            self.shared_matchers[mask] = SecretMatcher.initFromForms(&self.shared_forms, &active);
+        }
+
+        const snap_pool = try PoolAllocator.createOnHeap(gpa);
+        errdefer snap_pool.destroyOnHeap();
+        self.snap_pool = snap_pool;
+
+        self.snapshots = try buildSweepSnapshots(snap_pool.allocator(), opts);
+        errdefer self.snapshots.deinit(snap_pool.allocator());
+        self.total = self.snapshots.total;
+        if (self.total == 0) {
+            self.call_slots = 0;
+            self.dedups = &.{};
+            self.step_dedups = &.{};
+            self.chunks = &.{};
+            self.scope_cache = .init(gpa);
+            self.finish_dedup = .init(gpa);
+            self.next_chunk = .init(0);
+            self.stop_at = .init(std.math.maxInt(usize));
+            self.clean_ends_mask = .init(0);
+            return;
+        }
+
+        self.call_slots = @intCast((self.total - 1) / stride + 1);
+        self.dedups = try gpa.alloc(ActionDedup, self.snapshots.snaps.len);
+        for (self.dedups) |*d| d.* = .{};
+        errdefer {
+            for (self.dedups) |*d| d.deinit(gpa);
+            gpa.free(self.dedups);
+        }
+
+        self.step_dedups = try gpa.alloc(StepDedup, opts.history.len + 1);
+        for (self.step_dedups) |*d| d.* = .{};
+        errdefer {
+            for (self.step_dedups) |*d| d.deinit(gpa);
+            gpa.free(self.step_dedups);
+        }
+
+        self.scope_cache = .init(gpa);
+        errdefer self.scope_cache.deinit();
+
+        self.finish_dedup = .init(gpa);
+        errdefer self.finish_dedup.deinit();
+
+        const chunk_slots: usize = 64;
+        var chunk_list: std.ArrayList(Chunk) = .empty;
+        errdefer chunk_list.deinit(gpa);
+        for (self.snapshots.snaps, 0..) |*s, si| {
+            const first_slot: usize = @intCast((s.start_call + stride - 1) / stride);
+            const end_slot: usize = @intCast((s.end_call - 1) / stride + 1);
+            var lo = first_slot;
+            while (lo < @min(end_slot, self.call_slots)) {
+                const hi = @min(lo + chunk_slots, @min(end_slot, self.call_slots));
+                try chunk_list.append(gpa, .{ .snap_idx = si, .slot_lo = lo, .slot_hi = hi });
+                lo = hi;
+            }
+        }
+        self.chunks = try chunk_list.toOwnedSlice(gpa);
+        std.mem.sort(Chunk, self.chunks, self.snapshots.snaps, struct {
+            fn less(snaps: []const ActionSnapshot, a: Chunk, b: Chunk) bool {
+                const wa = a.slot_hi - a.slot_lo;
+                const wb = b.slot_hi - b.slot_lo;
+                if (wa != wb) return wa > wb;
+                return snaps[a.snap_idx].action_idx < snaps[b.snap_idx].action_idx;
+            }
+        }.less);
+        self.next_chunk = .init(0);
+        self.stop_at = .init(std.math.maxInt(usize));
+        self.clean_ends_mask = .init(0);
+    }
+
+    fn deinit(self: *SweepJob) void {
+        self.gpa.free(self.chunks);
+        self.finish_dedup.deinit();
+        self.scope_cache.deinit();
+        for (self.step_dedups) |*d| d.deinit(self.gpa);
+        self.gpa.free(self.step_dedups);
+        for (self.dedups) |*d| d.deinit(self.gpa);
+        self.gpa.free(self.dedups);
+        self.snapshots.deinit(self.snap_pool.allocator());
+        self.snap_pool.destroyOnHeap();
+        freeForms(self.gpa, self.shared_forms[1]);
+        freeForms(self.gpa, self.shared_forms[0]);
+    }
+
+    fn streamSuffix(
+        self: *SweepJob,
+        alloc: Allocator,
+        buffers: loop.runtime.Buffers,
+        worker_body: *[api.body_size_max]u8,
+        local: *Stats,
+        fail: *SweepWorkerFail,
+        action_idx: usize,
+        post_h: [16]u8,
+        seed: u64,
+        todo: u5,
+        machine: *SimSys,
+        w: *World,
+        machine_live: *bool,
+        world_live: *bool,
+        rep_idx: usize,
+        rep_k: u64,
+        rep_eff: sim_sys.Effect,
+        end_rep_idx: *const [sweep_ends.len]usize,
+        end_rep_eff: *const [sweep_ends.len]sim_sys.Effect,
+    ) bool {
+        if (todo == 0) {
+            add(local, &w.stats);
+            return true;
+        }
+        var suffix_todo = todo;
+        if (action_idx < self.snapshots.clean_actions_done and std.mem.eql(u8, &post_h, &self.snapshots.clean_post_h[action_idx])) {
+            const prev = self.clean_ends_mask.fetchOr(suffix_todo, .acq_rel);
+            suffix_todo &= ~@as(u5, @truncate(prev));
+            if (suffix_todo == 0) {
+                add(local, &w.stats);
+                return true;
+            }
+        }
+        const earliestEnd = struct {
+            fn f(mask: u5, idx_arr: *const [sweep_ends.len]usize) usize {
+                var best: usize = 0;
+                var best_idx: usize = std.math.maxInt(usize);
+                var b = mask;
+                while (b != 0) {
+                    const ei: usize = @ctz(b);
+                    b &= b - 1;
+                    if (idx_arr[ei] < best_idx) {
+                        best_idx = idx_arr[ei];
+                        best = ei;
+                    }
+                }
+                return best;
+            }
+        }.f;
+        suffix_todo = self.step_dedups[action_idx + 1].reserve(self.gpa, post_h, suffix_todo) catch |err| {
+            const fail_ei = earliestEnd(suffix_todo, end_rep_idx);
+            const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[fail_ei] / sweep_effects.len)) * self.stride;
+            fail.record(&self.stop_at, end_rep_idx[fail_ei], call_k, end_rep_eff[fail_ei], sweep_ends[fail_ei], null, err);
+            return false;
+        };
+        if (suffix_todo == 0) {
+            add(local, &w.stats);
+            return true;
+        }
+
+        const next_action_idx = action_idx + 1;
+        var step_i = next_action_idx;
+        var stopped_early = false;
+        while (step_i < self.opts.history.len) : (step_i += 1) {
+            w.run(self.opts.history[step_i]) catch {
+                stopped_early = true;
+                break;
             };
-            defer buffers.deinit(alloc);
-            while (true) {
-                const idx = ctx.next_task.fetchAdd(1, .monotonic);
-                if (idx >= ctx.total_tasks or idx >= ctx.stop_at.load(.acquire)) return;
-                const k: u64 = 1 + @as(u64, @intCast(idx / effects.len)) * ctx.stride;
-                const effect = effects[idx % effects.len];
-                var o = ctx.opts;
-                o.seed = ctx.opts.seed *% 7919 +% k;
-                o.buffers = buffers;
-                const end = ends[idx % ends.len];
-                const found = runScenario(alloc, o, .{ .at = k, .effect = effect }, end, &self.local) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    self.fail_k = k;
-                    self.fail_effect = effect;
-                    _ = ctx.stop_at.fetchMin(idx, .acq_rel);
-                    return;
+            if (w.violation != null) {
+                stopped_early = true;
+                break;
+            }
+            const rel = step_i - next_action_idx;
+            const is_last = (step_i + 1 == self.opts.history.len);
+            const check_here = is_last or rel == 1 or (rel & 7) == 7 or self.opts.history[step_i] == .save;
+            if (check_here) {
+                const cur_h = canonicalStateHash(alloc, machine, w) catch |err| {
+                    const fail_ei = earliestEnd(suffix_todo, end_rep_idx);
+                    const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[fail_ei] / sweep_effects.len)) * self.stride;
+                    fail.record(&self.stop_at, end_rep_idx[fail_ei], call_k, end_rep_eff[fail_ei], sweep_ends[fail_ei], null, err);
+                    return false;
+                };
+                if (step_i < self.snapshots.clean_actions_done and std.mem.eql(u8, &cur_h, &self.snapshots.clean_post_h[step_i])) {
+                    const prev = self.clean_ends_mask.fetchOr(suffix_todo, .acq_rel);
+                    suffix_todo &= ~@as(u5, @truncate(prev));
+                    if (suffix_todo == 0) {
+                        add(local, &w.stats);
+                        return true;
+                    }
+                }
+                suffix_todo = self.step_dedups[step_i + 1].reserve(self.gpa, cur_h, suffix_todo) catch |err| {
+                    const fail_ei = earliestEnd(suffix_todo, end_rep_idx);
+                    const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[fail_ei] / sweep_effects.len)) * self.stride;
+                    fail.record(&self.stop_at, end_rep_idx[fail_ei], call_k, end_rep_eff[fail_ei], sweep_ends[fail_ei], null, err);
+                    return false;
+                };
+                if (suffix_todo == 0) {
+                    add(local, &w.stats);
+                    return true;
+                }
+            }
+        }
+
+        if (stopped_early and w.violation != null) {
+            const fail_ei = earliestEnd(suffix_todo, end_rep_idx);
+            const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[fail_ei] / sweep_effects.len)) * self.stride;
+            add(local, &w.stats);
+            fail.record(&self.stop_at, end_rep_idx[fail_ei], call_k, end_rep_eff[fail_ei], sweep_ends[fail_ei], w.violation, null);
+            return false;
+        }
+
+        if (machine.pendingCount() == 0) {
+            const crash_bits = suffix_todo & 0b11110;
+            if (crash_bits != 0) {
+                const keep_crash: u5 = @as(u5, 1) << @intCast(earliestEnd(crash_bits, end_rep_idx));
+                suffix_todo = (suffix_todo & 1) | keep_crash;
+            }
+        }
+        var last_end_i: usize = 0;
+        var first_end_i: [sweep_ends.len]usize = undefined;
+        var n_extra: usize = 0;
+        var bits = suffix_todo;
+        while (bits != 0) {
+            const ei: usize = @ctz(bits);
+            bits &= bits - 1;
+            if (bits == 0) {
+                last_end_i = ei;
+            } else {
+                first_end_i[n_extra] = ei;
+                n_extra += 1;
+            }
+        }
+
+        var o = self.opts;
+        o.seed = seed;
+        o.buffers = buffers;
+        o.scope_cache = &self.scope_cache;
+        o.finish_dedup = if (self.opts.planted == .none) &self.finish_dedup else null;
+
+        if (n_extra > 0) {
+            var end_snap = ActionSnapshot.capture(alloc, machine, w, self.opts.history.len, 0) catch |err| {
+                fail.record(&self.stop_at, rep_idx, rep_k, rep_eff, sweep_ends[last_end_i], null, err);
+                return false;
+            };
+            defer end_snap.deinit(alloc);
+
+            if (finishWorldSuffix(machine, w, &.{}, sweep_ends[last_end_i], local)) |v| {
+                const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[last_end_i] / sweep_effects.len)) * self.stride;
+                fail.record(&self.stop_at, end_rep_idx[last_end_i], call_k, end_rep_eff[last_end_i], sweep_ends[last_end_i], v, null);
+            }
+            w.deinit();
+            world_live.* = false;
+            machine.deinit();
+            machine_live.* = false;
+
+            for (first_end_i[0..n_extra]) |ei| {
+                if (end_rep_idx[ei] >= self.stop_at.load(.acquire)) continue;
+                const found = runSuffixFromSnapshot(alloc, &end_snap, o, &self.shared_forms, &self.shared_matchers, worker_body, sweep_ends[ei], local) catch |err| {
+                    const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[ei] / sweep_effects.len)) * self.stride;
+                    fail.record(&self.stop_at, end_rep_idx[ei], call_k, end_rep_eff[ei], sweep_ends[ei], null, err);
+                    return false;
                 };
                 if (found) |v| {
-                    self.v = v;
-                    self.fail_idx = idx;
-                    self.fail_k = k;
-                    self.fail_effect = effect;
-                    self.fail_end = end;
-                    _ = ctx.stop_at.fetchMin(idx, .acq_rel);
+                    const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[ei] / sweep_effects.len)) * self.stride;
+                    fail.record(&self.stop_at, end_rep_idx[ei], call_k, end_rep_eff[ei], sweep_ends[ei], v, null);
+                }
+            }
+            return fail.v == null;
+        } else {
+            if (finishWorldSuffix(machine, w, &.{}, sweep_ends[last_end_i], local)) |v| {
+                const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[last_end_i] / sweep_effects.len)) * self.stride;
+                fail.record(&self.stop_at, end_rep_idx[last_end_i], call_k, end_rep_eff[last_end_i], sweep_ends[last_end_i], v, null);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    fn recordPreBucket(
+        self: *SweepJob,
+        alloc: Allocator,
+        dedup: *ActionDedup,
+        pre_map: *std.AutoHashMapUnmanaged([16]u8, PreBucket),
+        snap_action_idx: usize,
+        machine: *const SimSys,
+        w: *World,
+        pre_h: [16]u8,
+        seed: u64,
+        pre_gate: World.PreStartGate,
+        ends_here: u5,
+        rep_idx_val: usize,
+        rep_k_val: u64,
+        rep_eff_val: sim_sys.Effect,
+        end_rep_idx_val: *const [sweep_ends.len]usize,
+        end_rep_eff_val: *const [sweep_ends.len]sim_sys.Effect,
+        fail: *SweepWorkerFail,
+    ) bool {
+        if (dedup.isPreFullyCovered(pre_h, ends_here)) return true;
+        const gop = pre_map.getOrPut(alloc, pre_h) catch |err| {
+            fail.record(&self.stop_at, rep_idx_val, rep_k_val, rep_eff_val, sweep_ends[rep_idx_val % sweep_ends.len], null, err);
+            return false;
+        };
+        if (!gop.found_existing) {
+            const pre_snap = ActionSnapshot.capture(alloc, machine, w, snap_action_idx, 0) catch |err| {
+                _ = pre_map.remove(pre_h);
+                fail.record(&self.stop_at, rep_idx_val, rep_k_val, rep_eff_val, sweep_ends[rep_idx_val % sweep_ends.len], null, err);
+                return false;
+            };
+            gop.value_ptr.* = .{
+                .snap = pre_snap,
+                .pre_h = pre_h,
+                .seed = seed,
+                .tries = pre_gate.tries,
+                .is_made = pre_gate.is_made,
+                .made = pre_gate.made,
+                .ends_mask = ends_here,
+                .rep_idx = rep_idx_val,
+                .rep_k = rep_k_val,
+                .rep_eff = rep_eff_val,
+                .end_rep_idx = end_rep_idx_val.*,
+                .end_rep_eff = end_rep_eff_val.*,
+            };
+        } else {
+            const b = gop.value_ptr;
+            b.ends_mask |= ends_here;
+            if (rep_idx_val < b.rep_idx) {
+                b.rep_idx = rep_idx_val;
+                b.rep_k = rep_k_val;
+                b.rep_eff = rep_eff_val;
+            }
+            for (0..sweep_ends.len) |ei| {
+                if (end_rep_idx_val[ei] < b.end_rep_idx[ei]) {
+                    b.end_rep_idx[ei] = end_rep_idx_val[ei];
+                    b.end_rep_eff[ei] = end_rep_eff_val[ei];
+                }
+            }
+        }
+        return true;
+    }
+
+    fn runWorker(
+        self: *SweepJob,
+        alloc: Allocator,
+        buffers: loop.runtime.Buffers,
+        worker_body: *[api.body_size_max]u8,
+        local: *Stats,
+        fail: *SweepWorkerFail,
+    ) void {
+        if (self.total == 0) return;
+
+        var pre_map: std.AutoHashMapUnmanaged([16]u8, PreBucket) = .empty;
+        defer {
+            var it = pre_map.valueIterator();
+            while (it.next()) |b| b.snap.deinit(alloc);
+            pre_map.deinit(alloc);
+        }
+
+        var base_o = self.opts;
+        base_o.buffers = buffers;
+        base_o.scope_cache = &self.scope_cache;
+        base_o.finish_dedup = if (self.opts.planted == .none) &self.finish_dedup else null;
+
+        while (true) {
+            const ci_chunk = self.next_chunk.fetchAdd(1, .monotonic);
+            if (ci_chunk >= self.chunks.len) return;
+            const chunk = self.chunks[ci_chunk];
+            if (chunk.slot_lo * sweep_effects.len >= self.stop_at.load(.acquire)) return;
+            const si = chunk.snap_idx;
+            const snap = &self.snapshots.snaps[si];
+            const dedup = &self.dedups[si];
+            defer {
+                var pit = pre_map.valueIterator();
+                while (pit.next()) |b| b.snap.deinit(alloc);
+                pre_map.clearRetainingCapacity();
+            }
+
+            // Stage 1: run canonical (k, effect) pairs in this chunk up to pre-restart stop or action completion.
+            var slot = chunk.slot_lo;
+            while (slot < chunk.slot_hi) : (slot += 1) {
+                const k: u64 = 1 + @as(u64, @intCast(slot)) * self.stride;
+                if (slot * sweep_effects.len >= self.stop_at.load(.acquire)) break;
+
+                const meta = self.snapshots.call_meta[@intCast(k - 1)];
+                var active_mask: [sweep_effects.len]u5 = @splat(0);
+                var rep_idx: [sweep_effects.len]usize = @splat(0);
+                var end_rep_idx: [sweep_effects.len][sweep_ends.len]usize = @splat(@splat(std.math.maxInt(usize)));
+                var end_rep_eff: [sweep_effects.len][sweep_ends.len]sim_sys.Effect = undefined;
+                for (sweep_effects, 0..) |eff, ei| {
+                    const idx = slot * sweep_effects.len + ei;
+                    const end_i = idx % sweep_ends.len;
+                    const canon = canonicalEffect(meta, eff);
+                    const ci = @backingInt(canon);
+                    const bit = @as(u5, 1) << @intCast(end_i);
+                    if (active_mask[ci] == 0 or idx < rep_idx[ci]) rep_idx[ci] = idx;
+                    if (idx < end_rep_idx[ci][end_i]) {
+                        end_rep_idx[ci][end_i] = idx;
+                        end_rep_eff[ci][end_i] = eff;
+                    }
+                    active_mask[ci] |= bit;
+                }
+
+                var skip_forked: [sweep_effects.len]bool = @splat(false);
+                for (sweep_effects, 0..) |canon_eff, ci| {
+                    if (skip_forked[ci]) continue;
+                    const ends_here = active_mask[ci];
+                    if (ends_here == 0) continue;
+                    if (rep_idx[ci] >= self.stop_at.load(.acquire)) continue;
+
+                    var o = base_o;
+                    o.seed = self.opts.seed *% 7919 +% k;
+
+                    var machine = snap.machine.clone(alloc) catch |err| {
+                        fail.record(&self.stop_at, rep_idx[ci], k, canon_eff, sweep_ends[rep_idx[ci] % sweep_ends.len], null, err);
+                        return;
+                    };
+                    var machine_live = true;
+                    defer if (machine_live) machine.deinit();
+                    machine.prng = .init(o.seed);
+
+                    var w: World = undefined;
+                    restoreWorldFromSnapshot(alloc, snap, o, &self.shared_forms, &self.shared_matchers, worker_body, &machine, &w) catch |err| {
+                        fail.record(&self.stop_at, rep_idx[ci], k, canon_eff, sweep_ends[rep_idx[ci] % sweep_ends.len], null, err);
+                        return;
+                    };
+                    var world_live = true;
+                    defer if (world_live) w.deinit();
+
+                    const fork_torn = tornActsAsPreCrash(meta) and active_mask[@backingInt(sim_sys.Effect.torn)] != 0;
+                    var pre_crash_machine: SimSys = undefined;
+                    var pre_crash_armed = false;
+                    if (canon_eff == .crash and meta.pending_len > 0 and self.opts.planted == .none and
+                        (fork_torn or
+                            active_mask[@backingInt(sim_sys.Effect.crash_partial)] != 0 or
+                            active_mask[@backingInt(sim_sys.Effect.crash_zero_fill)] != 0 or
+                            active_mask[@backingInt(sim_sys.Effect.crash_out_of_order)] != 0))
+                    {
+                        machine.crash_fork = &pre_crash_machine;
+                        pre_crash_armed = true;
+                    }
+
+                    machine.fault = .{ .at = k + snap.harness_calls, .effect = canon_eff };
+                    var pre_gate: World.PreStartGate = .{};
+                    w.runWithPreGate(self.opts.history[snap.action_idx], &pre_gate) catch {};
+                    const fork_captured = pre_crash_armed and machine.crash_fork == null;
+                    machine.crash_fork = null;
+                    defer if (fork_captured) pre_crash_machine.deinit();
+
+                    const struck = machine.fault == null;
+                    if (!struck) {
+                        fail.record(&self.stop_at, rep_idx[ci], k, canon_eff, sweep_ends[rep_idx[ci] % sweep_ends.len], null, error.FaultNotStruck);
+                        return;
+                    }
+                    local.runs += 1;
+                    local.faults_struck += 1;
+
+                    if (w.violation) |v| {
+                        add(local, &w.stats);
+                        fail.record(&self.stop_at, rep_idx[ci], k, canon_eff, sweep_ends[rep_idx[ci] % sweep_ends.len], v, null);
+                        return;
+                    }
+
+                    if (pre_gate.paused) {
+                        const saved_stats = w.stats;
+                        add(local, &saved_stats);
+                        const pre_h = canonicalPreHash(alloc, &machine, &w, pre_gate.tries, pre_gate.is_made, pre_gate.made) catch |err| {
+                            fail.record(&self.stop_at, rep_idx[ci], k, canon_eff, sweep_ends[rep_idx[ci] % sweep_ends.len], null, err);
+                            return;
+                        };
+                        if (!self.recordPreBucket(alloc, dedup, &pre_map, snap.action_idx, &machine, &w, pre_h, o.seed, pre_gate, ends_here, rep_idx[ci], k, canon_eff, &end_rep_idx[ci], &end_rep_eff[ci], fail)) {
+                            return;
+                        }
+
+                        if (fork_captured and w.proc == null and machine.fds.count() == 0) {
+                            const fork_variants = [_]sim_sys.Effect{ .torn, .crash_partial, .crash_zero_fill, .crash_out_of_order };
+                            for (fork_variants) |ce| {
+                                if (ce == .torn and !fork_torn) continue;
+                                const ce_i = @backingInt(ce);
+                                const ce_ends = active_mask[ce_i];
+                                if (ce_ends == 0 or rep_idx[ce_i] >= self.stop_at.load(.acquire)) continue;
+                                skip_forked[ce_i] = true;
+
+                                var cm = pre_crash_machine.clone(alloc) catch |err| {
+                                    fail.record(&self.stop_at, rep_idx[ce_i], k, ce, sweep_ends[rep_idx[ce_i] % sweep_ends.len], null, err);
+                                    return;
+                                };
+                                defer cm.deinit();
+                                switch (ce) {
+                                    .torn => cm.crashKeeping(cm.pending.items.len, 0),
+                                    .crash_partial => cm.crashTorn(),
+                                    .crash_zero_fill => cm.crashZeroFill(),
+                                    .crash_out_of_order => cm.crashOutOfOrder(cm.prng.random()),
+                                    else => unreachable,
+                                }
+                                cm.restart();
+                                cm.fds.clearRetainingCapacity();
+                                cm.bad_closes = machine.bad_closes;
+                                cm.next_fd = machine.next_fd;
+
+                                local.runs += 1;
+                                local.faults_struck += 1;
+                                add(local, &saved_stats);
+
+                                const ce_pre_h = canonicalPreHash(alloc, &cm, &w, pre_gate.tries, pre_gate.is_made, pre_gate.made) catch |err| {
+                                    fail.record(&self.stop_at, rep_idx[ce_i], k, ce, sweep_ends[rep_idx[ce_i] % sweep_ends.len], null, err);
+                                    return;
+                                };
+                                if (!self.recordPreBucket(alloc, dedup, &pre_map, snap.action_idx, &cm, &w, ce_pre_h, o.seed, pre_gate, ce_ends, rep_idx[ce_i], k, ce, &end_rep_idx[ce_i], &end_rep_eff[ce_i], fail)) {
+                                    return;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    const post_h = canonicalStateHash(alloc, &machine, &w) catch |err| {
+                        fail.record(&self.stop_at, rep_idx[ci], k, canon_eff, sweep_ends[rep_idx[ci] % sweep_ends.len], null, err);
+                        return;
+                    };
+                    const todo = dedup.reservePost(self.gpa, post_h, ends_here) catch |err| {
+                        fail.record(&self.stop_at, rep_idx[ci], k, canon_eff, sweep_ends[rep_idx[ci] % sweep_ends.len], null, err);
+                        return;
+                    };
+                    if (!self.streamSuffix(alloc, buffers, worker_body, local, fail, snap.action_idx, post_h, o.seed, todo, &machine, &w, &machine_live, &world_live, rep_idx[ci], k, canon_eff, &end_rep_idx[ci], &end_rep_eff[ci])) {
+                        return;
+                    }
+                }
+            }
+
+            // Stage 2: run `ensureStarted` + action retry once per unique chunk pre-state, then stream unseen suffixes.
+            var pit = pre_map.valueIterator();
+            while (pit.next()) |b| {
+                if (b.rep_idx >= self.stop_at.load(.acquire)) continue;
+                if (dedup.isPreFullyCovered(b.pre_h, b.ends_mask)) continue;
+
+                var o = base_o;
+                o.seed = b.seed;
+
+                var machine = b.snap.machine.clone(alloc) catch |err| {
+                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
+                    return;
+                };
+                var machine_live = true;
+                defer if (machine_live) machine.deinit();
+                machine.prng = .init(o.seed);
+
+                var w: World = undefined;
+                restoreWorldFromSnapshot(alloc, &b.snap, o, &self.shared_forms, &self.shared_matchers, worker_body, &machine, &w) catch |err| {
+                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
+                    return;
+                };
+                var world_live = true;
+                defer if (world_live) w.deinit();
+
+                w.runFromRetry(self.opts.history[snap.action_idx], b.tries, b.is_made, b.made) catch {};
+                if (w.violation) |v| {
+                    add(local, &w.stats);
+                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], v, null);
+                    return;
+                }
+
+                const post_h = canonicalStateHash(alloc, &machine, &w) catch |err| {
+                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
+                    return;
+                };
+                const todo = dedup.recordPreAndReservePost(self.gpa, b.pre_h, post_h, b.ends_mask) catch |err| {
+                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
+                    return;
+                };
+                if (!self.streamSuffix(alloc, buffers, worker_body, local, fail, snap.action_idx, post_h, b.seed, todo, &machine, &w, &machine_live, &world_live, b.rep_idx, b.rep_k, b.rep_eff, &b.end_rep_idx, &b.end_rep_eff)) {
                     return;
                 }
             }
         }
-    };
-    const ctx: Ctx = .{
-        .opts = opts,
-        .stride = stride,
-        .total = total,
-        .total_tasks = total_tasks,
-        .next_task = &next_task,
-        .stop_at = &stop_at,
+    }
+
+    fn finishReport(self: *const SweepJob, fails: []const SweepWorkerFail) !?Violation {
+        var best_idx: usize = std.math.maxInt(usize);
+        var best_worker: ?usize = null;
+        for (fails, 0..) |*f, i| {
+            if ((f.err != null or f.v != null) and f.fail_idx < best_idx) {
+                best_idx = f.fail_idx;
+                best_worker = i;
+            }
+        }
+        if (best_worker) |bi| {
+            const f = &fails[bi];
+            if (f.err) |err| {
+                if (f.fail_k != 0) std.debug.print("call {d} of {d}, {t}: {t}\n", .{ f.fail_k, self.total, f.fail_effect, err });
+                return err;
+            }
+            if (f.v) |v| {
+                std.debug.print("call {d} of {d}, {t}, then {?t}: {t} at step {d}: {s}\n", .{ f.fail_k, self.total, f.fail_effect, f.fail_end, v.property, v.step, v.text() });
+                return v;
+            }
+        }
+        for (fails) |*f| {
+            if (f.err) |err| return err;
+        }
+        return null;
+    }
+};
+
+/// Runs the scripted history once for every `stride`-th call the process makes and every effect,
+/// the fault on that call; after the history, the machine stops again as each kind of crash, or
+/// cleanly. Every fault must strike its call.
+pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violation {
+    var job: SweepJob = undefined;
+    try job.init(gpa, opts, stride);
+    defer job.deinit();
+    if (job.total == 0) return null;
+
+    const n_workers = workerCount(job.chunks.len);
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        local: Stats = .{},
+        fail: SweepWorkerFail = .{},
+
+        fn run(self: *@This(), j: *SweepJob) void {
+            const pool = PoolAllocator.createOnHeap(self.dbg.allocator()) catch |err| {
+                self.fail.record(&j.stop_at, 0, 0, .crash, null, null, err);
+                return;
+            };
+            defer pool.destroyOnHeap();
+            const alloc = pool.allocator();
+            const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
+                self.fail.record(&j.stop_at, 0, 0, .crash, null, null, err);
+                return;
+            };
+            defer buffers.deinit(alloc);
+            const worker_body = alloc.create([api.body_size_max]u8) catch |err| {
+                self.fail.record(&j.stop_at, 0, 0, .crash, null, null, err);
+                return;
+            };
+            defer alloc.destroy(worker_body);
+            j.runWorker(alloc, buffers, worker_body, &self.local, &self.fail);
+        }
     };
     var states: [workers_max]Worker = @splat(.{});
     var threads: [workers_max - 1]?std.Thread = @splat(null);
     for (1..n_workers) |i| {
-        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], &ctx }) catch null;
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], &job }) catch null;
     }
-    states[0].run(&ctx);
+    states[0].run(&job);
     for (threads) |maybe_t| {
         if (maybe_t) |t| t.join();
     }
     // Deinit each worker's DebugAllocator serially after join so leak logging never races on the
     // test runner's error counter.
     var leaked = false;
-    for (states[0..n_workers]) |*s| {
-        if (s.dbg.deinit() == .leak) leaked = true;
-    }
-    var best_idx: usize = std.math.maxInt(usize);
-    var best_worker: ?usize = null;
+    var fails: [workers_max]SweepWorkerFail = undefined;
     for (states[0..n_workers], 0..) |*s, i| {
+        if (s.dbg.deinit() == .leak) leaked = true;
         stats.add(&s.local);
-        if ((s.err != null or s.v != null) and s.fail_idx < best_idx) {
-            best_idx = s.fail_idx;
-            best_worker = i;
-        }
+        fails[i] = s.fail;
     }
-    if (best_worker) |bi| {
-        const s = &states[bi];
-        if (s.err) |err| {
-            if (s.fail_k != 0) std.debug.print("call {d} of {d}, {t}: {t}\n", .{ s.fail_k, total, s.fail_effect, err });
-            return err;
-        }
-        if (s.v) |v| {
-            std.debug.print("call {d} of {d}, {t}, then {?t}: {t} at step {d}: {s}\n", .{ s.fail_k, total, s.fail_effect, s.fail_end, v.property, v.step, v.text() });
-            return v;
-        }
-    }
-    for (states[0..n_workers]) |*s| {
-        if (s.err) |err| return err;
-    }
+    if (try job.finishReport(fails[0..n_workers])) |v| return v;
     if (leaked) return error.MemoryLeak;
     return null;
 }
@@ -2655,15 +5083,13 @@ fn freeForms(gpa: Allocator, fs: []const []u8) void {
 }
 
 const Scan = struct {
-    needles: []const []const u8,
+    matcher: *const SecretMatcher,
     found: ?[]const u8 = null,
     bytes: u64 = 0,
 
     fn visit(s: *Scan, bytes: []const u8) void {
         s.bytes += bytes.len;
-        for (s.needles) |needle| {
-            if (std.mem.indexOf(u8, bytes, needle) != null) s.found = needle;
-        }
+        if (s.found == null) s.found = s.matcher.findFirst(bytes);
     }
 };
 
@@ -2685,7 +5111,8 @@ fn checkNoSecret(gpa: Allocator, machine: *const SimSys, values: []const Values,
         };
         for (fs) |f| try needles.append(gpa, f);
     };
-    var scan: Scan = .{ .needles = needles.items };
+    const matcher = SecretMatcher.initFromNeedles(needles.items);
+    var scan: Scan = .{ .matcher = &matcher };
     machine.eachKeptBytes(&scan, Scan.visit);
     stats.bytes_scanned += scan.bytes;
     if (scan.found) |needle| {
@@ -2707,11 +5134,15 @@ pub fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, st
 }
 
 fn differentialWithBuffers(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, stats: *Stats) !?Violation {
+    return differentialWithOpts(gpa, seed, steps, planted, buffers, null, stats);
+}
+
+fn differentialWithOpts(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, scope_cache: ?*ScopeCheckCache, stats: *Stats) !?Violation {
     var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
     defer for (&machines) |*m| m.deinit();
     const runs = [2]Values{ values_a, values_b };
     for (&machines, runs) |*machine, values| {
-        var w: World = try .init(gpa, machine, .{ .seed = seed, .values = values, .planted = planted, .buffers = buffers });
+        var w: World = try .init(gpa, machine, .{ .seed = seed, .values = values, .planted = planted, .buffers = buffers, .scope_cache = scope_cache });
         defer w.deinit();
         w.watch();
         if (steps) |n| {
@@ -2789,10 +5220,14 @@ pub fn stopsDifferential(gpa: Allocator, seed: u64, steps: ?u64, planted: Plante
 }
 
 fn stopsDifferentialWithBuffers(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, stats: *Stats) !?Violation {
+    return stopsDifferentialWithOpts(gpa, seed, steps, planted, buffers, null, stats);
+}
+
+fn stopsDifferentialWithOpts(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, scope_cache: ?*ScopeCheckCache, stats: *Stats) !?Violation {
     var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
     defer for (&machines) |*m| m.deinit();
     for (&machines, [2]bool{ false, true }) |*machine, stops| {
-        var w: World = try .init(gpa, machine, .{ .seed = seed, .planted = planted, .stop_before_lines = stops, .keyed_answers = true, .buffers = buffers });
+        var w: World = try .init(gpa, machine, .{ .seed = seed, .planted = planted, .stop_before_lines = stops, .keyed_answers = true, .buffers = buffers, .scope_cache = scope_cache });
         defer w.deinit();
         w.watch();
         if (steps) |n| {
@@ -2968,116 +5403,213 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     var stats: Stats = .{};
     var failed = false;
-    if (try sweep(gpa, .{ .seed = first }, stride, &stats)) |_| failed = true;
-    if (!failed) if (try sweep(gpa, .{ .seed = first, .history = &ports_scenario }, stride, &stats)) |_| {
-        failed = true;
-    };
-    if (!failed) {
-        const TaskKind = enum { random, diff_random, stops_random, diff_script, stops_script, rebuild };
-        const Task = struct { kind: TaskKind, seed: u64 };
-        const tasks_len: usize = @intCast(seeds * 3 + 3);
-        const tasks = try init.arena.allocator().alloc(Task, tasks_len);
-        var ti: usize = 0;
-        var seed = first;
-        while (seed < first + seeds) : (seed += 1) {
-            tasks[ti] = .{ .kind = .random, .seed = seed };
-            ti += 1;
-            tasks[ti] = .{ .kind = .diff_random, .seed = seed };
-            ti += 1;
-            tasks[ti] = .{ .kind = .stops_random, .seed = seed };
-            ti += 1;
+    var job1: SweepJob = undefined;
+    var job2: SweepJob = undefined;
+    var job2_err: ?anyerror = null;
+    const j2_thread = std.Thread.spawn(.{}, struct {
+        fn build(j: *SweepJob, alloc: Allocator, f: u64, st: u64, e: *?anyerror) void {
+            j.init(alloc, .{ .seed = f, .history = &ports_scenario }, st) catch |err| {
+                e.* = err;
+            };
         }
-        tasks[ti] = .{ .kind = .diff_script, .seed = first };
-        ti += 1;
-        tasks[ti] = .{ .kind = .stops_script, .seed = first };
-        ti += 1;
-        tasks[ti] = .{ .kind = .rebuild, .seed = first };
-
-        const n_workers = workerCount(tasks.len);
-        var next_task: std.atomic.Value(usize) = .init(0);
-        var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
-        const TCtx = struct {
-            steps: u64,
-            tasks: []const Task,
-            next_task: *std.atomic.Value(usize),
-            stop_at: *std.atomic.Value(usize),
+    }.build, .{ &job2, gpa, first, stride, &job2_err }) catch null;
+    if (j2_thread == null) {
+        job2.init(gpa, .{ .seed = first, .history = &ports_scenario }, stride) catch |err| {
+            job2_err = err;
         };
-        const TWorker = struct {
-            dbg: std.heap.DebugAllocator(.{}) = .init,
-            local: Stats = .{},
-            fail_idx: usize = std.math.maxInt(usize),
-            v: ?Violation = null,
-            err: ?anyerror = null,
+    }
+    const j1_res = job1.init(gpa, .{ .seed = first }, stride);
+    if (j2_thread) |t| t.join();
+    if (job2_err) |err| {
+        if (j1_res) |_| job1.deinit() else |_| {}
+        return err;
+    }
+    defer job2.deinit();
+    try j1_res;
+    defer job1.deinit();
 
-            fn run(self: *@This(), ctx: *const TCtx) void {
-                const alloc = self.dbg.allocator();
-                const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
-                    self.err = err;
-                    self.fail_idx = 0;
-                    _ = ctx.stop_at.fetchMin(0, .acq_rel);
-                    return;
-                };
-                defer buffers.deinit(alloc);
-                while (true) {
-                    const idx = ctx.next_task.fetchAdd(1, .monotonic);
-                    if (idx >= ctx.tasks.len or idx >= ctx.stop_at.load(.acquire)) return;
-                    const t = ctx.tasks[idx];
-                    const res: anyerror!?Violation = switch (t.kind) {
-                        .random => runRandom(alloc, .{ .seed = t.seed, .buffers = buffers }, ctx.steps, &self.local),
-                        .diff_random => differentialWithBuffers(alloc, t.seed, ctx.steps / 4, .none, buffers, &self.local),
-                        .stops_random => stopsDifferentialWithBuffers(alloc, t.seed, ctx.steps / 4, .none, buffers, &self.local),
-                        .diff_script => differentialWithBuffers(alloc, t.seed, null, .none, buffers, &self.local),
-                        .stops_script => stopsDifferentialWithBuffers(alloc, t.seed, null, .none, buffers, &self.local),
-                        .rebuild => runActions(alloc, .{ .seed = t.seed, .buffers = buffers }, &rebuild_scenario, null, .lose_all, &self.local),
-                    };
-                    const maybe_v = res catch |err| {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        _ = ctx.stop_at.fetchMin(idx, .acq_rel);
-                        return;
-                    };
-                    if (maybe_v) |v| {
-                        self.v = v;
-                        self.fail_idx = idx;
-                        _ = ctx.stop_at.fetchMin(idx, .acq_rel);
-                        return;
-                    }
+    const TaskKind = enum { random, diff_random, stops_random, diff_script, stops_script, rebuild };
+    const Task = struct { kind: TaskKind, seed: u64 };
+    const tasks_len: usize = @intCast(seeds * 3 + 3);
+    const tasks = try init.arena.allocator().alloc(Task, tasks_len);
+    var ti: usize = 0;
+    var seed = first;
+    // Place the longest single-threaded `random` jobs at the front so they overlap with sweeps.
+    while (seed < first + seeds) : (seed += 1) {
+        tasks[ti] = .{ .kind = .random, .seed = seed };
+        ti += 1;
+    }
+    const t_front_end = ti;
+    seed = first;
+    while (seed < first + seeds) : (seed += 1) {
+        tasks[ti] = .{ .kind = .stops_random, .seed = seed };
+        ti += 1;
+        tasks[ti] = .{ .kind = .diff_random, .seed = seed };
+        ti += 1;
+    }
+    tasks[ti] = .{ .kind = .stops_script, .seed = first };
+    ti += 1;
+    tasks[ti] = .{ .kind = .diff_script, .seed = first };
+    ti += 1;
+    tasks[ti] = .{ .kind = .rebuild, .seed = first };
+
+    var t_scope_cache: ScopeCheckCache = .init(gpa);
+    defer t_scope_cache.deinit();
+    const total_work = job1.chunks.len + job2.chunks.len + tasks.len;
+    const n_workers = workerCount(@max(total_work, 1));
+    var t_front_next: std.atomic.Value(usize) = .init(0);
+    var t_back_next: std.atomic.Value(usize) = .init(t_front_end);
+    var t_stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+    var sweep_abort: std.atomic.Value(bool) = .init(false);
+
+    const UnifiedCtx = struct {
+        steps: u64,
+        job1: *SweepJob,
+        job2: *SweepJob,
+        tasks: []const Task,
+        t_front_end: usize,
+        t_front_next: *std.atomic.Value(usize),
+        t_back_next: *std.atomic.Value(usize),
+        t_stop_at: *std.atomic.Value(usize),
+        t_scope_cache: *ScopeCheckCache,
+        sweep_abort: *std.atomic.Value(bool),
+    };
+    const UnifiedWorker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        local: Stats = .{},
+        fail1: SweepWorkerFail = .{},
+        fail2: SweepWorkerFail = .{},
+        t_fail_idx: usize = std.math.maxInt(usize),
+        t_v: ?Violation = null,
+        t_err: ?anyerror = null,
+
+        fn runTask(self: *@This(), ctx: *const UnifiedCtx, alloc: Allocator, buffers: loop.runtime.Buffers, idx: usize) bool {
+            const t = ctx.tasks[idx];
+            const res: anyerror!?Violation = switch (t.kind) {
+                .random => runRandom(alloc, .{ .seed = t.seed, .buffers = buffers }, ctx.steps, &self.local),
+                .diff_random => differentialWithOpts(alloc, t.seed, ctx.steps / 4, .none, buffers, ctx.t_scope_cache, &self.local),
+                .stops_random => stopsDifferentialWithOpts(alloc, t.seed, ctx.steps / 4, .none, buffers, ctx.t_scope_cache, &self.local),
+                .diff_script => differentialWithOpts(alloc, t.seed, null, .none, buffers, ctx.t_scope_cache, &self.local),
+                .stops_script => stopsDifferentialWithOpts(alloc, t.seed, null, .none, buffers, ctx.t_scope_cache, &self.local),
+                .rebuild => runActions(alloc, .{ .seed = t.seed, .buffers = buffers, .scope_cache = ctx.t_scope_cache }, &rebuild_scenario, null, .lose_all, &self.local),
+            };
+            const maybe_v = res catch |err| {
+                self.t_err = err;
+                self.t_fail_idx = idx;
+                _ = ctx.t_stop_at.fetchMin(idx, .acq_rel);
+                return false;
+            };
+            if (maybe_v) |v| {
+                self.t_v = v;
+                self.t_fail_idx = idx;
+                _ = ctx.t_stop_at.fetchMin(idx, .acq_rel);
+                return false;
+            }
+            return true;
+        }
+
+        fn run(self: *@This(), ctx: *const UnifiedCtx) void {
+            const pool = PoolAllocator.createOnHeap(self.dbg.allocator()) catch |err| {
+                self.t_err = err;
+                self.t_fail_idx = 0;
+                return;
+            };
+            defer pool.destroyOnHeap();
+            const alloc = pool.allocator();
+            const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
+                self.t_err = err;
+                self.t_fail_idx = 0;
+                return;
+            };
+            defer buffers.deinit(alloc);
+            const worker_body = alloc.create([api.body_size_max]u8) catch |err| {
+                self.t_err = err;
+                self.t_fail_idx = 0;
+                return;
+            };
+            defer alloc.destroy(worker_body);
+
+            while (true) {
+                const idx = ctx.t_front_next.fetchAdd(1, .monotonic);
+                if (idx >= ctx.t_front_end or ctx.sweep_abort.load(.acquire) or idx >= ctx.t_stop_at.load(.acquire)) break;
+                if (!self.runTask(ctx, alloc, buffers, idx)) break;
+            }
+
+            if (!ctx.sweep_abort.load(.acquire)) {
+                ctx.job1.runWorker(alloc, buffers, worker_body, &self.local, &self.fail1);
+                if (self.fail1.err != null or self.fail1.v != null) {
+                    ctx.sweep_abort.store(true, .release);
                 }
             }
-        };
-        const tctx: TCtx = .{
-            .steps = steps,
-            .tasks = tasks,
-            .next_task = &next_task,
-            .stop_at = &stop_at,
-        };
-        var tstates: [workers_max]TWorker = @splat(.{});
-        var tthreads: [workers_max - 1]?std.Thread = @splat(null);
-        for (1..n_workers) |i| {
-            tthreads[i - 1] = std.Thread.spawn(.{}, TWorker.run, .{ &tstates[i], &tctx }) catch null;
+
+            if (!ctx.sweep_abort.load(.acquire)) {
+                ctx.job2.runWorker(alloc, buffers, worker_body, &self.local, &self.fail2);
+                if (self.fail2.err != null or self.fail2.v != null) {
+                    ctx.sweep_abort.store(true, .release);
+                }
+            }
+
+            while (true) {
+                if (ctx.sweep_abort.load(.acquire)) break;
+                const idx = ctx.t_back_next.fetchAdd(1, .monotonic);
+                if (idx >= ctx.tasks.len or idx >= ctx.t_stop_at.load(.acquire)) break;
+                if (!self.runTask(ctx, alloc, buffers, idx)) break;
+            }
         }
-        tstates[0].run(&tctx);
-        for (tthreads) |maybe_t| {
-            if (maybe_t) |t| t.join();
-        }
-        var leaked = false;
-        for (tstates[0..n_workers]) |*s| {
-            if (s.dbg.deinit() == .leak) leaked = true;
-        }
+    };
+
+    const uctx: UnifiedCtx = .{
+        .steps = steps,
+        .job1 = &job1,
+        .job2 = &job2,
+        .tasks = tasks,
+        .t_front_end = t_front_end,
+        .t_front_next = &t_front_next,
+        .t_back_next = &t_back_next,
+        .t_stop_at = &t_stop_at,
+        .t_scope_cache = &t_scope_cache,
+        .sweep_abort = &sweep_abort,
+    };
+    var wstates: [workers_max]UnifiedWorker = @splat(.{});
+    var wthreads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        wthreads[i - 1] = std.Thread.spawn(.{}, UnifiedWorker.run, .{ &wstates[i], &uctx }) catch null;
+    }
+    wstates[0].run(&uctx);
+    for (wthreads) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+
+    var leaked = false;
+    var fails1: [workers_max]SweepWorkerFail = undefined;
+    var fails2: [workers_max]SweepWorkerFail = undefined;
+    for (wstates[0..n_workers], 0..) |*s, i| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+        stats.add(&s.local);
+        fails1[i] = s.fail1;
+        fails2[i] = s.fail2;
+    }
+
+    if ((try job1.finishReport(fails1[0..n_workers])) != null) {
+        failed = true;
+    } else if ((try job2.finishReport(fails2[0..n_workers])) != null) {
+        failed = true;
+    }
+
+    if (!failed) {
         var best_idx: usize = std.math.maxInt(usize);
         var best_worker: ?usize = null;
-        for (tstates[0..n_workers], 0..) |*s, i| {
-            stats.add(&s.local);
-            if ((s.err != null or s.v != null) and s.fail_idx < best_idx) {
-                best_idx = s.fail_idx;
+        for (wstates[0..n_workers], 0..) |*s, i| {
+            if ((s.t_err != null or s.t_v != null) and s.t_fail_idx < best_idx) {
+                best_idx = s.t_fail_idx;
                 best_worker = i;
             }
         }
         if (best_worker) |bi| {
-            const s = &tstates[bi];
-            if (s.err) |err| return err;
-            if (s.v) |v| {
-                const t = tasks[s.fail_idx];
+            const s = &wstates[bi];
+            if (s.t_err) |err| return err;
+            if (s.t_v) |v| {
+                const t = tasks[s.t_fail_idx];
                 switch (t.kind) {
                     .random => std.debug.print("seed {d}: {t} at step {d}: {s}\n", .{ t.seed, v.property, v.step, v.text() }),
                     .diff_random => std.debug.print("seed {d}, the secret's value changed: {t}: {s}\n", .{ t.seed, v.property, v.text() }),
@@ -3089,12 +5621,12 @@ pub fn main(init: std.process.Init) !void {
                 failed = true;
             }
         } else {
-            for (tstates[0..n_workers]) |*s| {
-                if (s.err) |err| return err;
+            for (wstates[0..n_workers]) |*s| {
+                if (s.t_err) |err| return err;
             }
         }
-        if (leaked) return error.MemoryLeak;
     }
+    if (leaked) return error.MemoryLeak;
     std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} receipts compared, {d} import lines checked, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.receipts_compared, stats.imports_checked, stats.engines_lost, stats.engines_put_back });
     std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets, {d} stops before lines ({d} of registers, {d} of programs' words, {d} of ticks that expired a link), {d} lines compared after them\n", .{
         stats.runs,            stats.faults_struck,      stats.actions,               stats.inputs_acked,             stats.starts,
@@ -3135,6 +5667,15 @@ const Told = union(enum) {
 /// is there is told by exactly one `files_imported` line; no import of `under_way` is told; and
 /// a line told done carries the summary of what was sent.
 fn importsTold(arena: Allocator, lines: []const receipts.Line, under_way: []const u64) Allocator.Error!Told {
+    return analyzeImportsLines(arena, lines, under_way, null);
+}
+
+fn analyzeImportsLines(
+    arena: Allocator,
+    lines: []const receipts.Line,
+    under_way: []const u64,
+    out_told: ?*std.ArrayList(u64),
+) Allocator.Error!Told {
     var told: std.AutoHashMapUnmanaged(u64, void) = .empty;
     var started: std.AutoHashMapUnmanaged(u64, void) = .empty;
     var ended: std.ArrayList(u64) = .empty;
@@ -3156,6 +5697,7 @@ fn importsTold(arena: Allocator, lines: []const receipts.Line, under_way: []cons
         if (!std.mem.eql(u8, l.kind, "files_imported")) continue;
         const op = receipts.intField(l.object, "op") orelse return .{ .broken = .{ .op = 0, .why = "a line of an import names no operation" } };
         if ((try told.fetchPut(arena, op, {})) != null) return .{ .broken = .{ .op = op, .why = "the import is told twice" } };
+        if (out_told) |ot| try ot.append(arena, op);
         if (std.mem.indexOfScalar(u64, under_way, op) != null) return .{ .broken = .{ .op = op, .why = "the import is told while it is under way" } };
         const outcome = switch (l.object.get("outcome") orelse return .{ .broken = .{ .op = op, .why = "an import's line says no outcome" } }) {
             .object => |o| o,

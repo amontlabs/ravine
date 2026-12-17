@@ -126,6 +126,31 @@ pub const Memory = struct {
         m.items.deinit(m.gpa);
     }
 
+    /// Returns an independent deep copy of this in-memory Keychain owned by `gpa`.
+    pub fn clone(m: *Memory, gpa: std.mem.Allocator) error{OutOfMemory}!Memory {
+        m.mutex.lock();
+        defer m.mutex.unlock();
+        var out: Memory = .{
+            .gpa = gpa,
+            .locked = m.locked,
+            .refuse_writes = m.refuse_writes,
+            .said_store = m.said_store,
+            .puts = m.puts,
+            .removes = m.removes,
+            .lists = m.lists,
+        };
+        errdefer out.deinit();
+        try out.items.ensureTotalCapacity(gpa, m.items.count());
+        var it = m.items.iterator();
+        while (it.next()) |e| {
+            const key = try gpa.dupe(u8, e.key_ptr.*);
+            errdefer gpa.free(key);
+            const val = try gpa.dupe(u8, e.value_ptr.*);
+            out.items.putAssumeCapacity(key, val);
+        }
+        return out;
+    }
+
     pub fn keychain(m: *Memory) Keychain {
         return .{ .ctx = m, .vtable = &memory_vtable };
     }
@@ -1250,4 +1275,23 @@ test "only a build signed ad hoc keeps its items in the login Keychain, and a Ke
     try testing.expectEqual(Store.memory, m.keychain().store());
     m.said_store = .login;
     try testing.expectEqual(Store.login, m.keychain().store());
+}
+
+test "a cloned in-memory Keychain keeps items independent of its source without leaking" {
+    var m: Memory = .init(testing.allocator);
+    defer m.deinit();
+    try m.keychain().put("acct-1", "secret-1");
+    try m.keychain().put("acct-2", "secret-2");
+    m.said_store = .login;
+
+    var copy = try m.clone(testing.allocator);
+    defer copy.deinit();
+    try testing.expectEqual(Store.login, copy.keychain().store());
+    try testing.expectEqualStrings("secret-1", copy.get("acct-1").?);
+    try testing.expectEqualStrings("secret-2", copy.get("acct-2").?);
+
+    try copy.keychain().put("acct-1", "changed");
+    try copy.keychain().remove("acct-2");
+    try testing.expectEqualStrings("secret-1", m.get("acct-1").?);
+    try testing.expectEqualStrings("secret-2", m.get("acct-2").?);
 }
