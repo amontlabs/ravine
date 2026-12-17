@@ -23,11 +23,9 @@ the sentence around a worse substitute.
 
 ## Say it plainly
 
-Write one ordinary sentence per idea, the way you would say it to another developer. Write from the
-reader's side: what they get, or what happens when they act. Lead with what Ravine gives them
-before what it withholds ("parallel runs, each scoped to its own secrets", not "Secrets never carry
-over by default"). Name what the design makes true, not how things stand now, and from where
-("logged outside the VM as untamperable facts", not "untampered facts").
+Aim for authenticity, clarity, simplicity and usefulness in anything a person reads: the site, the app, docs or external writing. Write one ordinary sentence per idea, the way you would explain it to another developer — natural and direct, never cold caveman shorthand and never corporate filler.
+
+Prefer active verbs over passive phrasing ("Ravine logs disk writes outside the VM", not "Disk writes are logged", and avoid filler setups like "backed by", "designed to" or "serves as"). Write from the reader's side: what they get, or what happens when they act. Lead with what Ravine gives them before what it withholds ("parallel runs, each scoped to its own secrets", not "Secrets never carry over by default"), and introduce what Ravine does before explaining its caveats — never answer a question a newcomer has not asked yet. Name what the design makes true, not how things stand now, and from where ("logged outside the VM as untamperable facts", not "untampered facts").
 
 When the owner gives the wording, keep it. Change the sentence that fails and leave the rest; a
 page that comes back longer needs a reason for each added line.
@@ -107,6 +105,7 @@ enough: a sentence stacked with technical words reads as badly as a slogan.
 - **Threat as caricature or fear.** State the threat once as a calm engineering premise — what
   Ravine assumes, not what agents will do ("Prompt instructions rely on self-policing", "assumes it
   could be tampered with", not "get silently ignored" or "because the agent can tamper with it").
+- **Corporate filler and vague stand-ins ("workflow", "security posture", "practical reference", "backed by", em-dash detours).** Name the concrete thing instead (e.g. "checks and budgets", "rules", or plain parentheses `(e.g. ...)` instead of `—`).
 - **Casual slang or tooltip filler.** Write for a technical reader deciding whether to fund or
   adopt Ravine: skip slang ("free rein", "do anything") and filler ("You choose which … gets").
 

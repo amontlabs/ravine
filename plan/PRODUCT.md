@@ -28,21 +28,13 @@ checkpoints and forks (`record`, `boundary`, `the-shape`).
 
 ## Positioning
 
-Ravine is open-source runtime containment and deterministic control infrastructure for autonomous
-agents.
+Ravine is an open-source app and CLI that manages AI agents in isolated computers across Macs and Linux servers, built around an outside record of disk and network activity and isolated extensions.
 
-- **Checked properties around non-deterministic agents.** Deterministic rules match facts at the
-  boundary, while Ravine's own state machine is a pure deterministic core tested under fault
-  simulation. Probabilistic classifiers still have a place, running outside as isolated extensions
-  limited to precautions that can hold, checkpoint, pause or alert and can never grant access or
-  destroy data (`less-sure-less-power`, `grant-needs-a-fact-or-you`, `precaution-grants-nothing`).
-- **Untamperable by position.** Because the network boundary, virtual disk journal, secret swap and
-  recorder all run outside the guest address space, an agent with full access inside cannot
-  inspect, silence or forge what Ravine sees or enforces (`one-position`, `facts-before-reports`).
-- **Composable primitives over one opinionated wrapper.** Ravine's core holds only mechanisms and
-  never domain policy (`mechanism-or-use`, `mechanism-not-use`). Anyone (you, your agents or
-  external tools) can verify what happened from the record and build custom audits, budgets, deploy
-  guards or workflow extensions on top.
+Isolated VMs, outside network rules and off-computer secrets are the base layer that lets agents run with full autonomy inside. What sets Ravine apart sits on top of that base:
+
+- **Reproducible computers, forks and receipts across machines and teams.** Agents run inside peer computers built from plain-text recipes (`computers-are-peers`, `full-access-inside`, `where-computers-run`). Whole-computer checkpoints and forks let you branch, share or rewind files, packages and databases together, and the outside record exports verifiable receipts separating observed facts from guest reports and opinions (`one-position`, `facts-before-reports`).
+- **Build anything on top as an isolated extension.** Ravine's core contains only mechanisms and no domain policy (`mechanism-or-use`, `mechanism-not-use`). Declarative extensions add rules, protocol reading maps and panels with zero code execution; executable extensions run in their own isolated computers on top of the record, boundary holds and disposable offline check forks. Because extensions can never loosen rules or erase state (`less-sure-less-power`, `grant-needs-a-fact-or-you`, `precaution-grants-nothing`), anyone can inspect and run someone else's budgets, audits, prompt-injection guards or deploy checks without trusting it.
+- **Checked properties around non-deterministic agents.** Deterministic rules match facts at the boundary, while Ravine's own state machine is a pure deterministic core tested under fault simulation.
 
 ## For
 

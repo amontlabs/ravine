@@ -2,7 +2,7 @@
 
 ### Computers for agents, built on deterministic primitives.
 
-Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top.
+Give agents full autonomy in reproducible computers you can rewind, fork and share across Macs and Linux servers. Ravine keeps an untamperable record outside the VM and runs isolated extensions so you can build whatever you need on top.
 
 https://github.com/user-attachments/assets/956afdd9-d73b-4d36-b254-5399af09c780
 
@@ -17,15 +17,22 @@ In Anthropic's [Claude Code study](https://claude.com/blog/auto-mode-default-in-
 | **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt instructions, agent summaries | Same-machine hooks, local allowlists |
 | **Outside** (agent cannot read or alter) | External classifiers reading logs | **Ravine**: isolated computers with deterministic primitives outside the VM |
 
-Ravine separates autonomy inside from deterministic control outside. Agents get `sudo` and full access in isolated virtual machines, while Ravine enforces network and secret rules, logs disk and wire facts, and takes whole-computer checkpoints from outside the VM.
+Running agents inside isolated virtual machines with off-VM keys and outside network rules is the base layer. On top of that base, Ravine gives you an app and CLI to manage your agents' computers across your Mac and your own Linux servers, around an outside record of everything that actually happened on disk and over the network.
 
-## Primitives & extensions
+## How you use it
 
-- **Computers** — Isolated macOS and Linux VMs built from plain-text recipes. Agents get `sudo` and a dedicated display to run any software (like Docker, browsers or Xcode) without touching your host files, ports or local network.
-- **Outside record** — Disk writes (parsed from the virtual disk journal outside the VM) and network calls (including model traffic on the wire) are logged as untamperable, hash-chained facts and exported as JSON lines and receipts. Process reports from a small guest `probe` stay separate and marked unverified.
-- **Rules & secrets** — Rules match facts at the boundary to allow, hold for your approval or deny requests (`deny > hold > allow`). Secrets never enter the VM; agents see only placeholders that Ravine swaps on the way out for permitted hosts and scrubs from replies.
-- **Rewind & forks** — Copy-on-write checkpoints capture files, packages and local databases that Git leaves out. Rewind any time, or fork a checkpoint into parallel runs, each scoped to its own secrets.
-- **Small composable core, isolated extensions** — Ravine's core contains only these primitives. It includes built-in extensions, and anyone can build and share their own — adding rules or running code in a dedicated VM with a scoped manifest API for any workflow (spend budgets, package-age checks, auditing agent claims, testing deploys in a disposable fork) so faulty code can't widen access or break state.
+- **Solo work** — Spin up a full Linux computer from a recipe, turn agent approval prompts off, fork the whole machine (files, packages, local databases and ports) for parallel or risky tries, and rewind the entire computer when something breaks.
+- **Across your own machines** — Manage computers on your Mac and your own `x86_64` Linux KVM servers from the same app and CLI, using the same rules, secrets and outside record without a vendor cloud.
+- **Teams and reviews** — Share reproducible recipes so everyone starts from the same setup, share checkpoints or forks, and export outside-recorded receipts showing what actually ran and changed on disk and over the wire.
+- **Extensions on top of the record** — Ravine builds only the core primitives and leaves everything else to extensions anyone can write and share. Extensions add rules or run code in their own isolated VM on top of the outside record (e.g. spend budgets, package-age checks, prompt-injection guards, claim-vs-reality audits or testing deploys offline in a disposable fork). Because they can never loosen your rules or erase state, you can inspect and run someone else's extension without trusting it.
+
+## The four building blocks
+
+- **Computers** — Peer macOS (planned) and Linux (built) VMs built from plain-text recipes. Agents get `sudo` and a dedicated display to run Docker, browsers or build tools without touching your host files, ports or local network.
+- **Outside record** — Ravine logs disk writes (parsed from the virtual disk journal outside the VM) and network calls (including model traffic on the wire) as untamperable, hash-chained facts and exports them as JSON lines and receipts. Process and command context from a small guest `probe` stays separate and marked unverified.
+- **Rules & secrets** — Boundary rules match facts to allow, hold for your approval or deny requests (`deny > hold > allow`). Real secrets stay on the host; agents see only placeholders that Ravine swaps on outbound calls to permitted hosts and scrubs from replies.
+- **Rewind & forks** — Copy-on-write checkpoints cover files, packages and local databases that Git leaves out. Rewind any time, share a checkpoint, or fork it into parallel runs, each scoped to its own secrets.
+- **Extensions** — Declarative extensions (presets, rules, loop-free protocol reading maps and panels) ship today with zero code execution; isolated VM extensions and disposable offline fork checks build on the same manifest model.
 
 ## Architecture & verification
 
