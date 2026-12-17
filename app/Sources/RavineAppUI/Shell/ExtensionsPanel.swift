@@ -606,7 +606,7 @@ struct ExtensionGrantsView: View {
     }
 
     /// `anthropic-api-key → ANTHROPIC_API_KEY · header:x-api-key, authorization:Bearer · sk-ant-…`
-    static func templateLine(_ t: ExtensionSecretTemplate) -> String {
+    nonisolated static func templateLine(_ t: ExtensionSecretTemplate) -> String {
         var line = "\(t.template) → \(t.envVar) · \(t.places.joined(separator: ", "))"
         if !t.knownPrefix.isEmpty { line += " · \(t.knownPrefix)…" }
         return line
@@ -614,17 +614,17 @@ struct ExtensionGrantsView: View {
 
     /// What a rule decides: the call of a service (method, path, field of the body) or the tools of
     /// a model call to a host.
-    static func ruleWhat(_ rule: ExtensionRuleGrant) -> String {
+    nonisolated static func ruleWhat(_ rule: ExtensionRuleGrant) -> String {
         rule.service != 0 ? ServiceCopy.phrase(method: rule.method, path: rule.path, field: rule.field) : matchText(rule.match)
     }
 
     /// Where it decides it: a port of your Mac, or a host.
-    static func ruleWhere(_ rule: ExtensionRuleGrant) -> String {
+    nonisolated static func ruleWhere(_ rule: ExtensionRuleGrant) -> String {
         rule.service != 0 ? "on port \(rule.service)" : "on \(rule.host)"
     }
 
     /// The tools a rule matches: `web_fetch_…` for a beginning, the name for an exact one.
-    static func matchText(_ match: ToolMatch) -> String {
+    nonisolated static func matchText(_ match: ToolMatch) -> String {
         switch match {
         case .any: "any tool"
         case .none: "no tool"
