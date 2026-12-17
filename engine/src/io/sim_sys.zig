@@ -98,7 +98,9 @@ pub const Effect = enum {
 pub const CallMeta = struct {
     op: Op,
     pending_len: u32,
-    zero_write: bool,
+    /// True for a read-only `open` (`mode == .read`) or a zero-length `write`/`pwrite`
+    /// (`bytes.len == 0`): invocations of ops that can mutate data in general, but not this call.
+    no_write: bool,
 };
 
 pub const Fault = struct {
@@ -164,6 +166,32 @@ pub const StateHasher = struct {
         @memcpy(out[8..16], std.mem.asBytes(&b));
         return out;
     }
+
+    /// Order-independent 128-bit accumulator combining independent two-lane element digests via
+    /// both XOR and wrapping addition so multisets and unordered sets keep full 128-bit entropy.
+    pub const SetMixer = struct {
+        xor1: u64 = 0,
+        add1: u64 = 0,
+        xor2: u64 = 0,
+        add2: u64 = 0,
+
+        pub fn add(self: *SetMixer, elem: *StateHasher) void {
+            const d = elem.final();
+            const a = std.mem.readInt(u64, d[0..8], .little);
+            const b = std.mem.readInt(u64, d[8..16], .little);
+            self.xor1 ^= a;
+            self.add1 +%= a;
+            self.xor2 ^= b;
+            self.add2 +%= b;
+        }
+
+        pub fn finish(self: *const SetMixer, out: *StateHasher) void {
+            out.int(self.xor1);
+            out.int(self.add1);
+            out.int(self.xor2);
+            out.int(self.add2);
+        }
+    };
 };
 
 const DirItem = struct {
@@ -175,12 +203,12 @@ const DirItem = struct {
     const inline_cap = 42;
 
     fn init(gpa: Allocator, name: []const u8, node: u32) error{OutOfMemory}!DirItem {
-        if (name.len > std.math.maxInt(u16)) return error.OutOfMemory;
         var out: DirItem = .{
             .node = node,
-            .len = @intCast(name.len),
+            .len = 0,
         };
         if (name.len <= inline_cap) {
+            out.len = @intCast(name.len);
             @memcpy(out.buf[0..name.len], name);
         } else {
             out.heap = try gpa.dupe(u8, name);
@@ -351,9 +379,10 @@ const EntryChange = struct {
         var out: EntryChange = .{
             .dir = dir,
             .node = node,
-            .name_len = @intCast(name.len),
+            .name_len = 0,
         };
         if (name.len <= inline_cap) {
+            out.name_len = @intCast(name.len);
             @memcpy(out.name_buf[0..name.len], name);
         } else {
             out.name_heap = try gpa.dupe(u8, name);
@@ -552,19 +581,12 @@ pub const SimSys = struct {
         return out;
     }
 
-    /// Optional filter invoked by `hashCanonicalWith` for regular files when `pending` is empty.
-    /// Returns `true` when it wrote the file's canonical digest into `h`.
-    pub const FileContentHasher = *const fn (name: []const u8, data: []const u8, disk: []const u8, h: *StateHasher) bool;
-
     fn visitNodeCanonical(
         self: *const SimSys,
         raw_id: u32,
-        node_name: []const u8,
         canon_map: []u32,
         canon_next: *u32,
-        ignore_new_files: bool,
         hash_mtime: bool,
-        file_hasher: ?FileContentHasher,
         h: *StateHasher,
     ) void {
         if (canon_map[raw_id] != std.math.maxInt(u32)) return;
@@ -578,94 +600,59 @@ pub const SimSys = struct {
         h.int(n.uid);
         if (hash_mtime) h.int(n.mtime_ns);
         h.int(@as(u8, @intFromBool(n.locked_by != null)));
-        if (n.kind == .file and file_hasher != null and file_hasher.?(node_name, n.data.items, n.disk.items, h)) {
-            // Canonical digest already fed to `h`.
-        } else {
-            h.int(n.data.items.len);
-            h.update(n.data.items);
-            h.int(n.disk.items.len);
-            h.update(n.disk.items);
-        }
+        h.int(n.data.items.len);
+        h.update(n.data.items);
+        h.int(n.disk.items.len);
+        h.update(n.disk.items);
 
         if (n.kind == .directory) {
             inline for (.{ &n.entries, &n.disk_entries }) |map| {
                 const entries = map.items.items;
-                if (entries.len > 0) {
-                    var kept: usize = entries.len;
-                    var has_new = false;
-                    if (ignore_new_files) {
-                        kept = 0;
-                        for (entries) |*item| {
-                            if (sys.isNewFileName(item.slice())) {
-                                has_new = true;
-                            } else {
-                                kept += 1;
-                            }
-                        }
-                    }
-                    h.int(kept);
-                    h.int(@as(u8, @intFromBool(has_new)));
-                    for (entries) |*item| {
-                        const k = item.slice();
-                        if (ignore_new_files and sys.isNewFileName(k)) continue;
-                        const child = item.node;
-                        h.int(k.len);
-                        h.update(k);
-                        self.visitNodeCanonical(child, k, canon_map, canon_next, ignore_new_files, hash_mtime, file_hasher, h);
-                        h.int(canon_map[child]);
-                    }
-                } else {
-                    h.int(@as(usize, 0));
-                    h.int(@as(u8, 0));
+                h.int(entries.len);
+                for (entries) |*item| {
+                    const k = item.slice();
+                    const child = item.node;
+                    h.int(k.len);
+                    h.update(k);
+                    self.visitNodeCanonical(child, canon_map, canon_next, hash_mtime, h);
+                    h.int(canon_map[child]);
                 }
             }
         }
     }
 
-    /// Hashes the canonical reachable and pending state of this machine into `h`, returning the
-    /// raw-to-canonical node table owned by `gpa` for `hashFd`. When `ignore_new_files` is set and
-    /// `pending` is empty, transient `.new-<hex>` atomic-write filenames removed on restart are
-    /// folded to a single presence bit.
+    /// Hashes the canonical reachable, pending, and open-descriptor state of this machine into
+    /// `h`, returning the raw-to-canonical node table owned by `gpa` for `hashFd`. Exact bytes
+    /// and directory entries are always hashed, including `.new-*` files. When `pending` is
+    /// non-empty, `self.prng` is included so randomized crash modes keep full seed diversity.
     pub fn hashCanonical(
         self: *const SimSys,
         gpa: Allocator,
-        ignore_new_files: bool,
-        h: *StateHasher,
-    ) error{OutOfMemory}![]u32 {
-        return self.hashCanonicalWith(gpa, ignore_new_files, true, null, h);
-    }
-
-    /// Same as `hashCanonical`, optionally skipping `mtime_ns` and delegating file hashing when
-    /// `pending` is empty.
-    pub fn hashCanonicalWith(
-        self: *const SimSys,
-        gpa: Allocator,
-        ignore_new_files: bool,
         hash_mtime: bool,
-        file_hasher: ?FileContentHasher,
         h: *StateHasher,
     ) error{OutOfMemory}![]u32 {
-        const filter_new = ignore_new_files and self.pending.items.len == 0;
-        const active_file_hasher = if (self.pending.items.len == 0) file_hasher else null;
         h.int(@as(u8, @intFromBool(self.crashed)));
         h.int(self.bad_closes);
         h.int(self.wall_ns);
         h.int(self.awake_ns);
         h.int(self.uid);
+        if (self.pending.items.len > 0) {
+            h.update(std.mem.asBytes(&self.prng.s));
+        }
 
         const canon_map = try gpa.alloc(u32, self.nodes.items.len);
         errdefer gpa.free(canon_map);
         @memset(canon_map, std.math.maxInt(u32));
         var canon_next: u32 = 0;
 
-        self.visitNodeCanonical(root_node, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+        self.visitNodeCanonical(root_node, canon_map, &canon_next, hash_mtime, h);
 
         h.int(self.pending.items.len);
         for (self.pending.items) |*p| {
             h.int(@as(u8, @backingInt(std.meta.activeTag(p.*))));
             switch (p.*) {
                 .write => |*w| {
-                    self.visitNodeCanonical(w.node, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+                    self.visitNodeCanonical(w.node, canon_map, &canon_next, hash_mtime, h);
                     h.int(canon_map[w.node]);
                     h.int(w.offset);
                     const s = w.slice();
@@ -673,7 +660,7 @@ pub const SimSys = struct {
                     h.update(s);
                 },
                 .truncate => |t| {
-                    self.visitNodeCanonical(t.node, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+                    self.visitNodeCanonical(t.node, canon_map, &canon_next, hash_mtime, h);
                     h.int(canon_map[t.node]);
                     h.int(t.len);
                 },
@@ -681,11 +668,11 @@ pub const SimSys = struct {
                     inline for (.{ e.first, e.second }) |maybe| {
                         h.int(@as(u8, @intFromBool(maybe != null)));
                         if (maybe) |*c| {
-                            self.visitNodeCanonical(c.dir, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+                            self.visitNodeCanonical(c.dir, canon_map, &canon_next, hash_mtime, h);
                             h.int(canon_map[c.dir]);
                             h.int(@as(u8, @intFromBool(c.node != null)));
                             if (c.node) |cn| {
-                                self.visitNodeCanonical(cn, "", canon_map, &canon_next, filter_new, hash_mtime, active_file_hasher, h);
+                                self.visitNodeCanonical(cn, canon_map, &canon_next, hash_mtime, h);
                                 h.int(canon_map[cn]);
                             }
                             const nm = c.slice();
@@ -697,38 +684,45 @@ pub const SimSys = struct {
             }
         }
 
-        h.int(self.fds.count());
+        const fd_count = self.fds.count();
+        h.int(fd_count);
         h.int(self.openFds());
-        var xor_mix: u64 = 0;
-        var add_mix: u64 = 0;
-        for (self.fds.values()) |f| {
-            var fh: std.hash.Wyhash = .init(0);
-            if (canon_map[f.node] != std.math.maxInt(u32)) {
-                fh.update(&.{1});
-                fh.update(std.mem.asBytes(&canon_map[f.node]));
-            } else {
-                const un = &self.nodes.items[f.node];
-                fh.update(&.{0});
-                fh.update(std.mem.asBytes(&un.mode));
-                fh.update(std.mem.asBytes(&un.data.items.len));
-                fh.update(un.data.items);
-                fh.update(std.mem.asBytes(&un.disk.items.len));
-                fh.update(un.disk.items);
+        var stack_fds: [64]Fd = undefined;
+        const heap_fds: ?[]Fd = if (fd_count > stack_fds.len) try gpa.alloc(Fd, fd_count) else null;
+        defer if (heap_fds) |hf| gpa.free(hf);
+        const sorted_fds: []Fd = if (heap_fds) |hf| hf else stack_fds[0..fd_count];
+        @memcpy(sorted_fds, self.fds.keys());
+        std.mem.sort(Fd, sorted_fds, {}, std.sort.asc(Fd));
+
+        // Visit any unlinked nodes referenced by open/dead FDs in canonical FD order so every
+        // full node field is hashed and aliased vs distinct unlinked nodes receive exact IDs.
+        var unlinked_visited: u32 = 0;
+        for (sorted_fds) |fd| {
+            const f = self.fds.get(fd).?;
+            if (canon_map[f.node] == std.math.maxInt(u32)) {
+                unlinked_visited += 1;
+                self.visitNodeCanonical(f.node, canon_map, &canon_next, hash_mtime, h);
             }
-            const flags: [4]u8 = .{
+        }
+        h.int(unlinked_visited);
+
+        var fd_mix: StateHasher.SetMixer = .{};
+        for (self.fds.keys(), self.fds.values()) |fd, f| {
+            var fh: StateHasher = .{};
+            fh.int(canon_map[f.node]);
+            const holds_lock = self.nodes.items[f.node].locked_by == fd;
+            const flags: [5]u8 = .{
                 @intFromBool(f.read),
                 @intFromBool(f.write),
                 @intFromBool(f.append),
                 @intFromBool(f.dead),
+                @intFromBool(holds_lock),
             };
             fh.update(&flags);
-            fh.update(std.mem.asBytes(&f.offset));
-            const hv = fh.final();
-            xor_mix ^= hv;
-            add_mix +%= hv *% 0x9e3779b97f4a7c15;
+            fh.int(f.offset);
+            fd_mix.add(&fh);
         }
-        h.int(xor_mix);
-        h.int(add_mix);
+        fd_mix.finish(h);
         return canon_map;
     }
 
@@ -743,12 +737,18 @@ pub const SimSys = struct {
             return;
         };
         h.int(@as(u8, 2));
+        const holds_lock = self.nodes.items[f.node].locked_by == fd;
+        h.int(@as(u8, @intFromBool(holds_lock)));
         if (canon_map[f.node] != std.math.maxInt(u32)) {
             h.int(@as(u8, 1));
             h.int(canon_map[f.node]);
         } else {
             h.int(@as(u8, 0));
             const un = &self.nodes.items[f.node];
+            h.int(@as(u8, @backingInt(un.kind)));
+            h.int(un.mode);
+            h.int(un.uid);
+            h.int(@as(u8, @intFromBool(un.locked_by != null)));
             h.int(un.data.items.len);
             h.update(un.data.items);
             h.int(un.disk.items.len);
@@ -762,8 +762,10 @@ pub const SimSys = struct {
     }
 
     /// Hashes the readable contents, names, and access permissions of the directory at `path`,
-    /// or returns null when `path` is missing, is not a directory, or holds a subdirectory.
+    /// or returns null when the machine is crashed, `path` is missing, is not a directory, or
+    /// holds a subdirectory.
     pub fn dirContentHash(self: *const SimSys, path: []const u8) ?[16]u8 {
+        if (self.crashed) return null;
         const dir_id = self.resolve(path) orelse return null;
         const dir = &self.nodes.items[dir_id];
         if (dir.kind != .directory) return null;
@@ -1076,10 +1078,10 @@ pub const SimSys = struct {
 
     /// Counts a call and applies the fault that strikes it.
     fn enter(self: *SimSys, op: Op) Plan {
-        return self.enterWrite(op, false);
+        return self.enterCall(op, false);
     }
 
-    fn enterWrite(self: *SimSys, op: Op, zero_write: bool) Plan {
+    fn enterCall(self: *SimSys, op: Op, no_write: bool) Plan {
         if (self.crashed) return .refuse;
         self.calls += 1;
         self.op_calls.getPtr(op).* += 1;
@@ -1087,7 +1089,7 @@ pub const SimSys = struct {
             list.append(self.gpa, .{
                 .op = op,
                 .pending_len = @intCast(self.pending.items.len),
-                .zero_write = zero_write,
+                .no_write = no_write,
             }) catch oom();
         }
         const f = self.fault orelse return .go;
@@ -1546,7 +1548,7 @@ pub const SimSys = struct {
 
     fn open(ctx: *anyopaque, path: [:0]const u8, mode: sys.OpenMode) sys.OpenError!Fd {
         const self = of(ctx);
-        const plan = self.enterWrite(.open, mode == .read);
+        const plan = self.enterCall(.open, mode == .read);
         if (plan == .refuse) return error.OpenFailed;
         const result = self.doOpen(path, mode, false);
         return self.handedOut(plan, result);
@@ -1585,7 +1587,7 @@ pub const SimSys = struct {
     fn writeAll(ctx: *anyopaque, fd: Fd, bytes: []const u8) sys.WriteError!void {
         const self = of(ctx);
         if (self.write_hook) |h| h.see(h.ctx, bytes);
-        const plan = self.enterWrite(.write, bytes.len == 0);
+        const plan = self.enterCall(.write, bytes.len == 0);
         switch (plan) {
             .refuse, .drop => return error.WriteFailed,
             .torn => return self.tornWrite(fd, bytes, null),
@@ -1600,7 +1602,7 @@ pub const SimSys = struct {
     fn pwriteAll(ctx: *anyopaque, fd: Fd, bytes: []const u8, offset: u64) sys.WriteError!void {
         const self = of(ctx);
         if (self.write_hook) |h| h.see(h.ctx, bytes);
-        const plan = self.enterWrite(.pwrite, bytes.len == 0);
+        const plan = self.enterCall(.pwrite, bytes.len == 0);
         switch (plan) {
             .refuse, .drop => return error.WriteFailed,
             .torn => return self.tornWrite(fd, bytes, offset),
@@ -2403,4 +2405,112 @@ test "a cloned simulated machine diverges independently from its snapshot withou
     try testing.expect(sim.exists("/d/kept"));
     try testing.expect(!sim.exists("/d/renamed"));
     try sim.expectNoLeaks();
+}
+
+test "dirContentHash returns null when crashed and hashCanonical captures unlinked nodes, locks, .new-* files, and pending PRNG" {
+    const canonOf = struct {
+        fn digest(sim: *const SimSys) ![16]u8 {
+            var h: StateHasher = .{};
+            const map = try sim.hashCanonical(testing.allocator, false, &h);
+            testing.allocator.free(map);
+            return h.final();
+        }
+    }.digest;
+
+    // 1. dirContentHash returns null on a crashed machine.
+    {
+        var sim: SimSys = .init(testing.allocator, .{});
+        defer sim.deinit();
+        sim.writeDurable("/d/a", "hello");
+        try testing.expect(sim.dirContentHash("/d") != null);
+        sim.crash();
+        try testing.expect(sim.dirContentHash("/d") == null);
+        sim.restart();
+        try testing.expect(sim.dirContentHash("/d") != null);
+    }
+
+    // 2. Exact .new-<hex> entries are hashed, never collapsed to a single presence bit.
+    {
+        var a: SimSys = .init(testing.allocator, .{});
+        defer a.deinit();
+        var b: SimSys = .init(testing.allocator, .{});
+        defer b.deinit();
+        a.writeDurable("/d/.new-0123456789abcdef", "one");
+        b.writeDurable("/d/.new-0123456789abcdef", "two");
+        try testing.expect(!std.mem.eql(u8, &try canonOf(&a), &try canonOf(&b)));
+
+        var c: SimSys = .init(testing.allocator, .{});
+        defer c.deinit();
+        c.writeDurable("/d/.new-fedcba9876543210", "one");
+        try testing.expect(!std.mem.eql(u8, &try canonOf(&a), &try canonOf(&c)));
+    }
+
+    // 3. Exact lock ownership across two FDs on the same file is distinguished.
+    {
+        var a: SimSys = .init(testing.allocator, .{});
+        defer a.deinit();
+        var b: SimSys = .init(testing.allocator, .{});
+        defer b.deinit();
+        a.writeDurable("/d/f", "x");
+        b.writeDurable("/d/f", "x");
+        const sa = a.ops();
+        const sb = b.ops();
+        const fa1 = try sa.open("/d/f", .read_write_create);
+        defer sa.close(fa1);
+        const fa2 = try sa.open("/d/f", .read);
+        defer sa.close(fa2);
+        try sa.lockExclusive(fa1);
+
+        const fb1 = try sb.open("/d/f", .read_write_create);
+        defer sb.close(fb1);
+        const fb2 = try sb.open("/d/f", .read);
+        defer sb.close(fb2);
+        try sb.lockExclusive(fb2);
+
+        try testing.expect(!std.mem.eql(u8, &try canonOf(&a), &try canonOf(&b)));
+    }
+
+    // 4. Aliased vs distinct unlinked nodes with identical bytes are distinguished.
+    {
+        var aliased: SimSys = .init(testing.allocator, .{});
+        defer aliased.deinit();
+        aliased.writeDurable("/d/u", "same");
+        const sa = aliased.ops();
+        const a1 = try sa.open("/d/u", .read);
+        defer sa.close(a1);
+        const a2 = try sa.open("/d/u", .read);
+        defer sa.close(a2);
+        aliased.removeDurable("/d/u");
+
+        var distinct: SimSys = .init(testing.allocator, .{});
+        defer distinct.deinit();
+        distinct.writeDurable("/d/u1", "same");
+        distinct.writeDurable("/d/u2", "same");
+        const sd = distinct.ops();
+        const d1 = try sd.open("/d/u1", .read);
+        defer sd.close(d1);
+        const d2 = try sd.open("/d/u2", .read);
+        defer sd.close(d2);
+        distinct.removeDurable("/d/u1");
+        distinct.removeDurable("/d/u2");
+
+        try testing.expect(!std.mem.eql(u8, &try canonOf(&aliased), &try canonOf(&distinct)));
+    }
+
+    // 5. Pending changes include PRNG state; flushed state ignores PRNG differences.
+    {
+        var a: SimSys = .init(testing.allocator, .{ .seed = 1 });
+        defer a.deinit();
+        var b: SimSys = .init(testing.allocator, .{ .seed = 2 });
+        defer b.deinit();
+        a.writeDurable("/d/f", "x");
+        b.writeDurable("/d/f", "x");
+        try testing.expectEqualSlices(u8, &try canonOf(&a), &try canonOf(&b));
+
+        const sa = a.ops();
+        const sb = b.ops();
+        try writeFile(&sa, "/d/f", "pending", false);
+        try writeFile(&sb, "/d/f", "pending", false);
+        try testing.expect(!std.mem.eql(u8, &try canonOf(&a), &try canonOf(&b)));
+    }
 }
