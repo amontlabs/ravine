@@ -192,7 +192,7 @@ pub fn zoneOf(path: []const u8) Zone {
     for (dirs) |d| {
         if (std.mem.startsWith(u8, path, d[0])) return d[1];
     }
-    if (std.mem.eql(u8, path, "core_test.zig")) return .tests;
+    if (std.mem.indexOfScalar(u8, path, '/') == null and std.mem.endsWith(u8, path, "_test.zig")) return .tests;
     return .program;
 }
 
@@ -3216,7 +3216,7 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
     report.build_problems += try coreMakerProblems(gpa, &build_tree, say);
     report.build_problems += try checkTinyExclusions(gpa, files, modules.items, say);
 
-    var reached: std.StringHashMapUnmanaged(void) = .empty;
+    var reached: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer reached.deinit(gpa);
     for (modules.items) |m| {
         if (files.get(m.root) == null) {
@@ -3233,10 +3233,18 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
         var holds = false;
         var it = from_root.keyIterator();
         while (it.next()) |path| {
-            try reached.put(gpa, path.*, {});
             var tree = try Ast.parse(gpa, files.get(path.*).?, .{ .mode = .zig });
             defer tree.deinit(gpa);
-            if (holdsTest(&tree)) holds = true;
+            if (holdsTest(&tree)) {
+                holds = true;
+                const gop = try reached.getOrPut(gpa, path.*);
+                if (gop.found_existing) {
+                    report.build_problems += 1;
+                    if (say) std.debug.print("build.zig: {s} holds tests reached by both {s} and {s}\n", .{ path.*, gop.value_ptr.*, m.name });
+                } else {
+                    gop.value_ptr.* = m.name;
+                }
+            }
         }
         if (!holds) {
             report.empty_roots += 1;
@@ -5106,6 +5114,90 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
         var files: Files = .{};
         defer files.deinit(gpa);
         try addBase(&files, base_build, bad_api, good_rec, good_helper);
+        const report = try checkTree(gpa, &files, false);
+        try testing.expect(report.build_problems > 0);
+        try testing.expect(report.failed());
+    }
+}
+
+test "grouped test roots satisfy every-check-runs, reject duplicate ownership, and enforce tiny exclusions" {
+    const gpa = testing.allocator;
+    const good_api =
+        \\const ids = @import("../core/ids.zig");
+        \\pub const limits_profile = @import("build_options").limits_profile;
+        \\pub const Id = ids.Id;
+        \\
+    ;
+    const grouped_build =
+        \\const modules = [_]Mod{
+        \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+        \\    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tested = false, .tiny = false },
+        \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false },
+        \\    .{ .name = "loop", .root = "src/loop/loop.zig", .imports = &.{"engine"} },
+        \\    .{ .name = "fast_non_tiny", .root = "src/fast_non_tiny_test.zig", .imports = &.{ "engine", "io" }, .tiny = false },
+        \\};
+        \\fn engineModule(b: *Build) *Module {
+        \\    const mod = b.createModule(.{ .root_source_file = b.path("src/engine.zig") });
+        \\    mod.addOptions("build_options", b.addOptions());
+        \\    return mod;
+        \\}
+        \\
+    ;
+    const addGrouped = struct {
+        fn f(files: *Files, build_src: []const u8, group_src: []const u8) !void {
+            try files.add(gpa, "build.zig", build_src);
+            try files.add(gpa, "src/engine.zig", "pub const api = @import(\"protocol/api.zig\");\npub const core = @import(\"core/core.zig\");\ntest { _ = api; _ = core; }\n");
+            try files.add(gpa, "src/protocol/api.zig", good_api);
+            try files.add(gpa, "src/core/ids.zig", "pub const Id = u64;\n");
+            try files.add(gpa, "src/core/core.zig", "test \"core\" {}\n");
+            try files.add(gpa, "src/io/io.zig", "const api = @import(\"engine\").api;\ntest \"io\" { _ = api; }\n");
+            try files.add(gpa, "src/rec/rec.zig", "const api = @import(\"engine\").api;\ntest \"rec\" { _ = api; }\n");
+            try files.add(gpa, "src/loop/loop.zig", "const engine = @import(\"engine\");\ntest \"loop\" { _ = engine.core; }\n");
+            try files.add(gpa, "src/fast_non_tiny_test.zig", group_src);
+        }
+    }.f;
+
+    // Valid grouped `.tiny = false` root reaches `io` and `rec` without duplicating `loop`.
+    {
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try addGrouped(&files, grouped_build, "test {\n    _ = @import(\"io/io.zig\");\n    _ = @import(\"rec/rec.zig\");\n}\n");
+        const report = try checkTree(gpa, &files, false);
+        try testing.expectEqual(@as(usize, 0), report.build_problems);
+        try testing.expectEqual(@as(usize, 0), report.orphans);
+        try testing.expect(!report.failed());
+    }
+
+    // Putting a `core`-using file into a `.tiny = false` grouped root is refused.
+    {
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try addGrouped(&files, grouped_build, "test {\n    _ = @import(\"io/io.zig\");\n    _ = @import(\"rec/rec.zig\");\n    _ = @import(\"loop/loop.zig\");\n}\n");
+        const report = try checkTree(gpa, &files, false);
+        try testing.expect(report.build_problems > 0);
+        try testing.expect(report.failed());
+    }
+
+    // Duplicate test-file reach across two `.tested = true` roots is refused.
+    {
+        const dup_build =
+            \\const modules = [_]Mod{
+            \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+            \\    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false },
+            \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false },
+            \\    .{ .name = "loop", .root = "src/loop/loop.zig", .imports = &.{"engine"} },
+            \\    .{ .name = "fast_non_tiny", .root = "src/fast_non_tiny_test.zig", .imports = &.{ "engine", "io" }, .tiny = false },
+            \\};
+            \\fn engineModule(b: *Build) *Module {
+            \\    const mod = b.createModule(.{ .root_source_file = b.path("src/engine.zig") });
+            \\    mod.addOptions("build_options", b.addOptions());
+            \\    return mod;
+            \\}
+            \\
+        ;
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try addGrouped(&files, dup_build, "test {\n    _ = @import(\"io/io.zig\");\n    _ = @import(\"rec/rec.zig\");\n}\n");
         const report = try checkTree(gpa, &files, false);
         try testing.expect(report.build_problems > 0);
         try testing.expect(report.failed());
