@@ -2176,14 +2176,14 @@ fn verifyReportAccounting(report: *const Report, expected_states: usize, log: bo
     if (report.found != null) return error.ViolationFound;
     if (report.states != expected_states) {
         if (log) std.debug.print("explore: held {d} states, expected {d}\n", .{ report.states, expected_states });
-        return error.ReportCheckFailed;
+        return error.StatesMismatch;
     }
     if (report.cov.laws.get(.state_holds_its_invariants) < report.transitions) {
         if (log) std.debug.print("explore: state_holds_its_invariants checked {d} times, fewer than {d} transitions\n", .{
             report.cov.laws.get(.state_holds_its_invariants),
             report.transitions,
         });
-        return error.ReportCheckFailed;
+        return error.InvariantCountTooLow;
     }
     // A law of calls is counted once for each call it speaks of, and for no other move: the law
     // of sessions for each register from your Mac, the laws of accepted and of refused calls for
@@ -2193,7 +2193,7 @@ fn verifyReportAccounting(report: *const Report, expected_states: usize, log: bo
             report.cov.laws.get(.sessions_evict_the_one_used_longest_ago),
             report.states,
         });
-        return error.ReportCheckFailed;
+        return error.SessionEvictionCountMismatch;
     }
     var accepted_calls: u64 = 0;
     var refused_calls: u64 = 0;
@@ -2206,32 +2206,32 @@ fn verifyReportAccounting(report: *const Report, expected_states: usize, log: bo
             report.cov.laws.get(.accepted_call_does_what_it_answers),
             accepted_calls,
         });
-        return error.ReportCheckFailed;
+        return error.AcceptedLawCountMismatch;
     }
     if (report.cov.laws.get(.refused_call_changes_only_its_session) != refused_calls) {
         if (log) std.debug.print("explore: refused_call_changes_only_its_session checked {d} times, expected {d}\n", .{
             report.cov.laws.get(.refused_call_changes_only_its_session),
             refused_calls,
         });
-        return error.ReportCheckFailed;
+        return error.RefusedLawCountMismatch;
     }
     if (report.cov.laws.get(.call_is_refused_for_a_reason_that_holds) != accepted_calls + refused_calls) {
         if (log) std.debug.print("explore: call_is_refused_for_a_reason_that_holds checked {d} times, expected {d}\n", .{
             report.cov.laws.get(.call_is_refused_for_a_reason_that_holds),
             accepted_calls + refused_calls,
         });
-        return error.ReportCheckFailed;
+        return error.ReasonLawCountMismatch;
     }
     if (sumOf(&report.refused) != refused_calls) {
         if (log) std.debug.print("explore: refused total {d}, expected {d}\n", .{ sumOf(&report.refused), refused_calls });
-        return error.ReportCheckFailed;
+        return error.RefusedTotalMismatch;
     }
 
     // Every failure a call was refused with: a call refused with it was sent again.
     for (std.enums.values(api.ErrorCode)) |code| {
         if (report.refused.get(code) != 0 and report.refused_again.get(code) == 0) {
             if (log) std.debug.print("explore: no call refused with {s} was sent again\n", .{@tagName(code)});
-            return error.ReportCheckFailed;
+            return error.RefusedNotRetried;
         }
     }
     if (report.refused_again.get(.unknown_computer) == 0 or
@@ -2241,11 +2241,11 @@ fn verifyReportAccounting(report: *const Report, expected_states: usize, log: bo
             report.refused.get(.unknown_computer),
             report.refused_again.get(.unknown_computer),
         });
-        return error.ReportCheckFailed;
+        return error.RefusedStrideMismatch;
     }
     if (report.sent_again <= report.states) {
         if (log) std.debug.print("explore: sent_again {d} did not exceed {d} states\n", .{ report.sent_again, report.states });
-        return error.ReportCheckFailed;
+        return error.SentAgainTooLow;
     }
 }
 
@@ -2262,26 +2262,26 @@ fn verifyFullReportInner(report: *const Report, log: bool) !void {
     // Thousands of states, each one of a kind, and every move from each of them.
     if (report.transitions <= 800_000) {
         if (log) std.debug.print("explore: transitions {d}, expected > 800000\n", .{report.transitions});
-        return error.ReportCheckFailed;
+        return error.TransitionsTooLow;
     }
     if (report.met_again <= 500_000 or report.left_out == 0) {
         if (log) std.debug.print("explore: met_again {d}, left_out {d} (expected > 500000 and > 0)\n", .{ report.met_again, report.left_out });
-        return error.ReportCheckFailed;
+        return error.MetAgainOrLeftOutTooLow;
     }
     // Complete to two moves from a start, and it holds states one move deeper: the bound was
     // met among those.
     if (report.complete_depth != 2 or report.max_depth != 3) {
         if (log) std.debug.print("explore: complete_depth {d}, max_depth {d} (expected 2 and 3)\n", .{ report.complete_depth, report.max_depth });
-        return error.ReportCheckFailed;
+        return error.DepthMismatch;
     }
     if (report.probes <= 50_000) {
         if (log) std.debug.print("explore: probes {d}, expected > 50000\n", .{report.probes});
-        return error.ReportCheckFailed;
+        return error.ProbesTooLow;
     }
     for (std.enums.values(Race)) |race| {
         if (raceIsMet(race) and report.races.get(race) == 0) {
             if (log) std.debug.print("explore: never met: {s}\n", .{@tagName(race)});
-            return error.ReportCheckFailed;
+            return error.RaceNotMet;
         }
     }
     // Every law read from one transition met a move that is one of its cases, and the one that
@@ -2289,12 +2289,12 @@ fn verifyFullReportInner(report: *const Report, log: bool) !void {
     for (laws.transition_laws) |entry| {
         if (report.cov.laws.get(entry.law) == 0) {
             if (log) std.debug.print("explore: no move was a case of: {s}\n", .{@tagName(entry.law)});
-            return error.ReportCheckFailed;
+            return error.TransitionLawNotMet;
         }
     }
     if (report.refused_again.get(.unknown_computer) <= 100) {
         if (log) std.debug.print("explore: refused_again.unknown_computer {d}, expected > 100\n", .{report.refused_again.get(.unknown_computer)});
-        return error.ReportCheckFailed;
+        return error.UnknownComputerRetriesTooLow;
     }
 
     // Every cell of the moves table, every event, the eviction of a session among them, every
@@ -2303,7 +2303,7 @@ fn verifyFullReportInner(report: *const Report, log: bool) !void {
     var cov = report.cov;
     if (cov.events.get(.session_evicted) == 0) {
         if (log) std.debug.print("explore: never met: session_evicted\n", .{});
-        return error.ReportCheckFailed;
+        return error.SessionEvictedNotMet;
     }
     var missing: usize = 0;
     inline for (.{ coverage.Family.cells, .events, .effects, .works, .failures, .accepted, .failed }) |family| {
@@ -2315,7 +2315,7 @@ fn verifyFullReportInner(report: *const Report, log: bool) !void {
             }
         }
     }
-    if (missing != 0) return error.ReportCheckFailed;
+    if (missing != 0) return error.CoverageBucketNotMet;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2378,7 +2378,8 @@ test "verifyFullReport accepts a complete report and rejects missing races, laws
     }
     try verifyFullReport(&r);
 
-    // Planted faults: each gate in `verifyFullReport` must reject its missing case.
+    // Planted faults: each gate in `verifyFullReport` and `verifyReportAccounting` must reject its
+    // own missing case with its distinct error (never masked by an earlier check).
     {
         var bad = r;
         bad.found = .{ .law = .state_holds_its_invariants, .detail = "planted", .depth = 1, .node = 0, .move = 0 };
@@ -2386,28 +2387,106 @@ test "verifyFullReport accepts a complete report and rejects missing races, laws
     }
     {
         var bad = r;
-        bad.races.set(.failed_setup_leaves_nothing, 0);
-        try testing.expectError(error.ReportCheckFailed, verifyFullReportInner(&bad, false));
+        bad.states -= 1;
+        try testing.expectError(error.StatesMismatch, verifyFullReportInner(&bad, false));
     }
     {
         var bad = r;
-        bad.cov.laws.set(laws.transition_laws[0].law, 0);
-        try testing.expectError(error.ReportCheckFailed, verifyFullReportInner(&bad, false));
+        bad.cov.laws.set(.state_holds_its_invariants, r.transitions - 1);
+        try testing.expectError(error.InvariantCountTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.laws.set(.sessions_evict_the_one_used_longest_ago, r.states - 1);
+        try testing.expectError(error.SessionEvictionCountMismatch, verifyFullReportInner(&bad, false));
     }
     {
         var bad = r;
         bad.cov.laws.set(.accepted_call_does_what_it_answers, 9);
-        try testing.expectError(error.ReportCheckFailed, verifyFullReportInner(&bad, false));
+        try testing.expectError(error.AcceptedLawCountMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.laws.set(.refused_call_changes_only_its_session, 3_999);
+        try testing.expectError(error.RefusedLawCountMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.cov.laws.set(.call_is_refused_for_a_reason_that_holds, 4_009);
+        try testing.expectError(error.ReasonLawCountMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.refused.set(.unknown_computer, 3_999);
+        try testing.expectError(error.RefusedTotalMismatch, verifyFullReportInner(&bad, false));
     }
     {
         var bad = r;
         bad.refused_again.set(.unknown_computer, 0);
-        try testing.expectError(error.ReportCheckFailed, verifyFullReportInner(&bad, false));
+        try testing.expectError(error.RefusedNotRetried, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        // refused = 4000, stride = 32: 32 * (126 - 1) = 4000 -> fails `<=`.
+        bad.refused_again.set(.unknown_computer, 126);
+        try testing.expectError(error.RefusedStrideMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.sent_again = r.states;
+        try testing.expectError(error.SentAgainTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.transitions = 800_000;
+        bad.cov.laws.set(.state_holds_its_invariants, bad.transitions);
+        try testing.expectError(error.TransitionsTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.met_again = 500_000;
+        try testing.expectError(error.MetAgainOrLeftOutTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.left_out = 0;
+        try testing.expectError(error.MetAgainOrLeftOutTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.complete_depth = 1;
+        try testing.expectError(error.DepthMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.max_depth = 2;
+        try testing.expectError(error.DepthMismatch, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.probes = 50_000;
+        try testing.expectError(error.ProbesTooLow, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.races.set(.failed_setup_leaves_nothing, 0);
+        try testing.expectError(error.RaceNotMet, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        // Pick a transition law not checked earlier by `verifyReportAccounting`.
+        bad.cov.laws.set(laws.transition_laws[1].law, 0);
+        try testing.expectError(error.TransitionLawNotMet, verifyFullReportInner(&bad, false));
+    }
+    {
+        var bad = r;
+        bad.refused_again.set(.unknown_computer, 100);
+        try testing.expectError(error.UnknownComputerRetriesTooLow, verifyFullReportInner(&bad, false));
     }
     {
         var bad = r;
         bad.cov.events.set(.session_evicted, 0);
-        try testing.expectError(error.ReportCheckFailed, verifyFullReportInner(&bad, false));
+        try testing.expectError(error.SessionEvictedNotMet, verifyFullReportInner(&bad, false));
     }
     {
         var bad = r;
@@ -2421,7 +2500,7 @@ test "verifyFullReport accepts a complete report and rejects missing races, laws
             }
         }
         try testing.expect(cleared);
-        try testing.expectError(error.ReportCheckFailed, verifyFullReportInner(&bad, false));
+        try testing.expectError(error.CoverageBucketNotMet, verifyFullReportInner(&bad, false));
     }
 }
 

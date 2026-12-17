@@ -450,6 +450,7 @@ test "planted in the loop around the core: every fault is caught by its law" {
     var spawned: usize = 0;
     var deinited = false;
     defer {
+        if (spawned > 0) stop.store(true, .release);
         for (0..spawned) |i| threads[i].join();
         if (!deinited) {
             for (0..spawned) |i| _ = workers[i].gpa.deinit();
