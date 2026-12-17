@@ -20,12 +20,12 @@
     <script src="/theme.js" defer></script>
     <meta
       name="description"
-      content="Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top."
+      content="Give agents full autonomy in reproducible computers you can rewind, fork and share across Macs and Linux servers. Ravine keeps an untamperable record outside the VM and runs isolated extensions so you can build whatever you need on top."
     />
     <meta property="og:title" content="Ravine" />
     <meta
       property="og:description"
-      content="Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top."
+      content="Give agents full autonomy in reproducible computers you can rewind, fork and share across Macs and Linux servers. Ravine keeps an untamperable record outside the VM and runs isolated extensions so you can build whatever you need on top."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://ravine.sh/" />
@@ -118,8 +118,8 @@
           <div class="hero-copy">
             <h1 id="hero-title">Computers for agents, built on deterministic primitives.</h1>
             <p class="pitch">
-              <span>Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork,</span>
-              <span>while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top.</span>
+              <span>Give agents full autonomy in reproducible computers you can rewind, fork and share across Macs and Linux servers.</span>
+              <span>Ravine keeps an untamperable record outside the VM and runs isolated extensions so you can build whatever you need on top.</span>
             </p>
           </div>
 
@@ -324,14 +324,14 @@
                 <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><rect class="g-ink" x="1.75" y="2.5" width="12.5" height="8.5" rx="1.75" /><path class="g-wire" d="M8 11v2.5" /><path class="g-ink" d="M5.25 13.5h5.5" /></svg></span>
                 <h3 class="prim-name">Computers</h3>
               </div>
-              <p class="prose">Isolated macOS and Linux VMs built from plain-text recipes. Agents get sudo and a dedicated display to run any software (like Docker, browsers or Xcode) without touching your host files, ports or local network.</p>
+              <p class="prose">Isolated macOS and Linux VMs built from plain-text recipes, managed from one app and CLI across your Mac and Linux servers. Agents get sudo and a dedicated display without touching your host files, ports or local network.</p>
             </li>
             <li class="prim-cell" id="prim-02">
               <div class="prim-head">
                 <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M3.25 2.5v11" /><path class="g-ink" d="M3.25 4.5h7.25M3.25 8h9.5M3.25 11.5h5.25" /></svg></span>
                 <h3 class="prim-name">Outside record</h3>
               </div>
-              <p class="prose">Disk writes and network calls, including model calls, are logged outside the VM as untamperable facts. Extra context from inside, like processes and commands, helps explain and classify what happened, but stays separate because Ravine assumes it could be altered or spoofed.</p>
+              <p class="prose">Ravine logs disk writes and network calls, including model calls, outside the VM as untamperable facts and exports them as verifiable receipts. It also collects process and command context from inside to explain and classify what happened, kept separate since anything inside can be altered or spoofed.</p>
             </li>
             <li class="prim-cell" id="prim-03">
               <div class="prim-head">
@@ -345,14 +345,14 @@
                 <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M4.75 5.5v5M4.75 10.25C4.75 7.4 6.6 5.75 9.75 5.75" /><circle class="g-ink" cx="4.75" cy="12.25" r="1.75" /><circle class="g-ink" cx="4.75" cy="3.75" r="1.75" /><circle class="g-ink" cx="11.5" cy="5.75" r="1.75" /></svg></span>
                 <h3 class="prim-name">Rewind &amp; forks</h3>
               </div>
-              <p class="prose">Whole-computer checkpoints cover files, packages and local databases that Git leaves out. Rewind any time, or fork a checkpoint into parallel runs, each scoped to its own secrets.</p>
+              <p class="prose">Whole-computer checkpoints cover files, packages and local databases that Git leaves out. Rewind any time, share a checkpoint, or fork it into parallel runs, each scoped to its own secrets.</p>
             </li>
           </ol>
         </section>
 
         <section class="band-two core-band" id="core" aria-labelledby="core-title">
           <h2 class="band-title core-title" id="core-title">Small composable core, isolated extensions</h2>
-          <p class="prose">Ravine's core contains only these primitives. It includes built-in extensions, and anyone can build and share their own. They add rules or run code in a dedicated VM for any workflow, from spend budgets and package-age checks to auditing agent claims or testing deploys in a disposable fork. A scoped API lets them read the record and act on VMs so faulty code can't widen access or break state.</p>
+          <p class="prose">Ravine builds only these primitives into core and leaves everything else to extensions that anyone can write and share. Extensions add rules or run code in their own isolated VM on top of the outside record (e.g. spend budgets, package-age checks, prompt-injection guards, claim-vs-reality audits or testing deploys offline in a disposable fork). Because they can never loosen your rules or erase state, you can inspect and run someone else's extension without trusting it.</p>
         </section>
 
         <section class="band-two closing" id="status" aria-labelledby="status-title">
