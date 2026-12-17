@@ -125,6 +125,8 @@ final class HostileEngine: @unchecked Sendable {
             Darwin.close(fd)
             throw RavineError.failed(.writeFailed, message: "pipe: errno \(errno)")
         }
+        _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
         listener = fd
         wakeRead = fds[0]
         wakeWrite = fds[1]
@@ -206,7 +208,12 @@ final class HostileEngine: @unchecked Sendable {
     }
 
     func stop() {
-        lock.withLock { stopped = true }
+        let alreadyStopped = lock.withLock { () -> Bool in
+            let was = stopped
+            stopped = true
+            return was
+        }
+        if alreadyStopped { return }
         var byte: UInt8 = 1
         _ = Darwin.write(wakeWrite, &byte, 1)
         done.wait()
@@ -563,7 +570,7 @@ extension FFI {
                     }
                 }
                 workersStarted.wait()
-                usleep(UInt32.random(in: 20_000...50_000))
+                usleep(UInt32.random(in: 30_000...80_000))
                 let started = Date()
                 #expect(throws: Never.self) { try RavineLibrary.shutdown() }
                 #expect(Date().timeIntervalSince(started) < 5, "the stop waited \(Date().timeIntervalSince(started)) s")

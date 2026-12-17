@@ -262,7 +262,7 @@ extension FFI {
                 woke.signal()
             }.start()
             followStarted.wait()
-            Thread.sleep(forTimeInterval: 0.03)
+            Thread.sleep(forTimeInterval: 0.10)
             let during = try client.snapshot()
             #expect(during.history == snapshot.history)
             client.close()

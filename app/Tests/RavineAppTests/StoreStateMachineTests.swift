@@ -205,7 +205,7 @@ final class Harness {
 }
 
 @MainActor
-@Suite struct StoreStateMachineTests {
+@Suite(.serialized) struct StoreStateMachineTests {
     /// Sets up one stopped computer through the store.
     func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
         h.engine.autoFinish = true

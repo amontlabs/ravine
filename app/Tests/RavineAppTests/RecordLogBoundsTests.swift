@@ -29,7 +29,9 @@ import Testing
             raw = String(unsafeUninitializedCapacity: total) { buf in
                 let base = buf.baseAddress!
                 headBytes.withUnsafeBufferPointer { src in _ = memcpy(base, src.baseAddress!, headBytes.count) }
-                textBytes.withUnsafeBufferPointer { src in _ = memcpy(base + headBytes.count, src.baseAddress!, textBytes.count) }
+                if !textBytes.isEmpty {
+                    textBytes.withUnsafeBufferPointer { src in _ = memcpy(base + headBytes.count, src.baseAddress!, textBytes.count) }
+                }
                 memset(base + headBytes.count + textBytes.count, Int32(UInt8(ascii: "a")), pad)
                 base[headBytes.count + textBytes.count + pad] = UInt8(ascii: "\"")
                 base[headBytes.count + textBytes.count + pad + 1] = UInt8(ascii: "}")
