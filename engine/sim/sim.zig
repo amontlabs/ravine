@@ -116,6 +116,7 @@ const SeedViolation = struct {
 };
 
 fn runSeeds(gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, total: *coverage.Coverage) !?SeedViolation {
+    if (count == 0) return null;
     if (count == 1) {
         var sim = try Sim(.none).init(gpa, .{});
         defer sim.deinit();
@@ -166,7 +167,9 @@ fn runSeeds(gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, total: *
         }
     };
 
-    var workers: [workers_max]Worker = @splat(.{});
+    const workers = try gpa.alloc(Worker, n_workers);
+    defer gpa.free(workers);
+    @memset(workers, .{});
     var threads: [workers_max - 1]?std.Thread = @splat(null);
     for (1..n_workers) |i| {
         threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &workers[i], first, count, steps, &next_idx, &stop_at }) catch null;

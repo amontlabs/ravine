@@ -1165,6 +1165,9 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                     if (rel >= ctx.batch_len or rel >= ctx.stop_rel.load(.acquire)) return;
                     const head = ctx.batch_start + rel;
                     const node = ctx.nodes[head];
+                    // Cross-branch `restored` state in BFS is per-transition; reset it per node
+                    // so `Report.cov.stress.checkpoint_after_restore` never depends on worker schedule.
+                    w.cov.restored.len = 0;
                     s.loadBytes(ctx.bytes[node.start..][0..node.len]) catch |err| {
                         w.err = err;
                         _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
@@ -1204,6 +1207,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                             _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
                             return;
                         };
+                        w.cov.restored.len = 0;
                         w.cov.record(&t);
                         noteRaces(&t, &w.races);
                         noteSessionsAndLinks(&t, &w.races);
@@ -1380,7 +1384,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
         cut_depth: ?usize = null,
 
         pub fn init(gpa: std.mem.Allocator, options: Options) !*Self {
-            if (options.states_max < std.enums.values(Root).len) return error.InvalidOptions;
+            if (options.states_max < std.enums.values(Root).len or options.states_max > std.math.maxInt(u32)) return error.InvalidOptions;
             var arena_state = std.heap.ArenaAllocator.init(gpa);
             errdefer arena_state.deinit();
             const arena = arena_state.allocator();
@@ -1430,7 +1434,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
             return true;
         }
 
-        fn deinitWorkers(slots: *[max_workers]WorkerSlot, main_gpa: std.mem.Allocator) bool {
+        fn deinitWorkers(slots: []WorkerSlot, main_gpa: std.mem.Allocator) bool {
             var leaked = false;
             for (slots) |*s| {
                 if (s.deinitSlot(main_gpa)) leaked = true;
@@ -1495,11 +1499,13 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
             const cpus = std.Thread.getCpuCount() catch 1;
             const worker_cap = @min(@max(cpus, 1), max_workers);
 
-            var slots: [max_workers]WorkerSlot = @splat(.{});
+            const slots = try e.gpa.alloc(WorkerSlot, worker_cap);
+            defer e.gpa.free(slots);
+            @memset(slots, .{});
             slots[0].scratch = &e.scratch;
             var workers_cleaned = false;
             errdefer if (!workers_cleaned) {
-                _ = deinitWorkers(&slots, e.gpa);
+                _ = deinitWorkers(slots, e.gpa);
             };
 
             var node_slots: std.ArrayList(NodeSlot) = .empty;
@@ -1689,7 +1695,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
             }
 
             workers_cleaned = true;
-            if (deinitWorkers(&slots, e.gpa)) return error.MemoryLeak;
+            if (deinitWorkers(slots, e.gpa)) return error.MemoryLeak;
 
             e.report.states = e.nodes.items.len;
             // Complete as far as the last depth before the first state left out; with none left
