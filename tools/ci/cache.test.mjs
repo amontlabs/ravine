@@ -350,6 +350,10 @@ test('planted fault: app bypasses signing/bundle env overrides and hashes gitign
       ['RAVINE_REQUIRE_VM_RUNTIME', '1'],
       ['RAVINE_REQUIRE_LINUX_BUNDLE', '1'],
       ['RAVINE_LINUX_BUNDLE_DIR', '/tmp/linux-out'],
+      ['RAVINE_SWIFT_BIN_DIR', '/tmp/swift-bin'],
+      ['RAVINE_SKIP_HELPER_CODESIGN', '1'],
+      ['RAVINE_SKIP_ENGINE_LIB', '1'],
+      ['RAVINE_SKIP_SWIFT_BUILD', '1'],
       ['RAVINE_BUNDLE_GVPROXY', '/tmp/gvproxy'],
       ['RAVINE_BUNDLE_BASE_DISK', '/tmp/disk.raw'],
     ]) {

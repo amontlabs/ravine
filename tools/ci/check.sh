@@ -811,6 +811,65 @@ swift_test_targets() {
   ' "$manifest"
 }
 
+# swift_test_shard_filters TARGET SHARDS: reads newline-delimited test IDs emitted by
+# `swiftpm-testing-helper --list-tests` on stdin, validates that every entry belongs to TARGET with
+# no duplicates, and prints up to SHARDS lines of `<expected_count>\t<anchored_regex>` partitioning
+# every discovered test round-robin across shards.
+swift_test_shard_filters() {
+  local target=$1 shards=$2
+  perl -e '
+    use strict;
+    use warnings;
+    my ($target, $shards) = @ARGV;
+    die "swift test shard: invalid arguments\n"
+      unless defined $target && $target ne "" && defined $shards && $shards =~ /^[1-9][0-9]*$/;
+    my $prefix = "$target.";
+    my @tests;
+    my %seen;
+    while (my $line = <STDIN>) {
+      $line =~ s/\r?\n$//;
+      next if $line eq "";
+      if (index($line, $prefix) != 0 || $line =~ /[\t\0]/) {
+        print STDERR "swift test shard: unexpected test id for $target: $line\n";
+        exit 1;
+      }
+      if ($seen{$line}++) {
+        print STDERR "swift test shard: duplicate test id: $line\n";
+        exit 1;
+      }
+      push @tests, $line;
+    }
+    if (!@tests) {
+      print STDERR "swift test shard: no tests discovered for $target\n";
+      exit 1;
+    }
+    for my $t (@tests) {
+      my $pos = 0;
+      while ((my $slash = index($t, "/", $pos)) != -1) {
+        my $pfx = substr($t, 0, $slash);
+        if ($seen{$pfx}) {
+          print STDERR "swift test shard: prefix collision: $pfx vs $t\n";
+          exit 1;
+        }
+        $pos = $slash + 1;
+      }
+    }
+    $shards = scalar(@tests) if $shards > scalar(@tests);
+    my @buckets = map { [] } (1 .. $shards);
+    for (my $i = 0; $i < @tests; $i++) {
+      push @{ $buckets[$i % $shards] }, $tests[$i];
+    }
+    for my $b (@buckets) {
+      my @escaped = map {
+        my $s = $_;
+        $s =~ s/([\\\.\+\*\?\^\$\(\)\[\]\{\}\|])/\\$1/g;
+        $s;
+      } @$b;
+      print scalar(@escaped), "\t^(", join("|", @escaped), ")(/|\$)\n";
+    }
+  ' "$target" "$shards"
+}
+
 swift_tests_selfcheck() {
   (
     local dir dir_q log fake_pkg status=0 out i parsed
@@ -915,18 +974,67 @@ EOF
       echo "check.sh: swift_test_targets failed on app/Package.swift (got '$parsed')" >&2
       status=1
     fi
+
+    local shard_out shard_counts shard_lines
+    shard_out=$(printf '%s\n' \
+      'RavineE2ETests.S/a()' \
+      'RavineE2ETests.S/b(x:)' \
+      'RavineE2ETests.S/c()' \
+      'RavineE2ETests.S/d()' \
+      'RavineE2ETests.S/e()' | swift_test_shard_filters RavineE2ETests 3) || {
+      echo "check.sh: swift_test_shard_filters failed on valid 5-test input" >&2
+      status=1
+    }
+    shard_counts=$(printf '%s\n' "$shard_out" | cut -f1 | tr '\n' ',')
+    if [ "$shard_counts" != "2,2,1," ]; then
+      echo "check.sh: swift_test_shard_filters counts '$shard_counts', expected '2,2,1,'" >&2
+      status=1
+    fi
+    if ! printf '%s\n' "$shard_out" | grep -Fq '^(RavineE2ETests\.S/a\(\)|RavineE2ETests\.S/d\(\))(/|$)'; then
+      echo "check.sh: swift_test_shard_filters produced unexpected anchored regex: $shard_out" >&2
+      status=1
+    fi
+    shard_lines=$(printf '%s\n' 'RavineE2ETests.S/a()' 'RavineE2ETests.S/b()' | swift_test_shard_filters RavineE2ETests 4 | wc -l | tr -d ' ')
+    if [ "$shard_lines" != "2" ]; then
+      echo "check.sh: swift_test_shard_filters did not cap shard count to test count (got $shard_lines)" >&2
+      status=1
+    fi
+    if printf '' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
+      echo "check.sh: swift_test_shard_filters accepted empty input" >&2
+      status=1
+    fi
+    if printf '%s\n' 'RavineE2ETests.S/a()' 'RavineE2ETests.S/a()' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
+      echo "check.sh: swift_test_shard_filters accepted duplicate test IDs" >&2
+      status=1
+    fi
+    if printf '%s\n' 'OtherTarget.S/a()' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
+      echo "check.sh: swift_test_shard_filters accepted foreign target test ID" >&2
+      status=1
+    fi
+    if printf '%s\n' 'RavineE2ETests.S' 'RavineE2ETests.S!' 'RavineE2ETests.S/a()' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
+      echo "check.sh: swift_test_shard_filters accepted /-prefix collision" >&2
+      status=1
+    fi
+    if printf '%s\n' 'RavineE2ETests.S/f()' 'RavineE2ETests.S/f()/File.swift:12:6' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
+      echo "check.sh: swift_test_shard_filters accepted overload /-prefix collision" >&2
+      status=1
+    fi
     exit "$status"
   )
 }
 
 # swift_tests APP [VERDICT_FILE]: runs declared `.testTarget` bundles in APP concurrently via
-# `swiftpm-testing-helper` and `swiftpm-xctest-helper` on 6+ CPU hosts (falling back to serial
-# `swift test --skip-build` on low-core runners or if either helper is unavailable), validates every
-# target log with `swift_tests_verdict`, and optionally records `<total_count>\t<verdict>` to VERDICT_FILE.
+# `swiftpm-testing-helper` and `swiftpm-xctest-helper` on 3+ CPU hosts (falling back to serial
+# `swift test --skip-build` on 1-2 CPU hosts or if either helper is unavailable), shards serialized
+# `RavineE2ETests` dynamically across concurrent OS processes with fail-closed per-shard and total
+# test-count verification, validates every log with `swift_tests_verdict`, and optionally records
+# `<total_count>\t<verdict>` to VERDICT_FILE. Honors `RAVINE_SWIFT_BIN_DIR` when precomputed.
 swift_tests() {
   (
     local app=$1 verdict_file=${2:-} bin_dir swift_bin tc_usr helper xctest_helper dev_dir plat cpus targets_raw
-    local targets=() bundle tgt exe logs=() names=() i status=0 total=0 combined="" summary n
+    local targets=() bundle tgt exe logs=() names=() expected_counts=() i status=0 total=0 combined="" summary n exp
+    local e2e_shards e2e_ids e2e_spec shard_exps=() shard_pats=() s_exp s_pat shard_n s run_xc
+    local e2e_sharded=0 e2e_expected_total=0 e2e_ran_total=0
     swift_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
     swift_test_pids=()
     cleanup_swift_tests() {
@@ -954,7 +1062,6 @@ swift_tests() {
     trap 'cleanup_swift_tests; exit 143' TERM
 
     cpus=$(cpu_count)
-    bin_dir=$(cd "$app" && swift build --show-bin-path -Xswiftc -warnings-as-errors) || exit 1
     swift_bin=$(xcrun --find swift 2>/dev/null || true)
     tc_usr=""
     [ -n "$swift_bin" ] && tc_usr=$(dirname "$(dirname "$swift_bin")")
@@ -963,7 +1070,17 @@ swift_tests() {
     dev_dir=$(xcode-select -p 2>/dev/null || true)
     plat="${dev_dir:+$dev_dir/Platforms/MacOSX.platform/Developer}"
 
-    if [ "$cpus" -ge 6 ] && [ -x "$helper" ] && [ -x "$xctest_helper" ] && [ -d "$plat/Library/Frameworks" ] && [ -d "$plat/usr/lib" ]; then
+    if [ "$cpus" -ge 3 ] && [ -x "$helper" ] && [ -x "$xctest_helper" ] && [ -d "$plat/Library/Frameworks" ] && [ -d "$plat/usr/lib" ]; then
+      if [ -n "${RAVINE_SWIFT_BIN_DIR:-}" ]; then
+        if [ ! -d "$RAVINE_SWIFT_BIN_DIR" ]; then
+          echo "swift test: RAVINE_SWIFT_BIN_DIR is not a directory: $RAVINE_SWIFT_BIN_DIR" >&2
+          exit 1
+        fi
+        bin_dir=$RAVINE_SWIFT_BIN_DIR
+      else
+        bin_dir=$(cd "$app" && swift build --show-bin-path -Xswiftc -warnings-as-errors) || exit 1
+      fi
+
       targets_raw=$(swift_test_targets "$app/Package.swift") || exit 1
       while IFS= read -r tgt; do
         [ -n "$tgt" ] && targets+=("$tgt")
@@ -988,8 +1105,69 @@ swift_tests() {
       for tgt in "${targets[@]}"; do
         bundle="$bin_dir/$tgt.xctest"
         exe="$bundle/Contents/MacOS/$tgt"
+        if [ "$tgt" = "RavineE2ETests" ]; then
+          if [ "$cpus" -ge 6 ]; then
+            e2e_shards=4
+          else
+            e2e_shards=2
+          fi
+          if e2e_ids=$(cd "$app" && "$helper" --test-bundle-path "$exe" "$exe" --list-tests --testing-library swift-testing 2>/dev/null) \
+            && [ -n "$e2e_ids" ] \
+            && e2e_spec=$(printf '%s\n' "$e2e_ids" | swift_test_shard_filters "$tgt" "$e2e_shards" 2>/dev/null); then
+            shard_exps=()
+            shard_pats=()
+            while IFS=$'\t' read -r s_exp s_pat; do
+              if [ -n "$s_exp" ] && [ -n "$s_pat" ]; then
+                shard_exps+=("$s_exp")
+                shard_pats+=("$s_pat")
+              fi
+            done <<< "$e2e_spec"
+            shard_n=${#shard_exps[@]}
+            if [ "$shard_n" -ge 2 ]; then
+              e2e_sharded=1
+              e2e_expected_total=0
+              s=0
+              while [ "$s" -lt "$shard_n" ]; do
+                s_exp=${shard_exps[$s]}
+                s_pat=${shard_pats[$s]}
+                e2e_expected_total=$((e2e_expected_total + s_exp))
+                names+=("$tgt[$((s + 1))/$shard_n]")
+                logs+=("$swift_test_dir/$i.log")
+                expected_counts+=("$s_exp")
+                run_xc=0
+                [ "$s" -eq $((shard_n - 1)) ] && run_xc=1
+                (
+                  cd "$app" || exit 1
+                  if [ "$run_xc" -eq 1 ]; then
+                    xc_json="$swift_test_dir/$i.xc.json"
+                    SWIFT_TESTING_ENABLED=0 "$xctest_helper" "$bundle" "$xc_json" || exit $?
+                    xc_count=$(node -e '
+                      const fs = require("node:fs");
+                      const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                      if (!d || typeof d !== "object" || !Array.isArray(d.tests)) {
+                        throw new Error("invalid xctest discovery JSON: missing tests array");
+                      }
+                      process.stdout.write(String(d.tests.length));
+                    ' "$xc_json") || exit $?
+                    if [ "$xc_count" -gt 0 ]; then
+                      SWIFT_TESTING_ENABLED=0 xcrun xctest "$bundle" || exit $?
+                    fi
+                  fi
+                  "$helper" --test-bundle-path "$exe" "$exe" --testing-library swift-testing --filter "$s_pat"
+                ) >"$swift_test_dir/$i.log" 2>&1 &
+                swift_test_pids+=("$!")
+                i=$((i + 1))
+                s=$((s + 1))
+              done
+              continue
+            fi
+          else
+            echo "swift test: note: $tgt sharding unavailable; running unsharded" >&2
+          fi
+        fi
         names+=("$tgt")
         logs+=("$swift_test_dir/$i.log")
+        expected_counts+=("")
         (
           cd "$app" || exit 1
           xc_json="$swift_test_dir/$i.xc.json"
@@ -1014,6 +1192,7 @@ swift_tests() {
       i=0
       for pid in "${swift_test_pids[@]}"; do
         tgt=${names[$i]}
+        exp=${expected_counts[$i]}
         if ! wait "$pid"; then
           echo "swift test failed ($tgt); what failed:" >&2
           swift_tests_failures "${logs[$i]}" >&2
@@ -1026,12 +1205,25 @@ swift_tests() {
           status=1
         else
           n=$(printf '%s\n' "$summary" | sed -E 's/^Test run with ([0-9]+) tests?.*/\1/')
-          total=$((total + n))
-          combined="${combined:+$combined; }$tgt: $summary"
+          if [ -n "$exp" ] && [ "$n" -ne "$exp" ]; then
+            echo "swift test shard count mismatch ($tgt): ran $n tests, expected $exp" >&2
+            tail -n 60 "${logs[$i]}" >&2
+            status=1
+          else
+            if [ -n "$exp" ]; then
+              e2e_ran_total=$((e2e_ran_total + n))
+            fi
+            total=$((total + n))
+            combined="${combined:+$combined; }$tgt: $summary"
+          fi
         fi
         i=$((i + 1))
       done
       swift_test_pids=()
+      if [ "$status" -eq 0 ] && [ "$e2e_sharded" -eq 1 ] && [ "$e2e_ran_total" -ne "$e2e_expected_total" ]; then
+        echo "swift test shard total mismatch (RavineE2ETests): ran $e2e_ran_total tests, discovered $e2e_expected_total" >&2
+        status=1
+      fi
       [ "$status" -eq 0 ] || exit "$status"
       printf 'swift test: %s\n' "$combined"
       if [ -n "$verdict_file" ]; then
@@ -1228,13 +1420,15 @@ mac_app() {
     echo "mac-app: skipped on $(uname -s) (macOS only)"
     return 0
   fi
-  local zig=${ZIG:-zig} app=$ROOT/app target_flag verdict_file verdict_line count verdict
+  local zig=${ZIG:-zig} app=$ROOT/app target_flag bin_dir app_par_dir verdict_file bundle_log bundle_pid tests_log tests_pid
+  local tests_status bundle_status verdict_line count verdict parent_has_ramdisk=0
   if ! command -v swift >/dev/null 2>&1; then
     echo "swift is not installed; install Xcode or its command line tools" >&2
     return 1
   fi
   zig_present "$zig" || return 1
   setup_ramdisk
+  [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
   swift_tests_selfcheck || return 1
   if [ -n "$wait_file" ]; then
     while [ ! -f "$wait_file" ]; do
@@ -1250,18 +1444,72 @@ mac_app() {
     done
   fi
   target_flag=$(zig_target_flags)
-  ZIG=$zig "$app/Scripts/build-engine-lib.sh" safe || return 1
+  RAVINE_SKIP_HELPER_CODESIGN=1 ZIG=$zig "$app/Scripts/build-engine-lib.sh" safe || return 1
   (cd "$ENGINE" && "$zig" build e2e-engine ${target_flag:+"$target_flag"} --prefix "$app/.zig-out") || return 1
   (cd "$app" && swift build --build-tests -Xswiftc -warnings-as-errors) || return 1
-  verdict_file=$(mktemp "${TMPDIR:-/tmp}/ravine-app-verdict.XXXXXX") || return 1
-  RAVINE_TEMP_DIRS+=("$verdict_file")
-  swift_tests "$app" "$verdict_file" || { rm -f "$verdict_file"; return 1; }
+  bin_dir=$(cd "$app" && swift build --show-bin-path -Xswiftc -warnings-as-errors) || return 1
+  if [ ! -x "$bin_dir/RavineApp" ] || [ "$app/.zig-out/lib/libravine_client.a" -nt "$bin_dir/RavineApp" ]; then
+    rm -f "$bin_dir/RavineApp"
+    (cd "$app" && swift build --product RavineApp -Xswiftc -warnings-as-errors) || return 1
+  fi
+
+  app_par_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-par.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$app_par_dir")
+  verdict_file="$app_par_dir/verdict"
+  bundle_log="$app_par_dir/bundle.log"
+  tests_log="$app_par_dir/tests.log"
+  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set -m
+  (
+    trap - EXIT INT TERM
+    RAVINE_BG_PIDS=()
+    RAVINE_TEMP_DIRS=()
+    RAVINE_READY_FILE=
+    RAVINE_RAMDISK_DEV=
+    RAVINE_RAMDISK_CONTAINER=
+    RAVINE_RAMDISK_MNT=
+    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+    RAVINE_SWIFT_BIN_DIR="$bin_dir" RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug &&
+      codesign --verify "$app/.build/Ravine.app"
+  ) </dev/null >"$bundle_log" 2>&1 &
+  bundle_pid=$!
+  (
+    trap - EXIT INT TERM
+    RAVINE_BG_PIDS=()
+    RAVINE_TEMP_DIRS=()
+    RAVINE_READY_FILE=
+    RAVINE_RAMDISK_DEV=
+    RAVINE_RAMDISK_CONTAINER=
+    RAVINE_RAMDISK_MNT=
+    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+    RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
+  ) </dev/null >"$tests_log" 2>&1 &
+  tests_pid=$!
+  RAVINE_BG_PIDS=("$bundle_pid" "$tests_pid")
+  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set +m
+
+  wait "$tests_pid"
+  tests_status=$?
+  wait "$bundle_pid"
+  bundle_status=$?
+  RAVINE_BG_PIDS=()
+  if [ "$tests_status" -ne 0 ]; then
+    cat "$tests_log" >&2
+  else
+    cat "$tests_log"
+  fi
+  if [ "$bundle_status" -ne 0 ]; then
+    cat "$bundle_log" >&2
+  else
+    cat "$bundle_log"
+  fi
+  if [ "$tests_status" -ne 0 ] || [ "$bundle_status" -ne 0 ]; then
+    rm -rf "$app_par_dir"
+    return 1
+  fi
   verdict_line=$(cat "$verdict_file")
-  rm -f "$verdict_file"
+  rm -rf "$app_par_dir"
   count=${verdict_line%%$'\t'*}
   verdict=${verdict_line#*$'\t'}
-  RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug || return 1
-  codesign --verify "$app/.build/Ravine.app" || return 1
   cache_put app "$verdict" "$count" "$key_before"
 }
 
@@ -1417,18 +1665,56 @@ lychee_links() {
 
 links() { step links lychee_links; }
 
+# website_deps_barrier READY_FILE OK_FILE: installs website npm dependencies when any website check
+# misses cache (or RAVINE_NO_CACHE=1), then signals waiting website steps without blocking `engine`
+# or non-website checks on `npm ci`.
+website_deps_barrier() {
+  local ready_file=$1 ok_file=$2 rc=0
+  RAVINE_READY_FILE=$ready_file
+  if website_needs_deps; then
+    npm_deps "$WEBSITE" || rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    touch "$ok_file" 2>/dev/null || rc=1
+  fi
+  touch "$ready_file" 2>/dev/null || true
+  RAVINE_READY_FILE=
+  return "$rc"
+}
+
+# after_barrier READY_FILE OK_FILE DEP_PID COMMAND...: waits for READY_FILE (or DEP_PID exit), then
+# runs COMMAND only if OK_FILE exists (failing cleanly if the prerequisite failed or died).
+after_barrier() {
+  local ready_file=$1 ok_file=$2 dep_pid=$3
+  shift 3
+  while [ ! -f "$ready_file" ]; do
+    if [ -n "$dep_pid" ]; then
+      if ! kill -0 "$dep_pid" 2>/dev/null; then
+        break
+      fi
+      case "$(ps -o stat= -p "$dep_pid" 2>/dev/null || true)" in
+        "" | *Z*) break ;;
+      esac
+    fi
+    sleep 0.1
+  done
+  if [ ! -f "$ok_file" ]; then
+    echo "skipped: website-deps failed" >&2
+    return 1
+  fi
+  "$@"
+}
+
 # run_parallel_waves MODE: runs fast checks concurrently on ONE shared RAM disk.
 # MODE=fast runs only the fast cross-OS gate (used by CI's `fast` job); MODE=all also launches
-# `engine` alongside the fast wave and starts `app` once `engine`'s `zig build` warms the shared
-# unified Zig object cache.
+# `engine` immediately at t=0 alongside the fast wave and starts `app` once `engine`'s `zig build`
+# warms the shared unified Zig object cache. When website npm dependencies are missing or stale,
+# `website-deps` runs in the background and gates only website-typecheck/tests/build.
 run_parallel_waves() {
-  local mode=$1 dir ready_file engine_pid names pids logs i pid vw
+  local mode=$1 dir ready_file engine_pid deps_ready deps_ok deps_pid names pids logs i pid vw
   prefer_direct_git
   setup_ramdisk
   vw=$(vitest_worker_flags)
-  if website_needs_deps; then
-    deps
-  fi
   dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-par-${mode}.XXXXXX") || { failed+=("$mode"); return 1; }
   RAVINE_TEMP_DIRS+=("$dir")
   names=()
@@ -1446,13 +1732,31 @@ run_parallel_waves() {
     RAVINE_BG_PIDS+=("$pid")
   }
 
-  launch website-typecheck typecheck_check
+  if [ "$mode" != "fast" ]; then
+    ready_file="$dir/zig-build-ready"
+    launch engine zig_engine "$ready_file"
+    engine_pid=$RAVINE_LAST_BG_PID
+    launch app mac_app "$ready_file" "$engine_pid"
+  fi
+
+  if [ ! -f "$WEBSITE/node_modules/.package-lock.json" ] || [ "$WEBSITE/package-lock.json" -nt "$WEBSITE/node_modules/.package-lock.json" ]; then
+    deps_ready="$dir/website-deps-ready"
+    deps_ok="$dir/website-deps-ok"
+    launch website-deps website_deps_barrier "$deps_ready" "$deps_ok"
+    deps_pid=$RAVINE_LAST_BG_PID
+    launch website-typecheck after_barrier "$deps_ready" "$deps_ok" "$deps_pid" typecheck_check
+    launch website-tests after_barrier "$deps_ready" "$deps_ok" "$deps_pid" cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
+    launch website-build after_barrier "$deps_ready" "$deps_ok" "$deps_pid" build_check
+  else
+    launch website-typecheck typecheck_check
+    launch website-tests cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
+    launch website-build build_check
+  fi
+
   launch tests-verdict node_tests_selfcheck
-  launch website-tests cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
   launch plan-tests cached_node_suite plan-tests 1 "$ROOT/tools/plan"
   launch workshop-tests cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
   launch ci-checks-tests ci_checks_suite
-  launch website-build build_check
   launch plan-check plan_check
   launch design-check design_check
   launch commits commits_check
@@ -1460,11 +1764,6 @@ run_parallel_waves() {
 
   if [ "$mode" = "fast" ]; then
     launch app-cross-os app_cross_os
-  else
-    ready_file="$dir/zig-build-ready"
-    launch engine zig_engine "$ready_file"
-    engine_pid=$RAVINE_LAST_BG_PID
-    launch app mac_app "$ready_file" "$engine_pid"
   fi
 
   for i in "${!pids[@]}"; do

@@ -11,6 +11,8 @@
 #
 # ravine-helper runs a computer through Hypervisor.framework, which runs only a program signed with
 # the hypervisor entitlement: it is signed ad hoc with engine/entitlements/ravine-helper.plist.
+# Set RAVINE_SKIP_HELPER_CODESIGN=1 when the caller (e.g. tools/ci/check.sh) immediately bundles
+# and signs ravine-helper via app/Scripts/bundle-app.sh.
 #
 # SwiftPM does not count the archive among a link's inputs, so a newer archive would not be
 # linked again: when this build changes it, the app's linked programs are removed, and the next
@@ -57,7 +59,9 @@ for made in lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin
   fi
 done
 
-codesign --force --sign - --entitlements "$engine/entitlements/ravine-helper.plist" "$out/bin/ravine-helper"
+if [[ "${RAVINE_SKIP_HELPER_CODESIGN:-0}" != "1" ]]; then
+  codesign --force --sign - --entitlements "$engine/entitlements/ravine-helper.plist" "$out/bin/ravine-helper"
+fi
 
 if [[ "$(shasum -a 256 "$archive")" != "$before" ]]; then
   for config in debug release; do
