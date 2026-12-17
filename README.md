@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/956afdd9-d73b-4d36-b254-5399af09c780
 
 ## Why Ravine
 
-In Anthropic's [Claude Code study](https://claude.com/blog/auto-mode-default-in-claude-code) of 1,053 testers, human review caught only **13.6%** of planted dangerous commands. Prompt instructions rely on self-policing; auto-mode classifiers guess what to allow and can be tricked; same-machine hooks, logs and keys live in the system the agent controls, where it can read, tamper with or bypass them.
+In Anthropic's [Claude Code study](https://claude.com/blog/auto-mode-default-in-claude-code) of 1,053 testers, human review caught only **13.6%** of planted dangerous commands, and Anthropic's auto-mode classifier still missed **11%**. Prompt instructions rely on self-policing; classifiers guess what to allow and can still be tricked; same-machine hooks, logs and keys live in the system the agent controls, where it can read, tamper with or bypass them.
 
 | | Probabilistic (guesses) | Deterministic (rules and facts) |
 |---|---|---|
@@ -48,7 +48,7 @@ Verification runs alongside the code:
 
 ## Status
 
-Ravine is an **early preview** and has not had an outside security audit yet. Expect breaking changes without migrations between versions, and back up anything you keep in it.
+Ravine is an **early preview** (Linux computers on Apple Silicon Macs, with x86_64 Linux KVM host support on `main`; macOS computers planned) and has not had an outside security audit yet. Expect breaking changes without migrations between versions, and back up anything you keep in it.
 
 See what is built and planned in the [Workshop](https://ravine.sh/workshop#built), or download the latest preview from [Releases](https://github.com/amontlabs/ravine/releases).
 
