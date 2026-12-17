@@ -72,7 +72,7 @@ const kinds = [_][]const u8{ "tool_call", "model_call", "file_change", "host_rea
 /// with the `j-2`th as its parent. Line `secret_at` holds `secret`. The checkpoints' lines are
 /// written as the engine writes them, of `history`.
 fn writeLines(dir: [:0]const u8, history: u128, computer: u64, first: u64, count: u64, cp_base: u64, segment_size_max: u64, secret_at: ?u64, secret: []const u8) !void {
-    var scope = try recorder.Scope.open(gpa, dir, computer);
+    var scope = try recorder.Scope.openWithSys(gpa, &support.no_flush_sys, dir, computer);
     defer scope.close();
     scope.segment_size_max = segment_size_max;
     var text_buf: [256]u8 = undefined;
@@ -131,7 +131,7 @@ const Bench = struct {
     }
 
     fn start(self: *Bench) !void {
-        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface });
+        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface, .ops = &support.no_flush_sys });
         self.reads = try client.ReadClient.open(gpa, self.tmp.path(), .{});
     }
 
@@ -252,21 +252,83 @@ fn drawQuery(r: std.Random, computer: u64, lines: u64) api.RecordQuery {
     };
 }
 
+const CachedLine = struct {
+    raw: []const u8,
+    seq: u64,
+    time_ns: i64,
+    is_report: bool,
+    kind_bit: u64,
+};
+
+fn expectedFromLines(arena: std.mem.Allocator, cached: []const CachedLine, q: api.RecordQuery) !Answer {
+    var out: std.ArrayList(u8) = .empty;
+    var page_full = if (q.limit) |lim| lim == 0 else false;
+    var page_lines: u64 = 0;
+    var next_seq: ?u64 = null;
+    var last_seq: u64 = 0;
+    var used: usize = 0;
+    if (!page_full) {
+        for (cached) |l| {
+            if (q.after_seq) |a| if (l.seq <= a) continue;
+            if (q.since_ns) |since| if (l.time_ns < since) continue;
+            if (q.until_ns) |until| if (l.time_ns >= until) continue;
+            switch (q.is) {
+                .all => {},
+                .fact => if (l.is_report) continue,
+                .report => if (!l.is_report) continue,
+            }
+            if (q.kinds) |mask| if (mask & l.kind_bit == 0) continue;
+            const full = if (q.limit) |lim| page_lines >= lim else false;
+            const over = used + l.raw.len + 1 > api.RecordText.capacity;
+            if (full or over) {
+                next_seq = last_seq;
+                page_full = true;
+                break;
+            }
+            try out.appendSlice(arena, l.raw);
+            try out.append(arena, '\n');
+            used += l.raw.len + 1;
+            page_lines += 1;
+            last_seq = l.seq;
+        }
+    }
+    if (page_lines == 0 and next_seq != null) return .{ .refused = .source_full };
+    return .{ .page = .{ .text = out.items, .next = next_seq } };
+}
+
 /// Every query drawn, and every record read page by page from its start, against the whole
 /// record's reading.
 fn expectPagesOfWhole(b: *Bench, computers: []const u64, seed: u64) !void {
+    var whole_arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer whole_arena_state.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var prng: std.Random.DefaultPrng = .init(seed);
     for (computers) |computer| {
+        _ = whole_arena_state.reset(.retain_capacity);
+        const whole_arena = whole_arena_state.allocator();
         var dir_buf: sys.PathBuf = undefined;
         const dir = try b.dir(&dir_buf, computer);
         const lines = if (try recorder.readHeadFile(gpa, dir)) |h| h.seq else 0;
-        for (0..150) |_| {
+        var whole: std.ArrayList(u8) = .empty;
+        _ = try recorder.query(whole_arena, dir, computer, .{}, &whole);
+        const parsed = try receipts.parseLines(whole_arena, whole.items);
+        const cached = try whole_arena.alloc(CachedLine, parsed.len);
+        for (parsed, cached) |pl, *dst| {
+            const is_report = !pl.is_fact;
+            dst.* = .{
+                .raw = pl.raw,
+                .seq = pl.seq,
+                .time_ns = pl.time_ns,
+                .is_report = is_report,
+                .kind_bit = @as(u64, 1) << @backingInt(recorder.kindIndex(is_report, pl.kind)),
+            };
+        }
+        for (0..150) |qi| {
             _ = arena_state.reset(.retain_capacity);
             const arena = arena_state.allocator();
             const q = drawQuery(prng.random(), computer, lines);
-            const want = try expected(arena, dir, computer, q);
+            const want = if (qi == 0) try expected(arena, dir, computer, q) else try expectedFromLines(arena, cached, q);
             const got = try served(arena, b.reads.?, q);
             want.expectSame(got) catch |err| {
                 std.debug.print("computer {d}, query {any}\n", .{ computer, q });
@@ -276,8 +338,6 @@ fn expectPagesOfWhole(b: *Bench, computers: []const u64, seed: u64) !void {
         // The whole record, a page after the other, as a client reads it.
         _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
-        var whole: std.ArrayList(u8) = .empty;
-        _ = try recorder.query(arena, dir, computer, .{}, &whole);
         var paged: std.ArrayList(u8) = .empty;
         var pages = client.RecordPages.init(b.reads.?, .{ .computer = if (computer == 0) null else @fromBackingInt(computer), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null });
         defer pages.deinit();
@@ -562,7 +622,7 @@ test "a checkpoint's label that holds a secret's value is refused by the lists o
     try b.stop();
     var dir_buf: sys.PathBuf = undefined;
     {
-        var scope = try recorder.Scope.open(gpa, try b.dir(&dir_buf, 1), 1);
+        var scope = try recorder.Scope.openWithSys(gpa, &support.no_flush_sys, try b.dir(&dir_buf, 1), 1);
         defer scope.close();
         var label_buf: [63]u8 = undefined;
         for (1..4) |id| {
@@ -691,7 +751,7 @@ test "a page of a long record, its checkpoints and a receipt cost the engine a f
     var dir_buf: sys.PathBuf = undefined;
     try writeLines(try b.dir(&dir_buf, 1), b.history, 1, 1, 20_000, 0, 64 << 20, null, "");
     var counting: Counting = .{ .child = gpa };
-    const running = try support.Running.start(counting.allocator(), .{ .data = b.tmp.path(), .driver = b.mock.driver(), .clock_interval_ms = 3_600_000 });
+    const running = try support.Running.start(counting.allocator(), .{ .data = b.tmp.path(), .driver = b.mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     defer running.stop(counting.allocator()) catch |err| std.debug.print("stop: {t}\n", .{err});
     const reads = try client.ReadClient.open(gpa, b.tmp.path(), .{});
     defer reads.close();
@@ -749,7 +809,7 @@ test "B15: record.opinions reads opinions.jsonl across pages, respects after_lin
     var tmp = try support.TmpDir.make("reads-opinions");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     defer r.stop(testing.allocator) catch {};
 
     const c = try client.Client.open(testing.allocator, tmp.path(), .{});
@@ -892,7 +952,7 @@ test "B17a: receipts.get and receipts.export agree on post-restore stretch with 
     var mock: drivers.MockDriver = .{};
     var history: api.HistoryId = undefined;
     {
-        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
         defer r.stop(testing.allocator) catch {};
         const c = try client.Client.open(testing.allocator, tmp.path(), .{});
         defer c.close();
@@ -913,7 +973,7 @@ test "B17a: receipts.get and receipts.export agree on post-restore stretch with 
     var dir_buf: sys.PathBuf = undefined;
     const dir = try scopeDirFor(&dir_buf, tmp.path(), history, 1);
     {
-        var scope = try recorder.Scope.open(gpa, dir, 1);
+        var scope = try recorder.Scope.openWithSys(gpa, &support.no_flush_sys, dir, 1);
         defer scope.close();
         var t = (scope.last_time_ns orelse t0) + 1_000_000_000;
         const rec = engineSource(&scope, @backingInt(history));
@@ -935,7 +995,7 @@ test "B17a: receipts.get and receipts.export agree on post-restore stretch with 
         try scope.commit();
     }
 
-    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     defer r.stop(testing.allocator) catch {};
     const c = try client.Client.open(testing.allocator, tmp.path(), .{});
     defer c.close();
@@ -974,7 +1034,7 @@ test "B17a: receipts.get and receipts.export agree on post-restore stretch with 
 fn appendFileChange(data: []const u8, history: api.HistoryId, computer: u64, raw: []const u8) !void {
     var dir_buf: sys.PathBuf = undefined;
     const dir = try scopeDirFor(&dir_buf, data, history, computer);
-    var scope = try recorder.Scope.open(gpa, dir, computer);
+    var scope = try recorder.Scope.openWithSys(gpa, &support.no_flush_sys, dir, computer);
     defer scope.close();
     const t = (scope.last_time_ns orelse t0) + 1_000_000_000;
     try scope.append(t, "file_change", .{ .outside_fact = .disk_tap }, RawJsonFields{ .raw = raw });
@@ -992,7 +1052,7 @@ test "B17b: checkpoints.diff compares sibling branches after restore and checkpo
 
     // 1. Create c1, take cp1, fork c2 at cp1.
     {
-        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000 });
+        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
         defer r.stop(testing.allocator) catch {};
         const c = try client.Client.open(testing.allocator, tmp.path(), .{});
         defer c.close();
@@ -1015,7 +1075,7 @@ test "B17b: checkpoints.diff compares sibling branches after restore and checkpo
     // 2. On c1: create /shared.txt (10B) -> cp2.
     try appendFileChange(tmp.path(), history, 1, "{\"op\":\"create\",\"path\":\"/shared.txt\",\"size\":10}");
     {
-        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000 });
+        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
         defer r.stop(testing.allocator) catch {};
         const c = try client.Client.open(testing.allocator, tmp.path(), .{});
         defer c.close();
@@ -1026,7 +1086,7 @@ test "B17b: checkpoints.diff compares sibling branches after restore and checkpo
     // 3. Branch A on c1: create /branch-a.txt (11B) -> cp3, then restore to cp2 (takes before_restore cp4).
     try appendFileChange(tmp.path(), history, 1, "{\"op\":\"create\",\"path\":\"/branch-a.txt\",\"size\":11}");
     {
-        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000 });
+        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
         defer r.stop(testing.allocator) catch {};
         const c = try client.Client.open(testing.allocator, tmp.path(), .{});
         defer c.close();
@@ -1140,7 +1200,7 @@ test "B18a: checkpoints.list returns real before_restore and before_drop trigger
     var tmp = try support.TmpDir.make("b18a-triggers");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     defer r.stop(testing.allocator) catch {};
     const c = try client.Client.open(testing.allocator, tmp.path(), .{});
     defer c.close();

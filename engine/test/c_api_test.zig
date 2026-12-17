@@ -30,6 +30,7 @@ const engine = @import("engine");
 const io = @import("io");
 const loop = @import("loop");
 const drivers = @import("drivers");
+const recorder = @import("recorder");
 const ravine = @import("ravine_client");
 const client_mod = @import("client");
 const h = @import("ravine_client_h");
@@ -45,6 +46,16 @@ const form_v = std.fmt.comptimePrint("{d}", .{io.json.form_version});
 
 fn str(s: []const u8) ravine.RavineStr {
     return .{ .ptr = s.ptr, .len = s.len };
+}
+
+fn waitCallEntered(handle: ravine.RavineClient, settle_ms: u32) void {
+    var backoff: support.Backoff = .{};
+    const t0 = sys.tryAwakeNs() catch 0;
+    while (ravine.callsIn(handle) == 0) {
+        if ((sys.tryAwakeNs() catch 0) -| t0 >= 2 * std.time.ns_per_s) break;
+        backoff.wait();
+    }
+    if (settle_ms > 0) sys.sleepMs(settle_ms);
 }
 
 const no_str: ravine.RavineStr = .{ .ptr = null, .len = 0 };
@@ -304,7 +315,7 @@ test "every handle is checked on every call, and every buffer is freed once" {
     try testing.expectEqual(@as(u64, 0), handle);
 
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -393,7 +404,7 @@ test "two clients follow a live engine in lockstep, through a resync" {
     var tmp = try support.TmpDir.make("c-lockstep");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var running = true;
     errdefer if (running) r.stop(gpa) catch {};
 
@@ -473,7 +484,7 @@ fn rebuild(r: **support.Running, mock: *drivers.MockDriver, data: [:0]const u8) 
     try r.*.stop(gpa);
     support.removeTree(gpa, data);
     try sys.mkdirPrivate(data);
-    r.* = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    r.* = try support.Running.start(gpa, .{ .data = data, .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
 }
 
 /// Follows until a follow says `RESYNC` in `history`.
@@ -653,7 +664,7 @@ test "a call queued behind a close returns RAVINE_HANDLE_CLOSED without reaching
     var tmp = try support.TmpDir.make("c-queued");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     // In the engine's place, a socket that takes connections and never answers.
@@ -894,7 +905,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     var tmp = try support.TmpDir.make("c-receipt");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -1115,7 +1126,7 @@ test "a panel shows a computer's record from the C interface as the engine folds
     var mock: drivers.MockDriver = .{};
     // A computer, then the boundary's lines of its model calls, written while the engine is away.
     const history = blk: {
-        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
         var stopped = false;
         errdefer if (!stopped) r.stop(gpa) catch {};
         var a: ravine.RavineClient = 0;
@@ -1131,7 +1142,7 @@ test "a panel shows a computer's record from the C interface as the engine folds
         break :blk history;
     };
     try support.writeModelCalls(gpa, tmp.path(), history, 1);
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -1199,7 +1210,7 @@ test "ravine_secrets_add wipes the caller's copy of the value" {
     var tmp = try support.TmpDir.make("c-secret");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -1320,7 +1331,7 @@ test "ravine_secrets_add leaves no 8 bytes of the value in a row on the caller's
     const mock = try gpa.create(drivers.MockDriver);
     defer gpa.destroy(mock);
     mock.* = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const cases = [_]SecretScan{
@@ -1395,7 +1406,7 @@ test "a secrets.add refused before it is sent leaves no 8 bytes of the value in 
     const mock = try gpa.create(drivers.MockDriver);
     defer gpa.destroy(mock);
     mock.* = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .role = .app });
@@ -1431,7 +1442,7 @@ test "a follow after a snapshot hands out the next event, never one past it" {
     var tmp = try support.TmpDir.make("c-baseline");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -1501,7 +1512,7 @@ test "a close or a stop wakes a call waiting on another thread" {
     var tmp = try support.TmpDir.make("c-wake");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -1512,7 +1523,7 @@ test "a close or a stop wakes a call waiting on another thread" {
     // A follow that would wait for ever, woken by a close.
     var blocked: BlockedFollow = .{ .handle = a };
     const t = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked});
-    sys.sleepMs(100);
+    waitCallEntered(a, 10);
     if (blocked.done.load(.acquire)) std.debug.print("follow returned at once: {d}\n", .{blocked.status.code});
     try testing.expect(!blocked.done.load(.acquire));
     try expectOk(ravine.ravine_client_close(a));
@@ -1529,7 +1540,7 @@ test "a close or a stop wakes a call waiting on another thread" {
     gpa.free(snap2);
     var blocked2: BlockedFollow = .{ .handle = c };
     const t2 = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked2});
-    sys.sleepMs(100);
+    waitCallEntered(c, 10);
     try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     t2.join();
     try testing.expect(blocked2.done.load(.acquire));
@@ -1553,7 +1564,7 @@ test "the record's kinds and limits, and the details of a secret" {
     var tmp = try support.TmpDir.make("c-record");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -1597,7 +1608,7 @@ test "a query of no line still names an unknown computer" {
     var tmp = try support.TmpDir.make("c-limit0");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -1656,16 +1667,19 @@ test "a record query after a line hands out the lines past it, whatever the wall
     defer tmp.remove();
     const t0: i64 = 1_800_000_000_000_000_000;
     stepped_wall_ns.store(t0, .release);
-    var vtable = sys.real.vtable.*;
+    var vtable = support.no_flush_sys.vtable.*;
     vtable.wallNs = steppedWallNs;
-    const ops: sys.Sys = .{ .ctx = sys.real.ctx, .vtable = &vtable };
+    const ops: sys.Sys = .{ .ctx = support.no_flush_sys.ctx, .vtable = &vtable };
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &ops });
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &ops });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
-    defer _ = ravine.ravine_client_close(a);
+    var a_open = true;
+    defer if (a_open) {
+        _ = ravine.ravine_client_close(a);
+    };
     var acc: ravine.RavineAccepted = undefined;
     try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     try support.waitIdle(tmp.path());
@@ -1755,22 +1769,38 @@ test "a record query after a line hands out the lines past it, whatever the wall
     }
 
     // A record of several pages, read from a line in the middle, with and without a limit.
-    var opened: usize = 0;
-    while (true) : (opened += 1) {
-        try testing.expect(opened < 5_000);
-        if (opened % 50 == 0) {
-            const text = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, &out), &out);
-            defer gpa.free(text);
-            if (text.len > 3 * @as(usize, api.RecordText.capacity)) break;
+    {
+        const history = @backingInt(r.engine.state().history);
+        _ = ravine.ravine_client_close(a);
+        a_open = false;
+        stopped = true;
+        try r.stop(gpa);
+
+        {
+            var rec_buf: sys.PathBuf = undefined;
+            const rec_dir = try sys.pathZ(&rec_buf, "{s}/record/h{x:0>32}/c1", .{ tmp.path(), history });
+            var scope = try recorder.Scope.openWithSys(gpa, &ops, rec_dir, 1);
+            defer scope.close();
+            const FillerFields = struct {
+                pub fn writeFields(_: @This(), jw: *io.json.Stringify) io.json.Error!void {
+                    try jw.objectField("host");
+                    try jw.write("pypi.org");
+                }
+            };
+            for (0..2_000) |_| {
+                try scope.append(t0, "host_allowed", .{ .outside_fact = .boundary }, FillerFields{});
+            }
+            try scope.commit();
         }
-        try expectOk(ravine.ravine_network_allow_host(a, 1, str("pypi.org"), &acc));
-        try support.waitIdle(tmp.path());
-        try expectOk(ravine.ravine_network_revoke_host(a, 1, str("pypi.org"), &acc));
-        try support.waitIdle(tmp.path());
+
+        r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &ops });
+        stopped = false;
+        try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+        a_open = true;
     }
-    try support.waitIdle(tmp.path());
     const long = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, &out), &out);
     defer gpa.free(long);
+    try testing.expect(long.len > 3 * @as(usize, api.RecordText.capacity));
     const long_lines = try seqTimes(long);
     defer gpa.free(long_lines);
     const middle = long_lines[long_lines.len / 3].seq;
@@ -1941,7 +1971,7 @@ test "AUDIT-N: a call that runs out of memory once it was sent leaves the next c
     var tmp = try support.TmpDir.make("eng-oom-after-send");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var failing: std.testing.FailingAllocator = .init(gpa, .{});
@@ -2006,7 +2036,7 @@ test "a call whose session was evicted and whose connection was closed while idl
     var tmp = try support.TmpDir.make("c-evicted-idle");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .idle_timeout_ms = 300 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .idle_timeout_ms = 300, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -2048,7 +2078,7 @@ test "AUDIT-D: a close and a stop of the library end a call that waits for an en
     var tmp = try support.TmpDir.make("c-gone");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     var b: ravine.RavineClient = 0;
@@ -2058,7 +2088,7 @@ test "AUDIT-D: a close and a stop of the library end a call that waits for an en
     // The engine is gone: each read connects again, and again, for retries × retry_delay_ms.
     var on_a: RetryingRead = .{ .handle = a };
     const ta = try std.Thread.spawn(.{}, RetryingRead.run, .{&on_a});
-    sys.sleepMs(250);
+    waitCallEntered(a, 15);
     var t0 = try sys.tryAwakeNs();
     try expectOk(ravine.ravine_client_close(a));
     ta.join();
@@ -2068,7 +2098,7 @@ test "AUDIT-D: a close and a stop of the library end a call that waits for an en
 
     var on_b: RetryingRead = .{ .handle = b };
     const tb = try std.Thread.spawn(.{}, RetryingRead.run, .{&on_b});
-    sys.sleepMs(250);
+    waitCallEntered(b, 15);
     t0 = try sys.tryAwakeNs();
     try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     const deinit_ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
@@ -2215,13 +2245,20 @@ test "W2B-3: a snapshot never waits behind a follow that connects again to an en
     _ = ravine.ravine_buf_free(&f.events_json);
     var reconnecting: BlockedFollow = .{ .handle = a };
     const tf = try std.Thread.spawn(.{}, BlockedFollow.run, .{&reconnecting});
-    sys.sleepMs(300);
+    const peer_fd: ?sys.Fd = if (try io.socket.pollReadable(wedged, 1000))
+        io.socket.acceptNext(wedged) catch null
+    else
+        null;
+    defer if (peer_fd) |fd| sys.close(fd);
+    waitCallEntered(a, 5);
 
     // The state the caller holds is there to hand out: a snapshot needs no engine.
     var snap: SnapshotCall = .{ .handle = a };
     const ts = try std.Thread.spawn(.{}, SnapshotCall.run, .{&snap});
-    var waited: u32 = 0;
-    while (!snap.done.load(.acquire) and waited < 1000) : (waited += 10) sys.sleepMs(10);
+    var backoff: support.Backoff = .{};
+    const wait_t0 = sys.tryAwakeNs() catch 0;
+    while (!snap.done.load(.acquire) and (sys.tryAwakeNs() catch 0) -| wait_t0 < std.time.ns_per_s) backoff.wait();
+    const waited = ((sys.tryAwakeNs() catch 0) -| wait_t0) / std.time.ns_per_ms;
     const held = !snap.done.load(.acquire);
     // A close wakes the follow, and with it anything waiting behind it.
     try expectOk(ravine.ravine_client_close(a));
@@ -2242,7 +2279,7 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
     var tmp = try support.TmpDir.make("c-stop-message");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var c: ravine.RavineClient = 0;
@@ -2251,7 +2288,7 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
     gpa.free(snap);
     var blocked: BlockedFollow = .{ .handle = c };
     const t = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked});
-    sys.sleepMs(100);
+    waitCallEntered(c, 10);
     try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     t.join();
     ravine.useAllocator(null);
@@ -2441,7 +2478,7 @@ test "ravine_record_query_pages refuses no callback, and a refused query hands o
     var tmp = try support.TmpDir.make("c-pages");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -2491,14 +2528,15 @@ fn expectLacks(text: []const u8, needle: []const u8) !void {
 
 /// Waits until the engine lists `count` pending links.
 fn pendingLinks(a: ravine.RavineClient, count: usize) ![]u8 {
-    var tries: u32 = 0;
-    while (true) : (tries += 1) {
+    var backoff: support.Backoff = .{};
+    const t0 = sys.tryAwakeNs() catch 0;
+    while (true) {
         var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
         const text = try takeText(lib("ravine_links_list_pending")(a, &out), &out);
         if (std.mem.count(u8, text, "\"requested_awake_ns\"") == count) return text;
         gpa.free(text);
-        if (tries > 400) return error.Timeout;
-        sys.sleepMs(5);
+        if ((sys.tryAwakeNs() catch 0) -| t0 >= 2 * std.time.ns_per_s) return error.Timeout;
+        backoff.wait();
     }
 }
 
@@ -2557,7 +2595,7 @@ fn everyFunction() !void {
     const mock = try gpa.create(drivers.MockDriver);
     defer gpa.destroy(mock);
     mock.* = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var engine_stopped = false;
     errdefer if (!engine_stopped) r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
@@ -3457,7 +3495,7 @@ test "W3-2: a close wakes a snapshot, and a stop a follow, whose follower is sti
     var tmp = try support.TmpDir.make("c-connecting");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     var b: ravine.RavineClient = 0;
@@ -3504,7 +3542,7 @@ test "B18b: secrets.add details_json uses name per mvp-api-v3" {
     var tmp = try support.TmpDir.make("c-b18b-name");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     defer r.stop(gpa) catch {};
     var a: ravine.RavineClient = 0;
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
@@ -3527,7 +3565,7 @@ test "ravine_engine_stop enforces idle, managed-by-app, history pinning, and clo
     var tmp = try support.TmpDir.make("c-engine-stop");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .managed_by_app = true });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .managed_by_app = true, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -4220,7 +4258,7 @@ test "ravine_version_info and ravine_client_protocol_version work and free clean
     var tmp = try support.TmpDir.make("c-proto-ver");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var handle: ravine.RavineClient = 0;

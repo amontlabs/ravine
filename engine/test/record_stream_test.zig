@@ -43,7 +43,7 @@ const Bench = struct {
     fn startIdle(self: *Bench, name: []const u8, driver: ?drivers.Driver, idle_ms: u32) !void {
         self.kc_iface = self.kc.keychain();
         self.tmp = try support.TmpDir.make(name);
-        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = driver orelse self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface, .idle_timeout_ms = idle_ms });
+        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = driver orelse self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface, .idle_timeout_ms = idle_ms, .ops = &support.no_flush_sys });
         self.reads = try client.ReadClient.open(gpa, self.tmp.path(), .{});
         self.calls = try client.Client.open(gpa, self.tmp.path(), .{});
     }
@@ -102,6 +102,7 @@ fn linesWith(text: []const u8, needles: []const []const u8) usize {
 /// Waits until the recorder acknowledged every line of each of `streams`.
 fn waitHeld(link: *rec.Link, streams: []const rec.Stream) !void {
     const deadline = (try sys.tryAwakeNs()) + 10 * std.time.ns_per_s;
+    var backoff: support.Backoff = .{};
     while ((try sys.tryAwakeNs()) < deadline) {
         var all = true;
         for (streams) |s| {
@@ -109,7 +110,7 @@ fn waitHeld(link: *rec.Link, streams: []const rec.Stream) !void {
             if (!n.welcomed or n.acked != n.next_n - 1 or n.len != 0) all = false;
         }
         if (all) return;
-        sys.sleepMs(5);
+        backoff.wait();
     }
     return error.Timeout;
 }
@@ -354,11 +355,12 @@ test "a source whose process ends without its final number leaves a gap of unkno
         // The process ends here, its count not ended.
     }
     const deadline = (try sys.tryAwakeNs()) + 5 * std.time.ns_per_s;
+    var backoff: support.Backoff = .{};
     while (true) {
         const text = try b.record(arena, main);
         if (linesWith(text, &.{ "\"kind\":\"gap\"", "\"cause\":\"source_died\"", "\"after\":1", "\"missing\":null" }) == 1) break;
         if ((try sys.tryAwakeNs()) > deadline) return error.Timeout;
-        sys.sleepMs(10);
+        backoff.wait();
     }
     try testing.expectEqual(@as(usize, 1), linesWith(try b.record(arena, main), &.{ "\"kind\":\"note\"", "\"is\":\"report\"", "\"inside\":\"probe\"" }));
 
@@ -519,7 +521,7 @@ test "an engine whose start fails on any allocation, the record's server among t
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
-        if (loop.Engine.start(failing.allocator(), .{ .data = tmp.path(), .driver = mock.driver(), .keychain = null })) |e| {
+        if (loop.Engine.start(failing.allocator(), .{ .data = tmp.path(), .driver = mock.driver(), .keychain = null, .ops = &support.no_flush_sys })) |e| {
             e.deinit(.clean);
             try testing.expect(fail_index > 0);
             break;

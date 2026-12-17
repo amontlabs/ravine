@@ -228,7 +228,7 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     var crash_opts = opts;
     crash_opts.crash_after_flushes = 1;
     r = try support.Running.start(gpa, crash_opts);
-    try testing.expectError(error.EngineUnreachable, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 300 }));
+    try testing.expectError(error.EngineUnreachable, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 100 }));
     try r.waitCrash(gpa);
     {
         const fd = try sys.open(log_path, .read_write_create);
@@ -311,7 +311,7 @@ test "a saved state of a later or an earlier format is refused by name" {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();
-        const opts: loop.Options = .{ .data = tmp.path(), .driver = mock.driver() };
+        const opts: loop.Options = .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys };
         const e = try loop.Engine.start(gpa, opts);
         e.deinit(.clean);
         var buf: sys.PathBuf = undefined;
@@ -398,6 +398,7 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
             .io_timeout_ms = stall_ms,
             .out_queue_max = 4096,
             .clock_interval_ms = 3_600_000,
+            .ops = &support.no_flush_sys,
         });
         var stopped = false;
         errdefer if (!stopped) r.stop(gpa) catch {};
@@ -457,6 +458,7 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
         .driver = mock.driver(),
         .io_timeout_ms = 200,
         .clock_interval_ms = 3_600_000,
+        .ops = &support.no_flush_sys,
     });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
@@ -489,10 +491,11 @@ test "AUDIT-K: followers that would fill every connection never keep a caller ou
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-followers");
     defer tmp.remove();
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     // An event to hand each follower, so that each shows its follow was taken.
+    (try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 })).close();
     try support.waitIdle(tmp.path());
     const st = r.engine.state();
     const f: api.Follow = .{ .history = st.history, .after = @fromBackingInt(@backingInt(st.lastEvent()) - 1) };
@@ -523,7 +526,7 @@ test "a checkpoint that fails leaves no label behind" {
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-label");
     defer tmp.remove();
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var engine_stopped = false;
     errdefer if (!engine_stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
@@ -533,14 +536,15 @@ test "a checkpoint that fails leaves no label behind" {
     mock.mode = .hold;
     mock.mutex.unlock();
     _ = try accepted(try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("doomed") } } }));
-    var tries: u32 = 0;
-    while (true) : (tries += 1) {
+    const wait_t0 = sys.tryAwakeNs() catch 0;
+    var backoff: support.Backoff = .{};
+    while (true) {
         mock.mutex.lock();
         const held = mock.held_len;
         mock.mutex.unlock();
         if (held == 1) break;
-        if (tries > 1000) return error.Timeout;
-        sys.sleepMs(2);
+        if ((sys.tryAwakeNs() catch 0) -| wait_t0 >= 5 * std.time.ns_per_s) return error.Timeout;
+        backoff.wait();
     }
     _ = mock.release(.{ .failed = .failed });
     try support.waitIdle(tmp.path());
@@ -649,21 +653,23 @@ const World = struct {
     /// Waits until no operation is under way, then holds every follower against the engine's
     /// own state at the same event number.
     fn check(w: *World) !void {
-        var tries: u32 = 0;
-        while (true) : (tries += 1) {
+        const wait_t0 = sys.tryAwakeNs() catch 0;
+        const limit_ns = 4 * @as(u64, core.limits.retry_wait_max_ns);
+        var backoff: support.Backoff = .{};
+        while (true) {
             const s = try w.status();
             if (s.operations == 0) break;
             // A failed effect is asked again after a wait that doubles, up to
             // `limits.retry_wait_max_ns`: a few failures in a row take that long to settle.
-            if (tries > 4 * core.limits.retry_wait_max_ns / std.time.ns_per_ms / 5) return error.Timeout;
-            sys.sleepMs(5);
+            if ((sys.tryAwakeNs() catch 0) -| wait_t0 >= limit_ns) return error.Timeout;
+            backoff.wait();
         }
         const snap = try w.snapshot();
         defer gpa.destroy(snap);
         try snap.check();
         const want = core.projection.digest(snap);
         for (w.followers) |f| {
-            tries = 0;
+            var tries: u32 = 0;
             while (@backingInt(f.view().seq) != @backingInt(snap.seq) or f.view().history != snap.history) : (tries += 1) {
                 if (tries > 400) return error.Timeout;
                 switch (try f.poll(20)) {
@@ -781,7 +787,7 @@ const World = struct {
     fn restart(w: *World) !void {
         const how = w.pick(u8, 2);
         if (how == 0) try w.running.stop(gpa) else try w.running.kill(gpa);
-        w.running = try support.Running.start(gpa, .{ .data = w.tmp.path(), .driver = w.mock.driver(), .clock_interval_ms = no_clock });
+        w.running = try support.Running.start(gpa, .{ .data = w.tmp.path(), .driver = w.mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
         try w.check();
     }
 };
@@ -801,7 +807,7 @@ test "random calls, driver results that fail and restarts: followers hold only s
         .rng = prng.random(),
         .tmp = &tmp,
         .mock = &mock,
-        .running = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock }),
+        .running = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys }),
         .cl = undefined,
         .followers = undefined,
     };
@@ -937,7 +943,7 @@ test "a checkpoint's parent is the checkpoint its computer was at, through a res
     var mock: drivers.MockDriver = .{};
     var tmp = try support.TmpDir.make("eng-parent");
     defer tmp.remove();
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
@@ -983,7 +989,7 @@ test "a secret whose value the vault cannot keep stops the engine, never passes 
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 });
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 150 });
     defer cl.close();
     // The vault is full of values of other secrets, as only a fault of the engine could leave it:
     // the loop is idle, so nothing else touches it.
@@ -1039,7 +1045,7 @@ test "a broken invariant is reported, even when the loop stopped with a failure 
         const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .crash_after_flushes = 1 });
         var stopped = false;
         errdefer if (!stopped) r.kill(gpa) catch {};
-        if (client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 500 })) |cl| {
+        if (client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 100 })) |cl| {
             cl.close();
             return error.TestUnexpectedResult;
         } else |_| {}
@@ -1109,7 +1115,7 @@ test "engine.stop enforces idle, managed-by-app, force, and pinned-history invar
         var tmp = try support.TmpDir.make("eng-stop-unmanaged");
         defer tmp.remove();
         var mock: drivers.MockDriver = .{};
-        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = false });
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = false, .ops = &support.no_flush_sys });
         var stopped = false;
         errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -1137,7 +1143,7 @@ test "engine.stop enforces idle, managed-by-app, force, and pinned-history invar
         var tmp = try support.TmpDir.make("eng-stop-managed");
         defer tmp.remove();
         var mock: drivers.MockDriver = .{};
-        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = true });
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = true, .ops = &support.no_flush_sys });
         var stopped = false;
         errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -1162,7 +1168,7 @@ test "engine.stop enforces idle, managed-by-app, force, and pinned-history invar
         var engine_path_buf: sys.PathBuf = undefined;
         const engine_dir = try sys.pathZ(&engine_path_buf, "{s}/engine", .{tmp.path()});
         try std.Io.Dir.cwd().deleteTree(testing.io, engine_dir);
-        const r2 = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = true });
+        const r2 = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = true, .ops = &support.no_flush_sys });
         defer r2.stop(gpa) catch {};
         try testing.expectError(error.HistoryChanged, cl.stopEngine(true, false));
         // Second engine was NOT stopped by the stale handle.
@@ -1178,7 +1184,7 @@ test "Hello.versions negotiates highest shared version across live clients and f
     var tmp = try support.TmpDir.make("eng-hello-ver");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
     defer r.stop(gpa) catch {};
 
     // 1. Default client offering [8, 9] negotiates 9.
@@ -1343,7 +1349,7 @@ test "protocol v8 follower stays live without ProtocolViolation across preview p
     var tmp = try support.TmpDir.make("eng-v8-preview");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .ops = &support.no_flush_sys });
     defer r.stop(gpa) catch {};
 
     const cl9 = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .offered_versions = &.{ 8, 9 } });
