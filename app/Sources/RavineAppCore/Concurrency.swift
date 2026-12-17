@@ -1,21 +1,17 @@
 import Dispatch
+import Foundation
 import RavineClient
 import Synchronization
 
-/// The queue every call of the engine runs on. A call blocks its thread until the engine
-/// answers, so it never runs on the main actor or on a thread of Swift's cooperative pool, which
-/// must never wait: it runs on a worker thread of this queue, in whose 512 KiB stack the library
-/// fits.
+/// The queue every connection's `CallQueue` runs its calls on. A call blocks its thread until the
+/// engine answers, so it never runs on the main actor or on a thread of Swift's cooperative pool,
+/// which must never wait: it runs on a worker thread of this queue, in whose 512 KiB stack the
+/// library fits.
+///
+/// Long-blocking session work (`clientFactory`, `follow`, and session `snapshot`) runs on a
+/// `SessionThread` instead, never on `clientIO`, so blocking followers or slow connects cannot
+/// exhaust libdispatch's bounded worker pool and starve `CallQueue`.
 private let clientIO = DispatchQueue(label: "dev.ravine.client-io", qos: .userInitiated, attributes: .concurrent)
-
-/// Runs `work` on `clientIO` and resumes the caller with what it returned.
-private func onClientIO<T: Sendable>(_ work: @Sendable @escaping () throws(RavineError) -> T) async -> Result<T, RavineError> {
-    await withCheckedContinuation { continuation in
-        clientIO.async {
-            continuation.resume(returning: Result { () throws(RavineError) -> T in try work() })
-        }
-    }
-}
 
 /// The calls of one connection, one at a time, in a fixed order: every action asked before any
 /// read still waiting, and within each kind first come first served.
@@ -168,8 +164,105 @@ public final class QueuedCall<T: Sendable>: Sendable {
     }
 }
 
-/// Runs one call of the engine off the caller's thread, outside any connection's queue: for the
-/// session, which opens a connection and follows it one call at a time.
-func offMain<T: Sendable>(_ work: @Sendable @escaping () throws(RavineError) -> T) async -> Result<T, RavineError> {
-    await onClientIO(work)
+/// One dedicated thread for one session run: opens a connection, reads its state, and follows it
+/// one call at a time, outside libdispatch's bounded worker pool and outside Swift's cooperative
+/// pool.
+///
+/// The OS thread is started lazily on the first `run` call with a 512 KiB stack (in which
+/// `libravine_client` fits) and exits as soon as `finish()` is called (or the instance is
+/// deallocated) once any in-flight call returns.
+final class SessionThread: Sendable {
+    private static let stackSize = 512 * 1024
+
+    private typealias Job = @Sendable () -> Void
+
+    /// Shared inbox retained by both `SessionThread` and the OS thread while the loop runs,
+    /// avoiding a retain cycle so `SessionThread.deinit` can always signal shutdown.
+    private final class Inbox: @unchecked Sendable {
+        private let cond = NSCondition()
+        private var jobs: [Job?] = []
+        private var nextJob = 0
+        private var started = false
+        private var finished = false
+
+        func enqueue(_ job: @escaping Job) -> Bool {
+            cond.lock()
+            guard !finished else {
+                cond.unlock()
+                return false
+            }
+            let shouldStart = !started
+            if shouldStart { started = true }
+            jobs.append(job)
+            cond.signal()
+            cond.unlock()
+            if shouldStart {
+                let thread = Thread { [self] in
+                    self.loop()
+                }
+                thread.name = "dev.ravine.session"
+                thread.qualityOfService = .userInitiated
+                thread.stackSize = SessionThread.stackSize
+                thread.start()
+            }
+            return true
+        }
+
+        func finish() {
+            cond.lock()
+            finished = true
+            cond.broadcast()
+            cond.unlock()
+        }
+
+        private func loop() {
+            while let job = take() {
+                autoreleasepool {
+                    job()
+                }
+            }
+        }
+
+        private func take() -> Job? {
+            cond.lock()
+            defer { cond.unlock() }
+            while nextJob == jobs.count {
+                if finished { return nil }
+                cond.wait()
+            }
+            let job = jobs[nextJob]
+            jobs[nextJob] = nil
+            nextJob += 1
+            if nextJob == jobs.count {
+                jobs.removeAll(keepingCapacity: true)
+                nextJob = 0
+            }
+            return job
+        }
+    }
+
+    private let inbox = Inbox()
+
+    deinit {
+        inbox.finish()
+    }
+
+    /// Signals the thread to exit once all already-queued calls have finished. Non-blocking.
+    func finish() {
+        inbox.finish()
+    }
+
+    /// Runs `work` on this session's dedicated thread and resumes the caller with its result.
+    func run<T: Sendable>(
+        _ work: @Sendable @escaping () throws(RavineError) -> T
+    ) async -> Result<T, RavineError> {
+        await withCheckedContinuation { continuation in
+            let accepted = inbox.enqueue {
+                continuation.resume(returning: Result { () throws(RavineError) -> T in try work() })
+            }
+            if !accepted {
+                continuation.resume(returning: .failure(.failed(.handleClosed, message: "handle_closed")))
+            }
+        }
+    }
 }
