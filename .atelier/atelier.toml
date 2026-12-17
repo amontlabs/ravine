@@ -17,47 +17,12 @@ name = "zig"
 run = ["zig", "version"]
 expect = "0.17.1"
 
-# Before the steps. It writes only git-ignored files.
-[[check.prepare]]
-name = "website-deps"
-run = ["tools/ci/check.sh", "deps"]
-
-# The parts of tools/ci/check.sh, in its order; CI runs the whole script.
+# Runs every check in parallel DAG waves on one shared RAM disk with content-addressed caching.
+# `check.sh parallel` prepares website deps only when needed and overlaps `engine`, `app`, and
+# all fast checks.
 [[check.steps]]
-name = "typecheck"
-run = ["tools/ci/check.sh", "typecheck"]
-
-[[check.steps]]
-name = "test-suites"
-run = ["tools/ci/check.sh", "tests"]
-
-[[check.steps]]
-name = "website-build"
-run = ["tools/ci/check.sh", "build"]
-
-[[check.steps]]
-name = "engine"
-run = ["tools/ci/check.sh", "engine"]
-
-[[check.steps]]
-name = "app"
-run = ["tools/ci/check.sh", "app"]
-
-[[check.steps]]
-name = "plan-check"
-run = ["tools/ci/check.sh", "plan"]
-
-[[check.steps]]
-name = "design"
-run = ["tools/ci/check.sh", "design"]
-
-[[check.steps]]
-name = "commits"
-run = ["tools/ci/check.sh", "commits"]
-
-[[check.steps]]
-name = "links"
-run = ["tools/ci/check.sh", "links"]
+name = "parallel-gate"
+run = ["tools/ci/check.sh", "parallel"]
 
 [platforms.macos-aarch64]
 run = "check"
