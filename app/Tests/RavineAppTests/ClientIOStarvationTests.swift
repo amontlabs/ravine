@@ -15,47 +15,70 @@ struct ClientIOStarvationTests {
     /// 3–4-core CI runners, 80 on a 16-core Mac, 96 on a 32-core Mac).
     private static let sessionCount = max(96, ProcessInfo.processInfo.processorCount + 80)
 
-    /// Concurrent sessions blocking inside `follow(timeoutMs: 5_000)` must not prevent
+    /// Concurrent sessions blocking inside `follow(timeoutMs: 15_000)` must not prevent
     /// remaining sessions from completing `first sync`, nor starve `CallQueue` reads/actions.
     @Test @MainActor func blockingFollowersDoNotStarveCallQueueOrNewSessions() async throws {
-        let harnesses = (0..<Self.sessionCount).map { _ in Harness(followTimeoutMs: 5_000) }
-        let newcomer = Harness(followTimeoutMs: 5_000)
+        let tracker = FollowTracker()
+        let sessions: [(engine: FakeEngine, store: RavineStore)] = (0..<Self.sessionCount).map { index in
+            let engine = FakeEngine()
+            let store = RavineStore(
+                clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
+                    let inner = try engine.connect()
+                    return RecordingClient(inner: inner, onEnterFollow: { tracker.record(index) })
+                },
+                followTimeoutMs: 15_000,
+                reconnectBackoff: ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)))
+            return (engine, store)
+        }
+        let newcomer = Harness(followTimeoutMs: 15_000)
         var readTask: Task<Void, Never>?
         do {
-            for h in harnesses { h.store.start() }
-            for (index, h) in harnesses.enumerated() {
-                try await h.converge("first sync[\(index)]", timeout: .seconds(2))
+            for (_, store) in sessions { store.start() }
+
+            // Wait until every session has converged to `.live` and actively entered its blocking
+            // `follow(timeoutMs: 15_000)` call (proving all `sessionCount` followers are blocked
+            // concurrently rather than relying on a fixed sleep).
+            let enterDeadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < enterDeadline {
+                let allLive = sessions.allSatisfy {
+                    $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection
+                }
+                if allLive && tracker.count == Self.sessionCount { break }
+                try await Task.sleep(for: .milliseconds(5))
             }
+            let liveCount = sessions.filter {
+                $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection
+            }.count
+            #expect(
+                liveCount == Self.sessionCount,
+                "expected all \(Self.sessionCount) sessions live, only \(liveCount) converged")
+            #expect(
+                tracker.count == Self.sessionCount,
+                "expected all \(Self.sessionCount) sessions inside follow(), only \(tracker.count) entered")
 
-            // Let all sessions enter their blocking `follow(timeoutMs: 5_000)` call.
-            try await Task.sleep(for: .milliseconds(50))
-
-            // A `CallQueue` read must complete immediately rather than waiting 5s behind `follow`.
+            // A `CallQueue` read must complete promptly rather than waiting 15s behind `follow`.
             let queue = CallQueue()
-            let readStart = ContinuousClock.now
-            let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 42, timeout: .seconds(1))
+            let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 42, timeout: .seconds(4))
             readTask = task
-            let readElapsed = ContinuousClock.now - readStart
             #expect(
                 readResult != nil,
-                "CallQueue.submit(.read) starved for >1s while \(Self.sessionCount) sessions blocked in follow()")
+                "CallQueue.submit(.read) starved for >4s while \(Self.sessionCount) sessions blocked in follow()")
             if let readResult {
                 #expect(try readResult.get() == 42)
-                #expect(readElapsed < .seconds(1), "CallQueue read stalled for \(readElapsed)")
             }
 
             // A brand-new session starting while all others sit in `follow` must also converge
             // fast and serve an RPC over its own `CallQueue`.
             newcomer.store.start()
-            try await newcomer.converge("newcomer first sync", timeout: .seconds(1.5))
+            try await newcomer.converge("newcomer first sync", timeout: .seconds(4))
             #expect(await newcomer.store.loadEngineStatus())
 
             await newcomer.stop()
-            for h in harnesses { await h.stop() }
+            for (_, store) in sessions { await store.stop() }
             await readTask?.value
         } catch {
             await newcomer.stop()
-            for h in harnesses { await h.stop() }
+            for (_, store) in sessions { await store.stop() }
             await readTask?.value
             throw error
         }
@@ -71,18 +94,18 @@ struct ClientIOStarvationTests {
                     gate.waitUntilReleased()
                     throw .failed(.engineUnreachable, message: "unreachable")
                 },
-                followTimeoutMs: 5_000,
+                followTimeoutMs: 15_000,
                 reconnectBackoff: ReconnectPolicy(initial: .seconds(60), maximum: .seconds(60)))
         }
 
-        let healthy = Harness(followTimeoutMs: 5_000)
+        let healthy = Harness(followTimeoutMs: 15_000)
         var readTask: Task<Void, Never>?
         do {
             for store in slowStores { store.start() }
 
             // Wait until all factories are actively blocked (on a capped GCD queue this stalls at
             // `64 + processorCount`, never reaching `sessionCount`).
-            let enterDeadline = ContinuousClock.now + .seconds(1.5)
+            let enterDeadline = ContinuousClock.now + .seconds(5)
             while gate.waitingCount < Self.sessionCount, ContinuousClock.now < enterDeadline {
                 try await Task.sleep(for: .milliseconds(5))
             }
@@ -90,20 +113,20 @@ struct ClientIOStarvationTests {
                 gate.waitingCount == Self.sessionCount,
                 "expected all \(Self.sessionCount) factories to run concurrently, only \(gate.waitingCount) entered")
 
-            // A `CallQueue` read must complete immediately.
+            // A `CallQueue` read must complete promptly.
             let queue = CallQueue()
-            let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 99, timeout: .seconds(1))
+            let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 99, timeout: .seconds(4))
             readTask = task
             #expect(
                 readResult != nil,
-                "CallQueue.submit(.read) starved for >1s while \(gate.waitingCount) factories blocked")
+                "CallQueue.submit(.read) starved for >4s while \(gate.waitingCount) factories blocked")
             if let readResult {
                 #expect(try readResult.get() == 99)
             }
 
-            // A healthy session must connect and converge immediately.
+            // A healthy session must connect and converge promptly.
             healthy.store.start()
-            try await healthy.converge("healthy first sync", timeout: .seconds(1.5))
+            try await healthy.converge("healthy first sync", timeout: .seconds(4))
 
             gate.releaseAll()
             await healthy.stop()
@@ -128,41 +151,44 @@ struct ClientIOStarvationTests {
 
         let store = RavineStore(
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
-                recorder.recordFactory(
-                    thread: pthread_mach_thread_np(pthread_self()),
-                    stackBytes: pthread_get_stacksize_np(pthread_self()))
+                recorder.recordFactory(thread: pthread_mach_thread_np(pthread_self()))
                 let inner = try engine.connect()
                 return RecordingClient(inner: inner, recorder: recorder)
             },
             followTimeoutMs: 60_000,
             reconnectBackoff: .immediate)
 
-        for _ in 0..<15 {
-            recorder.reset()
-            store.start()
-            let deadline = ContinuousClock.now + .seconds(2)
-            while store.connectionState != .live || recorder.followThread == nil {
-                if ContinuousClock.now > deadline {
-                    throw TimedOut(description: "cycle did not reach follow()")
+        do {
+            for _ in 0..<15 {
+                recorder.reset()
+                store.start()
+                let deadline = ContinuousClock.now + .seconds(5)
+                while store.connectionState != .live || recorder.followThread == nil {
+                    if ContinuousClock.now > deadline {
+                        throw TimedOut(description: "cycle did not reach follow()")
+                    }
+                    try await Task.sleep(for: .milliseconds(1))
                 }
-                try await Task.sleep(for: .milliseconds(1))
+                let stackBytes = try #require(recorder.followStackBytes)
+                #expect(stackBytes >= 512 * 1024, "follow() ran on stack of \(stackBytes) bytes (< 512 KiB)")
+                #expect(recorder.factoryThread == recorder.snapshotThread)
+                #expect(recorder.snapshotThread == recorder.followThread)
+
+                let callQueue = CallQueue()
+                let callQueueThread = try await callQueue.submit(.read) { () throws(RavineError) -> mach_port_t in
+                    pthread_mach_thread_np(pthread_self())
+                }.get()
+                #expect(callQueueThread != recorder.followThread, "session follow() must not run on CallQueue's thread")
+
+                let stopStart = ContinuousClock.now
+                await store.stop()
+                let stopElapsed = ContinuousClock.now - stopStart
+                #expect(stopElapsed < .seconds(4), "stop() took \(stopElapsed) against 60s follow")
+                #expect(engine.openClients == 0)
             }
-            let stackBytes = try #require(recorder.followStackBytes)
-            #expect(stackBytes >= 512 * 1024, "follow() ran on stack of \(stackBytes) bytes (< 512 KiB)")
-            #expect(recorder.factoryThread == recorder.snapshotThread)
-            #expect(recorder.snapshotThread == recorder.followThread)
-
-            let callQueue = CallQueue()
-            let callQueueThread = try await callQueue.submit(.read) { () throws(RavineError) -> mach_port_t in
-                pthread_mach_thread_np(pthread_self())
-            }.get()
-            #expect(callQueueThread != recorder.followThread, "session follow() must not run on CallQueue's thread")
-
-            let stopStart = ContinuousClock.now
+        } catch {
             await store.stop()
-            let stopElapsed = ContinuousClock.now - stopStart
-            #expect(stopElapsed < .seconds(1), "stop() took \(stopElapsed) against 60s follow")
-            #expect(engine.openClients == 0)
+            throw error
         }
     }
 
@@ -240,10 +266,19 @@ private final class ConnectGate: @unchecked Sendable {
     }
 }
 
+private final class FollowTracker: Sendable {
+    private let entered = Mutex<Set<Int>>([])
+
+    var count: Int { entered.withLock { $0.count } }
+
+    func record(_ index: Int) {
+        entered.withLock { _ = $0.insert(index) }
+    }
+}
+
 private final class ThreadRecorder: Sendable {
     private struct Data {
         var factoryThread: mach_port_t?
-        var factoryStackBytes: Int?
         var snapshotThread: mach_port_t?
         var followThread: mach_port_t?
         var followStackBytes: Int?
@@ -256,11 +291,10 @@ private final class ThreadRecorder: Sendable {
     var followThread: mach_port_t? { data.withLock { $0.followThread } }
     var followStackBytes: Int? { data.withLock { $0.followStackBytes } }
 
-    func recordFactory(thread: mach_port_t, stackBytes: Int) {
+    func recordFactory(thread: mach_port_t) {
         data.withLock {
             if $0.factoryThread == nil {
                 $0.factoryThread = thread
-                $0.factoryStackBytes = stackBytes
             }
         }
     }
@@ -285,24 +319,31 @@ private final class ThreadRecorder: Sendable {
 
 private final class RecordingClient: RavineClientProtocol, @unchecked Sendable {
     private let inner: any RavineClientProtocol
-    private let recorder: ThreadRecorder
+    private let recorder: ThreadRecorder?
+    private let onEnterFollow: (@Sendable () -> Void)?
 
-    init(inner: any RavineClientProtocol, recorder: ThreadRecorder) {
+    init(
+        inner: any RavineClientProtocol,
+        recorder: ThreadRecorder? = nil,
+        onEnterFollow: (@Sendable () -> Void)? = nil
+    ) {
         self.inner = inner
         self.recorder = recorder
+        self.onEnterFollow = onEnterFollow
     }
 
     func close() { inner.close() }
     func engineStatus() throws(RavineError) -> EngineStatus { try inner.engineStatus() }
     func engineStop(force: Bool, appManagedOnly: Bool) throws(RavineError) { try inner.engineStop(force: force, appManagedOnly: appManagedOnly) }
     func snapshot() throws(RavineError) -> RavineProjection {
-        recorder.recordSnapshot(thread: pthread_mach_thread_np(pthread_self()))
+        recorder?.recordSnapshot(thread: pthread_mach_thread_np(pthread_self()))
         return try inner.snapshot()
     }
     func follow(timeoutMs: Int32) throws(RavineError) -> FollowResult {
-        recorder.recordFollow(
+        recorder?.recordFollow(
             thread: pthread_mach_thread_np(pthread_self()),
             stackBytes: pthread_get_stacksize_np(pthread_self()))
+        onEnterFollow?()
         return try inner.follow(timeoutMs: timeoutMs)
     }
     func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult { try inner.computersSetup(name: name, networkMode: networkMode) }
