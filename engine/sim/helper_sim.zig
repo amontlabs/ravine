@@ -2184,17 +2184,17 @@ pub const World = struct {
     }
 
     /// Runs protocol steps, no input and no fault, until `done` holds or `bound` steps passed.
-    fn settleUntil(w: *World, bound: usize, comptime done: fn (*World) bool) bool {
+    fn settleUntil(w: *World, bound: usize, ctx: anytype, comptime done: fn (*World, @TypeOf(ctx)) bool) bool {
         var i: usize = 0;
         while (i < bound) : (i += 1) {
             if (w.violation != null) return true;
-            if (done(w)) return true;
-            if (!w.stepOnce(false, false)) return done(w);
+            if (done(w, ctx)) return true;
+            if (!w.stepOnce(false, false)) return done(w, ctx);
         }
-        return done(w);
+        return done(w, ctx);
     }
 
-    fn allAgree(w: *World) bool {
+    fn allAgree(w: *World, _: void) bool {
         for (0..computers) |ci| {
             if (!w.agrees(ci) or !w.policyConverged(ci) or !w.secretsConverged(ci) or !w.linksConverged(ci)) return false;
         }
@@ -2202,7 +2202,7 @@ pub const World = struct {
     }
 
     fn settle(w: *World) void {
-        if (w.settleUntil(settle_bound, allAgree)) return;
+        if (w.settleUntil(settle_bound, {}, allAgree)) return;
         for (0..computers) |ci| {
             if (!w.agrees(ci)) return w.fail(.wanted_and_seen_agree, ci, "no agreement within the settle's steps");
             if (!w.policyConverged(ci)) return w.fail(.policy_converges, ci, "the policy did not converge within the settle's steps");
@@ -2218,19 +2218,17 @@ pub const World = struct {
             const c = &w.comps[ci];
             // A start with no fault runs, once launchd holds no job of the computer.
             const Gone = struct {
-                var ci_: usize = 0;
-                fn done(x: *World) bool {
-                    return x.comps[ci_].view_known and !x.comps[ci_].view_loaded;
+                fn done(x: *World, idx: usize) bool {
+                    return x.comps[idx].view_known and !x.comps[idx].view_loaded;
                 }
             };
-            Gone.ci_ = ci;
             if (c.phase == .stopped) {
                 _ = w.run(.e_bootout, ci, 0);
-                _ = w.settleUntil(probe_bound, Gone.done);
+                _ = w.settleUntil(probe_bound, ci, Gone.done);
             }
             if (c.phase == .stopped and c.gen_next <= gens_max and c.view_known and !c.view_loaded) {
                 _ = w.run(.u_start, ci, 0);
-                const ok = w.settleUntil(probe_bound, allAgree);
+                const ok = w.settleUntil(probe_bound, {}, allAgree);
                 if (w.violation != null) return;
                 if (!ok or c.phase != .running) return w.fail(.a_start_with_no_fault_runs, ci, "a start with no fault did not run");
             }
@@ -2240,7 +2238,7 @@ pub const World = struct {
                 var p: Policy = .{ .epoch = c.lease.policy.epoch + 1, .mode = .limited };
                 p.hosts.add("h1") catch unreachable;
                 w.setPolicy(ci, p);
-                if (!w.settleUntil(probe_bound, allAgree) and w.violation == null) return w.fail(.policy_converges, ci, "a policy change with no fault did not converge");
+                if (!w.settleUntil(probe_bound, {}, allAgree) and w.violation == null) return w.fail(.policy_converges, ci, "a policy change with no fault did not converge");
                 if (w.violation != null) return;
             }
             if (!c.lease.policy.allows("h1")) continue;
@@ -2253,15 +2251,12 @@ pub const World = struct {
             p.requests[p.requests_len] = id;
             p.requests_len += 1;
             const Fwd = struct {
-                var ci_: usize = 0;
-                var before_: u64 = 0;
-                fn done(x: *World) bool {
-                    return x.comps[ci_].forwarded > before_;
+                const Ctx = struct { ci: usize, before: u64 };
+                fn done(x: *World, s: Ctx) bool {
+                    return x.comps[s.ci].forwarded > s.before;
                 }
             };
-            Fwd.ci_ = ci;
-            Fwd.before_ = before;
-            if (!w.settleUntil(probe_bound, Fwd.done) and w.violation == null) return w.fail(.an_allowed_request_is_forwarded, ci, "an allowed request with no fault was not forwarded");
+            if (!w.settleUntil(probe_bound, Fwd.Ctx{ .ci = ci, .before = before }, Fwd.done) and w.violation == null) return w.fail(.an_allowed_request_is_forwarded, ci, "an allowed request with no fault was not forwarded");
             if (w.violation != null) return;
             // A link the guest asks for is written.
             var pi: usize = 0;
@@ -2271,37 +2266,32 @@ pub const World = struct {
             const asked = c.links_asked;
             if (w.run(.g_link, ci, pi)) {
                 const Written = struct {
-                    var ci_: usize = 0;
-                    var link_: u64 = 0;
-                    fn done(x: *World) bool {
-                        return x.comps[ci_].links_written & (@as(u64, 1) << @intCast(link_)) != 0;
+                    const Ctx = struct { ci: usize, link: u64 };
+                    fn done(x: *World, s: Ctx) bool {
+                        return x.comps[s.ci].links_written & (@as(u64, 1) << @intCast(s.link)) != 0;
                     }
                 };
-                Written.ci_ = ci;
-                Written.link_ = asked;
-                if (!w.settleUntil(probe_bound, Written.done) and w.violation == null) return w.fail(.a_link_is_written, ci, "a link asked with no fault was not written");
+                if (!w.settleUntil(probe_bound, Written.Ctx{ .ci = ci, .link = asked }, Written.done) and w.violation == null) return w.fail(.a_link_is_written, ci, "a link asked with no fault was not written");
                 if (w.violation != null) return;
             }
             // A sign-in completes: the other computer's link is let go first.
             const other = (ci + 1) % computers;
             _ = w.run(.e_expire_link, other, 0);
             const Free = struct {
-                fn done(x: *World) bool {
+                fn done(x: *World, _: void) bool {
                     return x.port_owner == null;
                 }
             };
-            _ = w.settleUntil(probe_bound, Free.done);
+            _ = w.settleUntil(probe_bound, {}, Free.done);
             if (w.violation != null) return;
             if (w.port_owner != null) continue;
             if (!w.run(.u_approve, ci, 0)) continue;
             const Listen = struct {
-                var ci_: usize = 0;
-                fn done(x: *World) bool {
-                    return x.comps[ci_].link == .listening;
+                fn done(x: *World, idx: usize) bool {
+                    return x.comps[idx].link == .listening;
                 }
             };
-            Listen.ci_ = ci;
-            if (!w.settleUntil(probe_bound, Listen.done) and w.violation == null) return w.fail(.a_fault_free_sign_in_completes, ci, "a sign-in with no fault never listened");
+            if (!w.settleUntil(probe_bound, ci, Listen.done) and w.violation == null) return w.fail(.a_fault_free_sign_in_completes, ci, "a sign-in with no fault never listened");
             if (w.violation != null) return;
             _ = w.run(.b_extra, ci, 0);
             _ = w.run(.b_callback, ci, 0);
@@ -2309,7 +2299,7 @@ pub const World = struct {
             // A secret attached, loaded, then deleted, is wiped.
             if (c.lease.attaches(refs[0])) continue;
             _ = w.run(.u_attach, ci, 0);
-            _ = w.settleUntil(probe_bound, allAgree);
+            _ = w.settleUntil(probe_bound, {}, allAgree);
             if (w.violation != null) return;
             var tries: usize = 0;
             while (tries < 16) : (tries += 1) {
@@ -2320,7 +2310,7 @@ pub const World = struct {
                 }
             }
             _ = w.run(.u_detach, ci, 0);
-            if (!w.settleUntil(probe_bound, allAgree) and w.violation == null) return w.fail(.secrets_delete_converges, ci, "a deleted secret was not wiped");
+            if (!w.settleUntil(probe_bound, {}, allAgree) and w.violation == null) return w.fail(.secrets_delete_converges, ci, "a deleted secret was not wiped");
         }
     }
 
@@ -2383,9 +2373,7 @@ pub const Tally = struct {
     unread_kills: u64 = 0,
 };
 
-pub fn runSeed(seed: u64, steps: usize, planted: Planted, tally: ?*Tally) ?Violation {
-    const w = std.heap.page_allocator.create(World) catch @panic("out of memory");
-    defer std.heap.page_allocator.destroy(w);
+pub fn runSeedWith(w: *World, seed: u64, steps: usize, planted: Planted, tally: ?*Tally) ?Violation {
     w.init(.{ .seed = seed, .faults_max = faultsOf(seed), .planted = planted });
     const v = w.history(steps);
     if (tally) |t| {
@@ -2395,14 +2383,81 @@ pub fn runSeed(seed: u64, steps: usize, planted: Planted, tally: ?*Tally) ?Viola
     return v;
 }
 
+pub fn runSeed(seed: u64, steps: usize, planted: Planted, tally: ?*Tally) ?Violation {
+    const w = std.heap.page_allocator.create(World) catch @panic("out of memory");
+    defer std.heap.page_allocator.destroy(w);
+    return runSeedWith(w, seed, steps, planted, tally);
+}
+
+const SeedViolation = struct { seed: u64, violation: Violation };
+
+fn runSeeds(first: u64, count: u64, steps: usize, planted: Planted, tally: ?*Tally) ?SeedViolation {
+    if (count == 0) return null;
+    const workers_max = 16;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @min(workers_max, @min(@as(usize, @intCast(@min(count, workers_max))), @max(cpus, 1)));
+    var next_idx: std.atomic.Value(u64) = .init(0);
+    var stop_at: std.atomic.Value(u64) = .init(count);
+
+    const Worker = struct {
+        tally: Tally = .{},
+        fail_idx: u64 = std.math.maxInt(u64),
+        violation: Violation = undefined,
+
+        fn run(self: *@This(), first_seed: u64, seed_count: u64, step_count: usize, p: Planted, want_tally: bool, next: *std.atomic.Value(u64), stop: *std.atomic.Value(u64)) void {
+            const w = std.heap.page_allocator.create(World) catch @panic("out of memory");
+            defer std.heap.page_allocator.destroy(w);
+            const t_ptr: ?*Tally = if (want_tally) &self.tally else null;
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= seed_count or idx >= stop.load(.acquire)) return;
+                if (runSeedWith(w, first_seed + idx, step_count, p, t_ptr)) |v| {
+                    self.fail_idx = idx;
+                    self.violation = v;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                }
+            }
+        }
+    };
+
+    var workers: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    const want_tally = tally != null;
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &workers[i], first, count, steps, planted, want_tally, &next_idx, &stop_at }) catch null;
+    }
+    workers[0].run(first, count, steps, planted, want_tally, &next_idx, &stop_at);
+    for (1..n_workers) |i| {
+        if (threads[i - 1]) |th| th.join();
+    }
+
+    var win_idx: u64 = count;
+    var win_v: Violation = undefined;
+    for (workers[0..n_workers]) |*w| {
+        if (w.fail_idx < win_idx) {
+            win_idx = w.fail_idx;
+            win_v = w.violation;
+        }
+    }
+    if (win_idx < count) return .{ .seed = first + win_idx, .violation = win_v };
+
+    if (tally) |out| {
+        for (workers[0..n_workers]) |*w| {
+            for (std.enums.values(Action)) |a| out.fired.getPtr(a).* += w.tally.fired.get(a);
+            out.unread_kills += w.tally.unread_kills;
+        }
+    }
+    return null;
+}
+
 pub const Caught = struct { seed: u64, law: Law, step: usize };
 
 /// Searches seeds from 1 for a history in which `planted` breaks a law; null when none did in
 /// `seeds` seeds.
 pub fn findPlanted(planted: Planted, seeds: u64, steps: usize) ?Caught {
-    var seed: u64 = 1;
-    while (seed <= seeds) : (seed += 1) {
-        if (runSeed(seed, steps, planted, null)) |v| return .{ .seed = seed, .law = v.law, .step = v.step };
+    if (runSeeds(1, seeds, steps, planted, null)) |fail| {
+        return .{ .seed = fail.seed, .law = fail.violation.law, .step = fail.violation.step };
     }
     return null;
 }
@@ -2433,13 +2488,10 @@ pub fn main(init: std.process.Init) !void {
 
     var tally: Tally = .{};
     const fired = &tally.fired;
-    var seed = first;
-    while (seed < first + count) : (seed += 1) {
-        if (runSeed(seed, steps, .none, &tally)) |v| {
-            std.debug.print("helper-sim: law {s} broken\n", .{@tagName(v.law)});
-            explain(seed, steps, .none);
-            std.process.exit(1);
-        }
+    if (runSeeds(first, count, steps, .none, &tally)) |fail| {
+        std.debug.print("helper-sim: law {s} broken\n", .{@tagName(fail.violation.law)});
+        explain(fail.seed, steps, .none);
+        std.process.exit(1);
     }
     std.debug.print("helper-sim: seeds {d} to {d}, {d} steps each: every law held; settles within {d} steps, probes within {d}\n", .{ first, first + count - 1, steps, settle_bound, probe_bound });
     var dead: usize = 0;
@@ -2482,13 +2534,9 @@ test "fixed seeds: every law holds, every action fires, and an unread's deadline
     var tally: Tally = .{};
     const fired = &tally.fired;
     const unread_kills = &tally.unread_kills;
-    var seed: u64 = 1;
-    while (seed <= fixed_seeds) : (seed += 1) {
-        if (runSeed(seed, 400, .none, &tally)) |v| {
-            _ = v;
-            explain(seed, 400, .none);
-            return error.TestUnexpectedResult;
-        }
+    if (runSeeds(1, fixed_seeds, 400, .none, &tally)) |fail| {
+        explain(fail.seed, 400, .none);
+        return error.TestUnexpectedResult;
     }
     for (std.enums.values(Action)) |a| {
         if (fired.get(a) == 0 and !plantedOnly(a)) {
@@ -2544,11 +2592,11 @@ test "a start whose bootstrap failed recovers after the engine restarts" {
         c.view_loaded = false;
         w.crashEngine();
         const Running = struct {
-            fn done(x: *World) bool {
+            fn done(x: *World, _: void) bool {
                 return x.comps[0].phase == .running;
             }
         };
-        _ = w.settleUntil(probe_bound, Running.done);
+        _ = w.settleUntil(probe_bound, {}, Running.done);
         if (w.violation) |v| {
             std.debug.print("seed {d}: {s}: {s}\n", .{ seed, @tagName(v.law), v.what });
             return error.TestUnexpectedResult;

@@ -2547,63 +2547,73 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
 }
 
 fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
-    var c: Change = .{};
-    switch (t.input.*) {
-        .observation => |*o| switch (o.*) {
-            .held => |*h| {
-                // A request held by a helper that is not the computer's current one, or while
-                // the computer does not listen, changes nothing.
-                const was = rowOf(&t.before.computers, h.computer) orelse return changedAs(t, &c);
-                if (was.helper_gen != h.helper_gen or !moves.listens(was.state)) return changedAs(t, &c);
-                c.computer = h.computer;
-                c.ask = .{ .held = h.* };
-                // A copy of a request whose line you answered sends the answer again.
-                switch (joinsLine(t.before, h)) {
-                    .joins => if (askLineBefore(t.before, h.computer, &h.fingerprint)) |line| switch (line.status) {
-                        .answered => if (line.answer) |action| {
-                            if (!answerUnderWayBefore(t.before, h.computer, line.line) and !t.before.operations.isFull()) {
-                                c.started = .{ .answer_ask = .{
-                                    .computer = h.computer,
-                                    .fingerprint = h.fingerprint,
-                                    .line = line.line,
-                                    .action = action,
-                                    .version = keptAnswerVersion(t.before, line),
-                                } };
-                            }
-                        },
-                        .held, .not_answered => {},
-                    },
-                    .none, .stale => {},
-                }
-            },
-            // An older helper's word says nothing of the run there is now.
-            .yes_spent => |*y| {
-                const was = rowOf(&t.before.computers, y.computer) orelse return changedAs(t, &c);
-                if (was.helper_gen != y.helper_gen) return changedAs(t, &c);
-                c.computer = y.computer;
-                c.ask = .{ .closed = .{ .fingerprint = y.fingerprint, .line = y.line } };
-            },
-            .hold_ended => |*e| {
-                const was = rowOf(&t.before.computers, e.computer) orelse return changedAs(t, &c);
-                if (was.helper_gen != e.helper_gen) return changedAs(t, &c);
-                c.computer = e.computer;
-                c.ask = .{ .ended = .{ .fingerprint = e.fingerprint, .how = e.how } };
-            },
-            // The engine reaches a computer's current helper again: every answer it has not
-            // confirmed goes to it, unless the computer is being made or dropped.
-            .helper_listening => |*l| {
-                const was = rowOf(&t.before.computers, l.computer) orelse return changedAs(t, &c);
-                if (was.helper_gen != l.helper_gen or moves.beingMadeOrDropped(was.state)) return changedAs(t, &c);
-                c.computer = l.computer;
-                c.relistens = l.computer;
-            },
-            .link_requested, .port_finished, .computer_exited, .listeners_seen => return null,
-        },
+    const obs = switch (t.input.*) {
+        .observation => |*o| o,
         .register, .request, .driver, .clock, .extension_part => return null,
+    };
+    switch (obs.*) {
+        .held => |*h| {
+            // A request held by a helper that is not the computer's current one, or while
+            // the computer does not listen, changes nothing.
+            const was = rowOf(&t.before.computers, h.computer) orelse return changedAs(t, &empty_change);
+            if (was.helper_gen != h.helper_gen or !moves.listens(was.state)) return changedAs(t, &empty_change);
+        },
+        .yes_spent => |*y| {
+            const was = rowOf(&t.before.computers, y.computer) orelse return changedAs(t, &empty_change);
+            if (was.helper_gen != y.helper_gen) return changedAs(t, &empty_change);
+        },
+        .hold_ended => |*e| {
+            const was = rowOf(&t.before.computers, e.computer) orelse return changedAs(t, &empty_change);
+            if (was.helper_gen != e.helper_gen) return changedAs(t, &empty_change);
+        },
+        .helper_listening => |*l| {
+            const was = rowOf(&t.before.computers, l.computer) orelse return changedAs(t, &empty_change);
+            if (was.helper_gen != l.helper_gen or moves.beingMadeOrDropped(was.state)) return changedAs(t, &empty_change);
+        },
+        .link_requested, .port_finished, .computer_exited, .listeners_seen => return null,
     }
     its_case.* = true;
-    // Of a computer the engine does not hold, nothing changes.
-    if (rowOf(&t.before.computers, c.computer.?) == null) return changedAs(t, &.{});
+    var c: Change = .{};
+    switch (obs.*) {
+        .held => |*h| {
+            c.computer = h.computer;
+            c.ask = .{ .held = h.* };
+            // A copy of a request whose line you answered sends the answer again.
+            switch (joinsLine(t.before, h)) {
+                .joins => if (askLineBefore(t.before, h.computer, &h.fingerprint)) |line| switch (line.status) {
+                    .answered => if (line.answer) |action| {
+                        if (!answerUnderWayBefore(t.before, h.computer, line.line) and !t.before.operations.isFull()) {
+                            c.started = .{ .answer_ask = .{
+                                .computer = h.computer,
+                                .fingerprint = h.fingerprint,
+                                .line = line.line,
+                                .action = action,
+                                .version = keptAnswerVersion(t.before, line),
+                            } };
+                        }
+                    },
+                    .held, .not_answered => {},
+                },
+                .none, .stale => {},
+            }
+        },
+        // An older helper's word says nothing of the run there is now.
+        .yes_spent => |*y| {
+            c.computer = y.computer;
+            c.ask = .{ .closed = .{ .fingerprint = y.fingerprint, .line = y.line } };
+        },
+        .hold_ended => |*e| {
+            c.computer = e.computer;
+            c.ask = .{ .ended = .{ .fingerprint = e.fingerprint, .how = e.how } };
+        },
+        // The engine reaches a computer's current helper again: every answer it has not
+        // confirmed goes to it, unless the computer is being made or dropped.
+        .helper_listening => |*l| {
+            c.computer = l.computer;
+            c.relistens = l.computer;
+        },
+        .link_requested, .port_finished, .computer_exited, .listeners_seen => unreachable,
+    }
     return changedAs(t, &c);
 }
 
@@ -3224,6 +3234,22 @@ fn answerResent(before: *const Before, w: *const @FieldType(core.Work, "answer_a
         .answered => true,
         .held, .not_answered => false,
     };
+}
+
+fn resentOnListeningCount(before: *const Before, computer: ids.ComputerId) usize {
+    var n: usize = 0;
+    for (before.ask_lines.constSlice()) |*line| {
+        if (line.computer != computer) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered => continue,
+        }
+        if (line.answer == null) continue;
+        if (n == limits.effects_per_input_max or before.operations.len + n >= limits.operations) break;
+        if (answerUnderWayBefore(before, computer, line.line)) continue;
+        n += 1;
+    }
+    return n;
 }
 
 /// The answers sent again to `computer`'s helper once the engine reaches it again, as the core
@@ -4231,11 +4257,13 @@ const Change = struct {
     listeners: ?api.ListenerSet = null,
 };
 
+const empty_change: Change = .{};
+
 /// What an input does to the parts staged for an extension's install or enable.
 const Staging = union(enum) {
     as_it_was,
     cleared,
-    set: core.ExtensionStaging,
+    empty: struct { computer: ids.ComputerId, id: api.ExtensionId, digest: [32]u8 },
 };
 
 const LineRef = struct { fingerprint: [32]u8, line: u32 };
@@ -4333,79 +4361,147 @@ fn alsoStartedBy(before: *const Before, c: *const Change) ?Operation {
 /// The rules as the input leaves them: those of a computer removed gone, and the change of
 /// `c.computer`'s rules taken in.
 fn rulesAre(t: *const Transition, c: *const Change) bool {
-    var want = t.before.rules;
-    if (c.removed) |gone| {
-        var k: usize = 0;
-        while (k < want.len) {
-            if (want.items[k].computer == gone) want.orderedRemove(k) else k += 1;
-        }
+    const edit_modifies = if (c.rule_edit) |e| e != .ask_unlisted else false;
+    if (c.removed == null and !c.carries and !edit_modifies and c.taken_in == null) {
+        return same.eql(@TypeOf(t.before.rules), &t.before.rules, &t.after.rules);
     }
+    return rulesAreChanged(t, c);
+}
+
+fn rulesAreChanged(t: *const Transition, c: *const Change) bool {
+    const after = t.after.rules.constSlice();
+    const remove_id: ?*const api.RuleId = if (c.rule_edit) |*edit| switch (edit.*) {
+        .remove => |*id| id,
+        .add, .ask_unlisted => null,
+    } else null;
+    const disable_change: ?*const core.effects.ExtensionChange = if (c.taken_in) |*change| switch (change.action) {
+        .disable => change,
+        .install, .enable => null,
+    } else null;
+
+    var j: usize = 0;
+    var removed_edit = false;
+    var removed_before_count: usize = 0;
+    var disabled_before_count: usize = 0;
+    for (t.before.rules.constSlice()) |*row| {
+        if (c.removed) |gone| {
+            if (row.computer == gone) continue;
+        }
+        if (remove_id) |id| {
+            if (!removed_edit and c.computer != null and row.computer == c.computer.? and row.rule.id.eql(id)) {
+                removed_edit = true;
+                removed_before_count += 1;
+                continue;
+            }
+        }
+        if (disable_change) |ch| {
+            if (row.computer == ch.computer and row.rule.extension.eql(&ch.id)) {
+                disabled_before_count += 1;
+                continue;
+            }
+        }
+        if (j == after.len or !same.eql(api.RuleRow, row, &after[j])) return false;
+        j += 1;
+    }
+
     if (c.carries) {
         const computer = c.computer orelse return false;
+        // Original order adds carried rules before `rule_edit` and `taken_in == .disable`.
+        var pre_edit_len = j + removed_before_count + disabled_before_count;
         for (t.before.operations.constSlice()) |*op| {
             const r = carriedRule(t.before, computer, op) orelse continue;
-            want.append(.{ .computer = computer, .rule = r }) catch return false;
-        }
-    }
-    if (c.rule_edit) |*edit| {
-        const computer = c.computer orelse return false;
-        switch (edit.*) {
-            .add => |*r| want.append(.{ .computer = computer, .rule = r.* }) catch return false,
-            .remove => |*id| for (want.constSlice(), 0..) |*row, k| {
-                if (row.computer == computer and row.rule.id.eql(id)) {
-                    want.orderedRemove(k);
-                    break;
+            if (pre_edit_len >= limits.rules) return false;
+            pre_edit_len += 1;
+            if (remove_id) |id| {
+                if (!removed_edit and r.id.eql(id)) {
+                    removed_edit = true;
+                    continue;
                 }
-            },
-            .ask_unlisted => {},
+            }
+            if (disable_change) |ch| {
+                if (computer == ch.computer and r.extension.eql(&ch.id)) continue;
+            }
+            if (j == after.len) return false;
+            const want: api.RuleRow = .{ .computer = computer, .rule = r };
+            if (!same.eql(api.RuleRow, &want, &after[j])) return false;
+            j += 1;
         }
     }
+
+    if (c.rule_edit) |*edit| switch (edit.*) {
+        .add => |*r| {
+            const computer = c.computer orelse return false;
+            if (j == after.len) return false;
+            const want: api.RuleRow = .{ .computer = computer, .rule = r.* };
+            if (!same.eql(api.RuleRow, &want, &after[j])) return false;
+            j += 1;
+        },
+        .remove, .ask_unlisted => {},
+    };
+
     if (c.taken_in) |*change| switch (change.action) {
         .install, .enable => if (stagedBefore(t.before, change)) |staged| for (staged.items.constSlice()) |*item| switch (item.*) {
             .rule => |*r| {
-                const present = for (want.constSlice()) |*row| {
+                const present = for (after[0..j]) |*row| {
                     if (row.computer == change.computer and row.rule.id.eql(&r.id)) break true;
                 } else false;
-                if (!present) want.append(.{ .computer = change.computer, .rule = r.* }) catch return false;
+                if (!present) {
+                    if (j == after.len) return false;
+                    const want: api.RuleRow = .{ .computer = change.computer, .rule = r.* };
+                    if (!same.eql(api.RuleRow, &want, &after[j])) return false;
+                    j += 1;
+                }
             },
             .host, .read_host => {},
         },
-        .disable => {
-            var k: usize = 0;
-            while (k < want.len) {
-                if (want.items[k].computer == change.computer and want.items[k].rule.extension.eql(&change.id)) want.orderedRemove(k) else k += 1;
-            }
-        },
+        .disable => {},
     };
-    return same.eql(@TypeOf(want), &want, &t.after.rules);
+    return j == after.len;
 }
 
 /// The extensions installed as the input leaves them: those of a computer removed gone, the
 /// change taken in, and those of an extension removed gone.
 fn extensionsAre(t: *const Transition, c: *const Change) bool {
-    var want = t.before.extensions;
-    var k: usize = 0;
-    while (k < want.len) {
-        const row = &want.items[k];
+    if (c.removed == null and c.extension_removed == null and c.taken_in == null) {
+        return same.eql(@TypeOf(t.before.extensions), &t.before.extensions, &t.after.extensions);
+    }
+    const after = t.after.extensions.constSlice();
+    var j: usize = 0;
+    var seen_taken = false;
+    for (t.before.extensions.constSlice()) |*row| {
         const gone = if (c.removed) |computer| row.computer == computer else false;
         const removed = if (c.extension_removed) |*id| row.id.eql(id) else false;
-        if (gone or removed) want.orderedRemove(k) else k += 1;
-    }
-    if (c.taken_in) |*change| {
-        const at = for (want.constSlice(), 0..) |*row, i| {
-            if (row.computer == change.computer and row.id.eql(&change.id)) break i;
-        } else null;
-        switch (change.action) {
-            .install, .enable => if (at) |i| {
-                want.items[i].digest = change.digest;
-                want.items[i].enabled = true;
-            } else want.append(.{ .computer = change.computer, .id = change.id, .digest = change.digest, .enabled = true }) catch return false,
-            .disable => if (at) |i| {
-                want.items[i].enabled = false;
-            },
+        if (gone or removed) continue;
+        if (j == after.len) return false;
+        if (c.taken_in) |*change| {
+            if (!seen_taken and row.computer == change.computer and row.id.eql(&change.id)) {
+                seen_taken = true;
+                var want = row.*;
+                switch (change.action) {
+                    .install, .enable => {
+                        want.digest = change.digest;
+                        want.enabled = true;
+                    },
+                    .disable => want.enabled = false,
+                }
+                if (!same.eql(api.ExtensionRow, &want, &after[j])) return false;
+                j += 1;
+                continue;
+            }
         }
+        if (!same.eql(api.ExtensionRow, row, &after[j])) return false;
+        j += 1;
     }
-    return same.eql(@TypeOf(want), &want, &t.after.extensions);
+    if (c.taken_in) |*change| if (!seen_taken) switch (change.action) {
+        .install, .enable => {
+            if (j == after.len) return false;
+            const want: api.ExtensionRow = .{ .computer = change.computer, .id = change.id, .digest = change.digest, .enabled = true };
+            if (!same.eql(api.ExtensionRow, &want, &after[j])) return false;
+            j += 1;
+        },
+        .disable => {},
+    };
+    return j == after.len;
 }
 
 /// The staging as the input leaves it.
@@ -4413,7 +4509,11 @@ fn stagingAre(t: *const Transition, c: *const Change) bool {
     return switch (c.staging) {
         .as_it_was => same.eql(@FieldType(State, "extension_staging"), &t.before.extension_staging, &t.after.extension_staging),
         .cleared => t.after.extension_staging.len == 0,
-        .set => |*want| t.after.extension_staging.len == 1 and same.eql(core.ExtensionStaging, want, &t.after.extension_staging.items[0]),
+        .empty => |*e| blk: {
+            if (t.after.extension_staging.len != 1) break :blk false;
+            const row = &t.after.extension_staging.items[0];
+            break :blk row.computer == e.computer and row.id.eql(&e.id) and std.mem.eql(u8, &row.digest, &e.digest) and row.total == 0 and row.items.len == 0;
+        },
     };
 }
 
@@ -4427,35 +4527,46 @@ fn tellTaken(t: *const Transition, told: *Told, change: *const core.effects.Exte
                 return;
             };
             if (stagedBefore(t.before, change)) |staged| {
-                var hosts = was.hosts;
-                var reads = was.read_hosts;
-                for (staged.items.constSlice(), 0..) |*item, i| switch (item.*) {
+                const items = staged.items.constSlice();
+                var host_len: usize = was.hosts.len;
+                var read_len: usize = was.read_hosts.len;
+                for (items, 0..) |*item, i| switch (item.*) {
                     .host => |*h| {
-                        const present = for (hosts.constSlice()) |*x| {
+                        const in_was = for (was.hosts.constSlice()) |*x| {
                             if (x.eql(h)) break true;
                         } else false;
-                        if (!present) {
-                            hosts.append(h.*) catch {
+                        const earlier = for (items[0..i]) |*e| switch (e.*) {
+                            .host => |*x| if (x.eql(h)) break true,
+                            .read_host, .rule => {},
+                        } else false;
+                        if (!in_was and !earlier) {
+                            if (host_len == @TypeOf(was.hosts).capacity) {
                                 told.as_told = false;
                                 return;
-                            };
+                            }
+                            host_len += 1;
                             told.next(.{ .host_allowed = .{ .computer = change.computer, .host = h.* } });
                         }
                     },
                     .read_host => |*h| {
-                        const present = for (reads.constSlice()) |*r| {
+                        const in_was = for (was.read_hosts.constSlice()) |*r| {
                             if (r.eql(h)) break true;
                         } else false;
-                        if (!present) {
-                            reads.append(h.*) catch {
+                        const earlier = for (items[0..i]) |*e| switch (e.*) {
+                            .read_host => |*x| if (x.eql(h)) break true,
+                            .host, .rule => {},
+                        } else false;
+                        if (!in_was and !earlier) {
+                            if (read_len == @TypeOf(was.read_hosts).capacity) {
                                 told.as_told = false;
                                 return;
-                            };
+                            }
+                            read_len += 1;
                             told.next(.{ .host_read = .{ .computer = change.computer, .host = h.* } });
                         }
                     },
                     .rule => |*r| {
-                        const earlier = for (staged.items.constSlice()[0..i]) |*e| switch (e.*) {
+                        const earlier = for (items[0..i]) |*e| switch (e.*) {
                             .rule => |*x| if (x.id.eql(&r.id)) break true,
                             .host, .read_host => {},
                         } else false;
@@ -4486,9 +4597,6 @@ const AskModel = struct {
     next_line: u32,
     computer: ?ids.ComputerId = null,
     revision: u64 = 0,
-    /// The events of the lines of a computer whose run ended, then those of the change.
-    run_events: [limits.ask_lines]api.Event = undefined,
-    run_told: usize = 0,
     /// A line closed to make room, then the line changed.
     events: [2]api.Event = undefined,
     told: usize = 0,
@@ -4504,29 +4612,17 @@ const AskModel = struct {
         return null;
     }
 
-    fn tell(m: *AskModel, event: api.Event, of_run: bool) void {
-        if (of_run) {
-            m.run_events[m.run_told] = event;
-            m.run_told += 1;
-        } else {
-            m.events[m.told] = event;
-            m.told += 1;
-        }
+    fn tell(m: *AskModel, event: api.Event) void {
+        m.events[m.told] = event;
+        m.told += 1;
     }
 
     /// The line at `at` changed: once shown, it takes the computer's next revision, and is told.
-    fn told_line(m: *AskModel, at: usize, of_run: bool) void {
+    fn told_line(m: *AskModel, at: usize) void {
         if (!m.times.items[at].shown) return;
         m.revision += 1;
         m.lines.items[at].revision = m.revision;
-        m.tell(.{ .ask_line = m.lines.items[at] }, of_run);
-    }
-
-    /// The line at `at` changed in nothing you answer on: once shown, it is told on the revision
-    /// the ask has.
-    fn told_same(m: *AskModel, at: usize, of_run: bool) void {
-        if (!m.times.items[at].shown) return;
-        m.tell(.{ .ask_line = m.lines.items[at] }, of_run);
+        m.tell(.{ .ask_line = m.lines.items[at] });
     }
 
     /// The line at `at` closes: told, with the next revision, once it was shown.
@@ -4537,7 +4633,7 @@ const AskModel = struct {
         m.times.orderedRemove(at);
         if (!shown) return;
         m.revision += 1;
-        m.tell(.{ .ask_line_closed = .{ .computer = line.computer, .fingerprint = line.fingerprint, .line = line.line, .revision = m.revision } }, false);
+        m.tell(.{ .ask_line_closed = .{ .computer = line.computer, .fingerprint = line.fingerprint, .line = line.line, .revision = m.revision } });
     }
 
     fn linesOf(m: *const AskModel, computer: ids.ComputerId) usize {
@@ -4577,8 +4673,13 @@ fn joinsLine(before: *const Before, h: *const input.Held) Joins {
     return .none;
 }
 
-fn askModel(t: *const Transition, c: *const Change) AskModel {
-    var m: AskModel = .{ .lines = t.before.ask_lines, .times = t.before.ask_times, .next_line = t.before.next_ask_line };
+fn initAskModel(m: *AskModel, t: *const Transition, c: *const Change) void {
+    same.copyTable(&m.lines, &t.before.ask_lines);
+    same.copyTable(&m.times, &t.before.ask_times);
+    m.next_line = t.before.next_ask_line;
+    m.computer = null;
+    m.revision = 0;
+    m.told = 0;
     // A computer removed takes its lines with it: its drop tells it.
     if (c.removed) |gone| {
         var k: usize = 0;
@@ -4592,20 +4693,17 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
     // Only a run that ends ends its holds; a switch to closed only cancels its links.
     const run_ended: ?RunEnded = if (c.run_ended) |e| (if (e.ports) e else null) else null;
     const id: ids.ComputerId = if (run_ended) |e| e.computer else switch (c.ask) {
-        .none => return m,
-        .held, .answered, .taken, .refused, .withdrawn, .closed, .dismissed, .ended => c.computer orelse return m,
+        .none => return,
+        .held, .answered, .taken, .refused, .withdrawn, .closed, .dismissed, .ended => c.computer orelse return,
     };
-    const row = rowOf(&t.before.computers, id) orelse return m;
+    const row = rowOf(&t.before.computers, id) orelse return;
     m.computer = id;
     m.revision = row.ask_revision;
     // A request held by the helper of a run that ended waits for the same request sent again.
-    if (run_ended != null) for (m.lines.slice(), 0..) |*l, at| {
+    if (run_ended != null) for (m.lines.slice()) |*l| {
         if (l.computer != id) continue;
         switch (l.status) {
-            .held => {
-                l.status = .not_answered;
-                m.told_same(at, true);
-            },
+            .held => l.status = .not_answered,
             .not_answered, .answered => {},
         }
     };
@@ -4623,22 +4721,22 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                     switch (l.status) {
                         .not_answered => {
                             l.status = .held;
-                            m.told_same(at, false);
-                            return m;
+                            if (m.times.items[at].shown) m.tell(.{ .ask_line = l.* });
+                            return;
                         },
                         .held, .answered => {},
                     }
                     // More copies are told on the revision the ask has.
-                    if (more and m.times.items[at].shown) m.tell(.{ .ask_line = l.* }, false);
-                    return m;
+                    if (more and m.times.items[at].shown) m.tell(.{ .ask_line = l.* });
+                    return;
                 },
                 .stale => m.close(at),
             };
             if (m.linesOf(id) >= limits.ask_lines_per_computer) {
-                const oldest = m.oldestNotAnswered(id) orelse return m;
+                const oldest = m.oldestNotAnswered(id) orelse return;
                 m.close(oldest);
             }
-            if (m.lines.isFull()) return m;
+            if (m.lines.isFull()) return;
             m.lines.appendAssumeCapacity(.{
                 .computer = id,
                 .fingerprint = h.fingerprint,
@@ -4659,13 +4757,13 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
             });
             m.times.appendAssumeCapacity(.{ .computer = id, .line = m.next_line, .first_ns = now, .last_ns = now, .shown = t.before.ask_gather_ns == 0 });
             m.next_line += 1;
-            m.told_line(m.lines.len - 1, false);
+            m.told_line(m.lines.len - 1);
         },
         .answered => |a| if (m.index(id, &a.fingerprint)) |at| {
             m.lines.items[at].status = .answered;
             m.lines.items[at].answer = a.action;
             m.times.items[at].answer_version = a.version;
-            m.told_line(at, false);
+            m.told_line(at);
         },
         .taken => |r| if (m.index(id, &r.fingerprint)) |at| {
             if (m.lines.items[at].line == r.line) switch (m.lines.items[at].status) {
@@ -4680,7 +4778,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                 .answered => if (time.taken) {} else if (time.set_aside) m.close(at) else {
                     l.status = .not_answered;
                     l.answer = null;
-                    m.told_line(at, false);
+                    m.told_line(at);
                 },
                 .held, .not_answered => {},
             };
@@ -4690,7 +4788,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
             if (r.deny) |version| {
                 m.lines.items[at].answer = .deny;
                 m.times.items[at].answer_version = version;
-                m.told_line(at, false);
+                m.told_line(at);
             }
         },
         .closed, .dismissed => |r| if (m.index(id, &r.fingerprint)) |at| if (m.lines.items[at].line == r.line) m.close(at),
@@ -4698,20 +4796,55 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
             .limit, .closed, .stopped => switch (m.lines.items[at].status) {
                 .held => {
                     m.lines.items[at].status = .not_answered;
-                    m.told_same(at, false);
+                    if (m.times.items[at].shown) m.tell(.{ .ask_line = m.lines.items[at] });
                 },
                 .not_answered, .answered => {},
             },
             .rule, .you, .other_copy => {},
         },
     }
-    return m;
+}
+
+fn askLinesSimpleAre(t: *const Transition, gone: ?ids.ComputerId) bool {
+    const comp = gone orelse return same.eql(@FieldType(State, "ask_lines"), &t.before.ask_lines, &t.after.ask_lines);
+    const after = t.after.ask_lines.constSlice();
+    var j: usize = 0;
+    for (t.before.ask_lines.constSlice()) |*row| {
+        if (row.computer == comp) continue;
+        if (j == after.len or !same.eql(api.AskLineRow, row, &after[j])) return false;
+        j += 1;
+    }
+    return j == after.len;
+}
+
+fn askTimesSimpleAre(t: *const Transition, gone: ?ids.ComputerId) bool {
+    const comp = gone orelse return same.eql(@FieldType(State, "ask_times"), &t.before.ask_times, &t.after.ask_times);
+    const after = t.after.ask_times.constSlice();
+    var j: usize = 0;
+    for (t.before.ask_lines.constSlice(), t.before.ask_times.constSlice()) |*line, *row| {
+        if (line.computer == comp) continue;
+        if (j == after.len or !same.eql(core.AskTime, row, &after[j])) return false;
+        j += 1;
+    }
+    return j == after.len;
 }
 
 /// What is wrong with the transition against `c`, or null when the state after is the state
 /// before with exactly what `c` names, and the events say exactly that. A field added to the
 /// state does not compile until it is read here.
 fn changedAs(t: *const Transition, c: *const Change) ?[]const u8 {
+    const has_ask_effect = (if (c.run_ended) |e| e.ports else false) or c.ask != .none;
+    if (!has_ask_effect) return changedAsWith(t, c, null);
+    return changedAsWithAsk(t, c);
+}
+
+noinline fn changedAsWithAsk(t: *const Transition, c: *const Change) ?[]const u8 {
+    var ask: AskModel = undefined;
+    initAskModel(&ask, t, c);
+    return changedAsWith(t, c, &ask);
+}
+
+fn changedAsWith(t: *const Transition, c: *const Change, ask: ?*const AskModel) ?[]const u8 {
     inline for (comptime std.enums.values(std.meta.FieldEnum(Before))) |field| {
         const ok = switch (field) {
             // The laws of sessions and of inputs say what a call does to these.
@@ -4719,7 +4852,7 @@ fn changedAs(t: *const Transition, c: *const Change) ?[]const u8 {
             .history => t.after.history == t.before.history,
             .awake_ns => t.after.awake_ns == t.before.awake_ns,
             .next => nextIs(t, c),
-            .computers => computersAre(t, c),
+            .computers => computersAre(t, c, ask),
             .secrets => secretsAre(t, c),
             .attachments => attachmentsAre(t, c),
             .links => linksAre(t, c),
@@ -4730,17 +4863,17 @@ fn changedAs(t: *const Transition, c: *const Change) ?[]const u8 {
             .holders => holdersAre(t, c),
             .secret_digests => digestsAre(t, c),
             .rules => rulesAre(t, c),
-            .ask_lines => same.eql(@FieldType(State, "ask_lines"), &askModel(t, c).lines, &t.after.ask_lines),
-            .ask_times => same.eql(@FieldType(State, "ask_times"), &askModel(t, c).times, &t.after.ask_times),
+            .ask_lines => if (ask) |m| same.eql(@FieldType(State, "ask_lines"), &m.lines, &t.after.ask_lines) else askLinesSimpleAre(t, c.removed),
+            .ask_times => if (ask) |m| same.eql(@FieldType(State, "ask_times"), &m.times, &t.after.ask_times) else askTimesSimpleAre(t, c.removed),
             .ask_gather_ns => t.after.ask_gather_ns == t.before.ask_gather_ns,
-            .next_ask_line => t.after.next_ask_line == askModel(t, c).next_line,
+            .next_ask_line => t.after.next_ask_line == (if (ask) |m| m.next_line else t.before.next_ask_line),
             .extensions => extensionsAre(t, c),
             .extension_staging => stagingAre(t, c),
             .listeners => listenersAre(t, c),
             .port_grants => grantsAre(t, c),
             .realise_due => realisedAs(t, c),
             .host_port_from => t.after.host_port_from == hostPortFromAfter(t),
-            .last_event => tells(t, c),
+            .last_event => tells(t, c, ask),
         };
         if (!ok) return comptime notAs(field);
     }
@@ -4794,8 +4927,7 @@ fn nextIs(t: *const Transition, c: *const Change) bool {
     }
     if (c.went_on != null) want.effect += 1;
     if (c.relistens) |computer| {
-        var buf: [limits.effects_per_input_max]Operation = undefined;
-        const resent = resentOnListening(t.before, computer, &buf).len;
+        const resent = resentOnListeningCount(t.before, computer);
         want.operation += resent;
         want.effect += resent;
     }
@@ -4827,29 +4959,43 @@ fn listenersTold(t: *const Transition, c: *const Change) ?api.ListenerSet {
 }
 
 fn listenersAre(t: *const Transition, c: *const Change) bool {
-    var want = t.before.listeners;
-    var k: usize = 0;
-    while (k < want.len) {
-        const l = want.items[k];
+    const run_ended_gone = if (c.run_ended) |e| (e.ports and e.gone) else false;
+    if (c.removed == null and !run_ended_gone and c.listeners == null) {
+        return same.eql(@TypeOf(t.before.listeners), &t.before.listeners, &t.after.listeners);
+    }
+    const after = t.after.listeners.constSlice();
+    var j: usize = 0;
+    for (t.before.listeners.constSlice()) |*l| {
         const gone = (c.removed != null and c.removed.? == l.computer) or runGone(c, l.computer) or (c.listeners != null and c.listeners.?.computer == l.computer);
-        if (gone) want.orderedRemove(k) else k += 1;
+        if (gone) continue;
+        if (j == after.len or !same.eql(api.ListenerRow, l, &after[j])) return false;
+        j += 1;
     }
     if (c.listeners) |*set| for (set.rows.constSlice()) |r| {
-        want.append(.{ .computer = set.computer, .port = r.port, .loopback_only = r.loopback_only, .passed = r.passed }) catch return false;
+        const want: api.ListenerRow = .{ .computer = set.computer, .port = r.port, .loopback_only = r.loopback_only, .passed = r.passed };
+        if (j == after.len or !same.eql(api.ListenerRow, &want, &after[j])) return false;
+        j += 1;
     };
-    return same.eql(@TypeOf(want), &want, &t.after.listeners);
+    return j == after.len;
 }
 
 fn grantsAre(t: *const Transition, c: *const Change) bool {
-    var want = t.before.port_grants;
-    var k: usize = 0;
-    while (k < want.len) {
-        const g = want.items[k];
-        const gone = (c.removed != null and c.removed.? == g.computer) or (c.grant_removed != null and std.meta.eql(c.grant_removed.?, g));
-        if (gone) want.orderedRemove(k) else k += 1;
+    if (c.removed == null and c.grant_removed == null and c.grant_added == null) {
+        return same.eql(@TypeOf(t.before.port_grants), &t.before.port_grants, &t.after.port_grants);
     }
-    if (c.grant_added) |g| want.append(g) catch return false;
-    return same.eql(@TypeOf(want), &want, &t.after.port_grants);
+    const after = t.after.port_grants.constSlice();
+    var j: usize = 0;
+    for (t.before.port_grants.constSlice()) |*g| {
+        const gone = (c.removed != null and c.removed.? == g.computer) or (c.grant_removed != null and std.meta.eql(c.grant_removed.?, g.*));
+        if (gone) continue;
+        if (j == after.len or !std.meta.eql(g.*, after[j])) return false;
+        j += 1;
+    }
+    if (c.grant_added) |g| {
+        if (j == after.len or !std.meta.eql(g, after[j])) return false;
+        j += 1;
+    }
+    return j == after.len;
 }
 
 /// `computer`'s listeners as they are before the input, whole, with `port` passed over; null
@@ -4973,7 +5119,7 @@ fn digestsAre(t: *const Transition, c: *const Change) bool {
     return j == after.len;
 }
 
-fn computersAre(t: *const Transition, c: *const Change) bool {
+fn computersAre(t: *const Transition, c: *const Change, ask: ?*const AskModel) bool {
     const after = t.after.computers.constSlice();
     var j: usize = 0;
     // How many of the computers the change names the state before held.
@@ -4991,7 +5137,7 @@ fn computersAre(t: *const Transition, c: *const Change) bool {
         if (c.computer) |changed| {
             if (changed == was.id) {
                 named += 1;
-                if (!computerIs(t, c, was, now)) return false;
+                if (!computerIs(t, c, ask, was, now)) return false;
                 continue;
             }
         }
@@ -5006,7 +5152,7 @@ fn computersAre(t: *const Transition, c: *const Change) bool {
 
 /// Whether `now` is `was` with what `c` changes of it. A field added to a computer's row does
 /// not compile until it is read here.
-fn computerIs(t: *const Transition, c: *const Change, was: *const api.ComputerRow, now: *const api.ComputerRow) bool {
+fn computerIs(t: *const Transition, c: *const Change, ask: ?*const AskModel, was: *const api.ComputerRow, now: *const api.ComputerRow) bool {
     inline for (comptime std.enums.values(std.meta.FieldEnum(api.ComputerRow))) |field| {
         const ok = switch (field) {
             // What makes a computer itself.
@@ -5037,7 +5183,7 @@ fn computerIs(t: *const Transition, c: *const Change, was: *const api.ComputerRo
                 .ask_unlisted => |on| on,
                 .add, .remove => was.ask_unlisted,
             } else was.ask_unlisted,
-            .ask_revision => now.ask_revision == askModel(t, c).revisionOf(was),
+            .ask_revision => now.ask_revision == (if (ask) |m| m.revisionOf(was) else was.ask_revision),
             .services => servicesChangedAs(&was.services, &now.services, c.service_granted, c.service_revoked),
         };
         if (!ok) return false;
@@ -5054,16 +5200,25 @@ fn takenStaged(before: *const Before, c: *const Change) ?*const core.ExtensionSt
 /// Whether the host list `now` is `was` with each staged host of `tag` it lacks put at its end,
 /// in the order staged.
 fn takesStaged(was: anytype, now: anytype, staged: *const core.ExtensionStaging, comptime tag: std.meta.Tag(input.ExtensionItem)) bool {
-    var want = was.*;
+    const after = now.constSlice();
+    if (after.len < was.len) return false;
+    for (was.constSlice(), after[0..was.len]) |*a, *b| {
+        if (!a.eql(b)) return false;
+    }
+    var j: usize = was.len;
     for (staged.items.constSlice()) |*item| {
         if (std.meta.activeTag(item.*) != tag) continue;
         const host = &@field(item.*, @tagName(tag));
-        const present = for (want.constSlice()) |*h| {
+        const present = for (after[0..j]) |*h| {
             if (h.eql(host)) break true;
         } else false;
-        if (!present) want.append(host.*) catch return false;
+        if (!present) {
+            if (j == after.len) return false;
+            if (!host.eql(&after[j])) return false;
+            j += 1;
+        }
     }
-    return same.eql(@TypeOf(want), &want, now);
+    return j == after.len;
 }
 
 /// Whether the host list `now` is `was` with `removed` taken out and `added` put at its end.
@@ -5262,6 +5417,54 @@ fn portsAre(t: *const Transition, c: *const Change) bool {
     return j + realisedCount(t, c) == after.len and named == @as(usize, @intFromBool(c.port_closed != null)) + @intFromBool(c.port_state != null);
 }
 
+fn operationWasExpected(t: *const Transition, c: *const Change, was: *const Operation) ?Operation {
+    const needs_copy = c.relistens != null or c.carries or
+        (std.meta.activeTag(was.work) == .delete_secret and (c.removed != null or c.holders_gone != null or c.holders_restored != null));
+    if (!needs_copy) return null;
+    var want = if (c.went_on != null and c.went_on.?.id == was.id) c.went_on.? else was.*;
+    if (c.relistens) |computer| switch (want.work) {
+        .answer_ask => |*w| if (w.computer == computer) {
+            w.retry.tries = 0;
+            if (w.retry.wait_until != null) w.retry.wait_until = t.before.awake_ns;
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
+    };
+    if (c.carries) if (c.computer) |computer| if (carriedRule(t.before, computer, was) != null) switch (want.work) {
+        .change_rules => |*w| w.narrowing = true,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+    };
+    // A deletion leaves out a computer that stopped or was dropped.
+    switch (want.work) {
+        .delete_secret => |*w| for ([_]?ids.ComputerId{ c.removed, c.holders_gone }) |maybe| {
+            const gone = maybe orelse continue;
+            var k: usize = 0;
+            while (k < w.holders.len) {
+                if (w.holders.items[k] == gone) w.holders.orderedRemove(k) else k += 1;
+            }
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+    }
+    // A deletion under way wipes a secret handed to a computer that starts.
+    if (c.holders_restored) |computer| switch (want.work) {
+        .delete_secret => |*w| {
+            var buf: [limits.holders]core.Holder = undefined;
+            for (restoredHolders(t.before, computer, &buf)) |*new| {
+                if (new.secret == w.secret) w.holders.append(computer) catch {
+                    var broken = want;
+                    broken.id = ids.make(ids.OperationId, 0);
+                    return broken;
+                };
+            }
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+    };
+    return want;
+}
+
 fn operationsAre(t: *const Transition, c: *const Change) bool {
     const after = t.after.operations.constSlice();
     var j: usize = 0;
@@ -5274,69 +5477,74 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
             }
         }
         if (retired(t, c, was)) continue;
-        var want = was.*;
-        if (c.went_on) |next| {
-            if (next.id == was.id) want = next;
+        if (operationWasExpected(t, c, was)) |want| {
+            if (ids.raw(want.id) == 0 and ids.raw(was.id) != 0) return false;
+            if (j == after.len or !same.eql(Operation, &want, &after[j])) return false;
+        } else {
+            const want: *const Operation = if (c.went_on) |*next| (if (next.id == was.id) next else was) else was;
+            if (j == after.len or !same.eql(Operation, want, &after[j])) return false;
         }
-        if (c.relistens) |computer| switch (want.work) {
-            .answer_ask => |*w| if (w.computer == computer) {
-                w.retry.tries = 0;
-                if (w.retry.wait_until != null) w.retry.wait_until = t.before.awake_ns;
-            },
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => {},
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => {},
-        };
-        if (c.carries) if (c.computer) |computer| if (carriedRule(t.before, computer, was) != null) switch (want.work) {
-            .change_rules => |*w| w.narrowing = true,
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => {},
-            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .import_files, .grant_service, .revoke_service => {},
-        };
-        // A deletion leaves out a computer that stopped or was dropped.
-        switch (want.work) {
-            .delete_secret => |*w| for ([_]?ids.ComputerId{ c.removed, c.holders_gone }) |maybe| {
-                const gone = maybe orelse continue;
-                var k: usize = 0;
-                while (k < w.holders.len) {
-                    if (w.holders.items[k] == gone) w.holders.orderedRemove(k) else k += 1;
-                }
-            },
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
-        }
-        // A deletion under way wipes a secret handed to a computer that starts.
-        if (c.holders_restored) |computer| switch (want.work) {
-            .delete_secret => |*w| {
-                var buf: [limits.holders]core.Holder = undefined;
-                for (restoredHolders(t.before, computer, &buf)) |*new| {
-                    if (new.secret == w.secret) w.holders.append(computer) catch return false;
-                }
-            },
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension, .import_files, .grant_service, .revoke_service => {},
+        j += 1;
+    }
+    if (c.ended != null and !ended) return false;
+    if (c.started) |work| {
+        const want: Operation = .{
+            .id = ids.make(ids.OperationId, t.before.next.operation),
+            .effect = ids.make(ids.EffectId, t.before.next.effect),
+            .work = work,
         };
         if (j == after.len or !same.eql(Operation, &want, &after[j])) return false;
         j += 1;
     }
-    if (c.ended != null and !ended) return false;
-    if (startedBy(t.before, c)) |*new| {
-        if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
-        j += 1;
-    }
-    if (alsoStartedBy(t.before, c)) |*new| {
-        if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
+    if (c.also_started) |work| {
+        const want: Operation = .{
+            .id = ids.make(ids.OperationId, t.before.next.operation + 1),
+            .effect = ids.make(ids.EffectId, t.before.next.effect + 1),
+            .work = work,
+        };
+        if (j == after.len or !same.eql(Operation, &want, &after[j])) return false;
         j += 1;
     }
     if (c.relistens) |computer| {
-        var buf: [limits.effects_per_input_max]Operation = undefined;
-        for (resentOnListening(t.before, computer, &buf)) |*new| {
-            if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
+        var n: usize = 0;
+        for (t.before.ask_lines.constSlice(), t.before.ask_times.constSlice()) |*line, *time| {
+            if (line.computer != computer) continue;
+            switch (line.status) {
+                .answered => {},
+                .held, .not_answered => continue,
+            }
+            const action = line.answer orelse continue;
+            if (n == limits.effects_per_input_max or t.before.operations.len + n >= limits.operations) break;
+            if (answerUnderWayBefore(t.before, computer, line.line)) continue;
+            const want: Operation = .{
+                .id = ids.make(ids.OperationId, t.before.next.operation + n),
+                .effect = ids.make(ids.EffectId, t.before.next.effect + n),
+                .work = .{ .answer_ask = .{
+                    .computer = computer,
+                    .fingerprint = line.fingerprint,
+                    .line = line.line,
+                    .action = action,
+                    .version = time.answer_version,
+                } },
+            };
+            if (j == after.len or !same.eql(Operation, &want, &after[j])) return false;
             j += 1;
+            n += 1;
         }
     }
-    var closes: [limits.ports_per_computer]Operation = undefined;
-    for (closingOps(t, c, &closes)) |*new| {
-        if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
-        j += 1;
+    if (c.closings.len > 0) {
+        const first = startedBefore(t, c);
+        for (c.closings.constSlice(), 0..) |port, i| {
+            const row = rowOf(&t.before.ports, port).?;
+            const owner = rowOf(&t.before.computers, row.computer).?;
+            const want: Operation = .{
+                .id = ids.make(ids.OperationId, t.before.next.operation + first + i),
+                .effect = ids.make(ids.EffectId, t.before.next.effect + first + i),
+                .work = .{ .close_port = .{ .port = port, .computer = row.computer, .port_finished = false, .helper_gen = owner.helper_gen, .must = true } },
+            };
+            if (j == after.len or !same.eql(Operation, &want, &after[j])) return false;
+            j += 1;
+        }
     }
     return j + realisedCount(t, c) == after.len;
 }
@@ -5345,26 +5553,8 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
 /// the answers it sends again.
 fn startedBefore(t: *const Transition, c: *const Change) usize {
     var n: usize = @as(usize, @intFromBool(c.started != null)) + @intFromBool(c.also_started != null);
-    if (c.relistens) |computer| {
-        var buf: [limits.effects_per_input_max]Operation = undefined;
-        n += resentOnListening(t.before, computer, &buf).len;
-    }
+    if (c.relistens) |computer| n += resentOnListeningCount(t.before, computer);
     return n;
-}
-
-/// The closes `c.closings` starts, each a close that must hold, asked of its computer's helper.
-fn closingOps(t: *const Transition, c: *const Change, out: *[limits.ports_per_computer]Operation) []const Operation {
-    const first = startedBefore(t, c);
-    for (c.closings.constSlice(), 0..) |port, i| {
-        const row = rowOf(&t.before.ports, port).?;
-        const owner = rowOf(&t.before.computers, row.computer).?;
-        out[i] = .{
-            .id = ids.make(ids.OperationId, t.before.next.operation + first + i),
-            .effect = ids.make(ids.EffectId, t.before.next.effect + first + i),
-            .work = .{ .close_port = .{ .port = port, .computer = row.computer, .port_finished = false, .helper_gen = owner.helper_gen, .must = true } },
-        };
-    }
-    return out[0..c.closings.len];
 }
 
 /// How many ports pre-grants opened at the end of the input: the rows at the end of the table
@@ -5448,9 +5638,79 @@ const Told = struct {
     }
 };
 
+fn workKind(work: *const core.Work) api.OperationKind {
+    return switch (work.*) {
+        .setup => .setup,
+        .fork => .fork,
+        .control => |w| switch (w.control) {
+            .start => .start,
+            .stop => .stop,
+            .pause => .pause,
+            .@"resume" => .@"resume",
+            .drop => .drop,
+        },
+        .restore => .restore_checkpoint,
+        .set_mode => .set_mode,
+        .allow_host => .allow_host,
+        .revoke_host => .revoke_host,
+        .read_host => .read_host,
+        .unread_host => .unread_host,
+        .change_rules => .change_rules,
+        .answer_ask => .answer_ask,
+        .grant_service => .grant_service,
+        .revoke_service => .revoke_service,
+        .apply_extension => |*w| switch (w.change.action) {
+            .install => .install_extension,
+            .disable => .disable_extension,
+            .enable => .enable_extension,
+        },
+        .attach_secret => .attach_secret,
+        .detach_secret => .detach_secret,
+        .delete_secret => .delete_secret,
+        .create_checkpoint => .create_checkpoint,
+        .open_link => .open_link,
+        .bind_callback, .open_port => .open_port,
+        .close_port => .close_port,
+        .import_files => .import_files,
+    };
+}
+
+fn workComputer(work: *const core.Work) ?ids.ComputerId {
+    return switch (work.*) {
+        .setup => |*w| w.computer,
+        .fork => |*w| w.fork,
+        .control => |w| w.computer,
+        .restore => |w| w.computer,
+        .set_mode => |w| w.change.computer,
+        .allow_host, .revoke_host, .read_host, .unread_host => |*w| w.change.computer,
+        .grant_service => |*w| w.change.computer,
+        .revoke_service => |*w| w.change.computer,
+        .change_rules => |*w| w.change.computer,
+        .apply_extension => |*w| w.change.computer,
+        .answer_ask => |*w| w.computer,
+        .attach_secret => |*w| w.change.computer,
+        .detach_secret => |w| w.change.computer,
+        .delete_secret => null,
+        .create_checkpoint => |*w| w.computer,
+        .open_link => |*w| w.computer,
+        .bind_callback => |*w| w.port.computer,
+        .open_port => |*w| w.port.computer,
+        .close_port => |w| w.computer,
+        .import_files => |*w| w.computer,
+    };
+}
+
+fn workHolds(work: *const core.Work) bool {
+    return switch (work.*) {
+        .setup, .fork, .control, .restore, .create_checkpoint, .import_files => true,
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => false,
+        .open_link, .bind_callback, .open_port, .close_port, .apply_extension, .grant_service, .revoke_service => false,
+    };
+}
+
 /// Whether the events of the input are those that say what `c` names, each once, in this order,
 /// and no other.
-fn tells(t: *const Transition, c: *const Change) bool {
+fn tells(t: *const Transition, c: *const Change, ask: ?*const AskModel) bool {
     var told: Told = .{ .events = eventsOf(t) };
     if (c.link) |resolved| told.next(.{ .link_resolved = resolved });
     if (c.added) |*new| told.next(.{
@@ -5486,8 +5746,22 @@ fn tells(t: *const Transition, c: *const Change) bool {
         }
     }
     if (listenersTold(t, c)) |set| told.next(.{ .listeners_changed = set });
-    const ask = askModel(t, c);
-    for (ask.run_events[0..ask.run_told]) |event| told.next(event);
+    if (c.run_ended) |ended| if (ended.ports) {
+        if (rowOf(&t.before.computers, ended.computer) != null) {
+            for (t.before.ask_lines.constSlice(), t.before.ask_times.constSlice()) |*l, *time| {
+                if (c.removed) |gone| if (l.computer == gone) continue;
+                if (l.computer != ended.computer) continue;
+                switch (l.status) {
+                    .held => if (time.shown) {
+                        var row = l.*;
+                        row.status = .not_answered;
+                        told.next(.{ .ask_line = row });
+                    },
+                    .not_answered, .answered => {},
+                }
+            }
+        }
+    };
     if (c.computer) |computer| {
         if (c.host_allowed) |host| told.next(.{ .host_allowed = .{ .computer = computer, .host = host.* } });
         if (c.host_revoked) |host| told.next(.{ .host_revoked = .{ .computer = computer, .host = host.* } });
@@ -5534,26 +5808,25 @@ fn tells(t: *const Transition, c: *const Change) bool {
     if (c.port_state) |changed| told.next(.{ .port_state = changed });
     if (c.port_closed) |closed| told.next(.{ .port_closed = closed });
     // An answer's line is told before the answer starts, after the rule it adds.
-    const second = alsoStartedBy(t.before, c);
-    if (second == null) for (ask.events[0..ask.told]) |event| told.next(event);
+    if (c.also_started == null) if (ask) |m| for (m.events[0..m.told]) |event| told.next(event);
     // An operation an ending one leads to starts once that one is told finished.
     if (c.ended != null and c.started != null) {
         if (c.imported) |line| told.next(.{ .files_imported = line });
         told.next(.{ .operation_finished = c.ended.? });
     }
-    if (startedBy(t.before, c)) |*op| told.next(.{ .operation_started = .{
-        .op = op.id,
-        .computer = op.computer(),
-        .kind = op.kind(),
-        .holds_computer = op.holds() != null,
+    if (c.started) |*work| told.next(.{ .operation_started = .{
+        .op = ids.make(ids.OperationId, t.before.next.operation),
+        .computer = workComputer(work),
+        .kind = workKind(work),
+        .holds_computer = workHolds(work),
     } });
-    if (second) |*op| {
-        for (ask.events[0..ask.told]) |event| told.next(event);
+    if (c.also_started) |*work| {
+        if (ask) |m| for (m.events[0..m.told]) |event| told.next(event);
         told.next(.{ .operation_started = .{
-            .op = op.id,
-            .computer = op.computer(),
-            .kind = op.kind(),
-            .holds_computer = op.holds() != null,
+            .op = ids.make(ids.OperationId, t.before.next.operation + 1),
+            .computer = workComputer(work),
+            .kind = workKind(work),
+            .holds_computer = workHolds(work),
         } });
     }
     if (c.started == null) {
@@ -5565,19 +5838,38 @@ fn tells(t: *const Transition, c: *const Change) bool {
     // A line of an import is told only with the end of its operation.
     if (c.ended == null and c.imported != null) told.as_told = false;
     if (c.relistens) |computer| {
-        var buf: [limits.effects_per_input_max]Operation = undefined;
-        for (resentOnListening(t.before, computer, &buf)) |*op| told.next(.{ .operation_started = .{
-            .op = op.id,
-            .computer = op.computer(),
-            .kind = op.kind(),
-            .holds_computer = op.holds() != null,
-        } });
+        var n: usize = 0;
+        for (t.before.ask_lines.constSlice()) |*line| {
+            if (line.computer != computer) continue;
+            switch (line.status) {
+                .answered => {},
+                .held, .not_answered => continue,
+            }
+            if (line.answer == null) continue;
+            if (n == limits.effects_per_input_max or t.before.operations.len + n >= limits.operations) break;
+            if (answerUnderWayBefore(t.before, computer, line.line)) continue;
+            told.next(.{ .operation_started = .{
+                .op = ids.make(ids.OperationId, t.before.next.operation + n),
+                .computer = computer,
+                .kind = .answer_ask,
+                .holds_computer = false,
+            } });
+            n += 1;
+        }
     }
     // The closes it starts: each port closing, then its close.
-    var closes: [limits.ports_per_computer]Operation = undefined;
-    for (closingOps(t, c, &closes)) |*op| {
-        told.next(.{ .port_state = .{ .port = op.work.close_port.port, .state = .closing, .computer = op.work.close_port.computer } });
-        told.next(.{ .operation_started = .{ .op = op.id, .computer = op.computer(), .kind = op.kind(), .holds_computer = false } });
+    if (c.closings.len > 0) {
+        const first = startedBefore(t, c);
+        for (c.closings.constSlice(), 0..) |port, i| {
+            const row = rowOf(&t.before.ports, port).?;
+            told.next(.{ .port_state = .{ .port = port, .state = .closing, .computer = row.computer } });
+            told.next(.{ .operation_started = .{
+                .op = ids.make(ids.OperationId, t.before.next.operation + first + i),
+                .computer = row.computer,
+                .kind = .close_port,
+                .holds_computer = false,
+            } });
+        }
     }
     // The closes it retires end after it, each its port closed first.
     for (t.before.operations.constSlice()) |*was| {
@@ -6014,7 +6306,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             const epoch = was.policy_epoch + 1;
             c.computer = a.computer;
             c.policy_epoch = epoch;
-            if (a.total == 0) c.staging = .{ .set = .{ .computer = a.computer, .id = a.id, .digest = a.digest, .total = 0, .items = .{} } };
+            if (a.total == 0) c.staging = .{ .empty = .{ .computer = a.computer, .id = a.id, .digest = a.digest } };
             c.started = .{ .apply_extension = .{ .change = .{ .computer = a.computer, .id = a.id, .digest = a.digest, .action = action }, .epoch = epoch } };
             return .{ .op = op };
         },
@@ -6164,15 +6456,15 @@ fn mayRun(state: api.ComputerState) bool {
     };
 }
 
-/// What the driver's answer to `op` has to change: its next step, or its end. Null when the
+/// What the driver's answer to `op` has to change: its next step, or its end. False when the
 /// state before holds no computer the work names.
-fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.DriverOutcome, summary: ?api.ImportSummary) ?Change {
+fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.DriverOutcome, summary: ?api.ImportSummary, c: *Change) bool {
     const result: core.effects.DriverResult = .{ .effect = op.effect, .op = op.id, .outcome = outcome, .summary = summary };
     const moved = outcomeOf(result);
     const done = moved == .done;
     if (goesOn(before, op, moved)) {
-        var c: Change = .{};
-        var next = op.*;
+        c.went_on = op.*;
+        const next = &c.went_on.?;
         next.effect = ids.make(ids.EffectId, before.next.effect);
         switch (next.work) {
             .restore => |*w| {
@@ -6184,7 +6476,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 // A computer that ran comes back from the swap under a helper of its own, of a
                 // generation never given out; it takes it once the swap ran.
                 if (w.before == .running or w.before == .paused) {
-                    var mark = markOfBefore(before, w.computer) orelse return null;
+                    var mark = markOfBefore(before, w.computer) orelse return false;
                     w.helper_gen = mark.last_helper_gen + 1;
                     mark.last_helper_gen = w.helper_gen;
                     c.mark = mark;
@@ -6220,10 +6512,10 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             .setup, .fork, .allow_host, .read_host, .attach_secret, .grant_service => {},
             .create_checkpoint, .open_link, .open_port, .import_files => {},
         }
-        c.went_on = next;
-        return c;
+        return true;
     }
-    var c: Change = .{ .ended = .{ .op = op.id, .outcome = endedAs(before, op, result), .computer = op.computer() } };
+    const ended_outcome = endedAs(before, op, result);
+    c.ended = .{ .op = op.id, .outcome = ended_outcome, .computer = op.computer() };
     // The closes of its computer waiting to be asked again whose helper the end leaves behind
     // end with it.
     c.retires = op.holds();
@@ -6248,8 +6540,8 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         // starts at once, and a copy-in whose computer was not made ends failed.
         .setup => |*w| if (w.copy_in) |copy_in| {
             if (done) {
-                const was = rowOf(&before.computers, w.computer) orelse return null;
-                var mark = c.mark orelse (markOfBefore(before, w.computer) orelse return null);
+                const was = rowOf(&before.computers, w.computer) orelse return false;
+                var mark = c.mark orelse (markOfBefore(before, w.computer) orelse return false);
                 const helper_gen = mark.last_helper_gen + 1;
                 mark.last_helper_gen = helper_gen;
                 c.mark = mark;
@@ -6261,12 +6553,12 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.started = .{ .control = .{ .control = .start, .computer = w.computer, .before = .stopped, .helper_gen = helper_gen, .policy_epoch = rowEpochOf(before, was), .save = null, .copy_in = copy_in } };
             } else {
                 c.removed = w.computer;
-                c.imported = .{ .computer = w.computer, .op = op.id, .spec = copy_in, .outcome = copyInTold(c.ended.?.outcome), .summary = null };
+                c.imported = .{ .computer = w.computer, .op = op.id, .spec = copy_in, .outcome = copyInTold(ended_outcome), .summary = null };
             }
-        } else madeOrGone(&c, w.computer, done),
-        .fork => |*w| madeOrGone(&c, w.fork, done),
+        } else madeOrGone(c, w.computer, done),
+        .fork => |*w| madeOrGone(c, w.fork, done),
         .control => |w| {
-            if (rowOf(&before.computers, w.computer) == null) return null;
+            if (rowOf(&before.computers, w.computer) == null) return false;
             // A drop whose save was not taken drops nothing.
             if (w.save) |save| if (!save.taken) {
                 c.checkpoint_failed = save.checkpoint;
@@ -6287,14 +6579,14 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                         if (done and state == .running) {
                             c.hold = .taken;
                             c.started = .{ .import_files = .{ .computer = w.computer, .spec = copy_in } };
-                        } else c.imported = .{ .computer = w.computer, .op = op.id, .spec = copy_in, .outcome = copyInTold(c.ended.?.outcome), .summary = null };
+                        } else c.imported = .{ .computer = w.computer, .op = op.id, .spec = copy_in, .outcome = copyInTold(ended_outcome), .summary = null };
                     }
                     // A start's helper read the whole policy it was launched with.
                     if (w.control == .start and done) {
-                        var mark = c.mark orelse (markOfBefore(before, w.computer) orelse return null);
+                        var mark = c.mark orelse (markOfBefore(before, w.computer) orelse return false);
                         mark.readWhole(w.policy_epoch);
                         c.mark = mark;
-                        const was = rowOf(&before.computers, w.computer) orelse return null;
+                        const was = rowOf(&before.computers, w.computer) orelse return false;
                         // As far as no change under way or failed holds it below.
                         var pending_min: ?u64 = null;
                         for (before.operations.constSlice()) |*other| {
@@ -6347,34 +6639,34 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             if (done and !passedWidening(before, op)) if (rowOf(&before.computers, w.change.computer)) |was| {
                 if (was.network_mode != w.change.mode) c.network_mode = w.change.mode;
             };
-            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            answeredPolicy(before, c, op, w.change.computer, w.epoch, done);
         },
         .allow_host => |*w| {
             if (done and !passedWidening(before, op)) c.host_allowed = &w.change.host;
-            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            answeredPolicy(before, c, op, w.change.computer, w.epoch, done);
         },
-        .revoke_host => |*w| answeredPolicy(before, &c, op, w.change.computer, w.epoch, done),
+        .revoke_host => |*w| answeredPolicy(before, c, op, w.change.computer, w.epoch, done),
         .read_host => |*w| {
             if (done and !passedWidening(before, op)) c.host_read = &w.change.host;
-            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            answeredPolicy(before, c, op, w.change.computer, w.epoch, done);
         },
-        .unread_host => |*w| answeredPolicy(before, &c, op, w.change.computer, w.epoch, done),
+        .unread_host => |*w| answeredPolicy(before, c, op, w.change.computer, w.epoch, done),
         // A grant is in the row once applied, under the number of its policy, unless a
         // narrowing passed it.
         .grant_service => |*w| {
             if (done and !passedWidening(before, op)) c.service_granted = .{ .port = w.change.port, .name = w.change.name, .grant = w.epoch };
-            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            answeredPolicy(before, c, op, w.change.computer, w.epoch, done);
         },
-        .revoke_service => |*w| answeredPolicy(before, &c, op, w.change.computer, w.epoch, done),
+        .revoke_service => |*w| answeredPolicy(before, c, op, w.change.computer, w.epoch, done),
         // A widening is taken in once applied, unless a narrowing passed it.
         .change_rules => |*w| {
             if (done and !passedWidening(before, op)) {
                 if (!w.narrowing) c.rule_edit = w.change.edit;
             }
-            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            answeredPolicy(before, c, op, w.change.computer, w.epoch, done);
             // A widening an Allow & add made that failed: its answer is withdrawn.
             if (!done and !w.narrowing) switch (w.change.edit) {
-                .add => |*r| withdrawnAdd(before, &c, w.change.computer, &r.id),
+                .add => |*r| withdrawnAdd(before, c, w.change.computer, &r.id),
                 .remove, .ask_unlisted => {},
             };
         },
@@ -6382,7 +6674,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         // either way.
         .apply_extension => |*w| {
             if (done and !w.narrowing and !passedWidening(before, op)) c.taken_in = w.change;
-            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            answeredPolicy(before, c, op, w.change.computer, w.epoch, done);
             switch (w.change.action) {
                 .install, .enable => c.staging = .cleared,
                 .disable => {},
@@ -6407,12 +6699,12 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         },
         .attach_secret => |*w| {
             if (done) c.attached = &w.change;
-            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            answeredPolicy(before, c, op, w.change.computer, w.epoch, done);
         },
         // Only a confirmed detach takes the value out of the computer.
         .detach_secret => |w| {
             if (done) c.holder_removed = .{ .secret = w.change.secret, .computer = w.change.computer };
-            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            answeredPolicy(before, c, op, w.change.computer, w.epoch, done);
         },
         .delete_secret => |*w| if (done) {
             c.secret_deleted = w.secret;
@@ -6444,7 +6736,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.holders_gone = w.computer;
                 c.run_ended = .{ .computer = w.computer, .ports = true };
             };
-            c.imported = .{ .computer = w.computer, .op = op.id, .spec = w.spec, .outcome = c.ended.?.outcome, .summary = summary };
+            c.imported = .{ .computer = w.computer, .op = op.id, .spec = w.spec, .outcome = ended_outcome, .summary = summary };
         },
         // The link left its table when it was approved.
         .open_link => {},
@@ -6460,19 +6752,19 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 if (link) |l| c.link = .{ .link = l.id, .outcome = .expired, .computer = l.computer };
                 // A bind one of whose tries gave up ends as one that gave up, its port maybe bound.
                 const as_ended: core.effects.DriverOutcome = if (endedMoved(op, moved) == .gave_up) .gave_up else outcome;
-                portUnwanted(before, &c, w.port.port, w.port.computer, w.helper_gen, w.port_finished, as_ended);
+                portUnwanted(before, c, w.port.port, w.port.computer, w.helper_gen, w.port_finished, as_ended);
             }
         },
         // Open only in the run that asked, while still wanted; an open of this run that ends
         // otherwise passes its listener over.
         .open_port => |*w| {
             const same_run = if (rowOf(&before.computers, w.port.computer)) |row| row.helper_gen == w.helper_gen and moves.listens(row.state) else false;
-            const row = rowOf(&before.ports, w.port.port) orelse return null;
+            const row = rowOf(&before.ports, w.port.port) orelse return false;
             if (done and same_run and portWanted(before, row) and !w.port_finished) {
                 c.port_state = .{ .port = w.port.port, .state = .open, .computer = w.port.computer };
             } else {
                 if (same_run and w.port.kind == .forward) c.listeners = passedOver(before, w.port.computer, w.port.guest_port);
-                portUnwanted(before, &c, w.port.port, w.port.computer, w.helper_gen, w.port_finished, outcome);
+                portUnwanted(before, c, w.port.port, w.port.computer, w.helper_gen, w.port_finished, outcome);
             }
         },
         // A port that already forwarded its one response closes all the same, and so does one
@@ -6487,7 +6779,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             }
         },
     }
-    return c;
+    return true;
 }
 
 fn madeOrGone(c: *Change, computer: ids.ComputerId, done: bool) void {
@@ -6504,7 +6796,8 @@ fn operationEndsAsItsWorkSays(t: *const Transition, its_case: *bool) ?[]const u8
     const op = answeredOperation(t) orelse return null;
     const result = resultOf(t) orelse return null;
     its_case.* = true;
-    const change = endsAs(t.before, op, result.outcome, result.summary) orelse return "an operation ended on a computer the state did not hold";
+    var change: Change = .{};
+    if (!endsAs(t.before, op, result.outcome, result.summary, &change)) return "an operation ended on a computer the state did not hold";
     return changedAs(t, &change);
 }
 
@@ -6591,11 +6884,14 @@ pub fn shows(view: *const Projection, state: *const State) bool {
         if (!same.eql(@FieldType(Projection, table), &@field(view, table), &@field(state, table))) return false;
     }
     // A line still gathered is on no ask yet.
-    var shown: @FieldType(Projection, "ask_lines") = .{};
+    var shown_idx: usize = 0;
     for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*row, *t| {
-        if (t.shown) shown.appendAssumeCapacity(row.*);
+        if (!t.shown) continue;
+        if (shown_idx >= view.ask_lines.len) return false;
+        if (!same.eql(api.AskLineRow, &view.ask_lines.items[shown_idx], row)) return false;
+        shown_idx += 1;
     }
-    if (!same.eql(@TypeOf(shown), &view.ask_lines, &shown)) return false;
+    if (shown_idx != view.ask_lines.len) return false;
     if (view.operations.len != state.operations.len) return false;
     for (view.operations.constSlice(), state.operations.constSlice()) |*row, *op| {
         const told: api.OperationRow = .{ .id = op.id, .computer = op.computer(), .kind = op.kind() };
