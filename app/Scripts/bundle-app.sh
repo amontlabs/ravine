@@ -127,24 +127,39 @@ copy_fast() {
   cp -c "$src" "$dst" 2>/dev/null || cp "$src" "$dst"
 }
 
-cd "$app"
 if [[ -n "${RAVINE_SWIFT_BIN_DIR:-}" ]]; then
+  if [[ "${RAVINE_SKIP_SWIFT_BUILD:-0}" != "1" ]]; then
+    echo "bundle-app.sh: RAVINE_SWIFT_BIN_DIR requires RAVINE_SKIP_SWIFT_BUILD=1" >&2
+    exit 1
+  fi
   if [[ ! -d "$RAVINE_SWIFT_BIN_DIR" ]]; then
     echo "bundle-app.sh: RAVINE_SWIFT_BIN_DIR is not a directory: $RAVINE_SWIFT_BIN_DIR" >&2
     exit 1
   fi
-  bin_dir="$RAVINE_SWIFT_BIN_DIR"
-else
+  bin_dir="$(cd "$RAVINE_SWIFT_BIN_DIR" && pwd)"
+fi
+
+cd "$app"
+if [[ -z "${bin_dir:-}" ]]; then
   bin_dir="$(swift build -c "$config" --show-bin-path -Xswiftc -warnings-as-errors)"
 fi
 # SwiftPM does not count the archive among the link's inputs: a program older than the archive
 # is removed, so swift build links it again with the archive as it is now.
 archive="$app/.zig-out/lib/libravine_client.a"
-if [[ -f "$bin_dir/RavineApp" && "$archive" -nt "$bin_dir/RavineApp" ]]; then
-  rm -f "$bin_dir/RavineApp"
-fi
-# Every warning is an error, as in tools/ci/check.sh: the same flags build each module once.
-if [[ "${RAVINE_SKIP_SWIFT_BUILD:-0}" != "1" || ! -x "$bin_dir/RavineApp" ]]; then
+if [[ "${RAVINE_SKIP_SWIFT_BUILD:-0}" == "1" ]]; then
+  if [[ ! -x "$bin_dir/RavineApp" ]]; then
+    echo "bundle-app.sh: missing prebuilt $bin_dir/RavineApp (RAVINE_SKIP_SWIFT_BUILD=1)" >&2
+    exit 1
+  fi
+  if [[ "$archive" -nt "$bin_dir/RavineApp" ]]; then
+    echo "bundle-app.sh: prebuilt $bin_dir/RavineApp is older than $archive" >&2
+    exit 1
+  fi
+else
+  if [[ -f "$bin_dir/RavineApp" && "$archive" -nt "$bin_dir/RavineApp" ]]; then
+    rm -f "$bin_dir/RavineApp"
+  fi
+  # Every warning is an error, as in tools/ci/check.sh: the same flags build each module once.
   swift build -c "$config" --product RavineApp -Xswiftc -warnings-as-errors
 fi
 
@@ -196,8 +211,10 @@ if [[ ! -d "$ui_bundle" ]]; then
   echo "bundle-app.sh: missing $ui_bundle" >&2
   exit 1
 fi
-cp -Rc "$ui_bundle" "$bundle/Contents/Resources/" 2>/dev/null ||
+cp -Rc "$ui_bundle" "$bundle/Contents/Resources/" 2>/dev/null || {
+  rm -rf "$bundle/Contents/Resources/$(basename "$ui_bundle")"
   cp -R "$ui_bundle" "$bundle/Contents/Resources/"
+}
 
 if [[ -f "$opt_libkrun" ]]; then
   mkdir -p "$bundle/Contents/Frameworks"

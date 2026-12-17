@@ -843,6 +843,17 @@ swift_test_shard_filters() {
       print STDERR "swift test shard: no tests discovered for $target\n";
       exit 1;
     }
+    for my $t (@tests) {
+      my $pos = 0;
+      while ((my $slash = index($t, "/", $pos)) != -1) {
+        my $pfx = substr($t, 0, $slash);
+        if ($seen{$pfx}) {
+          print STDERR "swift test shard: prefix collision: $pfx vs $t\n";
+          exit 1;
+        }
+        $pos = $slash + 1;
+      }
+    }
     $shards = scalar(@tests) if $shards > scalar(@tests);
     my @buckets = map { [] } (1 .. $shards);
     for (my $i = 0; $i < @tests; $i++) {
@@ -1000,6 +1011,14 @@ EOF
       echo "check.sh: swift_test_shard_filters accepted foreign target test ID" >&2
       status=1
     fi
+    if printf '%s\n' 'RavineE2ETests.S' 'RavineE2ETests.S!' 'RavineE2ETests.S/a()' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
+      echo "check.sh: swift_test_shard_filters accepted /-prefix collision" >&2
+      status=1
+    fi
+    if printf '%s\n' 'RavineE2ETests.S/f()' 'RavineE2ETests.S/f()/File.swift:12:6' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
+      echo "check.sh: swift_test_shard_filters accepted overload /-prefix collision" >&2
+      status=1
+    fi
     exit "$status"
   )
 }
@@ -1092,8 +1111,9 @@ swift_tests() {
           else
             e2e_shards=2
           fi
-          e2e_ids=$(cd "$app" && "$helper" --test-bundle-path "$exe" "$exe" --list-tests --testing-library swift-testing 2>/dev/null || true)
-          if [ -n "$e2e_ids" ] && e2e_spec=$(printf '%s\n' "$e2e_ids" | swift_test_shard_filters "$tgt" "$e2e_shards" 2>/dev/null); then
+          if e2e_ids=$(cd "$app" && "$helper" --test-bundle-path "$exe" "$exe" --list-tests --testing-library swift-testing 2>/dev/null) \
+            && [ -n "$e2e_ids" ] \
+            && e2e_spec=$(printf '%s\n' "$e2e_ids" | swift_test_shard_filters "$tgt" "$e2e_shards" 2>/dev/null); then
             shard_exps=()
             shard_pats=()
             while IFS=$'\t' read -r s_exp s_pat; do
@@ -1141,6 +1161,8 @@ swift_tests() {
               done
               continue
             fi
+          else
+            echo "swift test: note: $tgt sharding unavailable; running unsharded" >&2
           fi
         fi
         names+=("$tgt")
@@ -1398,7 +1420,7 @@ mac_app() {
     echo "mac-app: skipped on $(uname -s) (macOS only)"
     return 0
   fi
-  local zig=${ZIG:-zig} app=$ROOT/app target_flag bin_dir app_par_dir verdict_file bundle_log bundle_pid
+  local zig=${ZIG:-zig} app=$ROOT/app target_flag bin_dir app_par_dir verdict_file bundle_log bundle_pid tests_log tests_pid
   local tests_status bundle_status verdict_line count verdict parent_has_ramdisk=0
   if ! command -v swift >/dev/null 2>&1; then
     echo "swift is not installed; install Xcode or its command line tools" >&2
@@ -1435,6 +1457,7 @@ mac_app() {
   RAVINE_TEMP_DIRS+=("$app_par_dir")
   verdict_file="$app_par_dir/verdict"
   bundle_log="$app_par_dir/bundle.log"
+  tests_log="$app_par_dir/tests.log"
   [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set -m
   (
     trap - EXIT INT TERM
@@ -1449,15 +1472,31 @@ mac_app() {
       codesign --verify "$app/.build/Ravine.app"
   ) </dev/null >"$bundle_log" 2>&1 &
   bundle_pid=$!
-  RAVINE_BG_PIDS=("$bundle_pid")
+  (
+    trap - EXIT INT TERM
+    RAVINE_BG_PIDS=()
+    RAVINE_TEMP_DIRS=()
+    RAVINE_READY_FILE=
+    RAVINE_RAMDISK_DEV=
+    RAVINE_RAMDISK_CONTAINER=
+    RAVINE_RAMDISK_MNT=
+    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+    RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
+  ) </dev/null >"$tests_log" 2>&1 &
+  tests_pid=$!
+  RAVINE_BG_PIDS=("$bundle_pid" "$tests_pid")
   [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set +m
 
-  RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
+  wait "$tests_pid"
   tests_status=$?
-
   wait "$bundle_pid"
   bundle_status=$?
   RAVINE_BG_PIDS=()
+  if [ "$tests_status" -ne 0 ]; then
+    cat "$tests_log" >&2
+  else
+    cat "$tests_log"
+  fi
   if [ "$bundle_status" -ne 0 ]; then
     cat "$bundle_log" >&2
   else
