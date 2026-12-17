@@ -12,7 +12,7 @@ import Testing
 // one history is no pick in the next.
 
 @MainActor
-@Suite(.serialized) struct HistoryPinningTests {
+@Suite struct HistoryPinningTests {
     /// Sets up one stopped computer through the store.
     func computer(_ h: Harness, _ name: String) async throws -> UInt64 {
         h.engine.autoFinish = true

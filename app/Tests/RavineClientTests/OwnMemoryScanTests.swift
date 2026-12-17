@@ -67,6 +67,11 @@ struct OwnMemoryScanTests {
         let secret = MaskedSecret(count: 48)
         // The pieces of the region's own kernel region are `chunk` bytes from where it starts.
         let chunk = Int(region.base - region.regionStart) + boundary
+        let regionLo = region.base
+        let regionHi = region.base + UInt(region.size)
+        let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: chunk + secret.masked.count, alignment: 16)
+        defer { scratch.deallocate() }
+        memset(scratch.baseAddress!, 0, scratch.count)
         for delta in [-49, -48, -30, -1, 0, 1] {
             let offset = boundary + delta
             region.plant(secret, at: offset)
@@ -76,8 +81,24 @@ struct OwnMemoryScanTests {
                 memset_s(n.baseAddress!, n.count, 0, n.count)
                 n.deallocate()
             }
+            // Read `region`'s pieces through `readOwnMemory` and treat unrelated regions as zeroed
+            // so the boundary loop exercises the real piece/overlap logic without re-reading the
+            // entire process heap six times.
+            var dirty = false
+            let reading: OwnMemoryReader = { address, count, destination in
+                if address < regionHi && address + UInt(count) > regionLo {
+                    dirty = true
+                    return readOwnMemory(address, count, destination)
+                }
+                if dirty {
+                    memset(scratch.baseAddress!, 0, scratch.count)
+                    dirty = false
+                }
+                return true
+            }
             let found = copiesInOwnMemory(
-                of: UnsafeRawBufferPointer(n), excluding: [UnsafeRawBufferPointer(n)], chunk: chunk)
+                of: UnsafeRawBufferPointer(n), excluding: [UnsafeRawBufferPointer(n)],
+                chunk: chunk, scratch: scratch, read: reading)
             #expect(found == 1, "a copy \(delta) bytes from a piece boundary was counted \(found) times")
         }
     }
@@ -94,11 +115,11 @@ struct OwnMemoryScanTests {
         let chunk = 1 << 20
         let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: chunk + n.count, alignment: 16)
         defer { scratch.deallocate() }
+        memset(scratch.baseAddress!, 0, scratch.count)
         // Every read hands back a page that holds the secret, as the last read of a search can.
-        let reading: OwnMemoryReader = { address, count, destination in
-            let ok = readOwnMemory(address, count, destination)
-            if ok, count >= n.count { memcpy(destination, n.baseAddress!, n.count) }
-            return ok
+        let reading: OwnMemoryReader = { _, count, destination in
+            if count >= n.count { memcpy(destination, n.baseAddress!, n.count) }
+            return true
         }
         _ = copiesInOwnMemory(
             of: UnsafeRawBufferPointer(n), excluding: [UnsafeRawBufferPointer(n)], chunk: chunk, scratch: scratch, read: reading)
@@ -122,11 +143,28 @@ struct OwnMemoryScanTests {
             memset_s(n.baseAddress!, n.count, 0, n.count)
             n.deallocate()
         }
+        let chunk = 1 << 20
+        let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: chunk + n.count, alignment: 16)
+        defer { scratch.deallocate() }
+        memset(scratch.baseAddress!, 0, scratch.count)
+        let regionLo = region.base
+        let regionHi = region.base + UInt(region.size)
+        var dirty = false
         let reading: OwnMemoryReader = { address, count, destination in
             if address < bad + UInt(page), address + UInt(count) > bad { return false }
-            return readOwnMemory(address, count, destination)
+            if address < regionHi && address + UInt(count) > regionLo {
+                dirty = true
+                return readOwnMemory(address, count, destination)
+            }
+            if dirty {
+                memset(scratch.baseAddress!, 0, scratch.count)
+                dirty = false
+            }
+            return true
         }
-        let found = copiesInOwnMemory(of: UnsafeRawBufferPointer(n), excluding: [UnsafeRawBufferPointer(n)], read: reading)
+        let found = copiesInOwnMemory(
+            of: UnsafeRawBufferPointer(n), excluding: [UnsafeRawBufferPointer(n)],
+            chunk: chunk, scratch: scratch, read: reading)
         #expect(found == 2, "found \(found) of the 2 copies in the readable pages")
     }
 

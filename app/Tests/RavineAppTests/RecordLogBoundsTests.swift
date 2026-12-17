@@ -15,13 +15,38 @@ import Testing
     static func line(_ seq: UInt64, bytes: Int = 0, text: String = "x") -> RecordLine {
         let head = "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(zeros64)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\""
         let pad = max(bytes - head.utf8.count - text.utf8.count - 2, 0)
-        let payload = pad > 0 ? text + String(repeating: "a", count: pad) : text
+        let payload: String
+        let raw: String
+        if pad > 0 {
+            let textBytes = Array(text.utf8)
+            payload = String(unsafeUninitializedCapacity: textBytes.count + pad) { buf in
+                for (i, b) in textBytes.enumerated() { buf[i] = b }
+                memset(buf.baseAddress! + textBytes.count, Int32(UInt8(ascii: "a")), pad)
+                return textBytes.count + pad
+            }
+            let headBytes = Array(head.utf8)
+            let total = headBytes.count + textBytes.count + pad + 2
+            raw = String(unsafeUninitializedCapacity: total) { buf in
+                let base = buf.baseAddress!
+                headBytes.withUnsafeBufferPointer { src in _ = memcpy(base, src.baseAddress!, headBytes.count) }
+                if !textBytes.isEmpty {
+                    textBytes.withUnsafeBufferPointer { src in _ = memcpy(base + headBytes.count, src.baseAddress!, textBytes.count) }
+                }
+                memset(base + headBytes.count + textBytes.count, Int32(UInt8(ascii: "a")), pad)
+                base[headBytes.count + textBytes.count + pad] = UInt8(ascii: "\"")
+                base[headBytes.count + textBytes.count + pad + 1] = UInt8(ascii: "}")
+                return total
+            }
+        } else {
+            payload = text
+            raw = head + text + "\"}"
+        }
         return RecordLine(
             v: 1, seq: seq, prev: zeros64, time: template.time, timeString: template.timeString,
             timeNs: template.timeNs, computer: template.computer, source: template.source,
             is: template.is, kind: template.kind,
             fields: ["text": .string(payload)],
-            raw: head + payload + "\"}")
+            raw: raw)
     }
 
     static func unreadable(_ seq: UInt64?, after: UInt64? = nil, ordinal: Int = 0, text: String = "{\"v\":9}") -> UnreadableRecordLine {

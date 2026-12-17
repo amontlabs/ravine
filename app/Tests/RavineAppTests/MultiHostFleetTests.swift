@@ -1217,7 +1217,11 @@ final class FleetHarness {
         #expect(!fleet.canAct(on: devbox))
         #expect(ctrl.lock.withLock { ctrl.installCount } == installsBeforeBreak, "never downgrades server")
         #expect(fleet.sshCommandFor(host: devbox, bareAlias: "api").contains("api.devbox"))
-        // Wait briefly across reconnect ticks to verify one-shot probe does not spam.
+        // Wait for the one-shot probe to run, then wait briefly across reconnect ticks to verify it does not spam.
+        let deadlineProbe1 = ContinuousClock.now + .seconds(5)
+        while ctrl.lock.withLock({ ctrl.checkCount }) < checksBeforeBreak + 1, ContinuousClock.now < deadlineProbe1 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         try await Task.sleep(for: .milliseconds(60))
         #expect(ctrl.lock.withLock { ctrl.checkCount } == checksBeforeBreak + 1)
 

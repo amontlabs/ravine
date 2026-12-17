@@ -11,7 +11,7 @@ import Testing
 // (`research/2026-12-02-mac-app-hardening-v2/README.md`).
 
 @MainActor
-@Suite(.serialized) struct AuditReproducerTests {
+@Suite struct AuditReproducerTests {
     /// Sets up one stopped computer through the store.
     func computer(_ h: Harness, _ name: String = "dev-box") async throws -> UInt64 {
         h.engine.autoFinish = true

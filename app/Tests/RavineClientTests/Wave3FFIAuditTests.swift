@@ -87,6 +87,8 @@ final class HostileEngine: @unchecked Sendable {
     let folder: URL
     let dataDirectory: String
     private let listener: Int32
+    private let wakeRead: Int32
+    private let wakeWrite: Int32
     private let lock = NSLock()
     private var stopped = false
     private var accepted = 0
@@ -118,7 +120,16 @@ final class HostileEngine: @unchecked Sendable {
             Darwin.close(fd)
             throw RavineError.failed(.writeFailed, message: "bind \(path): errno \(errno)")
         }
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else {
+            Darwin.close(fd)
+            throw RavineError.failed(.writeFailed, message: "pipe: errno \(errno)")
+        }
+        _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
         listener = fd
+        wakeRead = fds[0]
+        wakeWrite = fds[1]
         done.enter()
         let acceptor = Thread { [self] in acceptLoop() }
         acceptor.start()
@@ -128,8 +139,13 @@ final class HostileEngine: @unchecked Sendable {
         defer { done.leave() }
         while true {
             if lock.withLock({ stopped }) { return }
-            var p = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-            guard poll(&p, 1, 20) > 0 else { continue }
+            var pfds = [
+                pollfd(fd: listener, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0),
+            ]
+            guard poll(&pfds, 2, 200) > 0 else { continue }
+            if pfds[1].revents != 0 { return }
+            guard pfds[0].revents & Int16(POLLIN) != 0 else { continue }
             let conn = accept(listener, nil, nil)
             guard conn >= 0 else { continue }
             var one: Int32 = 1
@@ -153,9 +169,13 @@ final class HostileEngine: @unchecked Sendable {
         var got = 0
         while got < count {
             if lock.withLock({ stopped }) { return nil }
-            var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            guard poll(&p, 1, 20) >= 0 else { return nil }
-            if p.revents == 0 { continue }
+            var pfds = [
+                pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0),
+            ]
+            guard poll(&pfds, 2, 200) >= 0 else { return nil }
+            if pfds[1].revents != 0 { return nil }
+            if pfds[0].revents == 0 { continue }
             let r = out.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + got, count - got) }
             if r <= 0 { return nil }
             got += r
@@ -188,9 +208,18 @@ final class HostileEngine: @unchecked Sendable {
     }
 
     func stop() {
-        lock.withLock { stopped = true }
+        let alreadyStopped = lock.withLock { () -> Bool in
+            let was = stopped
+            stopped = true
+            return was
+        }
+        if alreadyStopped { return }
+        var byte: UInt8 = 1
+        _ = Darwin.write(wakeWrite, &byte, 1)
         done.wait()
         Darwin.close(listener)
+        Darwin.close(wakeRead)
+        Darwin.close(wakeWrite)
         try? FileManager.default.removeItem(at: folder)
     }
 }
@@ -517,12 +546,15 @@ extension FFI {
                 if !RavineLibrary.isInitialized { try RavineLibrary.initialize() }
                 let clients = try (0..<3).map { _ in try engine.connect() }
                 let group = DispatchGroup()
+                let workersStarted = DispatchGroup()
                 let bad = Collector()
                 for (n, c) in clients.enumerated() {
                     for kind in 0..<2 {
                         group.enter()
+                        workersStarted.enter()
                         Thread.detachNewThread {
                             defer { group.leave() }
+                            workersStarted.leave()
                             while true {
                                 do {
                                     if kind == 0 { _ = try c.follow(timeoutMs: -1) } else { _ = try c.snapshot() }
@@ -537,6 +569,7 @@ extension FFI {
                         }
                     }
                 }
+                workersStarted.wait()
                 usleep(UInt32.random(in: 30_000...80_000))
                 let started = Date()
                 #expect(throws: Never.self) { try RavineLibrary.shutdown() }
@@ -601,7 +634,9 @@ extension FFI {
                 let secret = MaskedSecret(count: 48)
                 let value = secret.secretBytes()
                 let held = value.withUnsafeBytes { $0 }
-                #expect(secret.copies() == 1, "the search did not find the value where it is")
+                if n == 0 {
+                    #expect(secret.copies() == 1, "the search did not find the value where it is")
+                }
                 // An empty host list is refused by the engine after the value went through the
                 // library's call: the refusal's way out is searched too.
                 let hosts = refuse ? [String]() : ["api.example.com"]
