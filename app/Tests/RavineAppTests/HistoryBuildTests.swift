@@ -34,11 +34,14 @@ import Testing
             lines.reserveCapacity(perComputer)
             for i in 1...perComputer {
                 let seq = UInt64((c - 1) * perComputer + i)
-                let secs = i / 1000
+                let totalSecs = i / 1000
+                let mins = totalSecs / 60
+                let secs = totalSecs % 60
                 let ms = i % 1000
+                let minStr = mins < 10 ? "0\(mins)" : "\(mins)"
                 let secStr = secs < 10 ? "0\(secs)" : "\(secs)"
                 let msStr = ms < 10 ? "00\(ms)" : (ms < 100 ? "0\(ms)" : "\(ms)")
-                let timeString = "2026-12-01T00:00:\(secStr).\(msStr)000000Z"
+                let timeString = "2026-12-01T00:\(minStr):\(secStr).\(msStr)000000Z"
                 let timeNs = baseTimeNs + Int64(i) * 1_000_000
                 let time = Date(timeIntervalSince1970: TimeInterval(timeNs) / 1_000_000_000)
                 let state = states[i % 4]
@@ -47,7 +50,7 @@ import Testing
                     v: 1, seq: UInt64(i), prev: zeros, time: time, timeString: timeString, timeNs: timeNs,
                     computer: scope, source: .engineEvent(seq: seq, history: history), is: .fact,
                     kind: computerStateKind,
-                    fields: ["computer_id": .uint(id), "state": .string(state)],
+                    fields: ["computer_id": .int(Int64(id)), "state": .string(state)],
                     raw: raw))
             }
             records[id] = lines

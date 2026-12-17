@@ -12,16 +12,14 @@ import { loadDir } from '../read/index.js';
 export const temp = (prefix = 'plan-test-') => mkdtempSync(join(process.env.ATELIER_TMP ?? tmpdir(), prefix));
 export const cleanup = (dir) => rmSync(dir, { recursive: true, force: true });
 
-// Bypass macOS /usr/bin/git xcrun shim when the underlying git binary directory exists.
-const realGitDir = process.platform === 'darwin'
-  ? ['/Applications/Xcode.app/Contents/Developer/usr/bin', '/Library/Developer/CommandLineTools/usr/bin'].find((d) => existsSync(join(d, 'git')))
-  : undefined;
-const fastPath = realGitDir && !String(process.env.PATH ?? '').startsWith(`${realGitDir}:`)
-  ? `${realGitDir}:${process.env.PATH ?? ''}`
-  : process.env.PATH;
+// Bypass macOS /usr/bin/git xcrun shim directly without altering PATH for other tools.
+const pathDirs = String(process.env.PATH ?? '').split(':').filter(Boolean);
+const resolvedGit = pathDirs.map((d) => join(d, 'git')).find((p) => existsSync(p));
+const GIT_BIN = process.platform === 'darwin' && (!resolvedGit || resolvedGit === '/usr/bin/git')
+  ? ['/Applications/Xcode.app/Contents/Developer/usr/bin/git', '/Library/Developer/CommandLineTools/usr/bin/git'].find((p) => existsSync(p)) ?? 'git'
+  : 'git';
 
 export const FAST_GIT_ENV = Object.freeze({
-  ...(fastPath ? { PATH: fastPath } : {}),
   GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
   GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
   GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsync', GIT_CONFIG_VALUE_0: 'none', GIT_CONFIG_KEY_1: 'gc.auto', GIT_CONFIG_VALUE_1: '0',
@@ -89,7 +87,7 @@ export function git(root, ...args) {
 }
 
 export function gitWith(env, root, ...args) {
-  return execFileSync('git', ['-C', root, ...args], {
+  return execFileSync(GIT_BIN, ['-C', root, ...args], {
     env: { ...process.env, ...FAST_GIT_ENV, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   }).toString();
@@ -107,7 +105,12 @@ let cachedBaseRepo;
 export function copyBaseRepo(root = temp()) {
   if (!cachedBaseRepo) {
     const dir = writePlan(basePlan());
-    initRepo(dir);
+    try {
+      initRepo(dir);
+    } catch (err) {
+      cleanup(dir);
+      throw err;
+    }
     cachedBaseRepo = dir;
     process.once('exit', () => cleanup(dir));
   }

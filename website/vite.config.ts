@@ -197,6 +197,13 @@ function siteHtml(): Plugin {
   };
 }
 
+const jsdomTsTests = [
+  'src/home.test.ts',
+  'src/nav.test.ts',
+  'src/trilogy/sculpture/optics.test.ts',
+  'src/workshop/chunks.test.ts',
+];
+
 export default defineConfig({
   // website/, wherever Vite is started from: films/ is found beside it.
   root: fileURLToPath(new URL('.', import.meta.url)),
@@ -220,12 +227,7 @@ export default defineConfig({
           name: 'node',
           environment: 'node',
           include: ['src/**/*.test.ts'],
-          exclude: [
-            'src/home.test.ts',
-            'src/nav.test.ts',
-            'src/trilogy/sculpture/optics.test.ts',
-            'src/workshop/chunks.test.ts',
-          ],
+          exclude: jsdomTsTests,
         },
       },
       {
@@ -233,13 +235,7 @@ export default defineConfig({
         test: {
           name: 'jsdom',
           environment: 'jsdom',
-          include: [
-            'src/**/*.test.tsx',
-            'src/home.test.ts',
-            'src/nav.test.ts',
-            'src/trilogy/sculpture/optics.test.ts',
-            'src/workshop/chunks.test.ts',
-          ],
+          include: ['src/**/*.test.tsx', ...jsdomTsTests],
           setupFiles: ['src/workshop/test-setup.ts'],
         },
       },

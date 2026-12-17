@@ -140,7 +140,10 @@ extension RavineE2ETests {
                 }
 
                 for round in 0..<3 {
-                    try await Task.sleep(for: .milliseconds(60))
+                    let beforeRounds = work.rounds
+                    try await env.waitUntil("the worker to run several rounds before kill \(round)") {
+                        work.rounds >= beforeRounds + 8
+                    }
                     env.killEngine()
                     try env.folder.wipeData()
                     try env.startEngine()

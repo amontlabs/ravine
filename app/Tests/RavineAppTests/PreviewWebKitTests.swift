@@ -252,7 +252,7 @@ final class NavigationWaiter: NSObject, WKNavigationDelegate {
         try await load(view, try #require(URL(string: "http://3000.c7.localhost:\(forward.port)/")))
         let text = try await view.evaluateJavaScript("document.body.firstChild.textContent") as? String
         // Time for the preconnects the page asked for.
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(1000))
         await cleanUp(view, rules: rules, history: history)
 
         print("preview proxy saw: \(proxy.heads)")
