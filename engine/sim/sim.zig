@@ -374,15 +374,19 @@ test "options without a caller or a step are refused" {
 /// first is passed over only when the same seed without the fault holds every law: the fault
 /// broke that law too, and the next seed is tried.
 fn catches(comptime core_fault: core.Planted, fault: laws.Planted) !void {
+    return catchesWith(testing.allocator, core_fault, fault);
+}
+
+fn catchesWith(gpa: std.mem.Allocator, comptime core_fault: core.Planted, fault: laws.Planted) !void {
     const plant: ?laws.Planted = switch (laws.plantedIn(fault)) {
         .loop => fault,
         .core => null,
         .transition => return error.TestUnexpectedResult,
     };
-    var sim = try Sim(core_fault).init(testing.allocator, .{ .plant = plant });
+    var sim = try Sim(core_fault).init(gpa, .{ .plant = plant });
     defer sim.deinit();
-    var clean = try Sim(.none).init(testing.allocator, .{});
-    defer clean.deinit();
+    var clean: ?Sim(.none) = null;
+    defer if (clean) |*c| c.deinit();
     // Long enough for the ring to wrap under the client that follows rarely. With `tiny` limits
     // a forward's open told done in a settle comes rarely among every other call: an open that
     // never reached the helper is first met past seed 130.
@@ -390,7 +394,8 @@ fn catches(comptime core_fault: core.Planted, fault: laws.Planted) !void {
     for (1..241) |seed| {
         const v = try sim.run(seed, steps) orelse continue;
         if (v.law == laws.caughtBy(fault)) return;
-        if (try clean.run(seed, steps)) |without| {
+        if (clean == null) clean = try Sim(.none).init(gpa, .{});
+        if (try clean.?.run(seed, steps)) |without| {
             printViolation("the same seed without the fault", seed, without);
             return error.TestUnexpectedResult;
         }
@@ -401,16 +406,73 @@ fn catches(comptime core_fault: core.Planted, fault: laws.Planted) !void {
 }
 
 test "planted in the loop around the core: every fault is caught by its law" {
+    var loop_faults: [std.enums.values(laws.Planted).len]laws.Planted = undefined;
     var planted: usize = 0;
     for (std.enums.values(laws.Planted)) |fault| {
         switch (laws.plantedIn(fault)) {
             .loop => {},
             .transition, .core => continue,
         }
-        try catches(.none, fault);
+        loop_faults[planted] = fault;
         planted += 1;
     }
     try testing.expectEqual(@as(usize, 21), planted);
+
+    const workers_max = 16;
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    const worker_count = @min(workers_max, @min(planted, @max(@as(usize, 1), cpu_count)));
+    var next: std.atomic.Value(usize) = .init(0);
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const Worker = struct {
+        faults: []const laws.Planted,
+        next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
+        gpa: std.heap.DebugAllocator(.{}) = .init,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            while (!w.stop.load(.acquire)) {
+                const i = w.next.fetchAdd(1, .monotonic);
+                if (i >= w.faults.len) return;
+                catchesWith(w.gpa.allocator(), .none, w.faults[i]) catch |err| {
+                    w.err = err;
+                    w.stop.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+
+    const workers = try testing.allocator.alloc(Worker, worker_count);
+    defer testing.allocator.free(workers);
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    var deinited = false;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        if (!deinited) {
+            for (0..spawned) |i| _ = workers[i].gpa.deinit();
+        }
+    }
+    for (0..worker_count) |i| {
+        workers[i] = .{ .faults = loop_faults[0..planted], .next = &next, .stop = &stop };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    const joined = spawned;
+    spawned = 0;
+    deinited = true;
+
+    var leaked = false;
+    var first_err: ?anyerror = null;
+    for (0..joined) |i| {
+        if (workers[i].gpa.deinit() != .ok) leaked = true;
+        if (first_err == null and workers[i].err != null) first_err = workers[i].err;
+    }
+    if (first_err) |err| return err;
+    try testing.expect(!leaked);
 }
 
 /// The faults planted in the core itself, and the fault of the list each one is.
