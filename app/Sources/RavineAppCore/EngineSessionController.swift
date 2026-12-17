@@ -265,6 +265,8 @@ public final class EngineSessionController: Sendable {
     }
 
     private func run(_ run: UInt64, _ box: DelegateBox) async {
+        let worker = SessionThread()
+        defer { worker.finish() }
         var delay = reconnectBackoff.initial
         var reason: ResyncReason?
         // A connection that worked and is replaced at once shows as being replaced now; any
@@ -277,7 +279,7 @@ public final class EngineSessionController: Sendable {
                 await deliver(run, box) { $0.sessionConnecting(reason: why) }
             }
             let factory = clientFactory
-            let opened = await offMain { () throws(RavineError) -> any RavineClientProtocol in try factory() }
+            let opened = await worker.run { () throws(RavineError) -> any RavineClientProtocol in try factory() }
             guard case .success(let client) = opened else {
                 if case .failure(let error) = opened {
                     await deliver(run, box) { $0.sessionDisconnected(error) }
@@ -295,14 +297,14 @@ public final class EngineSessionController: Sendable {
                 return c
             }
             guard let connection else {
-                client.close()
+                _ = await worker.run { () throws(RavineError) -> Void in client.close() }
                 break
             }
             if !replacing {
                 await deliver(run, box) { $0.sessionConnecting(reason: why) }
             }
 
-            let served = await serve(connection, run, box, onLive: {
+            let served = await serve(connection, run, box, on: worker, onLive: {
                 delay = reconnectBackoff.initial
             })
 
@@ -311,7 +313,7 @@ public final class EngineSessionController: Sendable {
             // A close `shutDown` made of the same handle is still running when this one is
             // called waits for it. The store's actions rest on it: an acceptance read on this
             // handle came before its close, so the next connection's state holds it.
-            connection.client.close()
+            _ = await worker.run { () throws(RavineError) -> Void in connection.client.close() }
             // Resolve any restart reason under the same lock that retires `active`, so a
             // concurrent `restartConnection` upgrading the reason to `.historyMismatch` cannot
             // be lost between `serve` returning and the connection retiring.
@@ -358,10 +360,11 @@ public final class EngineSessionController: Sendable {
 
     /// Reads the whole state, then follows, until the connection ends.
     private func serve(
-        _ connection: EngineConnection, _ run: UInt64, _ box: DelegateBox, onLive: () -> Void
+        _ connection: EngineConnection, _ run: UInt64, _ box: DelegateBox, on worker: SessionThread,
+        onLive: () -> Void
     ) async -> Ending {
         let client = connection.client
-        let first = await offMain { () throws(RavineError) -> (RavineProjection, EngineStatus) in
+        let first = await worker.run { () throws(RavineError) -> (RavineProjection, EngineStatus) in
             (try client.snapshot(), try client.engineStatus())
         }
         guard case .success(let (snapshot, status)) = first else {
@@ -382,7 +385,7 @@ public final class EngineSessionController: Sendable {
         let timeout = followTimeoutMs
         while true {
             guard isCurrent(run) else { return .stopped }
-            let followed = await offMain { () throws(RavineError) -> FollowResult in try client.follow(timeoutMs: timeout) }
+            let followed = await worker.run { () throws(RavineError) -> FollowResult in try client.follow(timeoutMs: timeout) }
             guard isCurrent(run) else { return .stopped }
             let result: FollowResult
             switch followed {
@@ -399,7 +402,7 @@ public final class EngineSessionController: Sendable {
             case .events(_, let batch): delivered = batch
             case .resync: delivered = nil
             }
-            let read = await offMain { () throws(RavineError) -> RavineProjection in try client.snapshot() }
+            let read = await worker.run { () throws(RavineError) -> RavineProjection in try client.snapshot() }
             guard isCurrent(run) else { return .stopped }
             let state: RavineProjection
             switch read {
