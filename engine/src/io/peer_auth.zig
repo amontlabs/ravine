@@ -533,6 +533,15 @@ const PeerChild = struct {
 
 test "on Linux a peer that exec'd another program, or ended, no longer has the token it was welcomed with" {
     if (!is_linux) return error.SkipZigTest;
+    const poll_budget_ns: u64 = 2_000 * std.time.ns_per_ms;
+    const Sleep = struct {
+        fn backoff(waited_ns: *u64, step_ns: *u64) void {
+            const ts: c.timespec = .{ .sec = 0, .nsec = @intCast(step_ns.*) };
+            _ = c.nanosleep(&ts, null);
+            waited_ns.* += step_ns.*;
+            step_ns.* = @min(step_ns.* * 2, 1 * std.time.ns_per_ms);
+        }
+    };
     // Another process is another token, and names that process.
     {
         const child = try PeerChild.start(.wait);
@@ -548,9 +557,11 @@ test "on Linux a peer that exec'd another program, or ended, no longer has the t
         // Ended, though not reaped yet, and then reaped: the socket still names its id, and no
         // token is read of it.
         try testing.expectEqual(@as(c_int, 0), c.kill(child.pid, .KILL));
-        for (0..2000) |_| {
+        var waited_ns: u64 = 0;
+        var step_ns: u64 = 50 * std.time.ns_per_us;
+        while (waited_ns < poll_budget_ns) {
             if (peerToken(child.connected) == null) break;
-            sys.sleepMs(1);
+            Sleep.backoff(&waited_ns, &step_ns);
         }
         try testing.expect(!ch.accepts(&ch.nonce, peerToken(child.connected)));
         child.reap();
@@ -566,9 +577,11 @@ test "on Linux a peer that exec'd another program, or ended, no longer has the t
         try child.proceed();
         // The exec closes nothing of the socket; the token changes once the new program runs.
         var after = peerToken(child.connected);
-        for (0..2000) |_| {
+        var waited_ns: u64 = 0;
+        var step_ns: u64 = 50 * std.time.ns_per_us;
+        while (waited_ns < poll_budget_ns) {
             if (after) |t| if (!std.mem.eql(u32, &t, &before)) break;
-            sys.sleepMs(1);
+            Sleep.backoff(&waited_ns, &step_ns);
             after = peerToken(child.connected);
         }
         const now = after orelse return error.TestUnexpectedResult;

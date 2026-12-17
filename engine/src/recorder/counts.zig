@@ -1070,8 +1070,29 @@ const World = struct {
     /// Every process that ever opened a count, by count id: what `RestartNeverConfuses` checks.
     opener: [8]u64 = @splat(0),
 
-    fn fix(w: *World) void {
+    fn fix(w: *World, fields: []u8) void {
         w.counts.log = &w.log;
+        w.counts.fields_fba.buffer = fields;
+    }
+
+    fn copyActive(dst: *World, src: *const World, fields: []u8) void {
+        dst.log.len = src.log.len;
+        dst.log.durable = src.log.durable;
+        @memcpy(dst.log.entries[0..src.log.len], src.log.entries[0..src.log.len]);
+        dst.counts = src.counts;
+        dst.counts.log = &dst.log;
+        dst.counts.fields_fba.buffer = fields;
+        dst.to_rec.len = src.to_rec.len;
+        @memcpy(dst.to_rec.items[0..src.to_rec.len], src.to_rec.items[0..src.to_rec.len]);
+        dst.to_src.len = src.to_src.len;
+        @memcpy(dst.to_src.items[0..src.to_src.len], src.to_src.items[0..src.to_src.len]);
+        dst.src = src.src;
+        dst.now = src.now;
+        dst.faults = src.faults;
+        dst.crashes = src.crashes;
+        dst.breaks = src.breaks;
+        dst.ticks = src.ticks;
+        dst.opener = src.opener;
     }
 
     fn hash(w: *const World) u64 {
@@ -1160,8 +1181,8 @@ const Explorer = struct {
     /// Whether a failure is printed: not for a planted fault, which must fail.
     quiet: bool = false,
 
-    fn explore(x: *Explorer, w: *const World, depth: usize) !void {
-        const gop = try x.visited.getOrPut(testing.allocator, w.hash());
+    fn explore(x: *Explorer, gpa: std.mem.Allocator, w: *const World, depth: usize) !void {
+        const gop = try x.visited.getOrPut(gpa, w.hash());
         if (gop.found_existing) return;
         x.states += 1;
         x.depth_max = @max(x.depth_max, depth);
@@ -1176,7 +1197,7 @@ const Explorer = struct {
             if (!taken) continue;
             x.path[depth] = @intCast(i);
             next.check(w) catch |err| return x.failed(err, depth + 1, "safety");
-            try x.explore(&next, depth + 1);
+            try x.explore(gpa, &next, depth + 1);
         }
     }
 
@@ -1189,17 +1210,52 @@ const Explorer = struct {
     /// Action `i` from `w` into `next`: null past the last action, false when it is not
     /// enabled.
     fn step(x: *Explorer, w: *const World, i: usize, next: *World) !?bool {
-        next.* = w.*;
-        next.fix();
+        const ws = &w.src;
+        const w_fault_free = w.faults == 0;
+        switch (i) {
+            0 => if (w.to_rec.len == 0) return false,
+            1 => {},
+            2 => if (w.to_src.len == 0) return false,
+            3 => if (!ws.alive or !ws.connected or ws.said_hello or ws.done) return false,
+            4 => if (!ws.alive or ws.count == 0 or ws.produced >= lines_per_count or ws.ended) return false,
+            5 => if (!ws.alive or !ws.connected or !ws.said_hello or ws.waiting or ws.count == 0 or ws.sent >= ws.produced) return false,
+            6 => if (!ws.alive or !ws.connected or !ws.said_hello or ws.waiting or ws.count == 0 or ws.sent != ws.produced or ws.heartbeats >= 1 or ws.ended) return false,
+            7 => if (!ws.alive or !ws.connected or !ws.said_hello or ws.waiting or ws.count == 0 or ws.produced != lines_per_count or ws.sent != ws.produced or ws.ended) return false,
+            8 => if (w.ticks >= 1) return false,
+            9, 10 => if (!w_fault_free or w.to_rec.len == 0) return false,
+            11 => if (!w_fault_free or w.to_rec.len < 2) return false,
+            12, 13 => if (!w_fault_free or w.to_src.len == 0) return false,
+            14 => if (!w_fault_free or !ws.alive or ws.count == 0 or ws.produced >= lines_per_count or ws.ended) return false,
+            15 => if (!w_fault_free or !ws.alive) return false,
+            16 => if (ws.alive) return false,
+            17 => {
+                const o = w.counts.openOf(test_origin) orelse return false;
+                if (ws.alive and o.process == ws.process) return false;
+            },
+            18, 19, 23, 24, 25, 26 => {
+                if (w.crashes >= 1) return false;
+                const keep = switch (i) {
+                    18 => w.log.durable,
+                    19 => w.log.len,
+                    else => w.log.durable + (i - 22),
+                };
+                if (i == 19 and keep == w.log.durable) return false;
+                if (i >= 23 and keep >= w.log.len) return false;
+            },
+            20 => if (w.breaks >= 1) return false,
+            21 => if (!ws.alive or ws.connected) return false,
+            22 => {
+                const waits = ws.waiting or (ws.ended and !ws.done);
+                if (!ws.alive or !ws.connected or !waits or w.to_src.len > 0 or w.to_rec.len > 0) return false;
+            },
+            else => return null,
+        }
+        next.copyActive(w, &x.fields);
         const n = next;
         const s = &n.src;
-        const fault_free = n.faults == 0;
         switch (i) {
             // The recorder takes the first frame on its link.
-            0 => {
-                if (n.to_rec.len == 0) return false;
-                try x.deliver(n, n.to_rec.pop());
-            },
+            0 => try x.deliver(n, n.to_rec.pop()),
             // A flush, and the answers it makes.
             1 => {
                 var buf: [replies_max]Reply = undefined;
@@ -1227,45 +1283,36 @@ const Explorer = struct {
             },
             // The source takes the first answer on its link.
             2 => {
-                if (n.to_src.len == 0) return false;
                 const r = n.to_src.pop();
                 if (!s.alive) return true;
                 srcTake(s, r);
             },
             // The source says hello: a new count, or the one it holds, after a break.
             3 => {
-                if (!s.alive or !s.connected or s.said_hello or s.done) return false;
                 n.to_rec.push(.{ .tag = .hello, .process = s.process, .resume_count = s.count });
                 s.said_hello = true;
                 s.waiting = true;
             },
             // The source produces its next line, kept until acknowledged.
-            4 => {
-                if (!s.alive or s.count == 0 or s.produced >= lines_per_count or s.ended) return false;
-                s.produced += 1;
-            },
+            4 => s.produced += 1,
             // The source sends its next line.
             5 => {
-                if (!s.alive or !s.connected or !s.said_hello or s.waiting or s.count == 0 or s.sent >= s.produced) return false;
                 s.sent += 1;
                 if (s.flooded & (@as(u8, 1) << @intCast(s.sent)) != 0) return true;
                 n.to_rec.push(.{ .tag = .line, .count = s.count, .n = s.sent, .process = s.process });
             },
             // The source, with nothing new, sends its last number.
             6 => {
-                if (!s.alive or !s.connected or !s.said_hello or s.waiting or s.count == 0 or s.sent != s.produced or s.heartbeats >= 1 or s.ended) return false;
                 s.heartbeats += 1;
                 n.to_rec.push(.{ .tag = .heartbeat, .count = s.count, .n = s.produced });
             },
             // The source ends its count with its final number.
             7 => {
-                if (!s.alive or !s.connected or !s.said_hello or s.waiting or s.count == 0 or s.produced != lines_per_count or s.sent != s.produced or s.ended) return false;
                 s.ended = true;
                 n.to_rec.push(.{ .tag = .end, .count = s.count, .n = s.produced });
             },
             // Awake time passes with nothing sent: a silence.
             8 => {
-                if (n.ticks >= 1) return false;
                 n.ticks += 1;
                 n.now += 10;
                 try n.counts.tick(n.now);
@@ -1273,66 +1320,49 @@ const Explorer = struct {
             // Faults, one in all: a frame lost, repeated or swapped, either way; a flood; the
             // source's process ending.
             9 => {
-                if (!fault_free or n.to_rec.len == 0) return false;
                 n.faults += 1;
                 n.to_rec.remove(0);
             },
             10 => {
-                if (!fault_free or n.to_rec.len == 0) return false;
                 n.faults += 1;
                 n.to_rec.push(n.to_rec.items[0]);
             },
             11 => {
-                if (!fault_free or n.to_rec.len < 2) return false;
                 n.faults += 1;
                 std.mem.swap(MFrame, &n.to_rec.items[0], &n.to_rec.items[1]);
             },
             12 => {
-                if (!fault_free or n.to_src.len == 0) return false;
                 n.faults += 1;
                 n.to_src.remove(0);
             },
             13 => {
-                if (!fault_free or n.to_src.len == 0) return false;
                 n.faults += 1;
                 n.to_src.push(n.to_src.items[0]);
             },
             14 => {
-                if (!fault_free or !s.alive or s.count == 0 or s.produced >= lines_per_count or s.ended) return false;
                 n.faults += 1;
                 s.produced += 1;
                 s.flooded |= @as(u8, 1) << @intCast(s.produced);
             },
             15 => {
-                if (!fault_free or !s.alive) return false;
                 n.faults += 1;
                 s.alive = false;
                 n.to_src.len = 0;
             },
             // The source's process, dead, is started again: a new process.
-            16 => {
-                if (s.alive) return false;
-                s.* = .{ .process = s.process + 1 };
-            },
+            16 => s.* = .{ .process = s.process + 1 },
             // The recorder notices that the process of an open count ended.
-            17 => {
-                const o = n.counts.openOf(test_origin) orelse return false;
-                if (s.alive and o.process == s.process) return false;
-                try n.counts.died(test_origin);
-            },
+            17 => try n.counts.died(test_origin),
             // The recorder crashes, keeping what was durable and then none, all, or each strict
             // part of what followed: a crash between the writes of one action (a count lost and
             // the next opened, a gap and the line after it, a gap and the end) among them. It
             // starts again from its log.
             18, 19, 23, 24, 25, 26 => {
-                if (n.crashes >= 1) return false;
                 const keep = switch (i) {
                     18 => n.log.durable,
                     19 => n.log.len,
                     else => n.log.durable + (i - 22),
                 };
-                if (i == 19 and keep == n.log.durable) return false;
-                if (i >= 23 and keep >= n.log.len) return false;
                 n.crashes += 1;
                 n.log.len = keep;
                 n.log.durable = keep;
@@ -1344,24 +1374,18 @@ const Explorer = struct {
             },
             // The connection breaks.
             20 => {
-                if (n.breaks >= 1) return false;
                 n.breaks += 1;
                 breakLink(n);
             },
             // The source, after a break, connects again.
-            21 => {
-                if (!s.alive or s.connected) return false;
-                s.connected = true;
-            },
+            21 => s.connected = true,
             // The source's wait for a welcome, or for its end to be acknowledged, ends: it says
             // hello again.
             22 => {
-                const waits = s.waiting or (s.ended and !s.done);
-                if (!s.alive or !s.connected or !waits or n.to_src.len > 0 or n.to_rec.len > 0) return false;
                 s.waiting = true;
                 n.to_rec.push(.{ .tag = .hello, .process = s.process, .resume_count = s.count });
             },
-            else => return null,
+            else => unreachable,
         }
         return true;
     }
@@ -1393,43 +1417,45 @@ const Explorer = struct {
     /// since the start, with no gap at all and every line acknowledged
     /// (`LinesDurableIfNoFault`).
     fn liveness(x: *Explorer, w: *const World) !void {
-        var n = w.*;
-        n.fix();
-        n.faults = 1;
-        n.breaks = 1;
-        n.crashes = 1;
-        n.ticks = 1;
+        var worlds: [2]World = undefined;
+        var cur: usize = 0;
+        worlds[0].copyActive(w, &x.fields);
+        worlds[0].faults = 1;
+        worlds[0].breaks = 1;
+        worlds[0].crashes = 1;
+        worlds[0].ticks = 1;
         var rounds: usize = 0;
         while (rounds < 64) : (rounds += 1) {
-            var next: World = undefined;
             var moved = false;
             // A fair order: the recorder, then the source, then the recorder's notices.
             for ([_]usize{ 0, 1, 2, 21, 3, 22, 4, 5, 7, 16, 17 }) |a| {
-                if ((try x.step(&n, a, &next)) orelse false) {
-                    next.check(&n) catch |err| {
+                const n = &worlds[cur];
+                const next = &worlds[cur ^ 1];
+                if ((try x.step(n, a, next)) orelse false) {
+                    next.check(n) catch |err| {
                         std.debug.print("safety fails in the drain at action {d}\n", .{a});
                         return err;
                     };
-                    n = next;
-                    n.fix();
+                    cur ^= 1;
                     moved = true;
                 }
             }
             if (!moved) break;
         }
-        try want(rounds < 64, "the drain ends");
+        const n = &worlds[cur];
+        try x.checkWant(rounds < 64, "the drain ends");
         const s = &n.src;
         // L1: the source's count ended, every number of it in the log: a line, an exact gap, or
         // the gap of unknown size an unclean end leaves.
-        try want(s.done, "the source is done");
+        try x.checkWant(s.done, "the source is done");
         const acc = n.log.accounted(s.count, n.log.durable);
-        try want(acc.closed, "its count closed");
-        try want(acc.lost or acc.held == lines_per_count, "every number accounted");
+        try x.checkWant(acc.closed, "its count closed");
+        try x.checkWant(acc.lost or acc.held == lines_per_count, "every number accounted");
         // L3: no count of a process that ended is left open, and L2: no line of a count is
         // left after its last silence unsettled. A count left open is an empty one of the
         // running process, which a repeated hello opened: its next hello takes it up.
         if (n.counts.openOf(test_origin)) |o| {
-            try want(o.held == 0 and s.alive and o.process == s.process, "no count open but an empty one of the running process");
+            try x.checkWant(o.held == 0 and s.alive and o.process == s.process, "no count open but an empty one of the running process");
         }
         if (w.faults == 0) {
             // LinesDurableIfNoFault: only lines and marks, no gap; every line acknowledged.
@@ -1442,13 +1468,17 @@ const Explorer = struct {
             };
         }
     }
-};
 
-var want_quiet = false;
+    fn checkWant(x: *const Explorer, ok: bool, what: []const u8) !void {
+        if (ok) return;
+        if (!x.quiet) std.debug.print("not so: {s}\n", .{what});
+        return error.TestUnexpectedResult;
+    }
+};
 
 fn want(ok: bool, what: []const u8) !void {
     if (ok) return;
-    if (!want_quiet) std.debug.print("not so: {s}\n", .{what});
+    std.debug.print("not so: {s}\n", .{what});
     return error.TestUnexpectedResult;
 }
 
@@ -1504,39 +1534,233 @@ fn recoveredOfModel(e: ModelLog.MEntry) Recovered {
 }
 
 test "RavineRecordCounts, bounded and exhaustive: every path of a source and the recorder over a lossy link, with faults, crashes and a break, keeps every property at every step" {
-    const x = try testing.allocator.create(Explorer);
-    defer testing.allocator.destroy(x);
-    x.* = .{};
-    defer x.visited.deinit(testing.allocator);
-    var w: World = .{ .counts = undefined };
-    w.counts = MC.init(&w.log, &x.fields, 10);
-    w.fix();
-    try x.explore(&w, 0);
+    const shard_count = 64;
+    const Shard = struct {
+        mutex: sys.Mutex = .{},
+        map: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+        fn claim(self: *@This(), alloc: std.mem.Allocator, h: u64) !bool {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const gop = try self.map.getOrPut(alloc, h);
+            return !gop.found_existing;
+        }
+    };
+    const Seed = struct {
+        w: World,
+        depth: usize,
+    };
+
+    var shards: [shard_count]Shard = @splat(.{});
+    defer for (&shards) |*sh| sh.map.deinit(testing.allocator);
+
+    const seed_x = try testing.allocator.create(Explorer);
+    defer testing.allocator.destroy(seed_x);
+    seed_x.* = .{};
+
+    var root: World = .{ .counts = undefined };
+    root.counts = MC.init(&root.log, &seed_x.fields, 10);
+    root.fix(&seed_x.fields);
+
+    var queue: std.ArrayList(Seed) = .empty;
+    defer queue.deinit(testing.allocator);
+    _ = try shards[root.hash() & (shard_count - 1)].claim(testing.allocator, root.hash());
+    seed_x.states += 1;
+    seed_x.liveness(&root) catch |err| return seed_x.failed(err, 0, "liveness");
+    try queue.append(testing.allocator, .{ .w = root, .depth = 0 });
+
+    var q_head: usize = 0;
+    var next_w: World = undefined;
+    while (q_head < queue.items.len and queue.items.len - q_head < 256) {
+        const cur = queue.items[q_head];
+        q_head += 1;
+        var cur_w = cur.w;
+        cur_w.fix(&seed_x.fields);
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const taken = (seed_x.step(&cur_w, i, &next_w) catch |err| {
+                seed_x.path[cur.depth] = @intCast(i);
+                return seed_x.failed(err, cur.depth + 1, "step");
+            }) orelse break;
+            if (!taken) continue;
+            seed_x.path[cur.depth] = @intCast(i);
+            next_w.check(&cur_w) catch |err| return seed_x.failed(err, cur.depth + 1, "safety");
+            const h = next_w.hash();
+            if (!try shards[h & (shard_count - 1)].claim(testing.allocator, h)) continue;
+            seed_x.states += 1;
+            seed_x.depth_max = @max(seed_x.depth_max, cur.depth + 1);
+            next_w.fix(&seed_x.fields);
+            seed_x.liveness(&next_w) catch |err| return seed_x.failed(err, cur.depth + 1, "liveness");
+            try queue.append(testing.allocator, .{ .w = next_w, .depth = cur.depth + 1 });
+        }
+    }
+
+    const remaining = queue.items[q_head..];
+    var total_states = seed_x.states;
+    var depth_max = seed_x.depth_max;
+
+    if (remaining.len > 0) {
+        const workers_max = 16;
+        const cpus = std.Thread.getCpuCount() catch 4;
+        const n_workers = @min(workers_max, @min(remaining.len, @max(cpus, @as(usize, 1))));
+        var next_seed: std.atomic.Value(usize) = .init(0);
+        var abort: std.atomic.Value(bool) = .init(false);
+
+        const Worker = struct {
+            ex: Explorer = .{},
+            frames: []World = &.{},
+            shards: *[shard_count]Shard,
+            seeds: []const Seed,
+            next_seed: *std.atomic.Value(usize),
+            abort: *std.atomic.Value(bool),
+            err: ?anyerror = null,
+
+            fn dfs(self: *@This(), state: *const World, depth: usize) anyerror!void {
+                if (self.abort.load(.monotonic)) return;
+                self.ex.depth_max = @max(self.ex.depth_max, depth);
+                self.ex.liveness(state) catch |err| return self.ex.failed(err, depth, "liveness");
+                if (depth + 1 >= self.frames.len) return error.TestUnexpectedResult;
+                const next = &self.frames[depth + 1];
+                var i: usize = 0;
+                while (true) : (i += 1) {
+                    const taken = (self.ex.step(state, i, next) catch |err| {
+                        self.ex.path[depth] = @intCast(i);
+                        return self.ex.failed(err, depth + 1, "step");
+                    }) orelse break;
+                    if (!taken) continue;
+                    self.ex.path[depth] = @intCast(i);
+                    next.check(state) catch |err| return self.ex.failed(err, depth + 1, "safety");
+                    const h = next.hash();
+                    if (!try self.shards[h & (shard_count - 1)].claim(testing.allocator, h)) continue;
+                    self.ex.states += 1;
+                    try self.dfs(next, depth + 1);
+                }
+            }
+
+            fn run(self: *@This()) void {
+                while (!self.abort.load(.monotonic)) {
+                    const idx = self.next_seed.fetchAdd(1, .monotonic);
+                    if (idx >= self.seeds.len) return;
+                    const s = &self.seeds[idx];
+                    self.frames[s.depth].copyActive(&s.w, &self.ex.fields);
+                    self.dfs(&self.frames[s.depth], s.depth) catch |err| {
+                        self.abort.store(true, .release);
+                        self.err = err;
+                        return;
+                    };
+                }
+            }
+        };
+
+        const workers = try testing.allocator.alloc(Worker, n_workers);
+        defer testing.allocator.free(workers);
+        for (workers) |*w| {
+            w.* = .{
+                .frames = try testing.allocator.alloc(World, 128),
+                .shards = &shards,
+                .seeds = remaining,
+                .next_seed = &next_seed,
+                .abort = &abort,
+            };
+        }
+        defer for (workers) |*w| testing.allocator.free(w.frames);
+
+        var threads: [workers_max]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (0..spawned) |i| threads[i].join();
+        for (0..n_workers) |i| {
+            threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+            spawned += 1;
+        }
+        for (0..spawned) |i| threads[i].join();
+        spawned = 0;
+
+        for (workers) |*w| {
+            if (w.err) |err| return err;
+            total_states += w.ex.states;
+            depth_max = @max(depth_max, w.ex.depth_max);
+        }
+    }
+
     // The bounds reach far enough to matter: states and depth in the range of the TLA+ trial's.
-    try testing.expect(x.states > 10_000);
-    try testing.expect(x.depth_max > 20);
+    try testing.expect(total_states > 10_000);
+    try testing.expect(depth_max > 20);
 }
 
 test "RavineRecordCounts: the exhaustive test catches each fault planted in the recorder" {
-    want_quiet = true;
-    defer want_quiet = false;
-    for (std.enums.values(Planted)) |planted| {
-        const x = try testing.allocator.create(Explorer);
-        defer testing.allocator.destroy(x);
-        x.* = .{ .quiet = true };
-        defer x.visited.deinit(testing.allocator);
-        var w: World = .{ .counts = undefined };
-        w.counts = MC.init(&w.log, &x.fields, 10);
-        w.counts.planted = planted;
-        w.fix();
-        if (x.explore(&w, 0)) |_| {
+    const cases = std.enums.values(Planted);
+    const workers_max = 16;
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_workers = @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 1))));
+    var next_idx: std.atomic.Value(usize) = .init(0);
+
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        uncaught: ?Planted = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), all: []const Planted, next: *std.atomic.Value(usize)) void {
+            const gpa = self.dbg.allocator();
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= all.len) return;
+                const planted = all[idx];
+                const x = gpa.create(Explorer) catch |err| {
+                    self.err = err;
+                    return;
+                };
+                defer gpa.destroy(x);
+                x.* = .{ .quiet = true };
+                defer x.visited.deinit(gpa);
+                var w: World = .{ .counts = undefined };
+                w.counts = MC.init(&w.log, &x.fields, 10);
+                w.counts.planted = planted;
+                w.fix(&x.fields);
+                const run_err = if (x.explore(gpa, &w, 0)) |_| {
+                    self.uncaught = planted;
+                    return;
+                } else |err| err;
+                switch (run_err) {
+                    // A log that fills is the bounds of the test, never a fault caught.
+                    error.TestUnexpectedResult, error.TestExpectedEqual => {},
+                    else => {
+                        self.err = run_err;
+                        return;
+                    },
+                }
+            }
+        }
+    };
+
+    var workers: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    var deinited = false;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        if (!deinited) {
+            for (0..n_workers) |i| _ = workers[i].dbg.deinit();
+        }
+    }
+    for (0..n_workers) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &workers[i], cases, &next_idx });
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+
+    deinited = true;
+    var leaked = false;
+    for (0..n_workers) |i| {
+        if (workers[i].dbg.deinit() == .leak) leaked = true;
+    }
+    if (leaked) return error.MemoryLeak;
+    for (workers[0..n_workers]) |w| {
+        if (w.uncaught) |planted| {
             std.debug.print("the planted fault {t} was not caught\n", .{planted});
             return error.TestUnexpectedResult;
-        } else |err| switch (err) {
-            // A log that fills is the bounds of the test, never a fault caught.
-            error.TestUnexpectedResult, error.TestExpectedEqual => {},
-            else => return err,
         }
+        if (w.err) |err| return err;
     }
 }
 

@@ -1024,27 +1024,33 @@ test "a write that keeps making a little progress still ends at its limit" {
         const one: c_int = 1;
         _ = c.setsockopt(pair[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     }
-    // The other side takes a kilobyte every 20 ms, for two seconds.
+    // The other side takes a kilobyte every 5 ms until signaled done.
     const Reader = struct {
-        fn run(fd: Fd) void {
+        fn run(fd: Fd, done: *const std.atomic.Value(bool)) void {
             var buf: [1024]u8 = undefined;
             for (0..100) |_| {
-                var ts: c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+                if (done.load(.acquire)) return;
+                var ts: c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
                 _ = c.nanosleep(&ts, null);
-                _ = c.read(fd, &buf, buf.len);
+                if (done.load(.acquire)) return;
+                if (c.read(fd, &buf, buf.len) <= 0) return;
             }
         }
     };
-    const t = try std.Thread.spawn(.{}, Reader.run, .{pair[1]});
-    defer t.join();
+    var done: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, Reader.run, .{ pair[1], &done });
+    defer {
+        done.store(true, .release);
+        t.join();
+    }
     var s: Stream = .{ .fd = pair[0] };
     defer close(pair[0]);
     const big = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
     defer std.testing.allocator.free(big);
     @memset(big, 'x');
     const t0 = monotonicMs();
-    try std.testing.expectError(error.TimedOut, s.writeAll(big, 300));
-    try std.testing.expect(monotonicMs() - t0 < 800);
+    try std.testing.expectError(error.TimedOut, s.writeAll(big, 80));
+    try std.testing.expect(monotonicMs() - t0 < 300);
 }
 
 test "a Unix listener does not block: accept with nothing to take fails at once" {

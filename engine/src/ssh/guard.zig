@@ -718,38 +718,125 @@ test "model: whatever options are combined, the check refuses exactly when one o
     const random = prng.random();
     var td = try testdir.make();
     defer td.remove();
-    var refused_runs: usize = 0;
-    var allowed_runs: usize = 0;
-    for (0..160) |_| {
-        var args: [32][]const u8 = undefined;
-        var n: usize = 0;
-        var model_refused = false;
+    var path_buf: sys.PathBuf = undefined;
+    const cfg = try testconf.write(&td, &path_buf, 1, "Host *\n  SendEnv LANG LC_*\n");
+
+    const Case = struct {
+        args: [32][]const u8 = undefined,
+        n: usize = 0,
+        model_refused: bool = false,
+    };
+    var cases: [160]Case = undefined;
+    for (&cases) |*case| {
+        case.* = .{};
         const picks = random.uintLessThan(usize, 7);
         for (0..picks) |_| {
             const atom = atoms[random.uintLessThan(usize, atoms.len)];
             for (atom.args) |a| {
-                args[n] = a;
-                n += 1;
+                case.args[case.n] = a;
+                case.n += 1;
             }
-            if (atom.refused) model_refused = true;
+            if (atom.refused) case.model_refused = true;
         }
-        const verdict = try judgeLive(&td, "Host *\n  SendEnv LANG LC_*\n", args[0..n]);
-        switch (verdict) {
-            .allowed => {
-                allowed_runs += 1;
-                if (model_refused) {
-                    std.debug.print("allowed, but the model refuses: {any}\n", .{args[0..n]});
-                    return error.TestUnexpectedResult;
+    }
+
+    const workers_max = 16;
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    const worker_count = @min(workers_max, @max(@as(usize, 1), cpu_count));
+    var next: std.atomic.Value(usize) = .init(0);
+
+    const Worker = struct {
+        cfg: [:0]const u8,
+        cases: []const Case,
+        next: *std.atomic.Value(usize),
+        gpa: std.heap.DebugAllocator(.{}) = .{},
+        allowed_runs: usize = 0,
+        refused_runs: usize = 0,
+        failed: ?struct {
+            index: usize,
+            err: ?anyerror = null,
+            mismatch_refused: bool = false,
+            refused_reason: ?Reason = null,
+            refused_key: []const u8 = "",
+            refused_value: []const u8 = "",
+        } = null,
+
+        fn run(w: *@This()) void {
+            const alloc = w.gpa.allocator();
+            var out_buf: [32768]u8 = undefined;
+            var argv: [64][]const u8 = undefined;
+            argv[0] = "-F";
+            argv[1] = w.cfg;
+            while (true) {
+                const i = w.next.fetchAdd(1, .monotonic);
+                if (i >= w.cases.len) return;
+                const c = &w.cases[i];
+                for (c.args[0..c.n], 0..) |a, j| argv[2 + j] = a;
+                argv[2 + c.n] = "main";
+                const out = effective.run(alloc, &out_buf, "/usr/bin/ssh", argv[0 .. 3 + c.n]) catch |err| {
+                    w.failed = .{ .index = i, .err = err };
+                    return;
+                };
+                switch (judge(out, policy_one)) {
+                    .allowed => {
+                        w.allowed_runs += 1;
+                        if (c.model_refused) {
+                            w.failed = .{ .index = i, .mismatch_refused = false };
+                            return;
+                        }
+                    },
+                    .refused => |r| {
+                        w.refused_runs += 1;
+                        if (!c.model_refused) {
+                            w.failed = .{
+                                .index = i,
+                                .mismatch_refused = true,
+                                .refused_reason = r.reason,
+                                .refused_key = r.key,
+                                .refused_value = r.value,
+                            };
+                            return;
+                        }
+                    },
                 }
-            },
-            .refused => |r| {
-                refused_runs += 1;
-                if (!model_refused) {
-                    std.debug.print("refused {t} {s} {s}, but the model allows: {any}\n", .{ r.reason, r.key, r.value, args[0..n] });
-                    return error.TestUnexpectedResult;
-                }
-            },
+            }
         }
+    };
+
+    var workers: [workers_max]Worker = undefined;
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        for (0..spawned) |i| {
+            _ = workers[i].gpa.deinit();
+        }
+    }
+    for (0..worker_count) |i| {
+        workers[i] = .{ .cfg = cfg, .cases = &cases, .next = &next };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    const joined = spawned;
+    spawned = 0;
+
+    var refused_runs: usize = 0;
+    var allowed_runs: usize = 0;
+    for (0..joined) |i| {
+        try testing.expect(workers[i].gpa.deinit() == .ok);
+        if (workers[i].failed) |f| {
+            if (f.err) |err| return err;
+            const c = &cases[f.index];
+            if (f.refused_reason) |reason| {
+                std.debug.print("refused {t} {s} {s}, but the model allows: {any}\n", .{ reason, f.refused_key, f.refused_value, c.args[0..c.n] });
+            } else {
+                std.debug.print("allowed, but the model refuses: {any}\n", .{c.args[0..c.n]});
+            }
+            return error.TestUnexpectedResult;
+        }
+        allowed_runs += workers[i].allowed_runs;
+        refused_runs += workers[i].refused_runs;
     }
     // Both sides of the model were exercised.
     try testing.expect(refused_runs > 20);

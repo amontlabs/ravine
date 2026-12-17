@@ -621,7 +621,7 @@ test "a failure or a crash at any call never bricks the store, nor loses a commi
     const calls_total: usize = @intCast((try cleanRun()).calls);
     const effects = std.enums.values(Effect);
     const total_tasks: usize = seeds.len * calls_total * effects.len;
-    const workers_max: usize = 12;
+    const workers_max: usize = 16;
     const cpus = std.Thread.getCpuCount() catch 1;
     const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
     var next_task: std.atomic.Value(usize) = .init(0);
@@ -633,7 +633,9 @@ test "a failure or a crash at any call never bricks the store, nor loses a commi
         err: ?anyerror = null,
 
         fn run(self: *@This(), calls_n: usize, tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
-            const alloc = self.dbg.allocator();
+            var pool = @import("server_test.zig").PoolAllocator.init(self.dbg.allocator());
+            defer pool.deinit();
+            const alloc = pool.allocator();
             const st = alloc.create(core.State) catch |err| {
                 self.err = err;
                 fail_flag.store(true, .release);
@@ -754,7 +756,7 @@ test "a start after a failed call makes what it finds durable before it commits 
     const crashes = std.enums.values(io.sim_sys.Crash);
     const stops = [_]?u64{ 0, 1, null };
     const total_tasks: usize = @as(usize, @intCast(total)) * effs.len * crashes.len * stops.len;
-    const workers_max: usize = 12;
+    const workers_max: usize = 16;
     const cpus = std.Thread.getCpuCount() catch 1;
     const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
     var next_task: std.atomic.Value(usize) = .init(0);
@@ -765,7 +767,9 @@ test "a start after a failed call makes what it finds durable before it commits 
         err: ?anyerror = null,
 
         fn run(self: *@This(), tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
-            const alloc = self.dbg.allocator();
+            var pool = @import("server_test.zig").PoolAllocator.init(self.dbg.allocator());
+            defer pool.deinit();
+            const alloc = pool.allocator();
             const st = alloc.create(core.State) catch |err| {
                 self.err = err;
                 fail_flag.store(true, .release);

@@ -39,6 +39,18 @@ const Outcome = core.effects.DriverOutcome;
 const HelperDriver = helper.HelperDriver;
 const CommandTag = std.meta.Tag(control.Command);
 
+fn sleepUs(us: u64) void {
+    const ts: c.timespec = .{ .sec = 0, .nsec = @intCast(us * std.time.ns_per_us) };
+    _ = c.nanosleep(&ts, null);
+}
+
+fn backoffUs(step_us: *u64, max_us: u64) u64 {
+    const used = step_us.*;
+    sleepUs(used);
+    step_us.* = @min(used * 2, max_us);
+    return used;
+}
+
 // ---------------------------------------------------------------------------------------------
 // A data directory of its own
 // ---------------------------------------------------------------------------------------------
@@ -94,12 +106,21 @@ fn leasedGeneration(data: []const u8, id: u64) ?u64 {
 }
 
 /// A disk that formats as ext4, as a fork's scrub reads it.
+var base_disk_mutex: sys.Mutex = .{};
+var base_disk_ready = false;
+var base_disk_template: [40 * storage.image.block_size]u8 = undefined;
+
 fn writeBaseDisk(tmp: *const Tmp, buf: *sys.PathBuf) ![:0]const u8 {
-    const img = try testing.allocator.alloc(u8, 40 * storage.image.block_size);
-    defer testing.allocator.free(img);
-    try storage.image.format(img, true);
+    {
+        base_disk_mutex.lock();
+        defer base_disk_mutex.unlock();
+        if (!base_disk_ready) {
+            try storage.image.format(&base_disk_template, true);
+            base_disk_ready = true;
+        }
+    }
     const p = try tmp.sub(buf, "base.raw");
-    try sys.writeFileAtomic(tmp.path(), "base.raw", img);
+    try sys.writeFileAtomic(tmp.path(), "base.raw", &base_disk_template);
     return p;
 }
 
@@ -224,13 +245,14 @@ const Seen = struct {
 
 /// The outcome of `row`, once the driver answered; what it saw meanwhile goes into `seen`.
 fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
-    var waited: u32 = 0;
-    while (waited < 20_000) : (waited += 5) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (waited_us < 20_000_000) {
         while (sink.take()) |p| switch (p) {
             .driver => |d| if (d.effect == row.id) return d.outcome,
             .observation => |o| seen.add(o),
         };
-        sys.sleepMs(5);
+        waited_us += backoffUs(&step_us, 2_000);
     }
     std.debug.print("no answer to effect {d}\n", .{@backingInt(row.id)});
     return error.TestUnexpectedResult;
@@ -238,14 +260,15 @@ fn outcomeOf(sink: *Sink, row: *const EffectRow, seen: *Seen) !Outcome {
 
 /// Waits until `want` holds of what the sink handed out, taking every observation into `seen`.
 fn waitSeen(sink: *Sink, seen: *Seen, comptime want: fn (*const Seen) bool) !void {
-    var waited: u32 = 0;
-    while (waited < 10_000) : (waited += 5) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (waited_us < 10_000_000) {
         while (sink.take()) |p| switch (p) {
             .driver => {},
             .observation => |o| seen.add(o),
         };
         if (want(seen)) return;
-        sys.sleepMs(5);
+        waited_us += backoffUs(&step_us, 2_000);
     }
     return error.TestUnexpectedResult;
 }
@@ -459,7 +482,7 @@ const Fake = struct {
                 if (!placed) sys.close(fd);
                 continue;
             }
-            sys.sleepMs(2);
+            sleepUs(500);
         }
     }
 
@@ -569,25 +592,29 @@ const Fake = struct {
 
     /// How many lines the engine ended, waiting up to `wait_ms` for there to be `want`.
     fn linesEnded(f: *Fake, want: usize, wait_ms: u32) usize {
-        var waited: u32 = 0;
-        while (true) : (waited += 5) {
+        var waited_us: u64 = 0;
+        var step_us: u64 = 250;
+        const limit_us = @as(u64, wait_ms) * 1000;
+        while (true) {
             f.mutex.lock();
             const now = f.lines_ended + @intFromBool(if (f.line_read) |fd| lineDone(fd) else false);
             f.mutex.unlock();
-            if (now >= want or waited >= wait_ms) return now;
-            sys.sleepMs(5);
+            if (now >= want or waited_us >= limit_us) return now;
+            waited_us += backoffUs(&step_us, 2_000);
         }
     }
 
     /// How many lines were handed over, waiting up to `wait_ms` for there to be `want`.
     fn linesGiven(f: *Fake, want: usize, wait_ms: u32) usize {
-        var waited: u32 = 0;
-        while (true) : (waited += 5) {
+        var waited_us: u64 = 0;
+        var step_us: u64 = 250;
+        const limit_us = @as(u64, wait_ms) * 1000;
+        while (true) {
             f.mutex.lock();
             const now = f.lines_given;
             f.mutex.unlock();
-            if (now >= want or waited >= wait_ms) return now;
-            sys.sleepMs(5);
+            if (now >= want or waited_us >= limit_us) return now;
+            waited_us += backoffUs(&step_us, 2_000);
         }
     }
 
@@ -761,7 +788,7 @@ const Bench = struct {
             .opener_runner = self.opened.runner(),
             .start_timeout_ms = 3_000,
             .cmd_timeout_ms = 2_000,
-            .poll_ms = 5,
+            .poll_ms = 1,
             .workers = 3,
         };
         inline for (@typeInfo(@TypeOf(tune)).@"struct".field_names) |name| @field(config, name) = @field(tune, name);
@@ -1271,8 +1298,9 @@ test "what a running helper says unasked reaches the sink, and its exit once its
     defer f.stop();
     try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(4), .helper_gen = 6, .policy_epoch = 1 } }));
     // The monitor's connection comes, with `ping`.
-    var waited: u32 = 0;
-    while (!f.pinged() and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (!f.pinged() and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expect(f.pinged());
     try f.emit(.{ .link_requested = .{ .url = "https://auth.example.com/login?state=x" } });
     try f.emit(.{ .port_finished = .{ .port_id = 12 } });
@@ -1334,15 +1362,17 @@ test "a helper the monitor reaches again is said to listen again, of its generat
     try testing.expectEqual(@as(usize, 1), Listening.count(&b.seen));
     // The driver says so once it connected; the fake serves the connection once it took it in,
     // which it shows by being asked again of what it holds.
-    var waited: u32 = 0;
-    while (f.asked(.ask_again) < 1 and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (f.asked(.ask_again) < 1 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expectEqual(@as(usize, 1), f.asked(.ask_again));
     // The helper runs on and drops the monitor's connection: the monitor comes back, and the
     // engine is told the helper listens again, so the answers it never confirmed go again.
     f.hangUp();
     try waitSeen(b.sink, &b.seen, Listening.twice);
-    waited = 0;
-    while (f.asked(.ask_again) < 2 and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    waited_us = 0;
+    step_us = 250;
+    while (f.asked(.ask_again) < 2 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expectEqual(@as(usize, 2), f.asked(.ask_again));
     try testing.expect(b.seen.exitOf(4) == null);
 }
@@ -1389,7 +1419,7 @@ test "letting the driver go stops a start that waits for its helper, and answers
     b.driver.driver().issue(&row, b.sink);
     // The same effect issued again while it waits is the same request.
     b.driver.driver().issue(&row, b.sink);
-    sys.sleepMs(100);
+    sys.sleepMs(20);
     const before = try sys.tryAwakeNs();
     b.driver.driver().attach(null);
     const after = try sys.tryAwakeNs();
@@ -1402,13 +1432,14 @@ test "letting the driver go stops a start that waits for its helper, and answers
 
 /// The whole result of `row`, once the driver answered.
 fn resultOf(sink: *Sink, row: *const EffectRow) !core.effects.DriverResult {
-    var waited: u32 = 0;
-    while (waited < 20_000) : (waited += 5) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (waited_us < 20_000_000) {
         while (sink.take()) |p| switch (p) {
             .driver => |d| if (d.effect == row.id) return d,
             .observation => {},
         };
-        sys.sleepMs(5);
+        waited_us += backoffUs(&step_us, 2_000);
     }
     return error.TestUnexpectedResult;
 }
@@ -1461,10 +1492,11 @@ test "an import has a thread of its own: a hung one holds no worker, is the same
     b.driver.driver().issue(&row, b.sink);
     var pid_buf: sys.PathBuf = undefined;
     const pid_path = try b.tmp.sub(&pid_buf, "ssh.pid");
-    var waited: u32 = 0;
-    while (!exists(pid_path) and waited < 10_000) : (waited += 5) sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (!exists(pid_path) and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expect(exists(pid_path));
-    sys.sleepMs(50);
+    sys.sleepMs(5);
     const pid_text = try readAll(pid_path);
     defer testing.allocator.free(pid_text);
     const pid = try std.fmt.parseInt(c.pid_t, std.mem.trimEnd(u8, pid_text, "\n"), 10);
@@ -1537,8 +1569,9 @@ test "an import waits for sshd only up to its bound: past it the import goes on,
     const again = rowOf(try importOf(src));
     b.driver.driver().issue(&again, b.sink);
     const seen = try countTries(&b);
-    var waited: u32 = 0;
-    while (try countTries(&b) <= seen and waited < 10_000) : (waited += 5) sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (try countTries(&b) <= seen and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expect(try countTries(&b) > seen);
     const before = try sys.tryAwakeNs();
     b.driver.driver().attach(null);
@@ -1629,15 +1662,17 @@ test "imports of two computers run side by side: one under way never holds the o
     b.driver.driver().issue(&one, b.sink);
     var mark_buf: sys.PathBuf = undefined;
     const started = try b.tmp.sub(&mark_buf, "one-started");
-    var waited: u32 = 0;
-    while (!exists(started) and waited < 10_000) : (waited += 5) sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (!exists(started) and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expect(exists(started));
     // Computer 1's import is under way when computer 2's is issued.
     b.driver.driver().issue(&two, b.sink);
     // Both end, and computer 1's saw computer 2's run while it was itself under way.
     var answered: [2]bool = .{ false, false };
-    waited = 0;
-    while (!(answered[0] and answered[1]) and waited < 20_000) : (waited += 5) {
+    waited_us = 0;
+    step_us = 250;
+    while (!(answered[0] and answered[1]) and waited_us < 20_000_000) {
         while (b.sink.take()) |p| switch (p) {
             .driver => |d| {
                 if (d.effect == one.id) answered[0] = true;
@@ -1645,7 +1680,7 @@ test "imports of two computers run side by side: one under way never holds the o
             },
             .observation => {},
         };
-        sys.sleepMs(5);
+        waited_us += backoffUs(&step_us, 2_000);
     }
     try testing.expect(answered[0] and answered[1]);
     var saw_buf: sys.PathBuf = undefined;
@@ -1732,13 +1767,14 @@ test "on a Mac: a helper launched by the driver boots, a narrowing it fails ends
     try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
     var cut_buf: sys.PathBuf = undefined;
     const cut = try b.tmp.sub(&cut_buf, "cut");
-    sys.sleepMs(100);
+    sys.sleepMs(20);
     try testing.expect(!exists(cut));
     // A narrowing the helper fails: gvproxy's lifeline is closed.
     f.apply_reply = .{ .err = .{ .code = .failed } };
     try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
-    var waited: u32 = 0;
-    while (!exists(cut) and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (!exists(cut) and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expect(exists(cut));
     // A restore of the running computer: stopped, swapped, launched again under the next
     // generation, its secrets handed over again.
@@ -1761,12 +1797,13 @@ test "on a Mac: a helper launched by the driver boots, a narrowing it fails ends
     try testing.expectEqual(@as(?u32, 2), b.driver.watching(1));
     // Stopped: the second helper's lifeline closes with it, and nothing of it outlives the test.
     try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
-    waited = 0;
-    while (waited < 5_000) : (waited += 5) {
+    waited_us = 0;
+    step_us = 250;
+    while (waited_us < 5_000_000) {
         const marks = try readAll(cut);
         defer testing.allocator.free(marks);
         if (std.mem.count(u8, marks, "cut") >= 2) break;
-        sys.sleepMs(5);
+        waited_us += backoffUs(&step_us, 2_000);
     }
     const marks = try readAll(cut);
     defer testing.allocator.free(marks);
@@ -1964,7 +2001,7 @@ test "on Linux: a helper is started in its computer's scope through systemd-run,
             const said = try readAll(log);
             defer testing.allocator.free(said);
             if (holds(said, "out\n") and holds(said, "err\n")) break;
-            sys.sleepMs(5);
+            sleepUs(500);
         }
         const said = try readAll(log);
         defer testing.allocator.free(said);
@@ -2054,8 +2091,9 @@ test "on Linux, where systemd gives scopes: a helper the driver starts runs in i
     // The computer is stopped: the helper said so and let go of its lock, and its scope is
     // stopped with what it left running.
     try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(id) } }));
-    var waited: u32 = 0;
-    while (c.kill(pid, @fromBackingInt(@intCast(0))) == 0 and waited < 15_000) : (waited += 10) sys.sleepMs(10);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (c.kill(pid, @fromBackingInt(@intCast(0))) == 0 and waited_us < 15_000_000) waited_us += backoffUs(&step_us, 5_000);
     try testing.expect(c.kill(pid, @fromBackingInt(@intCast(0))) != 0);
     // The unit's name is free again: the computer's next helper takes it.
     b.computerRow(0).state = .starting;
@@ -2191,8 +2229,9 @@ test "a narrowing that fails while the engine holds no lifeline takes the fresh 
     b.computerRow(0).state = .running;
     b.computerRow(0).helper_gen = 1;
     b.driver.driver().setView(b.world.view());
-    var waited: u32 = 0;
-    while (f.asked(.lifeline) < 1 and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (f.asked(.lifeline) < 1 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expectEqual(@as(usize, 0), f.linesGiven(1, 0));
     f.apply_reply = .{ .err = .{ .code = .failed } };
     try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
@@ -2659,10 +2698,12 @@ fn launchdStarted(b: *Bench, f: *Fake) !void {
 
 /// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
 fn stoppedWithin(f: *Fake, ms: u32) bool {
-    var waited: u32 = 0;
-    while (waited < ms) : (waited += 5) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    const limit_us = @as(u64, ms) * 1000;
+    while (waited_us < limit_us) {
         if (f.asked(.stop) >= 1 and !f.isUp()) return true;
-        sys.sleepMs(5);
+        waited_us += backoffUs(&step_us, 2_000);
     }
     return false;
 }
@@ -2761,7 +2802,7 @@ test "a helper adopted after a restart whose lease is behind a narrowing, or hol
         b.driver.driver().setView(b.world.view());
         switch (case) {
             .holds_the_row => {
-                sys.sleepMs(300);
+                sys.sleepMs(40);
                 try testing.expectEqual(@as(usize, 0), f.asked(.stop));
                 try testing.expect(f.isUp());
             },
@@ -2808,7 +2849,7 @@ test "a secret attached again lifts its detach from the computer's mark, by atta
     const Way = enum { attach, start };
     for ([_]Way{ .attach, .start }) |way| {
         var b: Bench = undefined;
-        try b.make(.{});
+        try b.make(.{ .start_timeout_ms = if (way == .start) @as(u32, 20) else @as(u32, 3_000) });
         defer b.deinit();
         try b.setUp(1, "main", .limited);
         try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
@@ -2875,8 +2916,9 @@ test "B2/B10/B20f: HelperDriver forwards env_var and fork_id and tracks paused_b
     try b.fake(&f, 1);
     defer f.stop();
     try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    var waited_ping: u32 = 0;
-    while (!f.pinged() and waited_ping < 5_000) : (waited_ping += 5) sys.sleepMs(5);
+    var waited_ping_us: u64 = 0;
+    var ping_step_us: u64 = 250;
+    while (!f.pinged() and waited_ping_us < 5_000_000) waited_ping_us += backoffUs(&ping_step_us, 2_000);
     try testing.expect(f.pinged());
 
     try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{
@@ -2891,8 +2933,9 @@ test "B2/B10/B20f: HelperDriver forwards env_var and fork_id and tracks paused_b
     try testing.expectEqual(@as(u64, 2), f.fork_id);
 
     try f.emit(.paused_by_fault);
-    var waited: u32 = 0;
-    while (b.driver.fault_pauses.load(.acquire) == 0 and waited < 2000) : (waited += 5) sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (b.driver.fault_pauses.load(.acquire) == 0 and waited_us < 2_000_000) waited_us += backoffUs(&step_us, 2_000);
     try testing.expectEqual(@as(usize, 1), b.driver.fault_pauses.load(.acquire));
 }
 

@@ -4415,7 +4415,11 @@ fn shippedExtensionsOnly(e: *Engine, gpa: std.mem.Allocator) !void {
 }
 
 fn readyForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
-    var host = try openForReads(e, gpa, ops);
+    return readyForReadsWith(e, std.testing.allocator, gpa, ops);
+}
+
+fn readyForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
+    var host = try openForReadsWith(e, setup_gpa, gpa, ops);
     const id = struct {
         fn computer(n: u64) api.ComputerId {
             return @fromBackingInt(n);
@@ -4453,14 +4457,17 @@ fn readyForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void 
         try id.take(6, "eight"),
     };
     errdefer e.rt.close(.crash);
-    errdefer std.testing.allocator.destroy(e.reply);
+    errdefer setup_gpa.destroy(e.reply);
     for (&calls) |*call| try host.run(call.*);
 }
 
 /// An engine whose runtime is open on `ops`, with no socket and nothing in it but a session of
 /// the host's; `gpa` is what the reads allocate with.
 fn openForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !HostCalls {
-    const setup_gpa = std.testing.allocator;
+    return openForReadsWith(e, std.testing.allocator, gpa, ops);
+}
+
+fn openForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator, ops: *const sys.Sys) !HostCalls {
     e.gpa = gpa;
     e.ops = ops;
     e.now_ns = 0;
@@ -4474,12 +4481,13 @@ fn openForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !HostCa
     errdefer e.rt.close(.crash);
     var sink: TestSink = .{};
     try e.rt.call(.host, HostCalls.header(.register, 0, 0, ""), "", &sink);
-    return .{ .e = e, .session = @backingInt(sink.answered.?.registered) };
+    return .{ .e = e, .setup_gpa = setup_gpa, .session = @backingInt(sink.answered.?.registered) };
 }
 
 /// Calls of the host a test makes of an engine's runtime, without a socket.
 const HostCalls = struct {
     e: *Engine,
+    setup_gpa: std.mem.Allocator = std.testing.allocator,
     session: u64,
     number: u64 = 1,
 
@@ -4491,8 +4499,8 @@ const HostCalls = struct {
     fn run(h: *HostCalls, call: api.MutationCall) !void {
         const e = h.e;
         var sink: TestSink = .{};
-        const body = try std.testing.allocator.create([api.body_size_max]u8);
-        defer std.testing.allocator.destroy(body);
+        const body = try h.setup_gpa.create([api.body_size_max]u8);
+        defer h.setup_gpa.destroy(body);
         const request: api.Request = .{ .history = e.rt.state().history, .call = call };
         const bytes = try api.encodeToBuffer(api.Request, &request, body);
         try e.rt.call(.host, header(.request, h.session, h.number, bytes), bytes, &sink);
@@ -4519,17 +4527,17 @@ const HostCalls = struct {
     }
 };
 
-fn readsLife(gpa: std.mem.Allocator) !void {
-    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
+fn readsLife(setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator) !void {
+    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
     defer sim.deinit();
     const ops = sim.ops();
-    const e = try std.testing.allocator.create(Engine);
-    defer std.testing.allocator.destroy(e);
-    try readyForReads(e, gpa, &ops);
+    const e = try setup_gpa.create(Engine);
+    defer setup_gpa.destroy(e);
+    try readyForReadsWith(e, setup_gpa, gpa, &ops);
     defer {
         e.dropIndexes();
         e.rt.close(.crash);
-        std.testing.allocator.destroy(e.reply);
+        setup_gpa.destroy(e.reply);
     }
     try shippedExtensionsOnly(e, gpa);
     defer e.registry.deinit();
@@ -4597,7 +4605,21 @@ fn readsLife(gpa: std.mem.Allocator) !void {
 }
 
 test "the answers to every read and to an export, every allocation failed" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, readsLife, .{});
+    try @import("server_test.zig").checkAllAllocationFailuresParallel(readsLife, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                        f(c, idx);
+                    }
+                }.call, .{ step, ctx, i });
+                spawned += 1;
+            }
+        }
+    }.spawn);
 }
 
 test "a read the engine has no memory to answer closes its connection, and the engine goes on" {
@@ -5193,16 +5215,20 @@ fn writeRecord(e: *Engine, computer: u64, added: ?[]const struct { []const u8, s
 
 /// Reads of lineages whose records the test wrote, `gpa` what the reads allocate with.
 fn lineageReads(gpa: std.mem.Allocator) !void {
-    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
+    return lineageReadsWith(std.testing.allocator, gpa);
+}
+
+fn lineageReadsWith(setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator) !void {
+    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
     defer sim.deinit();
     const ops = sim.ops();
-    const e = try std.testing.allocator.create(Engine);
-    defer std.testing.allocator.destroy(e);
-    try readyForReads(e, gpa, &ops);
+    const e = try setup_gpa.create(Engine);
+    defer setup_gpa.destroy(e);
+    try readyForReadsWith(e, setup_gpa, gpa, &ops);
     defer {
         e.dropIndexes();
         e.rt.close(.crash);
-        std.testing.allocator.destroy(e.reply);
+        setup_gpa.destroy(e.reply);
     }
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -5275,7 +5301,21 @@ test "a lineage whose records do not agree is damage, and one written before par
 }
 
 test "lineages read across records the test wrote, every allocation failed" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, lineageReads, .{});
+    try @import("server_test.zig").checkAllAllocationFailuresParallel(lineageReadsWith, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                        f(c, idx);
+                    }
+                }.call, .{ step, ctx, i });
+                spawned += 1;
+            }
+        }
+    }.spawn);
 }
 
 /// Fails unless `dir` holds exactly `want`, by name in order.

@@ -1,0 +1,228 @@
+const std = @import("std");
+
+/// Thread-local size-class block cache over a `DebugAllocator` so parallel OOM/SimSys test workers
+/// reuse arena/state buffers across iterations without `mmap`/`munmap` contention while tracking
+/// exact live allocation counts per run.
+pub const PoolAllocator = struct {
+    backing: std.mem.Allocator,
+    buckets: [num_buckets][cap_per_bucket]?[*]u8 = @splat(@splat(null)),
+    counts: [num_buckets]u8 = @splat(0),
+    live_allocs: usize = 0,
+
+    const min_shift = 6; // 64 bytes
+    const max_shift = 20; // 1 MiB
+    const num_buckets = max_shift - min_shift + 1;
+    const cap_per_bucket = 16;
+
+    pub fn init(backing: std.mem.Allocator) PoolAllocator {
+        return .{ .backing = backing };
+    }
+
+    pub fn deinit(self: *PoolAllocator) void {
+        for (0..num_buckets) |b| {
+            const sz: usize = @as(usize, 1) << @intCast(b + min_shift);
+            const n = self.counts[b];
+            for (0..n) |i| {
+                if (self.buckets[b][i]) |ptr| self.backing.rawFree(ptr[0..sz], .@"16", 0);
+            }
+            self.counts[b] = 0;
+        }
+    }
+
+    pub fn allocator(self: *PoolAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn bucketFor(len: usize, alignment: std.mem.Alignment) ?usize {
+        if (len == 0 or len > (@as(usize, 1) << max_shift) or alignment.toByteUnits() > 16) return null;
+        const min_sz: usize = @as(usize, 1) << min_shift;
+        if (len <= min_sz) return 0;
+        const ceil_pow2 = std.math.ceilPowerOfTwo(usize, len) catch return null;
+        return @intCast(@ctz(ceil_pow2) - min_shift);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
+        if (bucketFor(len, alignment)) |b| {
+            if (self.counts[b] > 0) {
+                self.counts[b] -= 1;
+                const slot = self.buckets[b][self.counts[b]];
+                self.buckets[b][self.counts[b]] = null;
+                if (slot) |ptr| {
+                    self.live_allocs += 1;
+                    return ptr;
+                }
+            }
+            const sz: usize = @as(usize, 1) << @intCast(b + min_shift);
+            const ptr = self.backing.rawAlloc(sz, .@"16", ra) orelse return null;
+            self.live_allocs += 1;
+            return ptr;
+        }
+        const ptr = self.backing.rawAlloc(len, alignment, ra) orelse return null;
+        if (len > 0) self.live_allocs += 1;
+        return ptr;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
+        if (bucketFor(memory.len, alignment) != null or bucketFor(new_len, alignment) != null) return false;
+        return self.backing.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
+        if (bucketFor(memory.len, alignment) != null or bucketFor(new_len, alignment) != null) return null;
+        return self.backing.rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *PoolAllocator = @ptrCast(@alignCast(ctx));
+        if (memory.len > 0) self.live_allocs -= 1;
+        if (bucketFor(memory.len, alignment)) |b| {
+            if (self.counts[b] < cap_per_bucket) {
+                self.buckets[b][self.counts[b]] = memory.ptr;
+                self.counts[b] += 1;
+                return;
+            }
+            const sz: usize = @as(usize, 1) << @intCast(b + min_shift);
+            self.backing.rawFree(memory.ptr[0..sz], .@"16", ra);
+            return;
+        }
+        self.backing.rawFree(memory, alignment, ra);
+    }
+};
+
+pub const WorkerStep = *const fn (*anyopaque, usize) void;
+pub const ParallelSpawn = *const fn (n: usize, ctx: *anyopaque, step: WorkerStep) anyerror!void;
+
+/// Parallel equivalent of `std.testing.checkAllAllocationFailures` for pure `SimSys`-based
+/// functions that accept `(setup_gpa, fail_gpa)`.
+pub fn checkAllAllocationFailuresParallel(
+    comptime test_fn: fn (setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator) anyerror!void,
+    cpus: usize,
+    spawn_workers: ParallelSpawn,
+) !void {
+    const needed_alloc_count = blk: {
+        var setup_pool = PoolAllocator.init(std.testing.allocator);
+        defer setup_pool.deinit();
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .resize_fail_index = 0,
+        });
+        try test_fn(setup_pool.allocator(), failing.allocator());
+        try std.testing.expectEqual(@as(usize, 0), setup_pool.live_allocs);
+        break :blk failing.alloc_index;
+    };
+    if (needed_alloc_count == 0) return;
+
+    const workers_max = 16;
+    const n_workers = @min(workers_max, @min(needed_alloc_count, @max(cpus, @as(usize, 1))));
+    var next_idx: std.atomic.Value(usize) = .init(0);
+    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+
+    const Worker = struct {
+        setup_dbg: std.heap.DebugAllocator(.{}) = .init,
+        fail_dbg: std.heap.DebugAllocator(.{}) = .init,
+        fail_idx: usize = std.math.maxInt(usize),
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), total: usize, next: *std.atomic.Value(usize), stop: *std.atomic.Value(usize)) void {
+            var setup_pool = PoolAllocator.init(self.setup_dbg.allocator());
+            defer setup_pool.deinit();
+            var fail_pool = PoolAllocator.init(self.fail_dbg.allocator());
+            defer fail_pool.deinit();
+
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= total or idx >= stop.load(.acquire)) return;
+                var failing = std.testing.FailingAllocator.init(fail_pool.allocator(), .{
+                    .fail_index = idx,
+                    .resize_fail_index = 0,
+                });
+                if (test_fn(setup_pool.allocator(), failing.allocator())) |_| {
+                    self.err = if (failing.has_induced_failure)
+                        error.SwallowedOutOfMemoryError
+                    else
+                        error.NondeterministicMemoryUsage;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                } else |err| switch (err) {
+                    error.OutOfMemory => {
+                        if (failing.allocated_bytes != failing.freed_bytes or setup_pool.live_allocs != 0 or fail_pool.live_allocs != 0) {
+                            self.err = error.MemoryLeakDetected;
+                            self.fail_idx = idx;
+                            _ = stop.fetchMin(idx, .acq_rel);
+                            return;
+                        }
+                    },
+                    else => {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        _ = stop.fetchMin(idx, .acq_rel);
+                        return;
+                    },
+                }
+            }
+        }
+    };
+
+    const WorkersCtx = struct {
+        workers: [workers_max]Worker = @splat(.{}),
+        total: usize,
+        next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(usize),
+
+        fn step(raw: *anyopaque, idx: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.workers[idx].run(self.total, self.next, self.stop);
+        }
+    };
+
+    var ctx: WorkersCtx = .{
+        .total = needed_alloc_count,
+        .next = &next_idx,
+        .stop = &stop_at,
+    };
+    var deinited = false;
+    defer if (!deinited) {
+        for (0..n_workers) |i| {
+            _ = ctx.workers[i].setup_dbg.deinit();
+            _ = ctx.workers[i].fail_dbg.deinit();
+        }
+    };
+    try spawn_workers(n_workers, &ctx, WorkersCtx.step);
+
+    deinited = true;
+    var leaked = false;
+    for (0..n_workers) |i| {
+        switch (ctx.workers[i].setup_dbg.deinit()) {
+            .leak => leaked = true,
+            .ok => {},
+        }
+        switch (ctx.workers[i].fail_dbg.deinit()) {
+            .leak => leaked = true,
+            .ok => {},
+        }
+    }
+    var best_idx: usize = std.math.maxInt(usize);
+    var best_err: ?anyerror = null;
+    for (ctx.workers[0..n_workers]) |w| {
+        if (w.err) |err| if (w.fail_idx < best_idx) {
+            best_idx = w.fail_idx;
+            best_err = err;
+        };
+    }
+    if (best_err) |err| {
+        std.debug.print("fail_index {d}/{d} failed: {t}\n", .{ best_idx, needed_alloc_count, err });
+        return err;
+    }
+    if (leaked) return error.MemoryLeakDetected;
+}

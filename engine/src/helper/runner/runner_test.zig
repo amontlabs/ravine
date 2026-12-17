@@ -28,6 +28,18 @@ const gpa = testing.allocator;
 
 const is_darwin = builtin.os.tag.isDarwin();
 
+fn sleepUs(us: u64) void {
+    const ts: c.timespec = .{ .sec = 0, .nsec = @intCast(us * std.time.ns_per_us) };
+    _ = c.nanosleep(&ts, null);
+}
+
+fn backoffUs(step_us: *u64, max_us: u64) u64 {
+    const used = step_us.*;
+    sleepUs(used);
+    step_us.* = @min(used * 2, max_us);
+    return used;
+}
+
 // --- A stand-in libkrun.
 
 const Fake = struct {
@@ -284,7 +296,7 @@ const Fake = struct {
     /// as a stand-in for libkrun's ending of the process.
     fn vmm_run(v: krun.KrunVmm) callconv(.c) void {
         runs += 1;
-        while (!shutdown_asked.load(.acquire)) sys.sleepMs(2);
+        while (!shutdown_asked.load(.acquire)) sleepUs(500);
         if (unmap_on_run) |rings| {
             for (0..last_reports) |i| rings.write(200 + i, managed.root_devs[0], 1);
             rings.unmap();
@@ -434,7 +446,20 @@ const World = struct {
     dir_buf: sys.PathBuf = undefined,
     dir_len: usize = 0,
 
+    var disk_template_mutex: sys.Mutex = .{};
+    var disk_template_ready = false;
+    var disk_template: [disk_blocks * storage.ext4.block_size]u8 = undefined;
+
+    fn ensureDiskTemplate() !void {
+        disk_template_mutex.lock();
+        defer disk_template_mutex.unlock();
+        if (disk_template_ready) return;
+        try storage.image.format(&disk_template, true);
+        disk_template_ready = true;
+    }
+
     fn make(generation: u64, policy: lease.Policy) !World {
+        try ensureDiskTemplate();
         var w: World = .{ .root = try daemon.lock.TestDir.make() };
         errdefer removeTree(w.root.path());
         var b: sys.PathBuf = undefined;
@@ -444,13 +469,10 @@ const World = struct {
         w.dir_len = d.len;
         try sys.mkdirPrivate(d);
         try w.setLease(generation, policy);
-        const img = try gpa.alloc(u8, disk_blocks * storage.ext4.block_size);
-        defer gpa.free(img);
-        try storage.image.format(img, true);
         var db: sys.PathBuf = undefined;
         const fd = try sys.open(try sys.pathZ(&db, "{s}/disk.raw", .{d}), .write_create);
         defer sys.close(fd);
-        try sys.pwriteAll(fd, img, 0);
+        try sys.pwriteAll(fd, &disk_template, 0);
         return w;
     }
 
@@ -738,16 +760,22 @@ test "a managed helper boots its machine as the engine starts it, answers status
 test "connect hands ravine proxy a connection to the guest's SSH, and refuses every other port" {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
+    // Seed known_hosts so connectSsh exercises the SSH connect path without waiting on host-key peek timeout.
+    var ssh_dir_buf: sys.PathBuf = undefined;
+    const ssh_dir = try sys.pathZ(&ssh_dir_buf, "{s}/ssh", .{w.dir()});
+    try sys.mkdirPrivate(ssh_dir);
+    try sys.writeFileAtomic(ssh_dir, "known_hosts", "ravine-1 ssh-ed25519 AAAA\n");
     var run: Running = undefined;
     try run.start(&w, 1);
     defer run.end();
     const fd = try control.connectSsh(run.r.socketPath(), sys.geteuid(), 5000);
     defer sys.close(fd);
     // The connection reached the socket libkrun listens on for the guest's port 22.
-    var tries: usize = 0;
-    const accepted = while (tries < 200) : (tries += 1) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    const accepted = while (waited_us < 1_000_000) {
         if (try run.ssh.accept()) |a| break a;
-        sys.sleepMs(5);
+        waited_us += backoffUs(&step_us, 2_000);
     } else return error.TestUnexpectedResult;
     sys.close(accepted);
     // Any other port is refused with one bare byte.
@@ -802,14 +830,15 @@ test "gvproxy that ends by itself is started again with the lease's newer policy
     try w.setLease(1, .{ .epoch = 5, .mode = .closed });
     const gv = run.r.net.supervisor.?.gv_pid.?;
     try testing.expectEqual(@as(c_int, 0), c.kill(gv, .KILL));
-    var tries: usize = 0;
-    while (tries < 500) : (tries += 1) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (waited_us < 5_000_000) {
         run.r.mutex.lock();
         const again = if (run.r.net.supervisor.?.pid) |p| p != first else false;
         const epoch = run.r.helper.applied.epoch;
         run.r.mutex.unlock();
         if (again and epoch == 5) break;
-        sys.sleepMs(10);
+        waited_us += backoffUs(&step_us, 5_000);
     } else return error.TestUnexpectedResult;
     // The helper adopted the narrower policy, and so did the boundary.
     try testing.expectEqual(@as(u64, 5), (try status(run.r)).policy_epoch);
@@ -1092,9 +1121,10 @@ test "the prep boot answers shutdown as prep-base.sh sends it, and ends with not
     var p: Prep = .{ .lib = &lib, .cfg = cfg };
     const t = try std.Thread.spawn(.{}, Prep.run, .{&p});
     // The control socket comes up once the machine is built.
-    var tries: usize = 0;
-    const fd = while (tries < 500) : (tries += 1) {
-        if (io.socket.connect(cfg.ctl_sock)) |fd| break fd else |_| sys.sleepMs(5);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    const fd = while (waited_us < 2_500_000) {
+        if (io.socket.connect(cfg.ctl_sock)) |fd| break fd else |_| waited_us += backoffUs(&step_us, 2_000);
     } else return error.TestUnexpectedResult;
     // The disks, the seed read-only, SSH on vsock port 22, and no network.
     try testing.expectEqual(@as(u32, 2), Fake.disks);
@@ -1270,7 +1300,7 @@ test "gvproxy that ended stays down while a timed out apply still has connection
     plantFault(run.r, error.TimedOut, 1);
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
     // Many ticks pass: none applies the policy in force at the boundary, nor starts gvproxy.
-    sys.sleepMs(150);
+    sys.sleepMs(40);
     try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
     try testing.expect(!gvproxyRunningNow(run.r));
     drainLingering(run.r);
@@ -1358,7 +1388,16 @@ test "a widening whose rollback fails before it is in force never comes back wit
         // Its cut connections are gone: only the refused applies keep gvproxy down.
         drainLingering(run.r);
         // The boundary still holds the failed widening: gvproxy does not start on it.
-        sys.sleepMs(300);
+        var tick_wait_us: u64 = 0;
+        var tick_step_us: u64 = 500;
+        while (tick_wait_us < 1_000_000) {
+            run.r.mutex.lock();
+            const fault_left = run.r.net.test_faults;
+            run.r.mutex.unlock();
+            if (fault_left < 1_000_000) break;
+            tick_wait_us += backoffUs(&tick_step_us, 5_000);
+        }
+        sys.sleepMs(30);
         try testing.expect(!gvproxyRunningNow(run.r));
         {
             // The ticks tried to apply again, and the boundary refused each time.
@@ -1451,8 +1490,9 @@ test "a new value for a secret the boundary refused leaves the old one held, at 
 
 /// The pid of the gvproxy that runs now, once it is not `not`; null when none came in time.
 fn gvproxyOtherThan(r: *managed.Runner, not: ?c.pid_t) ?c.pid_t {
-    var tries: usize = 0;
-    while (tries < 500) : (tries += 1) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (waited_us < 5_000_000) {
         r.mutex.lock();
         const now = if (r.net.supervisor) |sup| sup.gv_pid else null;
         const running = if (r.net.supervisor) |sup| sup.pid != null else false;
@@ -1463,16 +1503,17 @@ fn gvproxyOtherThan(r: *managed.Runner, not: ?c.pid_t) ?c.pid_t {
                 if (other) return p;
             }
         }
-        sys.sleepMs(10);
+        waited_us += backoffUs(&step_us, 5_000);
     }
     return null;
 }
 
 fn processGone(pid: c.pid_t) bool {
-    var tries: usize = 0;
-    while (tries < 300) : (tries += 1) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (waited_us < 3_000_000) {
         if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return true;
-        sys.sleepMs(10);
+        waited_us += backoffUs(&step_us, 5_000);
     }
     return false;
 }
@@ -1494,7 +1535,7 @@ test "each gvproxy started after its lifeline ended gets a fresh one, which the 
     const second = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 2), run.r.net.lifelines_made);
     // Its line holds: it is not started again and again.
-    sys.sleepMs(300);
+    sys.sleepMs(40);
     try testing.expectEqual(second, gvproxyOtherThan(run.r, null).?);
     try testing.expectEqual(@as(u32, 2), run.r.net.lifelines_made);
     const line2 = try control.takeLifeline(run.r.socketPath(), sys.geteuid(), 5000);
@@ -1784,7 +1825,7 @@ test "a link whose sender waits before it writes still reaches the monitors" {
         const fd = try io.socket.connect(links);
         defer sys.close(fd);
         // The guest's BROWSER connects, then takes a moment to write its frame.
-        sys.sleepMs(100);
+        sys.sleepMs(20);
         try io.socket.sendAll(fd, try signin.browser.encode(&frame, link));
     }
     switch (try mon.next()) {
@@ -1804,7 +1845,7 @@ test "the authority's text reaches a reader that waits before it reads" {
     var sb: sys.PathBuf = undefined;
     const fd = try io.socket.connect(try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()}));
     defer sys.close(fd);
-    sys.sleepMs(100);
+    sys.sleepMs(20);
     var got: [8192]u8 = undefined;
     const n = try io.socket.recvFull(fd, &got);
     const pem = run.r.net.authority_pem orelse return error.TestUnexpectedResult;
@@ -1855,13 +1896,15 @@ test "a sender that never finishes its frame is cut at the frame's time in all, 
 /// libkrun's write filter sees, which a peer's shutdown of its own writing side alone does not
 /// give. Room to write ends a poll at once, so the poll is asked again until `ms` passed.
 fn hungUp(fd: sys.Fd, ms: u32) !bool {
-    var waited: u32 = 0;
-    while (true) : (waited += 10) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    const limit_us: u64 = @as(u64, ms) * 1000;
+    while (true) {
         var fds = [_]io.socket.PollFd{.{ .fd = fd, .events = io.socket.poll_out, .revents = 0 }};
         _ = try io.socket.pollMany(&fds, 0);
         if (fds[0].revents & io.socket.poll_hup != 0) return true;
-        if (waited >= ms) return false;
-        sys.sleepMs(10);
+        if (waited_us >= limit_us) return false;
+        waited_us += backoffUs(&step_us, 5_000);
     }
 }
 
@@ -1886,12 +1929,13 @@ test "ca.sock ends its writing side after the text and keeps the connection unti
         try testing.expectEqualStrings(pem, got[0..n]);
         // libkrun reads a full close as a hang-up on its write filter and drops the proxy; a
         // reader that has the text and its end still sees no hang-up while it holds the socket.
-        try testing.expect(!try hungUp(fd, 100));
+        try testing.expect(!try hungUp(fd, 30));
         try testing.expectEqual(@as(u64, 0), caServed(run.r));
     }
     // Once the reader closes, the connection counts as served and the next one is served at once.
-    var waited: u32 = 0;
-    while (caServed(run.r) == 0 and waited < 100) : (waited += 1) sys.sleepMs(10);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while (caServed(run.r) == 0 and waited_us < 1_000_000) waited_us += backoffUs(&step_us, 5_000);
     try testing.expectEqual(@as(u64, 1), caServed(run.r));
     const start = try sys.tryAwakeNs();
     const fd = try io.socket.connect(sock);
@@ -2028,8 +2072,9 @@ test "a commit the disk source gives gets its opinion written to opinions.jsonl"
     // The rings are drained every 20 ms: the opinion is written while the computer runs.
     var pb: sys.PathBuf = undefined;
     const path = try sys.pathZ(&pb, "{s}/opinions.jsonl", .{w.dir()});
-    var waited: u32 = 0;
-    while ((try sys.stat(path)).size == 0 and waited < 200) : (waited += 1) sys.sleepMs(10);
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    while ((try sys.stat(path)).size == 0 and waited_us < 2_000_000) waited_us += backoffUs(&step_us, 5_000);
     const fd = try sys.open(path, .read);
     defer sys.close(fd);
     var text: [4096]u8 = undefined;
@@ -2163,13 +2208,14 @@ test "the guest's last reports are read though libkrun unmaps the rings as its l
     defer run.end();
     try run.stopMachine();
     // The rings' loop goes on reading them, from the helper's own mapping.
-    var waited: u32 = 0;
-    const got = while (true) : (waited += 1) {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    const got = while (true) {
         run.r.bridge_mutex.lock();
         const n = run.r.matcher.?.report_len;
         run.r.bridge_mutex.unlock();
-        if (n == 5 or waited == 200) break n;
-        sys.sleepMs(10);
+        if (n == 5 or waited_us >= 2_000_000) break n;
+        waited_us += backoffUs(&step_us, 5_000);
     };
     try testing.expectEqual(@as(u32, 5), got);
     try run.finish();

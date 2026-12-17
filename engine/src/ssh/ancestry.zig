@@ -146,16 +146,25 @@ fn spawnSsh(command: [:0]const u8, extra: []const [:0]const u8) !c.pid_t {
 }
 
 /// The process id the command wrote to the file `path`, once it is there.
+fn readPidOnce(path: [:0]const u8) ?c.pid_t {
+    const fd = sys.open(path, .read) catch return null;
+    defer sys.close(fd);
+    var text: [32]u8 = undefined;
+    const got = sys.readFull(fd, &text) catch return null;
+    const line = std.mem.trim(u8, text[0..got], " \n");
+    if (line.len == 0) return null;
+    return std.fmt.parseInt(c.pid_t, line, 10) catch return null;
+}
+
 fn waitForPid(path: [:0]const u8) !c.pid_t {
-    for (0..200) |_| {
-        sys.sleepMs(50);
-        const fd = sys.open(path, .read) catch continue;
-        defer sys.close(fd);
-        var text: [32]u8 = undefined;
-        const got = sys.readFull(fd, &text) catch continue;
-        const line = std.mem.trim(u8, text[0..got], " \n");
-        if (line.len == 0) continue;
-        return std.fmt.parseInt(c.pid_t, line, 10) catch continue;
+    var waited_ns: u64 = 0;
+    var step_ns: u64 = 500 * std.time.ns_per_us;
+    while (waited_ns < 10_000 * std.time.ns_per_ms) {
+        if (readPidOnce(path)) |pid| return pid;
+        const ts: c.timespec = .{ .sec = 0, .nsec = @intCast(step_ns) };
+        _ = c.nanosleep(&ts, null);
+        waited_ns += step_ns;
+        step_ns = @min(step_ns * 2, 10 * std.time.ns_per_ms);
     }
     return error.TestUnexpectedResult;
 }

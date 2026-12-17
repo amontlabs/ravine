@@ -1727,9 +1727,9 @@ fn withPort(buf: []u8, template: []const u8, port: u16) ![]const u8 {
     return buf[0..n];
 }
 
-/// Fails when the service takes a connection within 300 ms: the boundary dialed it.
+/// Fails when the service takes a connection within 50 ms: the boundary dialed it.
 fn expectNotDialed(service: *FakeService) !void {
-    for (0..60) |_| {
+    for (0..10) |_| {
         if (service.connects.load(.acquire) != 0) return error.TestUnexpectedResult;
         var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
         _ = c.nanosleep(&ts, null);

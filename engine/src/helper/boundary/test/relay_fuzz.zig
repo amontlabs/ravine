@@ -28,8 +28,6 @@ const unescape = proto.unescape;
 
 extern fn ravine_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
 
-const gpa = std.testing.allocator;
-
 fn firstRun(bytes: []const u8, value: []const u8, w: usize) ?usize {
     var i: usize = 0;
     while (i + w <= value.len) : (i += 1) {
@@ -39,20 +37,22 @@ fn firstRun(bytes: []const u8, value: []const u8, w: usize) ?usize {
 }
 
 const Collect = struct {
+    alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
     failed: bool = false,
     pub fn plain(s: *Collect, bytes: []const u8) void {
-        s.out.appendSlice(gpa, bytes) catch |err| switch (err) {
+        s.out.appendSlice(s.alloc, bytes) catch |err| switch (err) {
             error.OutOfMemory => s.failed = true,
         };
     }
 };
 
 const View = struct {
+    alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
     failed: bool = false,
     pub fn view(v: *View, b: u8, _: u64, _: u64, _: bool) void {
-        v.out.append(gpa, b) catch |err| switch (err) {
+        v.out.append(v.alloc, b) catch |err| switch (err) {
             error.OutOfMemory => v.failed = true,
         };
     }
@@ -92,35 +92,71 @@ const Tally = struct {
 const words = [_][]const u8{ "{\"type\":\"message\",", "\"content\":[", "\"text\":\"", "data: ", "\n\n", "\"id\":\"msg_01", "\"usage\":{\"input_tokens\":12}", "lorem ipsum dolor sit amet ", "0123456789", "\\u0041", "%2F", "&amp;", "]}" };
 
 /// The value as a writer that escapes some of its bytes writes it.
-fn escape(out: *std.ArrayList(u8), value: []const u8, how: u8) !void {
+fn escape(alloc: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8, how: u8) !void {
     for (value) |b| {
         const plain = std.ascii.isAlphanumeric(b);
         switch (how) {
-            0 => if (plain or b == '-' or b == '.' or b == '_') try out.append(gpa, b) else try out.print(gpa, "%{X:0>2}", .{b}),
-            1 => if (b == '/') try out.appendSlice(gpa, "\\/") else try out.append(gpa, b),
-            else => if (plain) try out.append(gpa, b) else try out.print(gpa, "\\u{x:0>4}", .{b}),
+            0 => if (plain or b == '-' or b == '.' or b == '_') try out.append(alloc, b) else try out.print(alloc, "%{X:0>2}", .{b}),
+            1 => if (b == '/') try out.appendSlice(alloc, "\\/") else try out.append(alloc, b),
+            else => if (plain) try out.append(alloc, b) else try out.print(alloc, "\\u{x:0>4}", .{b}),
         }
     }
 }
 
 fn fuzz(runs: u64, seed: u64) ![codings.len]Tally {
+    var shard_tallies: [16][codings.len]Tally = @splat(@splat(.{}));
+    const Ctx = struct {
+        runs: u64,
+        seed: u64,
+        shard_tallies: *[16][codings.len]Tally,
+    };
+    const Runner = struct {
+        fn run(worker_idx: usize, n_workers: usize, w_gpa: std.mem.Allocator, ctx: Ctx) anyerror!void {
+            const per = ctx.runs / n_workers + @intFromBool(worker_idx < ctx.runs % n_workers);
+            if (per == 0) return;
+            ctx.shard_tallies[worker_idx] = try fuzzShard(w_gpa, per, ctx.seed +% @as(u64, worker_idx) *% 0x9e3779b97f4a7c15);
+        }
+    };
+    try @import("parallel_test.zig").parallelWorkers(16, runs, Ctx{
+        .runs = runs,
+        .seed = seed,
+        .shard_tallies = &shard_tallies,
+    }, Runner.run);
+    var total: [codings.len]Tally = @splat(.{});
+    for (shard_tallies) |st| {
+        for (st, 0..) |t, ci| {
+            total[ci].runs += t.runs;
+            total[ci].with_value += t.with_value;
+            total[ci].escaped += t.escaped;
+            total[ci].skipped += t.skipped;
+            total[ci].truncated += t.truncated;
+            total[ci].raw += t.raw;
+            total[ci].decoded += t.decoded;
+            total[ci].live += t.live;
+            total[ci].cut_late += t.cut_late;
+        }
+    }
+    return total;
+}
+
+fn fuzzShard(w_gpa: std.mem.Allocator, runs: u64, seed: u64) ![codings.len]Tally {
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
     var tallies: [codings.len]Tally = @splat(.{});
     var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(gpa);
+    defer body.deinit(w_gpa);
     var coded_buf: std.ArrayList(u8) = .empty;
-    defer coded_buf.deinit(gpa);
+    defer coded_buf.deinit(w_gpa);
     var wire: std.ArrayList(u8) = .empty;
-    defer wire.deinit(gpa);
+    defer wire.deinit(w_gpa);
     var forwarded: std.ArrayList(u8) = .empty;
-    defer forwarded.deinit(gpa);
+    defer forwarded.deinit(w_gpa);
     var readable: std.ArrayList(u8) = .empty;
-    defer readable.deinit(gpa);
+    defer readable.deinit(w_gpa);
     var viewed: std.ArrayList(u8) = .empty;
-    defer viewed.deinit(gpa);
-    const scratch = try gpa.alloc(u8, 64 * 1024);
-    defer gpa.free(scratch);
+    defer viewed.deinit(w_gpa);
+    const scratch = try w_gpa.alloc(u8, 64 * 1024);
+    defer w_gpa.free(scratch);
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+/=.";
 
     var run: u64 = 0;
@@ -130,8 +166,8 @@ fn fuzz(runs: u64, seed: u64) ![codings.len]Tally {
         for (value) |*b| b.* = alphabet[r.uintLessThan(usize, alphabet.len)];
         const mode: match.Mode = if (r.boolean()) .runs else .whole;
         var mask: [64]u8 = @splat('*');
-        var set = match.Set.init(gpa, &.{.{ .value = value, .mask = mask[0..value.len] }}, .{ .mode = mode }) catch continue;
-        defer set.deinit(gpa);
+        var set = match.Set.init(w_gpa, &.{.{ .value = value, .mask = mask[0..value.len] }}, .{ .mode = mode }) catch continue;
+        defer set.deinit(w_gpa);
 
         const ci = r.uintLessThan(usize, codings.len);
         const coding = codings[ci];
@@ -153,34 +189,34 @@ fn fuzz(runs: u64, seed: u64) ![codings.len]Tally {
         const how = r.uintLessThan(u8, 3);
         for (0..segments) |s| {
             if (twist != 2 and put < times and (s == segments - 1 or r.boolean())) {
-                if (twist == 1) try escape(&body, value, how) else try body.appendSlice(gpa, value);
+                if (twist == 1) try escape(w_gpa, &body, value, how) else try body.appendSlice(w_gpa, value);
                 put += 1;
             }
             const len = r.uintLessThan(usize, 40_000);
             switch (r.uintLessThan(u8, 3)) {
                 0 => {
                     const start = body.items.len;
-                    try body.resize(gpa, start + len);
+                    try body.resize(w_gpa, start + len);
                     r.bytes(body.items[start..]);
                 },
-                1 => while (body.items.len < len) try body.appendSlice(gpa, words[r.uintLessThan(usize, words.len)]),
+                1 => while (body.items.len < len) try body.appendSlice(w_gpa, words[r.uintLessThan(usize, words.len)]),
                 else => if (body.items.len > 0) {
                     const from = r.uintLessThan(usize, body.items.len);
                     const n = @min(len, body.items.len - from);
                     // The copy is of the list itself: room is made first, so it does not move.
-                    try body.ensureUnusedCapacity(gpa, n);
+                    try body.ensureUnusedCapacity(w_gpa, n);
                     body.appendSliceAssumeCapacity(body.items[from..][0..n]);
                 },
             }
         }
         if (twist != 2) {
             while (put < times) : (put += 1) {
-                if (twist == 1) try escape(&body, value, how) else try body.appendSlice(gpa, value);
+                if (twist == 1) try escape(w_gpa, &body, value, how) else try body.appendSlice(w_gpa, value);
             }
         }
 
         const flush: usize = if (r.boolean()) 0 else 64 + r.uintLessThan(usize, 20_000);
-        try coded_buf.resize(gpa, body.items.len + body.items.len / 2 + 4096);
+        try coded_buf.resize(w_gpa, body.items.len + body.items.len / 2 + 4096);
         const coded_len = ravine_bench_compress(coding.kind, body.items.ptr, body.items.len, coded_buf.items.ptr, coded_buf.items.len, flush);
         if (coded_len == 0) continue;
         wire.clearRetainingCapacity();
@@ -188,18 +224,18 @@ fn fuzz(runs: u64, seed: u64) ![codings.len]Tally {
             var head: [8]u8 = undefined;
             std.mem.writeInt(u32, head[0..4], 0x184D2A50 | @as(u32, r.uintLessThan(u8, 16)), .little);
             std.mem.writeInt(u32, head[4..8], @intCast(value.len), .little);
-            try wire.appendSlice(gpa, &head);
-            try wire.appendSlice(gpa, value);
-            try wire.appendSlice(gpa, coded_buf.items[0..coded_len]);
+            try wire.appendSlice(w_gpa, &head);
+            try wire.appendSlice(w_gpa, value);
+            try wire.appendSlice(w_gpa, coded_buf.items[0..coded_len]);
         } else if (twist == 2) {
             const g = coded_buf.items[0..coded_len];
-            try wire.appendSlice(gpa, g[0..10]);
+            try wire.appendSlice(w_gpa, g[0..10]);
             wire.items[3] |= if (r.boolean()) 0x08 else 0x10;
-            try wire.appendSlice(gpa, value);
-            try wire.append(gpa, 0);
-            try wire.appendSlice(gpa, g[10..]);
+            try wire.appendSlice(w_gpa, value);
+            try wire.append(w_gpa, 0);
+            try wire.appendSlice(w_gpa, g[10..]);
         } else {
-            try wire.appendSlice(gpa, coded_buf.items[0..coded_len]);
+            try wire.appendSlice(w_gpa, coded_buf.items[0..coded_len]);
         }
         if (twist == 3 and wire.items.len > 1) wire.shrinkRetainingCapacity(1 + r.uintLessThan(usize, wire.items.len - 1));
         const coded = wire.items;
@@ -211,18 +247,18 @@ fn fuzz(runs: u64, seed: u64) ![codings.len]Tally {
 
         // The boundary's loop.
         forwarded.clearRetainingCapacity();
-        var relay = try guard.Relay.init(gpa, &set, coding.coding, 1 << 30, 1 << 20);
-        defer relay.deinit(gpa);
+        var relay = try guard.Relay.init(w_gpa, &set, coding.coding, 1 << 30, 1 << 20);
+        defer relay.deinit(w_gpa);
         var sink: Null = .{};
         var at: usize = 0;
         var cut = false;
         while (at < coded.len) {
             const n = @min(piece, coded.len - at);
-            try relay.take(gpa, coded[at..][0..n], true, &sink);
+            try relay.take(w_gpa, coded[at..][0..n], true, &sink);
             at += n;
             switch (relay.decide(at == coded.len)) {
                 .send => |k| {
-                    try forwarded.appendSlice(gpa, relay.heldBytes()[0..k]);
+                    try forwarded.appendSlice(w_gpa, relay.heldBytes()[0..k]);
                     relay.sent(k);
                 },
                 .cut, .held_too_much => {
@@ -257,7 +293,7 @@ fn fuzz(runs: u64, seed: u64) ![codings.len]Tally {
         if (decode.Decoder.init(coding.coding, 1 << 30)) |dec_| {
             var dec = dec_;
             defer dec.deinit();
-            var col: Collect = .{ .out = &readable };
+            var col: Collect = .{ .alloc = w_gpa, .out = &readable };
             // A stream cut short stops the decoder there: what came before is what the program
             // reads.
             dec.feed(forwarded.items, scratch, &col) catch |err| switch (err) {
@@ -271,7 +307,7 @@ fn fuzz(runs: u64, seed: u64) ![codings.len]Tally {
         }
         viewed.clearRetainingCapacity();
         var un: unescape.Unescaper = .{ .opts = .{} };
-        var v: View = .{ .out = &viewed };
+        var v: View = .{ .alloc = w_gpa, .out = &viewed };
         un.feed(readable.items, &v);
         un.finish(&v);
         if (v.failed) return error.OutOfMemory;
