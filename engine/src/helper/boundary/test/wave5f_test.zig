@@ -56,46 +56,46 @@ fn hex(c: u8) ?u8 {
     return std.fmt.charToDigit(c, 16) catch null;
 }
 
-fn appendCodePoint(out: *std.ArrayList(u8), cp: u21) !void {
+fn appendCodePoint(alloc: std.mem.Allocator, out: *std.ArrayList(u8), cp: u21) !void {
     var b: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &b) catch {
-        try out.appendSlice(gpa, "\u{FFFD}");
+        try out.appendSlice(alloc, "\u{FFFD}");
         return;
     };
-    try out.appendSlice(gpa, b[0..n]);
+    try out.appendSlice(alloc, b[0..n]);
 }
 
 /// Percent-decoding, as a URL's query is read (RFC 3986, 2.1). `+` stays `+`.
-fn readUrl(in: []const u8, out: *std.ArrayList(u8)) !void {
+fn readUrl(alloc: std.mem.Allocator, in: []const u8, out: *std.ArrayList(u8)) !void {
     var i: usize = 0;
     while (i < in.len) {
         if (in[i] == '%' and i + 2 < in.len + 0 and i + 2 <= in.len - 1) {
             if (hex(in[i + 1])) |h| if (hex(in[i + 2])) |l| {
-                try out.append(gpa, h * 16 + l);
+                try out.append(alloc, h * 16 + l);
                 i += 3;
                 continue;
             };
         }
-        try out.append(gpa, in[i]);
+        try out.append(alloc, in[i]);
         i += 1;
     }
 }
 
 /// JSON string escapes (RFC 8259, 7), applied to the whole text: a reader decodes the strings,
 /// and the value is in one.
-fn readJson(in: []const u8, out: *std.ArrayList(u8)) !void {
+fn readJson(alloc: std.mem.Allocator, in: []const u8, out: *std.ArrayList(u8)) !void {
     var i: usize = 0;
     while (i < in.len) {
         if (in[i] == '\\' and i + 1 < in.len) {
             const c = in[i + 1];
             switch (c) {
                 '"', '\\', '/' => {
-                    try out.append(gpa, c);
+                    try out.append(alloc, c);
                     i += 2;
                     continue;
                 },
                 'b', 'f', 'n', 'r', 't' => {
-                    try out.append(gpa, switch (c) {
+                    try out.append(alloc, switch (c) {
                         'b' => 8,
                         'f' => 12,
                         'n' => '\n',
@@ -108,7 +108,7 @@ fn readJson(in: []const u8, out: *std.ArrayList(u8)) !void {
                 'u' => if (i + 6 <= in.len) {
                     const cp = std.fmt.parseInt(u21, in[i + 2 .. i + 6], 16) catch null;
                     if (cp) |v| {
-                        try appendCodePoint(out, v);
+                        try appendCodePoint(alloc, out, v);
                         i += 6;
                         continue;
                     }
@@ -116,7 +116,7 @@ fn readJson(in: []const u8, out: *std.ArrayList(u8)) !void {
                 else => {},
             }
         }
-        try out.append(gpa, in[i]);
+        try out.append(alloc, in[i]);
         i += 1;
     }
 }
@@ -125,7 +125,7 @@ fn readJson(in: []const u8, out: *std.ArrayList(u8)) !void {
 /// 13.2.5.80), as browsers and Python's `html.unescape` do: numeric ones with any number of
 /// digits and an optional `;`, and the named ones of the standard's table that stand for ASCII
 /// punctuation (a few of its 2,231).
-fn readHtml(in: []const u8, out: *std.ArrayList(u8)) !void {
+fn readHtml(alloc: std.mem.Allocator, in: []const u8, out: *std.ArrayList(u8)) !void {
     const named = [_]struct { []const u8, u8 }{
         .{ "amp;", '&' },   .{ "lt;", '<' },     .{ "gt;", '>' },     .{ "quot;", '"' },   .{ "apos;", '\'' },
         .{ "sol;", '/' },   .{ "plus;", '+' },   .{ "equals;", '=' }, .{ "num;", '#' },    .{ "percnt;", '%' },
@@ -149,26 +149,26 @@ fn readHtml(in: []const u8, out: *std.ArrayList(u8)) !void {
                 }
                 if (j > start) {
                     if (j < rest.len and rest[j] == ';') j += 1;
-                    try appendCodePoint(out, if (cp > 0x10FFFF or cp == 0) 0xFFFD else @intCast(cp));
+                    try appendCodePoint(alloc, out, if (cp > 0x10FFFF or cp == 0) 0xFFFD else @intCast(cp));
                     i += 1 + j;
                     continue;
                 }
             }
             for (named) |n| {
                 if (std.mem.startsWith(u8, rest, n[0])) {
-                    try out.append(gpa, n[1]);
+                    try out.append(alloc, n[1]);
                     i += 1 + n[0].len;
                     continue :outer;
                 }
             }
         }
-        try out.append(gpa, in[i]);
+        try out.append(alloc, in[i]);
         i += 1;
     }
 }
 
 /// UTF-16 to UTF-8, a byte-order mark skipped, as a reader told the charset does.
-fn readUtf16(in: []const u8, endian: std.builtin.Endian, out: *std.ArrayList(u8)) !void {
+fn readUtf16(alloc: std.mem.Allocator, in: []const u8, endian: std.builtin.Endian, out: *std.ArrayList(u8)) !void {
     var i: usize = 0;
     const bom: [2]u8 = switch (endian) {
         .little => .{ 0xFF, 0xFE },
@@ -177,28 +177,33 @@ fn readUtf16(in: []const u8, endian: std.builtin.Endian, out: *std.ArrayList(u8)
     if (in.len >= 2 and in[0] == bom[0] and in[1] == bom[1]) i = 2;
     while (i + 1 < in.len) : (i += 2) {
         const u = std.mem.readInt(u16, in[i..][0..2], endian);
-        try appendCodePoint(out, if (u >= 0xD800 and u <= 0xDFFF) 0xFFFD else u);
+        try appendCodePoint(alloc, out, if (u >= 0xD800 and u <= 0xDFFF) 0xFFFD else u);
     }
 }
 
 /// What a program reads: `text` through each reader, in order.
-fn programReads(text: []const u8, readers: []const Reader) ![]u8 {
+fn programReadsWith(alloc: std.mem.Allocator, text: []const u8, readers: []const Reader) ![]u8 {
     var cur: std.ArrayList(u8) = .empty;
-    try cur.appendSlice(gpa, text);
+    errdefer cur.deinit(alloc);
+    try cur.appendSlice(alloc, text);
     for (readers) |r| {
         var next: std.ArrayList(u8) = .empty;
-        errdefer next.deinit(gpa);
+        errdefer next.deinit(alloc);
         switch (r) {
-            .url => try readUrl(cur.items, &next),
-            .json => try readJson(cur.items, &next),
-            .html => try readHtml(cur.items, &next),
-            .utf16le => try readUtf16(cur.items, .little, &next),
-            .utf16be => try readUtf16(cur.items, .big, &next),
+            .url => try readUrl(alloc, cur.items, &next),
+            .json => try readJson(alloc, cur.items, &next),
+            .html => try readHtml(alloc, cur.items, &next),
+            .utf16le => try readUtf16(alloc, cur.items, .little, &next),
+            .utf16be => try readUtf16(alloc, cur.items, .big, &next),
         }
-        cur.deinit(gpa);
+        cur.deinit(alloc);
         cur = next;
     }
-    return cur.toOwnedSlice(gpa);
+    return cur.toOwnedSlice(alloc);
+}
+
+fn programReads(text: []const u8, readers: []const Reader) ![]u8 {
+    return programReadsWith(gpa, text, readers);
 }
 
 // --- Writers ----------------------------------------------------------------------------------------
@@ -325,11 +330,11 @@ fn makeSet(mode: match.Mode) !match.Set {
 
 /// Through the streaming redactor of an identity reply, in pieces of 1 to 12 bytes with chunk
 /// framing between them; returns the content the program gets.
-fn throughStream(set: *const match.Set, text: []const u8, rnd: std.Random) ![]u8 {
-    var r = try redact.Redactor.init(gpa, set, 64);
-    defer r.deinit(gpa);
+fn throughStreamWith(alloc: std.mem.Allocator, set: *const match.Set, text: []const u8, rnd: std.Random) ![]u8 {
+    var r = try redact.Redactor.init(alloc, set, 64);
+    defer r.deinit(alloc);
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
+    defer out.deinit(alloc);
     var at: usize = 0;
     while (at < text.len) {
         const n = @min(text.len - at, 1 + rnd.uintLessThan(usize, 12));
@@ -337,31 +342,41 @@ fn throughStream(set: *const match.Set, text: []const u8, rnd: std.Random) ![]u8
         r.content(text[at..][0..n]) catch return error.HeldTooMuch;
         at += n;
         const ready = r.ready();
-        try out.appendSlice(gpa, ready);
+        try out.appendSlice(alloc, ready);
         r.consume(ready.len);
     }
     r.finish();
-    try out.appendSlice(gpa, r.ready());
+    try out.appendSlice(alloc, r.ready());
     r.consume(r.ready().len);
     var content: std.ArrayList(u8) = .empty;
+    errdefer content.deinit(alloc);
     var i: usize = 0;
     while (i < out.items.len) {
         if (std.mem.startsWith(u8, out.items[i..], "\r\n5\r\n")) {
             i += 5;
             continue;
         }
-        try content.append(gpa, out.items[i]);
+        try content.append(alloc, out.items[i]);
         i += 1;
     }
-    return content.toOwnedSlice(gpa);
+    return content.toOwnedSlice(alloc);
+}
+
+fn throughStream(set: *const match.Set, text: []const u8, rnd: std.Random) ![]u8 {
+    return throughStreamWith(gpa, set, text, rnd);
 }
 
 /// Through the search of text held whole: a held reply, a head, a trailer.
-fn throughHeld(set: *const match.Set, text: []const u8) ![]u8 {
-    const copy = try gpa.dupe(u8, text);
+fn throughHeldWith(alloc: std.mem.Allocator, set: *const match.Set, text: []const u8) ![]u8 {
+    const copy = try alloc.dupe(u8, text);
+    errdefer alloc.free(copy);
     var removals: redact.Removals = .{};
-    try escaped.redactAll(gpa, set, copy, &removals, .{ .lines = true });
+    try escaped.redactAll(alloc, set, copy, &removals, .{ .lines = true });
     return copy;
+}
+
+fn throughHeld(set: *const match.Set, text: []const u8) ![]u8 {
+    return throughHeldWith(gpa, set, text);
 }
 
 const Null = struct {
@@ -584,10 +599,11 @@ const ViewByte = struct { b: u8, from: u64, to: u64, escaped: bool };
 
 /// A sink that takes the view byte by byte.
 const Bytes = struct {
-    out: std.ArrayList(ViewByte) = .empty,
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(ViewByte),
     failed: bool = false,
     pub fn view(s: *Bytes, b: u8, from: u64, to: u64, esc: bool) void {
-        s.out.append(gpa, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch {
+        s.out.append(s.alloc, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch {
             s.failed = true;
         };
     }
@@ -595,22 +611,24 @@ const Bytes = struct {
 
 /// A sink that also takes runs, as the boundary's own sinks do.
 const Runs = struct {
-    out: std.ArrayList(ViewByte) = .empty,
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(ViewByte),
     failed: bool = false,
     pub fn view(s: *Runs, b: u8, from: u64, to: u64, esc: bool) void {
-        s.out.append(gpa, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch {
+        s.out.append(s.alloc, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch {
             s.failed = true;
         };
     }
     pub fn viewRun(s: *Runs, run: []const u8, from: u64, dropped: bool) void {
-        for (run, 0..) |b, k| s.out.append(gpa, .{ .b = b, .from = from + k, .to = from + k + 1, .escaped = dropped and k == 0 }) catch {
+        for (run, 0..) |b, k| s.out.append(s.alloc, .{ .b = b, .from = from + k, .to = from + k + 1, .escaped = dropped and k == 0 }) catch {
             s.failed = true;
         };
     }
 };
 
-fn viewInPieces(comptime Sink: type, text: []const u8, nest: bool, rnd: ?std.Random) !std.ArrayList(ViewByte) {
-    var sink: Sink = .{};
+fn viewInPieces(comptime Sink: type, alloc: std.mem.Allocator, out: *std.ArrayList(ViewByte), text: []const u8, nest: bool, rnd: ?std.Random) !void {
+    out.clearRetainingCapacity();
+    var sink: Sink = .{ .alloc = alloc, .out = out };
     // The second reader's view is an option of the series only; Wave 3D's tree has one view.
     var opts: unescape.Options = .{};
     if (@hasField(unescape.Options, "nest")) opts.nest = nest;
@@ -622,71 +640,90 @@ fn viewInPieces(comptime Sink: type, text: []const u8, nest: bool, rnd: ?std.Ran
         at += n;
     }
     u.finish(&sink);
-    return sink.out;
+    if (sink.failed) return error.OutOfMemory;
 }
 
 test "fuzz: the view is the same in any pieces and through either sink, and each byte stands for at most text_per_byte" {
-    const alphabet = "%%%\\\\\\&&&#;xXuU0123456789abcdefABCDEF/+=nrtd:a s\r\n\x00lgtamp";
-    var prng = std.Random.DefaultPrng.init(20261202);
-    const rnd = prng.random();
-    var text: [240]u8 = undefined;
-    var runs: usize = 0;
-    for (0..20_000) |_| {
-        const len = 1 + rnd.uintLessThan(usize, text.len);
-        for (text[0..len]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
-        for ([_]bool{ false, true }) |nest| {
-            var whole = try viewInPieces(Bytes, text[0..len], nest, null);
-            defer whole.deinit(gpa);
-            var pieces = try viewInPieces(Runs, text[0..len], nest, rnd);
-            defer pieces.deinit(gpa);
-            try testing.expectEqualSlices(ViewByte, whole.items, pieces.items);
-            // Each byte names text no longer than the bound, in order: the bytes of one escape
-            // name the same text, and the next byte starts where they end.
-            for (whole.items, 0..) |v, i| {
-                if (!(v.to > v.from and v.to - v.from <= unescape.Unescaper.text_per_byte)) {
-                    std.debug.print("  span {d}..{d} of {any}\n", .{ v.from, v.to, text[0..len] });
-                    return error.SpanTooLong;
-                }
-                if (i > 0) {
-                    const p = whole.items[i - 1];
-                    try testing.expect((v.from == p.from and v.to == p.to) or v.from >= p.to);
+    const parallel = @import("parallel_test.zig");
+    const total_iters: usize = 20_000;
+    const workers_max = 16;
+    var shard_runs: [workers_max]usize = @splat(0);
+    const Ctx = struct {
+        shard_runs: *[workers_max]usize,
+    };
+    const Runner = struct {
+        fn run(worker_idx: usize, n_workers: usize, w_gpa: std.mem.Allocator, ctx: Ctx) anyerror!void {
+            const alphabet = "%%%\\\\\\&&&#;xXuU0123456789abcdefABCDEF/+=nrtd:a s\r\n\x00lgtamp";
+            var whole: std.ArrayList(ViewByte) = .empty;
+            defer whole.deinit(w_gpa);
+            var pieces: std.ArrayList(ViewByte) = .empty;
+            defer pieces.deinit(w_gpa);
+            var text: [240]u8 = undefined;
+            var runs: usize = 0;
+            var iter: usize = worker_idx;
+            while (iter < total_iters) : (iter += n_workers) {
+                var prng = std.Random.DefaultPrng.init(20261202 +% @as(u64, iter) *% 0x9e3779b97f4a7c15);
+                const rnd = prng.random();
+                const len = 1 + rnd.uintLessThan(usize, text.len);
+                for (text[0..len]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+                for ([_]bool{ false, true }) |nest| {
+                    try viewInPieces(Bytes, w_gpa, &whole, text[0..len], nest, null);
+                    try viewInPieces(Runs, w_gpa, &pieces, text[0..len], nest, rnd);
+                    try testing.expectEqualSlices(ViewByte, whole.items, pieces.items);
+                    // Each byte names text no longer than the bound, in order: the bytes of one escape
+                    // name the same text, and the next byte starts where they end.
+                    for (whole.items, 0..) |v, i| {
+                        if (!(v.to > v.from and v.to - v.from <= unescape.Unescaper.text_per_byte)) {
+                            std.debug.print("  span {d}..{d} of {any}\n", .{ v.from, v.to, text[0..len] });
+                            return error.SpanTooLong;
+                        }
+                        if (i > 0) {
+                            const p = whole.items[i - 1];
+                            try testing.expect((v.from == p.from and v.to == p.to) or v.from >= p.to);
+                        }
+                    }
+                    runs += 1;
                 }
             }
-            runs += 1;
+            ctx.shard_runs[worker_idx] = runs;
         }
-    }
-    try testing.expectEqual(@as(usize, 40_000), runs);
+    };
+    try parallel.parallelWorkers(workers_max, total_iters, Ctx{ .shard_runs = &shard_runs }, Runner.run);
+    var total_runs: usize = 0;
+    for (shard_runs) |r| total_runs += r;
+    try testing.expectEqual(@as(usize, 40_000), total_runs);
 }
 
 const Writer = enum { url_symbols, url_all, json_php, json_net, json_u, html_hex, html_dec, html_named, html_zeros };
 
-fn write(w: Writer, s: []const u8) ![]u8 {
+fn write(alloc: std.mem.Allocator, w: Writer, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
     for (s) |c| {
         const sym = !std.ascii.isAlphanumeric(c);
         switch (w) {
-            .url_symbols => if (sym) try out.print(gpa, "%{X:0>2}", .{c}) else try out.append(gpa, c),
-            .url_all => try out.print(gpa, "%{x:0>2}", .{c}),
-            .json_php => if (c == '/' or c == '\\' or c == '"') try out.print(gpa, "\\{c}", .{c}) else try out.append(gpa, c),
-            .json_net => if (c == '+' or c == '&' or c == '<' or c == '>' or c == '%' or c == '#') try out.print(gpa, "\\u{X:0>4}", .{c}) else if (c == '\\' or c == '"') try out.print(gpa, "\\{c}", .{c}) else try out.append(gpa, c),
-            .json_u => if (sym) try out.print(gpa, "\\u{x:0>4}", .{c}) else try out.append(gpa, c),
-            .html_hex => if (sym) try out.print(gpa, "&#x{X};", .{c}) else try out.append(gpa, c),
-            .html_dec => if (sym) try out.print(gpa, "&#{d};", .{c}) else try out.append(gpa, c),
+            .url_symbols => if (sym) try out.print(alloc, "%{X:0>2}", .{c}) else try out.append(alloc, c),
+            .url_all => try out.print(alloc, "%{x:0>2}", .{c}),
+            .json_php => if (c == '/' or c == '\\' or c == '"') try out.print(alloc, "\\{c}", .{c}) else try out.append(alloc, c),
+            .json_net => if (c == '+' or c == '&' or c == '<' or c == '>' or c == '%' or c == '#') try out.print(alloc, "\\u{X:0>4}", .{c}) else if (c == '\\' or c == '"') try out.print(alloc, "\\{c}", .{c}) else try out.append(alloc, c),
+            .json_u => if (sym) try out.print(alloc, "\\u{x:0>4}", .{c}) else try out.append(alloc, c),
+            .html_hex => if (sym) try out.print(alloc, "&#x{X};", .{c}) else try out.append(alloc, c),
+            .html_dec => if (sym) try out.print(alloc, "&#{d};", .{c}) else try out.append(alloc, c),
             .html_named => switch (c) {
-                '/' => try out.appendSlice(gpa, "&sol;"),
-                '+' => try out.appendSlice(gpa, "&plus;"),
-                '=' => try out.appendSlice(gpa, "&equals;"),
-                '&' => try out.appendSlice(gpa, "&amp;"),
-                '%' => try out.appendSlice(gpa, "&percnt;"),
-                '\\' => try out.appendSlice(gpa, "&bsol;"),
-                '#' => try out.appendSlice(gpa, "&num;"),
-                ';' => try out.appendSlice(gpa, "&semi;"),
-                else => try out.append(gpa, c),
+                '/' => try out.appendSlice(alloc, "&sol;"),
+                '+' => try out.appendSlice(alloc, "&plus;"),
+                '=' => try out.appendSlice(alloc, "&equals;"),
+                '&' => try out.appendSlice(alloc, "&amp;"),
+                '%' => try out.appendSlice(alloc, "&percnt;"),
+                '\\' => try out.appendSlice(alloc, "&bsol;"),
+                '#' => try out.appendSlice(alloc, "&num;"),
+                ';' => try out.appendSlice(alloc, "&semi;"),
+                else => try out.append(alloc, c),
             },
-            .html_zeros => if (sym) try out.print(gpa, "&#x0000{X:0>2};", .{c}) else try out.append(gpa, c),
+            .html_zeros => if (sym) try out.print(alloc, "&#x0000{X:0>2};", .{c}) else try out.append(alloc, c),
         }
     }
-    return out.toOwnedSlice(gpa);
+    return out.toOwnedSlice(alloc);
 }
 
 fn readerOf(w: Writer) Reader {
@@ -698,59 +735,80 @@ fn readerOf(w: Writer) Reader {
 }
 
 test "fuzz: a random key written by one or two random writers is unreadable after the boundary, in both modes" {
-    var prng = std.Random.DefaultPrng.init(20261203);
-    const rnd = prng.random();
-    const b64 = std.base64.standard_alphabet_chars;
-    var leaked: usize = 0;
-    var tried: usize = 0;
-    for (0..3_000) |_| {
-        // A key of 24 to 64 base64 characters with a symbol at most 11 characters apart.
-        var key: [64]u8 = undefined;
-        const len = 24 + rnd.uintLessThan(usize, 41);
-        for (key[0..len], 0..) |*c, i| c.* = if (i % (4 + rnd.uintLessThan(usize, 8)) == 3) "/+="[rnd.uintLessThan(usize, 3)] else b64[rnd.uintLessThan(usize, 62)];
-        const k = key[0..len];
-        const n_writers = 1 + rnd.uintLessThan(usize, 2);
-        var chain: [2]Writer = undefined;
-        for (chain[0..n_writers]) |*w| w.* = @fromBackingInt(@intCast(rnd.uintLessThan(usize, std.enums.values(Writer).len)));
-        var text = try gpa.dupe(u8, k);
-        defer gpa.free(text);
-        for (chain[0..n_writers]) |w| {
-            const next = try write(w, text);
-            gpa.free(text);
-            text = next;
-        }
-        const doc = try std.fmt.allocPrint(gpa, "{{\"a\":1,\"x\":\"{s}\",\"z\":\"tail text\"}}\n", .{text});
-        defer gpa.free(doc);
-        var readers: [2]Reader = undefined;
-        for (0..n_writers) |i| readers[i] = readerOf(chain[n_writers - 1 - i]);
-        inline for (.{ match.Mode.runs, match.Mode.whole }) |mode| {
-            const mask = try gpa.alloc(u8, len);
-            defer gpa.free(mask);
-            @memset(mask, '#');
-            var set = try match.Set.init(gpa, &.{.{ .value = k, .mask = mask }}, .{ .mode = mode });
-            defer set.deinit(gpa);
-            const plain = try programReads(doc, readers[0..n_writers]);
-            defer gpa.free(plain);
-            if (std.mem.find(u8, plain, k) != null) {
-                tried += 1;
-                const got = try throughStream(&set, doc, rnd);
-                defer gpa.free(got);
-                const held = try throughHeld(&set, doc);
-                defer gpa.free(held);
-                for ([_][]const u8{ got, held }) |out| {
-                    const read = try programReads(out, readers[0..n_writers]);
-                    defer gpa.free(read);
-                    const found = switch (mode) {
-                        .whole => std.mem.find(u8, read, k) != null,
-                        .runs => firstRun(read, k, 12) != null,
-                    };
-                    if (found) {
-                        leaked += 1;
-                        if (leaked <= 5) std.debug.print("  {t} {any}: {s}\n", .{ mode, chain[0..n_writers], doc });
+    const parallel = @import("parallel_test.zig");
+    const total_iters: usize = 3_000;
+    const workers_max = 16;
+    const Tally = struct { tried: usize = 0, leaked: usize = 0 };
+    var shard_tallies: [workers_max]Tally = @splat(.{});
+    const Ctx = struct {
+        tallies: *[workers_max]Tally,
+    };
+    const Runner = struct {
+        fn run(worker_idx: usize, n_workers: usize, w_gpa: std.mem.Allocator, ctx: Ctx) anyerror!void {
+            const b64 = std.base64.standard_alphabet_chars;
+            var leaked: usize = 0;
+            var tried: usize = 0;
+            var iter: usize = worker_idx;
+            while (iter < total_iters) : (iter += n_workers) {
+                var prng = std.Random.DefaultPrng.init(20261203 +% @as(u64, iter) *% 0x9e3779b97f4a7c15);
+                const rnd = prng.random();
+                // A key of 24 to 64 base64 characters with a symbol at most 11 characters apart.
+                var key: [64]u8 = undefined;
+                const len = 24 + rnd.uintLessThan(usize, 41);
+                for (key[0..len], 0..) |*c, i| c.* = if (i % (4 + rnd.uintLessThan(usize, 8)) == 3) "/+="[rnd.uintLessThan(usize, 3)] else b64[rnd.uintLessThan(usize, 62)];
+                const k = key[0..len];
+                const n_writers = 1 + rnd.uintLessThan(usize, 2);
+                var chain: [2]Writer = undefined;
+                for (chain[0..n_writers]) |*w| w.* = @fromBackingInt(@intCast(rnd.uintLessThan(usize, std.enums.values(Writer).len)));
+                var text = try w_gpa.dupe(u8, k);
+                defer w_gpa.free(text);
+                for (chain[0..n_writers]) |w| {
+                    const next = try write(w_gpa, w, text);
+                    w_gpa.free(text);
+                    text = next;
+                }
+                const doc = try std.fmt.allocPrint(w_gpa, "{{\"a\":1,\"x\":\"{s}\",\"z\":\"tail text\"}}\n", .{text});
+                defer w_gpa.free(doc);
+                var readers: [2]Reader = undefined;
+                for (0..n_writers) |i| readers[i] = readerOf(chain[n_writers - 1 - i]);
+                inline for (.{ match.Mode.runs, match.Mode.whole }) |mode| {
+                    const mask = try w_gpa.alloc(u8, len);
+                    defer w_gpa.free(mask);
+                    @memset(mask, '#');
+                    var set = try match.Set.init(w_gpa, &.{.{ .value = k, .mask = mask }}, .{ .mode = mode });
+                    defer set.deinit(w_gpa);
+                    const plain = try programReadsWith(w_gpa, doc, readers[0..n_writers]);
+                    defer w_gpa.free(plain);
+                    if (std.mem.find(u8, plain, k) != null) {
+                        tried += 1;
+                        const got = try throughStreamWith(w_gpa, &set, doc, rnd);
+                        defer w_gpa.free(got);
+                        const held = try throughHeldWith(w_gpa, &set, doc);
+                        defer w_gpa.free(held);
+                        for ([_][]const u8{ got, held }) |out| {
+                            const read = try programReadsWith(w_gpa, out, readers[0..n_writers]);
+                            defer w_gpa.free(read);
+                            const found = switch (mode) {
+                                .whole => std.mem.find(u8, read, k) != null,
+                                .runs => firstRun(read, k, 12) != null,
+                            };
+                            if (found) {
+                                leaked += 1;
+                                if (leaked <= 5) std.debug.print("  {t} {any}: {s}\n", .{ mode, chain[0..n_writers], doc });
+                            }
+                        }
                     }
                 }
             }
+            ctx.tallies[worker_idx] = .{ .tried = tried, .leaked = leaked };
         }
+    };
+    try parallel.parallelWorkers(workers_max, total_iters, Ctx{ .tallies = &shard_tallies }, Runner.run);
+    var tried: usize = 0;
+    var leaked: usize = 0;
+    for (shard_tallies) |t| {
+        tried += t.tried;
+        leaked += t.leaked;
     }
     std.debug.print("  {d} keys a reader reads back, {d} of {d} outputs still readable\n", .{ tried, leaked, 2 * tried });
     try testing.expect(tried > 5_000);

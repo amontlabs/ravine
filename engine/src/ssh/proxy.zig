@@ -672,18 +672,71 @@ const RemoteSetup = struct {
 
     /// What the stand-in was run with, or null when it never ran.
     fn ranWith(self: *const RemoteSetup) !?[]u8 {
-        return sys.readFileAlloc(testing.allocator, self.ran, 4096) catch |err| switch (err) {
+        return self.ranWithAlloc(testing.allocator);
+    }
+
+    fn ranWithAlloc(self: *const RemoteSetup, gpa: std.mem.Allocator) !?[]u8 {
+        return sys.readFileAlloc(gpa, self.ran, 4096) catch |err| switch (err) {
             error.NotFound => null,
             else => |e| e,
         };
     }
 };
 
+fn runProxyCasesParallel(
+    comptime count: usize,
+    ctx: anytype,
+    comptime func: fn (usize, std.mem.Allocator, @TypeOf(ctx)) anyerror!void,
+) !void {
+    const Worker = struct {
+        idx: usize = 0,
+        ctx: @TypeOf(ctx) = undefined,
+        gpa: std.heap.DebugAllocator(.{}) = .init,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            func(w.idx, w.gpa.allocator(), w.ctx) catch |err| {
+                w.err = err;
+            };
+        }
+    };
+    var workers: [count]Worker = @splat(.{});
+    var threads: [count]std.Thread = undefined;
+    var spawned: usize = 0;
+    var deinited = false;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        if (!deinited) {
+            for (0..count) |i| _ = workers[i].gpa.deinit();
+        }
+    }
+    for (0..count) |i| {
+        workers[i] = .{ .idx = i, .ctx = ctx };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+    deinited = true;
+    var leaked = false;
+    for (0..count) |i| {
+        switch (workers[i].gpa.deinit()) {
+            .leak => leaked = true,
+            .ok => {},
+        }
+    }
+    for (workers) |w| {
+        if (w.err) |err| return err;
+    }
+    try testing.expect(!leaked);
+}
+
 test "remote-ssh-hop-refuses-forbidden-forwarding-locally: a connection that forwards the agent or a port is refused here, before any session to the host" {
     var setup: RemoteSetup = undefined;
     try setup.make();
     defer setup.td.remove();
-    const cases = [_]struct { args: []const []const u8, reason: guard.Reason }{
+    const Case = struct { args: []const []const u8, reason: guard.Reason };
+    const cases = [_]Case{
         .{ .args = &.{"-A"}, .reason = .forward_agent },
         .{ .args = &.{ "-o", "ForwardAgent=yes" }, .reason = .forward_agent },
         .{ .args = &.{ "-R", "1080" }, .reason = .remote_forward },
@@ -693,29 +746,43 @@ test "remote-ssh-hop-refuses-forbidden-forwarding-locally: a connection that for
         .{ .args = &.{ "-o", "SendEnv=AWS_*" }, .reason = .send_env },
         .{ .args = &.{ "-o", "StrictHostKeyChecking=no" }, .reason = .host_key_checking },
     };
-    for (cases) |case| {
-        var storage: [32][]const u8 = undefined;
-        const parent = parentFor(setup.cfg, case.args, "main.devbox", &storage);
-        var hop = setup.hop();
-        const in = try pipeFds();
-        const out = try pipeFds();
-        const failure = serveRemote(testing.allocator, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
-        switch (failure) {
-            .refused => |*h| {
-                try testing.expectEqual(case.reason, h.reason);
-                try testing.expect(!h.outer);
-            },
-            else => return error.TestUnexpectedResult,
+    const Ctx = struct { setup: *const RemoteSetup, cases: []const Case };
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, ctx: Ctx) !void {
+            const case = ctx.cases[idx];
+            var storage: [32][]const u8 = undefined;
+            const parent = parentFor(ctx.setup.cfg, case.args, "main.devbox", &storage);
+            var hop = ctx.setup.hop();
+            const in = try pipeFds();
+            defer {
+                sys.close(in[0]);
+                sys.close(in[1]);
+            }
+            const out = try pipeFds();
+            var out_write_open = true;
+            defer {
+                if (out_write_open) sys.close(out[1]);
+                sys.close(out[0]);
+            }
+            const failure = serveRemote(w_gpa, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
+            switch (failure) {
+                .refused => |*h| {
+                    try testing.expectEqual(case.reason, h.reason);
+                    try testing.expect(!h.outer);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+            // No session was asked for: the stand-in ssh never ran, and nothing was written to ssh.
+            try testing.expect(!hop.asked);
+            try testing.expect(hop.session == null);
+            sys.close(out[1]);
+            out_write_open = false;
+            var one: [1]u8 = undefined;
+            try testing.expectEqual(@as(usize, 0), try sys.readFull(out[0], &one));
         }
-        // No session was asked for: the stand-in ssh never ran, and nothing was written to ssh.
-        try testing.expect(!hop.asked);
-        try testing.expect(hop.session == null);
-        try testing.expect((try setup.ranWith()) == null);
-        sys.close(out[1]);
-        var one: [1]u8 = undefined;
-        try testing.expectEqual(@as(usize, 0), try sys.readFull(out[0], &one));
-        for ([_]Fd{ in[0], in[1], out[0] }) |fd| sys.close(fd);
-    }
+    };
+    try runProxyCasesParallel(cases.len, Ctx{ .setup = &setup, .cases = &cases }, Runner.run);
+    try testing.expect((try setup.ranWith()) == null);
 }
 
 const RemoteRun = struct {
@@ -763,83 +830,112 @@ test "remote-computer-reached-over-ssh-relay-with-local-guard: a plain connectio
 }
 
 test "a connection to a computer of another host is checked against that host's entry, and its data directory is given to the host" {
-    var setup: RemoteSetup = undefined;
-    try setup.make();
-    defer setup.td.remove();
-    // The entry of this machine's computer 7 is no entry of devbox's: no session is started.
-    {
-        var storage: [32][]const u8 = undefined;
-        const parent = parentFor(setup.cfg, &.{}, "main", &storage);
-        var hop = setup.hop();
-        const out = try pipeFds();
-        const failure = serveRemote(testing.allocator, parent, 7, &hop, .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
-        switch (failure) {
-            .refused => |*h| try testing.expectEqual(guard.Reason.other_computer, h.reason),
-            else => return error.TestUnexpectedResult,
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, _: void) !void {
+            var setup: RemoteSetup = undefined;
+            try setup.make();
+            defer setup.td.remove();
+            switch (idx) {
+                0 => {
+                    // The entry of this machine's computer 7 is no entry of devbox's: no session is started.
+                    var storage: [32][]const u8 = undefined;
+                    const parent = parentFor(setup.cfg, &.{}, "main", &storage);
+                    var hop = setup.hop();
+                    const out = try pipeFds();
+                    defer {
+                        sys.close(out[0]);
+                        sys.close(out[1]);
+                    }
+                    const failure = serveRemote(w_gpa, parent, 7, &hop, .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
+                    switch (failure) {
+                        .refused => |*h| try testing.expectEqual(guard.Reason.other_computer, h.reason),
+                        else => return error.TestUnexpectedResult,
+                    }
+                    try testing.expect(!hop.asked);
+                    const ran = try setup.ranWithAlloc(w_gpa);
+                    defer if (ran) |s| w_gpa.free(s);
+                    try testing.expect(ran == null);
+                },
+                1 => {
+                    // Nor is devbox's entry one of this machine: its helper is never asked.
+                    var storage: [32][]const u8 = undefined;
+                    const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+                    const computer = try pair();
+                    defer {
+                        sys.close(computer[0]);
+                        sys.close(computer[1]);
+                    }
+                    var fixed: FixedReach = .{ .fd = computer[0] };
+                    const out = try pipeFds();
+                    defer {
+                        sys.close(out[0]);
+                        sys.close(out[1]);
+                    }
+                    const failure = serve(w_gpa, parent, 7, fixed.reach(), .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
+                    switch (failure) {
+                        .refused => |*h| try testing.expectEqual(guard.Reason.other_computer, h.reason),
+                        else => return error.TestUnexpectedResult,
+                    }
+                    try testing.expectEqual(@as(u64, 0), fixed.asked);
+                },
+                2 => {
+                    // A host registered with a data directory of its own is given it.
+                    var storage: [32][]const u8 = undefined;
+                    const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+                    var hop = setup.hop();
+                    hop.remote_data = "/srv/ravine";
+                    const in = try pipeFds();
+                    sys.close(in[1]);
+                    defer sys.close(in[0]);
+                    const out = try pipeFds();
+                    defer {
+                        sys.close(out[0]);
+                        sys.close(out[1]);
+                    }
+                    try testing.expect(serveRemote(w_gpa, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) == null);
+                    const ran = (try setup.ranWithAlloc(w_gpa)) orelse return error.TestUnexpectedResult;
+                    defer w_gpa.free(ran);
+                    try testing.expectEqualStrings("me@devbox.example ravine proxy-vm 7 --data /srv/ravine\n", ran);
+                },
+                3 => {
+                    // A host registered with an absolute ravine path runs it instead of bare ravine.
+                    var storage: [32][]const u8 = undefined;
+                    const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+                    var hop = setup.hop();
+                    hop.remote_data = "/srv/ravine";
+                    hop.remote_ravine = "/home/u/.local/bin/ravine";
+                    const in = try pipeFds();
+                    sys.close(in[1]);
+                    defer sys.close(in[0]);
+                    const out = try pipeFds();
+                    defer {
+                        sys.close(out[0]);
+                        sys.close(out[1]);
+                    }
+                    try testing.expect(serveRemote(w_gpa, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) == null);
+                    const ran = (try setup.ranWithAlloc(w_gpa)) orelse return error.TestUnexpectedResult;
+                    defer w_gpa.free(ran);
+                    try testing.expectEqualStrings("me@devbox.example /home/u/.local/bin/ravine proxy-vm 7 --data /srv/ravine\n", ran);
+                },
+                4 => {
+                    // A target ssh would read as an option starts nothing.
+                    var storage: [32][]const u8 = undefined;
+                    const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
+                    var hop = setup.hop();
+                    hop.target = "-oProxyCommand=evil";
+                    const out = try pipeFds();
+                    defer {
+                        sys.close(out[0]);
+                        sys.close(out[1]);
+                    }
+                    const failure = serveRemote(w_gpa, parent, 7, &hop, .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
+                    try testing.expect(failure == .unreachable_host);
+                },
+                else => unreachable,
+            }
         }
-        try testing.expect(!hop.asked);
-        try testing.expect((try setup.ranWith()) == null);
-        sys.close(out[0]);
-        sys.close(out[1]);
-    }
-    // Nor is devbox's entry one of this machine: its helper is never asked.
-    {
-        var storage: [32][]const u8 = undefined;
-        const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
-        const computer = try pair();
-        var fixed: FixedReach = .{ .fd = computer[0] };
-        const out = try pipeFds();
-        const failure = serve(testing.allocator, parent, 7, fixed.reach(), .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
-        switch (failure) {
-            .refused => |*h| try testing.expectEqual(guard.Reason.other_computer, h.reason),
-            else => return error.TestUnexpectedResult,
-        }
-        try testing.expectEqual(@as(u64, 0), fixed.asked);
-        for ([_]Fd{ out[0], out[1], computer[0], computer[1] }) |fd| sys.close(fd);
-    }
-    // A host registered with a data directory of its own is given it.
-    {
-        var storage: [32][]const u8 = undefined;
-        const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
-        var hop = setup.hop();
-        hop.remote_data = "/srv/ravine";
-        const in = try pipeFds();
-        const out = try pipeFds();
-        sys.close(in[1]);
-        try testing.expect(serveRemote(testing.allocator, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) == null);
-        const ran = (try setup.ranWith()) orelse return error.TestUnexpectedResult;
-        defer testing.allocator.free(ran);
-        try testing.expectEqualStrings("me@devbox.example ravine proxy-vm 7 --data /srv/ravine\n", ran);
-        for ([_]Fd{ in[0], out[0], out[1] }) |fd| sys.close(fd);
-    }
-    // A host registered with an absolute ravine path runs it instead of bare ravine.
-    {
-        var storage: [32][]const u8 = undefined;
-        const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
-        var hop = setup.hop();
-        hop.remote_data = "/srv/ravine";
-        hop.remote_ravine = "/home/u/.local/bin/ravine";
-        const in = try pipeFds();
-        const out = try pipeFds();
-        sys.close(in[1]);
-        try testing.expect(serveRemote(testing.allocator, parent, 7, &hop, .{ .stdin = in[0], .stdout = out[1] }, .{}) == null);
-        const ran = (try setup.ranWith()) orelse return error.TestUnexpectedResult;
-        defer testing.allocator.free(ran);
-        try testing.expectEqualStrings("me@devbox.example /home/u/.local/bin/ravine proxy-vm 7 --data /srv/ravine\n", ran);
-        for ([_]Fd{ in[0], out[0], out[1] }) |fd| sys.close(fd);
-    }
-    // A target ssh would read as an option starts nothing.
-    {
-        var storage: [32][]const u8 = undefined;
-        const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
-        var hop = setup.hop();
-        hop.target = "-oProxyCommand=evil";
-        const out = try pipeFds();
-        const failure = serveRemote(testing.allocator, parent, 7, &hop, .{ .stdout = out[1] }, .{}) orelse return error.TestUnexpectedResult;
-        try testing.expect(failure == .unreachable_host);
-        sys.close(out[0]);
-        sys.close(out[1]);
-    }
+    };
+    try runProxyCasesParallel(5, {}, Runner.run);
 }
 
 const Setup = struct {
@@ -947,7 +1043,8 @@ test "a refused connection is never connected, and says why" {
     var setup: Setup = undefined;
     try setup.make(9, "");
     defer setup.td.remove();
-    const cases = [_]struct { args: []const []const u8, reason: guard.Reason }{
+    const Case = struct { args: []const []const u8, reason: guard.Reason };
+    const cases = [_]Case{
         .{ .args = &.{"-A"}, .reason = .forward_agent },
         .{ .args = &.{"-X"}, .reason = .forward_x11 },
         .{ .args = &.{ "-R", "1080" }, .reason = .remote_forward },
@@ -956,32 +1053,44 @@ test "a refused connection is never connected, and says why" {
         .{ .args = &.{ "-o", "EnableEscapeCommandline=yes" }, .reason = .escape_commandline },
         .{ .args = &.{ "-o", "KbdInteractiveAuthentication=yes" }, .reason = .keyboard_login },
     };
-    for (cases) |case| {
-        var storage: [32][]const u8 = undefined;
-        const parent = parentOf(setup.cfg, case.args, &storage);
-        const computer = try pair();
-        var fixed: FixedReach = .{ .fd = computer[0] };
-        const ssh_side = try pair();
-        const failure = serve(testing.allocator, parent, 9, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) orelse return error.TestUnexpectedResult;
-        switch (failure) {
-            .refused => |*h| {
-                try testing.expectEqual(case.reason, h.reason);
-                var text: [512]u8 = undefined;
-                var w: Writer = .fixed(&text);
-                try describe(&w, failure);
-                try testing.expect(std.mem.startsWith(u8, w.buffered(), "connection refused: "));
-            },
-            else => return error.TestUnexpectedResult,
+    const Ctx = struct { cfg: []const u8, cases: []const Case };
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, ctx: Ctx) !void {
+            const case = ctx.cases[idx];
+            var storage: [32][]const u8 = undefined;
+            const parent = parentOf(ctx.cfg, case.args, &storage);
+            const computer = try pair();
+            defer {
+                sys.close(computer[0]);
+                sys.close(computer[1]);
+            }
+            var fixed: FixedReach = .{ .fd = computer[0] };
+            const ssh_side = try pair();
+            var ssh_write_open = true;
+            defer {
+                if (ssh_write_open) sys.close(ssh_side[1]);
+                sys.close(ssh_side[0]);
+            }
+            const failure = serve(w_gpa, parent, 9, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) orelse return error.TestUnexpectedResult;
+            switch (failure) {
+                .refused => |*h| {
+                    try testing.expectEqual(case.reason, h.reason);
+                    var text: [512]u8 = undefined;
+                    var w: Writer = .fixed(&text);
+                    try describe(&w, failure);
+                    try testing.expect(std.mem.startsWith(u8, w.buffered(), "connection refused: "));
+                },
+                else => return error.TestUnexpectedResult,
+            }
+            // No connection was asked for, and nothing was passed to ssh.
+            try testing.expectEqual(@as(u64, 0), fixed.asked);
+            sys.close(ssh_side[1]);
+            ssh_write_open = false;
+            var one: [1]u8 = undefined;
+            try testing.expectEqual(@as(usize, 0), try sys.readFull(ssh_side[0], &one));
         }
-        // No connection was asked for, and nothing was passed to ssh.
-        try testing.expectEqual(@as(u64, 0), fixed.asked);
-        sys.close(ssh_side[1]);
-        var one: [1]u8 = undefined;
-        try testing.expectEqual(@as(usize, 0), try sys.readFull(ssh_side[0], &one));
-        sys.close(ssh_side[0]);
-        sys.close(computer[0]);
-        sys.close(computer[1]);
-    }
+    };
+    try runProxyCasesParallel(cases.len, Ctx{ .cfg = setup.cfg, .cases = &cases }, Runner.run);
 }
 
 test "a parent that is not ssh, or has no readable settings, is refused before anything runs" {
@@ -1079,59 +1188,88 @@ test "a jump hop, which forwards standard streams, is checked with the ssh that 
     var setup: Setup = undefined;
     try setup.make(1, jumped_host_entry);
     defer setup.td.remove();
-    const computer = try pair();
-    defer sys.close(computer[1]);
-    const ssh_side = try pair();
-    defer sys.close(ssh_side[0]);
-    defer sys.close(ssh_side[1]);
-    var fixed: FixedReach = .{ .fd = computer[0] };
 
-    var inner_storage: [32][]const u8 = undefined;
-    var inner = parentOf(setup.cfg, &.{ "-W", "localhost:22" }, &inner_storage);
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, cfg: []const u8) !void {
+            const computer = try pair();
+            var computer_0_owned = true;
+            defer {
+                if (computer_0_owned) sys.close(computer[0]);
+                sys.close(computer[1]);
+            }
+            const ssh_side = try pair();
+            defer {
+                sys.close(ssh_side[0]);
+                sys.close(ssh_side[1]);
+            }
+            var fixed: FixedReach = .{ .fd = computer[0] };
+            var inner_storage: [32][]const u8 = undefined;
+            var inner = parentOf(cfg, &.{ "-W", "localhost:22" }, &inner_storage);
 
-    // No ssh jumped: nothing says who the outer connection forwards for.
-    const alone = serve(testing.allocator, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) orelse return error.TestUnexpectedResult;
-    try testing.expect(alone == .stdio_without_outer);
-    try testing.expectEqual(@as(u64, 0), fixed.asked);
-
-    // `ssh -J main -A -R 1080 localhost`: the outer ssh forwards the agent and a remote port to
-    // the computer's own sshd, through this hop.
-    const hostile_args = [_][]const u8{ "ssh", "-F", setup.cfg, "-J", "main", "-A", "-R", "1080", "localhost" };
-    const hostile: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &hostile_args };
-    inner.outer = &hostile;
-    const refused = serve(testing.allocator, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) orelse return error.TestUnexpectedResult;
-    switch (refused) {
-        .refused => |*h| {
-            try testing.expect(h.outer);
-            // ssh prints the remote forward and the agent in its own order.
-            try testing.expect(h.reason == .forward_agent or h.reason == .remote_forward);
-        },
-        else => return error.TestUnexpectedResult,
-    }
-    try testing.expectEqual(@as(u64, 0), fixed.asked);
-
-    // The same with only a remote forward, and with a sign-in the computer could ask for.
-    const reverse_args = [_][]const u8{ "ssh", "-F", setup.cfg, "-J", "main", "-R", "1080", "localhost" };
-    const reverse: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &reverse_args };
-    inner.outer = &reverse;
-    try testing.expect(serve(testing.allocator, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) != null);
-    const weak_args = [_][]const u8{ "ssh", "-F", setup.cfg, "-J", "main", "-o", "KbdInteractiveAuthentication=yes", "localhost" };
-    const weak: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &weak_args };
-    inner.outer = &weak;
-    try testing.expect(serve(testing.allocator, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) != null);
-    // An outer that is no ssh is no one to vouch.
-    const shell: Parent = .{ .exe_path = "/bin/sh", .args = &.{ "sh", "-c", "ssh -J main localhost" } };
-    inner.outer = &shell;
-    try testing.expect(serve(testing.allocator, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) != null);
-
-    // An outer that forwards only what is allowed lets the hop through.
-    const clean_args = [_][]const u8{ "ssh", "-F", setup.cfg, "-J", "main", "-L", "1:h:2", "localhost" };
-    const clean: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &clean_args };
-    inner.outer = &clean;
-    try testing.expect(serve(testing.allocator, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{}) == null);
-    try testing.expectEqual(@as(u64, 1), fixed.asked);
-    const got = try fdpass.recv(ssh_side[0]);
-    sys.close(got);
+            switch (idx) {
+                0 => {
+                    // No ssh jumped: nothing says who the outer connection forwards for.
+                    const alone = serve(w_gpa, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) orelse return error.TestUnexpectedResult;
+                    try testing.expect(alone == .stdio_without_outer);
+                    try testing.expectEqual(@as(u64, 0), fixed.asked);
+                },
+                1 => {
+                    // `ssh -J main -A -R 1080 localhost`: the outer ssh forwards the agent and a remote port to
+                    // the computer's own sshd, through this hop.
+                    const hostile_args = [_][]const u8{ "ssh", "-F", cfg, "-J", "main", "-A", "-R", "1080", "localhost" };
+                    const hostile: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &hostile_args };
+                    inner.outer = &hostile;
+                    const refused = serve(w_gpa, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) orelse return error.TestUnexpectedResult;
+                    switch (refused) {
+                        .refused => |*h| {
+                            try testing.expect(h.outer);
+                            // ssh prints the remote forward and the agent in its own order.
+                            try testing.expect(h.reason == .forward_agent or h.reason == .remote_forward);
+                        },
+                        else => return error.TestUnexpectedResult,
+                    }
+                    try testing.expectEqual(@as(u64, 0), fixed.asked);
+                },
+                2 => {
+                    // The same with only a remote forward.
+                    const reverse_args = [_][]const u8{ "ssh", "-F", cfg, "-J", "main", "-R", "1080", "localhost" };
+                    const reverse: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &reverse_args };
+                    inner.outer = &reverse;
+                    try testing.expect(serve(w_gpa, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) != null);
+                    try testing.expectEqual(@as(u64, 0), fixed.asked);
+                },
+                3 => {
+                    // And with a sign-in the computer could ask for.
+                    const weak_args = [_][]const u8{ "ssh", "-F", cfg, "-J", "main", "-o", "KbdInteractiveAuthentication=yes", "localhost" };
+                    const weak: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &weak_args };
+                    inner.outer = &weak;
+                    try testing.expect(serve(w_gpa, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) != null);
+                    try testing.expectEqual(@as(u64, 0), fixed.asked);
+                },
+                4 => {
+                    // An outer that is no ssh is no one to vouch.
+                    const shell: Parent = .{ .exe_path = "/bin/sh", .args = &.{ "sh", "-c", "ssh -J main localhost" } };
+                    inner.outer = &shell;
+                    try testing.expect(serve(w_gpa, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) != null);
+                    try testing.expectEqual(@as(u64, 0), fixed.asked);
+                },
+                5 => {
+                    // An outer that forwards only what is allowed lets the hop through.
+                    const clean_args = [_][]const u8{ "ssh", "-F", cfg, "-J", "main", "-L", "1:h:2", "localhost" };
+                    const clean: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &clean_args };
+                    inner.outer = &clean;
+                    const res = serve(w_gpa, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{});
+                    if (fixed.asked != 0) computer_0_owned = false;
+                    try testing.expect(res == null);
+                    try testing.expectEqual(@as(u64, 1), fixed.asked);
+                    const got = try fdpass.recv(ssh_side[0]);
+                    sys.close(got);
+                },
+                else => unreachable,
+            }
+        }
+    };
+    try runProxyCasesParallel(6, setup.cfg, Runner.run);
 }
 
 test "an outer ssh above a parent that is no jump is checked too" {
@@ -1286,17 +1424,22 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
     defer setup.td.remove();
     var prng = std.Random.DefaultPrng.init(0xc4a1);
     const random = prng.random();
-    var allowed: usize = 0;
-    var refused: usize = 0;
-    for (0..60) |_| {
+
+    const ChainCase = struct {
+        outers: usize = 0,
+        storages: [3][40][]const u8 = undefined,
+        arg_lens: [3]usize = .{ 0, 0, 0 },
+        model_refused: bool = false,
+    };
+    var cases: [60]ChainCase = undefined;
+    for (&cases) |*case| {
+        case.* = .{};
         // The chain: the ssh that started the proxy, and 0 to 2 that jumped.
-        var storages: [3][40][]const u8 = undefined;
-        var parents: [3]Parent = undefined;
-        var model_refused = false;
         const outers = random.uintLessThan(usize, 3);
+        case.outers = outers;
         for (0..outers + 1) |level| {
             var n: usize = 0;
-            const st = &storages[level];
+            const st = &case.storages[level];
             st[n] = "ssh";
             st[n + 1] = "-F";
             st[n + 2] = setup.cfg;
@@ -1314,46 +1457,140 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
                     st[n] = a;
                     n += 1;
                 }
-                if (atom.refused and !(atom.cleared_by_stdio and level < outers)) model_refused = true;
+                if (atom.refused and !(atom.cleared_by_stdio and level < outers)) case.model_refused = true;
             }
             st[n] = if (level == 0) "main" else "localhost";
             n += 1;
-            parents[level] = .{ .exe_path = "/usr/bin/ssh", .args = st[0..n] };
+            case.arg_lens[level] = n;
         }
-        for (0..outers) |level| parents[level].outer = &parents[level + 1];
         // The outermost ssh may also be a hop with nothing above it.
         const bare = random.boolean();
         if (bare) {
-            const last = &storages[outers];
-            var n = parents[outers].args.len;
+            const last = &case.storages[outers];
+            var n = case.arg_lens[outers];
             last[n] = "-W";
             last[n + 1] = "localhost:22";
             n += 2;
             // The host stays where it was: options go on after it.
-            parents[outers].args = last[0..n];
-            model_refused = true;
+            case.arg_lens[outers] = n;
+            case.model_refused = true;
         }
-        const computer = try pair();
-        const ssh_side = try pair();
-        var fixed: FixedReach = .{ .fd = computer[0] };
-        const failure = serve(testing.allocator, parents[0], 1, fixed.reach(), .{ .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{});
-        if ((failure != null) != model_refused) {
-            for (parents[0 .. outers + 1]) |p| std.debug.print("{any}\n  ", .{p.args});
-            std.debug.print("failure {any}, model refuses {}\n", .{ failure, model_refused });
-            return error.TestUnexpectedResult;
-        }
-        if (failure == null) {
-            allowed += 1;
-            sys.close(try fdpass.recv(ssh_side[0]));
-        } else {
-            refused += 1;
-            try testing.expectEqual(@as(u64, 0), fixed.asked);
-        }
-        sys.close(ssh_side[0]);
-        sys.close(ssh_side[1]);
-        sys.close(computer[1]);
-        if (failure != null) sys.close(computer[0]);
     }
+
+    const workers_max = 16;
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    const worker_count = @min(workers_max, @max(@as(usize, 1), cpu_count));
+    var next: std.atomic.Value(usize) = .init(0);
+
+    const Worker = struct {
+        cases: []const ChainCase,
+        next: *std.atomic.Value(usize),
+        gpa: std.heap.DebugAllocator(.{}) = .init,
+        allowed: usize = 0,
+        refused: usize = 0,
+        failed: ?struct {
+            index: usize,
+            err: ?anyerror = null,
+            failure: ?Failure = null,
+            asked: u64 = 0,
+        } = null,
+
+        fn run(w: *@This()) void {
+            const alloc = w.gpa.allocator();
+            while (true) {
+                const i = w.next.fetchAdd(1, .monotonic);
+                if (i >= w.cases.len) return;
+                const case = &w.cases[i];
+                var parents: [3]Parent = undefined;
+                for (0..case.outers + 1) |level| {
+                    parents[level] = .{
+                        .exe_path = "/usr/bin/ssh",
+                        .args = case.storages[level][0..case.arg_lens[level]],
+                    };
+                }
+                for (0..case.outers) |level| parents[level].outer = &parents[level + 1];
+
+                const computer = pair() catch |err| {
+                    w.failed = .{ .index = i, .err = err };
+                    return;
+                };
+                var computer_0_owned = true;
+                defer {
+                    if (computer_0_owned) sys.close(computer[0]);
+                    sys.close(computer[1]);
+                }
+                const ssh_side = pair() catch |err| {
+                    w.failed = .{ .index = i, .err = err };
+                    return;
+                };
+                defer {
+                    sys.close(ssh_side[0]);
+                    sys.close(ssh_side[1]);
+                }
+                var fixed: FixedReach = .{ .fd = computer[0] };
+                const failure = serve(alloc, parents[0], 1, fixed.reach(), .{ .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{});
+                if (fixed.asked != 0) computer_0_owned = false;
+                if ((failure != null) != case.model_refused) {
+                    w.failed = .{ .index = i, .failure = failure, .asked = fixed.asked };
+                    return;
+                }
+                if (failure == null) {
+                    w.allowed += 1;
+                    const got = fdpass.recv(ssh_side[0]) catch |err| {
+                        w.failed = .{ .index = i, .err = err };
+                        return;
+                    };
+                    sys.close(got);
+                } else {
+                    w.refused += 1;
+                    if (fixed.asked != 0) {
+                        w.failed = .{ .index = i, .failure = failure, .asked = fixed.asked };
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    var workers: [workers_max]Worker = undefined;
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        for (0..spawned) |i| {
+            _ = workers[i].gpa.deinit();
+        }
+    }
+    for (0..worker_count) |i| {
+        workers[i] = .{ .cases = &cases, .next = &next };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    const joined = spawned;
+    spawned = 0;
+
+    var allowed: usize = 0;
+    var refused: usize = 0;
+    var leak_failed = false;
+    var first_failed: ?usize = null;
+    for (0..joined) |i| {
+        if (workers[i].gpa.deinit() != .ok) leak_failed = true;
+        if (first_failed == null and workers[i].failed != null) first_failed = i;
+        allowed += workers[i].allowed;
+        refused += workers[i].refused;
+    }
+    if (first_failed) |idx| {
+        const f = &workers[idx].failed.?;
+        if (f.err) |err| return err;
+        const case = &cases[f.index];
+        for (0..case.outers + 1) |level| {
+            std.debug.print("{any}\n  ", .{case.storages[level][0..case.arg_lens[level]]});
+        }
+        std.debug.print("failure {any}, model refuses {}, asked {}\n", .{ f.failure, case.model_refused, f.asked });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(!leak_failed);
     try testing.expect(allowed > 5);
     try testing.expect(refused > 5);
 }
