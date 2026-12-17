@@ -5,22 +5,20 @@ description: Composable workflows built on Ravine's core through manifests and i
 
 # Extensions
 
-Ravine's core holds only primitives — computers, the outside record, boundary rules and secrets, checkpoints and forks — and leaves domain workflows to **extensions**.
+Ravine's core stays small — computers, the outside record, boundary rules and secrets, checkpoints and forks — so almost any safeguard, audit or workflow can be built and shared on top as an **extension** without changing core.
 
 :::info[Status]
-Extension manifests, preset packs, classifiers and isolated extension computers are being designed and built incrementally. Track current progress in the [Workshop](https://ravine.sh/workshop#area/extensions).
+Declarative extensions (manifests, host presets, boundary rules, loop-free `.rvn` protocol reading maps and engine-side panels) are built on `main` with seven shipped manifests (`anthropic`, `openai`, `google`, `github`, `npm`, `pypi`, `local-model`). Isolated VM extensions, past-record replay and disposable offline check forks are planned next. Track progress in the [Workshop](https://ravine.sh/workshop#area/extensions).
 :::
 
-## How extensions fit the model
+## Two tiers, untrusted by default
 
-An **extension** is rules, an isolated computer, or both, declared through a **manifest**. The manifest states:
+Ravine splits extensions on whether anything executes:
 
-- The rules the extension adds
-- The recipe of its computer (if it runs code)
-- What **wakes** that computer
-- The scoped tools and **panels** it may use
+1. **Declarative extensions (built)** — Plain readable manifests, presets, rules, loop-free wire reading maps and panel definitions. Nothing executes; Ravine parses them inside the boundary proxy with fixed memory and fail-closed checks.
+2. **Executable extensions (planned next)** — Any extension that runs author code runs inside its own isolated virtual machine, declared by a recipe in its manifest. Importing changes nothing; before install, Ravine shows the rules, wakes, tools and full network paths.
 
-Because an extension that runs code runs inside its own isolated computer with a scoped API, faulty extension code cannot widen another computer's access or corrupt Ravine's state.
+In both tiers, no tool available to an extension can grant access or destroy state, so faulty or untrusted extension code can never widen permissions or corrupt another computer.
 
 ## Rules vs precautions
 
@@ -29,4 +27,4 @@ Ravine ties what an automated action may do to how certain its input is:
 - A **rule** triggers on a **fact** observed outside the VM. It is exact and can `allow`, `hold` or `deny`.
 - A **precaution** triggers on an unverified **report** or a classifier **opinion**. Because it can be wrong, a precaution may only take **protective** actions — actions that grant nothing and destroy nothing (such as holding a request, taking a checkpoint, pausing a computer or alerting you).
 
-Examples built as extensions rather than hardcoded into core include spend budgets, package-age checks, claim-versus-receipt audits, and deploy verification in disposable forks.
+Because every extension builds on the same outside record, boundary holds, offline check forks and panels, workflows like spend budgets, package-age rules, claim-versus-receipt audits, prompt-injection checks and deploy dry-runs all live cleanly outside core and can be inspected and shared across teams.

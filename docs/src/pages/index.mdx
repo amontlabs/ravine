@@ -1,39 +1,46 @@
 ---
 title: Overview
-description: Computers for agents, built on deterministic primitives.
+description: Manage agents in isolated computers around an outside record and safe extensions.
 ---
 
 # Ravine
 
-Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top.
+Ravine is an app and CLI for managing AI agents in isolated computers across Macs and Linux servers, built around an outside record of disk and network activity and an isolated extension layer.
 
-:::warning[Heavy development]
-Ravine is in heavy development. Expect rough edges, breaking changes, no security guarantees and no data migration between versions. Do not keep anything in Ravine that is not backed up.
+:::warning[Early preview]
+Ravine is an early preview and has not had an outside security audit yet. Expect breaking changes without migrations between versions, and back up anything you keep in it.
 :::
 
-## Why Ravine
+## Beyond plain virtual machines
 
-Prompt instructions rely on self-policing. Auto-mode classifiers guess what to allow and can be tricked. Same-machine hooks, logs and keys live in the system the agent controls, where it can read, alter or bypass them.
+Running agents inside isolated computers with off-VM keys and outside network rules is the base layer. On top of that base, Ravine focuses on how you actually work with agents (solo, across machines and with a team):
+
+- **Solo work** — Spin up a full Linux computer from a recipe, run agents without approval prompts, fork the whole machine (files, packages, local databases and ports) for parallel or risky tries, and rewind the entire computer when something breaks.
+- **Across your own machines** — Manage computers on your Mac and your own `x86_64` Linux KVM servers from the same app and CLI, using the same rules, secrets and outside record without a vendor cloud.
+- **Teams and reviews** — Share reproducible recipes so everyone starts from the same setup, share checkpoints or forks, and export outside-recorded receipts showing what actually ran and changed.
+- **Extensions on top of the record** — Ravine logs every disk write, network call and model call outside the VM as untamperable facts. Anyone can write and share extensions on top of that record (e.g. spend budgets, claim audits, prompt-injection checks or testing deploys offline in a disposable fork). Because extensions can never loosen your rules or erase state, you can inspect and run someone else's extension without trusting it.
+
+## Why inside controls fail
+
+Prompt instructions rely on self-policing. Auto-mode classifiers guess what to allow and can still be tricked. Same-machine hooks, logs and keys live in the system the agent controls, where it can read, alter or bypass them.
 
 | | Probabilistic (guesses) | Deterministic (rules and facts) |
 | --- | --- | --- |
 | **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt instructions, agent summaries | Same-machine hooks, local allowlists |
 | **Outside** (agent cannot read or alter) | External classifiers reading logs | **Ravine**: isolated computers with deterministic primitives outside the VM |
 
-Ravine separates full access inside a virtual machine from deterministic control outside it. Agents run with `sudo` inside isolated computers, while host-side processes (`ravine-helper` per computer and the single-threaded Zig `ravine-engine`) enforce network and secret boundaries, record disk and wire facts, and take copy-on-write checkpoints.
+## Building blocks
 
-## Primitives
-
-- [Computers](/primitives/computers) — Isolated Linux (built) and macOS (planned) virtual machines with `sudo` and no access to your host files, ports or local network.
+- [Computers](/primitives/computers) — Peer Linux (built) and macOS (planned) virtual machines across Macs and `x86_64` Linux KVM servers, built from reproducible recipes with no access to your host files, ports or local network.
 - [Outside record](/primitives/outside-record) — Hash-chained disk and network facts recorded outside the VM, kept separate from unverified guest `probe` reports and classifier opinions.
-- [Rules & secrets](/primitives/rules-and-secrets) — Network modes (`open`, `limited`, `closed`) and off-computer secret placeholders swapped only on outbound calls to permitted hosts; boundary rules (`deny > hold > allow`) and holds are planned next.
+- [Rules & secrets](/primitives/rules-and-secrets) — Boundary rules (`deny > hold > allow`), held asks, and off-computer secret placeholders swapped only on outbound calls to permitted hosts.
 - [Rewind & forks](/primitives/rewind-and-forks) — Copy-on-write checkpoints, restore, parallel forks with scoped secrets, and receipts comparing ancestor and descendant checkpoints.
-- [Extensions](/primitives/extensions) — Composable workflows built on top of the core through a manifest, running rules or isolated extension computers without widening access.
+- [Extensions](/primitives/extensions) — Declarative rules, loop-free protocol reading maps and panels (built), plus isolated VM extensions and disposable offline fork checks (planned next) that cannot widen access or break state.
 
 ## What works today
 
-- **Built (MVP):** Linux VMs on Apple Silicon Macs (`libkrun` + arm64 Linux 6.12 + `gvproxy`), `ravine-engine`, `ravine-helper`, `ravine` CLI, native Swift `Ravine.app`, `open`/`limited`/`closed` network modes, off-computer secret placeholders, automatic copy-on-write checkpoints, restore and forks, outside disk and model-traffic recording, `probe` report matching, and JSON-lines receipts.
-- **Planned next:** macOS guest VMs, plain-text recipes, boundary rules and held asks, classifiers and precautions, and isolated extensions. Track every item in the [Workshop](https://ravine.sh/workshop#built).
+- **Built (`main`):** Linux VMs on Apple Silicon Macs (`libkrun` + arm64 Linux 6.12 + `gvproxy`), `x86_64` Linux KVM server hosts and multi-host SSH fleets, `ravine-engine`, `ravine-helper`, `ravine` CLI, native Swift `Ravine.app`, boundary rules (`allow`/`hold`/`deny`), off-computer secret placeholders, automatic copy-on-write checkpoints, restore and forks, outside disk-journal and model-traffic recording, `probe` report matching, JSON-lines/Markdown/bundle receipts, and declarative extensions with seven shipped provider and registry manifests.
+- **Next:** Finishing recipe contract checks, isolated VM extensions, disposable offline check forks, signed offline-verifiable receipts, classifiers and precautions, and macOS guest VMs. Track every item in the [Workshop](https://ravine.sh/workshop#built).
 
 ## Next steps
 

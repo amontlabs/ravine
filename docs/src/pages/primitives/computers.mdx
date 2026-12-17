@@ -20,10 +20,11 @@ Each computer runs inside its own host-side **helper** process (`ravine-helper`)
 | Capability | Status |
 | --- | --- |
 | Linux arm64 guest VMs on Apple Silicon (`libkrun` + Linux 6.12 + `gvproxy`) | Built |
+| `x86_64` Linux KVM server hosts and multi-host SSH fleets | Built |
 | Per-computer `ravine-helper` boundary and SSH access (`ravine computers ssh-info`) | Built |
 | Opened host-to-computer port forwarding (`ravine ports open` / `close`) | Built |
+| Plain-text computer recipes (`recipe`) | Implemented on `main` (final contract checks pending) |
 | macOS guest VMs (Apple Virtualization framework) | Planned |
-| Plain-text computer recipes (`recipe`) | Planned |
 
 ## Managing computers from the CLI
 
