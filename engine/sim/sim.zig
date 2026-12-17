@@ -238,12 +238,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     search.printSummary();
-    for (std.enums.values(explore.Race)) |race| {
-        if (explore.raceIsMet(race) and searched.races.get(race) == 0) {
-            std.debug.print("explore: never met: {s}\n", .{@tagName(race)});
-            std.process.exit(1);
-        }
-    }
+    try explore.verifyFullReport(searched);
     std.debug.print("explore: every law held on every transition\n", .{});
 }
 
