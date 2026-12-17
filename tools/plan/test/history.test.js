@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { WHAT, entryHistory, ownerRuled, readSteps } from '../history/index.js';
-import { cleanup, git, gitWith, temp } from './helpers.js';
+import { cleanup, FAST_GIT_ENV, git, gitWith, temp } from './helpers.js';
+
+Object.assign(process.env, FAST_GIT_ENV);
 
 const json = (value) => `${JSON.stringify(value, null, 2)}\n`;
 const step = (n, files) => ({ commit: `c${n}`, date: `2026-11-${String(n).padStart(2, '0')}T00:00:00Z`, files });

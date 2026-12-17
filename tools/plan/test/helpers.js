@@ -1,7 +1,7 @@
 // Fixtures: small plans written to a temporary directory. Tests never read the real plan/.
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -12,15 +12,35 @@ import { loadDir } from '../read/index.js';
 export const temp = (prefix = 'plan-test-') => mkdtempSync(join(process.env.ATELIER_TMP ?? tmpdir(), prefix));
 export const cleanup = (dir) => rmSync(dir, { recursive: true, force: true });
 
+// Bypass macOS /usr/bin/git xcrun shim when the underlying git binary directory exists.
+const realGitDir = process.platform === 'darwin'
+  ? ['/Applications/Xcode.app/Contents/Developer/usr/bin', '/Library/Developer/CommandLineTools/usr/bin'].find((d) => existsSync(join(d, 'git')))
+  : undefined;
+const fastPath = realGitDir && !String(process.env.PATH ?? '').startsWith(`${realGitDir}:`)
+  ? `${realGitDir}:${process.env.PATH ?? ''}`
+  : process.env.PATH;
+
+export const FAST_GIT_ENV = Object.freeze({
+  ...(fastPath ? { PATH: fastPath } : {}),
+  GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsync', GIT_CONFIG_VALUE_0: 'none', GIT_CONFIG_KEY_1: 'gc.auto', GIT_CONFIG_VALUE_1: '0',
+});
+
 /** The sample tree of the model, completed: two parts, every list, six decisions and one feature. */
 export const SAMPLE_DIR = join(import.meta.dirname, 'fixtures', 'sample');
 
+let cachedBasePlan;
+
 /** The sample plan, by path relative to `plan/`: JSON files parsed, the rest as text. */
 export function basePlan() {
-  /** @type {Record<string, unknown>} */
-  const files = {};
-  for (const [name, text] of loadDir(SAMPLE_DIR)) files[name] = name.endsWith('.json') ? JSON.parse(text) : text;
-  return files;
+  if (!cachedBasePlan) {
+    /** @type {Record<string, unknown>} */
+    const files = {};
+    for (const [name, text] of loadDir(SAMPLE_DIR)) files[name] = name.endsWith('.json') ? JSON.parse(text) : text;
+    cachedBasePlan = files;
+  }
+  return structuredClone(cachedBasePlan);
 }
 
 const each = (fn) => (list) => (Array.isArray(list) ? list.map(fn) : list);
@@ -70,15 +90,29 @@ export function git(root, ...args) {
 
 export function gitWith(env, root, ...args) {
   return execFileSync('git', ['-C', root, ...args], {
-    env: { ...process.env, ...env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+    env: { ...process.env, ...FAST_GIT_ENV, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   }).toString();
 }
 
 export function initRepo(root) {
-  git(root, 'init', '-q', '-b', 'main');
+  git(root, 'init', '--template=', '-q', '-b', 'main');
+  mkdirSync(join(root, '.git', 'info'), { recursive: true });
   git(root, 'add', '-A');
   git(root, 'commit', '-q', '-m', 'Plan');
+}
+
+let cachedBaseRepo;
+/** Returns a fresh temporary git repository holding the sample plan, cloned from a cached template. */
+export function copyBaseRepo(root = temp()) {
+  if (!cachedBaseRepo) {
+    const dir = writePlan(basePlan());
+    initRepo(dir);
+    cachedBaseRepo = dir;
+    process.once('exit', () => cleanup(dir));
+  }
+  cpSync(cachedBaseRepo, root, { recursive: true });
+  return root;
 }
 
 /** Runs the command in `cwd`; returns { code, out, err }. The command is loaded only when a test runs it. */

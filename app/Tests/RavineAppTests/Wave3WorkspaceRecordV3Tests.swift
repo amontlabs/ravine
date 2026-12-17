@@ -1,6 +1,6 @@
 import AppKit
 import RavineAppCore
-import RavineClient
+@testable import RavineClient
 import Testing
 @testable import RavineAppUI
 
@@ -70,10 +70,15 @@ import Testing
     @Test func fiftyThousandLinesBuildAndSearchInUnder200Milliseconds() async throws {
         let count = 50_000
         let hash = String(repeating: "0", count: 64)
-        let lines = try (1...count).map { seq in
-            try RecordLine.decode(line: """
-            {"v":1,"seq":\(seq),"prev":"\(hash)","time":"2026-12-07T10:00:00.000000000Z","computer":"c1","source":{"outside":"test"},"is":"fact","kind":"host_reached","host":"a.example"}
-            """)
+        let template = try RecordLine.decode(line: """
+        {"v":1,"seq":1,"prev":"\(hash)","time":"2026-12-07T10:00:00.000000000Z","computer":"c1","source":{"outside":"test"},"is":"fact","kind":"host_reached","host":"a.example"}
+        """)
+        let lines = (1...count).map { seq in
+            RecordLine(
+                v: template.v, seq: UInt64(seq), prev: hash, time: template.time, timeString: template.timeString,
+                timeNs: template.timeNs, computer: template.computer, source: template.source, is: template.is,
+                kind: template.kind, fields: template.fields,
+                raw: "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(hash)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"a.example\"}")
         }
         let key = RecorderKey(
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,

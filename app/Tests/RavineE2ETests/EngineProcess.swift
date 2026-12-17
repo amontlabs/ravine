@@ -373,7 +373,7 @@ final class EngineProcess: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(seconds)
         while process.isRunning {
             if Date() >= deadline { return false }
-            usleep(10_000)
+            usleep(1_000)
         }
         return true
     }
@@ -421,8 +421,8 @@ final class E2EEnvironment {
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
                 try LiveRavineClient.open(dataDirectory: data)
             },
-            followTimeoutMs: 200,
-            reconnectBackoff: ReconnectPolicy(initial: .milliseconds(50), maximum: .milliseconds(200)),
+            followTimeoutMs: 100,
+            reconnectBackoff: ReconnectPolicy(initial: .milliseconds(5), maximum: .milliseconds(25)),
             defaults: nil)
     }
 
@@ -514,13 +514,14 @@ final class E2EEnvironment {
     // Waiting on the store
     // -----------------------------------------------------------------------------------------
 
-    /// Waits until `condition` holds of the store, checking it every 20 ms for at most `timeout`.
+    /// Waits until `condition` holds of the store, checking it with adaptive backoff for at most `timeout`.
     func waitUntil(
         _ what: String, timeout: Duration = .seconds(10), sourceLocation: SourceLocation = #_sourceLocation,
         _ condition: () -> Bool
     ) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
+        var delayMs = 1
         while !condition() {
             guard clock.now < deadline else {
                 let p = store.projection
@@ -529,7 +530,8 @@ final class E2EEnvironment {
                         + "connection \(store.connectionState), computers \(p?.computers.map { "\($0.name)=\($0.state.rawValue)" } ?? []), "
                         + "pending \(store.actions.underWay.map(\.kind.rawValue)), toasts \(store.toasts.items.map(\.message))")
             }
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(delayMs))
+            delayMs = min(delayMs * 2, 15)
         }
     }
 

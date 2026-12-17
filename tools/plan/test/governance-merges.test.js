@@ -7,12 +7,9 @@ import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalText } from '../model/canonical.js';
-import { basePlan, canonicalFile, cleanup, git, initRepo, run, writePlan } from './helpers.js';
+import { canonicalFile, cleanup, copyBaseRepo, FAST_GIT_ENV, git, run } from './helpers.js';
 
-Object.assign(process.env, {
-  GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
-  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
-});
+Object.assign(process.env, FAST_GIT_ENV);
 
 const NO_DETOUR = 'record/decisions/no-detour.json';
 const LINUX = 'engine/decisions/linux-vm-engine.json';
@@ -26,9 +23,8 @@ const commit = (root, subject) => {
 };
 
 async function withRepo(body) {
-  const root = writePlan(basePlan());
+  const root = copyBaseRepo();
   try {
-    initRepo(root);
     git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
     await body(root);
   } finally {

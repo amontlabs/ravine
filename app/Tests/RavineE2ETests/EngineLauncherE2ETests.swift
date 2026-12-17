@@ -107,7 +107,7 @@ extension RavineE2ETests {
                 _ = Darwin.kill(pid, SIGTERM)
                 let deadline = Date().addingTimeInterval(5)
                 while Darwin.kill(pid, 0) == 0 && Date() < deadline {
-                    usleep(10_000)
+                    usleep(1_000)
                 }
                 if Darwin.kill(pid, 0) == 0 {
                     _ = Darwin.kill(pid, SIGKILL)
@@ -143,11 +143,13 @@ extension RavineE2ETests {
         private func waitUntil(_ what: String, timeout: Duration = .seconds(10), _ condition: () -> Bool) async throws {
             let clock = ContinuousClock()
             let deadline = clock.now + timeout
+            var delayMs = 1
             while !condition() {
                 guard clock.now < deadline else {
                     throw E2EFailure("timed out after \(timeout) waiting for \(what)")
                 }
-                try await Task.sleep(for: .milliseconds(20))
+                try await Task.sleep(for: .milliseconds(delayMs))
+                delayMs = min(delayMs * 2, 15)
             }
         }
     }

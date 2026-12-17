@@ -1,5 +1,5 @@
 import Foundation
-import RavineClient
+@testable import RavineClient
 import Testing
 
 @testable import RavineAppCore
@@ -7,11 +7,21 @@ import Testing
 /// What the app holds of one computer's record stays within both bounds, lines and bytes, and
 /// keeps every line it cannot read in its place.
 @Suite struct RecordLogBoundsTests {
+    private static let zeros64 = String(repeating: "0", count: 64)
+    private static let template = try! RecordLine.decode(
+        line: "{\"v\":1,\"seq\":1,\"prev\":\"\(zeros64)\",\"time\":\"2026-12-01T00:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\"x\"}")
+
     /// A line of about `bytes` bytes as stored.
     static func line(_ seq: UInt64, bytes: Int = 0, text: String = "x") -> RecordLine {
-        let head = "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(String(repeating: "0", count: 64))\",\"time\":\"2026-12-01T00:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\""
+        let head = "{\"v\":1,\"seq\":\(seq),\"prev\":\"\(zeros64)\",\"time\":\"\(template.timeString)\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\",\"text\":\""
         let pad = max(bytes - head.utf8.count - text.utf8.count - 2, 0)
-        return try! RecordLine.decode(line: head + text + String(repeating: "a", count: pad) + "\"}")
+        let payload = pad > 0 ? text + String(repeating: "a", count: pad) : text
+        return RecordLine(
+            v: 1, seq: seq, prev: zeros64, time: template.time, timeString: template.timeString,
+            timeNs: template.timeNs, computer: template.computer, source: template.source,
+            is: template.is, kind: template.kind,
+            fields: ["text": .string(payload)],
+            raw: head + payload + "\"}")
     }
 
     static func unreadable(_ seq: UInt64?, after: UInt64? = nil, ordinal: Int = 0, text: String = "{\"v\":9}") -> UnreadableRecordLine {

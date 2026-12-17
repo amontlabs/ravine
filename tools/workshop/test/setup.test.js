@@ -289,7 +289,7 @@ test('the setup server refuses any Host but 127.0.0.1 or localhost on its port',
   const box = sandbox(t);
   let opened;
   const opening = new Promise((resolve) => (opened = resolve));
-  const running = run(['setup'], { fake, box, keychain: fakeKeychain(), overrides: { openBrowser: (url) => opened(url), setupTimeoutMs: 2000 } });
+  const running = run(['setup'], { fake, box, keychain: fakeKeychain(), overrides: { openBrowser: (url) => opened(url), setupTimeoutMs: 250 } });
   const local = new URL(await opening);
   const ask = (host, path = '/') =>
     new Promise((resolve, reject) => {

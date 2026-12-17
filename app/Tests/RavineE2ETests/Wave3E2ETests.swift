@@ -28,7 +28,7 @@ extension RavineE2ETests {
                         let until = Date().addingTimeInterval(10)
                         while try client.computersGet(computer: id).state != state {
                             guard Date() < until else { throw E2EFailure("e2e-rebuilt is not \(state)") }
-                            usleep(20_000)
+                            usleep(2_000)
                         }
                     }
                     try wait(.stopped)
@@ -38,7 +38,7 @@ extension RavineE2ETests {
                     let until = Date().addingTimeInterval(10)
                     while try client.linksListPending().isEmpty {
                         guard Date() < until else { throw E2EFailure("the new history's link never waited") }
-                        usleep(20_000)
+                        usleep(2_000)
                     }
                     return (try client.snapshot().history, id)
                 }
@@ -83,7 +83,7 @@ extension RavineE2ETests {
                 #expect(store.toasts.items.contains { $0.message == UserText.otherHistory }, "\(store.toasts.items.map(\.message))")
 
                 // The engine still holds the new history's link, waiting, and its computer.
-                try await Task.sleep(for: .milliseconds(300))
+                try await Task.sleep(for: .milliseconds(50))
                 let engineNow = try env.withOwnClient { try $0.snapshot() }
                 #expect(engineNow.history == newHistory)
                 #expect(engineNow.links.map(\.url) == ["https://never-shown.example/oauth"], "the link was answered")
@@ -140,7 +140,7 @@ extension RavineE2ETests {
                 }
 
                 for round in 0..<3 {
-                    try await Task.sleep(for: .milliseconds(150))
+                    try await Task.sleep(for: .milliseconds(60))
                     env.killEngine()
                     try env.folder.wipeData()
                     try env.startEngine()

@@ -213,8 +213,36 @@ export default defineConfig({
     },
   },
   test: {
-    environment: 'jsdom',
-    include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
-    setupFiles: ['src/workshop/test-setup.ts'],
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'node',
+          environment: 'node',
+          include: ['src/**/*.test.ts'],
+          exclude: [
+            'src/home.test.ts',
+            'src/nav.test.ts',
+            'src/trilogy/sculpture/optics.test.ts',
+            'src/workshop/chunks.test.ts',
+          ],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'jsdom',
+          environment: 'jsdom',
+          include: [
+            'src/**/*.test.tsx',
+            'src/home.test.ts',
+            'src/nav.test.ts',
+            'src/trilogy/sculpture/optics.test.ts',
+            'src/workshop/chunks.test.ts',
+          ],
+          setupFiles: ['src/workshop/test-setup.ts'],
+        },
+      },
+    ],
   },
 });

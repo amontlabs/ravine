@@ -78,7 +78,7 @@ final class Harness {
             if clock.now > deadline {
                 throw TimedOut(description: "\(what): store \(store.connectionState) at \(store.projection.map { "\($0.history):\($0.seq)" } ?? "none"), engine at \(engine.currentState.history):\(engine.currentState.seq)")
             }
-            try await Task.sleep(for: .milliseconds(1))
+            try await Task.sleep(for: .microseconds(250))
         }
     }
 
@@ -2150,10 +2150,8 @@ final class Harness {
 
     @Test func boundedCaches() {
         var log = RecordLog()
-        let h = Wire.historyHex(1)
         func line(_ seq: UInt64) -> RecordLine {
-            Wire.recordLine(seq: seq, history: h, eventSeq: seq, computer: 1, timeNs: 1_764_000_000_000_000_000 + Int64(seq),
-                            kind: "tool_call", fields: [:], outside: "probe")
+            RecordLogBoundsTests.line(seq)
         }
         log.merge([line(3), line(1), line(2), line(2)])
         #expect(log.lines.map(\.seq) == [1, 2, 3] && !log.isTruncated)
@@ -2894,7 +2892,7 @@ final class Harness {
         var faulted = false
         var released = 0
         for round in 0..<2_000 {
-            try await Task.sleep(for: .milliseconds(1))
+            try await Task.sleep(for: .microseconds(250))
             checkReads(h, "gated asks, round \(round)")
             if !faulted && released >= faultAt {
                 faulted = true
