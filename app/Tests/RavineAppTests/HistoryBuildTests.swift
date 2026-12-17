@@ -1,5 +1,5 @@
 import Foundation
-import RavineClient
+@testable import RavineClient
 import Testing
 
 @testable import RavineAppCore
@@ -10,25 +10,50 @@ import Testing
 @MainActor
 @Suite(.serialized) struct HistoryBuildTests {
     nonisolated static let perComputer = 10_000
+    private nonisolated static let zeros64 = String(repeating: "0", count: 64)
+    private nonisolated static let baseTimeNs: Int64 = {
+        let sample = try! RecordLine.decode(
+            line: "{\"v\":1,\"seq\":1,\"prev\":\"\(String(repeating: "0", count: 64))\",\"time\":\"2026-12-01T00:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"report\"}")
+        return sample.timeNs
+    }()
 
     /// The records of `computers` computers, each holding `perComputer` engine events, as many
-    /// as one read brings. They are written and decoded off the main actor, which every other
+    /// as one read brings. They are constructed off the main actor, which every other
     /// test of the app shares.
     @concurrent nonisolated static func records(of computers: Int) async throws -> [UInt64: [RecordLine]] {
         let history = Wire.historyHex(1)
-        let zeros = String(repeating: "0", count: 64)
+        let zeros = zeros64
+        let states = ["starting", "running", "stopping", "stopped"]
+        let computerStateKind = RecordLineKind.event(.computerState)
         var records: [UInt64: [RecordLine]] = [:]
+        records.reserveCapacity(computers)
         for c in 1...computers {
             let id = UInt64(c)
-            let raw = (1...perComputer).map { i -> String in
-                let seq = (c - 1) * perComputer + i
-                let time = String(
-                    format: "2026-12-01T%02d:%02d:%02d.%09dZ", (i / 3_600_000) % 24, (i / 60_000) % 60,
-                    (i / 1000) % 60, (i % 1000) * 1_000_000)
-                let state = ["starting", "running", "stopping", "stopped"][i % 4]
-                return "{\"v\":1,\"seq\":\(i),\"prev\":\"\(zeros)\",\"time\":\"\(time)\",\"computer\":\"c\(id)\",\"source\":{\"engine_event\":\(seq),\"history\":\"\(history)\"},\"is\":\"fact\",\"kind\":\"computer_state\",\"computer_id\":\(id),\"state\":\"\(state)\"}"
+            let scope = RecordScope.computer(id)
+            var lines: [RecordLine] = []
+            lines.reserveCapacity(perComputer)
+            for i in 1...perComputer {
+                let seq = UInt64((c - 1) * perComputer + i)
+                let totalSecs = i / 1000
+                let mins = totalSecs / 60
+                let secs = totalSecs % 60
+                let ms = i % 1000
+                let minStr = mins < 10 ? "0\(mins)" : "\(mins)"
+                let secStr = secs < 10 ? "0\(secs)" : "\(secs)"
+                let msStr = ms < 10 ? "00\(ms)" : (ms < 100 ? "0\(ms)" : "\(ms)")
+                let timeString = "2026-12-01T00:\(minStr):\(secStr).\(msStr)000000Z"
+                let timeNs = baseTimeNs + Int64(i) * 1_000_000
+                let time = Date(timeIntervalSince1970: TimeInterval(timeNs) / 1_000_000_000)
+                let state = states[i % 4]
+                let raw = "{\"v\":1,\"seq\":\(i),\"prev\":\"\(zeros)\",\"time\":\"\(timeString)\",\"computer\":\"c\(id)\",\"source\":{\"engine_event\":\(seq),\"history\":\"\(history)\"},\"is\":\"fact\",\"kind\":\"computer_state\",\"computer_id\":\(id),\"state\":\"\(state)\"}"
+                lines.append(RecordLine(
+                    v: 1, seq: UInt64(i), prev: zeros, time: time, timeString: timeString, timeNs: timeNs,
+                    computer: scope, source: .engineEvent(seq: seq, history: history), is: .fact,
+                    kind: computerStateKind,
+                    fields: ["computer_id": .int(Int64(id)), "state": .string(state)],
+                    raw: raw))
             }
-            records[id] = try RecordLine.decodeLines(Data(raw.joined(separator: "\n").utf8))
+            records[id] = lines
         }
         return records
     }

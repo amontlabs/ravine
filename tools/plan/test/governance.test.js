@@ -7,13 +7,10 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkChange } from '../check/index.js';
 import { canonicalText } from '../model/canonical.js';
-import { basePlan, canonicalFile, cleanup, filesOf, git, initRepo, run, temp, writePlan } from './helpers.js';
+import { basePlan, canonicalFile, cleanup, copyBaseRepo, FAST_GIT_ENV, filesOf, git, run, temp } from './helpers.js';
 
 // The command commits with the identity and config of its environment: a fixed one, and no user config.
-Object.assign(process.env, {
-  GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
-  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
-});
+Object.assign(process.env, FAST_GIT_ENV);
 
 const NAME = 'engine/decisions/linux-vm-engine.json';
 const readJson = (root, rel) => JSON.parse(readFileSync(join(root, 'plan', rel), 'utf8'));
@@ -22,9 +19,8 @@ const head = (root) => git(root, 'rev-parse', 'HEAD').trim();
 
 /** A git repository holding the sample plan, with origin/main at its first commit, removed after the body. */
 async function withRepo(body) {
-  const root = writePlan(basePlan());
+  const root = copyBaseRepo();
   try {
-    initRepo(root);
     git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
     await body(root);
   } finally {

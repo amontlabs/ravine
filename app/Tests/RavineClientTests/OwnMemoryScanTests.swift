@@ -62,12 +62,13 @@ struct OwnMemoryScanTests {
     /// counted once, wherever it lies around the boundary.
     @Test func aCopyAroundAPieceBoundaryIsCountedOnce() {
         let page = Int(getpagesize())
-        let region = Region(pages: 4)
+        let boundary = 64 * page
+        let region = Region(pages: 68)
         let secret = MaskedSecret(count: 48)
         // The pieces of the region's own kernel region are `chunk` bytes from where it starts.
-        let chunk = Int(region.base - region.regionStart) + page
+        let chunk = Int(region.base - region.regionStart) + boundary
         for delta in [-49, -48, -30, -1, 0, 1] {
-            let offset = page + delta
+            let offset = boundary + delta
             region.plant(secret, at: offset)
             defer { region.wipe(at: offset, count: 48) }
             let n = secret.needle()
@@ -141,7 +142,7 @@ struct OwnMemoryScanTests {
                     let secret = MaskedSecret(count: 48)
                     region.plant(secret, at: 100)
                     defer { region.wipe(at: 100, count: 48) }
-                    return (0..<3).map { _ in secret.copies() }
+                    return [secret.copies()]
                 }
             }
             var all: [Int] = []

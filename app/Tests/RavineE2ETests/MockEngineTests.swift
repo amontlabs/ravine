@@ -323,7 +323,7 @@ extension RavineE2ETests {
                     verified = store.recordVerifyByComputer[main]?.value
                     head = store.recordHeadByComputer[main]?.value
                     if verified?.checkedLines == UInt64(lines.count), head?.seq == lines.last?.seq { break }
-                    try await Task.sleep(for: .milliseconds(50))
+                    try await Task.sleep(for: .milliseconds(5))
                 } while ContinuousClock.now < deadline
                 let verify = try #require(verified)
                 #expect(verify.ok)
@@ -443,7 +443,7 @@ extension RavineE2ETests {
                     #expect(await store.loadRecords(computer: main))
                     later = store.recordsByComputer[main]?.value?.lines ?? []
                     if later.contains(where: { $0.raw.contains("e2e-after-held") }) { break }
-                    try await Task.sleep(for: .milliseconds(50))
+                    try await Task.sleep(for: .milliseconds(5))
                 } while ContinuousClock.now < laterDeadline
                 #expect(later.contains { $0.raw.contains("e2e-after-held") })
                 #expect(later.map(\.seq) == later.indices.map { UInt64($0 + 1) })
@@ -646,7 +646,7 @@ extension RavineE2ETests {
                         let until = Date().addingTimeInterval(10)
                         while try client.computersGet(computer: id).state != .stopped {
                             guard Date() < until else { throw E2EFailure("e2e-rebuilt was not set up") }
-                            usleep(20_000)
+                            usleep(2_000)
                         }
                         return (try client.snapshot().history, id)
                     }
@@ -707,8 +707,8 @@ extension RavineE2ETests {
                     clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
                         GatedFollowClient(try LiveRavineClient.open(dataDirectory: data), gate: gate)
                     },
-                    followTimeoutMs: 200,
-                    reconnectBackoff: ReconnectPolicy(initial: .milliseconds(50), maximum: .milliseconds(200)),
+                    followTimeoutMs: 100,
+                    reconnectBackoff: ReconnectPolicy(initial: .milliseconds(5), maximum: .milliseconds(25)),
                     defaults: nil)
                 var shown: [ConnectionState] = []
                 store.connectionObserver = { shown.append($0) }
@@ -735,7 +735,7 @@ extension RavineE2ETests {
                             let until = Date().addingTimeInterval(10)
                             while try client.computersGet(computer: id).state != .stopped {
                                 guard Date() < until else { throw E2EFailure("e2e-rebuilt was not set up") }
-                                usleep(20_000)
+                                usleep(2_000)
                             }
                             return (try client.snapshot().history, id)
                         }

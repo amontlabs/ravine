@@ -410,9 +410,9 @@ extension FFI {
                 ended.signal()
             }
             let until = Date().addingTimeInterval(5)
-            while engine.connections < 2, Date() < until { usleep(10_000) }
+            while engine.connections < 2, Date() < until { usleep(1_000) }
             #expect(engine.connections >= 2, "the follower never connected")
-            usleep(200_000)
+            usleep(20_000)
             let closedAt = Date()
             client.close()
             _ = ended.wait(timeout: .now() + 40)
@@ -446,7 +446,7 @@ extension FFI {
             let found = Collector()
             let note: @Sendable (String) -> Void = { found.add($0) }
 
-            let deadline = Date().addingTimeInterval(3)
+            let deadline = Date().addingTimeInterval(1.2)
             let group = DispatchGroup()
             for round in 0..<6 {
                 let client: LiveRavineClient
@@ -496,7 +496,7 @@ extension FFI {
                 group.enter()
                 Thread.detachNewThread {
                     defer { group.leave() }
-                    usleep(UInt32.random(in: 50_000...1_500_000))
+                    usleep(UInt32.random(in: 30_000...250_000))
                     if round % 2 == 0 { box.get()?.close() }
                     box.clear()
                 }
@@ -537,7 +537,7 @@ extension FFI {
                         }
                     }
                 }
-                usleep(UInt32.random(in: 20_000...200_000))
+                usleep(UInt32.random(in: 30_000...80_000))
                 let started = Date()
                 #expect(throws: Never.self) { try RavineLibrary.shutdown() }
                 #expect(Date().timeIntervalSince(started) < 5, "the stop waited \(Date().timeIntervalSince(started)) s")

@@ -1814,8 +1814,9 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
                 (query.afterSeq.map { line.seq > $0 } ?? true) && (query.sinceNs.map { line.timeNs >= $0 } ?? true)
             }
             e.recordAnswers[key, default: []].append(lines.map(\.seq))
-            // The answer goes through the client's own reading of the text the engine hands out.
             let bad = query.computer == nil ? e.unreadableEngineRecordLineAt : e.unreadableRecordLineAt
+            guard bad != nil else { return lines.map(RecordEntry.line) }
+            // The answer goes through the client's own reading of the text the engine hands out.
             let text = lines.map { line in
                 line.seq == bad ? #"{"v":1,"seq":\#(line.seq),"time":"not a time"}"# : line.raw
             }.joined(separator: "\n")

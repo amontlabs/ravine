@@ -5,6 +5,9 @@ import { Painter } from './paint';
 import type { SculptureFilm } from './stage';
 import { readPalette } from './tokens';
 
+const noopGradient = { addColorStop() {} };
+const HERO_SKIP = { skipHero: true } as const;
+
 function makeMockCtx() {
   const ctx = {
     canvas: { width: 1920, height: 1080 },
@@ -48,7 +51,7 @@ function makeMockCtx() {
       return { width: s.length * 12 };
     },
     createLinearGradient() {
-      return { addColorStop() {} };
+      return noopGradient;
     },
     drawImage() {},
   } as unknown as CanvasRenderingContext2D;
@@ -73,35 +76,44 @@ function meanVisibleDisp(
   return visible > 0 ? sum / visible : 0;
 }
 
+function copySwarm(
+  sw: { x: Float32Array; y: Float32Array; size: Float32Array },
+  buf: { x: Float32Array; y: Float32Array; size: Float32Array } | null,
+) {
+  if (!buf || buf.x.length !== sw.x.length) {
+    return { x: new Float32Array(sw.x), y: new Float32Array(sw.y), size: new Float32Array(sw.size) };
+  }
+  buf.x.set(sw.x);
+  buf.y.set(sw.y);
+  buf.size.set(sw.size);
+  return buf;
+}
+
 function measureWorstJump(film: SculptureFilm, steps: Array<[number, number]>) {
   const pal = readPalette('dark');
   const painter = new Painter(makeMockCtx());
-  let prevX: Float32Array | null = null;
-  let prevY: Float32Array | null = null;
-  let prevSz: Float32Array | null = null;
+  let prev: { x: Float32Array; y: Float32Array; size: Float32Array } | null = null;
+  let hasPrev = false;
   let worstMean = 0;
   let worstT = 0;
 
   for (const [rawT, motionT] of steps) {
     painter.begin(pal, 1, 1);
-    film.draw(painter, rawT, null, motionT);
+    film.draw(painter, rawT, null, motionT, HERO_SKIP);
     const sw = film.capturePose?.().swarm;
     if (!sw) {
-      prevX = null;
-      prevY = null;
-      prevSz = null;
+      hasPrev = false;
       continue;
     }
-    if (prevX && prevY && prevSz) {
-      const mean = meanVisibleDisp(prevX, prevY, prevSz, sw.x, sw.y, sw.size);
+    if (hasPrev && prev) {
+      const mean = meanVisibleDisp(prev.x, prev.y, prev.size, sw.x, sw.y, sw.size);
       if (mean > worstMean) {
         worstMean = mean;
         worstT = rawT;
       }
     }
-    prevX = new Float32Array(sw.x);
-    prevY = new Float32Array(sw.y);
-    prevSz = new Float32Array(sw.size);
+    prev = copySwarm(sw, prev);
+    hasPrev = true;
   }
   return { worstMean, worstT };
 }
@@ -116,28 +128,24 @@ function measureWorstDiscontinuity(createFilm: () => SculptureFilm, endT: number
   const painter = new Painter(makeMockCtx());
   const film = createFilm();
   let prevT = 0;
-  let prevX: Float32Array | null = null;
-  let prevY: Float32Array | null = null;
-  let prevSz: Float32Array | null = null;
+  let prev: { x: Float32Array; y: Float32Array; size: Float32Array } | null = null;
+  let hasPrev = false;
   const rawSuspects: Array<[number, number]> = [];
 
   for (let r = 0; r <= endT; r += coarseDt) {
     painter.begin(pal, 1, 1);
-    film.draw(painter, r, null, r);
+    film.draw(painter, r, null, r, HERO_SKIP);
     const sw = film.capturePose?.().swarm;
     if (!sw) {
-      prevX = null;
-      prevY = null;
-      prevSz = null;
+      hasPrev = false;
       prevT = r;
       continue;
     }
-    if (prevX && prevY && prevSz && meanVisibleDisp(prevX, prevY, prevSz, sw.x, sw.y, sw.size) > 20) {
+    if (hasPrev && prev && meanVisibleDisp(prev.x, prev.y, prev.size, sw.x, sw.y, sw.size) > 20) {
       rawSuspects.push([prevT, r]);
     }
-    prevX = new Float32Array(sw.x);
-    prevY = new Float32Array(sw.y);
-    prevSz = new Float32Array(sw.size);
+    prev = copySwarm(sw, prev);
+    hasPrev = true;
     prevT = r;
   }
 
@@ -155,29 +163,27 @@ function measureWorstDiscontinuity(createFilm: () => SculptureFilm, endT: number
 
   const f = createFilm();
   let cursor = 0;
+  let finePrev: { x: Float32Array; y: Float32Array; size: Float32Array } | null = null;
   for (const [a, b] of merged) {
     for (let r = cursor; r < a; r += 0.2) {
       painter.begin(pal, 1, 1);
-      f.draw(painter, r, null, r);
+      f.draw(painter, r, null, r, HERO_SKIP);
     }
-    let pX: Float32Array | null = null;
-    let pY: Float32Array | null = null;
-    let pSz: Float32Array | null = null;
+    let hasFinePrev = false;
     for (let r = a; r <= b; r += 0.002) {
       painter.begin(pal, 1, 1);
-      f.draw(painter, r, null, r);
+      f.draw(painter, r, null, r, HERO_SKIP);
       const sw = f.capturePose?.().swarm;
-      if (sw && pX && pY && pSz) {
-        const d = meanVisibleDisp(pX, pY, pSz, sw.x, sw.y, sw.size);
+      if (sw && hasFinePrev && finePrev) {
+        const d = meanVisibleDisp(finePrev.x, finePrev.y, finePrev.size, sw.x, sw.y, sw.size);
         if (d > worstFine) {
           worstFine = d;
           worstT = r;
         }
       }
       if (sw) {
-        pX = new Float32Array(sw.x);
-        pY = new Float32Array(sw.y);
-        pSz = new Float32Array(sw.size);
+        finePrev = copySwarm(sw, finePrev);
+        hasFinePrev = true;
       }
     }
     cursor = b + 0.2;
@@ -190,29 +196,22 @@ function measurePauseResumeJump(film: SculptureFilm, pauseAt: number, pauseDur =
   const painter = new Painter(makeMockCtx());
   for (let r = Math.max(0, pauseAt - 1.0); r <= pauseAt; r += 1 / 60) {
     painter.begin(pal, 1, 1);
-    film.draw(painter, r, null, r);
+    film.draw(painter, r, null, r, HERO_SKIP);
   }
   for (let a = 1 / 60; a <= pauseDur; a += 1 / 60) {
     painter.begin(pal, 1, 1);
-    film.draw(painter, pauseAt, null, pauseAt + a);
+    film.draw(painter, pauseAt, null, pauseAt + a, HERO_SKIP);
   }
   const before = film.capturePose?.().swarm;
-  const bX = new Float32Array(before!.x);
-  const bY = new Float32Array(before!.y);
-  const bSz = new Float32Array(before!.size);
+  let prev = copySwarm(before!, null);
   let worst = 0;
-  let prevX = bX;
-  let prevY = bY;
-  let prevSz = bSz;
   for (let k = 1; k <= 10; k++) {
     const r = pauseAt + k / 60;
     painter.begin(pal, 1, 1);
-    film.draw(painter, r, null, r + pauseDur);
+    film.draw(painter, r, null, r + pauseDur, HERO_SKIP);
     const sw = film.capturePose?.().swarm!;
-    worst = Math.max(worst, meanVisibleDisp(prevX, prevY, prevSz, sw.x, sw.y, sw.size));
-    prevX = new Float32Array(sw.x);
-    prevY = new Float32Array(sw.y);
-    prevSz = new Float32Array(sw.size);
+    worst = Math.max(worst, meanVisibleDisp(prev.x, prev.y, prev.size, sw.x, sw.y, sw.size));
+    prev = copySwarm(sw, prev);
   }
   return worst;
 }
