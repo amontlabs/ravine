@@ -46,10 +46,11 @@ agents.
 
 ## For
 
-The first user is the owner, on a Mac (`who-it-is-for`). The MVP starts with a Linux computer on
-the Mac, one settled engine API driving the Swift Mac app and the `ravine` command, boundary secret
-placeholders, the outside record, disk checkpoints and forks, model calls at the boundary, and
-receipts with copy and export (`mvp-scope`). Where computers run beyond the user's first machine:
+The first users are the owner on a Mac and small teams or individual developers giving AI agents
+real credentials without a security team (`who-ravine-is-for`). The MVP starts with a Linux computer
+on the Mac, one settled engine API driving the Swift Mac app and the `ravine` command, boundary
+secret placeholders, the outside record, disk checkpoints and forks, model calls at the boundary,
+and receipts with copy and export (`mvp-scope`). Where computers run beyond the user's first machine:
 `where-computers-run`. The sentence for the home page: `one-sentence`. What Ravine cannot see from
 outside is still to decide: `what-ravine-cannot-see`.
 
