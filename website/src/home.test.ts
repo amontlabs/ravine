@@ -32,12 +32,11 @@ afterEach(() => {
 });
 
 describe('the home page', () => {
-  it('leads with the headline, pitch and metadata, and is titled Ravine', () => {
+  it('leads with the headline and metadata without a hero caption, and is titled Ravine', () => {
     expect(text('h1')).toEqual([HEADLINE]);
-    const joinedPitch = text('.pitch span').join(' ');
-    expect(joinedPitch).toBe(DESCRIPTION);
-    expect(doc.querySelector('meta[name="description"]')?.getAttribute('content')).toBe(joinedPitch);
-    expect(doc.querySelector('meta[property="og:description"]')?.getAttribute('content')).toBe(joinedPitch);
+    expect(doc.querySelector('.hero-copy .pitch, .hero-copy p')).toBeNull();
+    expect(doc.querySelector('meta[name="description"]')?.getAttribute('content')).toBe(DESCRIPTION);
+    expect(doc.querySelector('meta[property="og:description"]')?.getAttribute('content')).toBe(DESCRIPTION);
     expect(doc.title).toBe('Ravine');
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Ravine');
   });
