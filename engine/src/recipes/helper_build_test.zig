@@ -32,6 +32,7 @@ const spawns_helpers = sys.is_darwin or switch (@import("builtin").os.tag) {
 };
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 /// What stands in for `ravine-helper run --computer <hex16> --data <dir> ...`: it copies its
 /// lease, its environment and its arguments to where the test reads them, and appends to the
@@ -184,7 +185,9 @@ test "a build computer is a helper with a lease limited to the build's hosts, no
     defer setup.deinit();
     // What the engine's own environment may hold.
     try testing.expectEqual(@as(c_int, 0), setenv("RAVINE_RECIPES_TEST_SECRET", "hunter2-not-for-a-build", 1));
+    defer _ = unsetenv("RAVINE_RECIPES_TEST_SECRET");
     try testing.expectEqual(@as(c_int, 0), setenv("GITHUB_TOKEN", "ghp_not-for-a-build", 1));
+    defer _ = unsetenv("GITHUB_TOKEN");
 
     var delivered: Delivered = .{ .data_dir = setup.dataDir() };
     var runner: helper_build.HelperBuildRunner = .{ .cfg = .{
@@ -626,7 +629,9 @@ test "the script reaches a computer that answers after a while, whole, with the 
     var sent = try Sent.init(.{ .probe = "[ \"$n\" -ge 3 ] && exit 0; echo 'kex_exchange_identification: Connection closed' >&2; exit 255" });
     defer sent.deinit();
     try testing.expectEqual(@as(c_int, 0), setenv("RAVINE_RECIPES_TEST_SECRET", "hunter2-not-for-a-build", 1));
+    defer _ = unsetenv("RAVINE_RECIPES_TEST_SECRET");
     try testing.expectEqual(@as(c_int, 0), setenv("SSH_AUTH_SOCK", "/tmp/an-agent-not-for-a-build", 1));
+    defer _ = unsetenv("SSH_AUTH_SOCK");
 
     var d = sent.sender();
     try sent.send(&d);

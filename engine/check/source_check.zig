@@ -3216,7 +3216,7 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
     report.build_problems += try coreMakerProblems(gpa, &build_tree, say);
     report.build_problems += try checkTinyExclusions(gpa, files, modules.items, say);
 
-    var reached: std.StringHashMapUnmanaged(void) = .empty;
+    var reached: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer reached.deinit(gpa);
     for (modules.items) |m| {
         if (files.get(m.root) == null) {
@@ -3233,10 +3233,18 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
         var holds = false;
         var it = from_root.keyIterator();
         while (it.next()) |path| {
-            try reached.put(gpa, path.*, {});
             var tree = try Ast.parse(gpa, files.get(path.*).?, .{ .mode = .zig });
             defer tree.deinit(gpa);
-            if (holdsTest(&tree)) holds = true;
+            if (holdsTest(&tree)) {
+                holds = true;
+                const gop = try reached.getOrPut(gpa, path.*);
+                if (gop.found_existing) {
+                    report.build_problems += 1;
+                    if (say) std.debug.print("build.zig: {s} holds tests reached by both {s} and {s}\n", .{ path.*, gop.value_ptr.*, m.name });
+                } else {
+                    gop.value_ptr.* = m.name;
+                }
+            }
         }
         if (!holds) {
             report.empty_roots += 1;
@@ -3619,6 +3627,13 @@ fn unreachedFiles(files: *const Files, reached: *const std.StringHashMapUnmanage
         if (quarantined) continue;
         report.unreached += 1;
         if (say) std.debug.print("{s}: nothing Ravine ships imports it: import it where it is used, make it a test, or delete it\n", .{path});
+    }
+    var reached_it = reached.keyIterator();
+    while (reached_it.next()) |path| {
+        if (!std.mem.startsWith(u8, path.*, "src/")) continue;
+        if (zoneOf(path.*["src/".len..]) != .tests) continue;
+        report.unreached += 1;
+        if (say) std.debug.print("{s}: what Ravine ships imports a tests-zone file\n", .{path.*});
     }
     for (unreached_quarantine) |q| {
         if (files.get(q.path) != null and !reached.contains(q.path)) continue;
@@ -5112,6 +5127,140 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
     }
 }
 
+test "grouped test roots satisfy every-check-runs, reject duplicate ownership, and enforce tiny exclusions" {
+    const gpa = testing.allocator;
+    const good_api =
+        \\const ids = @import("../core/ids.zig");
+        \\pub const limits_profile = @import("build_options").limits_profile;
+        \\pub const Id = ids.Id;
+        \\
+    ;
+    const grouped_build =
+        \\const modules = [_]Mod{
+        \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+        \\    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tested = false, .tiny = false },
+        \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false },
+        \\    .{ .name = "loop", .root = "src/loop/loop.zig", .imports = &.{"engine"} },
+        \\    .{ .name = "fast_non_tiny", .root = "src/fast_non_tiny_test.zig", .imports = &.{ "engine", "io" }, .tiny = false },
+        \\};
+        \\fn engineModule(b: *Build) *Module {
+        \\    const mod = b.createModule(.{ .root_source_file = b.path("src/engine.zig") });
+        \\    mod.addOptions("build_options", b.addOptions());
+        \\    return mod;
+        \\}
+        \\
+    ;
+    const default_io = "const api = @import(\"engine\").api;\ntest \"io\" { _ = api; }\n";
+    const default_loop = "const engine = @import(\"engine\");\ntest \"loop\" { _ = engine.core; }\n";
+    const addGrouped = struct {
+        fn f(files: *Files, build_src: []const u8, group_src: []const u8, io_src: []const u8, loop_src: []const u8) !void {
+            try files.add(gpa, "build.zig", build_src);
+            try files.add(gpa, "src/engine.zig", "pub const api = @import(\"protocol/api.zig\");\npub const core = @import(\"core/core.zig\");\ntest { _ = api; _ = core; }\n");
+            try files.add(gpa, "src/protocol/api.zig", good_api);
+            try files.add(gpa, "src/core/ids.zig", "pub const Id = u64;\n");
+            try files.add(gpa, "src/core/core.zig", "test \"core\" {}\n");
+            try files.add(gpa, "src/io/io.zig", io_src);
+            try files.add(gpa, "src/rec/rec.zig", "const api = @import(\"engine\").api;\ntest \"rec\" { _ = api; }\n");
+            try files.add(gpa, "src/loop/loop.zig", loop_src);
+            try files.add(gpa, "src/fast_non_tiny_test.zig", group_src);
+        }
+    }.f;
+
+    // Valid grouped `.tiny = false` root reaches `io` and `rec` without duplicating `loop`.
+    {
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try addGrouped(&files, grouped_build, "test {\n    _ = @import(\"io/io.zig\");\n    _ = @import(\"rec/rec.zig\");\n}\n", default_io, default_loop);
+        const report = try checkTree(gpa, &files, false);
+        try testing.expectEqual(@as(usize, 0), report.build_problems);
+        try testing.expectEqual(@as(usize, 0), report.orphans);
+        try testing.expect(!report.failed());
+    }
+
+    // Putting a `core`-using file into a `.tiny = false` grouped root is refused even when there is
+    // no duplicate ownership (so this specifically proves `checkTinyExclusions` catches it).
+    {
+        const tiny_viol_build =
+            \\const modules = [_]Mod{
+            \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+            \\    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tested = false, .tiny = false },
+            \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false },
+            \\    .{ .name = "loop", .root = "src/loop/loop.zig", .imports = &.{"engine"}, .tested = false },
+            \\    .{ .name = "fast_non_tiny", .root = "src/fast_non_tiny_test.zig", .imports = &.{ "engine", "io" }, .tiny = false },
+            \\};
+            \\fn engineModule(b: *Build) *Module {
+            \\    const mod = b.createModule(.{ .root_source_file = b.path("src/engine.zig") });
+            \\    mod.addOptions("build_options", b.addOptions());
+            \\    return mod;
+            \\}
+            \\
+        ;
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try addGrouped(&files, tiny_viol_build, "test {\n    _ = @import(\"io/io.zig\");\n    _ = @import(\"rec/rec.zig\");\n    _ = @import(\"loop/loop.zig\");\n}\n", default_io, default_loop);
+        const report = try checkTree(gpa, &files, false);
+        try testing.expectEqual(@as(usize, 1), report.build_problems);
+        try testing.expect(report.failed());
+    }
+
+    // Two `.tested = true` roots sharing a test-less helper file pass without false positives.
+    {
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try addGrouped(
+            &files,
+            grouped_build,
+            "test {\n    _ = @import(\"io/io.zig\");\n    _ = @import(\"rec/rec.zig\");\n    _ = @import(\"shared_helper.zig\");\n}\n",
+            default_io,
+            "const engine = @import(\"engine\");\nconst h = @import(\"../shared_helper.zig\");\ntest \"loop\" { _ = engine.core; _ = h; }\n",
+        );
+        try files.add(gpa, "src/shared_helper.zig", "pub const value: usize = 1;\n");
+        const report = try checkTree(gpa, &files, false);
+        try testing.expectEqual(@as(usize, 0), report.build_problems);
+        try testing.expect(!report.failed());
+    }
+
+    // Duplicate test-file reach (direct or transitive) across two `.tested = true` roots is refused.
+    {
+        const dup_build =
+            \\const modules = [_]Mod{
+            \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+            \\    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false },
+            \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false },
+            \\    .{ .name = "loop", .root = "src/loop/loop.zig", .imports = &.{"engine"} },
+            \\    .{ .name = "fast_non_tiny", .root = "src/fast_non_tiny_test.zig", .imports = &.{ "engine", "io" }, .tiny = false },
+            \\};
+            \\fn engineModule(b: *Build) *Module {
+            \\    const mod = b.createModule(.{ .root_source_file = b.path("src/engine.zig") });
+            \\    mod.addOptions("build_options", b.addOptions());
+            \\    return mod;
+            \\}
+            \\
+        ;
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try addGrouped(&files, dup_build, "test {\n    _ = @import(\"io/io.zig\");\n    _ = @import(\"rec/rec.zig\");\n}\n", default_io, default_loop);
+        const report = try checkTree(gpa, &files, false);
+        try testing.expect(report.build_problems > 0);
+        try testing.expect(report.failed());
+    }
+    {
+        var files: Files = .{};
+        defer files.deinit(gpa);
+        try addGrouped(
+            &files,
+            grouped_build,
+            "test {\n    _ = @import(\"io/io.zig\");\n    _ = @import(\"rec/rec.zig\");\n}\n",
+            "const api = @import(\"engine\").api;\nconst s = @import(\"../shared_test.zig\");\ntest \"io\" { _ = api; _ = s; }\n",
+            "const engine = @import(\"engine\");\nconst s = @import(\"../shared_test.zig\");\ntest \"loop\" { _ = engine.core; _ = s; }\n",
+        );
+        try files.add(gpa, "src/shared_test.zig", "pub const value: usize = 1;\ntest \"shared\" {}\n");
+        const report = try checkTree(gpa, &files, false);
+        try testing.expect(report.build_problems > 0);
+        try testing.expect(report.failed());
+    }
+}
+
 /// Where `testing.tmpDir` makes its directories, from the directory a test runs in.
 const TmpBase = struct {
     const path = ".zig-cache/tmp";
@@ -5353,6 +5502,12 @@ test "a file of src that nothing shipped builds in is refused; one imported and 
         };
         try testing.expectEqual(@as(usize, 0), (try shippedTree(&read, only)).unreached);
     }
+    // What ships may never import a `.tests`-zone file (which skips shipped-code rules).
+    const imports_test = [_][2][]const u8{
+        .{ "src/main_engine.zig", "const helper = @import(\"core_test.zig\");\npub fn main() void {\n    helper.run();\n}\n" },
+        .{ "src/core_test.zig", "pub fn run() void {}\n" },
+    };
+    try testing.expectEqual(@as(usize, 1), (try shippedTree(&imports_test, only)).unreached);
     // Every root counts: the helper, its guard, the command and the client's library.
     for ([_][]const u8{ "src/main_helper.zig", "src/helper/daemon/gvguard_main.zig", "src/command/command.zig", "src/client/c.zig" }) |other_root| {
         const lib = try std.fs.path.join(testing.allocator, &.{ std.fs.path.dirname(other_root).?, "lib.zig" });
