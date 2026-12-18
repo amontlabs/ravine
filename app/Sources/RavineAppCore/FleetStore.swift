@@ -853,10 +853,9 @@ public final class FleetStore {
             guard !Task.isCancelled else { return }
             let result = await Self.runBlockingIO { syncer(hostName) }
             guard let self else { return }
-            if !Task.isCancelled {
-                self.syncTasks.removeValue(forKey: hostName)
-            }
-            guard !Task.isCancelled, self.remoteStores[hostName] != nil else {
+            guard !Task.isCancelled else { return }
+            self.syncTasks.removeValue(forKey: hostName)
+            guard self.remoteStores[hostName] != nil else {
                 self.syncDirty.remove(hostName)
                 return
             }
@@ -1331,7 +1330,9 @@ public final class FleetStore {
         }
         updateTasks[name] = task
         await task.value
-        updateTasks.removeValue(forKey: name)
+        if !task.isCancelled {
+            updateTasks.removeValue(forKey: name)
+        }
     }
 
     private func performInPlaceUpdate(hostName: String, entry hostEntry: HostEntry, fromVersion: String?) async {

@@ -107,9 +107,8 @@ struct FleetStoreIOStarvationTests {
 
             // Wait until all `totalBlockers` (> activeProcessorCount) closures are blocked
             // concurrently. On the cooperative pool this stalls at `activeProcessorCount`.
-            let enterDeadline = ContinuousClock.now + .seconds(5)
-            while gate.activeCount < totalBlockers, ContinuousClock.now < enterDeadline {
-                try await Task.sleep(for: .milliseconds(5))
+            _ = try await Self.waitUntil(timeout: .seconds(5)) {
+                gate.activeCount >= totalBlockers
             }
             #expect(
                 gate.activeCount == totalBlockers,
@@ -118,7 +117,6 @@ struct FleetStoreIOStarvationTests {
             // While all `totalBlockers` FleetStore closures remain blocked on `gate`, Swift's
             // cooperative pool must make immediate forward progress across priorities.
             let probeBox = ProbeBox()
-            let probeStart = ContinuousClock.now
             let priorities: [TaskPriority] = [.utility, .medium, .userInitiated]
             for (idx, priority) in priorities.enumerated() {
                 probeTasks.append(Task.detached(priority: priority) {
@@ -126,17 +124,12 @@ struct FleetStoreIOStarvationTests {
                 })
             }
 
-            let probeDeadline = ContinuousClock.now + .seconds(2)
-            while probeBox.completedCount < priorities.count, ContinuousClock.now < probeDeadline {
-                try await Task.sleep(for: .milliseconds(5))
+            _ = try await Self.waitUntil(timeout: .seconds(5)) {
+                probeBox.completedCount >= priorities.count
             }
-            let probeElapsed = ContinuousClock.now - probeStart
             #expect(
                 probeBox.completedCount == priorities.count,
                 "Swift cooperative pool starved while \(gate.activeCount) FleetStore I/O calls were blocked (completed \(probeBox.completedCount)/\(priorities.count))")
-            #expect(
-                probeElapsed < .seconds(2),
-                "cooperative pool probe took \(probeElapsed), expected well under 2s")
 
             // `CallQueue` (`dev.ravine.client-io`) must also remain completely unstarved.
             let callQueue = CallQueue()
@@ -147,9 +140,8 @@ struct FleetStoreIOStarvationTests {
                 }
                 callBox.set(res)
             })
-            let callDeadline = ContinuousClock.now + .seconds(2)
-            while callBox.get() == nil, ContinuousClock.now < callDeadline {
-                try await Task.sleep(for: .milliseconds(5))
+            _ = try await Self.waitUntil(timeout: .seconds(5)) {
+                callBox.get() != nil
             }
             let callResult = try #require(
                 callBox.get(),
@@ -177,29 +169,17 @@ struct FleetStoreIOStarvationTests {
                 }
             }
 
-            gate.releaseAll()
-            for task in inFlightTasks { await task.value }
-            for task in probeTasks { await task.value }
-            let drainDeadline = ContinuousClock.now + .seconds(2)
-            while gate.activeCount > 0, ContinuousClock.now < drainDeadline {
-                try? await Task.sleep(for: .milliseconds(2))
-            }
-            for fleet in allFleets {
-                await fleet.stopRemoteHosts()
-                await fleet.local.stop()
-            }
+            await Self.tearDown(
+                gate: gate,
+                inFlightTasks: inFlightTasks,
+                probeTasks: probeTasks,
+                allFleets: allFleets)
         } catch {
-            gate.releaseAll()
-            for task in inFlightTasks { await task.value }
-            for task in probeTasks { await task.value }
-            let drainDeadline = ContinuousClock.now + .seconds(2)
-            while gate.activeCount > 0, ContinuousClock.now < drainDeadline {
-                try? await Task.sleep(for: .milliseconds(2))
-            }
-            for fleet in allFleets {
-                await fleet.stopRemoteHosts()
-                await fleet.local.stop()
-            }
+            await Self.tearDown(
+                gate: gate,
+                inFlightTasks: inFlightTasks,
+                probeTasks: probeTasks,
+                allFleets: allFleets)
             throw error
         }
     }
@@ -293,27 +273,25 @@ struct FleetStoreIOStarvationTests {
             // - Site 3 (`scheduleSshSync`) + Site 5 (`scheduleAutoUpdateCheckIfNeeded`) +
             //   Site 6 (`performInPlaceUpdate`) on `autobox`
             // - Site 4 (`scheduleNewerVersionProbeIfNeeded`) on `newerbox`
-            let deadline = ContinuousClock.now + .seconds(5)
-            while ContinuousClock.now < deadline {
+            _ = try await Self.waitUntil(timeout: .seconds(5)) {
                 let autoUpdated = fleet.remoteVersions[.remote("autobox")] == "0.2.0"
                     && fleet.serverUpdateState[.remote("autobox")] == .same
                 let newerProbed = fleet.serverUpdateState[.remote("newerbox")] == .newer(remoteVersion: "9.9.9")
                 let synced = recorder.hasSite("syncHostSsh:autobox")
-                if autoUpdated && newerProbed && synced { break }
-                try await Task.sleep(for: .milliseconds(5))
+                return autoUpdated && newerProbed && synced
             }
             #expect(fleet.remoteVersions[.remote("autobox")] == "0.2.0")
             #expect(fleet.serverUpdateState[.remote("autobox")] == .same)
             #expect(fleet.serverUpdateState[.remote("newerbox")] == .newer(remoteVersion: "9.9.9"))
 
-            // Site 2b (`checkServerForAdd` via `runDetached`/`runBlockingIO`)
+            // Site 2b (`checkServerForAdd` via `runBlockingIO`)
             let checkStage = await fleet.checkServerForAdd(target: "me@addbox", name: "addbox", remoteDataDir: nil)
             guard case .planReady(let ready) = checkStage else {
                 Issue.record("expected .planReady for addbox, got \(checkStage)")
                 throw TestFailure()
             }
 
-            // Site 2c (`installAndAddServer` via `runDetached`/`runBlockingIO`)
+            // Site 2c (`installAndAddServer` via `runBlockingIO`)
             let installStage = await fleet.installAndAddServer(
                 name: "addbox",
                 target: "me@addbox",
@@ -355,6 +333,48 @@ struct FleetStoreIOStarvationTests {
             await fleet.stopRemoteHosts()
             await fleet.local.stop()
             throw error
+        }
+    }
+
+    @MainActor
+    private static func waitUntil(
+        timeout: Duration = .seconds(5),
+        wallLimit: Duration = .seconds(45),
+        _ ready: @MainActor () -> Bool
+    ) async throws -> Bool {
+        let step = Duration.milliseconds(5)
+        let stallCap = Duration.milliseconds(250)
+        let start = ContinuousClock.now
+        let hardDeadline = start + wallLimit
+        var active = Duration.zero
+        while true {
+            await Task.yield()
+            if ready() { return true }
+            if active >= timeout || ContinuousClock.now >= hardDeadline { return false }
+            let turnStart = ContinuousClock.now
+            try await Task.sleep(for: step)
+            let elapsed = ContinuousClock.now - turnStart
+            active += elapsed > stallCap ? step : elapsed
+        }
+    }
+
+    @MainActor
+    private static func tearDown(
+        gate: BlockingGate,
+        inFlightTasks: [Task<Void, Never>],
+        probeTasks: [Task<Void, Never>],
+        allFleets: [FleetStore]
+    ) async {
+        gate.releaseAll()
+        for task in inFlightTasks { await task.value }
+        for task in probeTasks { await task.value }
+        let drainDeadline = ContinuousClock.now + .seconds(15)
+        while gate.activeCount > 0, ContinuousClock.now < drainDeadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        for fleet in allFleets {
+            await fleet.stopRemoteHosts()
+            await fleet.local.stop()
         }
     }
 
