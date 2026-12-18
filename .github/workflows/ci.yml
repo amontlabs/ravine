@@ -1,26 +1,92 @@
 name: CI
 
-# Parallel cached check orchestration matching tools/ci/check.sh.
+# Path-routed, parallel cached check orchestration matching tools/ci/check.sh.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Daily off-peak full verification and build-cache refresh (including macos-26).
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force_all:
+        description: 'Run all checks (including engine-sims and app-macos) regardless of changed files'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 env:
   ZIG_VERSION: '0.17.1'
+  ZIG_LINUX_X64_SHA256: '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
+  ZIG_MACOS_ARM64_SHA256: '75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d'
+  LYCHEE_RELEASE: 'lychee-v0.24.2'
+  LYCHEE_SHA256: '1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a'
 
-# A newer push to a pull request supersedes its older run; pushes to main each
-# get their own run.
+# A newer push to a pull request supersedes its older run; pushes to main, schedules and
+# manual dispatches each get their own run.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  detect:
+    name: Detect affected checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_fast: ${{ steps.route.outputs.run_fast }}
+      run_engine_tests: ${{ steps.route.outputs.run_engine_tests }}
+      run_engine_sims: ${{ steps.route.outputs.run_engine_sims }}
+      run_app_macos: ${{ steps.route.outputs.run_app_macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Classify changed files
+        id: route
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          FORCE_ALL: ${{ inputs.force_all == true && 'true' || 'false' }}
+        run: |
+          args=(--event "$EVENT_NAME" --head "$HEAD_SHA" --github-output "$GITHUB_OUTPUT")
+          case "$EVENT_NAME" in
+            push)
+              args+=(--base "$PUSH_BEFORE")
+              ;;
+            pull_request)
+              args+=(--base "$PR_BASE_SHA")
+              ;;
+            workflow_dispatch)
+              if [ "$FORCE_ALL" = "true" ]; then
+                args+=(--force-all --base "")
+              else
+                base_sha=$(git rev-parse HEAD^1 2>/dev/null || true)
+                args+=(--base "$base_sha")
+              fi
+              ;;
+            schedule)
+              args+=(--base "")
+              ;;
+            *)
+              args+=(--base "")
+              ;;
+          esac
+          node tools/ci/ci-router.mjs "${args[@]}"
+
   fast:
     name: Fast checks
+    needs: detect
+    if: ${{ needs.detect.outputs.run_fast == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -35,31 +101,53 @@ jobs:
           cache: npm
           cache-dependency-path: website/package-lock.json
       # Offline mode checks only local files; the download is pinned to the
-      # release asset digest.
-      - name: Install lychee
-        env:
-          LYCHEE_RELEASE: lychee-v0.24.2
-          LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/lychee.tar.gz" "https://github.com/lycheeverse/lychee/releases/download/$LYCHEE_RELEASE/lychee-x86_64-unknown-linux-gnu.tar.gz"
-          echo "$LYCHEE_SHA256  $RUNNER_TEMP/lychee.tar.gz" | sha256sum --check --strict -
-          mkdir -p "$RUNNER_TEMP/lychee"
-          tar -xzf "$RUNNER_TEMP/lychee.tar.gz" -C "$RUNNER_TEMP/lychee"
-          lychee=$(find "$RUNNER_TEMP/lychee" -type f -name lychee | head -n 1)
-          test -x "$lychee"
-          echo "LYCHEE=$lychee" >> "$GITHUB_ENV"
-      - name: Cache check verdicts
+      # release asset digest and cached across runs.
+      - name: Cache lychee
+        id: cache-lychee
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/lychee
+          key: tool-lychee-${{ runner.os }}-${{ runner.arch }}-${{ env.LYCHEE_RELEASE }}-${{ env.LYCHEE_SHA256 }}
+      - name: Install lychee
+        run: |
+          lychee_dir="$HOME/.cache/ravine/tools/lychee"
+          lychee_bin="$lychee_dir/lychee"
+          if [ ! -x "$lychee_bin" ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/lychee.tar.gz" "https://github.com/lycheeverse/lychee/releases/download/$LYCHEE_RELEASE/lychee-x86_64-unknown-linux-gnu.tar.gz"
+            echo "$LYCHEE_SHA256  $RUNNER_TEMP/lychee.tar.gz" | sha256sum --check --strict -
+            rm -rf "$RUNNER_TEMP/lychee" "$lychee_dir"
+            mkdir -p "$RUNNER_TEMP/lychee" "$lychee_dir"
+            tar -xzf "$RUNNER_TEMP/lychee.tar.gz" -C "$RUNNER_TEMP/lychee"
+            found=$(find "$RUNNER_TEMP/lychee" -type f -name lychee | head -n 1)
+            test -x "$found"
+            cp "$found" "$lychee_bin"
+            chmod +x "$lychee_bin"
+          fi
+          test -x "$lychee_bin"
+          echo "LYCHEE=$lychee_bin" >> "$GITHUB_ENV"
+      - name: Restore check verdicts
+        id: restore-verdicts
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/check-cache
           key: check-cache-${{ runner.os }}-fast-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             check-cache-${{ runner.os }}-fast-
-          save-always: true
-      - run: tools/ci/check.sh fast-gate
+      - name: Run fast gate
+        run: |
+          mkdir -p "$HOME/.cache/ravine/check-cache"
+          tools/ci/check.sh fast-gate
+      - name: Save check verdicts
+        if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
 
   engine-tests:
     name: Engine tests
+    needs: detect
+    if: ${{ needs.detect.outputs.run_engine_tests == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -69,45 +157,86 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
+      - name: Cache Zig
+        id: cache-zig
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig
+          key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
       - name: Install Zig
-        env:
-          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-          test -x "$RUNNER_TEMP/zig/zig"
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          zig_dir="$HOME/.cache/ravine/tools/zig"
+          if [ ! -x "$zig_dir/zig" ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            echo "$ZIG_LINUX_X64_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
+            rm -rf "$zig_dir"
+            mkdir -p "$zig_dir"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$zig_dir" --strip-components=1
+          fi
+          test -x "$zig_dir/zig"
+          echo "$zig_dir" >> "$GITHUB_PATH"
       # The engine's network boundary links OpenSSL, zstd, brotli and zlib (`linkBoundary` in
       # engine/build.zig).
       - name: Install the boundary's C libraries
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
-      - name: Cache Zig build artifacts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+          if dpkg -s libssl-dev libzstd-dev libbrotli-dev zlib1g-dev >/dev/null 2>&1; then
+            echo "Boundary C libraries already installed."
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
+          fi
+      - name: Restore Zig build cache
+        id: restore-zig-build
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             engine/.zig-cache
             ~/.cache/zig
-          key: zig-build-tests-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('engine/build.zig', 'engine/build.zig.zon') }}
+          key: zig-build-tests-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('engine/build.zig', 'engine/build.zig.zon') }}-${{ github.sha }}
           restore-keys: |
+            zig-build-tests-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('engine/build.zig', 'engine/build.zig.zon') }}-
             zig-build-tests-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-
-      - name: Cache check verdicts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      - name: Restore check verdicts
+        id: restore-verdicts
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/check-cache
           key: check-cache-${{ runner.os }}-engine-tests-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             check-cache-${{ runner.os }}-engine-tests-
-          save-always: true
-      - run: tools/ci/check.sh engine-tests
+      - name: Run engine tests
+        id: run-check
+        run: |
+          mkdir -p "$HOME/.cache/ravine/check-cache"
+          tools/ci/check.sh engine-tests
+          if [ -d engine/.zig-cache ] || [ -d "$HOME/.cache/zig" ]; then
+            echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Zig build cache
+        if: ${{ steps.restore-zig-build.outputs.cache-hit != 'true' && steps.run-check.outputs.build_cache_present == 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            engine/.zig-cache
+            ~/.cache/zig
+          key: ${{ steps.restore-zig-build.outputs.cache-primary-key }}
+      - name: Save check verdicts
+        if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
 
   engine-sims:
     name: Engine simulators
+    needs: detect
+    if: ${{ needs.detect.outputs.run_engine_sims == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      RAVINE_SIM_THREADS: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,64 +244,82 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
+      - name: Cache Zig
+        id: cache-zig
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig
+          key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
       - name: Install Zig
-        env:
-          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-          test -x "$RUNNER_TEMP/zig/zig"
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          zig_dir="$HOME/.cache/ravine/tools/zig"
+          if [ ! -x "$zig_dir/zig" ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            echo "$ZIG_LINUX_X64_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
+            rm -rf "$zig_dir"
+            mkdir -p "$zig_dir"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$zig_dir" --strip-components=1
+          fi
+          test -x "$zig_dir/zig"
+          echo "$zig_dir" >> "$GITHUB_PATH"
       - name: Install the boundary's C libraries
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
-      - name: Cache Zig build artifacts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+          if dpkg -s libssl-dev libzstd-dev libbrotli-dev zlib1g-dev >/dev/null 2>&1; then
+            echo "Boundary C libraries already installed."
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
+          fi
+      - name: Restore Zig build cache
+        id: restore-zig-build
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             engine/.zig-cache
             ~/.cache/zig
-          key: zig-build-sims-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('engine/build.zig', 'engine/build.zig.zon') }}
+          key: zig-build-sims-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('engine/build.zig', 'engine/build.zig.zon') }}-${{ github.sha }}
           restore-keys: |
+            zig-build-sims-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('engine/build.zig', 'engine/build.zig.zon') }}-
             zig-build-sims-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-
-      - name: Cache check verdicts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      - name: Restore check verdicts
+        id: restore-verdicts
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/check-cache
           key: check-cache-${{ runner.os }}-engine-sims-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             check-cache-${{ runner.os }}-engine-sims-
-          save-always: true
-      - run: tools/ci/check.sh engine-sims
-
-  # Aggregator job preserving the `Check` status check name for branch protection rules.
-  check:
-    name: Check
-    needs: [fast, engine-tests, engine-sims]
-    if: ${{ always() && !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Verify required checks passed
-        env:
-          FAST_RESULT: ${{ needs.fast.result }}
-          ENGINE_TESTS_RESULT: ${{ needs.engine-tests.result }}
-          ENGINE_SIMS_RESULT: ${{ needs.engine-sims.result }}
+      - name: Run engine simulators
+        id: run-check
         run: |
-          echo "fast: $FAST_RESULT"
-          echo "engine-tests: $ENGINE_TESTS_RESULT"
-          echo "engine-sims: $ENGINE_SIMS_RESULT"
-          test "$FAST_RESULT" = "success"
-          test "$ENGINE_TESTS_RESULT" = "success"
-          test "$ENGINE_SIMS_RESULT" = "success"
+          mkdir -p "$HOME/.cache/ravine/check-cache"
+          tools/ci/check.sh engine-sims
+          if [ -d engine/.zig-cache ] || [ -d "$HOME/.cache/zig" ]; then
+            echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Zig build cache
+        if: ${{ steps.restore-zig-build.outputs.cache-hit != 'true' && steps.run-check.outputs.build_cache_present == 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            engine/.zig-cache
+            ~/.cache/zig
+          key: ${{ steps.restore-zig-build.outputs.cache-primary-key }}
+      - name: Save check verdicts
+        if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
 
   # The Mac app: its package, its tests and its signed bundle, which only macOS builds. The app
   # calls macOS 26 SDK APIs (`.glassEffect`), so the runner must ship the macOS 26 SDK.
   app-macos:
     name: Mac app
+    needs: detect
+    if: ${{ needs.detect.outputs.run_app_macos == 'true' }}
     runs-on: macos-26
     timeout-minutes: 20
     steps:
@@ -182,23 +329,38 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
+      - name: Cache Zig
+        id: cache-zig
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig
+          key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_MACOS_ARM64_SHA256 }}
       - name: Install Zig
-        env:
-          ZIG_SHA256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | shasum -a 256 --check --strict -
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-          test -x "$RUNNER_TEMP/zig/zig"
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          zig_dir="$HOME/.cache/ravine/tools/zig"
+          if [ ! -x "$zig_dir/zig" ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz"
+            echo "$ZIG_MACOS_ARM64_SHA256  $RUNNER_TEMP/zig.tar.xz" | shasum -a 256 --check --strict -
+            rm -rf "$zig_dir"
+            mkdir -p "$zig_dir"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$zig_dir" --strip-components=1
+          fi
+          test -x "$zig_dir/zig"
+          echo "$zig_dir" >> "$GITHUB_PATH"
       # On macOS the boundary links Homebrew's static OpenSSL, zstd and brotli from /opt/homebrew
       # and the SDK's zlib (`linkBoundary` in engine/build.zig).
       - name: Install the boundary's C libraries
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
-          brew install openssl@3.6 zstd brotli
+          if test -f /opt/homebrew/opt/openssl@3.6/lib/libssl.a \
+            && test -f /opt/homebrew/lib/libzstd.a \
+            && test -f /opt/homebrew/lib/libbrotlidec.a; then
+            echo "Boundary C libraries already installed."
+          else
+            brew install openssl@3.6 zstd brotli
+          fi
           test -f /opt/homebrew/opt/openssl@3.6/lib/libssl.a
           test -f /opt/homebrew/lib/libzstd.a
           test -f /opt/homebrew/lib/libbrotlidec.a
@@ -209,22 +371,96 @@ jobs:
           xcodebuild -version
           tc_hash=$( (swift --version; xcodebuild -version) | shasum -a 256 | awk '{print substr($1, 1, 12)}' )
           echo "hash=$tc_hash" >> "$GITHUB_OUTPUT"
-      - name: Cache Zig and Swift build artifacts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      - name: Restore Zig and Swift build cache
+        id: restore-app-build
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
             engine/.zig-cache
             ~/.cache/zig
             app/.build
-          key: app-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('app/Package.swift', 'engine/build.zig', 'engine/build.zig.zon') }}
+          key: app-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('app/Package.swift', 'engine/build.zig', 'engine/build.zig.zon') }}-${{ github.sha }}
           restore-keys: |
+            app-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('app/Package.swift', 'engine/build.zig', 'engine/build.zig.zon') }}-
             app-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-
-      - name: Cache check verdicts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      - name: Restore check verdicts
+        id: restore-verdicts
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/check-cache
           key: check-cache-${{ runner.os }}-app-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             check-cache-${{ runner.os }}-app-
-          save-always: true
-      - run: tools/ci/check.sh app
+      - name: Run Mac app check
+        id: run-check
+        run: |
+          mkdir -p "$HOME/.cache/ravine/check-cache"
+          tools/ci/check.sh app
+          if [ -d engine/.zig-cache ] || [ -d "$HOME/.cache/zig" ] || [ -d app/.build ]; then
+            echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Zig and Swift build cache
+        if: ${{ steps.restore-app-build.outputs.cache-hit != 'true' && steps.run-check.outputs.build_cache_present == 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            engine/.zig-cache
+            ~/.cache/zig
+            app/.build
+          key: ${{ steps.restore-app-build.outputs.cache-primary-key }}
+      - name: Save check verdicts
+        if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
+
+  # Aggregator job preserving the `Check` status check name for branch protection rules.
+  check:
+    name: Check
+    needs: [detect, fast, engine-tests, engine-sims, app-macos]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required checks passed
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          RUN_FAST: ${{ needs.detect.outputs.run_fast }}
+          RUN_ENGINE_TESTS: ${{ needs.detect.outputs.run_engine_tests }}
+          RUN_ENGINE_SIMS: ${{ needs.detect.outputs.run_engine_sims }}
+          RUN_APP_MACOS: ${{ needs.detect.outputs.run_app_macos }}
+          FAST_RESULT: ${{ needs.fast.result }}
+          ENGINE_TESTS_RESULT: ${{ needs.engine-tests.result }}
+          ENGINE_SIMS_RESULT: ${{ needs.engine-sims.result }}
+          APP_MACOS_RESULT: ${{ needs.app-macos.result }}
+        run: |
+          echo "detect: $DETECT_RESULT"
+          echo "fast: $FAST_RESULT (requested=$RUN_FAST)"
+          echo "engine-tests: $ENGINE_TESTS_RESULT (requested=$RUN_ENGINE_TESTS)"
+          echo "engine-sims: $ENGINE_SIMS_RESULT (requested=$RUN_ENGINE_SIMS)"
+          echo "app-macos: $APP_MACOS_RESULT (requested=$RUN_APP_MACOS)"
+          test "$DETECT_RESULT" = "success"
+          check_job() {
+            local name=$1 requested=$2 result=$3
+            if [ "$requested" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                echo "check failed: $name was requested but ended with '$result'" >&2
+                return 1
+              fi
+            else
+              case "$result" in
+                success | skipped) ;;
+                *)
+                  echo "check failed: $name ended with '$result'" >&2
+                  return 1
+                  ;;
+              esac
+            fi
+          }
+          check_job fast "$RUN_FAST" "$FAST_RESULT"
+          check_job engine-tests "$RUN_ENGINE_TESTS" "$ENGINE_TESTS_RESULT"
+          check_job engine-sims "$RUN_ENGINE_SIMS" "$ENGINE_SIMS_RESULT"
+          check_job app-macos "$RUN_APP_MACOS" "$APP_MACOS_RESULT"
