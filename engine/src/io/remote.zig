@@ -144,6 +144,23 @@ pub fn spawnWithStderr(ssh_path: [:0]const u8, target: []const u8, command: []co
     return runWithStderr(ssh_path, @ptrCast(&argv.ptrs));
 }
 
+/// Serializes `fork()` against test helpers that hold writable descriptors on newly created
+/// executable scripts: on Linux, a child forked while another thread still has a script open for
+/// writing inherits that descriptor until it closes descriptors or calls `execve`, causing the
+/// sibling thread's `execve` of the script to fail with `ETXTBSY`.
+var fork_lock: sys.Mutex = .{};
+
+/// Forks a child process under `fork_lock` so no sibling thread holds an open writable descriptor
+/// to a newly created test script across `fork()`. The child (`pid == 0`) must only call
+/// async-signal-safe operations (`dup2`, `close`, `execve`, `_exit`) and must never acquire
+/// `fork_lock`.
+pub fn forkChild() Pid {
+    fork_lock.lock();
+    const pid = c.fork();
+    if (pid != 0) fork_lock.unlock();
+    return pid;
+}
+
 /// Runs the program at `path` with `argv`, its standard input and output one end of a socket
 /// pair, and returns the other end. No shell reads `argv`.
 pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!Child {
@@ -163,7 +180,7 @@ pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFa
         const one: c_int = 1;
         _ = c.setsockopt(ends[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     }
-    const pid = c.fork();
+    const pid = forkChild();
     if (pid < 0) {
         sys.close(ends[0]);
         sys.close(ends[1]);
@@ -198,7 +215,7 @@ pub fn runWithStderr(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) err
         const one: c_int = 1;
         _ = c.setsockopt(ends[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     }
-    const pid = c.fork();
+    const pid = forkChild();
     if (pid < 0) {
         sys.close(ends[0]);
         sys.close(ends[1]);
@@ -399,19 +416,23 @@ const Trampoline = struct {
         const run_path = try sys.pathZ(&run_buf, "{s}/run", .{r});
         errdefer _ = c.unlink(run_path.ptr);
         {
-            const fd = try sys.open(run_path, .write_create);
-            defer sys.close(fd);
-            var script_buf: [sys.path_max * 2 + 128]u8 = undefined;
-            const script = std.fmt.bufPrint(
-                &script_buf,
-                "#!/bin/sh\ncase \"$0\" in\n  /private/tmp/*|/private/var/*) . \"{0s}/b${{0#/private}}\" ;;\n  *) . \"{0s}/b$0\" ;;\nesac\n",
-                .{r},
-            ) catch |err| switch (err) {
-                error.NoSpaceLeft => return error.NameTooLong,
-            };
-            try sys.writeAll(fd, script);
+            fork_lock.lock();
+            defer fork_lock.unlock();
+            {
+                const fd = try sys.open(run_path, .write_create);
+                defer sys.close(fd);
+                var script_buf: [sys.path_max * 2 + 128]u8 = undefined;
+                const script = std.fmt.bufPrint(
+                    &script_buf,
+                    "#!/bin/sh\ncase \"$0\" in\n  /private/tmp/*|/private/var/*) . \"{0s}/b${{0#/private}}\" ;;\n  *) . \"{0s}/b$0\" ;;\nesac\n",
+                    .{r},
+                ) catch |err| switch (err) {
+                    error.NoSpaceLeft => return error.NameTooLong,
+                };
+                try sys.writeAll(fd, script);
+            }
+            try sys.chmod(run_path, 0o700);
         }
-        try sys.chmod(run_path, 0o700);
         owner_pid = pid;
         root_len = r.len;
         run_len = run_path.len;
@@ -518,10 +539,16 @@ fn writeTestScriptChunks(dir: [:0]const u8, name: []const u8, mode: c.mode_t, ch
             return path;
         }
     }
-    const fd = try sys.open(path, .write_create);
-    defer sys.close(fd);
-    for (chunks) |chunk| try sys.writeAll(fd, chunk);
-    try sys.chmod(path, mode);
+    {
+        fork_lock.lock();
+        defer fork_lock.unlock();
+        {
+            const fd = try sys.open(path, .write_create);
+            defer sys.close(fd);
+            for (chunks) |chunk| try sys.writeAll(fd, chunk);
+        }
+        try sys.chmod(path, mode);
+    }
     return path;
 }
 
@@ -612,5 +639,72 @@ test "spawnWithStderr separates child stdout and stderr cleanly" {
     switch (wait(session.pid)) {
         .exited => |code| try testing.expectEqual(@as(u8, 2), code),
         .signalled, .gone => return error.TestUnexpectedResult,
+    }
+}
+
+test "concurrent writeFakeSsh and spawn never race on writable script descriptors (Linux ETXTBSY)" {
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-remote-etxtbsy-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirExclusive(dir);
+    defer {
+        for (0..4) |t_idx| {
+            for (0..8) |iter| {
+                var p_buf: sys.PathBuf = undefined;
+                if (sys.pathZ(&p_buf, "{s}/ssh-{d}-{d}", .{ dir, t_idx, iter })) |p| {
+                    sys.unlink(p) catch {};
+                } else |_| {}
+            }
+        }
+        sys.rmdir(dir) catch {};
+    }
+
+    const Worker = struct {
+        dir: [:0]const u8,
+        idx: usize,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            w.runImpl() catch |err| {
+                w.err = err;
+            };
+        }
+
+        fn runImpl(w: *@This()) !void {
+            for (0..8) |iter| {
+                var name_buf: [32]u8 = undefined;
+                const name = try std.fmt.bufPrint(&name_buf, "ssh-{d}-{d}", .{ w.idx, iter });
+                var path_buf: sys.PathBuf = undefined;
+                const fake = try writeFakeSsh(w.dir, name, "printf 'ok\\n'", &path_buf);
+                const session = try spawn(fake, "devbox", &.{"ravine"}, 5);
+                var out_buf: [16]u8 = undefined;
+                const n = try sys.readFull(session.fd, &out_buf);
+                sys.close(session.fd);
+                const ended = wait(session.pid);
+                switch (ended) {
+                    .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+                    .signalled, .gone => return error.TestUnexpectedResult,
+                }
+                try testing.expectEqualStrings("ok\n", out_buf[0..n]);
+            }
+        }
+    };
+
+    var workers: [4]Worker = undefined;
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+    }
+    for (0..4) |i| {
+        workers[i] = .{ .dir = dir, .idx = i };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+    for (workers) |w| {
+        if (w.err) |err| return err;
     }
 }
