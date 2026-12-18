@@ -31,6 +31,14 @@ import {
 const CACHE_CLI = fileURLToPath(new URL('./cache.mjs', import.meta.url));
 const GIT = resolveExec('git') ?? 'git';
 
+function cleanEnv(overrides = {}) {
+  const env = { ...process.env };
+  delete env.RAVINE_NO_CACHE;
+  delete env.WORKSHOP_PLAN;
+  delete env.RAVINE_CACHE_DIR;
+  return { ...env, ...overrides };
+}
+
 function makeTempRepo(fn) {
   const base = mkdtempSync(join(resolveTmpDir(process.env), 'ravine-cache-test-'));
   const repo = join(base, 'repo');
@@ -174,21 +182,22 @@ test('planted fault: TOCTOU mid-run file edits never poison the cache', () => {
       testCount: 4,
       expectedKey: before.key,
       cacheDir,
+      env: cleanEnv(),
       toolchain: NODE_TC,
     });
     assert.equal(put.written, false);
     assert.match(put.reason ?? '', /inputs changed during check run/);
 
     // Neither the post-edit state nor the pre-edit state has a poisoned receipt.
-    assert.equal(getCachedVerdict({ root: repo, scope: 'design', cacheDir, toolchain: NODE_TC }).hit, false);
+    assert.equal(getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
     writeFileSync(join(repo, 'design/tokens.json'), '{"color":"clay"}\n');
-    assert.equal(getCachedVerdict({ root: repo, scope: 'design', cacheDir, toolchain: NODE_TC }).hit, false);
+    assert.equal(getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
 
     // CLI path: get --print-key -> mid-run edit -> put --expected-key exits 0 cleanly and refuses to write.
     const miss = spawnSync(
       process.execPath,
       [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir, '--print-key'],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(miss.status, 1);
     const cliKeyBefore = miss.stdout.trim();
@@ -212,7 +221,7 @@ test('planted fault: TOCTOU mid-run file edits never poison the cache', () => {
         '--count',
         '4',
       ],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(cliPut.status, 0, cliPut.stderr);
     assert.match(cliPut.stderr, /inputs changed during check run/);
@@ -220,7 +229,7 @@ test('planted fault: TOCTOU mid-run file edits never poison the cache', () => {
     const afterGet = spawnSync(
       process.execPath,
       [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(afterGet.status, 1);
   });
@@ -238,16 +247,17 @@ test('planted fault: staging an untracked broken markdown file invalidates links
       testCount: 2,
       expectedKey: before.key,
       cacheDir,
+      env: cleanEnv(),
       toolchain: LINKS_TC,
     });
     assert.equal(put.written, true);
-    assert.equal(getCachedVerdict({ root: repo, scope: 'links', cacheDir, toolchain: LINKS_TC }).hit, true);
+    assert.equal(getCachedVerdict({ root: repo, scope: 'links', cacheDir, env: cleanEnv(), toolchain: LINKS_TC }).hit, true);
 
     // Now stage broken.md so git ls-files '*.md' includes it: links key MUST change and miss cache.
     execFileSync(GIT, ['-C', repo, 'add', 'broken.md'], { stdio: 'ignore' });
     const after = computeScopeKey({ root: repo, scope: 'links', toolchain: LINKS_TC });
     assert.notEqual(after.key, before.key);
-    assert.equal(getCachedVerdict({ root: repo, scope: 'links', cacheDir, toolchain: LINKS_TC }).hit, false);
+    assert.equal(getCachedVerdict({ root: repo, scope: 'links', cacheDir, env: cleanEnv(), toolchain: LINKS_TC }).hit, false);
   });
 });
 
@@ -305,7 +315,7 @@ test('planted fault: website-build and website-tests invalidate on plan at-path 
       unlinkSync(join(repo, 'website/.env.local'));
 
       // Setting WORKSHOP_PLAN MUST bypass both get and put cleanly.
-      const envWithPlan = { ...process.env, WORKSHOP_PLAN: join(repo, 'plan') };
+      const envWithPlan = cleanEnv({ WORKSHOP_PLAN: join(repo, 'plan') });
       const putBypass = putCachedVerdict({
         root: repo,
         scope,
@@ -357,7 +367,7 @@ test('planted fault: app bypasses signing/bundle env overrides and hashes gitign
       ['RAVINE_BUNDLE_GVPROXY', '/tmp/gvproxy'],
       ['RAVINE_BUNDLE_BASE_DISK', '/tmp/disk.raw'],
     ]) {
-      const env = { ...process.env, [envKey]: envVal };
+      const env = cleanEnv({ [envKey]: envVal });
       const put = putCachedVerdict({
         root: repo,
         scope: 'app',
@@ -399,13 +409,14 @@ test('planted fault: symlinks escaping repo root and unexpected directories fail
 
     // 1. Symlink escaping repo root inside a hashed scope fails closed.
     symlinkSync(outside, join(repo, 'design/escape.json'));
-    const escGet = getCachedVerdict({ root: repo, scope: 'design', cacheDir, toolchain: NODE_TC });
+    const escGet = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
     const escPut = putCachedVerdict({
       root: repo,
       scope: 'design',
       verdict: 'design ok',
       testCount: 4,
       cacheDir,
+      env: cleanEnv(),
       toolchain: NODE_TC,
     });
     assert.equal(escGet.hit, false);
@@ -420,6 +431,7 @@ test('planted fault: symlinks escaping repo root and unexpected directories fail
       verdict: 'links ok',
       testCount: 2,
       cacheDir,
+      env: cleanEnv(),
       toolchain: LINKS_TC,
     });
     assert.equal(escLinks.written, false);
@@ -437,11 +449,12 @@ test('planted fault: symlinks escaping repo root and unexpected directories fail
       verdict: 'design ok',
       testCount: 4,
       cacheDir,
+      env: cleanEnv(),
       toolchain: NODE_TC,
     });
     assert.equal(dirPut.written, false);
     assert.match(dirPut.reason ?? '', /unexpected directory/);
-    const dirGet = getCachedVerdict({ root: repo, scope: 'design', cacheDir, toolchain: NODE_TC });
+    const dirGet = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
     assert.equal(dirGet.hit, false);
     assert.equal(dirGet.cacheable, false);
   });
@@ -544,13 +557,14 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
       verdict,
       testCount: 11,
       cacheDir,
+      env: cleanEnv(),
       toolchain: NODE_TC,
     });
     assert.equal(put.written, true);
     assert.ok(put.entryPath && existsSync(put.entryPath));
 
     // Baseline hit passes and preserves "0 skipped" without triggering zero-test rejection.
-    const hit = getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, toolchain: NODE_TC });
+    const hit = getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
     assert.equal(hit.hit, true);
     assert.equal(hit.receipt?.verdict, verdict);
     assert.equal(hit.receipt?.testCount, 11);
@@ -560,7 +574,7 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
       root: repo,
       scope: 'ci-checks-tests',
       cacheDir,
-      env: { ...process.env, RAVINE_NO_CACHE: '1' },
+      env: cleanEnv({ RAVINE_NO_CACHE: '1' }),
       toolchain: NODE_TC,
     });
     assert.equal(bypassGet.hit, false);
@@ -572,19 +586,19 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
       verdict: 'design sync: ok',
       testCount: 4,
       cacheDir,
-      env: { ...process.env, RAVINE_NO_CACHE: '1' },
+      env: cleanEnv({ RAVINE_NO_CACHE: '1' }),
       toolchain: NODE_TC,
     });
     assert.equal(bypassPut.written, false);
 
     // Corrupt JSON fails closed.
     writeFileSync(put.entryPath, '{"version":1,"status":"passed"');
-    assert.equal(getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, toolchain: NODE_TC }).hit, false);
+    assert.equal(getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
 
     // Non-object JSON fails closed.
     for (const raw of ['[]', 'null', '42', '"passed"']) {
       writeFileSync(put.entryPath, raw);
-      assert.equal(getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, toolchain: NODE_TC }).hit, false);
+      assert.equal(getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC }).hit, false);
     }
 
     const baseReceipt = {
@@ -621,7 +635,7 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
     ];
     for (const bad of badReceipts) {
       writeFileSync(put.entryPath, JSON.stringify(bad));
-      const res = getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, toolchain: NODE_TC });
+      const res = getCachedVerdict({ root: repo, scope: 'ci-checks-tests', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
       assert.equal(res.hit, false, `expected miss for ${JSON.stringify(bad)}`);
     }
 
@@ -634,6 +648,7 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
           verdict: 'ok',
           testCount: 0,
           cacheDir,
+          env: cleanEnv(),
           toolchain: NODE_TC,
         }),
       /refusing to cache invalid receipt/,
@@ -646,6 +661,7 @@ test('planted fault: getCachedVerdict fails closed on corrupted JSON, schema mis
           verdict: '',
           testCount: 1,
           cacheDir,
+          env: cleanEnv(),
           toolchain: NODE_TC,
         }),
       /refusing to cache invalid receipt/,
@@ -664,6 +680,7 @@ test('LRU/mtime pruning caps total receipts and preserves recently accessed entr
         verdict: `design ok ${i}`,
         testCount: 4,
         cacheDir,
+        env: cleanEnv(),
         toolchain: NODE_TC,
         maxEntries: 10,
       });
@@ -675,7 +692,7 @@ test('LRU/mtime pruning caps total receipts and preserves recently accessed entr
 
     // Touch oldest entry (idx 0) via get so it becomes the freshest entry.
     writeFileSync(join(repo, 'design/tokens.json'), '{"iter":0}\n');
-    const hitOldest = getCachedVerdict({ root: repo, scope: 'design', cacheDir, toolchain: NODE_TC });
+    const hitOldest = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: cleanEnv(), toolchain: NODE_TC });
     assert.equal(hitOldest.hit, true);
 
     // Put one more entry with maxEntries=3; only 3 newest receipts remain, including idx 0!
@@ -686,6 +703,7 @@ test('LRU/mtime pruning caps total receipts and preserves recently accessed entr
       verdict: 'design ok 99',
       testCount: 4,
       cacheDir,
+      env: cleanEnv(),
       toolchain: NODE_TC,
       maxEntries: 3,
     });
@@ -711,6 +729,7 @@ test('unwritable cache directory falls back cleanly without throwing', () => {
         verdict: 'design ok',
         testCount: 4,
         cacheDir,
+        env: cleanEnv(),
         toolchain: NODE_TC,
       });
       assert.equal(put.written, false);
@@ -718,6 +737,7 @@ test('unwritable cache directory falls back cleanly without throwing', () => {
         root: repo,
         scope: 'design',
         cacheDir,
+        env: cleanEnv(),
         toolchain: NODE_TC,
       });
       assert.equal(get.hit, false);
@@ -729,16 +749,20 @@ test('unwritable cache directory falls back cleanly without throwing', () => {
 
 test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-end', () => {
   runSelfCheck();
+  runSelfCheck({ ...process.env, RAVINE_NO_CACHE: '1' });
 
   makeTempRepo(({ repo, cacheDir }) => {
-    const keyRes = spawnSync(process.execPath, [CACHE_CLI, 'key', 'design', '--root', repo], { encoding: 'utf8' });
+    const keyRes = spawnSync(process.execPath, [CACHE_CLI, 'key', 'design', '--root', repo], {
+      encoding: 'utf8',
+      env: cleanEnv(),
+    });
     assert.equal(keyRes.status, 0, keyRes.stderr);
     assert.match(keyRes.stdout.trim(), /^[0-9a-f]{64}$/);
 
     const missRes = spawnSync(
       process.execPath,
       [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(missRes.status, 1);
 
@@ -759,14 +783,14 @@ test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-
         '--count',
         '4',
       ],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(putRes.status, 0, putRes.stderr);
 
     const hitRes = spawnSync(
       process.execPath,
       [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(hitRes.status, 0, hitRes.stderr);
     assert.match(hitRes.stdout, /cached \(design [0-9a-f]{12}\): design sync: ok; 4 tests, 4 passed/);
@@ -774,14 +798,14 @@ test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-
     const bypassRes = spawnSync(
       process.execPath,
       [CACHE_CLI, 'get', 'design', '--root', repo, '--cache-dir', cacheDir],
-      { encoding: 'utf8', env: { ...process.env, RAVINE_NO_CACHE: '1' } },
+      { encoding: 'utf8', env: cleanEnv({ RAVINE_NO_CACHE: '1' }) },
     );
     assert.equal(bypassRes.status, 1);
 
     const zeroPutRes = spawnSync(
       process.execPath,
       [CACHE_CLI, 'put', 'design', '--root', repo, '--cache-dir', cacheDir, '--verdict', 'ok', '--count', '0'],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(zeroPutRes.status, 1);
   });

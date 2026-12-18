@@ -1254,10 +1254,14 @@ export function putCachedVerdict({
  * @param {NodeJS.ProcessEnv} [env]
  */
 export function runSelfCheck(env = process.env) {
-  const base = mkdtempSync(join(resolveTmpDir(env), 'ravine-cache-selfcheck-'));
+  const checkEnv = { ...env };
+  delete checkEnv.RAVINE_NO_CACHE;
+  delete checkEnv.WORKSHOP_PLAN;
+  delete checkEnv.RAVINE_CACHE_DIR;
+  const base = mkdtempSync(join(resolveTmpDir(checkEnv), 'ravine-cache-selfcheck-'));
   const repo = join(base, 'repo');
   const cacheDir = join(base, 'cache');
-  const git = resolveExec('git', env.PATH ?? '');
+  const git = resolveExec('git', checkEnv.PATH ?? '');
   if (!git) throw new Error('git executable not found');
   try {
     mkdirSync(join(repo, 'design'), { recursive: true });
@@ -1271,25 +1275,25 @@ export function runSelfCheck(env = process.env) {
     execFileSync(git, ['-C', repo, 'add', '.gitignore', 'design/tokens.json', 'tools/'], { stdio: 'ignore' });
 
     const tc1 = { platform: 'Darwin arm64', node: 'v26.13.1' };
-    const k1 = computeScopeKey({ root: repo, scope: 'design', env, toolchain: tc1 }).key;
+    const k1 = computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: tc1 }).key;
 
     // 1. 1-byte source mutation invalidates key.
     writeFileSync(join(repo, 'design', 'tokens.json'), '{"a":2}\n');
-    const k2 = computeScopeKey({ root: repo, scope: 'design', env, toolchain: tc1 }).key;
+    const k2 = computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: tc1 }).key;
     if (k1 === k2) throw new Error('1-byte source mutation did not change key');
 
     // 2. Untracked non-ignored file invalidates key.
     writeFileSync(join(repo, 'design', 'extra.json'), '{"b":1}\n');
-    const k3 = computeScopeKey({ root: repo, scope: 'design', env, toolchain: tc1 }).key;
+    const k3 = computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: tc1 }).key;
     if (k2 === k3) throw new Error('untracked file did not change key');
 
     // 3. Gitignored file leaves key unchanged.
     writeFileSync(join(repo, 'ignored.txt'), 'noise\n');
-    const k3Ignored = computeScopeKey({ root: repo, scope: 'design', env, toolchain: tc1 }).key;
+    const k3Ignored = computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: tc1 }).key;
     if (k3 !== k3Ignored) throw new Error('gitignored file changed key');
 
     // 4. Toolchain version change invalidates key.
-    const k4 = computeScopeKey({ root: repo, scope: 'design', env, toolchain: { platform: 'Darwin arm64', node: 'v26.14.0' } }).key;
+    const k4 = computeScopeKey({ root: repo, scope: 'design', env: checkEnv, toolchain: { platform: 'Darwin arm64', node: 'v26.14.0' } }).key;
     if (k3 === k4) throw new Error('toolchain change did not change key');
 
     // 5. TOCTOU refusal: mid-run edit after computing expectedKey refuses to write without throwing.
@@ -1300,11 +1304,11 @@ export function runSelfCheck(env = process.env) {
       testCount: 4,
       expectedKey: k2,
       cacheDir,
-      env,
+      env: checkEnv,
       toolchain: tc1,
     });
     if (toctouRes.written) throw new Error('TOCTOU mismatch wrote a poisoned receipt');
-    if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env, toolchain: tc1 }).hit) {
+    if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
       throw new Error('TOCTOU refused write still produced a cache hit');
     }
 
@@ -1316,11 +1320,11 @@ export function runSelfCheck(env = process.env) {
       testCount: 4,
       expectedKey: k3,
       cacheDir,
-      env,
+      env: checkEnv,
       toolchain: tc1,
     });
     if (!putRes.written || !putRes.entryPath) throw new Error('putCachedVerdict failed to write');
-    const hit = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env, toolchain: tc1 });
+    const hit = getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: checkEnv, toolchain: tc1 });
     if (!hit.hit) throw new Error(`expected cache hit, got: ${hit.reason}`);
 
     // 7. RAVINE_NO_CACHE=1 bypasses cache.
@@ -1328,14 +1332,14 @@ export function runSelfCheck(env = process.env) {
       root: repo,
       scope: 'design',
       cacheDir,
-      env: { ...env, RAVINE_NO_CACHE: '1' },
+      env: { ...checkEnv, RAVINE_NO_CACHE: '1' },
       toolchain: tc1,
     });
     if (bypass.hit) throw new Error('RAVINE_NO_CACHE=1 returned a cache hit');
 
     // 8. Corrupted receipt JSON, wrong status, missing verdict, and zero tests all fail closed.
     writeFileSync(putRes.entryPath, '{truncated');
-    if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env, toolchain: tc1 }).hit) {
+    if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
       throw new Error('corrupted JSON receipt returned hit');
     }
     for (const bad of [
@@ -1345,7 +1349,7 @@ export function runSelfCheck(env = process.env) {
       { ...putRes.receipt, verdict: 'node: 0 tests, 0 passed' },
     ]) {
       writeFileSync(putRes.entryPath, JSON.stringify(bad));
-      if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env, toolchain: tc1 }).hit) {
+      if (getCachedVerdict({ root: repo, scope: 'design', cacheDir, env: checkEnv, toolchain: tc1 }).hit) {
         throw new Error(`invalid receipt returned hit: ${JSON.stringify(bad)}`);
       }
     }
