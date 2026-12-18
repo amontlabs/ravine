@@ -544,10 +544,24 @@ func scratchFolder() throws -> URL {
 @Suite @MainActor struct StoreTracingTests {
     func until(_ what: String, _ condition: () -> Bool) async throws {
         let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(5)
+        let timeout: Duration = .seconds(5)
+        let wallDeadline = clock.now + .seconds(60)
+        let step: Duration = .milliseconds(5)
+        var activeElapsed: Duration = .zero
+        var postDeadlineYields = 0
         while !condition() {
-            if clock.now > deadline { throw TimedOut(description: what) }
-            try await Task.sleep(for: .milliseconds(1))
+            if activeElapsed >= timeout || clock.now >= wallDeadline {
+                if postDeadlineYields < 16 {
+                    postDeadlineYields += 1
+                    await Task.yield()
+                    continue
+                }
+                throw TimedOut(description: what)
+            }
+            let before = clock.now
+            try await Task.sleep(for: step)
+            let waited = clock.now - before
+            activeElapsed += waited > .milliseconds(250) ? step : waited
         }
     }
 

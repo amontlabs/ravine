@@ -84,6 +84,7 @@ run_step_bg() {
     RAVINE_BG_PIDS=()
     RAVINE_TEMP_DIRS=()
     RAVINE_READY_FILE=
+    RAVINE_DONE_FILE=
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
@@ -97,6 +98,10 @@ run_step_bg() {
       fi
       stop_bg_jobs
       cleanup_temp_dirs
+      if [ -n "${RAVINE_DONE_FILE:-}" ]; then
+        touch "$RAVINE_DONE_FILE" 2>/dev/null || true
+        RAVINE_DONE_FILE=
+      fi
     }
     trap 'worker_cleanup' EXIT
     trap 'worker_cleanup; exit 130' INT
@@ -493,9 +498,12 @@ zig_engine_sims() {
 # touches READY_FILE once preflight `zig build` finishes (or on early failure/cache hit/exit trap)
 # so `app` can immediately compile against the warm unified Zig object cache without deadlocking.
 zig_engine() {
-  local ready_file=${1:-} zig=${ZIG:-zig} target_flag key_before="" log_dir p1 p2 s1 s2 prod_n tiny_n count parent_has_ramdisk=0
+  local ready_file=${1:-} done_file=${2:-} zig=${ZIG:-zig} target_flag key_before="" log_dir p1 p2 s1 s2 prod_n tiny_n count parent_has_ramdisk=0
   if [ -n "$ready_file" ]; then
     RAVINE_READY_FILE=$ready_file
+  fi
+  if [ -n "$done_file" ]; then
+    RAVINE_DONE_FILE=$done_file
   fi
   signal_ready() {
     if [ -n "$ready_file" ]; then
@@ -530,6 +538,7 @@ zig_engine() {
     RAVINE_BG_PIDS=()
     RAVINE_TEMP_DIRS=()
     RAVINE_READY_FILE=
+    RAVINE_DONE_FILE=
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
@@ -545,6 +554,7 @@ zig_engine() {
     RAVINE_BG_PIDS=()
     RAVINE_TEMP_DIRS=()
     RAVINE_READY_FILE=
+    RAVINE_DONE_FILE=
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
@@ -1404,12 +1414,31 @@ app_cross_os() {
   "$ROOT/app/Scripts/test-linux-bundle.sh"
 }
 
+# wait_barrier_file FILE [PID]: waits until FILE exists (or fallback PID exits if FILE was never
+# created, e.g. on SIGKILL). Checking FILE first prevents stale-PID reuse races after PID has
+# already exited and been reaped by its parent.
+wait_barrier_file() {
+  local file=${1:-} pid=${2:-}
+  [ -n "$file" ] || return 0
+  while [ ! -f "$file" ]; do
+    if [ -n "$pid" ]; then
+      if ! kill -0 "$pid" 2>/dev/null; then
+        break
+      fi
+      case "$(ps -o stat= -p "$pid" 2>/dev/null || true)" in
+        "" | *Z*) break ;;
+      esac
+    fi
+    sleep 0.1
+  done
+}
+
 # The Mac app: its Swift boundary everywhere (`swift_boundary_check`); then, on macOS only, the
 # verdict's own check, the engine's library and its E2E harness
 # into app/.zig-out, the package and its tests with every warning an error, every test, and the
 # signed bundle, built with the same unified target flags so nothing is compiled twice.
 mac_app() {
-  local wait_file=${1:-} engine_pid=${2:-} key_before=""
+  local wait_file=${1:-} engine_pid=${2:-} engine_done_file=${3:-} key_before=""
   if cache_get app; then
     return 0
   fi
@@ -1430,19 +1459,7 @@ mac_app() {
   setup_ramdisk
   [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
   swift_tests_selfcheck || return 1
-  if [ -n "$wait_file" ]; then
-    while [ ! -f "$wait_file" ]; do
-      if [ -n "$engine_pid" ]; then
-        if ! kill -0 "$engine_pid" 2>/dev/null; then
-          break
-        fi
-        case "$(ps -o stat= -p "$engine_pid" 2>/dev/null || true)" in
-          "" | *Z*) break ;;
-        esac
-      fi
-      sleep 0.1
-    done
-  fi
+  wait_barrier_file "$wait_file" "$engine_pid"
   target_flag=$(zig_target_flags)
   RAVINE_SKIP_HELPER_CODESIGN=1 ZIG=$zig "$app/Scripts/build-engine-lib.sh" safe || return 1
   (cd "$ENGINE" && "$zig" build e2e-engine ${target_flag:+"$target_flag"} --prefix "$app/.zig-out") || return 1
@@ -1464,6 +1481,7 @@ mac_app() {
     RAVINE_BG_PIDS=()
     RAVINE_TEMP_DIRS=()
     RAVINE_READY_FILE=
+    RAVINE_DONE_FILE=
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
@@ -1477,10 +1495,17 @@ mac_app() {
     RAVINE_BG_PIDS=()
     RAVINE_TEMP_DIRS=()
     RAVINE_READY_FILE=
+    RAVINE_DONE_FILE=
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
     [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+    # In `check.sh parallel`, wait for `zig_engine` to finish compiling/testing before running
+    # Swift tests so timing-sensitive tests and @MainActor suites do not contend with 16-core
+    # LLVM compilation (`swift build` and `bundle-app.sh` still overlap fully with `zig_engine`).
+    # When `engine` hits cache, `engine_done_file` already exists so `swift_tests` runs in
+    # parallel with `bundle-app.sh` with zero delay and no PID-reuse hazard.
+    wait_barrier_file "$engine_done_file" "$engine_pid"
     RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
   ) </dev/null >"$tests_log" 2>&1 &
   tests_pid=$!
@@ -1711,7 +1736,7 @@ after_barrier() {
 # warms the shared unified Zig object cache. When website npm dependencies are missing or stale,
 # `website-deps` runs in the background and gates only website-typecheck/tests/build.
 run_parallel_waves() {
-  local mode=$1 dir ready_file engine_pid deps_ready deps_ok deps_pid names pids logs i pid vw
+  local mode=$1 dir ready_file engine_done_file engine_pid deps_ready deps_ok deps_pid names pids logs i pid vw
   prefer_direct_git
   setup_ramdisk
   vw=$(vitest_worker_flags)
@@ -1734,9 +1759,10 @@ run_parallel_waves() {
 
   if [ "$mode" != "fast" ]; then
     ready_file="$dir/zig-build-ready"
-    launch engine zig_engine "$ready_file"
+    engine_done_file="$dir/zig-engine-done"
+    launch engine zig_engine "$ready_file" "$engine_done_file"
     engine_pid=$RAVINE_LAST_BG_PID
-    launch app mac_app "$ready_file" "$engine_pid"
+    launch app mac_app "$ready_file" "$engine_pid" "$engine_done_file"
   fi
 
   if [ ! -f "$WEBSITE/node_modules/.package-lock.json" ] || [ "$WEBSITE/package-lock.json" -nt "$WEBSITE/node_modules/.package-lock.json" ]; then
@@ -1772,6 +1798,10 @@ run_parallel_waves() {
     else
       cat "${logs[$i]}" >&2
       failed+=("${names[$i]}")
+    fi
+    if [ "${names[$i]}" = "engine" ]; then
+      [ -n "${ready_file:-}" ] && touch "$ready_file" 2>/dev/null || true
+      [ -n "${engine_done_file:-}" ] && touch "$engine_done_file" 2>/dev/null || true
     fi
   done
   RAVINE_BG_PIDS=()
