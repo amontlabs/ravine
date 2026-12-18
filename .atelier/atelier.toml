@@ -17,12 +17,24 @@ name = "zig"
 run = ["zig", "version"]
 expect = "0.17.1"
 
-# Runs every check in parallel DAG waves on one shared RAM disk with content-addressed caching.
-# `check.sh parallel` prepares website deps only when needed and overlaps `engine`, `app`, and
-# all fast checks.
+# Four granular gate steps matching GitHub CI, each backed by content-addressed caching.
+# `fast-gate` prepares website deps only when needed and runs the fast cross-OS checks in
+# parallel before the heavier `app`, `engine-tests`, and `engine-sims` domains.
 [[check.steps]]
-name = "parallel-gate"
-run = ["tools/ci/check.sh", "parallel"]
+name = "fast-gate"
+run = ["tools/ci/check.sh", "fast-gate"]
+
+[[check.steps]]
+name = "app"
+run = ["tools/ci/check.sh", "app"]
+
+[[check.steps]]
+name = "engine-tests"
+run = ["tools/ci/check.sh", "engine-tests"]
+
+[[check.steps]]
+name = "engine-sims"
+run = ["tools/ci/check.sh", "engine-sims"]
 
 [platforms.macos-aarch64]
 run = "check"
