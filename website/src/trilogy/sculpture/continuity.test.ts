@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+import { transformWithOxc } from 'vite';
+import { afterAll, describe, expect, it } from 'vitest';
 import { createArchitectureSculpture } from './architecture';
 import { createOverviewSculpture } from './overview';
 import { Painter } from './paint';
@@ -70,7 +76,9 @@ function meanVisibleDisp(
   let visible = 0;
   for (let i = 0; i < aX.length; i++) {
     if (aSz[i] <= 0.01 && bSz[i] <= 0.01) continue;
-    sum += Math.hypot(bX[i] - aX[i], bY[i] - aY[i]);
+    const dx = bX[i] - aX[i];
+    const dy = bY[i] - aY[i];
+    sum += Math.sqrt(dx * dx + dy * dy);
     visible++;
   }
   return visible > 0 ? sum / visible : 0;
@@ -118,38 +126,376 @@ function measureWorstJump(film: SculptureFilm, steps: Array<[number, number]>) {
   return { worstMean, worstT };
 }
 
-/**
- * Walks a film in a single monotonic pass, refining any fast interval down to 2 ms substeps
- * so real step discontinuities (which do not shrink with dt) are caught quickly while smooth
- * fast pans and spring surges pass cleanly.
- */
-function measureWorstDiscontinuity(createFilm: () => SculptureFilm, endT: number, coarseDt = 1 / 20) {
-  const pal = readPalette('dark');
-  const painter = new Painter(makeMockCtx());
-  const film = createFilm();
-  let prevT = 0;
-  let prev: { x: Float32Array; y: Float32Array; size: Float32Array } | null = null;
-  let hasPrev = false;
-  const rawSuspects: Array<[number, number]> = [];
+type FilmKind = 'overview' | 'architecture';
 
-  for (let r = 0; r <= endT; r += coarseDt) {
-    painter.begin(pal, 1, 1);
-    film.draw(painter, r, null, r, HERO_SKIP);
-    const sw = film.capturePose?.().swarm;
-    if (!sw) {
-      hasPrev = false;
-      prevT = r;
-      continue;
+type WorkerJobPayload =
+  | { kind: 'coarse'; film: FilmKind; times: number[] }
+  | { kind: 'fine'; film: FilmKind; windows: Array<[number, number]> }
+  | { kind: 'pause'; film: FilmKind; pauseAt: number; pauseDur: number };
+
+type WorkerJob = WorkerJobPayload & { id: number };
+
+type WorkerReply =
+  | { id: number; ok: true; suspects?: Array<[number, number]>; worstFine?: number; worstT?: number; jump?: number }
+  | { id: number; ok: false; error: string };
+
+const WORKER_SCRIPT = `
+import { registerHooks } from 'node:module';
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parentPort, workerData } from 'node:worker_threads';
+
+const sources = workerData.sources;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\\.[a-z]+$/i.test(specifier) && context.parentURL?.startsWith('file:')) {
+      const base = resolve(dirname(fileURLToPath(context.parentURL)), specifier);
+      const url = pathToFileURL(base + '.ts').href;
+      if (sources.has(url) || existsSync(base + '.ts')) return { url, shortCircuit: true };
     }
-    if (hasPrev && prev && meanVisibleDisp(prev.x, prev.y, prev.size, sw.x, sw.y, sw.size) > 20) {
-      rawSuspects.push([prevT, r]);
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    const code = sources.get(url);
+    if (code !== undefined) return { format: 'module', source: code, shortCircuit: true };
+    return nextLoad(url, context);
+  },
+});
+
+const [{ Painter }, { readPalette }] = await Promise.all([
+  import(workerData.paintUrl),
+  import(workerData.tokensUrl),
+]);
+
+const pal = readPalette('dark');
+const noopGradient = { addColorStop() {} };
+const HERO_SKIP = { skipHero: true };
+
+function makeMockCtx() {
+  return {
+    canvas: { width: 1920, height: 1080 },
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'middle',
+    globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'round',
+    letterSpacing: '0em',
+    setTransform() {},
+    translate() {},
+    scale() {},
+    rotate() {},
+    clearRect() {},
+    save() {},
+    restore() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    bezierCurveTo() {},
+    quadraticCurveTo() {},
+    arc() {},
+    ellipse() {},
+    rect() {},
+    roundRect() {},
+    clip() {},
+    stroke() {},
+    fill() {},
+    fillRect() {},
+    strokeRect() {},
+    setLineDash() {},
+    strokeText() {},
+    fillText() {},
+    measureText(s) { return { width: s.length * 12 }; },
+    createLinearGradient() { return noopGradient; },
+    drawImage() {},
+  };
+}
+
+class NoopPainter extends Painter {
+  stroke() {}
+  fill() {}
+  line() {}
+  disc() {}
+  circle() {}
+  font() {}
+  text() {}
+  flipText() {}
+  typeText() {}
+  check() {}
+  seal() {}
+  ring() {}
+}
+
+const painter = new NoopPainter(makeMockCtx());
+const filmCache = new Map();
+const factoryCache = new Map();
+
+async function getFactory(kind) {
+  let factory = factoryCache.get(kind);
+  if (factory) return factory;
+  if (kind === 'overview') {
+    const mod = await import(workerData.overviewUrl);
+    factory = () => mod.createOverviewSculpture({ theme: 'dark', exportMode: false });
+  } else {
+    const mod = await import(workerData.archUrl);
+    factory = () => mod.createArchitectureSculpture({ theme: 'dark', exportMode: false });
+  }
+  factoryCache.set(kind, factory);
+  return factory;
+}
+
+async function getReusableFilm(kind) {
+  let film = filmCache.get(kind);
+  if (!film) {
+    const factory = await getFactory(kind);
+    film = factory();
+    filmCache.set(kind, film);
+  }
+  return film;
+}
+
+function meanVisibleDisp(aX, aY, aSz, bX, bY, bSz) {
+  let sum = 0;
+  let visible = 0;
+  for (let i = 0; i < aX.length; i++) {
+    if (aSz[i] <= 0.01 && bSz[i] <= 0.01) continue;
+    const dx = bX[i] - aX[i];
+    const dy = bY[i] - aY[i];
+    sum += Math.sqrt(dx * dx + dy * dy);
+    visible++;
+  }
+  return visible > 0 ? sum / visible : 0;
+}
+
+function copySwarm(sw, buf) {
+  if (!buf || buf.x.length !== sw.x.length) {
+    return { x: new Float32Array(sw.x), y: new Float32Array(sw.y), size: new Float32Array(sw.size) };
+  }
+  buf.x.set(sw.x);
+  buf.y.set(sw.y);
+  buf.size.set(sw.size);
+  return buf;
+}
+
+parentPort.on('message', async (job) => {
+  try {
+    if (job.kind === 'coarse') {
+      const film = await getReusableFilm(job.film);
+      let prevT = 0;
+      let prev = null;
+      let hasPrev = false;
+      const suspects = [];
+      for (let i = 0; i < job.times.length; i++) {
+        const r = job.times[i];
+        painter.begin(pal, 1, 1);
+        film.draw(painter, r, null, r, HERO_SKIP);
+        const sw = film.capturePose?.().swarm;
+        if (!sw) {
+          hasPrev = false;
+          prevT = r;
+          continue;
+        }
+        if (hasPrev && prev && meanVisibleDisp(prev.x, prev.y, prev.size, sw.x, sw.y, sw.size) > 20) {
+          suspects.push([prevT, r]);
+        }
+        prev = copySwarm(sw, prev);
+        hasPrev = true;
+        prevT = r;
+      }
+      parentPort.postMessage({ id: job.id, ok: true, suspects });
+    } else if (job.kind === 'fine') {
+      const film = await getReusableFilm(job.film);
+      let worstFine = 0;
+      let worstT = 0;
+      let finePrev = null;
+      for (const [a, b] of job.windows) {
+        let hasFinePrev = false;
+        for (let r = a; r <= b; r += 0.002) {
+          painter.begin(pal, 1, 1);
+          film.draw(painter, r, null, r, HERO_SKIP);
+          const sw = film.capturePose?.().swarm;
+          if (sw && hasFinePrev && finePrev) {
+            const d = meanVisibleDisp(finePrev.x, finePrev.y, finePrev.size, sw.x, sw.y, sw.size);
+            if (d > worstFine) {
+              worstFine = d;
+              worstT = r;
+            }
+          }
+          if (sw) {
+            finePrev = copySwarm(sw, finePrev);
+            hasFinePrev = true;
+          }
+        }
+      }
+      parentPort.postMessage({ id: job.id, ok: true, worstFine, worstT });
+    } else if (job.kind === 'pause') {
+      const factory = await getFactory(job.film);
+      const film = factory();
+      const { pauseAt, pauseDur } = job;
+      for (let r = Math.max(0, pauseAt - 1.0); r <= pauseAt; r += 1 / 60) {
+        painter.begin(pal, 1, 1);
+        film.draw(painter, r, null, r, HERO_SKIP);
+      }
+      for (let a = 1 / 60; a <= pauseDur; a += 1 / 60) {
+        painter.begin(pal, 1, 1);
+        film.draw(painter, pauseAt, null, pauseAt + a, HERO_SKIP);
+      }
+      const before = film.capturePose?.().swarm;
+      let prev = copySwarm(before, null);
+      let worst = 0;
+      for (let k = 1; k <= 10; k++) {
+        const r = pauseAt + k / 60;
+        painter.begin(pal, 1, 1);
+        film.draw(painter, r, null, r + pauseDur, HERO_SKIP);
+        const sw = film.capturePose?.().swarm;
+        worst = Math.max(worst, meanVisibleDisp(prev.x, prev.y, prev.size, sw.x, sw.y, sw.size));
+        prev = copySwarm(sw, prev);
+      }
+      parentPort.postMessage({ id: job.id, ok: true, jump: worst });
     }
-    prev = copySwarm(sw, prev);
-    hasPrev = true;
-    prevT = r;
+  } catch (err) {
+    parentPort.postMessage({ id: job.id, ok: false, error: err instanceof Error ? err.stack ?? err.message : String(err) });
+  }
+});
+`;
+
+class ContinuityPool {
+  private readonly workers: Worker[];
+  private readonly idle: Worker[] = [];
+  private readonly queue: Array<{ job: WorkerJob; resolve: (r: WorkerReply) => void; reject: (e: unknown) => void }> = [];
+  private readonly inflight = new Map<number, { worker: Worker; resolve: (r: WorkerReply) => void; reject: (e: unknown) => void }>();
+  private nextId = 1;
+
+  constructor(workers: Worker[]) {
+    this.workers = workers;
+    for (const w of workers) {
+      this.idle.push(w);
+      w.on('message', (reply: WorkerReply) => {
+        const entry = this.inflight.get(reply.id);
+        if (!entry) return;
+        this.inflight.delete(reply.id);
+        this.idle.push(entry.worker);
+        this.drain();
+        if (reply.ok) entry.resolve(reply);
+        else entry.reject(new Error(reply.error));
+      });
+      w.on('error', (err) => {
+        for (const [id, entry] of this.inflight) {
+          if (entry.worker === w) {
+            this.inflight.delete(id);
+            entry.reject(err);
+          }
+        }
+      });
+      w.on('exit', (code) => {
+        for (const [id, entry] of this.inflight) {
+          if (entry.worker === w) {
+            this.inflight.delete(id);
+            entry.reject(new Error(`continuity worker exited unexpectedly with code ${code}`));
+          }
+        }
+      });
+    }
   }
 
-  // Merge adjacent suspect windows so one single monotonic pass refines all of them in < 300 ms.
+  get size() {
+    return this.workers.length;
+  }
+
+  run(job: WorkerJobPayload): Promise<WorkerReply> {
+    return new Promise((resolve, reject) => {
+      const fullJob: WorkerJob = { ...job, id: this.nextId++ };
+      this.queue.push({ job: fullJob, resolve, reject });
+      this.drain();
+    });
+  }
+
+  private drain() {
+    while (this.idle.length > 0 && this.queue.length > 0) {
+      const worker = this.idle.pop()!;
+      const next = this.queue.shift()!;
+      this.inflight.set(next.job.id, { worker, resolve: next.resolve, reject: next.reject });
+      worker.postMessage(next.job);
+    }
+  }
+
+  async close() {
+    await Promise.all(this.workers.map((w) => w.terminate()));
+  }
+}
+
+let poolPromise: Promise<ContinuityPool> | null = null;
+
+async function getPool(): Promise<ContinuityPool> {
+  if (!poolPromise) {
+    poolPromise = (async () => {
+      const dir = dirname(fileURLToPath(import.meta.url));
+      const sources = new Map<string, string>();
+      const entries = readdirSync(dir).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && f !== 'announcement.ts');
+      const typesPath = resolve(dir, '..', 'types.ts');
+      const filePaths = entries.map((f) => resolve(dir, f));
+      if (existsSync(typesPath)) filePaths.push(typesPath);
+      await Promise.all(
+        filePaths.map(async (full) => {
+          const res = await transformWithOxc(readFileSync(full, 'utf8'), full, { lang: 'ts' });
+          sources.set(pathToFileURL(full).href, res.code);
+        }),
+      );
+      const count = Math.min(6, Math.max(2, availableParallelism() - 1));
+      const workerData = {
+        sources,
+        paintUrl: pathToFileURL(resolve(dir, 'paint.ts')).href,
+        tokensUrl: pathToFileURL(resolve(dir, 'tokens.ts')).href,
+        overviewUrl: pathToFileURL(resolve(dir, 'overview.ts')).href,
+        archUrl: pathToFileURL(resolve(dir, 'architecture.ts')).href,
+      };
+      const workers = Array.from({ length: count }, () => new Worker(WORKER_SCRIPT, { eval: true, workerData }));
+      return new ContinuityPool(workers);
+    })();
+  }
+  return poolPromise;
+}
+
+afterAll(async () => {
+  if (poolPromise) {
+    const pool = await poolPromise;
+    poolPromise = null;
+    await pool.close();
+  }
+});
+
+/**
+ * Walks a film in monotonic chunks across worker threads, refining any fast interval down to 2 ms
+ * substeps so real step discontinuities (which do not shrink with dt) are caught quickly while
+ * smooth fast pans and spring surges pass cleanly.
+ */
+async function measureWorstDiscontinuity(film: FilmKind, endT: number, coarseDt = 1 / 20) {
+  const pool = await getPool();
+  const times: number[] = [];
+  for (let r = 0; r <= endT; r += coarseDt) times.push(r);
+
+  const chunks = Math.min(pool.size, Math.max(1, Math.floor(times.length / 250)));
+  const chunkRanges: number[][] = [];
+  for (let c = 0; c < chunks; c++) {
+    const startIdx = Math.floor((c * (times.length - 1)) / chunks);
+    const endIdx = Math.floor(((c + 1) * (times.length - 1)) / chunks);
+    chunkRanges.push(times.slice(startIdx, endIdx + 1));
+  }
+
+  const coarseReplies = await Promise.all(
+    chunkRanges.map((slice) => pool.run({ kind: 'coarse', film, times: slice })),
+  );
+  const rawSuspects: Array<[number, number]> = [];
+  for (const rep of coarseReplies) {
+    if (rep.ok && rep.suspects) rawSuspects.push(...rep.suspects);
+  }
+
   const merged: Array<[number, number]> = [];
   for (const [a, b] of rawSuspects) {
     const last = merged[merged.length - 1];
@@ -161,63 +507,28 @@ function measureWorstDiscontinuity(createFilm: () => SculptureFilm, endT: number
   let worstT = 0;
   if (merged.length === 0) return { worstFine, worstT };
 
-  const f = createFilm();
-  let cursor = 0;
-  let finePrev: { x: Float32Array; y: Float32Array; size: Float32Array } | null = null;
-  for (const [a, b] of merged) {
-    for (let r = cursor; r < a; r += 0.2) {
-      painter.begin(pal, 1, 1);
-      f.draw(painter, r, null, r, HERO_SKIP);
+  const fineReplies = await Promise.all(
+    merged.map((win) => pool.run({ kind: 'fine', film, windows: [win] })),
+  );
+  for (const rep of fineReplies) {
+    if (rep.ok && (rep.worstFine ?? 0) > worstFine) {
+      worstFine = rep.worstFine!;
+      worstT = rep.worstT!;
     }
-    let hasFinePrev = false;
-    for (let r = a; r <= b; r += 0.002) {
-      painter.begin(pal, 1, 1);
-      f.draw(painter, r, null, r, HERO_SKIP);
-      const sw = f.capturePose?.().swarm;
-      if (sw && hasFinePrev && finePrev) {
-        const d = meanVisibleDisp(finePrev.x, finePrev.y, finePrev.size, sw.x, sw.y, sw.size);
-        if (d > worstFine) {
-          worstFine = d;
-          worstT = r;
-        }
-      }
-      if (sw) {
-        finePrev = copySwarm(sw, finePrev);
-        hasFinePrev = true;
-      }
-    }
-    cursor = b + 0.2;
   }
   return { worstFine, worstT };
 }
 
-function measurePauseResumeJump(film: SculptureFilm, pauseAt: number, pauseDur = 2.0) {
-  const pal = readPalette('dark');
-  const painter = new Painter(makeMockCtx());
-  for (let r = Math.max(0, pauseAt - 1.0); r <= pauseAt; r += 1 / 60) {
-    painter.begin(pal, 1, 1);
-    film.draw(painter, r, null, r, HERO_SKIP);
-  }
-  for (let a = 1 / 60; a <= pauseDur; a += 1 / 60) {
-    painter.begin(pal, 1, 1);
-    film.draw(painter, pauseAt, null, pauseAt + a, HERO_SKIP);
-  }
-  const before = film.capturePose?.().swarm;
-  let prev = copySwarm(before!, null);
-  let worst = 0;
-  for (let k = 1; k <= 10; k++) {
-    const r = pauseAt + k / 60;
-    painter.begin(pal, 1, 1);
-    film.draw(painter, r, null, r + pauseDur, HERO_SKIP);
-    const sw = film.capturePose?.().swarm!;
-    worst = Math.max(worst, meanVisibleDisp(prev.x, prev.y, prev.size, sw.x, sw.y, sw.size));
-    prev = copySwarm(sw, prev);
-  }
-  return worst;
+async function measurePauseResumeJumps(film: FilmKind, pauseAts: readonly number[], pauseDur = 2.0) {
+  const pool = await getPool();
+  const replies = await Promise.all(
+    pauseAts.map((pauseAt) => pool.run({ kind: 'pause', film, pauseAt, pauseDur })),
+  );
+  return replies.map((rep, idx) => ({ pauseAt: pauseAts[idx], jump: rep.ok ? (rep.jump ?? 0) : 0 }));
 }
 
 describe('sculpture live motion continuity', () => {
-  it('overview has no particle jump during continuous playback across the circle split (31s..38s)', () => {
+  it.concurrent('overview has no particle jump during continuous playback across the circle split (31s..38s)', () => {
     const film = createOverviewSculpture({ theme: 'dark', exportMode: false });
     const steps: Array<[number, number]> = [];
     for (let r = 31.0; r <= 38.0; r += 1 / 60) steps.push([r, r]);
@@ -225,38 +536,30 @@ describe('sculpture live motion continuity', () => {
     expect(worstMean, `jump of ${worstMean.toFixed(1)}px at rawT=${worstT.toFixed(3)}s`).toBeLessThan(12);
   });
 
-  it('overview has no step discontinuities across the full film during continuous playback', () => {
-    const { worstFine, worstT } = measureWorstDiscontinuity(
-      () => createOverviewSculpture({ theme: 'dark', exportMode: false }),
-      155.0,
-    );
+  it.concurrent('overview has no step discontinuities across the full film during continuous playback', async () => {
+    const { worstFine, worstT } = await measureWorstDiscontinuity('overview', 155.0);
     expect(worstFine, `2ms jump of ${worstFine.toFixed(1)}px at rawT=${worstT.toFixed(3)}s`).toBeLessThan(8);
   });
 
-  it('overview keeps animating smoothly across pause and resume without flashing', () => {
-    for (const pauseAt of [35.4, 40.0, 125.5]) {
-      const film = createOverviewSculpture({ theme: 'dark', exportMode: false });
-      const jump = measurePauseResumeJump(film, pauseAt);
+  it.concurrent('overview keeps animating smoothly across pause and resume without flashing', async () => {
+    const results = await measurePauseResumeJumps('overview', [35.4, 40.0, 125.5]);
+    for (const { pauseAt, jump } of results) {
       expect(jump, `pause/resume jump of ${jump.toFixed(1)}px at pauseAt=${pauseAt}s`).toBeLessThan(12);
     }
   });
 
-  it('architecture has no step discontinuities or pause/resume flashes', () => {
-    const { worstFine, worstT } = measureWorstDiscontinuity(
-      () => createArchitectureSculpture({ theme: 'dark', exportMode: false }),
-      250.0,
-      1 / 20,
-    );
+  it.concurrent('architecture has no step discontinuities or pause/resume flashes', async () => {
+    const [{ worstFine, worstT }, pauseResults] = await Promise.all([
+      measureWorstDiscontinuity('architecture', 250.0, 1 / 20),
+      measurePauseResumeJumps('architecture', [50.0, 76.5, 187.0]),
+    ]);
     expect(worstFine, `arch 2ms jump of ${worstFine.toFixed(1)}px at rawT=${worstT.toFixed(3)}s`).toBeLessThan(8);
-
-    for (const pauseAt of [50.0, 76.5, 187.0]) {
-      const film = createArchitectureSculpture({ theme: 'dark', exportMode: false });
-      const jump = measurePauseResumeJump(film, pauseAt);
+    for (const { pauseAt, jump } of pauseResults) {
       expect(jump, `arch pause/resume jump of ${jump.toFixed(1)}px at pauseAt=${pauseAt}s`).toBeLessThan(12);
     }
   });
 
-  it('captures the closing Overhang r mark cleanly at the end of both films for seamless seek/tab morphs', () => {
+  it.concurrent('captures the closing Overhang r mark cleanly at the end of both films for seamless seek/tab morphs', () => {
     const pal = readPalette('dark');
     const painter = new Painter(makeMockCtx());
 
