@@ -1257,7 +1257,7 @@ export function runSelfCheck(env = process.env) {
   const checkEnv = { ...env };
   delete checkEnv.RAVINE_NO_CACHE;
   delete checkEnv.WORKSHOP_PLAN;
-  delete checkEnv.RAVINE_CACHE_DIR;
+  delete checkEnv.RAVINE_CHECK_CACHE_DIR;
   const base = mkdtempSync(join(resolveTmpDir(checkEnv), 'ravine-cache-selfcheck-'));
   const repo = join(base, 'repo');
   const cacheDir = join(base, 'cache');

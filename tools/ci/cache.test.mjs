@@ -31,11 +31,29 @@ import {
 const CACHE_CLI = fileURLToPath(new URL('./cache.mjs', import.meta.url));
 const GIT = resolveExec('git') ?? 'git';
 
+const APP_OVERRIDE_KEYS = [
+  'RAVINE_SIGN_IDENTITY',
+  'RAVINE_ENGINE_PROVISIONPROFILE',
+  'RAVINE_VERSION',
+  'RAVINE_BUILD_NUMBER',
+  'RAVINE_REQUIRE_VM_RUNTIME',
+  'RAVINE_REQUIRE_LINUX_BUNDLE',
+  'RAVINE_LINUX_BUNDLE_DIR',
+  'RAVINE_SWIFT_BIN_DIR',
+  'RAVINE_SKIP_HELPER_CODESIGN',
+  'RAVINE_SKIP_ENGINE_LIB',
+  'RAVINE_SKIP_SWIFT_BUILD',
+];
+
 function cleanEnv(overrides = {}) {
   const env = { ...process.env };
   delete env.RAVINE_NO_CACHE;
   delete env.WORKSHOP_PLAN;
-  delete env.RAVINE_CACHE_DIR;
+  delete env.RAVINE_CHECK_CACHE_DIR;
+  for (const key of APP_OVERRIDE_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('RAVINE_BUNDLE_')) delete env[key];
+  }
   return { ...env, ...overrides };
 }
 
@@ -378,8 +396,10 @@ test('planted fault: app bypasses signing/bundle env overrides and hashes gitign
         toolchain: APP_TC,
       });
       assert.equal(put.written, false, `app put must bypass when ${envKey} is set`);
+      assert.match(put.reason ?? '', new RegExp(envKey));
       const get = getCachedVerdict({ root: repo, scope: 'app', cacheDir, env, toolchain: APP_TC });
       assert.equal(get.hit, false, `app get must bypass when ${envKey} is set`);
+      assert.match(get.reason ?? '', new RegExp(envKey));
     }
 
     // Gitignored app/.vm-out and app/.linux-x86_64-out changes MUST invalidate app key.

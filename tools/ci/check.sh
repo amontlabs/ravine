@@ -534,6 +534,10 @@ zig_engine() {
   fi
   signal_ready
   wait_barrier_file "$fast_done_file" "$parent_pid"
+  if [ -n "$fast_done_file" ] && [ ! -f "$fast_done_file" ]; then
+    echo "zig_engine: aborted before tests/sims (parent exited before fast wave completed)" >&2
+    return 1
+  fi
 
   log_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || return 1
   RAVINE_TEMP_DIRS+=("$log_dir")
@@ -1511,6 +1515,10 @@ mac_app() {
     # When `engine` or fast checks hit cache, their barrier files already exist so `swift_tests`
     # runs in parallel with `bundle-app.sh` with zero delay and no PID-reuse hazard.
     wait_barrier_file "$fast_done_file" "$parent_pid"
+    if [ -n "$fast_done_file" ] && [ ! -f "$fast_done_file" ]; then
+      echo "mac_app: aborted before swift_tests (parent exited before fast wave completed)" >&2
+      exit 1
+    fi
     wait_barrier_file "$engine_done_file" "$engine_pid"
     RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
   ) </dev/null >"$tests_log" 2>&1 &
@@ -1743,7 +1751,7 @@ after_barrier() {
 # `website-deps` runs in the background and gates only website-typecheck/tests/build.
 run_parallel_waves() {
   local mode=$1 dir ready_file engine_done_file fast_done_file engine_pid deps_ready deps_ok deps_pid parent_pid=$$
-  local names pids logs heavy_indices fast_indices i pid vw
+  local names pids logs heavy_indices fast_indices i h_pos rem_pos pid vw
   prefer_direct_git
   setup_ramdisk
   vw=$(vitest_worker_flags)
@@ -1819,18 +1827,39 @@ run_parallel_waves() {
       fi
     done
   fi
-  if [ -n "${fast_done_file:-}" ]; then
-    touch "$fast_done_file" 2>/dev/null || true
+  # Drop already-reaped fast-wave PIDs from RAVINE_BG_PIDS before the heavy wave runs,
+  # preventing signal cleanup from killing a reused PID later.
+  RAVINE_BG_PIDS=()
+  if [ "${#heavy_indices[@]}" -gt 0 ]; then
+    for i in "${heavy_indices[@]}"; do
+      RAVINE_BG_PIDS+=("${pids[$i]}")
+    done
+  fi
+  if [ -n "${fast_done_file:-}" ] && ! touch "$fast_done_file"; then
+    echo "check.sh: failed to create $fast_done_file" >&2
+    stop_bg_jobs
+    RAVINE_BG_PIDS=()
+    failed+=("$mode")
+    rm -rf "$dir"
+    return 1
   fi
 
   if [ "${#heavy_indices[@]}" -gt 0 ]; then
-    for i in "${heavy_indices[@]}"; do
+    for h_pos in "${!heavy_indices[@]}"; do
+      i=${heavy_indices[$h_pos]}
       if wait "${pids[$i]}"; then
         cat "${logs[$i]}"
       else
         cat "${logs[$i]}" >&2
         failed+=("${names[$i]}")
       fi
+      # Keep only still-unreaped heavy PIDs in RAVINE_BG_PIDS.
+      RAVINE_BG_PIDS=()
+      for rem_pos in "${!heavy_indices[@]}"; do
+        if [ "$rem_pos" -gt "$h_pos" ]; then
+          RAVINE_BG_PIDS+=("${pids[${heavy_indices[$rem_pos]}]}")
+        fi
+      done
       if [ "${names[$i]}" = "engine" ]; then
         [ -n "${ready_file:-}" ] && touch "$ready_file" 2>/dev/null || true
         [ -n "${engine_done_file:-}" ] && touch "$engine_done_file" 2>/dev/null || true
