@@ -18,17 +18,25 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CACHE_SCHEMA_VERSION,
+  ENGINE_SIMULATORS,
+  MAX_CACHE_ENTRIES,
   SCOPES,
+  batchGetCachedVerdicts,
+  batchPutCachedVerdicts,
+  computeEnginePlan,
   computeScopeKey,
   detectToolchain,
   getCachedVerdict,
+  parseEngineBuildZig,
   putCachedVerdict,
   resolveExec,
   resolveTmpDir,
   runSelfCheck,
+  scanZigDirectives,
 } from './cache.mjs';
 
 const CACHE_CLI = fileURLToPath(new URL('./cache.mjs', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const GIT = resolveExec('git') ?? 'git';
 
 const APP_OVERRIDE_KEYS = [
@@ -828,5 +836,1031 @@ test('cache.mjs CLI key, put, get, RAVINE_NO_CACHE=1, and selfcheck work end-to-
       { encoding: 'utf8', env: cleanEnv() },
     );
     assert.equal(zeroPutRes.status, 1);
+  });
+});
+
+function makeGranularEngineRepo(fn) {
+  return makeTempRepo(({ base, repo, cacheDir }) => {
+    for (const dir of [
+      'engine/src/core/sub',
+      'engine/src/io',
+      'engine/src/receipts/matcher',
+      'engine/src/helper/storage',
+      'engine/src/helper/daemon',
+      'engine/src/drivers',
+      'engine/src/recorder',
+      'engine/src/helper/decoders',
+      'engine/src/extensions',
+      'engine/src/loop',
+      'engine/src/command',
+      'engine/src/helper/boundary/c',
+      'engine/check/planted',
+      'engine/sim',
+      'engine/test/fixtures/record-v1',
+      'extensions/anthropic',
+      'extensions/local-model',
+    ]) {
+      mkdirSync(join(repo, dir), { recursive: true });
+    }
+
+    writeFileSync(
+      join(repo, 'engine/build.zig'),
+      `const std = @import("std");
+const Mod = struct {
+    name: []const u8,
+    root: []const u8,
+    imports: []const []const u8,
+    libc: bool = true,
+    tested: bool = true,
+    tiny: bool = true,
+    header: bool = false,
+    ravine_bin: bool = false,
+    native: bool = false,
+    step: ?[]const u8 = null,
+    about: []const u8 = "",
+};
+
+const modules = [_]Mod{
+    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false, .step = "test-core" },
+    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false, .step = "test-io" },
+    .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false },
+    .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .tiny = false, .step = "test-storage" },
+    .{ .name = "helper_daemon", .root = "src/helper/daemon/daemon.zig", .imports = &.{"io"}, .tested = false, .tiny = false },
+    .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage" }, .step = "test-drivers" },
+    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false },
+    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false },
+    .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{"decoders"}, .tested = false, .tiny = false },
+    .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "extensions" }, .step = "test-loop" },
+    .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io" }, .tested = false, .step = "test-command-unit" },
+    .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .tiny = false, .native = true, .step = "test-boundary" },
+    .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false, .tiny = false },
+    .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
+    .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .tested = false, .tiny = false },
+    .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .tested = false, .tiny = false },
+    .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "loop" }, .step = "test-loop-sim" },
+    .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .tested = false, .tiny = false },
+    .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "recorder" }, .tested = false },
+    .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .ravine_bin = true, .step = "test-c-api" },
+    .{ .name = "test_command", .root = "test/command_test.zig", .imports = &(suite_imports ++ [_][]const u8{"storage"}), .ravine_bin = true, .step = "test-command" },
+    .{ .name = "fast_suite_tests", .root = "test/fast_suite_test.zig", .imports = &suite_imports },
+};
+
+const shipped_extensions = [_][]const u8{ "anthropic", "local-model" };
+const shipped_files = [_]struct { ext: []const u8, file: []const u8, embed: []const u8 }{
+    .{ .ext = "anthropic", .file = "messages.rvn", .embed = "map_anthropic_messages" },
+};
+const suite_imports = [_][]const u8{ "engine", "io", "drivers", "recorder", "loop", "command", "support" };
+
+pub fn build(b: *std.Build) void {
+    const text_copies = b.addWriteFiles();
+    const relay_text = text_copies.addCopyFile(b.path("src/helper/boundary/relay.zig"), "relay.zig.txt");
+    _ = relay_text;
+    const mod = b.createModule(.{ .root_source_file = b.path("src/drivers/driver.zig") });
+    mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });
+    mod.addAnonymousImport("boundary_relay_text", .{ .root_source_file = shared.relay_text });
+    _ = b.addFmt(.{
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("check"), b.path("sim"), b.path("test") },
+        .check = true,
+    });
+}
+
+fn linkBoundary() void {
+    const shipped = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c" };
+    _ = shipped;
+}
+`,
+    );
+
+    writeFileSync(join(repo, 'engine/build.zig.zon'), '.{ .name = .ravine_engine, .version = "0.0.0" }\n');
+    writeFileSync(join(repo, 'engine/include/ravine_client.h'), 'typedef int ravine_handle;\n');
+    writeFileSync(join(repo, 'extensions/anthropic/manifest.json'), '{"id":"anthropic"}\n');
+    writeFileSync(join(repo, 'extensions/anthropic/messages.rvn'), 'rule anthropic_v1\n');
+    writeFileSync(join(repo, 'extensions/local-model/manifest.json'), '{"id":"local-model"}\n');
+    writeFileSync(join(repo, 'vm/image/guest-setup.sh'), '#!/bin/sh\necho setup\n');
+
+    // Core nested `@import` chain + comment/string/char-literal decoys that must NOT fail closed.
+    writeFileSync(join(repo, 'engine/src/engine.zig'), 'pub const core = @import("core/core.zig");\npub const opts = @import("build_options");\n');
+    writeFileSync(
+      join(repo, 'engine/src/core/core.zig'),
+      `// @import(comment_var)
+pub const deep = @import("sub/deep.zig");
+const str_decoy = "@import(string_var) @embedFile(nope)";
+const quote_char: u8 = '"';
+const multiline_decoy =
+    \\\\const x = @import(multiline_var);
+    \\\\const y = @embedFile(multiline_embed);
+;
+const @"import" = 42;
+`,
+    );
+    writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), 'pub const depth: u32 = 1;\n');
+    writeFileSync(join(repo, 'engine/src/io/io.zig'), 'pub const engine = @import("engine");\n');
+    writeFileSync(join(repo, 'engine/src/receipts/matcher/matcher.zig'), 'pub const m: u32 = 1;\n');
+    writeFileSync(join(repo, 'engine/src/helper/storage/storage.zig'), 'pub const matcher = @import("matcher");\n');
+    writeFileSync(join(repo, 'engine/src/helper/daemon/daemon.zig'), 'pub const io = @import("io");\npub const gv = @import("gvproxy.zig");\n');
+    writeFileSync(join(repo, 'engine/src/helper/daemon/gvproxy.zig'), 'pub const io = @import("io");\npub const g = @import("gvguard");\n');
+    writeFileSync(join(repo, 'engine/src/helper/daemon/gvguard_main.zig'), 'pub const hg = @import("helper_guard");\n');
+    writeFileSync(join(repo, 'engine/src/drivers/driver.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const hd = @import("helper_daemon");\npub const st = @import("storage");\npub const setup = @embedFile("guest_setup_sh");\n');
+    writeFileSync(join(repo, 'engine/src/recorder/recorder.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const relay = @embedFile("boundary_relay_text");\n');
+    writeFileSync(join(repo, 'engine/src/helper/decoders/decoders.zig'), 'pub const map = @embedFile("map_anthropic_messages");\n');
+    writeFileSync(join(repo, 'engine/src/extensions/extensions.zig'), 'pub const dec = @import("decoders");\npub const ant = @embedFile("shipped_anthropic");\n');
+    writeFileSync(join(repo, 'engine/src/loop/server.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const drivers = @import("drivers");\npub const rec = @import("recorder");\npub const ext = @import("extensions");\n');
+    writeFileSync(join(repo, 'engine/src/command/command.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const info = @import("build_info");\n');
+    writeFileSync(join(repo, 'engine/src/helper/boundary/boundary.zig'), 'pub const relay = @import("relay.zig");\npub const lm = @embedFile("shipped_local_model");\n');
+    writeFileSync(join(repo, 'engine/src/helper/boundary/relay.zig'), 'pub const relay_v: u32 = 1;\n');
+    writeFileSync(join(repo, 'engine/src/helper/boundary/c/tlsglue.h'), '#define TLSGLUE_V 1\n');
+    writeFileSync(join(repo, 'engine/src/helper/boundary/c/tlsglue.c'), '#include "tlsglue.h"\nint tls_v(void) { return TLSGLUE_V; }\n');
+    writeFileSync(join(repo, 'engine/src/helper/boundary/c/codec.c'), 'int codec_v(void) { return 1; }\n');
+    writeFileSync(join(repo, 'engine/check/source_check.zig'), 'const paths = @import("paths");\npub const ok = true;\n');
+    writeFileSync(join(repo, 'engine/check/planted/sample.zig'), 'const bad = @import(planted_only);\n');
+    writeFileSync(join(repo, 'engine/sim/sim.zig'), 'const engine = @import("engine");\npub const x = engine.core.deep.depth;\n');
+    writeFileSync(join(repo, 'engine/sim/matcher_sim.zig'), 'const matcher = @import("matcher");\npub const x = matcher.m;\n');
+    writeFileSync(join(repo, 'engine/sim/storage_sim.zig'), 'const storage = @import("storage");\npub const x = storage.matcher.m;\n');
+    writeFileSync(join(repo, 'engine/sim/loop_sim.zig'), 'const engine = @import("engine");\nconst loop = @import("loop");\npub const x = engine.core.deep.depth;\n');
+    writeFileSync(join(repo, 'engine/sim/helper_sim.zig'), 'const hd = @import("helper_daemon");\npub const x = hd.io.engine.core.deep.depth;\n');
+    writeFileSync(join(repo, 'engine/test/support.zig'), 'pub const engine = @import("engine");\npub const loop = @import("loop");\n');
+    writeFileSync(join(repo, 'engine/test/c_api_test.zig'), 'const h = @import("ravine_client_h");\nconst bin = @import("ravine_bin");\nconst support = @import("support");\n');
+    writeFileSync(join(repo, 'engine/test/command_test.zig'), 'const bin = @import("ravine_bin");\nconst support = @import("support");\nconst st = @import("storage");\npub const cmd_test_v: u32 = 1;\n');
+    writeFileSync(join(repo, 'engine/test/record_version_test.zig'), 'const fix = @embedFile("fixtures/record-v1/000001.ravinerec");\n');
+    writeFileSync(join(repo, 'engine/test/fixtures/record-v1/000001.ravinerec'), 'record-v1-bytes\n');
+    writeFileSync(join(repo, 'engine/test/fast_suite_test.zig'), 'test { _ = @import("record_version_test.zig"); }\n');
+
+    execFileSync(GIT, ['-C', repo, 'add', '.'], { stdio: 'ignore' });
+    return fn({ base, repo, cacheDir });
+  });
+}
+
+function seedAllEngineScopes(repo, cacheDir, env = cleanEnv()) {
+  const plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+  assert.equal(plan.uncacheable, false, `unexpected uncacheable plan: ${JSON.stringify(plan)}`);
+  assert.equal(plan.hits.length, 0);
+  const entries = plan.misses.map((m) => ({
+    scope: m.scope,
+    verdict: `${m.scope}: ok (1 test passed)`,
+    testCount: 1,
+    expectedKey: m.key,
+  }));
+  const putRes = batchPutCachedVerdicts({ root: repo, entries, cacheDir, env, toolchain: ENGINE_TC });
+  assert.equal(putRes.written, plan.total);
+  assert.equal(putRes.skipped, 0);
+  return plan;
+}
+
+test('planted fault: 1-byte mutation in engine/test/command_test.zig invalidates ONLY test_command (and tree-scanning source_check/preflight), keeping all 6 sims and unrelated prod tests HIT', () => {
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+    seedAllEngineScopes(repo, cacheDir, env);
+
+    const warm = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(warm.misses.length, 0);
+    assert.equal(warm.hits.length, warm.total);
+
+    // 1-byte mutation in engine/test/command_test.zig.
+    writeFileSync(
+      join(repo, 'engine/test/command_test.zig'),
+      'const bin = @import("ravine_bin");\nconst support = @import("support");\nconst st = @import("storage");\npub const cmd_test_v: u32 = 2;\n',
+    );
+
+    const after = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(after.uncacheable, false);
+    const missed = new Set(after.misses.map((m) => m.scope));
+    const hit = new Set(after.hits.map((h) => h.scope));
+
+    assert.ok(missed.has('engine-test-prod:test_command'), 'test_command (prod) must miss');
+    assert.ok(missed.has('engine-test-tiny:test_command'), 'test_command (tiny) must miss');
+    assert.ok(missed.has('engine-test-prod:source_check'), 'source_check reads engine/test/ via paths and must miss');
+    assert.ok(missed.has('engine-preflight'), 'engine-preflight checks fmt/source-check over engine/test/ and must miss');
+    assert.equal(missed.size, 4, `unexpected extra invalidated scopes: ${[...missed].join(', ')}`);
+
+    // ALL 6 simulators MUST remain HIT.
+    for (const simName of Object.keys(ENGINE_SIMULATORS)) {
+      assert.ok(hit.has(`engine-sim:${simName}`), `engine-sim:${simName} must stay HIT`);
+    }
+    // Unrelated prod tests & debug C-API MUST remain HIT.
+    for (const unrelated of [
+      'engine-test-prod:engine',
+      'engine-test-prod:io',
+      'engine-test-prod:storage',
+      'engine-test-prod:drivers',
+      'engine-test-prod:loop',
+      'engine-test-prod:boundary',
+      'engine-test-prod:sim',
+      'engine-test-prod:loop_sim',
+      'engine-test-prod:test_c_api',
+      'engine-test-prod:fast_suite_tests',
+      'engine-capi-debug',
+    ]) {
+      assert.ok(hit.has(unrelated), `${unrelated} must stay HIT`);
+    }
+  });
+});
+
+test('planted fault: 1-byte mutation in deeply nested @import of engine/src/core/ invalidates sim, sim-tiny, loop-sim, and engine while leaving storage-sim and matcher-sim HIT', () => {
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+    seedAllEngineScopes(repo, cacheDir, env);
+
+    // 1-byte mutation in deeply nested engine/src/core/sub/deep.zig.
+    writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), 'pub const depth: u32 = 2;\n');
+
+    const after = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(after.uncacheable, false);
+    const missed = new Set(after.misses.map((m) => m.scope));
+    const hit = new Set(after.hits.map((h) => h.scope));
+
+    for (const mustMiss of [
+      'engine-sim:sim',
+      'engine-sim:sim-tiny',
+      'engine-sim:loop-sim',
+      'engine-sim:helper-sim',
+      'engine-test-prod:engine',
+      'engine-test-tiny:engine',
+      'engine-preflight',
+    ]) {
+      assert.ok(missed.has(mustMiss), `${mustMiss} must miss on core deep.zig edit`);
+    }
+
+    for (const mustHit of [
+      'engine-sim:storage-sim',
+      'engine-sim:matcher-sim',
+      'engine-test-prod:storage',
+      'engine-test-prod:boundary',
+    ]) {
+      assert.ok(hit.has(mustHit), `${mustHit} must stay HIT on core deep.zig edit`);
+    }
+  });
+});
+
+test('planted fault: 1-byte mutation in @embedFile, boundary C files, ravine_client.h, ravine_bin, and gvguard invalidates dependent scopes while leaving engine-sim:sim HIT', () => {
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+    seedAllEngineScopes(repo, cacheDir, env);
+
+    // 1. Anonymous @embedFile from shipped_files (extensions/anthropic/messages.rvn).
+    writeFileSync(join(repo, 'extensions/anthropic/messages.rvn'), 'rule anthropic_v2\n');
+    let plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    let missed = new Set(plan.misses.map((m) => m.scope));
+    let hit = new Set(plan.hits.map((h) => h.scope));
+    assert.ok(missed.has('engine-test-prod:loop'));
+    assert.ok(missed.has('engine-sim:loop-sim'));
+    assert.ok(missed.has('engine-preflight'));
+    assert.ok(hit.has('engine-sim:sim'));
+    assert.ok(hit.has('engine-sim:storage-sim'));
+    assert.ok(hit.has('engine-sim:matcher-sim'));
+    writeFileSync(join(repo, 'extensions/anthropic/messages.rvn'), 'rule anthropic_v1\n');
+
+    // 2. Relative @embedFile fixture (engine/test/fixtures/record-v1/000001.ravinerec).
+    writeFileSync(join(repo, 'engine/test/fixtures/record-v1/000001.ravinerec'), 'record-v1-mutat\n');
+    plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    missed = new Set(plan.misses.map((m) => m.scope));
+    hit = new Set(plan.hits.map((h) => h.scope));
+    assert.ok(missed.has('engine-test-prod:fast_suite_tests'));
+    assert.ok(hit.has('engine-sim:sim'));
+    assert.ok(hit.has('engine-sim:loop-sim'));
+    writeFileSync(join(repo, 'engine/test/fixtures/record-v1/000001.ravinerec'), 'record-v1-bytes\n');
+
+    // 3. Anonymous @embedFile("guest_setup_sh") (vm/image/guest-setup.sh).
+    writeFileSync(join(repo, 'vm/image/guest-setup.sh'), '#!/bin/sh\necho setup2\n');
+    plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    missed = new Set(plan.misses.map((m) => m.scope));
+    hit = new Set(plan.hits.map((h) => h.scope));
+    assert.ok(missed.has('engine-test-prod:drivers'));
+    assert.ok(missed.has('engine-sim:loop-sim'));
+    assert.ok(hit.has('engine-sim:sim'));
+    writeFileSync(join(repo, 'vm/image/guest-setup.sh'), '#!/bin/sh\necho setup\n');
+
+    // 4. linkBoundary C header (engine/src/helper/boundary/c/tlsglue.h).
+    writeFileSync(join(repo, 'engine/src/helper/boundary/c/tlsglue.h'), '#define TLSGLUE_V 2\n');
+    plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    missed = new Set(plan.misses.map((m) => m.scope));
+    hit = new Set(plan.hits.map((h) => h.scope));
+    assert.ok(missed.has('engine-test-prod:boundary'));
+    assert.ok(hit.has('engine-sim:sim'));
+    writeFileSync(join(repo, 'engine/src/helper/boundary/c/tlsglue.h'), '#define TLSGLUE_V 1\n');
+
+    // 5. C header (engine/include/ravine_client.h) -> invalidates engine-capi-debug, test_c_api, preflight.
+    writeFileSync(join(repo, 'engine/include/ravine_client.h'), 'typedef long ravine_handle;\n');
+    plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    missed = new Set(plan.misses.map((m) => m.scope));
+    hit = new Set(plan.hits.map((h) => h.scope));
+    assert.ok(missed.has('engine-capi-debug'));
+    assert.ok(missed.has('engine-test-prod:test_c_api'));
+    assert.ok(missed.has('engine-preflight'));
+    assert.ok(hit.has('engine-sim:sim'));
+    writeFileSync(join(repo, 'engine/include/ravine_client.h'), 'typedef int ravine_handle;\n');
+
+    // 6. ravine_bin dependency (engine/src/command/command.zig) -> invalidates engine-capi-debug & test_command.
+    writeFileSync(join(repo, 'engine/src/command/command.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const info = @import("build_info");\npub const v: u8 = 2;\n');
+    plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    missed = new Set(plan.misses.map((m) => m.scope));
+    hit = new Set(plan.hits.map((h) => h.scope));
+    assert.ok(missed.has('engine-capi-debug'));
+    assert.ok(missed.has('engine-test-prod:test_command'));
+    assert.ok(hit.has('engine-sim:sim'));
+    writeFileSync(join(repo, 'engine/src/command/command.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const info = @import("build_info");\n');
+
+    // 7. gvguard dependency (engine/src/helper/daemon/gvguard_main.zig) -> invalidates helper-sim & drivers.
+    writeFileSync(join(repo, 'engine/src/helper/daemon/gvguard_main.zig'), 'pub const hg = @import("helper_guard");\npub const v: u8 = 2;\n');
+    plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    missed = new Set(plan.misses.map((m) => m.scope));
+    hit = new Set(plan.hits.map((h) => h.scope));
+    assert.ok(missed.has('engine-sim:helper-sim'));
+    assert.ok(missed.has('engine-test-prod:drivers'));
+    assert.ok(hit.has('engine-sim:sim'));
+  });
+});
+
+test('planted fault: non-literal @import(var), @embedFile(var), @cImport, missing/escaping targets, and broken build.zig fail closed', () => {
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+    seedAllEngineScopes(repo, cacheDir, env);
+
+    // 1. Non-literal `@import(var)` in core fails closed for dependent scopes and falls back to full engine/.
+    writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), 'pub fn load(comptime p: []const u8) type { return @import(p); }\n');
+    const simKey1 = computeScopeKey({ root: repo, scope: 'engine-sim:sim', env, toolchain: ENGINE_TC });
+    assert.equal(simKey1.fallback, true);
+    assert.ok(simKey1.uncacheableReasons.some((r) => /non-literal @import/.test(r)));
+
+    // Because it fell back to full engine/, mutating an unrelated file in engine/ MUST change its fallback key.
+    writeFileSync(join(repo, 'engine/src/receipts/matcher/matcher.zig'), 'pub const m: u32 = 99;\n');
+    const simKey2 = computeScopeKey({ root: repo, scope: 'engine-sim:sim', env, toolchain: ENGINE_TC });
+    assert.notEqual(simKey2.key, simKey1.key);
+    writeFileSync(join(repo, 'engine/src/receipts/matcher/matcher.zig'), 'pub const m: u32 = 1;\n');
+
+    const simGet = getCachedVerdict({ root: repo, scope: 'engine-sim:sim', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(simGet.hit, false);
+    assert.equal(simGet.cacheable, false);
+    const simPut = putCachedVerdict({
+      root: repo,
+      scope: 'engine-sim:sim',
+      verdict: 'sim ok',
+      testCount: 1,
+      cacheDir,
+      env,
+      toolchain: ENGINE_TC,
+    });
+    assert.equal(simPut.written, false);
+
+    // Unrelated scope that never touches deep.zig stays cacheable and HIT.
+    const matcherGet = getCachedVerdict({ root: repo, scope: 'engine-sim:matcher-sim', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(matcherGet.hit, true);
+    assert.equal(matcherGet.cacheable, true);
+
+    // 2. Non-literal @embedFile(var), @cImport, missing file, and repo-escaping path all fail closed.
+    for (const [label, source] of [
+      ['non-literal @embedFile', 'pub const b = @embedFile(dyn_path);\n'],
+      ['@cImport', 'const c = @cImport({ @cInclude("stdio.h"); });\n'],
+      ['missing relative import', 'const missing = @import("does_not_exist.zig");\n'],
+      ['escaping relative import', 'const esc = @import("../../../../../../outside.zig");\n'],
+      ['undeclared module import', 'const bad = @import("storage");\n'],
+    ]) {
+      writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), source);
+      const res = getCachedVerdict({ root: repo, scope: 'engine-sim:sim', cacheDir, env, toolchain: ENGINE_TC });
+      assert.equal(res.hit, false, `${label} must not hit`);
+      assert.equal(res.cacheable, false, `${label} must fail closed`);
+    }
+
+    // Restore valid deep.zig and break engine/build.zig (0 modules) -> engine-plan fails closed.
+    writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), 'pub const depth: u32 = 1;\n');
+    writeFileSync(
+      join(repo, 'engine/build.zig'),
+      'const modules = [_]Mod{};\nconst shipped_extensions = [_][]const u8{};\nconst shipped_files = [_]struct { ext: []const u8, file: []const u8, embed: []const u8 }{};\nconst suite_imports = [_][]const u8{};\n',
+    );
+    const parsed = parseEngineBuildZig(repo, repo);
+    assert.equal(parsed.ok, false);
+    const brokenPlan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(brokenPlan.uncacheable, true);
+    assert.equal(brokenPlan.total, 0);
+    const brokenGet = getCachedVerdict({ root: repo, scope: 'engine-sim:sim', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(brokenGet.hit, false);
+    assert.equal(brokenGet.cacheable, false);
+  });
+});
+
+test('batch-get, engine-plan, and batch-put match single-scope keys identically, separate profiles/optimize, and reject TOCTOU mid-run edits', () => {
+  assert.equal(MAX_CACHE_ENTRIES, 2000);
+
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+    const planAll = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(planAll.uncacheable, false);
+    assert.equal(planAll.hits.length, 0);
+    assert.equal(planAll.misses.length, planAll.total);
+
+    // Every scope key in engine-plan and batch-get matches single-scope computeScopeKey identically.
+    const allScopes = planAll.misses.map((m) => m.scope);
+    const batchGet = batchGetCachedVerdicts({ root: repo, scopes: allScopes, cacheDir, env, toolchain: ENGINE_TC });
+    for (const item of planAll.misses) {
+      const single = computeScopeKey({ root: repo, scope: item.scope, env, toolchain: ENGINE_TC });
+      assert.equal(item.key, single.key, `engine-plan key mismatch for ${item.scope}`);
+      assert.equal(batchGet.scopes[item.scope].key, single.key, `batch-get key mismatch for ${item.scope}`);
+    }
+
+    // Distinct keys for prod vs tiny and safe vs debug.
+    const byScope = new Map(planAll.misses.map((m) => [m.scope, m.key]));
+    assert.notEqual(byScope.get('engine-test-prod:engine'), byScope.get('engine-test-tiny:engine'));
+    assert.notEqual(byScope.get('engine-sim:sim'), byScope.get('engine-sim:sim-tiny'));
+    assert.notEqual(byScope.get('engine-test-prod:test_c_api'), byScope.get('engine-capi-debug'));
+
+    // Group subsets match expected scopes.
+    const planProd = computeEnginePlan({ root: repo, group: 'prod', cacheDir, env, toolchain: ENGINE_TC });
+    const planTiny = computeEnginePlan({ root: repo, group: 'tiny', cacheDir, env, toolchain: ENGINE_TC });
+    const planSims = computeEnginePlan({ root: repo, group: 'sims', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(planSims.total, 6);
+    assert.ok(planProd.misses[0].scope === 'engine-preflight');
+    assert.equal(planProd.total + planTiny.total + 1 + planSims.total, planAll.total);
+
+    // Simulate mid-run edit to matcher.zig before batch-put: matcher-sim MUST be rejected (TOCTOU) while sim & storage-sim?
+    // (storage-sim imports matcher too, so edit engine/sim/matcher_sim.zig to isolate matcher-sim only!)
+    const preSimKey = byScope.get('engine-sim:sim');
+    const preMatcherKey = byScope.get('engine-sim:matcher-sim');
+    const preStorageKey = byScope.get('engine-sim:storage-sim');
+    writeFileSync(join(repo, 'engine/sim/matcher_sim.zig'), 'const matcher = @import("matcher");\npub const x = matcher.m + 1;\n');
+
+    const batchPut = batchPutCachedVerdicts({
+      root: repo,
+      entries: [
+        { scope: 'engine-sim:sim', verdict: 'sim: 48 seeds ok', testCount: 48, expectedKey: preSimKey },
+        { scope: 'engine-sim:matcher-sim', verdict: 'matcher-sim: 64 seeds ok', testCount: 64, expectedKey: preMatcherKey },
+        { scope: 'engine-sim:storage-sim', verdict: 'storage-sim: 64 seeds ok', testCount: 64, expectedKey: preStorageKey },
+      ],
+      cacheDir,
+      env,
+      toolchain: ENGINE_TC,
+    });
+    assert.equal(batchPut.written, 2);
+    assert.equal(batchPut.skipped, 1);
+    const matcherPut = batchPut.results.find((r) => r.scope === 'engine-sim:matcher-sim');
+    assert.equal(matcherPut?.written, false);
+    assert.match(matcherPut?.reason ?? '', /inputs changed during check run/);
+
+    // Verify sim & storage-sim hit, and matcher-sim misses BOTH post-edit and if reverted (never poisoned).
+    const postBatch = batchGetCachedVerdicts({
+      root: repo,
+      scopes: ['engine-sim:sim', 'engine-sim:matcher-sim', 'engine-sim:storage-sim'],
+      cacheDir,
+      env,
+      toolchain: ENGINE_TC,
+    });
+    assert.equal(postBatch.scopes['engine-sim:sim'].hit, true);
+    assert.equal(postBatch.scopes['engine-sim:storage-sim'].hit, true);
+    assert.equal(postBatch.scopes['engine-sim:matcher-sim'].hit, false);
+    writeFileSync(join(repo, 'engine/sim/matcher_sim.zig'), 'const matcher = @import("matcher");\npub const x = matcher.m;\n');
+    assert.equal(
+      getCachedVerdict({ root: repo, scope: 'engine-sim:matcher-sim', cacheDir, env, toolchain: ENGINE_TC }).hit,
+      false,
+    );
+
+    // Malformed batch with zero-test verdict throws upfront without writing earlier entries.
+    assert.throws(
+      () =>
+        batchPutCachedVerdicts({
+          root: repo,
+          entries: [
+            { scope: 'engine-sim:helper-sim', verdict: 'helper-sim ok', testCount: 300 },
+            { scope: 'engine-sim:matcher-sim', verdict: 'node: 0 tests, 0 passed', testCount: 1 },
+          ],
+          cacheDir,
+          env,
+          toolchain: ENGINE_TC,
+        }),
+      /refusing to cache invalid receipt/,
+    );
+    assert.equal(
+      getCachedVerdict({ root: repo, scope: 'engine-sim:helper-sim', cacheDir, env, toolchain: ENGINE_TC }).hit,
+      false,
+    );
+
+    // CLI end-to-end: batch-get, engine-plan, batch-put (--input and stdin).
+    const cliPlan = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'engine-plan', 'sims', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(cliPlan.status, 0, cliPlan.stderr);
+    const parsedCliPlan = JSON.parse(cliPlan.stdout);
+    assert.equal(parsedCliPlan.group, 'sims');
+    assert.equal(parsedCliPlan.total, 6);
+
+    const cliBatchGet = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'batch-get', 'design', 'plan-tests', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(cliBatchGet.status, 0, cliBatchGet.stderr);
+    const bgJson = JSON.parse(cliBatchGet.stdout);
+    assert.equal(bgJson.scopes.design.hit, false);
+    assert.match(bgJson.scopes.design.key, /^[0-9a-f]{64}$/);
+    assert.match(bgJson.scopes['plan-tests'].key, /^[0-9a-f]{64}$/);
+
+    // batch-put via --input file
+    const inputPath = join(repo, 'batch-entries.json');
+    writeFileSync(
+      inputPath,
+      JSON.stringify([
+        { scope: 'design', verdict: 'design sync: ok; 4 tests, 4 passed', testCount: 4, expectedKey: bgJson.scopes.design.key },
+      ]),
+    );
+    const cliBatchPutFile = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'batch-put', '--root', repo, '--cache-dir', cacheDir, '--input', inputPath, '--json'],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(cliBatchPutFile.status, 0, cliBatchPutFile.stderr);
+    assert.equal(JSON.parse(cliBatchPutFile.stdout).written, 1);
+
+    // batch-put via stdin
+    const cliBatchPutStdin = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'batch-put', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      {
+        encoding: 'utf8',
+        env,
+        input: JSON.stringify([
+          { scope: 'plan-tests', verdict: 'tools/plan: 5 tests, 5 passed', testCount: 5, expectedKey: bgJson.scopes['plan-tests'].key },
+        ]),
+      },
+    );
+    assert.equal(cliBatchPutStdin.status, 0, cliBatchPutStdin.stderr);
+    assert.equal(JSON.parse(cliBatchPutStdin.stdout).written, 1);
+
+    const cliBatchGetHit = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'batch-get', 'design', 'plan-tests', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(cliBatchGetHit.status, 0, cliBatchGetHit.stderr);
+    const bgHitJson = JSON.parse(cliBatchGetHit.stdout);
+    assert.equal(bgHitJson.scopes.design.hit, true);
+    assert.equal(bgHitJson.scopes['plan-tests'].hit, true);
+  });
+});
+
+test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs and verify-checks.mjs isolate away from engine, app, and non-CI scopes', () => {
+  makeGranularEngineRepo(({ repo }) => {
+    const env = cleanEnv();
+    const snapshot = () => ({
+      engine: computeScopeKey({ root: repo, scope: 'engine', env, toolchain: ENGINE_TC }).key,
+      preflight: computeScopeKey({ root: repo, scope: 'engine-preflight', env, toolchain: ENGINE_TC }).key,
+      sim: computeScopeKey({ root: repo, scope: 'engine-sim:sim', env, toolchain: ENGINE_TC }).key,
+      app: computeScopeKey({ root: repo, scope: 'app', env, toolchain: APP_TC }).key,
+      design: computeScopeKey({ root: repo, scope: 'design', env, toolchain: NODE_TC }).key,
+      planTests: computeScopeKey({ root: repo, scope: 'plan-tests', env, toolchain: NODE_TC }).key,
+      workshopTests: computeScopeKey({ root: repo, scope: 'workshop-tests', env, toolchain: NODE_TC }).key,
+      websiteTests: computeScopeKey({ root: repo, scope: 'website-tests', env, toolchain: NODE_TC }).key,
+      websiteBuild: computeScopeKey({ root: repo, scope: 'website-build', env, toolchain: NODE_TC }).key,
+      websiteTypecheck: computeScopeKey({ root: repo, scope: 'website-typecheck', env, toolchain: NODE_TC }).key,
+      ciChecks: computeScopeKey({ root: repo, scope: 'ci-checks-tests', env, toolchain: NODE_TC }).key,
+      links: computeScopeKey({ root: repo, scope: 'links', env, toolchain: LINKS_TC }).key,
+    });
+
+    // Baseline works cleanly even when tools/ci/lib/ does not exist yet.
+    const k0 = snapshot();
+
+    // 1. Creating and editing tools/ci/lib/swift-tests.sh invalidates ONLY app (and links repo manifest when created, not on edit).
+    mkdirSync(join(repo, 'tools/ci/lib'), { recursive: true });
+    writeFileSync(join(repo, 'tools/ci/lib/swift-tests.sh'), '#!/usr/bin/env bash\n# v1\n');
+    const kSwift1 = snapshot();
+    assert.notEqual(kSwift1.app, k0.app, 'app must invalidate when tools/ci/lib/swift-tests.sh is created');
+    for (const s of ['engine', 'preflight', 'sim', 'design', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks']) {
+      assert.equal(kSwift1[s], k0[s], `${s} must NOT invalidate on tools/ci/lib/swift-tests.sh creation`);
+    }
+    writeFileSync(join(repo, 'tools/ci/lib/swift-tests.sh'), '#!/usr/bin/env bash\n# v2\n');
+    const kSwift2 = snapshot();
+    assert.notEqual(kSwift2.app, kSwift1.app, 'app must invalidate on tools/ci/lib/swift-tests.sh edit');
+    for (const s of ['engine', 'preflight', 'sim', 'design', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'websiteTypecheck', 'ciChecks', 'links']) {
+      assert.equal(kSwift2[s], kSwift1[s], `${s} must NOT invalidate on tools/ci/lib/swift-tests.sh edit`);
+    }
+
+    // 2. Creating/editing tools/ci/ci-router.mjs and tools/ci/verify-checks.mjs isolates to ci-checks-tests (+ website-typecheck).
+    writeFileSync(join(repo, 'tools/ci/ci-router.mjs'), 'export const v = 1;\n');
+    writeFileSync(join(repo, 'tools/ci/verify-checks.mjs'), 'export const v = 1;\n');
+    const kRouter1 = snapshot();
+    writeFileSync(join(repo, 'tools/ci/ci-router.mjs'), 'export const v = 2;\n');
+    const kRouter2 = snapshot();
+    assert.notEqual(kRouter2.ciChecks, kRouter1.ciChecks);
+    assert.notEqual(kRouter2.websiteTypecheck, kRouter1.websiteTypecheck);
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'design', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'links']) {
+      assert.equal(kRouter2[s], kRouter1[s], `${s} must NOT invalidate on tools/ci/ci-router.mjs edit`);
+    }
+
+    writeFileSync(join(repo, 'tools/ci/verify-checks.mjs'), 'export const v = 2;\n');
+    const kVerify2 = snapshot();
+    assert.notEqual(kVerify2.ciChecks, kRouter2.ciChecks);
+    assert.notEqual(kVerify2.websiteTypecheck, kRouter2.websiteTypecheck);
+    for (const s of ['engine', 'preflight', 'sim', 'app', 'design', 'planTests', 'workshopTests', 'websiteTests', 'websiteBuild', 'links']) {
+      assert.equal(kVerify2[s], kRouter2[s], `${s} must NOT invalidate on tools/ci/verify-checks.mjs edit`);
+    }
+
+    // 3. Editing engine/, extensions/, or vm/image/guest-setup.sh invalidates ci-checks-tests (live tests read them).
+    writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), 'pub const depth: u32 = 42;\n');
+    const kEngForCi = snapshot();
+    assert.notEqual(kEngForCi.ciChecks, kVerify2.ciChecks, 'ci-checks-tests must invalidate on engine/src/ edit');
+
+    writeFileSync(join(repo, 'extensions/anthropic/manifest.json'), '{"id":"anthropic","v":2}\n');
+    const kExtForCi = snapshot();
+    assert.notEqual(kExtForCi.ciChecks, kEngForCi.ciChecks, 'ci-checks-tests must invalidate on extensions/ edit');
+
+    writeFileSync(join(repo, 'vm/image/guest-setup.sh'), '#!/bin/sh\necho setup-v2\n');
+    const kVmForCi = snapshot();
+    assert.notEqual(kVmForCi.ciChecks, kExtForCi.ciChecks, 'ci-checks-tests must invalidate on vm/image/guest-setup.sh edit');
+
+    // 4. Editing core tools/ci/common.sh invalidates all check.sh-driven scopes.
+    writeFileSync(join(repo, 'tools/ci/common.sh'), '# common v2\n');
+    const kCommon2 = snapshot();
+    for (const s of Object.keys(kCommon2)) {
+      assert.notEqual(kCommon2[s], kVmForCi[s], `${s} must invalidate on tools/ci/common.sh edit`);
+    }
+  });
+});
+
+test('real repository engine/build.zig parses cleanly and computes narrow granular closures for all simulators and test roots', () => {
+  const parsed = parseEngineBuildZig(REPO_ROOT, REPO_ROOT);
+  assert.equal(parsed.ok, true, parsed.ok ? '' : parsed.reason);
+  assert.ok(parsed.ok && parsed.modules.length > 0);
+  assert.equal(parsed.fmtOk, true);
+
+  const plan = computeEnginePlan({
+    root: REPO_ROOT,
+    group: 'all',
+    cacheDir: join(resolveTmpDir(process.env), 'ravine-nonexistent-cache-test-dir'),
+    env: cleanEnv(),
+    toolchain: ENGINE_TC,
+  });
+  assert.equal(plan.uncacheable, false, 'every real engine granular scope must be cacheable without fallback');
+  assert.equal(plan.hits.length, 0);
+  assert.equal(plan.misses.length, plan.total);
+
+  const byScope = new Map(plan.misses.map((m) => [m.scope, m]));
+  const preflight = byScope.get('engine-preflight');
+  const matcherSim = byScope.get('engine-sim:matcher-sim');
+  const coreSim = byScope.get('engine-sim:sim');
+  const engineTest = byScope.get('engine-test-prod:engine');
+  assert.ok(preflight && matcherSim && coreSim && engineTest);
+  assert.ok((matcherSim.fileCount ?? 0) < 30, `expected small matcher-sim closure, got ${matcherSim.fileCount}`);
+  assert.ok((coreSim.fileCount ?? 0) < 60, `expected small sim closure, got ${coreSim.fileCount}`);
+  assert.ok((engineTest.fileCount ?? 0) < 40, `expected small engine test closure, got ${engineTest.fileCount}`);
+  assert.ok((preflight.fileCount ?? 0) > 200, `expected full preflight closure, got ${preflight.fileCount}`);
+
+  // Verify single-scope key matches engine-plan key identically on real repo.
+  for (const s of ['engine-sim:sim', 'engine-sim:matcher-sim', 'engine-test-prod:test_command', 'engine-capi-debug']) {
+    const single = computeScopeKey({ root: REPO_ROOT, scope: s, env: cleanEnv(), toolchain: ENGINE_TC });
+    assert.equal(single.key, byScope.get(s)?.key, `single-scope key must match engine-plan for ${s}`);
+  }
+
+  // Verify scanZigDirectives unit edge cases.
+  const dirs = scanZigDirectives(`
+    // @import(ignored_comment)
+    const a = @import("foo.zig");
+    const b = @embedFile("bar.txt",);
+    const c = "@import(in_string)";
+    const q = '"';
+    const d =
+        \\\\@import(in_multiline)
+    ;
+  `);
+  assert.deepEqual(dirs, [
+    { kind: 'import', target: 'foo.zig' },
+    { kind: 'embedFile', target: 'bar.txt' },
+  ]);
+});
+
+test('parseEngineBuildZig supports .test_safe boolean, keeps rejecting unknown Mod fields, and resolves copyFileVars regardless of order', () => {
+  makeGranularEngineRepo(({ repo }) => {
+    // 1. Place makeModules BEFORE build() (so shared.relay_text is referenced before addCopyFile)
+    // and include .test_safe = true / .test_safe = false on Mod rows.
+    const buildWithTestSafe = `const std = @import("std");
+const Mod = struct {
+    name: []const u8,
+    root: []const u8,
+    imports: []const []const u8,
+    libc: bool = true,
+    tested: bool = true,
+    tiny: bool = true,
+    test_safe: bool = false,
+    header: bool = false,
+    ravine_bin: bool = false,
+    native: bool = false,
+    step: ?[]const u8 = null,
+    about: []const u8 = "",
+};
+
+const modules = [_]Mod{
+    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false, .test_safe = true, .step = "test-core" },
+    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false, .test_safe = false, .step = "test-io" },
+    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .step = "test-recorder" },
+    .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
+};
+
+const shipped_extensions = [_][]const u8{ "anthropic" };
+const shipped_files = [_]struct { ext: []const u8, file: []const u8, embed: []const u8 }{};
+const suite_imports = [_][]const u8{ "engine", "io" };
+
+fn makeModules(b: *std.Build, shared: anytype) void {
+    const mod = b.createModule(.{ .root_source_file = b.path("src/recorder/recorder.zig") });
+    mod.addAnonymousImport("boundary_relay_text", .{ .root_source_file = shared.relay_text });
+    mod.addAnonymousImport("anon_zig_mod", .{ .root_source_file = b.path("src/anon_root.zig") });
+}
+
+pub fn build(b: *std.Build) void {
+    const text_copies = b.addWriteFiles();
+    const relay_text = text_copies.addCopyFile(b.path("src/helper/boundary/relay.zig"), "relay.zig.txt");
+    _ = relay_text;
+    _ = b.addFmt(.{
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src"), b.path("sim") },
+        .check = true,
+    });
+}
+`;
+    writeFileSync(join(repo, 'engine/build.zig'), buildWithTestSafe);
+    writeFileSync(join(repo, 'engine/src/anon_root.zig'), 'pub const dep = @import("anon_dep.zig");\n');
+    writeFileSync(join(repo, 'engine/src/anon_dep.zig'), 'pub const val: u32 = 1;\n');
+    writeFileSync(
+      join(repo, 'engine/src/recorder/recorder.zig'),
+      'pub const engine = @import("engine");\npub const io = @import("io");\npub const relay = @embedFile("boundary_relay_text");\npub const anon = @import("anon_zig_mod");\n',
+    );
+
+    const parsed = parseEngineBuildZig(repo, repo);
+    assert.equal(parsed.ok, true, parsed.ok ? '' : parsed.reason);
+    assert.equal(parsed.modulesByName.get('engine')?.testSafe, true);
+    assert.equal(parsed.modulesByName.get('io')?.testSafe, false);
+    assert.equal(parsed.modulesByName.get('recorder')?.testSafe, false);
+    assert.equal(parsed.anonymousImports.get('boundary_relay_text'), 'engine/src/helper/boundary/relay.zig');
+    assert.equal(parsed.anonymousImports.get('anon_zig_mod'), 'engine/src/anon_root.zig');
+
+    // Transitive `@import` inside an anonymous `.zig` import (`anon_root.zig` -> `anon_dep.zig`) MUST be walked,
+    // and out-of-order `copyFileVars` (`boundary_relay_text` -> `relay.zig`) MUST invalidate `recorder`.
+    const env = cleanEnv();
+    const recKey0 = computeScopeKey({ root: repo, scope: 'engine-test-prod:recorder', env, toolchain: ENGINE_TC });
+    assert.equal(recKey0.uncacheableReasons.length, 0);
+
+    writeFileSync(join(repo, 'engine/src/anon_dep.zig'), 'pub const val: u32 = 2;\n');
+    const recKeyAnonDep = computeScopeKey({ root: repo, scope: 'engine-test-prod:recorder', env, toolchain: ENGINE_TC });
+    assert.notEqual(recKeyAnonDep.key, recKey0.key, 'mutating transitive dep of anonymous .zig import must invalidate key');
+
+    writeFileSync(join(repo, 'engine/src/helper/boundary/relay.zig'), 'pub const relay_v: u32 = 99;\n');
+    const recKeyRelay = computeScopeKey({ root: repo, scope: 'engine-test-prod:recorder', env, toolchain: ENGINE_TC });
+    assert.notEqual(recKeyRelay.key, recKeyAnonDep.key, 'mutating out-of-order copyFileVars target must invalidate key');
+
+    // Non-literal `.test_safe` fails closed.
+    writeFileSync(join(repo, 'engine/build.zig'), buildWithTestSafe.replace('.test_safe = true', '.test_safe = dynamic_flag'));
+    const badBool = parseEngineBuildZig(repo, repo);
+    assert.equal(badBool.ok, false);
+    assert.match(badBool.reason, /non-literal boolean \.test_safe/);
+
+    // Genuinely unknown `Mod` field still fails closed.
+    writeFileSync(join(repo, 'engine/build.zig'), buildWithTestSafe.replace('.test_safe = true', '.unknown_mod_field = true'));
+    const unknownField = parseEngineBuildZig(repo, repo);
+    assert.equal(unknownField.ok, false);
+    assert.match(unknownField.reason, /unexpected Mod field '\.unknown_mod_field'/);
+  });
+});
+
+test('planted fault: symlinked parent directory escaping repo root (engine/src/core/extdir -> outside) fails closed across Zig imports, @embedFile, and static scopes', () => {
+  makeGranularEngineRepo(({ base, repo, cacheDir }) => {
+    const env = cleanEnv();
+    seedAllEngineScopes(repo, cacheDir, env);
+
+    const outsideDir = join(base, 'outside-dir');
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, 'evil.zig'), 'pub const secret: u32 = 7;\n');
+    writeFileSync(join(outsideDir, 'secret.txt'), 'top-secret\n');
+
+    symlinkSync(outsideDir, join(repo, 'engine/src/core/extdir'));
+
+    // 1. `@import("extdir/evil.zig")` through symlinked parent dir MUST fail closed.
+    writeFileSync(
+      join(repo, 'engine/src/core/core.zig'),
+      'pub const deep = @import("sub/deep.zig");\npub const evil = @import("extdir/evil.zig");\n',
+    );
+    const importGet = getCachedVerdict({ root: repo, scope: 'engine-sim:sim', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(importGet.hit, false);
+    assert.equal(importGet.cacheable, false);
+    assert.match(importGet.reason ?? '', /escapes repository root via symlinked parent/);
+    const importPut = putCachedVerdict({
+      root: repo,
+      scope: 'engine-sim:sim',
+      verdict: 'sim ok',
+      testCount: 48,
+      cacheDir,
+      env,
+      toolchain: ENGINE_TC,
+    });
+    assert.equal(importPut.written, false);
+    assert.match(importPut.reason ?? '', /escapes repository root via symlinked parent/);
+
+    // 2. `@embedFile("extdir/secret.txt")` through symlinked parent dir MUST fail closed.
+    writeFileSync(
+      join(repo, 'engine/src/core/core.zig'),
+      'pub const deep = @import("sub/deep.zig");\npub const secret = @embedFile("extdir/secret.txt");\n',
+    );
+    const embedGet = getCachedVerdict({ root: repo, scope: 'engine-sim:sim', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(embedGet.hit, false);
+    assert.equal(embedGet.cacheable, false);
+    assert.match(embedGet.reason ?? '', /escapes repository root via symlinked parent/);
+
+    // 3. Static scope (`engine`) containing the escaping symlinked directory also fails closed.
+    const staticGet = getCachedVerdict({ root: repo, scope: 'engine', cacheDir, env, toolchain: ENGINE_TC });
+    assert.equal(staticGet.hit, false);
+    assert.equal(staticGet.cacheable, false);
+    assert.match(staticGet.reason ?? '', /escapes repository root/);
+
+    // 4. `inspectFsEntry` (`st.isFile()` reached through a symlinked parent dir escaping root) fails closed.
+    rmSync(join(repo, 'website'), { recursive: true, force: true });
+    symlinkSync(outsideDir, join(repo, 'website'));
+    writeFileSync(join(outsideDir, '.env.local'), 'VITE_SECRET=1\n');
+    const envParentEscGet = getCachedVerdict({ root: repo, scope: 'website-build', cacheDir, env, toolchain: NODE_TC });
+    assert.equal(envParentEscGet.hit, false);
+    assert.equal(envParentEscGet.cacheable, false);
+    assert.match(envParentEscGet.reason ?? '', /escapes repository root via symlinked parent/);
+  });
+});
+
+test('engine-plan exits non-zero on broken buildGraph or 0 scopes, and exits 0 with null-key misses when toolchain is unavailable', () => {
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+
+    // 1. Unavailable zig toolchain: graphOk is true, total > 0, every scope is a miss with key: null, CLI exits 0.
+    const noZigEnv = cleanEnv({ ZIG: '/nonexistent-zig-binary-ravine-test' });
+    const noZigPlan = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'engine-plan', 'sims', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      { encoding: 'utf8', env: noZigEnv },
+    );
+    assert.equal(noZigPlan.status, 0, noZigPlan.stderr);
+    const noZigJson = JSON.parse(noZigPlan.stdout);
+    assert.equal(noZigJson.graphOk, true);
+    assert.equal(noZigJson.uncacheable, true);
+    assert.equal(noZigJson.total, 6);
+    assert.equal(noZigJson.hits.length, 0);
+    assert.equal(noZigJson.misses.length, 6);
+    for (const m of noZigJson.misses) {
+      assert.equal(m.key, null, `uncacheable miss for ${m.scope} must have null key`);
+      assert.equal(m.cacheable, false);
+    }
+
+    // 2. Broken engine/build.zig -> graphOk: false, total: 0, CLI exits 1 (with JSON on stdout and error on stderr).
+    writeFileSync(
+      join(repo, 'engine/build.zig'),
+      'const modules = [_]Mod{};\nconst shipped_extensions = [_][]const u8{};\nconst shipped_files = [_]struct { ext: []const u8, file: []const u8, embed: []const u8 }{};\nconst suite_imports = [_][]const u8{};\n',
+    );
+    const brokenCliJson = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'engine-plan', 'all', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(brokenCliJson.status, 1);
+    assert.match(brokenCliJson.stderr, /error:/);
+    const brokenJson = JSON.parse(brokenCliJson.stdout);
+    assert.equal(brokenJson.graphOk, false);
+    assert.equal(brokenJson.total, 0);
+    assert.equal(brokenJson.uncacheable, true);
+
+    const brokenCliText = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'engine-plan', 'all', '--root', repo, '--cache-dir', cacheDir],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(brokenCliText.status, 1);
+    assert.match(brokenCliText.stderr, /error:/);
+
+    // 3. Valid graph with 0 scopes in requested group (`tiny` when all tested modules have `.tiny = false`) -> exits 1.
+    writeFileSync(
+      join(repo, 'engine/build.zig'),
+      `const std = @import("std");
+const modules = [_]Mod{
+    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false, .tiny = false },
+};
+const shipped_extensions = [_][]const u8{};
+const shipped_files = [_]struct { ext: []const u8, file: []const u8, embed: []const u8 }{};
+const suite_imports = [_][]const u8{};
+pub fn build(b: *std.Build) void {
+    _ = b.addFmt(.{ .paths = &.{ b.path("build.zig"), b.path("src") }, .check = true });
+}
+`,
+    );
+    const emptyTinyCli = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'engine-plan', 'tiny', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(emptyTinyCli.status, 1);
+    assert.match(emptyTinyCli.stderr, /produced 0 scopes/);
+    const emptyTinyJson = JSON.parse(emptyTinyCli.stdout);
+    assert.equal(emptyTinyJson.graphOk, true);
+    assert.equal(emptyTinyJson.total, 0);
+  });
+});
+
+test('batchPutCachedVerdicts validates semantic scope validity upfront before any write, handles expectedKey: null cleanly, and batch-get TSV omits uncacheable keys', () => {
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+
+    // 1. Semantically invalid scope (`engine-test-tiny:io`, where io has `.tiny = false`) later in the batch
+    // MUST throw upfront BEFORE writing earlier valid entries (`engine-sim:helper-sim`).
+    assert.throws(
+      () =>
+        batchPutCachedVerdicts({
+          root: repo,
+          entries: [
+            { scope: 'engine-sim:helper-sim', verdict: 'helper-sim: 300 seeds ok', testCount: 300 },
+            { scope: 'engine-test-tiny:io', verdict: 'io: 1 test passed', testCount: 1 },
+          ],
+          cacheDir,
+          env,
+          toolchain: ENGINE_TC,
+        }),
+      /unknown cache scope: engine-test-tiny:io/,
+    );
+    assert.equal(
+      getCachedVerdict({ root: repo, scope: 'engine-sim:helper-sim', cacheDir, env, toolchain: ENGINE_TC }).hit,
+      false,
+      'failed semantic validation in pass 1 must not half-write earlier batch entries',
+    );
+
+    // Same atomic rejection via CLI (`batch-put` exits 2 and writes nothing).
+    const cliBadBatch = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'batch-put', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      {
+        encoding: 'utf8',
+        env,
+        input: JSON.stringify([
+          { scope: 'design', verdict: 'design sync: ok; 4 tests, 4 passed', testCount: 4 },
+          { scope: 'engine-test-tiny:io', verdict: 'io: 1 test passed', testCount: 1 },
+        ]),
+      },
+    );
+    assert.equal(cliBadBatch.status, 2);
+    assert.match(cliBadBatch.stderr, /unknown cache scope: engine-test-tiny:io/);
+    assert.equal(
+      getCachedVerdict({ root: repo, scope: 'design', cacheDir, env, toolchain: NODE_TC }).hit,
+      false,
+      'CLI batch-put must not write earlier valid entry when a later entry is semantically invalid',
+    );
+
+    // 2. `expectedKey: null` (forwarded from an uncacheable engine-plan miss) does NOT throw:
+    // skips that item with 'uncacheable (null expectedKey)' while writing valid cacheable items.
+    const simKey = computeScopeKey({ root: repo, scope: 'engine-sim:sim', env, toolchain: ENGINE_TC }).key;
+    const mixedPut = batchPutCachedVerdicts({
+      root: repo,
+      entries: [
+        { scope: 'engine-sim:sim', verdict: 'sim: 48 seeds ok', testCount: 48, expectedKey: simKey },
+        { scope: 'engine-sim:matcher-sim', verdict: 'matcher-sim: 64 seeds ok', testCount: 64, expectedKey: null },
+      ],
+      cacheDir,
+      env,
+      toolchain: ENGINE_TC,
+    });
+    assert.equal(mixedPut.written, 1);
+    assert.equal(mixedPut.skipped, 1);
+    assert.equal(mixedPut.results[0].written, true);
+    assert.equal(mixedPut.results[1].written, false);
+    assert.equal(mixedPut.results[1].reason, 'uncacheable (null expectedKey)');
+    assert.equal(
+      getCachedVerdict({ root: repo, scope: 'engine-sim:sim', cacheDir, env, toolchain: ENGINE_TC }).hit,
+      true,
+    );
+    assert.equal(
+      getCachedVerdict({ root: repo, scope: 'engine-sim:matcher-sim', cacheDir, env, toolchain: ENGINE_TC }).hit,
+      false,
+    );
+
+    // CLI batch-put with `expectedKey: null` exits 0 and writes valid sibling entries.
+    const designKey = computeScopeKey({ root: repo, scope: 'design', env }).key;
+    const cliNullKeyPut = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'batch-put', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      {
+        encoding: 'utf8',
+        env,
+        input: JSON.stringify([
+          { scope: 'design', verdict: 'design sync: ok; 4 tests, 4 passed', testCount: 4, expectedKey: designKey },
+          { scope: 'plan-tests', verdict: 'tools/plan: 5 tests, 5 passed', testCount: 5, expectedKey: null },
+        ]),
+      },
+    );
+    assert.equal(cliNullKeyPut.status, 0, cliNullKeyPut.stderr);
+    const cliNullJson = JSON.parse(cliNullKeyPut.stdout);
+    assert.equal(cliNullJson.written, 1);
+    assert.equal(cliNullJson.skipped, 1);
+    assert.equal(cliNullJson.results[1].reason, 'uncacheable (null expectedKey)');
+
+    // 3. `batch-get` non-JSON TSV mode prints empty string in the key column whenever `!entry.cacheable`.
+    // Make `engine-sim:sim` uncacheable via non-literal `@import(p)` while `design` stays cacheable.
+    writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), 'pub fn load(comptime p: []const u8) type { return @import(p); }\n');
+    const tsvRes = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'batch-get', 'design', 'engine-sim:sim', '--root', repo, '--cache-dir', cacheDir],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(tsvRes.status, 0, tsvRes.stderr);
+    const lines = tsvRes.stdout.trim().split('\n').map((l) => l.split('\t'));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0][0], 'design');
+    assert.match(lines[0][2], /^[0-9a-f]{64}$/, 'cacheable scope must print its 64-hex key in TSV');
+    assert.equal(lines[1][0], 'engine-sim:sim');
+    assert.equal(lines[1][1], 'miss');
+    assert.equal(lines[1][2], '', 'uncacheable scope must print empty string in TSV key column');
   });
 });
