@@ -1936,9 +1936,11 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
 // so copies never add up along a chain of calls or across the cases of one function, and a
 // call fits the stack of a thread an app starts (512 KiB on macOS).
 
-/// The case `u` holds.
+/// The case `u` holds. Uses `@as` directly rather than `std.meta.activeTag(u.*)` so a debug
+/// build on x86_64 does not pass `u.*` by value across a second call frame (tripling the stack
+/// footprint of a large union like `ReplyBody`).
 pub noinline fn tagOf(comptime T: type, u: *const T) std.meta.Tag(T) {
-    return std.meta.activeTag(u.*);
+    return @as(std.meta.Tag(T), u.*);
 }
 
 /// The payload of the case `name` of `u`, which holds that case.

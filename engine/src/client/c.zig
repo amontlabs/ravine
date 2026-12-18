@@ -766,6 +766,19 @@ fn clearAccepted(out: ?*RavineAccepted) void {
     if (out) |o| o.* = std.mem.zeroes(RavineAccepted);
 }
 
+/// Fills `o` from an accepted reply in a frame of its own so `Details` (which holds
+/// `SecretHosts`) never sits on `mutate`'s stack during `callReply`.
+noinline fn fillAccepted(o: *RavineAccepted, a: *const api.Accepted) RavineStatus {
+    const details = detailsOf(a);
+    o.* = acceptedOf(&details);
+    if (aboutSecret(a)) {
+        o.details_json = jsonBuf(Details, &details) catch |err| switch (err) {
+            error.OutOfMemory => return noMemory(),
+        };
+    }
+    return ok();
+}
+
 fn mutate(h: RavineClient, out: ?*RavineAccepted, c: *const api.MutationCall) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = std.mem.zeroes(RavineAccepted);
@@ -774,20 +787,10 @@ fn mutate(h: RavineClient, out: ?*RavineAccepted, c: *const api.MutationCall) Ra
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
-    const reply = e.client.call(c) catch |err| return fromError(err);
-    switch (reply) {
-        .accepted => |*a| {
-            const details = detailsOf(a);
-            o.* = acceptedOf(&details);
-            if (aboutSecret(a)) {
-                o.details_json = jsonBuf(Details, &details) catch |err| switch (err) {
-                    error.OutOfMemory => return noMemory(),
-                };
-            }
-            return ok();
-        },
-        .refused => |code| return refused(code),
-    }
+    return switch (e.client.callReply(c) catch |err| return fromError(err)) {
+        .accepted => |a| fillAccepted(o, a),
+        .refused => |code| refused(code),
+    };
 }
 
 fn jsonBuf(comptime T: type, v: *const T) error{OutOfMemory}!RavineBuf {

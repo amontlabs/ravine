@@ -2684,42 +2684,7 @@ fn everyFunction() !void {
 
     // The same engine through `ravine engine relay`, run by a stand-in for ssh that runs the
     // command's words on this machine: the handle answers as the one on the socket does.
-    {
-        var ssh_dir = try support.TmpDir.make("c-ssh");
-        defer ssh_dir.remove();
-        var ssh_buf: sys.PathBuf = undefined;
-        var body: [sys.path_max + 64]u8 = undefined;
-        const fake = try io.remote.writeFakeSsh(ssh_dir.path(), "ssh", try std.fmt.bufPrint(&body, "[ \"$RAVINE_TARGET\" = down ] && exit 255\nshift\nexec '{s}' \"$@\"", .{ravine_bin.path}), &ssh_buf);
-        ravine.useSsh(fake);
-        defer ravine.useSsh(null);
-        var over_ssh: ravine.RavineClient = 0;
-        try expectOk(lib("ravine_client_open_ssh")(str("me@devbox"), str(data), &over_ssh));
-        const through = try takeText(ravine.ravine_engine_status(over_ssh, &out), &out);
-        defer gpa.free(through);
-        const direct = try takeText(ravine.ravine_engine_status(a, &out), &out);
-        defer gpa.free(direct);
-        try testing.expectEqualStrings(direct, through);
-        try expectOk(ravine.ravine_client_close(over_ssh));
-        try expectOk(lib("ravine_client_open_ssh_at")(str("me@devbox"), str(data), str("/home/u/.local/bin/ravine"), &over_ssh));
-        try expectOk(ravine.ravine_client_close(over_ssh));
-        try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh_at(str("devbox"), str(""), str("/a;id"), &over_ssh));
-        // A host that does not answer is the engine not reached, and hands out no handle.
-        var none_open: ravine.RavineClient = 7;
-        try expectCode(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_client_open_ssh(str("down"), str(""), &none_open));
-        try testing.expectEqual(@as(ravine.RavineClient, 0), none_open);
-        // A target or a directory ssh or a shell would read as more than a word runs nothing.
-        for ([_][2][]const u8{
-            .{ "-oProxyCommand=evil", "" },
-            .{ "", "" },
-            .{ "host name", "" },
-            .{ "devbox", "relative" },
-            .{ "devbox", "/srv/ravine; id" },
-        }) |bad| {
-            try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh(str(bad[0]), str(bad[1]), &none_open));
-            try testing.expectEqual(@as(ravine.RavineClient, 0), none_open);
-        }
-        try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh(str("devbox"), str(""), null));
-    }
+    try everyFunctionSsh(a, data);
 
     // computers
     try expectOk(lib("ravine_computers_setup")(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
@@ -3062,36 +3027,7 @@ fn everyFunction() !void {
     try expectCode(unknown_computer, lib("ravine_record_verify")(a, 99, &out));
     // record_opinions: empty when no opinions.jsonl exists yet, unknown_computer for 99, and reads
     // fact + report opinions written to computers/c-<hex16>/opinions.jsonl apart from the record.
-    {
-        const empty_ops = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
-        defer gpa.free(empty_ops);
-        try testing.expectEqualStrings("", empty_ops);
-        try expectCode(unknown_computer, lib("ravine_record_opinions")(a, 99, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
-
-        var comp_root_buf: sys.PathBuf = undefined;
-        const comp_root = try sys.pathZ(&comp_root_buf, "{s}/computers", .{tmp.path()});
-        sys.mkdirPrivate(comp_root) catch {};
-        var comp_dir_buf: sys.PathBuf = undefined;
-        const comp_dir = try sys.pathZ(&comp_dir_buf, "{s}/computers/c-{x:0>16}", .{ tmp.path(), main });
-        sys.mkdirPrivate(comp_dir) catch {};
-        var op_buf: sys.PathBuf = undefined;
-        const op_path = try sys.pathZ(&op_buf, "{s}/opinions.jsonl", .{comp_dir});
-        const sample_ops =
-            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"matched\":1}}\n" ++
-            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":0,\"report_count\":1,\"report_n\":1,\"opinion\":\"matched\"}\n" ++
-            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"mismatch\"}\n";
-        const op_fd = try sys.open(op_path, .write_create);
-        defer sys.close(op_fd);
-        try sys.writeAll(op_fd, sample_ops);
-
-        const all_ops = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
-        defer gpa.free(all_ops);
-        try testing.expectEqualStrings(sample_ops, all_ops);
-        const page2 = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = true, .value = 1 }, .{ .present = true, .value = 2 }, &out), &out);
-        defer gpa.free(page2);
-        try expectHolds(page2, "\"opinion\":\"mismatch\"");
-        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page2, "\n"));
-    }
+    try everyFunctionOpinions(a, main, data);
     // Computer 0: the engine's own record, which holds the events of every computer.
     {
         const lines = try takeText(lib("ravine_record_query")(a, 0, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
@@ -3129,17 +3065,7 @@ fn everyFunction() !void {
         defer gpa.free(md);
         try testing.expect(std.mem.startsWith(u8, md, "# Receipt 2\n"));
         // Written to a file by the engine, the answer names where.
-        var export_dir = try support.TmpDir.make("c-all-export");
-        defer export_dir.remove();
-        var dest_buf: sys.PathBuf = undefined;
-        const dest = try export_dir.sub(&dest_buf, "receipt.md");
-        const written = try takeText(lib("ravine_receipts_export")(a, cp2, h.RAVINE_EXPORT_MARKDOWN, false, false, str(dest), &out), &out);
-        defer gpa.free(written);
-        try expectHolds(written, "\"kind\":\"written\",\"data\":\"");
-        try expectHolds(written, dest);
-        const file = try sys.readFileAlloc(gpa, dest, 1 << 20);
-        defer gpa.free(file);
-        try testing.expectEqualStrings(md, file);
+        try everyFunctionReceiptExportFile(a, cp2, md);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("ravine_receipts_get")(a, 99, &out));
     try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("ravine_receipts_get_between")(a, main, 98, 99, &out));
@@ -3423,8 +3349,94 @@ fn everyFunction() !void {
     try r.stop(gpa);
 }
 
-/// Out-of-line helper so `everyFunction()`'s own test-harness stack frame does not pin 24 KiB of
-/// path buffers on the 256 KiB thread stack during engine mutation calls.
+/// Out-of-line helpers so `everyFunction()`'s own test-harness stack frame does not pin path
+/// buffers on the 256 KiB thread stack during engine calls.
+noinline fn everyFunctionSsh(a: ravine.RavineClient, data: [:0]const u8) !void {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    var ssh_dir = try support.TmpDir.make("c-ssh");
+    defer ssh_dir.remove();
+    var ssh_buf: sys.PathBuf = undefined;
+    var body: [sys.path_max + 64]u8 = undefined;
+    const fake = try io.remote.writeFakeSsh(ssh_dir.path(), "ssh", try std.fmt.bufPrint(&body, "[ \"$RAVINE_TARGET\" = down ] && exit 255\nshift\nexec '{s}' \"$@\"", .{ravine_bin.path}), &ssh_buf);
+    ravine.useSsh(fake);
+    defer ravine.useSsh(null);
+    var over_ssh: ravine.RavineClient = 0;
+    try expectOk(lib("ravine_client_open_ssh")(str("me@devbox"), str(data), &over_ssh));
+    const through = try takeText(ravine.ravine_engine_status(over_ssh, &out), &out);
+    defer gpa.free(through);
+    const direct = try takeText(ravine.ravine_engine_status(a, &out), &out);
+    defer gpa.free(direct);
+    try testing.expectEqualStrings(direct, through);
+    try expectOk(ravine.ravine_client_close(over_ssh));
+    try expectOk(lib("ravine_client_open_ssh_at")(str("me@devbox"), str(data), str("/home/u/.local/bin/ravine"), &over_ssh));
+    try expectOk(ravine.ravine_client_close(over_ssh));
+    try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh_at(str("devbox"), str(""), str("/a;id"), &over_ssh));
+    // A host that does not answer is the engine not reached, and hands out no handle.
+    var none_open: ravine.RavineClient = 7;
+    try expectCode(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_client_open_ssh(str("down"), str(""), &none_open));
+    try testing.expectEqual(@as(ravine.RavineClient, 0), none_open);
+    // A target or a directory ssh or a shell would read as more than a word runs nothing.
+    for ([_][2][]const u8{
+        .{ "-oProxyCommand=evil", "" },
+        .{ "", "" },
+        .{ "host name", "" },
+        .{ "devbox", "relative" },
+        .{ "devbox", "/srv/ravine; id" },
+    }) |bad| {
+        try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh(str(bad[0]), str(bad[1]), &none_open));
+        try testing.expectEqual(@as(ravine.RavineClient, 0), none_open);
+    }
+    try expectCode(h.RAVINE_INVALID_ARGUMENT, ravine.ravine_client_open_ssh(str("devbox"), str(""), null));
+}
+
+noinline fn everyFunctionOpinions(a: ravine.RavineClient, main: u64, data: [:0]const u8) !void {
+    const unknown_computer: i32 = @backingInt(api.ErrorCode.unknown_computer);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    const empty_ops = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+    defer gpa.free(empty_ops);
+    try testing.expectEqualStrings("", empty_ops);
+    try expectCode(unknown_computer, lib("ravine_record_opinions")(a, 99, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+
+    var comp_root_buf: sys.PathBuf = undefined;
+    const comp_root = try sys.pathZ(&comp_root_buf, "{s}/computers", .{data});
+    sys.mkdirPrivate(comp_root) catch {};
+    var comp_dir_buf: sys.PathBuf = undefined;
+    const comp_dir = try sys.pathZ(&comp_dir_buf, "{s}/computers/c-{x:0>16}", .{ data, main });
+    sys.mkdirPrivate(comp_dir) catch {};
+    var op_buf: sys.PathBuf = undefined;
+    const op_path = try sys.pathZ(&op_buf, "{s}/opinions.jsonl", .{comp_dir});
+    const sample_ops =
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"matched\":1}}\n" ++
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":0,\"report_count\":1,\"report_n\":1,\"opinion\":\"matched\"}\n" ++
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"mismatch\"}\n";
+    const op_fd = try sys.open(op_path, .write_create);
+    defer sys.close(op_fd);
+    try sys.writeAll(op_fd, sample_ops);
+
+    const all_ops = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+    defer gpa.free(all_ops);
+    try testing.expectEqualStrings(sample_ops, all_ops);
+    const page2 = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = true, .value = 1 }, .{ .present = true, .value = 2 }, &out), &out);
+    defer gpa.free(page2);
+    try expectHolds(page2, "\"opinion\":\"mismatch\"");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page2, "\n"));
+}
+
+noinline fn everyFunctionReceiptExportFile(a: ravine.RavineClient, cp2: u64, md: []const u8) !void {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    var export_dir = try support.TmpDir.make("c-all-export");
+    defer export_dir.remove();
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try export_dir.sub(&dest_buf, "receipt.md");
+    const written = try takeText(lib("ravine_receipts_export")(a, cp2, h.RAVINE_EXPORT_MARKDOWN, false, false, str(dest), &out), &out);
+    defer gpa.free(written);
+    try expectHolds(written, "\"kind\":\"written\",\"data\":\"");
+    try expectHolds(written, dest);
+    const file = try sys.readFileAlloc(gpa, dest, 1 << 20);
+    defer gpa.free(file);
+    try testing.expectEqualStrings(md, file);
+}
+
 noinline fn everyFunctionLooseAndServer(a: ravine.RavineClient, data: [:0]const u8) !void {
     try testing.expectEqual(@as(u16, api.version), lib("ravine_client_protocol_version")(a));
     var ver_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
