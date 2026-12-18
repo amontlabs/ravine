@@ -150,7 +150,7 @@ jobs:
     needs: detect
     if: ${{ needs.detect.outputs.run_engine_tests == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,9 +158,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
-      - name: Cache Zig
-        id: cache-zig
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      - name: Restore Zig toolchain
+        id: restore-zig
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/tools/zig
           key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
@@ -168,14 +168,79 @@ jobs:
         run: |
           zig_dir="$HOME/.cache/ravine/tools/zig"
           if [ ! -x "$zig_dir/zig" ]; then
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-            echo "$ZIG_LINUX_X64_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
-            rm -rf "$zig_dir"
-            mkdir -p "$zig_dir"
-            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$zig_dir" --strip-components=1
+            tarball="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            archive="$RUNNER_TEMP/$tarball"
+            extract_dir="$RUNNER_TEMP/zig-extract"
+            urls=()
+            seen=" "
+            add_mirror() {
+              local base=${1%$'\r'}
+              while [ "${base%/}" != "$base" ]; do base=${base%/}; done
+              [[ "$base" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] || return 0
+              case "$seen" in
+                *" $base "*) return 0 ;;
+              esac
+              seen="$seen$base "
+              urls+=("$base/$tarball?source=ravine-ci")
+            }
+            live_mirrors=$(curl -fsSL --globoff --proto '=https' --connect-timeout 5 --max-time 10 https://ziglang.org/download/community-mirrors.txt 2>/dev/null || true)
+            if [ -n "$live_mirrors" ]; then
+              shuffled_mirrors=$(printf '%s\n' "$live_mirrors" | perl -MList::Util=shuffle -e 'print shuffle <>' 2>/dev/null || printf '%s\n' "$live_mirrors")
+              live_added=0
+              while IFS= read -r mirror; do
+                before_len=${#urls[@]}
+                add_mirror "$mirror"
+                if [ "${#urls[@]}" -gt "$before_len" ]; then
+                  live_added=$((live_added + 1))
+                  [ "$live_added" -ge 6 ] && break
+                fi
+              done <<< "$shuffled_mirrors"
+            fi
+            for mirror in \
+              https://zig.chainsafe.dev \
+              https://zig.mirror.mschae23.de/zig \
+              https://pkg.earth/zig \
+              https://pkg.hexops.org/zig; do
+              add_mirror "$mirror"
+            done
+            urls+=("https://ziglang.org/download/$ZIG_VERSION/$tarball")
+
+            downloaded=0
+            for url in "${urls[@]}"; do
+              rm -f "$archive"
+              echo "Downloading Zig $ZIG_VERSION from $url"
+              if curl --fail --silent --show-error --location --globoff --proto '=https' \
+                --connect-timeout 10 --max-time 60 --speed-time 15 --speed-limit 262144 \
+                -o "$archive" -- "$url"; then
+                if echo "$ZIG_LINUX_X64_SHA256  $archive" | sha256sum --check --strict -; then
+                  downloaded=1
+                  break
+                fi
+                echo "SHA-256 mismatch from $url; deleting archive and trying next mirror" >&2
+              else
+                echo "Download failed from $url; trying next mirror" >&2
+              fi
+              rm -f "$archive"
+            done
+
+            if [ "$downloaded" -ne 1 ]; then
+              echo "error: failed to download and verify $tarball from all mirrors" >&2
+              exit 1
+            fi
+            rm -rf "$zig_dir" "$extract_dir"
+            mkdir -p "$extract_dir" "$(dirname "$zig_dir")"
+            tar -xJf "$archive" -C "$extract_dir" --strip-components=1
+            rm -f "$archive"
+            mv "$extract_dir" "$zig_dir"
           fi
           test -x "$zig_dir/zig"
           echo "$zig_dir" >> "$GITHUB_PATH"
+      - name: Save Zig toolchain
+        if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig
+          key: ${{ steps.restore-zig.outputs.cache-primary-key }}
       # The engine's network boundary links OpenSSL, zstd, brotli and zlib (`linkBoundary` in
       # engine/build.zig).
       - name: Install the boundary's C libraries
@@ -212,13 +277,22 @@ jobs:
           mkdir -p "$RAVINE_CHECK_CACHE_DIR"
           touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh engine-tests
-          if find engine/.zig-cache "$HOME/.cache/zig" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
+      - name: Check if build cache was updated
+        id: check-build-cache
+        if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && (steps.run-check.outcome == 'success' || steps.run-check.outcome == 'failure') }}
+        run: |
+          cache_dirs=()
+          for d in engine/.zig-cache "$HOME/.cache/zig"; do
+            [ -d "$d" ] && cache_dirs+=("$d")
+          done
+          if [ -f "$RUNNER_TEMP/pre-check" ] && [ "${#cache_dirs[@]}" -gt 0 ] \
+            && [ -n "$(find "${cache_dirs[@]}" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null || true)" ]; then
             echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
           else
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Save Zig build cache
-        if: ${{ steps.restore-zig-build.outputs.cache-hit != 'true' && steps.run-check.outputs.build_cache_present == 'true' }}
+        if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
@@ -237,7 +311,7 @@ jobs:
     needs: detect
     if: ${{ needs.detect.outputs.run_engine_sims == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -245,9 +319,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
-      - name: Cache Zig
-        id: cache-zig
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      - name: Restore Zig toolchain
+        id: restore-zig
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/tools/zig
           key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
@@ -255,14 +329,79 @@ jobs:
         run: |
           zig_dir="$HOME/.cache/ravine/tools/zig"
           if [ ! -x "$zig_dir/zig" ]; then
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-            echo "$ZIG_LINUX_X64_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict -
-            rm -rf "$zig_dir"
-            mkdir -p "$zig_dir"
-            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$zig_dir" --strip-components=1
+            tarball="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            archive="$RUNNER_TEMP/$tarball"
+            extract_dir="$RUNNER_TEMP/zig-extract"
+            urls=()
+            seen=" "
+            add_mirror() {
+              local base=${1%$'\r'}
+              while [ "${base%/}" != "$base" ]; do base=${base%/}; done
+              [[ "$base" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] || return 0
+              case "$seen" in
+                *" $base "*) return 0 ;;
+              esac
+              seen="$seen$base "
+              urls+=("$base/$tarball?source=ravine-ci")
+            }
+            live_mirrors=$(curl -fsSL --globoff --proto '=https' --connect-timeout 5 --max-time 10 https://ziglang.org/download/community-mirrors.txt 2>/dev/null || true)
+            if [ -n "$live_mirrors" ]; then
+              shuffled_mirrors=$(printf '%s\n' "$live_mirrors" | perl -MList::Util=shuffle -e 'print shuffle <>' 2>/dev/null || printf '%s\n' "$live_mirrors")
+              live_added=0
+              while IFS= read -r mirror; do
+                before_len=${#urls[@]}
+                add_mirror "$mirror"
+                if [ "${#urls[@]}" -gt "$before_len" ]; then
+                  live_added=$((live_added + 1))
+                  [ "$live_added" -ge 6 ] && break
+                fi
+              done <<< "$shuffled_mirrors"
+            fi
+            for mirror in \
+              https://zig.chainsafe.dev \
+              https://zig.mirror.mschae23.de/zig \
+              https://pkg.earth/zig \
+              https://pkg.hexops.org/zig; do
+              add_mirror "$mirror"
+            done
+            urls+=("https://ziglang.org/download/$ZIG_VERSION/$tarball")
+
+            downloaded=0
+            for url in "${urls[@]}"; do
+              rm -f "$archive"
+              echo "Downloading Zig $ZIG_VERSION from $url"
+              if curl --fail --silent --show-error --location --globoff --proto '=https' \
+                --connect-timeout 10 --max-time 60 --speed-time 15 --speed-limit 262144 \
+                -o "$archive" -- "$url"; then
+                if echo "$ZIG_LINUX_X64_SHA256  $archive" | sha256sum --check --strict -; then
+                  downloaded=1
+                  break
+                fi
+                echo "SHA-256 mismatch from $url; deleting archive and trying next mirror" >&2
+              else
+                echo "Download failed from $url; trying next mirror" >&2
+              fi
+              rm -f "$archive"
+            done
+
+            if [ "$downloaded" -ne 1 ]; then
+              echo "error: failed to download and verify $tarball from all mirrors" >&2
+              exit 1
+            fi
+            rm -rf "$zig_dir" "$extract_dir"
+            mkdir -p "$extract_dir" "$(dirname "$zig_dir")"
+            tar -xJf "$archive" -C "$extract_dir" --strip-components=1
+            rm -f "$archive"
+            mv "$extract_dir" "$zig_dir"
           fi
           test -x "$zig_dir/zig"
           echo "$zig_dir" >> "$GITHUB_PATH"
+      - name: Save Zig toolchain
+        if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig
+          key: ${{ steps.restore-zig.outputs.cache-primary-key }}
       - name: Install the boundary's C libraries
         run: |
           if [ "$(dpkg-query -W -f='${Status}\n' libssl-dev libzstd-dev libbrotli-dev zlib1g-dev 2>/dev/null | grep -cx 'install ok installed')" -eq 4 ]; then
@@ -297,13 +436,22 @@ jobs:
           mkdir -p "$RAVINE_CHECK_CACHE_DIR"
           touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh engine-sims
-          if find engine/.zig-cache "$HOME/.cache/zig" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
+      - name: Check if build cache was updated
+        id: check-build-cache
+        if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && (steps.run-check.outcome == 'success' || steps.run-check.outcome == 'failure') }}
+        run: |
+          cache_dirs=()
+          for d in engine/.zig-cache "$HOME/.cache/zig"; do
+            [ -d "$d" ] && cache_dirs+=("$d")
+          done
+          if [ -f "$RUNNER_TEMP/pre-check" ] && [ "${#cache_dirs[@]}" -gt 0 ] \
+            && [ -n "$(find "${cache_dirs[@]}" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null || true)" ]; then
             echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
           else
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Save Zig build cache
-        if: ${{ steps.restore-zig-build.outputs.cache-hit != 'true' && steps.run-check.outputs.build_cache_present == 'true' }}
+        if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
@@ -324,7 +472,7 @@ jobs:
     needs: detect
     if: ${{ needs.detect.outputs.run_app_macos == 'true' }}
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -332,9 +480,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
-      - name: Cache Zig
-        id: cache-zig
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      - name: Restore Zig toolchain
+        id: restore-zig
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/ravine/tools/zig
           key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_MACOS_ARM64_SHA256 }}
@@ -342,14 +490,79 @@ jobs:
         run: |
           zig_dir="$HOME/.cache/ravine/tools/zig"
           if [ ! -x "$zig_dir/zig" ]; then
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz"
-            echo "$ZIG_MACOS_ARM64_SHA256  $RUNNER_TEMP/zig.tar.xz" | shasum -a 256 --check --strict -
-            rm -rf "$zig_dir"
-            mkdir -p "$zig_dir"
-            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$zig_dir" --strip-components=1
+            tarball="zig-aarch64-macos-$ZIG_VERSION.tar.xz"
+            archive="$RUNNER_TEMP/$tarball"
+            extract_dir="$RUNNER_TEMP/zig-extract"
+            urls=()
+            seen=" "
+            add_mirror() {
+              local base=${1%$'\r'}
+              while [ "${base%/}" != "$base" ]; do base=${base%/}; done
+              [[ "$base" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] || return 0
+              case "$seen" in
+                *" $base "*) return 0 ;;
+              esac
+              seen="$seen$base "
+              urls+=("$base/$tarball?source=ravine-ci")
+            }
+            live_mirrors=$(curl -fsSL --globoff --proto '=https' --connect-timeout 5 --max-time 10 https://ziglang.org/download/community-mirrors.txt 2>/dev/null || true)
+            if [ -n "$live_mirrors" ]; then
+              shuffled_mirrors=$(printf '%s\n' "$live_mirrors" | perl -MList::Util=shuffle -e 'print shuffle <>' 2>/dev/null || printf '%s\n' "$live_mirrors")
+              live_added=0
+              while IFS= read -r mirror; do
+                before_len=${#urls[@]}
+                add_mirror "$mirror"
+                if [ "${#urls[@]}" -gt "$before_len" ]; then
+                  live_added=$((live_added + 1))
+                  [ "$live_added" -ge 6 ] && break
+                fi
+              done <<< "$shuffled_mirrors"
+            fi
+            for mirror in \
+              https://zig.chainsafe.dev \
+              https://zig.mirror.mschae23.de/zig \
+              https://pkg.earth/zig \
+              https://pkg.hexops.org/zig; do
+              add_mirror "$mirror"
+            done
+            urls+=("https://ziglang.org/download/$ZIG_VERSION/$tarball")
+
+            downloaded=0
+            for url in "${urls[@]}"; do
+              rm -f "$archive"
+              echo "Downloading Zig $ZIG_VERSION from $url"
+              if curl --fail --silent --show-error --location --globoff --proto '=https' \
+                --connect-timeout 10 --max-time 60 --speed-time 15 --speed-limit 262144 \
+                -o "$archive" -- "$url"; then
+                if echo "$ZIG_MACOS_ARM64_SHA256  $archive" | shasum -a 256 --check --strict -; then
+                  downloaded=1
+                  break
+                fi
+                echo "SHA-256 mismatch from $url; deleting archive and trying next mirror" >&2
+              else
+                echo "Download failed from $url; trying next mirror" >&2
+              fi
+              rm -f "$archive"
+            done
+
+            if [ "$downloaded" -ne 1 ]; then
+              echo "error: failed to download and verify $tarball from all mirrors" >&2
+              exit 1
+            fi
+            rm -rf "$zig_dir" "$extract_dir"
+            mkdir -p "$extract_dir" "$(dirname "$zig_dir")"
+            tar -xJf "$archive" -C "$extract_dir" --strip-components=1
+            rm -f "$archive"
+            mv "$extract_dir" "$zig_dir"
           fi
           test -x "$zig_dir/zig"
           echo "$zig_dir" >> "$GITHUB_PATH"
+      - name: Save Zig toolchain
+        if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig
+          key: ${{ steps.restore-zig.outputs.cache-primary-key }}
       # On macOS the boundary links Homebrew's static OpenSSL, zstd and brotli from /opt/homebrew
       # and the SDK's zlib (`linkBoundary` in engine/build.zig).
       - name: Install the boundary's C libraries
@@ -401,13 +614,22 @@ jobs:
           mkdir -p "$RAVINE_CHECK_CACHE_DIR"
           touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh app
-          if find engine/.zig-cache "$HOME/.cache/zig" app/.build -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
+      - name: Check if build cache was updated
+        id: check-build-cache
+        if: ${{ always() && !cancelled() && steps.restore-app-build.outcome == 'success' && steps.restore-app-build.outputs.cache-hit != 'true' && (steps.run-check.outcome == 'success' || steps.run-check.outcome == 'failure') }}
+        run: |
+          cache_dirs=()
+          for d in engine/.zig-cache "$HOME/.cache/zig" app/.build; do
+            [ -d "$d" ] && cache_dirs+=("$d")
+          done
+          if [ -f "$RUNNER_TEMP/pre-check" ] && [ "${#cache_dirs[@]}" -gt 0 ] \
+            && [ -n "$(find "${cache_dirs[@]}" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null || true)" ]; then
             echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
           else
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Save Zig and Swift build cache
-        if: ${{ steps.restore-app-build.outputs.cache-hit != 'true' && steps.run-check.outputs.build_cache_present == 'true' }}
+        if: ${{ always() && !cancelled() && steps.restore-app-build.outcome == 'success' && steps.restore-app-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
