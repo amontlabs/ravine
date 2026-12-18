@@ -1819,7 +1819,7 @@ fn runUserSystemctlQuiet(args: []const [:0]const u8) void {
     var argv: [8]?[*:0]const u8 = @splat(null);
     if (args.len >= argv.len) return;
     for (args, 0..) |a, i| argv[i] = a.ptr;
-    const pid = c.fork();
+    const pid = remote.forkChild();
     if (pid < 0) return;
     if (pid == 0) {
         const null_fd = c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));

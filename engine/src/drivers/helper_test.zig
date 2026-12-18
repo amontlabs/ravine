@@ -111,6 +111,11 @@ var base_disk_ready = false;
 var base_disk_template: [40 * storage.image.block_size]u8 = undefined;
 
 fn writeTestFile(dir: [:0]const u8, name: []const u8, bytes: []const u8, mode: c.mode_t) !void {
+    if ((mode & 0o111) != 0) {
+        var buf: sys.PathBuf = undefined;
+        _ = try io.remote.writeTestExecutable(dir, name, bytes, mode, &buf);
+        return;
+    }
     var buf: sys.PathBuf = undefined;
     const p = try sys.pathZ(&buf, "{s}/{s}", .{ dir, name });
     const fd = c.open(p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, mode);

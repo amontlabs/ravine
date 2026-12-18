@@ -318,8 +318,8 @@ pub const GuestBox = struct {
         // Avoid host-wide `sync(2)` stalls in local test runs; `guest.zig` verifies real `flush`
         // ordering explicitly via `Bin` and its recording `sync` stub.
         const bin = try tmp.mkdir("bin");
-        const sync_stub = try tmp.writeFile("bin/sync", "#!/bin/sh\nexit 0\n");
-        try sys.chmod(sync_stub, 0o755);
+        var sync_buf: sys.PathBuf = undefined;
+        _ = try io.remote.writeTestExecutable(bin, "sync", "#!/bin/sh\nexit 0\n", 0o755, &sync_buf);
         return .{ .arena = .init(testing.allocator), .tmp = tmp, .home = home, .guest = .{ .local = .{ .home = home, .portable = opts.portable, .path_prefix = bin } } };
     }
 

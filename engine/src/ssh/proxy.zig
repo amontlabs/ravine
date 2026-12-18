@@ -1306,16 +1306,11 @@ test "an outer ssh above a parent that is no jump is checked too" {
 
 /// A program named `ssh` in `dir` that prints `settings` whatever it is given.
 fn fakeSsh(dir: [:0]const u8, settings: []const u8, mode: u32, out: *sys.PathBuf) ![:0]const u8 {
-    const path = try sys.pathZ(out, "{s}/ssh", .{dir});
-    {
-        const fd = try sys.open(path, .write_create);
-        defer sys.close(fd);
-        try sys.writeAll(fd, "#!/bin/sh\ncat <<'END'\n");
-        try sys.writeAll(fd, settings);
-        try sys.writeAll(fd, "END\n");
-    }
-    try sys.chmod(path, @intCast(mode));
-    return path;
+    return remote.writeTestExecutableFile(dir, "ssh", @intCast(mode), &.{
+        "#!/bin/sh\ncat <<'END'\n",
+        settings,
+        "END\n",
+    }, out);
 }
 
 const good_settings =
