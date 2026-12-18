@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -188,10 +189,38 @@ function verifyBuildZigSimulatorClosure({
     }
   }
 
-  for (const [relPath, src] of Object.entries(loopRuntimeFiles)) {
+  // Transitive local `.zig` closure walk across `engine/src/loop/` starting from the files
+  // referenced by `loop_sim.zig` (`runtime`, `recording`, `secret_vault`, `store_mod`) so adding
+  // `@import("panels_read.zig")` or `@import("server.zig")` cannot bypass the server-only check.
+  const loopRoots = [
+    'engine/src/loop/runtime.zig',
+    'engine/src/loop/recording.zig',
+    'engine/src/loop/secret_vault.zig',
+    'engine/src/loop/store.zig',
+  ];
+  const visitedLoopFiles = new Set();
+  const loopQueue = [...loopRoots];
+  while (loopQueue.length > 0) {
+    const relPath = loopQueue.shift();
+    if (!relPath || visitedLoopFiles.has(relPath)) continue;
+    visitedLoopFiles.add(relPath);
+    const src = loopRuntimeFiles[relPath];
+    if (typeof src !== 'string') {
+      errors.push(`loop closure missing source for ${relPath}`);
+      continue;
+    }
+    const baseDir = dirname(relPath);
     for (const m of src.matchAll(/@import\("([^"]+)"\)/g)) {
-      if (SERVER_ONLY_LOOP_IMPORTS.has(m[1])) {
-        errors.push(`${relPath} imports server-only module "${m[1]}"`);
+      const target = m[1];
+      if (SERVER_ONLY_LOOP_IMPORTS.has(target)) {
+        errors.push(`${relPath} transitively imports server-only module "${target}"`);
+      } else if (target.endsWith('.zig')) {
+        const resolved = join(baseDir, target).replace(/\\/g, '/');
+        if (resolved === 'engine/src/loop/server.zig') {
+          errors.push(`${relPath} imports loop/server.zig`);
+        } else {
+          loopQueue.push(resolved);
+        }
       }
     }
   }
@@ -477,14 +506,14 @@ test('path normalization handles leading ./, leading /, Windows separators, and 
 test('simulator closure matches real engine/build.zig for all 6 simulators and catches planted faults', () => {
   const buildZigSource = readFileSync(join(REPO_ROOT, 'engine/build.zig'), 'utf8');
   const loopSimSource = readFileSync(join(REPO_ROOT, 'engine/sim/loop_sim.zig'), 'utf8');
-  const loopRuntimeFiles = {
-    'engine/src/loop/runtime.zig': readFileSync(join(REPO_ROOT, 'engine/src/loop/runtime.zig'), 'utf8'),
-    'engine/src/loop/secret_vault.zig': readFileSync(join(REPO_ROOT, 'engine/src/loop/secret_vault.zig'), 'utf8'),
-    'engine/src/loop/recording.zig': readFileSync(join(REPO_ROOT, 'engine/src/loop/recording.zig'), 'utf8'),
-    'engine/src/loop/store.zig': readFileSync(join(REPO_ROOT, 'engine/src/loop/store.zig'), 'utf8'),
-    'engine/src/loop/datadir.zig': readFileSync(join(REPO_ROOT, 'engine/src/loop/datadir.zig'), 'utf8'),
-    'engine/src/loop/inputs.zig': readFileSync(join(REPO_ROOT, 'engine/src/loop/inputs.zig'), 'utf8'),
-  };
+  /** @type {Record<string, string>} */
+  const loopRuntimeFiles = {};
+  for (const entry of readdirSync(join(REPO_ROOT, 'engine/src/loop'))) {
+    if (entry.endsWith('.zig')) {
+      const rel = `engine/src/loop/${entry}`;
+      loopRuntimeFiles[rel] = readFileSync(join(REPO_ROOT, rel), 'utf8');
+    }
+  }
 
   const live = verifyBuildZigSimulatorClosure({
     buildZigSource,
@@ -565,6 +594,21 @@ test('simulator closure matches real engine/build.zig for all 6 simulators and c
   assert.ok(
     fault4.errors.some((e) => e.includes('unexpected loop symbol loop.Server')),
     `expected planted loop.Server error, got: ${fault4.errors.join('; ')}`,
+  );
+
+  // Planted fault 5: `loop/runtime.zig` transitively imports `panels_read.zig` (which imports `panels`/`extensions`).
+  const fault5 = verifyBuildZigSimulatorClosure({
+    buildZigSource,
+    loopSimSource,
+    loopRuntimeFiles: {
+      ...loopRuntimeFiles,
+      'engine/src/loop/runtime.zig': `${loopRuntimeFiles['engine/src/loop/runtime.zig']}\nconst pr = @import("panels_read.zig");\n`,
+    },
+  });
+  assert.equal(fault5.ok, false);
+  assert.ok(
+    fault5.errors.some((e) => e.includes('panels_read.zig') && e.includes('server-only module')),
+    `expected planted transitive panels_read.zig error, got: ${fault5.errors.join('; ')}`,
   );
 });
 

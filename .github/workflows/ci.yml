@@ -179,7 +179,7 @@ jobs:
       # engine/build.zig).
       - name: Install the boundary's C libraries
         run: |
-          if dpkg -s libssl-dev libzstd-dev libbrotli-dev zlib1g-dev >/dev/null 2>&1; then
+          if [ "$(dpkg-query -W -f='${Status}\n' libssl-dev libzstd-dev libbrotli-dev zlib1g-dev 2>/dev/null | grep -cx 'install ok installed')" -eq 4 ]; then
             echo "Boundary C libraries already installed."
           else
             sudo apt-get update
@@ -208,8 +208,9 @@ jobs:
         id: run-check
         run: |
           mkdir -p "$HOME/.cache/ravine/check-cache"
+          touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh engine-tests
-          if [ -d engine/.zig-cache ] || [ -d "$HOME/.cache/zig" ]; then
+          if find engine/.zig-cache "$HOME/.cache/zig" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
             echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
           else
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
@@ -264,7 +265,7 @@ jobs:
           echo "$zig_dir" >> "$GITHUB_PATH"
       - name: Install the boundary's C libraries
         run: |
-          if dpkg -s libssl-dev libzstd-dev libbrotli-dev zlib1g-dev >/dev/null 2>&1; then
+          if [ "$(dpkg-query -W -f='${Status}\n' libssl-dev libzstd-dev libbrotli-dev zlib1g-dev 2>/dev/null | grep -cx 'install ok installed')" -eq 4 ]; then
             echo "Boundary C libraries already installed."
           else
             sudo apt-get update
@@ -293,8 +294,9 @@ jobs:
         id: run-check
         run: |
           mkdir -p "$HOME/.cache/ravine/check-cache"
+          touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh engine-sims
-          if [ -d engine/.zig-cache ] || [ -d "$HOME/.cache/zig" ]; then
+          if find engine/.zig-cache "$HOME/.cache/zig" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
             echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
           else
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
@@ -395,8 +397,9 @@ jobs:
         id: run-check
         run: |
           mkdir -p "$HOME/.cache/ravine/check-cache"
+          touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh app
-          if [ -d engine/.zig-cache ] || [ -d "$HOME/.cache/zig" ] || [ -d app/.build ]; then
+          if find engine/.zig-cache "$HOME/.cache/zig" app/.build -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
             echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
           else
             echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
@@ -443,22 +446,30 @@ jobs:
           echo "engine-sims: $ENGINE_SIMS_RESULT (requested=$RUN_ENGINE_SIMS)"
           echo "app-macos: $APP_MACOS_RESULT (requested=$RUN_APP_MACOS)"
           test "$DETECT_RESULT" = "success"
+          test "$RUN_FAST" = "true"
           check_job() {
             local name=$1 requested=$2 result=$3
-            if [ "$requested" = "true" ]; then
-              if [ "$result" != "success" ]; then
-                echo "check failed: $name was requested but ended with '$result'" >&2
-                return 1
-              fi
-            else
-              case "$result" in
-                success | skipped) ;;
-                *)
-                  echo "check failed: $name ended with '$result'" >&2
+            case "$requested" in
+              true)
+                if [ "$result" != "success" ]; then
+                  echo "check failed: $name was requested but ended with '$result'" >&2
                   return 1
-                  ;;
-              esac
-            fi
+                fi
+                ;;
+              false)
+                case "$result" in
+                  success | skipped) ;;
+                  *)
+                    echo "check failed: $name ended with '$result'" >&2
+                    return 1
+                    ;;
+                esac
+                ;;
+              *)
+                echo "check failed: $name has invalid detect output '$requested'" >&2
+                return 1
+                ;;
+            esac
           }
           check_job fast "$RUN_FAST" "$FAST_RESULT"
           check_job engine-tests "$RUN_ENGINE_TESTS" "$ENGINE_TESTS_RESULT"
