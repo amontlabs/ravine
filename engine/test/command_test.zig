@@ -597,7 +597,7 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     var tmp = try support.TmpDir.make("cmd-all");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var manifest = try Manifest.load();
@@ -836,10 +836,11 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
         try mock.observe(.{ .link_requested = .{ .computer = @fromBackingInt(@intCast(main)), .helper_gen = 2, .url = try api.Url.init(url) } });
     }
     var links: []ObjectMap = &.{};
-    var tries: u32 = 0;
-    while (links.len < 3) : (tries += 1) {
-        if (tries > 400) return error.Timeout;
-        sys.sleepMs(5);
+    var backoff: support.Backoff = .{};
+    const wait_t0 = sys.tryAwakeNs() catch 0;
+    while (links.len < 3) {
+        if ((sys.tryAwakeNs() catch 0) -| wait_t0 >= 2 * std.time.ns_per_s) return error.Timeout;
+        backoff.wait();
         links = try live.lines("links", "list_pending", &.{});
     }
     try testing.expectEqualStrings("https://example.com/auth", str(links[0], "url"));
@@ -999,7 +1000,7 @@ test "computers import and setup --import wait for the copy, and print what your
     var tmp = try support.TmpDir.make("cmd-import");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var manifest = try Manifest.load();
@@ -1108,7 +1109,7 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
     var tmp = try support.TmpDir.make("cmd-ext");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var manifest = try Manifest.load();
@@ -1205,7 +1206,7 @@ test "network list-hosts and computers get show the services of your Mac a compu
     var tmp = try support.TmpDir.make("cmd-svc");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var manifest = try Manifest.load();
@@ -1348,7 +1349,7 @@ test "ssh-entries lists each computer ssh reaches with the user in it and its pi
             driver.ssh_info_fn = SshReach.info;
             driver.ssh_alias_fn = SshReach.alias;
         }
-        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = 3_600_000 });
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = driver, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
         var stopped = false;
         errdefer if (!stopped) r.stop(gpa) catch {};
         const d = tmp.path();
@@ -1546,7 +1547,7 @@ test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
     }
 
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     // The engine refuses by name: 1.
@@ -1600,7 +1601,7 @@ test "secrets add reads the value from standard input, prints it nowhere and lea
     var tmp = try support.TmpDir.make("cmd-secret");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const value = "ghp_CMDVALUE_0123456789abcdef";
@@ -1724,7 +1725,7 @@ test "a value typed at the prompt is not shown, and the terminal's echo comes ba
     var tmp = try support.TmpDir.make("cmd-tty");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -1784,7 +1785,7 @@ test "panels list and show print what the engine folds of a computer's model cal
     const d = tmp.path();
     // A computer, then the boundary's lines of its model calls, written while the engine is away.
     const history = blk: {
-        const r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
+        const r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver(), .ops = &support.no_flush_sys });
         var stopped = false;
         errdefer if (!stopped) r.stop(gpa) catch {};
         const ran = try runIn(d, &.{ "computers", "setup", "main", "limited" }, .{});
@@ -1873,7 +1874,7 @@ test "receipts export prints the bytes libravine_client hands the app" {
     var out_dir = try support.TmpDir.make("cmd-receipt-out");
     defer out_dir.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const d = tmp.path();
@@ -2390,11 +2391,12 @@ fn treeSize(dir: [:0]const u8) !u64 {
 
 /// Waits until the recorder has written every event the engine put out.
 fn waitRecorded(live: *const Live) !void {
-    var tries: u32 = 0;
-    while (tries < 400) : (tries += 1) {
+    const t0 = sys.tryAwakeNs() catch 0;
+    var backoff: support.Backoff = .{};
+    while ((sys.tryAwakeNs() catch 0) -| t0 < 2 * std.time.ns_per_s) {
         const status = try live.one("engine", "status", &.{});
         if (int(status, "recorder_acked_seq") == int(status, "event_seq")) return;
-        sys.sleepMs(5);
+        backoff.wait();
     }
     return error.Timeout;
 }
@@ -2403,7 +2405,7 @@ test "a read registers no session: the engine's events and its record stay as th
     var tmp = try support.TmpDir.make("cmd-reads");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var manifest = try Manifest.load();
@@ -2470,7 +2472,7 @@ test "as many reads as the engine holds sessions, and one more, evict no session
     var tmp = try support.TmpDir.make("cmd-sessions");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const d = tmp.path();
@@ -2518,7 +2520,7 @@ const WithReceipts = struct {
     fn start(self: *WithReceipts, name: []const u8) !void {
         self.tmp = try support.TmpDir.make(name);
         errdefer self.tmp.remove();
-        self.r = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000 });
+        self.r = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
         for ([_][]const []const u8{
             &.{ "computers", "setup", "main", "limited" },
             &.{ "checkpoints", "create", "1", "--label", "before" },
@@ -2706,7 +2708,7 @@ test "reports and gaps, read live, are marked, wrapped and escaped; a damaged re
         try scope.append(now + 2, "gap", .{ .outside_fact = .boundary }, Said{ .name = "note", .text = repeat("\u{e9}", 600) });
         try scope.commit();
     }
-    e.r = try support.Running.start(gpa, .{ .data = d, .driver = e.mock.driver(), .clock_interval_ms = 3_600_000 });
+    e.r = try support.Running.start(gpa, .{ .data = d, .driver = e.mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     {
         const ran = try runIn(d, &.{ "checkpoints", "create", "1" }, .{});
         defer ran.deinit();
@@ -3000,7 +3002,7 @@ const Pty = struct {
         stop: std.atomic.Value(bool) = .init(false),
         thread: ?std.Thread = null,
         bytes: [16 * 1024]u8 = undefined,
-        len: usize = 0,
+        len: std.atomic.Value(usize) = .init(0),
 
         fn read(self: *Output, master: sys.Fd) void {
             var buf: [1024]u8 = undefined;
@@ -3011,9 +3013,10 @@ const Pty = struct {
                 if (n == 0) return;
                 if (n < 0) continue;
                 const got = buf[0..@intCast(n)];
-                const room = @min(got.len, self.bytes.len - self.len);
-                @memcpy(self.bytes[self.len..][0..room], got[0..room]);
-                self.len += room;
+                const cur = self.len.load(.monotonic);
+                const room = @min(got.len, self.bytes.len - cur);
+                @memcpy(self.bytes[cur..][0..room], got[0..room]);
+                self.len.store(cur + room, .release);
             }
         }
     };
@@ -3042,7 +3045,19 @@ const Pty = struct {
             t.join();
             self.output.thread = null;
         }
-        return self.output.bytes[0..self.output.len];
+        return self.output.bytes[0..self.output.len.load(.acquire)];
+    }
+
+    /// Waits until `needle` has been written by the child to the terminal.
+    fn waitShown(self: *const Pty, needle: []const u8) !void {
+        const t0 = sys.tryAwakeNs() catch 0;
+        var backoff: support.Backoff = .{};
+        while (true) {
+            const cur = self.output.len.load(.acquire);
+            if (std.mem.indexOf(u8, self.output.bytes[0..cur], needle) != null) return;
+            if ((sys.tryAwakeNs() catch 0) -| t0 > 10 * std.time.ns_per_s) return error.Timeout;
+            backoff.wait();
+        }
     }
 
     fn close(self: *const Pty) void {
@@ -3054,10 +3069,11 @@ const Pty = struct {
 
     /// Waits until the terminal's echo is off, as a prompt turns it.
     fn waitEchoOff(self: *const Pty) !void {
-        var waited: u32 = 0;
-        while (!echoIsOff(self.terminal)) : (waited += 5) {
-            if (waited > 10_000) return error.Timeout;
-            sys.sleepMs(5);
+        const t0 = sys.tryAwakeNs() catch 0;
+        var backoff: support.Backoff = .{};
+        while (!echoIsOff(self.terminal)) {
+            if ((sys.tryAwakeNs() catch 0) -| t0 > 10 * std.time.ns_per_s) return error.Timeout;
+            backoff.wait();
         }
     }
 
@@ -3164,8 +3180,9 @@ test "the prompt turns the echo off before it asks, takes 4096 bytes, edits, and
         const reader = try std.Thread.spawn(.{}, Typed.read, .{&t});
         const typist = try std.Thread.spawn(.{}, Typed.typeIn, .{ &pty, case.typed });
         // A read that never ends is a failure, never a hang: the terminal is hung up under it.
-        var waited: u32 = 0;
-        while (!t.done.load(.acquire) and waited < 10_000) : (waited += 10) sys.sleepMs(10);
+        const t0 = sys.tryAwakeNs() catch 0;
+        var backoff: support.Backoff = .{};
+        while (!t.done.load(.acquire) and (sys.tryAwakeNs() catch 0) -| t0 < 10 * std.time.ns_per_s) backoff.wait();
         const hung = !t.done.load(.acquire);
         if (hung) _ = std.c.shutdown(pty.master, 2);
         reader.join();
@@ -3227,8 +3244,9 @@ fn readWhileTyped(pty: *const Pty, buf: *command.secret_input.Buffer, chunks: []
     defer _ = std.c.fcntl(pty.master, std.c.F.SETFL, flags);
     const reader = try std.Thread.spawn(.{}, Typed.read, .{&t});
     const typist = try std.Thread.spawn(.{}, Typed.typeIn, .{ pty, chunks, gap_ms, &stuck });
-    var waited: u32 = 0;
-    while (!t.done.load(.acquire) and waited < 10_000) : (waited += 10) sys.sleepMs(10);
+    const wait_t0 = sys.tryAwakeNs() catch 0;
+    var backoff: support.Backoff = .{};
+    while (!t.done.load(.acquire) and (sys.tryAwakeNs() catch 0) -| wait_t0 < 10 * std.time.ns_per_s) backoff.wait();
     const hung = !t.done.load(.acquire);
     if (hung) _ = std.c.shutdown(pty.master, 2);
     reader.join();
@@ -3327,8 +3345,19 @@ test "a signal at the prompt puts the echo back and leaves nothing typed for the
         });
         defer child.kill(testing.io);
         try pty.waitEchoOff();
+        try pty.waitShown("\x1b[?2004h");
         try sys.writeAll(pty.master, "ghp_PARTI");
-        sys.sleepMs(100);
+        {
+            const drain_t0 = sys.tryAwakeNs() catch 0;
+            var drain_backoff: support.Backoff = .{};
+            while (true) {
+                var pending: c_int = 0;
+                if (ioctl(pty.terminal, fionread, &pending) == 0 and pending == 0) break;
+                if ((sys.tryAwakeNs() catch 0) -| drain_t0 > 5 * std.time.ns_per_s) break;
+                drain_backoff.wait();
+            }
+            sys.sleepMs(10);
+        }
         try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, sig));
         const term = try child.wait(testing.io);
         try testing.expectEqual(std.process.Child.Term{ .exited = 128 + @as(u8, @intCast(@backingInt(sig))) }, term);
@@ -3507,12 +3536,40 @@ test "CLI-AUDIT-1: a signal stops engine follow while nothing reads what it prin
         .stderr = .pipe,
     });
     defer child.kill(testing.io);
-    var waited: u32 = 0;
-    while (fake.followsSeen() == 0) : (waited += 10) {
-        if (waited > 10_000) return error.Timeout;
-        sys.sleepMs(10);
+    var backoff: support.Backoff = .{};
+    const wait_t0 = sys.tryAwakeNs() catch 0;
+    while (fake.followsSeen() == 0) {
+        if ((sys.tryAwakeNs() catch 0) -| wait_t0 > 10 * std.time.ns_per_s) return error.Timeout;
+        backoff.wait();
     }
-    sys.sleepMs(500);
+    // Wait until stdout's pipe buffer actually fills and stops growing (proving `ravine` is
+    // blocked inside `write()` rather than still emitting after the 100-byte `.start` line).
+    if (!try io.socket.pollReadable(child.stdout.?.handle, 5000)) return error.Timeout;
+    {
+        const fill_t0 = sys.tryAwakeNs() catch 0;
+        var prev_avail: c_int = -1;
+        var stable_since: u64 = 0;
+        while (true) {
+            var avail: c_int = 0;
+            if (ioctl(child.stdout.?.handle, fionread, &avail) != 0) {
+                sys.sleepMs(250);
+                break;
+            }
+            const now = sys.tryAwakeNs() catch 0;
+            if (avail >= 16 * 1024 and avail == prev_avail) {
+                if (stable_since == 0) {
+                    stable_since = now;
+                } else if (now -| stable_since >= 25 * std.time.ns_per_ms) {
+                    break;
+                }
+            } else {
+                prev_avail = avail;
+                stable_since = 0;
+            }
+            if (now -| fill_t0 > 5 * std.time.ns_per_s) return error.Timeout;
+            sys.sleepMs(5);
+        }
+    }
     // Nothing was read: the pipe is full.
     try testing.expect(try io.socket.pollReadable(child.stdout.?.handle, 0));
     try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, .TERM));
@@ -3570,15 +3627,26 @@ test "CLI-AUDIT-3: a terminal that hangs up while a value is typed gives no valu
     var t: Typed = .{ .terminal = terminal };
     defer std.crypto.secureZero(u8, &t.buf);
     const reader = try std.Thread.spawn(.{}, Typed.read, .{&t});
-    var waited: u32 = 0;
-    while (!echoIsOff(terminal)) : (waited += 5) {
-        if (waited > 10_000) break;
-        sys.sleepMs(5);
+    var backoff: support.Backoff = .{};
+    const wait_t0 = sys.tryAwakeNs() catch 0;
+    while (!echoIsOff(terminal)) {
+        if ((sys.tryAwakeNs() catch 0) -| wait_t0 > 10 * std.time.ns_per_s) break;
+        backoff.wait();
     }
     // Half of a value, and no Enter: then the terminal goes away, as a window closed or a
     // connection lost.
     try sys.writeAll(master, "ghp_half");
-    sys.sleepMs(100);
+    {
+        const read_t0 = sys.tryAwakeNs() catch 0;
+        var read_backoff: support.Backoff = .{};
+        while (true) {
+            var pending: c_int = 0;
+            if (ioctl(terminal, fionread, &pending) == 0 and pending == 0) break;
+            if ((sys.tryAwakeNs() catch 0) -| read_t0 > 5 * std.time.ns_per_s) break;
+            read_backoff.wait();
+        }
+        sys.sleepMs(10);
+    }
     sys.close(master);
     master_open = false;
     reader.join();
@@ -3618,7 +3686,7 @@ test "W2B-1: a signal that stops engine follow while it prints leaves no line cu
             try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, .TERM));
             signalled = true;
         }
-        sys.sleepMs(1);
+        support.sleepUs(1000);
     }
     try testing.expect(signalled);
     const term = try child.wait(testing.io);
@@ -3635,7 +3703,7 @@ test "B15: ravine record opinions reads matcher opinions in text and JSONL witho
     var tmp = try support.TmpDir.make("cmd-opinions");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     defer r.stop(gpa) catch {};
     var manifest = try Manifest.load();
     defer manifest.deinit();
@@ -3684,7 +3752,7 @@ test "ravine engine stop refuses while a computer runs, stops when idle, and sup
     var tmp = try support.TmpDir.make("cmd-engine-stop");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -3719,7 +3787,7 @@ test "ravine engine stop refuses while a computer runs, stops when idle, and sup
     // Idle engine stops cleanly without --force and prints plain text.
     var tmp2 = try support.TmpDir.make("cmd-engine-stop-idle");
     defer tmp2.remove();
-    const r2 = try support.Running.start(gpa, .{ .data = tmp2.path(), .driver = mock.driver() });
+    const r2 = try support.Running.start(gpa, .{ .data = tmp2.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped2 = false;
     errdefer if (!stopped2) r2.stop(gpa) catch {};
     {
@@ -3814,7 +3882,7 @@ test "engine-relay-connects-over-ssh: a client carries real calls to a host's en
     var tmp = try support.TmpDir.make("relay");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var fake: FakeSsh = .{ .dir = undefined };
@@ -3942,9 +4010,9 @@ const Fleet = struct {
         errdefer self.local.remove();
         self.remote = try support.TmpDir.make("fleet-b");
         errdefer self.remote.remove();
-        self.local_engine = try support.Running.start(gpa, .{ .data = self.local.path(), .driver = self.local_mock.driver(), .clock_interval_ms = 3_600_000 });
+        self.local_engine = try support.Running.start(gpa, .{ .data = self.local.path(), .driver = self.local_mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
         errdefer self.local_engine.stop(gpa) catch {};
-        self.remote_engine = try support.Running.start(gpa, .{ .data = self.remote.path(), .driver = self.remote_mock.driver(), .clock_interval_ms = 3_600_000 });
+        self.remote_engine = try support.Running.start(gpa, .{ .data = self.remote.path(), .driver = self.remote_mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
         errdefer self.remote_engine.stop(gpa) catch {};
         try self.fake.make();
         errdefer self.fake.remove();
@@ -4222,7 +4290,7 @@ test "a list of hosts that does not read fails a command that needs it before an
     // The list is this machine's own file, beside the engine's: the engine starts with it there.
     try sys.writeFileAtomic(tmp.path(), io.hosts.file_name, "not a list of hosts");
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     {
@@ -4711,7 +4779,7 @@ const StampingEngine = struct {
             .workers = 2,
         });
         errdefer self.driver.deinit();
-        self.running = try support.Running.start(gpa, .{ .data = data.path(), .driver = self.driver.driver(), .clock_interval_ms = 3_600_000 });
+        self.running = try support.Running.start(gpa, .{ .data = data.path(), .driver = self.driver.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     }
 
     fn stop(self: *StampingEngine) !void {
@@ -4887,7 +4955,7 @@ test "an engine that sets a computer up without the recipe's disk leaves none: t
     defer data.tmp.remove();
     _ = try data.keep("tools", recipe_source);
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = data.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = data.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

@@ -43,7 +43,7 @@ const socket = io.socket;
 const testing = std.testing;
 const Atomic = std.atomic.Value;
 /// The test's own memory: never failed, and checked for leaks when the test ends.
-const tgpa = testing.allocator;
+var tgpa: std.mem.Allocator = testing.allocator;
 
 // ---------------------------------------------------------------------------------------------
 // Memory that runs out, and descriptors
@@ -428,12 +428,15 @@ const Rig = struct {
     }
 
     fn deinit(rig: *Rig) void {
-        for (rig.findings.items) |f| tgpa.free(f.detail);
+        for (rig.findings.items) |f| {
+            tgpa.free(f.step);
+            tgpa.free(f.detail);
+        }
         rig.findings.deinit(tgpa);
         rig.tallies.deinit(tgpa);
         rig.ends.deinit(tgpa);
         rig.sim.deinit();
-        rig.tmp.remove();
+        rig.tmp.removeWith(tgpa);
     }
 
     fn options(rig: *Rig) loop.Options {
@@ -489,13 +492,15 @@ const Rig = struct {
     /// Waits until the engine holds no connection: the process holds the descriptors it held
     /// right after the engine started.
     fn waitNoConnection(rig: *Rig) !void {
-        var waited: u32 = 0;
-        while (processFds() != rig.fds_engine) : (waited += 2) {
-            if (waited >= wait_ms) {
+        const t0 = sys.tryAwakeNs() catch 0;
+        const limit_ns = @as(u64, wait_ms) * std.time.ns_per_ms;
+        var backoff: support.Backoff = .{};
+        while (processFds() != rig.fds_engine) {
+            if ((sys.tryAwakeNs() catch 0) -| t0 >= limit_ns) {
                 rig.find("descriptors", "{d} descriptors are open, {d} with the engine and no connection", .{ processFds(), rig.fds_engine });
                 return error.DescriptorLeaked;
             }
-            sys.sleepMs(2);
+            backoff.wait();
         }
     }
 
@@ -510,13 +515,15 @@ const Rig = struct {
     fn measure(rig: *Rig) !usize {
         var p, _ = try rig.helloed();
         defer p.close();
-        var waited: u32 = 0;
-        while (processFds() != rig.fds_engine + 2) : (waited += 2) {
-            if (waited >= wait_ms) {
+        const t0 = sys.tryAwakeNs() catch 0;
+        const limit_ns = @as(u64, wait_ms) * std.time.ns_per_ms;
+        var backoff: support.Backoff = .{};
+        while (processFds() != rig.fds_engine + 2) {
+            if ((sys.tryAwakeNs() catch 0) -| t0 >= limit_ns) {
                 rig.find("descriptors", "{d} descriptors are open, {d} with the engine and one connection", .{ processFds(), rig.fds_engine + 2 });
                 return error.DescriptorLeaked;
             }
-            sys.sleepMs(2);
+            backoff.wait();
         }
         for (0..3) |_| {
             var a = try rig.read(&p, .{ .engine = .status });
@@ -533,8 +540,15 @@ const Rig = struct {
                 return;
             }
         }
-        const detail = std.fmt.allocPrint(tgpa, fmt, args) catch return;
-        rig.findings.append(tgpa, .{ .step = rig.step, .what = what, .mode = rig.step_mode, .at = rig.step_at, .detail = detail, .times = 1 }) catch tgpa.free(detail);
+        const step_copy = tgpa.dupe(u8, rig.step) catch return;
+        const detail = std.fmt.allocPrint(tgpa, fmt, args) catch {
+            tgpa.free(step_copy);
+            return;
+        };
+        rig.findings.append(tgpa, .{ .step = step_copy, .what = what, .mode = rig.step_mode, .at = rig.step_at, .detail = detail, .times = 1 }) catch {
+            tgpa.free(detail);
+            tgpa.free(step_copy);
+        };
     }
 
     /// A new connection that said hello, and the welcome's last event.
@@ -606,8 +620,9 @@ const Rig = struct {
     fn drain(rig: *Rig) !void {
         const cl = try client_mod.ReadClient.open(tgpa, rig.tmp.path(), .{});
         defer cl.close();
-        var tries: u32 = 0;
-        while (true) : (tries += 1) {
+        const t0 = sys.tryAwakeNs() catch 0;
+        var backoff: support.Backoff = .{};
+        while (true) {
             _ = rig.mock.release(.ok);
             const view = switch (try cl.snapshot()) {
                 .ok => |v| v,
@@ -616,8 +631,8 @@ const Rig = struct {
             const ops = view.operations.len;
             tgpa.destroy(view);
             if (ops == 0) return;
-            if (tries > 2000) return error.Timeout;
-            sys.sleepMs(1);
+            if ((sys.tryAwakeNs() catch 0) -| t0 >= 5 * std.time.ns_per_s) return error.Timeout;
+            backoff.wait();
         }
     }
 
@@ -777,7 +792,20 @@ fn warm(rig: *Rig, step: Step) !void {
     const call: api.ReadCall = switch (step) {
         .read => |call| call,
         .half_closed => half_closed_read,
-        .hello, .full_house, .register, .call, .driver_result, .follow_all, .fan_out, .gone_before_answer, .not_reading => return,
+        .follow_all => {
+            // Ensure a non-zero `ends` anchor has at least `follow_all_events` events after it,
+            // regardless of which earlier steps were assigned to this worker.
+            var last = try rig.lastEvent();
+            if (rig.ends.items.len == 0) try rig.ends.append(tgpa, last);
+            const anchor = rig.ends.items[0];
+            while (anchor + follow_all_events > last) {
+                _ = try rig.callOk(.{ .network = .{ .set_mode = .{ .computer = Rig.spare, .mode = rig.nextMode() } } });
+                try rig.drain();
+                last = try rig.lastEvent();
+            }
+            return;
+        },
+        .hello, .full_house, .register, .call, .driver_result, .fan_out, .gone_before_answer, .not_reading => return,
     };
     var a = try reference(rig, call);
     a.deinit();
@@ -897,14 +925,15 @@ fn runStep(rig: *Rig, step: Step, at: usize, mode: Mode, out: *Outcome) !void {
             var first = try rig.read(&p, .{ .engine = .status });
             first.deinit();
             _ = try rig.callOk(.{ .network = .{ .set_mode = .{ .computer = Rig.spare, .mode = rig.nextMode() } } });
-            var held: u32 = 0;
-            while (true) : (held += 1) {
+            const t0 = sys.tryAwakeNs() catch 0;
+            var backoff: support.Backoff = .{};
+            while (true) {
                 rig.mock.mutex.lock();
                 const n = rig.mock.held_len;
                 rig.mock.mutex.unlock();
                 if (n > 0) break;
-                if (held > 1000) return error.Timeout;
-                sys.sleepMs(1);
+                if ((sys.tryAwakeNs() catch 0) -| t0 >= 2 * std.time.ns_per_s) return error.Timeout;
+                backoff.wait();
             }
             arm(rig, at, mode);
             _ = rig.mock.release(.ok);
@@ -1142,13 +1171,14 @@ fn sweep(rig: *Rig, step: Step, mode: Mode) !void {
     var name_buf: [64]u8 = undefined;
     const name = try tgpa.dupe(u8, stepName(&name_buf, step));
     errdefer tgpa.free(name);
+    defer rig.step = "";
     var tally: Tally = .{ .step = name, .mode = mode };
+    try warm(rig, step);
     var at: usize = 0;
     while (at < 5000) : (at += 1) {
         rig.step = name;
         rig.step_mode = mode;
         rig.step_at = at;
-        try warm(rig, step);
         try rig.waitNoConnection();
         const live_before = try rig.measure();
         const entries_before = rig.vaultEntries();
@@ -1166,6 +1196,7 @@ fn sweep(rig: *Rig, step: Step, mode: Mode) !void {
             } else |err| if (err != error.OutOfMemory) rig.find("stopped", "the loop returned {t}", .{err});
             try rig.expectNothingLeft();
             try rig.start();
+            try warm(rig, step);
         } else {
             const closed_for_memory = rig.stats().load(.closed_out_of_memory) - stats_before.get(.closed_out_of_memory);
             tally.closed += out.unanswered;
@@ -1257,29 +1288,6 @@ fn undoSecret(rig: *Rig) !void {
 
 /// Starts the engine once for every allocation it makes, that allocation failing: each start
 /// that fails for it says so and leaves nothing.
-fn sweepStart(rig: *Rig, name: []const u8) !void {
-    var at: usize = 0;
-    while (at < 5000) : (at += 1) {
-        rig.step = name;
-        rig.step_mode = .drought;
-        rig.step_at = at;
-        rig.pressure.arm(at, true);
-        const started = support.Running.start(rig.pressure.allocator(), rig.options());
-        rig.pressure.relieve();
-        if (started) |r| {
-            rig.running = r;
-            rig.fds_engine = processFds();
-            if (rig.pressure.struck()) rig.find("swallowed", "the engine started with allocation {d} failed", .{at});
-            try rig.tallies.append(tgpa, .{ .step = name, .mode = .drought, .allocations = at });
-            return;
-        } else |err| {
-            if (err != error.OutOfMemory) rig.find("start", "a start failed {t}", .{err});
-            try rig.expectNothingLeft();
-        }
-    }
-    return error.TestUnexpectedResult;
-}
-
 /// Two computers with checkpoints, `side` forked from `main`, and `spare`, made with memory.
 fn twoComputers(rig: *Rig) !void {
     rig.driverHolds(false);
@@ -1330,41 +1338,340 @@ const read_calls = [_]api.ReadCall{
     .{ .panels = .{ .show = .{ .computer = Rig.main, .extension = api.ExtensionId.init("anthropic") catch unreachable, .panel = api.PanelId.init("anthropic-traffic") catch unreachable } } },
 };
 
+const TaskRef = struct {
+    step_idx: usize,
+    mode: Mode,
+    weight: usize,
+};
+
+fn stepWeight(step: Step) usize {
+    return switch (step) {
+        .fan_out => 65,
+        .call => |c| if (c == .secret) 60 else 2,
+        .half_closed => 22,
+        .read => |r| switch (r) {
+            .checkpoints => 22,
+            .record => 8,
+            .panels => 8,
+            .engine => 4,
+            .secrets => 2,
+            else => 1,
+        },
+        else => 4,
+    };
+}
+
+fn sweepStartStrided(rig: *Rig, name: []const u8, start_at: usize, stride: usize, keep_running: bool, fresh_sim: bool) !usize {
+    var at: usize = start_at;
+    while (at < 5000) : (at += stride) {
+        if (fresh_sim) {
+            rig.sim.deinit();
+            rig.sim = .init(tgpa, .{});
+            rig.ops = rig.sim.ops();
+            rig.sim.mkdirDurable(rig.tmp.path());
+        }
+        rig.step = name;
+        rig.step_mode = .drought;
+        rig.step_at = at;
+        rig.pressure.arm(at, true);
+        const started = support.Running.start(rig.pressure.allocator(), rig.options());
+        rig.pressure.relieve();
+        if (started) |r| {
+            rig.running = r;
+            rig.fds_engine = processFds();
+            if (rig.pressure.struck()) rig.find("swallowed", "the engine started with allocation {d} failed", .{at});
+            if (!keep_running) try rig.stop();
+            return at;
+        } else |err| {
+            if (err != error.OutOfMemory) rig.find("start", "a start failed {t}", .{err});
+            try rig.expectNothingLeft();
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn waitChild(pid: std.c.pid_t) bool {
+    while (true) {
+        var st: c_int = -1;
+        const rc = std.c.waitpid(pid, &st, 0);
+        if (rc < 0) {
+            if (std.c.errno(rc) == .INTR) continue;
+            return false;
+        }
+        if (rc != pid) return false;
+        return std.c.W.IFEXITED(@bitCast(st)) and std.c.W.EXITSTATUS(@bitCast(st)) == 0;
+    }
+}
+
+fn writeFdAll(fd: sys.Fd, bytes: []const u8) !void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const rc = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (rc > 0) {
+            off += @intCast(rc);
+            continue;
+        }
+        if (rc < 0 and std.c.errno(rc) == .INTR) continue;
+        return error.WriteFailed;
+    }
+}
+
+fn readFdExact(fd: sys.Fd, buf: []u8) !bool {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rc = std.c.read(fd, buf[off..].ptr, buf.len - off);
+        if (rc > 0) {
+            off += @intCast(rc);
+            continue;
+        }
+        if (rc == 0) return if (off == 0) false else error.ReadFailed;
+        if (std.c.errno(rc) == .INTR) continue;
+        return error.ReadFailed;
+    }
+    return true;
+}
+
+fn writePipeReport(fd: sys.Fd, rig: *const Rig, no_data_ok: usize, data_ok: usize) !void {
+    const counts = [_]usize{ no_data_ok, data_ok, rig.tallies.items.len, rig.findings.items.len };
+    try writeFdAll(fd, std.mem.sliceAsBytes(&counts));
+    for (rig.tallies.items) |t| {
+        const hdr = [_]usize{ t.step.len, @backingInt(t.mode), t.allocations, t.stops, t.closed };
+        try writeFdAll(fd, std.mem.sliceAsBytes(&hdr));
+        try writeFdAll(fd, t.step);
+    }
+    for (rig.findings.items) |f| {
+        const hdr = [_]usize{ f.step.len, f.what.len, @backingInt(f.mode), f.at, f.detail.len, f.times };
+        try writeFdAll(fd, std.mem.sliceAsBytes(&hdr));
+        try writeFdAll(fd, f.step);
+        try writeFdAll(fd, f.what);
+        try writeFdAll(fd, f.detail);
+    }
+}
+
+fn runWorker(write_fd: sys.Fd, worker_idx: usize, workers: usize, steps: []const Step, assigned: []const TaskRef) noreturn {
+    var sig_ign: std.c.Sigaction = .{
+        .handler = .{ .handler = std.c.SIG.IGN },
+        .mask = std.mem.zeroes(std.c.sigset_t),
+        .flags = 0,
+    };
+    _ = std.c.sigaction(std.c.SIG.PIPE, &sig_ign, null);
+
+    var child_sa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{
+        .canary = 0x5a7e_0017,
+        .check_write_after_free = true,
+    });
+    tgpa = child_sa.allocator();
+
+    var has_err = false;
+    var no_data_ok: usize = 5000;
+    var data_ok: usize = 5000;
+
+    if (tgpa.create(Rig)) |rig| {
+        defer tgpa.destroy(rig);
+        if (rig.init()) {
+            defer {
+                if (rig.running != null) rig.stop() catch {};
+                for (rig.tallies.items) |t| {
+                    if (!std.mem.startsWith(u8, t.step, "start")) tgpa.free(t.step);
+                }
+                rig.deinit();
+            }
+            no_data_ok = sweepStartStrided(rig, "start on no data", worker_idx, workers, false, true) catch |err| blk: {
+                std.debug.print("worker {d} start-no-data failed: {t}\n", .{ worker_idx, err });
+                has_err = true;
+                break :blk 5000;
+            };
+            if (!has_err) {
+                rig.sim.deinit();
+                rig.sim = .init(tgpa, .{});
+                rig.ops = rig.sim.ops();
+                rig.sim.mkdirDurable(rig.tmp.path());
+                rig.start() catch |err| {
+                    std.debug.print("worker {d} rig.start failed: {t}\n", .{ worker_idx, err });
+                    has_err = true;
+                };
+            }
+            if (!has_err) {
+                twoComputers(rig) catch |err| {
+                    std.debug.print("worker {d} twoComputers failed: {t}\n", .{ worker_idx, err });
+                    has_err = true;
+                };
+            }
+            if (!has_err and rig.running != null) {
+                rig.stop() catch |err| {
+                    std.debug.print("worker {d} rig.stop failed: {t}\n", .{ worker_idx, err });
+                    has_err = true;
+                };
+            }
+            if (!has_err) {
+                data_ok = sweepStartStrided(rig, "start on data", worker_idx, workers, assigned.len > 0, false) catch |err| blk: {
+                    std.debug.print("worker {d} start-data failed: {t}\n", .{ worker_idx, err });
+                    has_err = true;
+                    break :blk 5000;
+                };
+            }
+            if (!has_err) {
+                for (assigned) |task| {
+                    sweep(rig, steps[task.step_idx], task.mode) catch |err| {
+                        std.debug.print("worker {d} sweep failed: {t}\n", .{ worker_idx, err });
+                        has_err = true;
+                        break;
+                    };
+                }
+            }
+            if (rig.running != null) {
+                rig.stop() catch |err| {
+                    std.debug.print("worker {d} final stop failed: {t}\n", .{ worker_idx, err });
+                    has_err = true;
+                };
+            }
+            writePipeReport(write_fd, rig, no_data_ok, data_ok) catch {
+                has_err = true;
+            };
+            if (rig.findings.items.len > 0) has_err = true;
+        } else |err| {
+            std.debug.print("worker {d} rig.init failed: {t}\n", .{ worker_idx, err });
+            has_err = true;
+        }
+    } else |err| {
+        std.debug.print("worker {d} oom creating rig: {t}\n", .{ worker_idx, err });
+        has_err = true;
+    }
+
+    sys.close(write_fd);
+    if (child_sa.deinit() != 0) {
+        std.debug.print("worker {d} leaked memory\n", .{worker_idx});
+        has_err = true;
+    }
+    std.c._exit(if (has_err) 1 else 0);
+}
+
 test "the server on its socket, every allocation of every step failed, alone and with every one after it" {
-    const rig = try tgpa.create(Rig);
-    defer tgpa.destroy(rig);
-    try rig.init();
-    defer rig.deinit();
-    defer for (rig.tallies.items) |t| {
-        // A start's name is static; every step's was made.
-        if (!std.mem.startsWith(u8, t.step, "start")) tgpa.free(t.step);
-    };
-
-    defer for (rig.findings.items) |f| {
-        std.debug.print("{s} ({t}, allocation {d}, {d} time(s)): {s}: {s}\n", .{ f.step, f.mode, f.at, f.times, f.what, f.detail });
-    };
-    try sweepStart(rig, "start on no data");
-    errdefer if (rig.running != null) rig.stop() catch {};
-    try twoComputers(rig);
-    try rig.stop();
-    try sweepStart(rig, "start on data");
-
     var steps: std.ArrayList(Step) = .empty;
     defer steps.deinit(tgpa);
     try steps.appendSlice(tgpa, &.{ .hello, .full_house, .register, .{ .call = .setup }, .{ .call = .secret }, .{ .call = .mode }, .driver_result });
     for (read_calls) |r| try steps.append(tgpa, .{ .read = r });
     try steps.appendSlice(tgpa, &.{ .follow_all, .fan_out, .gone_before_answer, .half_closed, .not_reading });
+
     // `RAVINE_OOM_STEPS=text` runs only the steps whose name holds the text.
     const only = sys.getenv("RAVINE_OOM_STEPS");
-    for (steps.items) |step| {
+    var tasks: std.ArrayList(TaskRef) = .empty;
+    defer tasks.deinit(tgpa);
+    for (steps.items, 0..) |step, step_idx| {
         var name_buf: [64]u8 = undefined;
         if (only) |text| if (std.mem.indexOf(u8, stepName(&name_buf, step), text) == null) continue;
-        for ([_]Mode{ .spike, .drought }) |mode| try sweep(rig, step, mode);
+        const w = stepWeight(step);
+        for ([_]Mode{ .spike, .drought }) |mode| {
+            try tasks.append(tgpa, .{ .step_idx = step_idx, .mode = mode, .weight = w });
+        }
     }
-    try rig.stop();
+    std.mem.sort(TaskRef, tasks.items, {}, struct {
+        fn lessThan(_: void, a: TaskRef, b: TaskRef) bool {
+            return a.weight > b.weight;
+        }
+    }.lessThan);
 
-    if (sys.getenv("RAVINE_OOM_TALLY") != null) {
-        for (rig.tallies.items) |t| std.debug.print("{s:<34} {t:<8} {d:>4} allocations, {d} stops, {d} connections closed\n", .{ t.step, t.mode, t.allocations, t.stops, t.closed });
+    const max_workers = 8;
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const workers: usize = if (sys.getenv("RAVINE_OOM_SERIAL") != null) 1 else @min(@max(cpus, 1), max_workers);
+    var worker_tasks: [max_workers]std.ArrayList(TaskRef) = @splat(.empty);
+    defer for (&worker_tasks) |*wt| wt.deinit(tgpa);
+    var loads: [max_workers]usize = @splat(0);
+    for (tasks.items) |task| {
+        var best: usize = 0;
+        for (1..workers) |i| {
+            if (loads[i] < loads[best]) best = i;
+        }
+        try worker_tasks[best].append(tgpa, task);
+        loads[best] += task.weight;
     }
-    if (rig.findings.items.len > 0) return error.TestUnexpectedResult;
+
+    var tallies: std.ArrayList(Tally) = .empty;
+    defer {
+        for (tallies.items) |t| tgpa.free(t.step);
+        tallies.deinit(tgpa);
+    }
+    var findings: std.ArrayList(Finding) = .empty;
+    defer {
+        for (findings.items) |f| {
+            tgpa.free(f.step);
+            tgpa.free(f.what);
+            tgpa.free(f.detail);
+        }
+        findings.deinit(tgpa);
+    }
+
+    var pipes: [max_workers][2]sys.Fd = undefined;
+    var pids: [max_workers]std.c.pid_t = @splat(-1);
+    var spawned: usize = 0;
+    defer for (0..spawned) |i| {
+        if (pipes[i][0] >= 0) sys.close(pipes[i][0]);
+        if (pids[i] > 0) _ = waitChild(pids[i]);
+    };
+
+    for (0..workers) |w| {
+        if (std.c.pipe(&pipes[w]) != 0) return error.PipeFailed;
+        const pid = std.c.fork();
+        if (pid < 0) {
+            sys.close(pipes[w][0]);
+            sys.close(pipes[w][1]);
+            return error.ForkFailed;
+        }
+        if (pid == 0) {
+            for (0..w) |prev| sys.close(pipes[prev][0]);
+            sys.close(pipes[w][0]);
+            runWorker(pipes[w][1], w, workers, steps.items, worker_tasks[w].items);
+        }
+        sys.close(pipes[w][1]);
+        pids[w] = pid;
+        spawned += 1;
+    }
+
+    var min_no_data: usize = 5000;
+    var min_data: usize = 5000;
+    var worker_failed = false;
+    for (0..workers) |w| {
+        var counts: [4]usize = undefined;
+        if (try readFdExact(pipes[w][0], std.mem.sliceAsBytes(&counts))) {
+            min_no_data = @min(min_no_data, counts[0]);
+            min_data = @min(min_data, counts[1]);
+            for (0..counts[2]) |_| {
+                var hdr: [5]usize = undefined;
+                if (!try readFdExact(pipes[w][0], std.mem.sliceAsBytes(&hdr))) return error.ReadFailed;
+                const s = try tgpa.alloc(u8, hdr[0]);
+                errdefer tgpa.free(s);
+                if (!try readFdExact(pipes[w][0], s)) return error.ReadFailed;
+                try tallies.append(tgpa, .{ .step = s, .mode = @fromBackingInt(@intCast(hdr[1])), .allocations = hdr[2], .stops = hdr[3], .closed = hdr[4] });
+            }
+            for (0..counts[3]) |_| {
+                var hdr: [6]usize = undefined;
+                if (!try readFdExact(pipes[w][0], std.mem.sliceAsBytes(&hdr))) return error.ReadFailed;
+                const s = try tgpa.alloc(u8, hdr[0]);
+                errdefer tgpa.free(s);
+                if (!try readFdExact(pipes[w][0], s)) return error.ReadFailed;
+                const what = try tgpa.alloc(u8, hdr[1]);
+                errdefer tgpa.free(what);
+                if (!try readFdExact(pipes[w][0], what)) return error.ReadFailed;
+                const detail = try tgpa.alloc(u8, hdr[4]);
+                errdefer tgpa.free(detail);
+                if (!try readFdExact(pipes[w][0], detail)) return error.ReadFailed;
+                try findings.append(tgpa, .{ .step = s, .what = what, .mode = @fromBackingInt(@intCast(hdr[2])), .at = hdr[3], .detail = detail, .times = hdr[5] });
+            }
+        }
+        sys.close(pipes[w][0]);
+        pipes[w][0] = -1;
+        const pid = pids[w];
+        pids[w] = -1;
+        if (!waitChild(pid)) worker_failed = true;
+    }
+
+    for (findings.items) |f| {
+        std.debug.print("{s} ({t}, allocation {d}, {d} time(s)): {s}: {s}\n", .{ f.step, f.mode, f.at, f.times, f.what, f.detail });
+    }
+    if (sys.getenv("RAVINE_OOM_TALLY") != null) {
+        std.debug.print("{s:<34} {s:<8} {d:>4} allocations, {d} stops, {d} connections closed\n", .{ "start on no data", "drought", min_no_data, 0, 0 });
+        std.debug.print("{s:<34} {s:<8} {d:>4} allocations, {d} stops, {d} connections closed\n", .{ "start on data", "drought", min_data, 0, 0 });
+        for (tallies.items) |t| std.debug.print("{s:<34} {t:<8} {d:>4} allocations, {d} stops, {d} connections closed\n", .{ t.step, t.mode, t.allocations, t.stops, t.closed });
+    }
+    if (findings.items.len > 0 or worker_failed) return error.TestUnexpectedResult;
 }

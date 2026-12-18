@@ -104,7 +104,7 @@ test "a peer of another user is closed before one byte of it is read" {
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     // The engine's own check, with `getpeereid` or `SO_PEERCRED`, against a user this test is not.
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .expected_uid = sys.geteuid() +% 1 } });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .expected_uid = sys.geteuid() +% 1 }, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -136,7 +136,7 @@ test "a frame that claims another origin is refused, and a socket of computers r
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     {
-        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
         var stopped = false;
         errdefer if (!stopped) r.stop(gpa) catch {};
         var raw = try Raw.open(tmp.path());
@@ -157,7 +157,7 @@ test "a frame that claims another origin is refused, and a socket of computers r
     {
         // The same engine, its socket taken as one inside a computer: MVP refuses every way in,
         // a hello, a register, a request, a read and a follow, before anything is read.
-        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .origin = .computer });
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .origin = .computer, .ops = &support.no_flush_sys });
         var stopped = false;
         errdefer if (!stopped) r.stop(gpa) catch {};
         const history = r.engine.state().history;
@@ -210,7 +210,7 @@ test "the client checks the engine's user before it sends a byte" {
     var tmp = try support.TmpDir.make("auth-client");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     // A client told the engine runs as another user finds it does not, and sends it nothing.
@@ -231,7 +231,7 @@ test "a message is taken only from the peer the welcome was sent to: one that be
     // The token the kernel gives of the peer, changed by the test between two messages: what a
     // program that `exec`s another, or exits and leaves its socket to another, shows.
     var shift: std.atomic.Value(u32) = .init(0);
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_token_shift = &shift } });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_token_shift = &shift }, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -308,7 +308,7 @@ test "on a Mac, a nonce the engine welcomed another real process with is refused
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     // No test token: the engine reads each peer's audit token from the kernel.
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -412,7 +412,7 @@ test "a hello that offers only another version of the protocol is refused by nam
     var tmp = try support.TmpDir.make("auth-hello");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .io_timeout_ms = 500 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .io_timeout_ms = 500, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     // Version 1, of before computers were peers, and a later one.
@@ -436,7 +436,7 @@ test "a malformed frame closes the connection and never reaches the core" {
     var tmp = try support.TmpDir.make("auth-frames");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .io_timeout_ms = 500 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .io_timeout_ms = 500, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
@@ -513,7 +513,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     var mock: drivers.MockDriver = .{};
     // Every peer is said to be the same program, so that no text of the record hangs on the
     // path this test was built at, which holds digits that change with every build.
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_identity = &io.sim_sys.sim_peer } });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_identity = &io.sim_sys.sim_peer }, .ops = &support.no_flush_sys });
     var running = true;
     errdefer if (running) r.stop(gpa) catch {};
 
@@ -670,7 +670,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     admit_peers.store(true, .release);
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_gate = &admit_peers }, .io_timeout_ms = 200, .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_gate = &admit_peers }, .io_timeout_ms = 200, .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
@@ -757,7 +757,7 @@ test "W2B-4: a peer that shuts its side for writing still gets every answer the 
     var tmp = try support.TmpDir.make("auth-half-close");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var raw = try Raw.open(tmp.path());
@@ -823,7 +823,7 @@ fn owedPeerKept(side: enum { shut, open }) !void {
     var tmp = try support.TmpDir.make("auth-owed-room");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     var script = try Raw.open(tmp.path());
@@ -844,12 +844,14 @@ fn owedPeerKept(side: enum { shut, open }) !void {
         .open => {},
     }
     // The engine has read every frame, and the end of the script's side when it shut it.
-    var waited: u32 = 0;
-    while (r.engine.stats.load(.bytes_read) < hello_bytes + frames.items.len) : (waited += 5) {
-        if (waited > 10_000) return error.Timeout;
-        sys.sleepMs(5);
+    const t0 = sys.tryAwakeNs() catch 0;
+    var backoff: support.Backoff = .{};
+    while (r.engine.stats.load(.bytes_read) < hello_bytes + frames.items.len) {
+        if ((sys.tryAwakeNs() catch 0) -| t0 > 10 * std.time.ns_per_s) return error.Timeout;
+        backoff.wait();
     }
-    sys.sleepMs(100);
+    // Give the loop one tick past the final frame so a shut peer's EOF sets `c.draining`.
+    sys.sleepMs(if (side == .shut) 100 else 10);
     var idle: [loop.conns_max - 1]Raw = undefined;
     var opened: usize = 0;
     defer for (idle[0..opened]) |*x| x.close();
@@ -897,9 +899,9 @@ test "who a peer is, is read once it first registers or calls: never for a conne
     var tmp = try support.TmpDir.make("auth-identify");
     defer tmp.remove();
     identities_read.store(0, .release);
-    var vtable = sys.real.vtable.*;
+    var vtable = support.no_flush_sys.vtable.*;
     vtable.peerIdentity = countedPeerIdentity;
-    const ops: sys.Sys = .{ .ctx = sys.real.ctx, .vtable = &vtable };
+    const ops: sys.Sys = .{ .ctx = support.no_flush_sys.ctx, .vtable = &vtable };
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &ops });
     defer r.stop(gpa) catch |err| std.debug.print("stop: {t}\n", .{err});

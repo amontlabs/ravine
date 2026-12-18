@@ -53,6 +53,10 @@ pub const TmpDir = struct {
     pub fn remove(self: *const TmpDir) void {
         removeTree(std.testing.allocator, self.path());
     }
+
+    pub fn removeWith(self: *const TmpDir, gpa: std.mem.Allocator) void {
+        removeTree(gpa, self.path());
+    }
 };
 
 pub fn removeTree(gpa: std.mem.Allocator, p: [:0]const u8) void {
@@ -120,10 +124,12 @@ pub const Running = struct {
 
     /// Whether the loop returned by itself within `ms`.
     pub fn returnedWithin(self: *Running, ms: u32) bool {
-        var waited: u32 = 0;
-        while (!self.returned.load(.acquire)) : (waited += 5) {
-            if (waited >= ms) return false;
-            sys.sleepMs(5);
+        const t0 = sys.tryAwakeNs() catch 0;
+        const limit_ns = @as(u64, ms) * std.time.ns_per_ms;
+        var backoff: Backoff = .{};
+        while (!self.returned.load(.acquire)) {
+            if ((sys.tryAwakeNs() catch 0) -| t0 >= limit_ns) return false;
+            backoff.wait();
         }
         return true;
     }
@@ -168,23 +174,48 @@ pub const Running = struct {
     }
 };
 
+/// Sleeps `us` microseconds.
+pub fn sleepUs(us: u32) void {
+    const ts: std.c.timespec = .{
+        .sec = @intCast(us / 1_000_000),
+        .nsec = @intCast(@as(u64, us % 1_000_000) * std.time.ns_per_us),
+    };
+    _ = std.c.nanosleep(&ts, null);
+}
+
+/// Adaptive polling backoff starting at 50 us and capping at 5 ms.
+pub const Backoff = struct {
+    step: u8 = 0,
+    const delays_us = [_]u32{ 50, 100, 250, 500, 1_000, 2_000, 5_000 };
+
+    pub fn wait(self: *Backoff) void {
+        const delay = delays_us[@min(@as(usize, self.step), delays_us.len - 1)];
+        if (self.step < delays_us.len - 1) self.step += 1;
+        sleepUs(delay);
+    }
+};
+
 /// Waits until `cond` holds, for at most `ms`.
 pub fn waitFor(ms: u32, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) !void {
-    var waited: u32 = 0;
-    while (!cond(ctx)) : (waited += 5) {
-        if (waited >= ms) return error.Timeout;
-        sys.sleepMs(5);
+    const t0 = sys.tryAwakeNs() catch 0;
+    const limit_ns = @as(u64, ms) * std.time.ns_per_ms;
+    var backoff: Backoff = .{};
+    while (!cond(ctx)) {
+        if ((sys.tryAwakeNs() catch 0) -| t0 >= limit_ns) return error.Timeout;
+        backoff.wait();
     }
 }
 
 /// Waits until the engine whose data is at `data` has no operation under way, as the engine
 /// itself answers: a status is answered between two inputs, never in the middle of one. After
-/// it, nothing changes the engine's state until the test calls it again.
+/// it, nothing changes the engine's state until the test calls it again. Uses a read-only
+/// connection so waiting does not append a session to the log, emit events, or evict sessions.
 pub fn waitIdle(data: []const u8) !void {
-    const cl = try client_mod.Client.open(std.testing.allocator, data, .{});
+    const cl = try client_mod.ReadClient.open(std.testing.allocator, data, .{});
     defer cl.close();
-    var tries: u32 = 0;
-    while (true) : (tries += 1) {
+    const t0 = sys.tryAwakeNs() catch 0;
+    var backoff: Backoff = .{};
+    while (true) {
         const p = switch (try cl.snapshot()) {
             .ok => |p| p,
             .refused => return error.TestUnexpectedResult,
@@ -192,8 +223,8 @@ pub fn waitIdle(data: []const u8) !void {
         const ops = p.operations.len;
         std.testing.allocator.destroy(p);
         if (ops == 0) return;
-        if (tries > 1000) return error.Timeout;
-        sys.sleepMs(5);
+        if ((sys.tryAwakeNs() catch 0) -| t0 >= 5 * std.time.ns_per_s) return error.Timeout;
+        backoff.wait();
     }
 }
 
@@ -286,6 +317,7 @@ pub const FakeEngine = struct {
     roles: [16]api.ClientRole = undefined,
     roles_len: usize = 0,
     conns: [8]sys.Fd = @splat(-1),
+    wake: sys.Wake,
     buf: *socket.FrameBuf,
     /// What it does with the n-th request it gets. Past the list, a request is refused with
     /// `not_supported_in_mvp`.
@@ -308,12 +340,18 @@ pub const FakeEngine = struct {
         defer gpa.destroy(state);
         state.init(history);
         projection.fill(state);
+        const wake = try sys.Wake.init();
+        errdefer {
+            var w = wake;
+            w.deinit();
+        }
         self.* = .{
             .gpa = gpa,
             .listen_fd = try socket.listen(try loop.datadir.socketPathOf(&sock_buf, data)),
             .thread = undefined,
             .projection = projection,
             .follows = follows,
+            .wake = wake,
             .buf = try gpa.create(socket.FrameBuf),
         };
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
@@ -322,7 +360,9 @@ pub const FakeEngine = struct {
 
     pub fn stop(self: *FakeEngine) void {
         self.stop_requested.store(true, .release);
+        self.wake.signal();
         self.thread.join();
+        self.wake.deinit();
         for (self.conns) |fd| if (fd >= 0) sys.close(fd);
         sys.close(self.listen_fd);
         self.gpa.destroy(self.buf);
@@ -369,7 +409,9 @@ pub const FakeEngine = struct {
     /// long, and returns once they are closed.
     pub fn closeConnections(self: *FakeEngine) void {
         self.close_requested.store(true, .release);
-        while (self.close_requested.load(.acquire)) sys.sleepMs(2);
+        self.wake.signal();
+        var backoff: Backoff = .{};
+        while (self.close_requested.load(.acquire)) backoff.wait();
     }
 
     /// Moves the whole state it answers with to event `seq`.
@@ -388,7 +430,7 @@ pub const FakeEngine = struct {
                 }
                 self.close_requested.store(false, .release);
             }
-            var fds: [9]std.c.pollfd = undefined;
+            var fds: [10]std.c.pollfd = undefined;
             fds[0] = .{ .fd = self.listen_fd, .events = std.c.POLL.IN, .revents = 0 };
             var n: usize = 1;
             for (self.conns) |fd| {
@@ -396,7 +438,11 @@ pub const FakeEngine = struct {
                 fds[n] = .{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 };
                 n += 1;
             }
+            const conn_end = n;
+            fds[n] = .{ .fd = self.wake.read_fd, .events = std.c.POLL.IN, .revents = 0 };
+            n += 1;
             if (std.c.poll(&fds, @intCast(n), 20) <= 0) continue;
+            if (fds[conn_end].revents != 0) self.wake.drain();
             if (fds[0].revents != 0) {
                 if (socket.acceptNext(self.listen_fd) catch null) |fd| {
                     socket.setTimeouts(fd, 2000);
@@ -408,7 +454,7 @@ pub const FakeEngine = struct {
                     } else sys.close(fd);
                 }
             }
-            for (fds[1..n]) |pfd| {
+            for (fds[1..conn_end]) |pfd| {
                 if (pfd.revents == 0) continue;
                 self.onFrame(pfd.fd) catch self.drop(pfd.fd);
             }
@@ -542,3 +588,17 @@ pub fn unsafeForTerminal(out: []const u8) ?usize {
     }
     return null;
 }
+
+fn noopFlush(_: *anyopaque, _: sys.Fd) sys.WriteError!void {}
+fn noopFlushDir(_: *anyopaque, _: [:0]const u8) sys.WriteError!void {}
+
+const no_flush_vtable: sys.Sys.VTable = blk: {
+    var vt = sys.real.vtable.*;
+    vt.flush = noopFlush;
+    vt.flushDir = noopFlushDir;
+    break :blk vt;
+};
+
+/// Same syscalls as `sys.real`, without `F_FULLFSYNC`/directory flushes, for tests that check
+/// API or read behavior rather than power-loss durability.
+pub const no_flush_sys: sys.Sys = .{ .ctx = sys.real.ctx, .vtable = &no_flush_vtable };

@@ -514,7 +514,7 @@ test "a client against a live engine, every allocation failed, then carrying on"
     const mock = try gpa.create(drivers.MockDriver);
     defer gpa.destroy(mock);
     mock.* = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &support.no_flush_sys });
     var running = true;
     defer if (running) r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     const computer = blk: {
@@ -619,7 +619,7 @@ test "the command against a live engine, every allocation failed, then carrying 
     const mock = try gpa.create(drivers.MockDriver);
     defer gpa.destroy(mock);
     mock.* = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .ops = &support.no_flush_sys });
     var running = true;
     defer if (running) r.stop(gpa) catch |err| std.debug.panic("engine stop: {t}", .{err});
     const d = tmp.path();
