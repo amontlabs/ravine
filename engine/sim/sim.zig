@@ -29,6 +29,7 @@ const world = @import("world.zig");
 const coverage = @import("coverage.zig");
 const shrink = @import("shrink.zig");
 const explore = @import("explore.zig");
+const sim_threads = @import("threads.zig");
 const Bench = @import("bench.zig").Bench;
 
 const api = engine.api;
@@ -67,19 +68,27 @@ pub fn Sim(comptime core_fault: core.Planted) type {
         /// Runs the history of `seed` for `steps` actions, then lets the faults stop. Gives the
         /// first law it broke.
         pub fn run(s: *Self, seed: u64, steps: u64) !?world.Violation {
+            return s.runMode(seed, steps, true);
+        }
+
+        fn runNoHistory(s: *Self, seed: u64, steps: u64) !?world.Violation {
+            return s.runMode(seed, steps, false);
+        }
+
+        fn runMode(s: *Self, seed: u64, steps: u64, comptime record_history: bool) !?world.Violation {
             if (steps == 0) return error.InvalidOptions;
             try s.world.reset();
-            s.history.clear();
+            if (record_history) s.history.clear();
             var g = gen.Gen.init(seed, s.world.clients.len);
             var step: u64 = 0;
             while (step < steps and s.world.violation == null) : (step += 1) {
                 g.next(s.action);
-                try s.history.append(s.gpa, s.action);
+                if (record_history) try s.history.append(s.gpa, s.action);
                 try s.world.apply(s.action);
             }
             if (s.world.violation == null) {
                 s.action.* = .{ .settle = .{ .clients = true } };
-                try s.history.append(s.gpa, s.action);
+                if (record_history) try s.history.append(s.gpa, s.action);
                 try s.world.apply(s.action);
             }
             if (s.world.violation) |v| {
@@ -120,19 +129,18 @@ fn runSeeds(gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, total: *
     if (count == 1) {
         var sim = try Sim(.none).init(gpa, .{});
         defer sim.deinit();
-        if (try sim.run(first, steps)) |v| return .{ .seed = first, .violation = v };
+        if (try sim.runNoHistory(first, steps)) |v| return .{ .seed = first, .violation = v };
         total.add(&sim.world.cov);
         return null;
     }
 
     const workers_max = 16;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const n_workers = @min(workers_max, @min(@as(usize, @intCast(@min(count, workers_max))), @max(cpus, 1)));
+    const n_workers = sim_threads.workerCount(@intCast(@min(count, workers_max)), workers_max, 1);
     var next_idx: std.atomic.Value(u64) = .init(0);
     var stop_at: std.atomic.Value(u64) = .init(count);
 
     const Worker = struct {
-        dbg: std.heap.DebugAllocator(.{}) = .init,
+        dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
         cov: coverage.Coverage = .{},
         fail_idx: u64 = std.math.maxInt(u64),
         violation: world.Violation = undefined,
@@ -151,7 +159,7 @@ fn runSeeds(gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, total: *
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= seed_count or idx >= stop.load(.acquire)) return;
                 const seed = first_seed + idx;
-                const v = sim.run(seed, step_count) catch |err| {
+                const v = sim.runNoHistory(seed, step_count) catch |err| {
                     self.err = err;
                     _ = stop.fetchMin(idx, .acq_rel);
                     return;
@@ -203,6 +211,7 @@ fn runSeeds(gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, total: *
 }
 
 pub fn main(init: std.process.Init) !void {
+    sim_threads.configure(init.minimal.environ);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4) usage();
     const first = std.fmt.parseInt(u64, args[1], 10) catch usage();
@@ -419,8 +428,7 @@ test "planted in the loop around the core: every fault is caught by its law" {
     try testing.expectEqual(@as(usize, 21), planted);
 
     const workers_max = 16;
-    const cpu_count = std.Thread.getCpuCount() catch 4;
-    const worker_count = @min(workers_max, @min(planted, @max(@as(usize, 1), cpu_count)));
+    const worker_count = sim_threads.workerCount(planted, workers_max, 4);
     var next: std.atomic.Value(usize) = .init(0);
     var stop: std.atomic.Value(bool) = .init(false);
 
@@ -634,6 +642,7 @@ test {
     _ = coverage;
     _ = shrink;
     _ = explore;
+    _ = sim_threads;
     _ = @import("bench.zig");
     _ = @import("reads.zig");
 }

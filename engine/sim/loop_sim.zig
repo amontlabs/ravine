@@ -50,6 +50,7 @@ const engine = @import("engine");
 const io = @import("io");
 const recorder = @import("recorder");
 const loop = @import("loop");
+const sim_threads = @import("threads.zig");
 
 const api = engine.api;
 const core = engine.core;
@@ -558,8 +559,8 @@ const PoolAllocator = struct {
     const large_count: usize = 7; // 256 KiB .. 16 MiB
     const bucket_count: usize = small_count + med_count + large_count;
     const small_cap: usize = 2048;
-    const med_cap: usize = 128;
-    const large_cap: usize = 8;
+    const med_cap: usize = 256;
+    const large_cap: usize = 32;
     const huge_cap: usize = 4; // 2 MiB .. 16 MiB
     const pool_align: std.mem.Alignment = .@"32";
     const header_size: usize = 32;
@@ -662,7 +663,6 @@ const PoolAllocator = struct {
             .bucket = @intCast(b),
         };
         const user_ptr = base + header_size;
-        @memset(user_ptr[0..len], undefined);
         return user_ptr;
     }
 
@@ -731,7 +731,6 @@ const PoolAllocator = struct {
         std.debug.assert(hdr.alignment == @backingInt(alignment));
         std.debug.assert(hdr.bucket == b);
         hdr.magic = freed_magic;
-        @memset(memory, undefined);
         const slice = self.bucketSlice(b);
         if (self.counts[b] < capFor(b)) {
             slice[self.counts[b]] = base;
@@ -740,6 +739,76 @@ const PoolAllocator = struct {
         }
         const csize = min_size << @intCast(b);
         self.backing.rawFree(base[0..csize], pool_align, ret_addr);
+    }
+};
+
+/// Worker-owned reusable `recorder.Scratch` for `RuntimeSnap.restore`. `Recording.close()`
+/// still wipes `line` and poisons both `line` and `filter_bytes` via `std.mem.Allocator.free`,
+/// while the backing buffers stay allocated across thousands of Stage-1 restores without repeating
+/// a second 5 MiB `memset` on every `Scratch.init`.
+const WorkerScratch = struct {
+    scratch: *recorder.Scratch,
+    line: []u8,
+    filter_bytes: []u8,
+    in_use: bool = false,
+
+    const line_len = recorder.segment.line_size_max + 1;
+    const filter_len = 4 * recorder.segment.line_size_max;
+
+    fn init(gpa: Allocator) error{OutOfMemory}!*WorkerScratch {
+        const self = try gpa.create(WorkerScratch);
+        errdefer gpa.destroy(self);
+        const scratch = try gpa.create(recorder.Scratch);
+        errdefer gpa.destroy(scratch);
+        const line = try gpa.alloc(u8, line_len);
+        errdefer gpa.free(line);
+        const filter_bytes = try gpa.alloc(u8, filter_len);
+        self.* = .{
+            .scratch = scratch,
+            .line = line,
+            .filter_bytes = filter_bytes,
+            .in_use = false,
+        };
+        return self;
+    }
+
+    fn deinit(self: *WorkerScratch, gpa: Allocator) void {
+        std.debug.assert(!self.in_use);
+        gpa.free(self.filter_bytes);
+        gpa.free(self.line);
+        gpa.destroy(self.scratch);
+        gpa.destroy(self);
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = noopAlloc,
+        .resize = Allocator.noResize,
+        .remap = Allocator.noRemap,
+        .free = noopFree,
+    };
+
+    fn noopAlloc(_: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+        unreachable;
+    }
+
+    fn noopFree(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const self: *WorkerScratch = @ptrCast(@alignCast(ctx));
+        if (memory.ptr == @as([*]u8, @ptrCast(self.scratch))) {
+            std.debug.assert(self.in_use);
+            self.in_use = false;
+        }
+    }
+
+    fn acquire(self: *WorkerScratch) *recorder.Scratch {
+        std.debug.assert(!self.in_use);
+        self.in_use = true;
+        self.scratch.* = .{
+            .gpa = .{ .ptr = self, .vtable = &vtable },
+            .line = self.line,
+            .filter_bytes = self.filter_bytes,
+            .fba = .init(self.filter_bytes),
+        };
+        return self.scratch;
     }
 };
 
@@ -3295,7 +3364,7 @@ const RuntimeSnap = struct {
         gpa.free(self.rec_counts);
     }
 
-    fn restore(self: *RuntimeSnap, gpa: Allocator, w: *World, buffers: loop.runtime.Buffers) error{OutOfMemory}!*Runtime {
+    fn restore(self: *RuntimeSnap, gpa: Allocator, w: *World, buffers: loop.runtime.Buffers, worker_scratch: ?*WorkerScratch) error{OutOfMemory}!*Runtime {
         const rt = try gpa.create(Runtime);
         errdefer gpa.destroy(rt);
 
@@ -3329,7 +3398,7 @@ const RuntimeSnap = struct {
         var own_kc = try self.own_keychain.clone(std.heap.c_allocator);
         errdefer own_kc.deinit();
 
-        const scratch = try recorder.Scratch.init(gpa);
+        const scratch = if (worker_scratch) |ws| ws.acquire() else try recorder.Scratch.init(gpa);
         errdefer scratch.deinit();
 
         const engine_scope = try self.rec_engine_scope.restore(gpa, &w.ops, scratch);
@@ -3972,6 +4041,7 @@ fn restoreWorldFromSnapshot(
     shared_forms: *const [value_names.len][]const []u8,
     shared_matchers: *const [4]SecretMatcher,
     worker_body: *[api.body_size_max]u8,
+    worker_scratch: ?*WorkerScratch,
     machine: *SimSys,
     w: *World,
 ) !void {
@@ -4014,8 +4084,61 @@ fn restoreWorldFromSnapshot(
     w.made = try snap.made.clone(gpa);
     w.kc_iface = w.kc.keychain();
     if (snap.proc) |*ps| {
-        w.proc = try ps.restore(gpa, w, opts.buffers.?);
+        w.proc = try ps.restore(gpa, w, opts.buffers.?, worker_scratch);
     }
+    w.watch();
+}
+
+/// Transfers ownership of a stopped (`snap.proc == null`) `ActionSnapshot` directly into
+/// `machine` and `w`, avoiding redundant `SimSys`, Keychain, and map clones during Stage 2.
+fn takeWorldFromSnapshot(
+    gpa: Allocator,
+    snap: *ActionSnapshot,
+    opts: Options,
+    shared_forms: *const [value_names.len][]const []u8,
+    shared_matchers: *const [4]SecretMatcher,
+    worker_body: *[api.body_size_max]u8,
+    machine: *SimSys,
+    w: *World,
+) void {
+    std.debug.assert(snap.proc == null);
+    machine.* = snap.machine;
+    w.* = .{
+        .gpa = gpa,
+        .machine = machine,
+        .opts = opts,
+        .ops = machine.ops(),
+        .lying = snap.lying,
+        .rng = snap.rng,
+        .step = snap.step,
+        .drive_limit = snap.drive_limit,
+        .harness_calls = snap.harness_calls,
+        .body = worker_body,
+        .owns_body = false,
+        .history = snap.history,
+        .digests = .fromOwnedSlice(snap.digests),
+        .acked = snap.acked,
+        .applied = snap.applied,
+        .answered = snap.answered,
+        .adding = snap.adding,
+        .secret_before = snap.secret_before,
+        .given = snap.given,
+        .owners = .fromOwnedSlice(snap.owners),
+        .kc = snap.kc,
+        .src_count = snap.src_count,
+        .src_sent = snap.src_sent,
+        .src_acked = snap.src_acked,
+        .src_hello_owed = snap.src_hello_owed,
+        .receipts_seen = snap.receipts_seen,
+        .made_aside = snap.made_aside,
+        .made = snap.made,
+        .forms = shared_forms.*,
+        .owns_forms = false,
+        .shared_matchers = shared_matchers,
+        .session = snap.session,
+        .next_number = snap.next_number,
+    };
+    w.kc_iface = w.kc.keychain();
     w.watch();
 }
 
@@ -4040,6 +4163,7 @@ fn runSuffixFromSnapshot(
     shared_forms: *const [value_names.len][]const []u8,
     shared_matchers: *const [4]SecretMatcher,
     worker_body: *[api.body_size_max]u8,
+    worker_scratch: ?*WorkerScratch,
     end: ?sim_sys.Crash,
     stats: *Stats,
 ) !?Violation {
@@ -4047,7 +4171,7 @@ fn runSuffixFromSnapshot(
     defer machine.deinit();
 
     var w: World = undefined;
-    try restoreWorldFromSnapshot(gpa, snap, opts, shared_forms, shared_matchers, worker_body, &machine, &w);
+    try restoreWorldFromSnapshot(gpa, snap, opts, shared_forms, shared_matchers, worker_body, worker_scratch, &machine, &w);
     defer w.deinit();
 
     return finishWorldSuffix(&machine, &w, opts.history[snap.action_idx..], end, stats);
@@ -4073,8 +4197,7 @@ pub fn cleanCalls(gpa: Allocator, opts: Options) !u64 {
 const workers_max: usize = 16;
 
 fn workerCount(tasks: usize) usize {
-    const cpus = std.Thread.getCpuCount() catch 1;
-    return @min(workers_max, @min(@max(tasks, 1), @max(cpus, 1)));
+    return sim_threads.workerCount(tasks, workers_max, 1);
 }
 
 const sweep_ends = [_]?sim_sys.Crash{ null, .lose_all, .keep_first, .zero_fill, .out_of_order };
@@ -4113,10 +4236,12 @@ const SweepWorkerFail = struct {
 const SweepJob = struct {
     const ActionDedup = struct {
         mu: sys.Mutex = .{},
+        pre_claimed: std.AutoHashMapUnmanaged([16]u8, u5) = .empty,
         pre_to_post: std.AutoHashMapUnmanaged([16]u8, [16]u8) = .empty,
         post_seen: std.AutoHashMapUnmanaged([16]u8, u5) = .empty,
 
         fn deinit(d: *@This(), alloc: Allocator) void {
+            d.pre_claimed.deinit(alloc);
             d.pre_to_post.deinit(alloc);
             d.post_seen.deinit(alloc);
         }
@@ -4124,9 +4249,26 @@ const SweepJob = struct {
         fn isPreFullyCovered(d: *@This(), pre_h: [16]u8, ends_here: u5) bool {
             d.mu.lock();
             defer d.mu.unlock();
+            var covered: u5 = d.pre_claimed.get(pre_h) orelse 0;
+            if ((ends_here & ~covered) == 0) return true;
             const post_h = d.pre_to_post.get(pre_h) orelse return false;
-            const tested = d.post_seen.get(post_h) orelse 0;
-            return (ends_here & ~tested) == 0;
+            covered |= d.post_seen.get(post_h) orelse 0;
+            return (ends_here & ~covered) == 0;
+        }
+
+        fn reservePre(d: *@This(), alloc: Allocator, pre_h: [16]u8, ends_here: u5) error{OutOfMemory}!u5 {
+            d.mu.lock();
+            defer d.mu.unlock();
+            var covered: u5 = 0;
+            if (d.pre_to_post.get(pre_h)) |post_h| {
+                covered |= d.post_seen.get(post_h) orelse 0;
+            }
+            const gop = try d.pre_claimed.getOrPut(alloc, pre_h);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            covered |= gop.value_ptr.*;
+            const todo = ends_here & ~covered;
+            gop.value_ptr.* |= todo;
+            return todo;
         }
 
         fn reservePost(d: *@This(), alloc: Allocator, post_h: [16]u8, ends_here: u5) error{OutOfMemory}!u5 {
@@ -4184,6 +4326,7 @@ const SweepJob = struct {
 
     const PreBucket = struct {
         snap: ActionSnapshot,
+        consumed: bool = false,
         pre_h: [16]u8,
         seed: u64,
         tries: usize,
@@ -4334,6 +4477,7 @@ const SweepJob = struct {
         alloc: Allocator,
         buffers: loop.runtime.Buffers,
         worker_body: *[api.body_size_max]u8,
+        worker_scratch: *WorkerScratch,
         local: *Stats,
         fail: *SweepWorkerFail,
         action_idx: usize,
@@ -4495,7 +4639,7 @@ const SweepJob = struct {
             machine_live.* = false;
 
             for (first_end_i[0..n_extra]) |ei| {
-                const found = runSuffixFromSnapshot(alloc, &end_snap, o, &self.shared_forms, &self.shared_matchers, worker_body, sweep_ends[ei], local) catch |err| {
+                const found = runSuffixFromSnapshot(alloc, &end_snap, o, &self.shared_forms, &self.shared_matchers, worker_body, worker_scratch, sweep_ends[ei], local) catch |err| {
                     const call_k: u64 = 1 + @as(u64, @intCast(end_rep_idx[ei] / sweep_effects.len)) * self.stride;
                     fail.record(&self.stop_at, end_rep_idx[ei], call_k, end_rep_eff[ei], sweep_ends[ei], null, err);
                     return .fatal;
@@ -4584,6 +4728,7 @@ const SweepJob = struct {
         alloc: Allocator,
         buffers: loop.runtime.Buffers,
         worker_body: *[api.body_size_max]u8,
+        worker_scratch: *WorkerScratch,
         local: *Stats,
         fail: *SweepWorkerFail,
     ) void {
@@ -4593,7 +4738,9 @@ const SweepJob = struct {
         var pre_map: std.AutoHashMapUnmanaged([16]u8, PreBucket) = .empty;
         defer {
             var it = pre_map.valueIterator();
-            while (it.next()) |b| b.snap.deinit(alloc);
+            while (it.next()) |b| {
+                if (!b.consumed) b.snap.deinit(alloc);
+            }
             pre_map.deinit(alloc);
         }
 
@@ -4612,7 +4759,9 @@ const SweepJob = struct {
             const dedup = &self.dedups[si];
             defer {
                 var pit = pre_map.valueIterator();
-                while (pit.next()) |b| b.snap.deinit(alloc);
+                while (pit.next()) |b| {
+                    if (!b.consumed) b.snap.deinit(alloc);
+                }
                 pre_map.clearRetainingCapacity();
             }
 
@@ -4662,7 +4811,7 @@ const SweepJob = struct {
                     machine.prng = .init(o.seed);
 
                     var w: World = undefined;
-                    restoreWorldFromSnapshot(alloc, snap, o, &self.shared_forms, &self.shared_matchers, worker_body, &machine, &w) catch |err| {
+                    restoreWorldFromSnapshot(alloc, snap, o, &self.shared_forms, &self.shared_matchers, worker_body, worker_scratch, &machine, &w) catch |err| {
                         fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], null, err);
                         return;
                     };
@@ -4786,7 +4935,7 @@ const SweepJob = struct {
                         fail.record(&self.stop_at, rep_idx[ci], k, orig_eff, sweep_ends[rep_end_i], null, err);
                         return;
                     };
-                    if (self.streamSuffix(alloc, buffers, worker_body, local, fail, snap.action_idx, post_h, o.seed, todo, &machine, &w, &machine_live, &world_live, rep_idx[ci], k, orig_eff, &end_rep_idx[ci], &end_rep_eff[ci]) == .fatal) {
+                    if (self.streamSuffix(alloc, buffers, worker_body, worker_scratch, local, fail, snap.action_idx, post_h, o.seed, todo, &machine, &w, &machine_live, &world_live, rep_idx[ci], k, orig_eff, &end_rep_idx[ci], &end_rep_eff[ci]) == .fatal) {
                         return;
                     }
                 }
@@ -4796,23 +4945,21 @@ const SweepJob = struct {
             var pit = pre_map.valueIterator();
             while (pit.next()) |b| {
                 if (b.rep_idx >= self.stop_at.load(.acquire)) continue;
-                if (dedup.isPreFullyCovered(b.pre_h, b.ends_mask)) continue;
+                const pre_todo = dedup.reservePre(shared_gpa, b.pre_h, b.ends_mask) catch |err| {
+                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
+                    return;
+                };
+                if (pre_todo == 0) continue;
 
                 var o = base_o;
                 o.seed = b.seed;
 
-                var machine = b.snap.machine.clone(alloc) catch |err| {
-                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
-                    return;
-                };
+                var machine: SimSys = undefined;
+                var w: World = undefined;
+                takeWorldFromSnapshot(alloc, &b.snap, o, &self.shared_forms, &self.shared_matchers, worker_body, &machine, &w);
+                b.consumed = true;
                 var machine_live = true;
                 defer if (machine_live) machine.deinit();
-
-                var w: World = undefined;
-                restoreWorldFromSnapshot(alloc, &b.snap, o, &self.shared_forms, &self.shared_matchers, worker_body, &machine, &w) catch |err| {
-                    fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
-                    return;
-                };
                 var world_live = true;
                 defer if (world_live) w.deinit();
 
@@ -4827,11 +4974,11 @@ const SweepJob = struct {
                     fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
                     return;
                 };
-                const todo = dedup.recordPreAndReservePost(shared_gpa, b.pre_h, post_h, b.ends_mask) catch |err| {
+                const todo = dedup.recordPreAndReservePost(shared_gpa, b.pre_h, post_h, pre_todo) catch |err| {
                     fail.record(&self.stop_at, b.rep_idx, b.rep_k, b.rep_eff, sweep_ends[b.rep_idx % sweep_ends.len], null, err);
                     return;
                 };
-                if (self.streamSuffix(alloc, buffers, worker_body, local, fail, snap.action_idx, post_h, b.seed, todo, &machine, &w, &machine_live, &world_live, b.rep_idx, b.rep_k, b.rep_eff, &b.end_rep_idx, &b.end_rep_eff) == .fatal) {
+                if (self.streamSuffix(alloc, buffers, worker_body, worker_scratch, local, fail, snap.action_idx, post_h, b.seed, todo, &machine, &w, &machine_live, &world_live, b.rep_idx, b.rep_k, b.rep_eff, &b.end_rep_idx, &b.end_rep_eff) == .fatal) {
                     return;
                 }
             }
@@ -4876,7 +5023,7 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
 
     const n_workers = workerCount(job.chunks.len);
     const Worker = struct {
-        dbg: std.heap.DebugAllocator(.{}) = .init,
+        dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
         local: Stats = .{},
         fail: SweepWorkerFail = .{},
 
@@ -4897,7 +5044,12 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
                 return;
             };
             defer alloc.destroy(worker_body);
-            j.runWorker(alloc, buffers, worker_body, &self.local, &self.fail);
+            const worker_scratch = WorkerScratch.init(alloc) catch |err| {
+                self.fail.record(&j.stop_at, 0, 0, .crash, null, null, err);
+                return;
+            };
+            defer worker_scratch.deinit(alloc);
+            j.runWorker(alloc, buffers, worker_body, worker_scratch, &self.local, &self.fail);
         }
     };
     const states = try gpa.alloc(Worker, n_workers);
@@ -5565,6 +5717,7 @@ fn runPlantedWithBuffers(gpa: Allocator, property: Property, buffers: ?loop.runt
 // ---------------------------------------------------------------------------------------------
 
 pub fn main(init: std.process.Init) !void {
+    sim_threads.configure(init.minimal.environ);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const number = struct {
         fn of(a: []const [:0]const u8, i: usize, default: u64) u64 {
@@ -5582,14 +5735,14 @@ pub fn main(init: std.process.Init) !void {
     var failed = false;
     var job2_opt: ?*SweepJob = null;
     var job2_err: ?anyerror = null;
-    const j2_thread = std.Thread.spawn(.{}, struct {
+    const j2_thread = if (workerCount(2) > 1) std.Thread.spawn(.{}, struct {
         fn build(out: *?*SweepJob, alloc: Allocator, f: u64, st: u64, e: *?anyerror) void {
             out.* = SweepJob.create(alloc, .{ .seed = f, .history = &ports_scenario }, st) catch |err| {
                 e.* = err;
                 return;
             };
         }
-    }.build, .{ &job2_opt, gpa, first, stride, &job2_err }) catch null;
+    }.build, .{ &job2_opt, gpa, first, stride, &job2_err }) catch null else null;
     if (j2_thread == null) {
         job2_opt = SweepJob.create(gpa, .{ .seed = first, .history = &ports_scenario }, stride) catch |err| blk: {
             job2_err = err;
@@ -5655,7 +5808,7 @@ pub fn main(init: std.process.Init) !void {
         sweep_abort: *std.atomic.Value(bool),
     };
     const UnifiedWorker = struct {
-        dbg: std.heap.DebugAllocator(.{}) = .init,
+        dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
         local: Stats = .{},
         fail1: SweepWorkerFail = .{},
         fail2: SweepWorkerFail = .{},
@@ -5675,7 +5828,7 @@ pub fn main(init: std.process.Init) !void {
         fn runTask(self: *@This(), ctx: *const UnifiedCtx, alloc: Allocator, buffers: loop.runtime.Buffers, idx: usize) bool {
             const t = ctx.tasks[idx];
             const res: anyerror!?Violation = switch (t.kind) {
-                .random => runRandom(alloc, .{ .seed = t.seed, .buffers = buffers }, ctx.steps, &self.local),
+                .random => runRandom(alloc, .{ .seed = t.seed, .buffers = buffers, .scope_cache = ctx.t_scope_cache }, ctx.steps, &self.local),
                 .diff_random => differentialWithOpts(alloc, t.seed, ctx.steps / 4, .none, buffers, ctx.t_scope_cache, &self.local),
                 .stops_random => stopsDifferentialWithOpts(alloc, t.seed, ctx.steps / 4, .none, buffers, ctx.t_scope_cache, &self.local),
                 .diff_script => differentialWithOpts(alloc, t.seed, null, .none, buffers, ctx.t_scope_cache, &self.local),
@@ -5714,6 +5867,11 @@ pub fn main(init: std.process.Init) !void {
                 return;
             };
             defer alloc.destroy(worker_body);
+            const worker_scratch = WorkerScratch.init(alloc) catch |err| {
+                self.recordSetupErr(ctx, err);
+                return;
+            };
+            defer worker_scratch.deinit(alloc);
 
             while (true) {
                 const idx = ctx.t_front_next.fetchAdd(1, .monotonic);
@@ -5722,14 +5880,14 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (!ctx.sweep_abort.load(.acquire)) {
-                ctx.job1.runWorker(alloc, buffers, worker_body, &self.local, &self.fail1);
+                ctx.job1.runWorker(alloc, buffers, worker_body, worker_scratch, &self.local, &self.fail1);
                 if (self.fail1.err != null or self.fail1.v != null) {
                     ctx.sweep_abort.store(true, .release);
                 }
             }
 
             if (!ctx.sweep_abort.load(.acquire)) {
-                ctx.job2.runWorker(alloc, buffers, worker_body, &self.local, &self.fail2);
+                ctx.job2.runWorker(alloc, buffers, worker_body, worker_scratch, &self.local, &self.fail2);
                 if (self.fail2.err != null or self.fail2.v != null) {
                     ctx.sweep_abort.store(true, .release);
                 }
@@ -6067,39 +6225,158 @@ test "a failure or a crash at every seventh call loses no acknowledged input, an
     try testing.expectEqual(stats.runs, stats.faults_struck);
 }
 
+fn runParallelTestTasks(
+    comptime Task: type,
+    tasks: []const Task,
+    comptime runOne: fn (Allocator, loop.runtime.Buffers, *ScopeCheckCache, Task, *Stats) anyerror!?Violation,
+    stats: *Stats,
+) !?Violation {
+    if (tasks.len == 0) return null;
+    var sync_gpa: SyncAllocator = .{ .child = testing.allocator };
+    const scope_cache = try ScopeCheckCache.create(sync_gpa.allocator());
+    defer scope_cache.destroy(sync_gpa.allocator());
+
+    const n_workers = workerCount(tasks.len);
+    var next_idx: std.atomic.Value(usize) = .init(0);
+    var stop_at: std.atomic.Value(usize) = .init(tasks.len);
+
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
+        local: Stats = .{},
+        fail_idx: usize = std.math.maxInt(usize),
+        v: ?Violation = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), list: []const Task, sc: *ScopeCheckCache, next: *std.atomic.Value(usize), stop: *std.atomic.Value(usize)) void {
+            const pool = PoolAllocator.createOnHeap(self.dbg.allocator()) catch |err| {
+                self.err = err;
+                self.fail_idx = 0;
+                _ = stop.fetchMin(0, .acq_rel);
+                return;
+            };
+            defer pool.destroyOnHeap();
+            const alloc = pool.allocator();
+            const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
+                self.err = err;
+                self.fail_idx = 0;
+                _ = stop.fetchMin(0, .acq_rel);
+                return;
+            };
+            defer buffers.deinit(alloc);
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= list.len or idx >= stop.load(.acquire)) return;
+                const maybe_v = runOne(alloc, buffers, sc, list[idx], &self.local) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                if (maybe_v) |v| {
+                    self.v = v;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                }
+            }
+        }
+    };
+
+    var workers: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &workers[i], tasks, scope_cache, &next_idx, &stop_at }) catch null;
+    }
+    workers[0].run(tasks, scope_cache, &next_idx, &stop_at);
+    for (threads) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+
+    var leaked = false;
+    var best_idx: usize = std.math.maxInt(usize);
+    var best_v: ?Violation = null;
+    var best_err: ?anyerror = null;
+    for (workers[0..n_workers]) |*w| {
+        if (w.dbg.deinit() == .leak) leaked = true;
+        stats.add(&w.local);
+        if ((w.err != null or w.v != null) and w.fail_idx < best_idx) {
+            best_idx = w.fail_idx;
+            best_v = w.v;
+            best_err = w.err;
+        }
+    }
+    if (best_err) |err| return err;
+    if (leaked) return error.MemoryLeak;
+    return best_v;
+}
+
 test "random histories with crashes, faults and clock jumps hold" {
-    const buffers = try loop.runtime.Buffers.init(testing.allocator);
-    defer buffers.deinit(testing.allocator);
+    const seeds = [_]u64{ 1, 2 };
     var stats: Stats = .{};
-    for ([_]u64{ 1, 2 }) |seed| try expectNone(try runRandom(testing.allocator, .{ .seed = seed, .buffers = buffers }, 400, &stats));
+    try expectNone(try runParallelTestTasks(u64, &seeds, struct {
+        fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, seed: u64, st: *Stats) !?Violation {
+            return runRandom(alloc, .{ .seed = seed, .buffers = buffers, .scope_cache = sc }, 400, st);
+        }
+    }.one, &stats));
     try testing.expect(stats.crashes > 0);
 }
 
 test "no secret's value is ever written, and the record is the same whatever it is" {
-    const buffers = try loop.runtime.Buffers.init(testing.allocator);
-    defer buffers.deinit(testing.allocator);
+    const Task = struct { seed: u64, steps: ?u64 };
+    const tasks = [_]Task{ .{ .seed = 1, .steps = null }, .{ .seed = 5, .steps = 150 } };
     var stats: Stats = .{};
-    try expectNone(try differentialWithBuffers(testing.allocator, 1, null, .none, buffers, &stats));
-    try expectNone(try differentialWithBuffers(testing.allocator, 5, 150, .none, buffers, &stats));
+    try expectNone(try runParallelTestTasks(Task, &tasks, struct {
+        fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, t: Task, st: *Stats) !?Violation {
+            return differentialWithOpts(alloc, t.seed, t.steps, .none, buffers, sc, st);
+        }
+    }.one, &stats));
     try testing.expect(stats.files_compared > 0 and stats.bytes_scanned > 0);
 }
 
 test "a stop between an input's slot and its lines changes no line of the record but its time" {
-    const buffers = try loop.runtime.Buffers.init(testing.allocator);
-    defer buffers.deinit(testing.allocator);
+    const Task = struct { seed: u64, steps: ?u64 };
+    const tasks = [_]Task{
+        .{ .seed = 1, .steps = null },
+        .{ .seed = 1, .steps = 400 },
+        .{ .seed = 2, .steps = 400 },
+        .{ .seed = 3, .steps = 400 },
+    };
+    var scripted_stops: std.atomic.Value(u64) = .init(0);
+    const Wrap = struct {
+        task: Task,
+        scripted_out: ?*std.atomic.Value(u64),
+    };
+    const wrapped = [_]Wrap{
+        .{ .task = tasks[0], .scripted_out = &scripted_stops },
+        .{ .task = tasks[1], .scripted_out = null },
+        .{ .task = tasks[2], .scripted_out = null },
+        .{ .task = tasks[3], .scripted_out = null },
+    };
     var stats: Stats = .{};
-    try expectNone(try stopsDifferentialWithBuffers(testing.allocator, 1, null, .none, buffers, &stats));
-    const scripted = stats.stops_before_lines;
+    try expectNone(try runParallelTestTasks(Wrap, &wrapped, struct {
+        fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, w: Wrap, st: *Stats) !?Violation {
+            var local: Stats = .{};
+            const v = try stopsDifferentialWithOpts(alloc, w.task.seed, w.task.steps, .none, buffers, sc, &local);
+            if (w.scripted_out) |out| out.store(local.stops_before_lines, .release);
+            st.add(&local);
+            return v;
+        }
+    }.one, &stats));
+    const scripted = scripted_stops.load(.acquire);
     try testing.expect(scripted >= 10);
-    for ([_]u64{ 1, 2, 3 }) |seed| try expectNone(try stopsDifferentialWithBuffers(testing.allocator, seed, 400, .none, buffers, &stats));
     try testing.expect(stats.stops_before_lines > scripted and stats.lines_compared > 200);
 }
 
 test "the run with stops stops before the lines of every kind of input, a tick that expires a link among them" {
-    const buffers = try loop.runtime.Buffers.init(testing.allocator);
-    defer buffers.deinit(testing.allocator);
+    const pool = try PoolAllocator.createOnHeap(testing.allocator);
+    defer pool.destroyOnHeap();
+    const alloc = pool.allocator();
+    const buffers = try loop.runtime.Buffers.init(alloc);
+    defer buffers.deinit(alloc);
+    const scope_cache = try ScopeCheckCache.create(alloc);
+    defer scope_cache.destroy(alloc);
     var stats: Stats = .{};
-    try expectNone(try stopsDifferentialWithBuffers(testing.allocator, 1, null, .none, buffers, &stats));
+    try expectNone(try stopsDifferentialWithOpts(alloc, 1, null, .none, buffers, scope_cache, &stats));
     if (stats.stops_before_register == 0 or stats.stops_before_observation < 2 or stats.stops_before_expiry == 0) {
         std.debug.print("stops before the lines of {d} registers, {d} programs' words and {d} ticks that expired a link\n", .{ stats.stops_before_register, stats.stops_before_observation, stats.stops_before_expiry });
         return error.TestUnexpectedResult;
@@ -6107,19 +6384,35 @@ test "the run with stops stops before the lines of every kind of input, a tick t
 }
 
 test "every check catches the fault planted for it, and no other check does first" {
-    const buffers = try loop.runtime.Buffers.init(testing.allocator);
-    defer buffers.deinit(testing.allocator);
-    for (std.enums.values(Property)) |property| {
-        var stats: Stats = .{};
-        const v = (try runPlantedWithBuffers(testing.allocator, property, buffers, &stats)) orelse {
-            std.debug.print("{t}: the fault planted for it was not caught\n", .{property});
-            return error.TestUnexpectedResult;
-        };
-        if (v.property != property) {
-            std.debug.print("{t}: the fault planted for it was caught by {t}: {s}\n", .{ property, v.property, v.text() });
-            return error.TestUnexpectedResult;
+    const props = comptime std.enums.values(Property);
+    var stats: Stats = .{};
+    _ = try runParallelTestTasks(Property, props, struct {
+        fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, property: Property, st: *Stats) !?Violation {
+            const planted = plants.get(property);
+            const finish_dedup = try alloc.create(FinishDedup);
+            finish_dedup.* = .init(alloc);
+            defer {
+                finish_dedup.deinit();
+                alloc.destroy(finish_dedup);
+            }
+            const maybe_v = switch (planted) {
+                .label_from_value => try differentialWithOpts(alloc, 1, null, planted, buffers, sc, st),
+                .unlabelled_catch_up => try stopsDifferentialWithOpts(alloc, 1, null, planted, buffers, sc, st),
+                .descriptor_leaked => try runScenario(alloc, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = sc, .finish_dedup = finish_dedup }, null, null, st),
+                .ack_before_flush => try runActions(alloc, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = sc, .finish_dedup = finish_dedup }, &source_scenario, null, .lose_all, st),
+                .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten, .import_told_twice => try runScenario(alloc, .{ .seed = 1, .planted = planted, .buffers = buffers, .scope_cache = sc, .finish_dedup = finish_dedup }, null, .lose_all, st),
+            };
+            const v = maybe_v orelse {
+                std.debug.print("{t}: the fault planted for it was not caught\n", .{property});
+                return error.TestUnexpectedResult;
+            };
+            if (v.property != property) {
+                std.debug.print("{t}: the fault planted for it was caught by {t}: {s}\n", .{ property, v.property, v.text() });
+                return error.TestUnexpectedResult;
+            }
+            return null;
         }
-    }
+    }.one, &stats);
 }
 
 test "after a restart the vault holds every value again, from the Keychain: a URL with a value given before is dropped" {
@@ -6147,18 +6440,32 @@ test "after a restart the vault holds every value again, from the Keychain: a UR
 
 test "an engine/ lost and put back: each secret only ever gets its own value, and no value is written in either history" {
     var stats: Stats = .{};
-    try expectNone(try runActions(testing.allocator, .{ .seed = 1 }, &rebuild_scenario, null, .lose_all, &stats));
+    {
+        const pool = try PoolAllocator.createOnHeap(testing.allocator);
+        defer pool.destroyOnHeap();
+        const alloc = pool.allocator();
+        const buffers = try loop.runtime.Buffers.init(alloc);
+        defer buffers.deinit(alloc);
+        const scope_cache = try ScopeCheckCache.create(alloc);
+        defer scope_cache.destroy(alloc);
+        try expectNone(try runActions(alloc, .{ .seed = 1, .buffers = buffers, .scope_cache = scope_cache }, &rebuild_scenario, null, .lose_all, &stats));
+    }
     try testing.expectEqual(@as(u64, 2), stats.engines_lost);
     try testing.expectEqual(@as(u64, 2), stats.engines_put_back);
     try testing.expect(stats.values_refilled > 0);
     // The same with a crash at every seventh call of it.
+    var ks: [57]u64 = undefined;
+    var n_ks: usize = 0;
     var k: u64 = 1;
     while (k < 400) : (k += 7) {
-        const found = runActions(testing.allocator, .{ .seed = k }, &rebuild_scenario, .{ .at = k, .effect = .crash }, .lose_all, &stats) catch |err| switch (err) {
-            else => return err,
-        };
-        try expectNone(found);
+        ks[n_ks] = k;
+        n_ks += 1;
     }
+    try expectNone(try runParallelTestTasks(u64, ks[0..n_ks], struct {
+        fn one(alloc: Allocator, buffers: loop.runtime.Buffers, sc: *ScopeCheckCache, at: u64, st: *Stats) !?Violation {
+            return runActions(alloc, .{ .seed = at, .buffers = buffers, .scope_cache = sc }, &rebuild_scenario, .{ .at = at, .effect = .crash }, .lose_all, st);
+        }
+    }.one, &stats));
 }
 
 test "the scripted history acknowledges a source's lines and cuts receipts along their parents, and holds" {
@@ -6442,7 +6749,7 @@ test "RuntimeSnap restores a vault grown past limits.secrets with holes without 
     defer w2.deinit();
     w2.watch();
 
-    const restored = try snap.restore(testing.allocator, &w2, buffers2);
+    const restored = try snap.restore(testing.allocator, &w2, buffers2, null);
     w2.proc = restored;
 
     try testing.expectEqual(total_added, restored.vault.entries.items.len);
@@ -6470,17 +6777,94 @@ test "sweep exercises fast paths and catches every post-stop planted fault by it
         .{ .property = .receipts_follow_lineage, .history = &scenario, .stride = 19 },
         .{ .property = .imports_recorded_once, .history = &scenario, .stride = 19 },
     };
-    for (cases) |c| {
-        var stats: Stats = .{};
-        const v = (try sweep(testing.allocator, .{ .seed = 1, .planted = plants.get(c.property), .history = c.history }, c.stride, &stats)) orelse {
-            std.debug.print("sweep {t}: the fault planted for it was not caught\n", .{c.property});
-            return error.TestUnexpectedResult;
-        };
-        if (v.property != c.property) {
-            std.debug.print("sweep {t}: caught by {t} instead: {s}\n", .{ c.property, v.property, v.text() });
-            return error.TestUnexpectedResult;
+    const n_workers = workerCount(cases.len);
+    var next_idx: std.atomic.Value(usize) = .init(0);
+    var failed: std.atomic.Value(bool) = .init(false);
+
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), list: []const Case, next: *std.atomic.Value(usize), abort: *std.atomic.Value(bool)) void {
+            const backing = self.dbg.allocator();
+            const pool = PoolAllocator.createOnHeap(backing) catch |err| {
+                self.err = err;
+                abort.store(true, .release);
+                return;
+            };
+            defer pool.destroyOnHeap();
+            const alloc = pool.allocator();
+            const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
+                self.err = err;
+                abort.store(true, .release);
+                return;
+            };
+            defer buffers.deinit(alloc);
+            const worker_body = alloc.create([api.body_size_max]u8) catch |err| {
+                self.err = err;
+                abort.store(true, .release);
+                return;
+            };
+            defer alloc.destroy(worker_body);
+            const worker_scratch = WorkerScratch.init(alloc) catch |err| {
+                self.err = err;
+                abort.store(true, .release);
+                return;
+            };
+            defer worker_scratch.deinit(alloc);
+
+            while (true) {
+                if (abort.load(.acquire)) return;
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= list.len) return;
+                const c = list[idx];
+                const job = SweepJob.create(backing, .{ .seed = 1, .planted = plants.get(c.property), .history = c.history }, c.stride) catch |err| {
+                    self.err = err;
+                    abort.store(true, .release);
+                    return;
+                };
+                defer job.destroy();
+                var stats: Stats = .{};
+                var fail: SweepWorkerFail = .{};
+                if (job.total > 0) job.runWorker(alloc, buffers, worker_body, worker_scratch, &stats, &fail);
+                const maybe_v = job.finishReport(&.{fail}) catch |err| {
+                    self.err = err;
+                    abort.store(true, .release);
+                    return;
+                };
+                const v = maybe_v orelse {
+                    std.debug.print("sweep {t}: the fault planted for it was not caught\n", .{c.property});
+                    self.err = error.TestUnexpectedResult;
+                    abort.store(true, .release);
+                    return;
+                };
+                if (v.property != c.property) {
+                    std.debug.print("sweep {t}: caught by {t} instead: {s}\n", .{ c.property, v.property, v.text() });
+                    self.err = error.TestUnexpectedResult;
+                    abort.store(true, .release);
+                    return;
+                }
+            }
         }
+    };
+
+    var workers: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &workers[i], &cases, &next_idx, &failed }) catch null;
     }
+    workers[0].run(&cases, &next_idx, &failed);
+    for (threads) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+    var leaked = false;
+    var first_err: ?anyerror = null;
+    for (workers[0..n_workers]) |*w| {
+        if (w.dbg.deinit() == .leak) leaked = true;
+        if (first_err == null) first_err = w.err;
+    }
+    if (first_err) |err| return err;
+    if (leaked) return error.MemoryLeak;
 }
 
 test "sweep preserves World.rng across snapshots on probabilistic histories" {

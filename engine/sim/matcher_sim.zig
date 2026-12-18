@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const matcher = @import("matcher");
+const sim_threads = @import("threads.zig");
 
 const T = matcher.types;
 const Planted = matcher.Planted;
@@ -337,13 +338,22 @@ pub fn World(comptime planted: Planted) type {
         step: u64 = 0,
 
         pub fn init(gpa: std.mem.Allocator, opts: Options) !*Self {
-            std.debug.assert(opts.ring >= 1 and opts.ring <= max_ring);
             const self = try gpa.create(Self);
             errdefer gpa.destroy(self);
             const m = try gpa.create(M);
             errdefer gpa.destroy(m);
             const once = try gpa.create(M);
             errdefer gpa.destroy(once);
+            self.m = m;
+            self.once = once;
+            try self.reset(opts);
+            return self;
+        }
+
+        pub fn reset(self: *Self, opts: Options) !void {
+            std.debug.assert(opts.ring >= 1 and opts.ring <= max_ring);
+            const m = self.m;
+            const once = self.once;
             self.* = .{ .m = m, .once = once, .opts = opts };
             try self.m.init(root_dev, 0);
             try self.once.init(root_dev, 0);
@@ -357,7 +367,6 @@ pub fn World(comptime planted: Planted) type {
             try self.launch(200, "/usr/local/bin/ravine-run\x00--token\x00value-of-b\x00B\x00sh\x00");
             try self.both("drained", .{ self.m.count(), self.kq });
             self.window_lo = self.kq;
-            return self;
         }
 
         pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
@@ -1208,6 +1217,111 @@ pub fn runSeed(comptime planted: Planted, gpa: std.mem.Allocator, seed: u64, ste
     return v;
 }
 
+const workers_max: usize = 16;
+
+pub const SeedViolation = struct { seed: u64, v: Violation };
+
+/// Runs `[first, first + count)` in parallel (bounded by `RAVINE_SIM_THREADS`), reusing one
+/// `World` per worker and returning the earliest failing seed deterministically.
+pub fn runSeeds(comptime planted: Planted, gpa: std.mem.Allocator, first: u64, count: u64, steps: u64, cov: ?*Coverage) !?SeedViolation {
+    if (count == 0) return null;
+    const n_workers = sim_threads.workerCount(@intCast(@min(count, workers_max)), workers_max, 1);
+    if (n_workers == 1) {
+        const w = try World(planted).init(gpa, optionsOf(first));
+        defer w.deinit(gpa);
+        var idx: u64 = 0;
+        while (idx < count) : (idx += 1) {
+            const seed = first + idx;
+            if (idx > 0) try w.reset(optionsOf(seed));
+            if (try w.runRandom(seed, steps)) |v| return .{ .seed = seed, .v = v };
+            if (cov) |c| c.add(w.cov);
+        }
+        return null;
+    }
+
+    var next_idx: std.atomic.Value(u64) = .init(0);
+    var stop_at: std.atomic.Value(u64) = .init(count);
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
+        cov: Coverage = .{},
+        fail_idx: u64 = std.math.maxInt(u64),
+        v: Violation = undefined,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), first_seed: u64, seed_count: u64, step_count: u64, want_cov: bool, next: *std.atomic.Value(u64), stop: *std.atomic.Value(u64)) void {
+            const alloc = self.dbg.allocator();
+            var w: ?*World(planted) = null;
+            defer if (w) |ptr| ptr.deinit(alloc);
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= seed_count or idx >= stop.load(.acquire)) return;
+                const seed = first_seed + idx;
+                const opts = optionsOf(seed);
+                if (w) |ptr| {
+                    ptr.reset(opts) catch |err| {
+                        self.err = err;
+                        _ = stop.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                } else {
+                    w = World(planted).init(alloc, opts) catch |err| {
+                        self.err = err;
+                        _ = stop.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                }
+                const res = w.?.runRandom(seed, step_count) catch |err| {
+                    self.err = err;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                if (res) |v| {
+                    self.fail_idx = idx;
+                    self.v = v;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                }
+                if (want_cov) self.cov.add(w.?.cov);
+            }
+        }
+    };
+
+    var workers: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    const want_cov = cov != null;
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &workers[i], first, count, steps, want_cov, &next_idx, &stop_at }) catch null;
+    }
+    workers[0].run(first, count, steps, want_cov, &next_idx, &stop_at);
+    for (1..n_workers) |i| {
+        if (threads[i - 1]) |th| th.join();
+    }
+
+    var leaked = false;
+    for (workers[0..n_workers]) |*w| {
+        if (w.dbg.deinit() == .leak) leaked = true;
+    }
+    for (workers[0..n_workers]) |*w| {
+        if (w.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
+
+    var win_idx: u64 = count;
+    var win_v: Violation = undefined;
+    for (workers[0..n_workers]) |*w| {
+        if (w.fail_idx < win_idx) {
+            win_idx = w.fail_idx;
+            win_v = w.v;
+        }
+    }
+    if (win_idx < count) return .{ .seed = first + win_idx, .v = win_v };
+
+    if (cov) |out| {
+        for (workers[0..n_workers]) |*w| out.add(w.cov);
+    }
+    return null;
+}
+
 /// The trial's trace for each planted fault, on a ring of one.
 pub fn script(p: Planted) []const Action {
     const a_file: Action = .{ .write = .{ .run = run_a, .hidden = false, .net = false } };
@@ -1245,16 +1359,106 @@ pub const Found = struct { seed: u64, v: Violation };
 
 /// The first seed from `first` whose random history breaks a law that catches the planted fault.
 pub fn searchFault(comptime planted: Planted, gpa: std.mem.Allocator, first: u64, seeds: u64, steps: u64) !?Found {
-    var seed = first;
-    while (seed < first + seeds) : (seed += 1) {
-        if (try runSeed(planted, gpa, seed, steps, null)) |v| {
-            if (isCatcher(planted, v.law)) return .{ .seed = seed, .v = v };
+    if (seeds == 0) return null;
+    const n_workers = sim_threads.workerCount(@intCast(@min(seeds, workers_max)), workers_max, 1);
+    const serial_limit: u64 = if (n_workers == 1) seeds else @min(seeds, 8);
+    {
+        const w = try World(planted).init(gpa, optionsOf(first));
+        defer w.deinit(gpa);
+        var idx: u64 = 0;
+        while (idx < serial_limit) : (idx += 1) {
+            const seed = first + idx;
+            if (idx > 0) try w.reset(optionsOf(seed));
+            if (try w.runRandom(seed, steps)) |v| {
+                if (isCatcher(planted, v.law)) return .{ .seed = seed, .v = v };
+            }
         }
     }
+    if (serial_limit >= seeds) return null;
+
+    const rest_first = first + serial_limit;
+    const rest_seeds = seeds - serial_limit;
+    const rest_workers = sim_threads.workerCount(@intCast(@min(rest_seeds, workers_max)), workers_max, 1);
+    var next_idx: std.atomic.Value(u64) = .init(0);
+    var stop_at: std.atomic.Value(u64) = .init(rest_seeds);
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
+        found_idx: u64 = std.math.maxInt(u64),
+        v: Violation = undefined,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), first_seed: u64, seed_count: u64, step_count: u64, next: *std.atomic.Value(u64), stop: *std.atomic.Value(u64)) void {
+            const alloc = self.dbg.allocator();
+            var w: ?*World(planted) = null;
+            defer if (w) |ptr| ptr.deinit(alloc);
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= seed_count or idx >= stop.load(.acquire)) return;
+                const seed = first_seed + idx;
+                const opts = optionsOf(seed);
+                if (w) |ptr| {
+                    ptr.reset(opts) catch |err| {
+                        self.err = err;
+                        _ = stop.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                } else {
+                    w = World(planted).init(alloc, opts) catch |err| {
+                        self.err = err;
+                        _ = stop.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                }
+                const res = w.?.runRandom(seed, step_count) catch |err| {
+                    self.err = err;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                if (res) |v| {
+                    if (isCatcher(planted, v.law)) {
+                        self.found_idx = idx;
+                        self.v = v;
+                        _ = stop.fetchMin(idx, .acq_rel);
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    var workers: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..rest_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &workers[i], rest_first, rest_seeds, steps, &next_idx, &stop_at }) catch null;
+    }
+    workers[0].run(rest_first, rest_seeds, steps, &next_idx, &stop_at);
+    for (1..rest_workers) |i| {
+        if (threads[i - 1]) |th| th.join();
+    }
+
+    var leaked = false;
+    for (workers[0..rest_workers]) |*w| {
+        if (w.dbg.deinit() == .leak) leaked = true;
+    }
+    for (workers[0..rest_workers]) |*w| {
+        if (w.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
+
+    var win_idx: u64 = rest_seeds;
+    var win_v: Violation = undefined;
+    for (workers[0..rest_workers]) |*w| {
+        if (w.found_idx < win_idx) {
+            win_idx = w.found_idx;
+            win_v = w.v;
+        }
+    }
+    if (win_idx < rest_seeds) return .{ .seed = rest_first + win_idx, .v = win_v };
     return null;
 }
 
 pub fn main(init: std.process.Init) !void {
+    sim_threads.configure(init.minimal.environ);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const number = struct {
         fn of(a: []const [:0]const u8, i: usize, default: u64) u64 {
@@ -1269,12 +1473,9 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
 
     var cov: Coverage = .{};
-    var seed = first;
-    while (seed < first + seeds) : (seed += 1) {
-        if (try runSeed(.none, gpa, seed, steps, &cov)) |v| {
-            std.debug.print("matcher-sim: seed {d}: {t} broken at step {d}: {s}\n", .{ seed, v.law, v.step, v.text() });
-            std.process.exit(1);
-        }
+    if (try runSeeds(.none, gpa, first, seeds, steps, &cov)) |fail| {
+        std.debug.print("matcher-sim: seed {d}: {t} broken at step {d}: {s}\n", .{ fail.seed, fail.v.law, fail.v.step, fail.v.text() });
+        std.process.exit(1);
     }
     if (try runScript(.none, gpa)) |v| {
         std.debug.print("matcher-sim: the trial's trace broke {t} with no fault planted: {s}\n", .{ v.law, v.text() });
@@ -1318,12 +1519,9 @@ const testing = std.testing;
 
 test "fixed seeds hold every law" {
     var cov: Coverage = .{};
-    var seed: u64 = 1;
-    while (seed <= 24) : (seed += 1) {
-        if (try runSeed(.none, testing.allocator, seed, 200, &cov)) |v| {
-            std.debug.print("seed {d}: {t} at step {d}: {s}\n", .{ seed, v.law, v.step, v.text() });
-            return error.TestUnexpectedResult;
-        }
+    if (try runSeeds(.none, testing.allocator, 1, 24, 200, &cov)) |fail| {
+        std.debug.print("seed {d}: {t} at step {d}: {s}\n", .{ fail.seed, fail.v.law, fail.v.step, fail.v.text() });
+        return error.TestUnexpectedResult;
     }
     try testing.expect(cov.no_fault_histories > 0);
     if (try runScript(.none, testing.allocator)) |v| {

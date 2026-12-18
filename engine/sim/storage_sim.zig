@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const storage = @import("storage");
+const sim_threads = @import("threads.zig");
 
 const io = storage.io;
 const chain = storage.chain;
@@ -142,6 +143,11 @@ const World = struct {
     prng: std.Random.DefaultPrng,
     step_n: u64 = 0,
     violation: ?Violation = null,
+    /// Set by `sweep` after the clean script already passed every check, so clean prefix steps
+    /// before the first fault strikes do not re-check identical states thousands of times.
+    skip_clean_checks: bool = false,
+    ever_struck: bool = false,
+    checked_since_change: bool = false,
     // The guest.
     logical: []u8,
     want: []u8,
@@ -584,6 +590,12 @@ const World = struct {
                 w.fail(isolation, "fork {d} recorded made has no disk", .{f.id});
                 return;
             };
+            // `expectedFork` strips every token and preserves `f.source.len`, so an exact byte
+            // match against a previously computed expectation guarantees both clean and isolation
+            // laws without rescanning the 192 KiB image byte-by-byte.
+            if (f.expected) |want| {
+                if (disk.len == want.len and std.mem.eql(u8, disk, want)) continue;
+            }
             if (storage.scrub.holdsToken(disk, &tokens)) {
                 w.fail(clean, "fork {d} holds a token of main", .{f.id});
                 return;
@@ -601,7 +613,8 @@ const World = struct {
                 f.expected = made_want;
                 break :blk made_want;
             };
-            if (std.mem.indexOfDiff(u8, disk, want)) |at| {
+            if (!std.mem.eql(u8, disk, want)) {
+                const at = std.mem.indexOfDiff(u8, disk, want) orelse 0;
                 w.fail(isolation, "fork {d}'s block {d} is not its source's", .{ f.id, at / bs });
                 return;
             }
@@ -626,8 +639,20 @@ const World = struct {
         w.sim.writeback(names[w.prng.random().uintLessThan(usize, n)].slice());
     }
 
+    fn madeForkCount(w: *const World) usize {
+        var n: usize = 0;
+        for (w.forks.items) |f| if (f.made) {
+            n += 1;
+        };
+        return n;
+    }
+
     fn act(w: *World, a: Action) !void {
         w.step_n += 1;
+        const calls_before = w.sim.calls;
+        const kept_before = w.kept.items.len;
+        const made_before = w.madeForkCount();
+        const struck_before = w.ever_struck;
         switch (a) {
             .write => try w.write(false),
             .write_same_twice => try w.write(true),
@@ -651,16 +676,31 @@ const World = struct {
             .writeback_delta => w.writebackAny(),
             .unpause => w.st().unpause(),
         }
+        if (w.sim.struck) w.ever_struck = true;
         // A crash inside a cleanup that cannot fail its caller, as a failed moment's removal of
         // its files, stops the machine all the same.
         if (w.sim.crashed) return error.Crashed;
-        if (w.violation == null) w.check();
+        if (w.violation != null) return;
+        if (w.skip_clean_checks and !w.ever_struck) {
+            w.checked_since_change = false;
+            return;
+        }
+        const storage_changed = w.sim.calls != calls_before or
+            a == .writeback_live or a == .writeback_delta or
+            w.kept.items.len != kept_before or
+            w.madeForkCount() != made_before or
+            w.ever_struck != struck_before;
+        if (storage_changed or !w.checked_since_change) {
+            w.check();
+            w.checked_since_change = true;
+        }
     }
 
     /// After a crash: the helper starts again on the drive's bytes with what the engine's catalog
     /// says, the engine settles what was under way, every law is checked, one more checkpoint is
     /// taken and read, and the guest boots on the drive's disk. The history then goes on.
     fn recover(w: *World) !void {
+        w.ever_struck = true;
         w.sim.restart();
         w.store = null;
         w.inflight.clearRetainingCapacity();
@@ -728,6 +768,7 @@ const World = struct {
             w.dropping = null;
         }
         w.check();
+        w.checked_since_change = true;
         try w.booted(live);
         // From here the machine runs with no fault: every operation must succeed.
         w.sim.struck = false;
@@ -877,8 +918,13 @@ const Outcome = struct { v: ?Violation, calls: u64 };
 /// Runs the script on `seed`, struck as `strike` says, its call counted from the start of the
 /// history; a crash ends it and the helper starts again.
 fn runScript(a: std.mem.Allocator, planted: Fault, seed: u64, strikes: [2]?io.Fault) !Outcome {
+    return runScriptOpts(a, planted, seed, strikes, false);
+}
+
+fn runScriptOpts(a: std.mem.Allocator, planted: Fault, seed: u64, strikes: [2]?io.Fault, skip_clean_checks: bool) !Outcome {
     const w = try a.create(World);
     try w.init(a, seed, planted);
+    w.skip_clean_checks = skip_clean_checks;
     if (strikes[0]) |f| w.sim.fault = .{ .at = w.sim.calls + f.at, .op = f.op, .effect = f.effect, .crash = f.crash };
     if (strikes[1]) |f| w.sim.fault2 = .{ .at = w.sim.calls + f.at, .op = f.op, .effect = f.effect, .crash = f.crash };
     // After a crash the helper starts again and the history goes on from the next action.
@@ -945,8 +991,7 @@ const Sweep = struct { runs: u64 = 0, crashes: u64 = 0, full: u64 = 0, twice: u6
 const workers_max: usize = 16;
 
 fn workerCount(tasks: usize) usize {
-    const cpus = std.Thread.getCpuCount() catch 1;
-    return @min(workers_max, @min(@max(tasks, 1), @max(cpus, 1)));
+    return sim_threads.workerCount(tasks, workers_max, 1);
 }
 
 fn strikeOf(at: u64, k: usize) [2]?io.Fault {
@@ -997,7 +1042,7 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         stop_at: *std.atomic.Value(usize),
     };
     const Worker = struct {
-        dbg: std.heap.DebugAllocator(.{}) = .init,
+        dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
         local: Sweep = .{},
         fail_idx: usize = std.math.maxInt(usize),
         err: ?anyerror = null,
@@ -1011,7 +1056,7 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
                 const at: u64 = 1 + @as(u64, @intCast(idx / strikes_per_call)) * ctx.stride;
                 const f = strikeOf(at, idx % strikes_per_call);
                 _ = arena.reset(.retain_capacity);
-                const o = runScript(arena.allocator(), ctx.planted, ctx.seed, f) catch |err| {
+                const o = runScriptOpts(arena.allocator(), ctx.planted, ctx.seed, f, true) catch |err| {
                     self.err = err;
                     self.fail_idx = idx;
                     _ = ctx.stop_at.fetchMin(idx, .acq_rel);
@@ -1088,6 +1133,7 @@ fn caughtBy(f: Fault, v: Violation) bool {
 }
 
 pub fn main(init: std.process.Init) !void {
+    sim_threads.configure(init.minimal.environ);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const number = struct {
         fn of(a: []const [:0]const u8, i: usize, default: u64) u64 {
@@ -1123,7 +1169,7 @@ pub fn main(init: std.process.Init) !void {
             stop_at: *std.atomic.Value(u64),
         };
         const RWorker = struct {
-            dbg: std.heap.DebugAllocator(.{}) = .init,
+            dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
             fail_seed: u64 = std.math.maxInt(u64),
             v: ?Violation = null,
             err: ?anyerror = null,

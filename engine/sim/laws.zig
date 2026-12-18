@@ -2573,7 +2573,7 @@ fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
         .link_requested, .port_finished, .computer_exited, .listeners_seen => return null,
     }
     its_case.* = true;
-    var c: Change = .{};
+    const c = freshChange();
     switch (obs.*) {
         .held => |*h| {
             c.computer = h.computer;
@@ -2614,7 +2614,7 @@ fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
         },
         .link_requested, .port_finished, .computer_exited, .listeners_seen => unreachable,
     }
-    return changedAs(t, &c);
+    return changedAs(t, c);
 }
 
 fn deadHelperNeverShownAlive(t: *const Transition, its_case: *bool) ?[]const u8 {
@@ -4259,6 +4259,26 @@ const Change = struct {
 
 const empty_change: Change = .{};
 
+/// Returns a thread-local `Change` reset to its defaults without zeroing large optional payloads
+/// or unused `closings` slots on every transition check.
+fn freshChange() *Change {
+    const S = struct {
+        threadlocal var buf: Change = .{};
+    };
+    const c = &S.buf;
+    const info = @typeInfo(Change).@"struct";
+    inline for (info.field_names, info.field_types) |name, F| {
+        if (comptime core.meta.isList(F)) {
+            @field(c, name).len = 0;
+        } else if (comptime @typeInfo(F) == .optional) {
+            @field(c, name) = null;
+        } else {
+            @field(c, name) = @field(empty_change, name);
+        }
+    }
+    return c;
+}
+
 /// What an input does to the parts staged for an extension's install or enable.
 const Staging = union(enum) {
     as_it_was,
@@ -4839,9 +4859,11 @@ fn changedAs(t: *const Transition, c: *const Change) ?[]const u8 {
 }
 
 noinline fn changedAsWithAsk(t: *const Transition, c: *const Change) ?[]const u8 {
-    var ask: AskModel = undefined;
-    initAskModel(&ask, t, c);
-    return changedAsWith(t, c, &ask);
+    const S = struct {
+        threadlocal var buf: AskModel = undefined;
+    };
+    initAskModel(&S.buf, t, c);
+    return changedAsWith(t, c, &S.buf);
 }
 
 fn changedAsWith(t: *const Transition, c: *const Change, ask: ?*const AskModel) ?[]const u8 {
@@ -6348,10 +6370,10 @@ fn acceptedCallDoesWhatItAnswers(t: *const Transition, its_case: *bool) ?[]const
         .refused => return null,
     };
     its_case.* = true;
-    var change: Change = .{};
-    const decided = acceptedAs(t.before, &r.call, &change) orelse return "a call was accepted that the state before it gives nothing to do";
+    const change = freshChange();
+    const decided = acceptedAs(t.before, &r.call, change) orelse return "a call was accepted that the state before it gives nothing to do";
     if (!same.eql(api.Accepted, answered, &decided)) return "an accepted call answers something else than what its call and the state before it decide";
-    return changedAs(t, &change);
+    return changedAs(t, change);
 }
 
 fn markOfBefore(before: *const Before, computer: ids.ComputerId) ?core.ComputerMark {
@@ -6796,9 +6818,9 @@ fn operationEndsAsItsWorkSays(t: *const Transition, its_case: *bool) ?[]const u8
     const op = answeredOperation(t) orelse return null;
     const result = resultOf(t) orelse return null;
     its_case.* = true;
-    var change: Change = .{};
-    if (!endsAs(t.before, op, result.outcome, result.summary, &change)) return "an operation ended on a computer the state did not hold";
-    return changedAs(t, &change);
+    const change = freshChange();
+    if (!endsAs(t.before, op, result.outcome, result.summary, change)) return "an operation ended on a computer the state did not hold";
+    return changedAs(t, change);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6949,6 +6971,32 @@ pub fn tablesReadBack(state: *const State, back: *State, buf: []u8, since: u64) 
             const bytes = api.encodeToBuffer(F, &@field(state, name), buf) catch |err| return @errorName(err);
             api.decodeAll(F, bytes, &@field(back, name)) catch |err| return @errorName(err);
             if (!same.eql(F, &@field(state, name), &@field(back, name))) return "a part of the state reads back as another";
+        }
+    }
+    return null;
+}
+
+/// `tablesReadBack`, skipping tables whose value did not change from `before` (which was already
+/// verified on the prior step or initial `save()`), while still round-tripping every changed table
+/// and every newly appended ring event.
+pub fn tablesReadBackChanged(before: *const Before, state: *const State, back: *State, buf: []u8) ?[]const u8 {
+    const info = @typeInfo(State).@"struct";
+    inline for (info.field_names, info.field_types) |name, F| {
+        if (F == core.events.Ring) {
+            var seq = @max(before.last_event +| 1, state.ring.oldest());
+            while (seq <= state.ring.last) : (seq += 1) {
+                const record = state.ring.get(seq) orelse return "an event is not in the ring under its number";
+                const bytes = api.encodeToBuffer(api.EventRecord, record, buf) catch |err| return @errorName(err);
+                var read: api.EventRecord = undefined;
+                api.decodeAll(api.EventRecord, bytes, &read) catch |err| return @errorName(err);
+                if (!same.eql(api.EventRecord, record, &read)) return "an event reads back as another event";
+            }
+        } else {
+            if (!same.eql(F, &@field(state, name), &@field(before, name))) {
+                const bytes = api.encodeToBuffer(F, &@field(state, name), buf) catch |err| return @errorName(err);
+                api.decodeAll(F, bytes, &@field(back, name)) catch |err| return @errorName(err);
+                if (!same.eql(F, &@field(state, name), &@field(back, name))) return "a part of the state reads back as another";
+            }
         }
     }
     return null;
