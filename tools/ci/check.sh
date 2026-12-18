@@ -493,12 +493,16 @@ zig_engine_sims() {
   cache_put engine-sims "6 simulators (sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim) ok" 6 "$key_before"
 }
 
-# zig_engine [READY_FILE]: full engine suite with pipelined Wave A (prod -> tiny) and Wave B
-# (sims -> test-c-api debug) to eliminate idle gaps between waves. When READY_FILE is supplied,
-# touches READY_FILE once preflight `zig build` finishes (or on early failure/cache hit/exit trap)
-# so `app` can immediately compile against the warm unified Zig object cache without deadlocking.
+# zig_engine [READY_FILE [DONE_FILE [FAST_DONE_FILE [PARENT_PID]]]]: full engine suite with
+# pipelined Wave A (prod -> tiny) and Wave B (sims -> test-c-api debug) to eliminate idle gaps
+# between waves. When READY_FILE is supplied, touches READY_FILE once preflight `zig build`
+# finishes (or on early failure/cache hit/exit trap) so `app` can immediately compile against the
+# warm unified Zig object cache without deadlocking. When FAST_DONE_FILE is supplied, waits for
+# the fast JS/plan/website wave to finish before launching the many-core test+sim waves so
+# timing-sensitive Vitest suites never starve behind 100+ Zig threads.
 zig_engine() {
-  local ready_file=${1:-} done_file=${2:-} zig=${ZIG:-zig} target_flag key_before="" log_dir p1 p2 s1 s2 prod_n tiny_n count parent_has_ramdisk=0
+  local ready_file=${1:-} done_file=${2:-} fast_done_file=${3:-} parent_pid=${4:-}
+  local zig=${ZIG:-zig} target_flag key_before="" log_dir p1 p2 s1 s2 prod_n tiny_n count parent_has_ramdisk=0
   if [ -n "$ready_file" ]; then
     RAVINE_READY_FILE=$ready_file
   fi
@@ -529,6 +533,11 @@ zig_engine() {
     return 1
   fi
   signal_ready
+  wait_barrier_file "$fast_done_file" "$parent_pid"
+  if [ -n "$fast_done_file" ] && [ ! -f "$fast_done_file" ]; then
+    echo "zig_engine: aborted before tests/sims (parent exited before fast wave completed)" >&2
+    return 1
+  fi
 
   log_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || return 1
   RAVINE_TEMP_DIRS+=("$log_dir")
@@ -1438,7 +1447,7 @@ wait_barrier_file() {
 # into app/.zig-out, the package and its tests with every warning an error, every test, and the
 # signed bundle, built with the same unified target flags so nothing is compiled twice.
 mac_app() {
-  local wait_file=${1:-} engine_pid=${2:-} engine_done_file=${3:-} key_before=""
+  local wait_file=${1:-} engine_pid=${2:-} engine_done_file=${3:-} fast_done_file=${4:-} parent_pid=${5:-} key_before=""
   if cache_get app; then
     return 0
   fi
@@ -1500,11 +1509,16 @@ mac_app() {
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
     [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
-    # In `check.sh parallel`, wait for `zig_engine` to finish compiling/testing before running
-    # Swift tests so timing-sensitive tests and @MainActor suites do not contend with 16-core
-    # LLVM compilation (`swift build` and `bundle-app.sh` still overlap fully with `zig_engine`).
-    # When `engine` hits cache, `engine_done_file` already exists so `swift_tests` runs in
-    # parallel with `bundle-app.sh` with zero delay and no PID-reuse hazard.
+    # In `check.sh parallel`, wait for the fast wave and `zig_engine` to finish before running
+    # Swift tests so timing-sensitive tests and @MainActor suites do not contend with Vitest or
+    # 16-core LLVM/sim storms (`swift build` and `bundle-app.sh` still overlap fully).
+    # When `engine` or fast checks hit cache, their barrier files already exist so `swift_tests`
+    # runs in parallel with `bundle-app.sh` with zero delay and no PID-reuse hazard.
+    wait_barrier_file "$fast_done_file" "$parent_pid"
+    if [ -n "$fast_done_file" ] && [ ! -f "$fast_done_file" ]; then
+      echo "mac_app: aborted before swift_tests (parent exited before fast wave completed)" >&2
+      exit 1
+    fi
     wait_barrier_file "$engine_done_file" "$engine_pid"
     RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
   ) </dev/null >"$tests_log" 2>&1 &
@@ -1736,7 +1750,8 @@ after_barrier() {
 # warms the shared unified Zig object cache. When website npm dependencies are missing or stale,
 # `website-deps` runs in the background and gates only website-typecheck/tests/build.
 run_parallel_waves() {
-  local mode=$1 dir ready_file engine_done_file engine_pid deps_ready deps_ok deps_pid names pids logs i pid vw
+  local mode=$1 dir ready_file engine_done_file fast_done_file engine_pid deps_ready deps_ok deps_pid parent_pid=$$
+  local names pids logs heavy_indices fast_indices i h_pos rem_pos pid vw
   prefer_direct_git
   setup_ramdisk
   vw=$(vitest_worker_flags)
@@ -1745,65 +1760,112 @@ run_parallel_waves() {
   names=()
   pids=()
   logs=()
+  heavy_indices=()
+  fast_indices=()
 
   launch() {
-    local name=$1 idx=${#names[@]}
-    shift
+    local group=$1 name=$2 idx=${#names[@]}
+    shift 2
     names+=("$name")
     logs+=("$dir/$idx.log")
     run_step_bg "$name" "$dir/$idx.log" "$@"
     pid=$RAVINE_LAST_BG_PID
     pids+=("$pid")
     RAVINE_BG_PIDS+=("$pid")
+    if [ "$group" = "heavy" ]; then
+      heavy_indices+=("$idx")
+    else
+      fast_indices+=("$idx")
+    fi
   }
 
   if [ "$mode" != "fast" ]; then
     ready_file="$dir/zig-build-ready"
     engine_done_file="$dir/zig-engine-done"
-    launch engine zig_engine "$ready_file" "$engine_done_file"
+    fast_done_file="$dir/fast-wave-done"
+    launch heavy engine zig_engine "$ready_file" "$engine_done_file" "$fast_done_file" "$parent_pid"
     engine_pid=$RAVINE_LAST_BG_PID
-    launch app mac_app "$ready_file" "$engine_pid" "$engine_done_file"
+    launch heavy app mac_app "$ready_file" "$engine_pid" "$engine_done_file" "$fast_done_file" "$parent_pid"
   fi
 
   if [ ! -f "$WEBSITE/node_modules/.package-lock.json" ] || [ "$WEBSITE/package-lock.json" -nt "$WEBSITE/node_modules/.package-lock.json" ]; then
     deps_ready="$dir/website-deps-ready"
     deps_ok="$dir/website-deps-ok"
-    launch website-deps website_deps_barrier "$deps_ready" "$deps_ok"
+    launch fast website-deps website_deps_barrier "$deps_ready" "$deps_ok"
     deps_pid=$RAVINE_LAST_BG_PID
-    launch website-typecheck after_barrier "$deps_ready" "$deps_ok" "$deps_pid" typecheck_check
-    launch website-tests after_barrier "$deps_ready" "$deps_ok" "$deps_pid" cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
-    launch website-build after_barrier "$deps_ready" "$deps_ok" "$deps_pid" build_check
+    launch fast website-typecheck after_barrier "$deps_ready" "$deps_ok" "$deps_pid" typecheck_check
+    launch fast website-tests after_barrier "$deps_ready" "$deps_ok" "$deps_pid" cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
+    launch fast website-build after_barrier "$deps_ready" "$deps_ok" "$deps_pid" build_check
   else
-    launch website-typecheck typecheck_check
-    launch website-tests cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
-    launch website-build build_check
+    launch fast website-typecheck typecheck_check
+    launch fast website-tests cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
+    launch fast website-build build_check
   fi
 
-  launch tests-verdict node_tests_selfcheck
-  launch plan-tests cached_node_suite plan-tests 1 "$ROOT/tools/plan"
-  launch workshop-tests cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
-  launch ci-checks-tests ci_checks_suite
-  launch plan-check plan_check
-  launch design-check design_check
-  launch commits commits_check
-  launch links lychee_links
+  launch fast tests-verdict node_tests_selfcheck
+  launch fast plan-tests cached_node_suite plan-tests 1 "$ROOT/tools/plan"
+  launch fast workshop-tests cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
+  launch fast ci-checks-tests ci_checks_suite
+  launch fast plan-check plan_check
+  launch fast design-check design_check
+  launch fast commits commits_check
+  launch fast links lychee_links
 
   if [ "$mode" = "fast" ]; then
-    launch app-cross-os app_cross_os
+    launch fast app-cross-os app_cross_os
   fi
 
-  for i in "${!pids[@]}"; do
-    if wait "${pids[$i]}"; then
-      cat "${logs[$i]}"
-    else
-      cat "${logs[$i]}" >&2
-      failed+=("${names[$i]}")
-    fi
-    if [ "${names[$i]}" = "engine" ]; then
-      [ -n "${ready_file:-}" ] && touch "$ready_file" 2>/dev/null || true
-      [ -n "${engine_done_file:-}" ] && touch "$engine_done_file" 2>/dev/null || true
-    fi
-  done
+  # Wait on the fast wave first and signal `fast_done_file` so `engine`'s multi-core test+sim
+  # storm and `app`'s Swift tests run with uncontended CPUs after the ~1-10s fast wave ends.
+  if [ "${#fast_indices[@]}" -gt 0 ]; then
+    for i in "${fast_indices[@]}"; do
+      if wait "${pids[$i]}"; then
+        cat "${logs[$i]}"
+      else
+        cat "${logs[$i]}" >&2
+        failed+=("${names[$i]}")
+      fi
+    done
+  fi
+  # Drop already-reaped fast-wave PIDs from RAVINE_BG_PIDS before the heavy wave runs,
+  # preventing signal cleanup from killing a reused PID later.
+  RAVINE_BG_PIDS=()
+  if [ "${#heavy_indices[@]}" -gt 0 ]; then
+    for i in "${heavy_indices[@]}"; do
+      RAVINE_BG_PIDS+=("${pids[$i]}")
+    done
+  fi
+  if [ -n "${fast_done_file:-}" ] && ! touch "$fast_done_file"; then
+    echo "check.sh: failed to create $fast_done_file" >&2
+    stop_bg_jobs
+    RAVINE_BG_PIDS=()
+    failed+=("$mode")
+    rm -rf "$dir"
+    return 1
+  fi
+
+  if [ "${#heavy_indices[@]}" -gt 0 ]; then
+    for h_pos in "${!heavy_indices[@]}"; do
+      i=${heavy_indices[$h_pos]}
+      if wait "${pids[$i]}"; then
+        cat "${logs[$i]}"
+      else
+        cat "${logs[$i]}" >&2
+        failed+=("${names[$i]}")
+      fi
+      # Keep only still-unreaped heavy PIDs in RAVINE_BG_PIDS.
+      RAVINE_BG_PIDS=()
+      for rem_pos in "${!heavy_indices[@]}"; do
+        if [ "$rem_pos" -gt "$h_pos" ]; then
+          RAVINE_BG_PIDS+=("${pids[${heavy_indices[$rem_pos]}]}")
+        fi
+      done
+      if [ "${names[$i]}" = "engine" ]; then
+        [ -n "${ready_file:-}" ] && touch "$ready_file" 2>/dev/null || true
+        [ -n "${engine_done_file:-}" ] && touch "$engine_done_file" 2>/dev/null || true
+      fi
+    done
+  fi
   RAVINE_BG_PIDS=()
   rm -rf "$dir"
 }
