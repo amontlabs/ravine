@@ -255,15 +255,21 @@ pub const GitTemplate = struct {
             .file => {
                 const bytes = try sys.readFileAlloc(gpa, src, 4 << 20);
                 defer gpa.free(bytes);
-                const fd = c.open(dst.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c.mode_t, @intCast(info.mode & 0o777)));
-                if (fd < 0) return error.OpenFailed;
+                const fd = while (true) {
+                    const rc = c.open(dst.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c.mode_t, @intCast(info.mode & 0o777)));
+                    if (rc >= 0) break rc;
+                    switch (c.errno(rc)) {
+                        .INTR => continue,
+                        else => return error.OpenFailed,
+                    }
+                };
                 defer sys.close(fd);
                 try sys.writeAll(fd, bytes);
             },
             .symlink => {
                 var target: [4096]u8 = undefined;
                 const n = c.readlink(src.ptr, &target, target.len);
-                if (n < 0) return error.NotALink;
+                if (n < 0 or @as(usize, @intCast(n)) >= target.len) return error.NotALink;
                 try symlink(target[0..@intCast(n)], dst);
             },
             .socket, .other => {},

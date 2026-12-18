@@ -636,16 +636,30 @@ fn writeStatus(base_dir: [:0]const u8, state: StatusState, downloaded: u64, tota
         break :blk true;
     };
     if (!ok) return;
-    var tmp_buf: sys.PathBuf = undefined;
-    const tmp_path = sys.pathZ(&tmp_buf, "{s}/status.json.tmp", .{base_dir}) catch return;
+    switch (state) {
+        // Terminal states are written once and kept crash-safe via full atomic flush.
+        .ready, .offline, .failed => {
+            sys.writeFileAtomic(base_dir, "status.json", w.buffered()) catch |err| switch (err) {
+                error.WriteFailed, error.NameTooLong => {},
+            };
+            return;
+        },
+        // High-frequency progress ticks avoid per-tick F_FULLFSYNC while cleaning up on failure.
+        .downloading, .converting, .preparing => {},
+    }
     var dst_buf: sys.PathBuf = undefined;
     const dst_path = sys.pathZ(&dst_buf, "{s}/status.json", .{base_dir}) catch return;
+    var tmp_buf: sys.PathBuf = undefined;
+    const tmp_path = sys.pathZ(&tmp_buf, "{s}/status.json.tmp", .{base_dir}) catch return;
     const fd = sys.open(tmp_path, .write_create) catch return;
     const wrote = sys.writeAll(fd, w.buffered());
     sys.close(fd);
-    wrote catch return;
+    wrote catch {
+        unlinkQuiet(tmp_path);
+        return;
+    };
     sys.rename(tmp_path, dst_path) catch |err| switch (err) {
-        error.WriteFailed => {},
+        error.WriteFailed => unlinkQuiet(tmp_path),
     };
 }
 
@@ -774,7 +788,7 @@ fn cleanupTransientFiles(gpa: std.mem.Allocator, base_dir: [:0]const u8) void {
     if (sys.pathZ(&prep_buf, "{s}/prep.tmp", .{base_dir})) |p| removeTreeQuiet(gpa, p, 4) else |err| switch (err) {
         error.NameTooLong => {},
     }
-    for ([_][]const u8{ "rootfs.raw", "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part", "prep.log" }) |name| {
+    for ([_][]const u8{ "rootfs.raw", "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part", "prep.log", "status.json.tmp" }) |name| {
         var b: sys.PathBuf = undefined;
         if (sys.pathZ(&b, "{s}/{s}", .{ base_dir, name })) |p| unlinkQuiet(p) else |err| switch (err) {
             error.NameTooLong => {},

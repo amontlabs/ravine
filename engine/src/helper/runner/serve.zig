@@ -172,7 +172,7 @@ pub const Server = struct {
             // A reply being written to the monitor is waited for, briefly: it is bounded by the
             // monitor's own send time. One that does not end in that time, or a monitor that does
             // not read, is ended rather than waited on: no event ever holds up the server.
-            if (!lockWithin(&conn.write_mutex, s.monitor_send_ms + s.monitor_lock_grace_ms)) {
+            if (!lockWithin(&conn.write_mutex, s.monitor_send_ms +| s.monitor_lock_grace_ms)) {
                 _ = c.shutdown(conn.fd, 2);
                 continue;
             }

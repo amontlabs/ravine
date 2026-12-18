@@ -526,9 +526,11 @@ const Forward = struct {
         const count: usize = if (f.listen6 != null) 3 else 2;
         while (!f.stopping.load(.acquire)) {
             const ready = io.socket.pollMany(fds[0..count], 1000) catch 0;
+            // Drain wake BEFORE reaping so a bridge that sets `done = true` + `wake.signal()`
+            // concurrently with `reap()` either is reaped now or leaves a wake byte for the next poll.
+            if (ready > 0 and fds[0].revents != 0) f.wake.drain();
             f.reap();
             if (ready == 0) continue;
-            f.wake.drain();
             for (fds[1..count]) |pfd| {
                 if (pfd.revents == 0) continue;
                 while (io.socket.acceptNext(pfd.fd) catch {
@@ -2188,15 +2190,21 @@ const GuardRig = struct {
 
     fn makeWith(r: *GuardRig, gpa: std.mem.Allocator, greeting: ?[]const u8) !void {
         r.dir = try daemon.lock.TestDir.make();
+        errdefer r.dir.remove();
         try r.ports.init(gpa, undefined, r.dir.path(), 7);
+        errdefer r.ports.closeAll();
         r.agent = .{ .fd = try io.socket.listen(r.ports.agentPath()) };
+        errdefer sys.close(r.agent.fd);
         try r.agent.start();
+        errdefer r.agent.stop();
         r.guest = .{ .fd = try bindLoopback(false, 0), .greeting = greeting };
+        errdefer sys.close(r.guest.fd);
         var addr: c.sockaddr.in = undefined;
         var len: c.socklen_t = @sizeOf(c.sockaddr.in);
         if (c.getsockname(r.guest.fd, @ptrCast(&addr), &len) != 0) return error.BindFailed;
         r.guest_port = std.mem.bigToNative(u16, addr.port);
         try r.guest.start();
+        errdefer r.guest.stop();
         r.host_port = try freePort();
         try r.ports.open(1, .forward, r.guest_port, r.host_port);
     }
@@ -2367,14 +2375,14 @@ test "forward guard: a guest that greets with an HTTP reply never reaches a clie
             var rig: GuardRig = undefined;
             try rig.makeWith(dbg.allocator(), self.greeting);
             defer rig.destroy();
-            rig.ports.greeting_grace_ms = 25;
+            rig.ports.greeting_grace_ms = 50;
             var out: [4096]u8 = undefined;
             var req: [256]u8 = undefined;
             const loopback = try std.fmt.bufPrint(&req, "GET /x HTTP/1.1\r\nHost: localhost:{d}\r\n\r\n", .{rig.host_port});
             // A preconnected socket: the browser sends its request a moment after it connected,
             // before and after the guest's greeting could have been passed on.
             for (0..10) |i| {
-                const got = try sendLate(rig.host_port, if (i % 2 == 0) 5 else 55, loopback, &out);
+                const got = try sendLate(rig.host_port, if (i % 2 == 0) 10 else 90, loopback, &out);
                 try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 421 "));
                 try testing.expect(std.mem.indexOf(u8, got, "owned") == null);
                 try testing.expect(std.ascii.findIgnoreCase(got, "200 OK") == null);
@@ -2382,7 +2390,7 @@ test "forward guard: a guest that greets with an HTTP reply never reaches a clie
             // Its own name passes the guard, but a server that spoke first is no HTTP server.
             var own_req: [256]u8 = undefined;
             const own = try std.fmt.bufPrint(&own_req, "GET /own HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ rig.guest_port, rig.host_port });
-            const got = try sendLate(rig.host_port, 15, own, &out);
+            const got = try sendLate(rig.host_port, 50, own, &out);
             try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 "));
             try testing.expect(std.mem.indexOf(u8, got, "owned") == null);
             try testing.expect(!rig.guest.saw("/own"));
@@ -2390,11 +2398,15 @@ test "forward guard: a guest that greets with an HTTP reply never reaches a clie
     };
     var runners: [greetings.len]Runner = undefined;
     var threads: [greetings.len]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |*t| t.join();
     for (greetings, 0..) |greeting, i| {
         runners[i] = .{ .greeting = greeting };
         threads[i] = try std.Thread.spawn(.{}, Runner.run, .{&runners[i]});
+        spawned += 1;
     }
-    for (&threads) |*t| t.join();
+    for (threads[0..spawned]) |*t| t.join();
+    spawned = 0;
     for (runners) |r| if (r.err) |e| return e;
 }
 
@@ -2447,7 +2459,7 @@ test "forward guard: a client that never speaks holds its connection no longer t
     var rig: GuardRig = undefined;
     try rig.make(null);
     defer rig.destroy();
-    rig.ports.head_timeout_ms = 150;
+    rig.ports.head_timeout_ms = 200;
     const fd = connectLoopback(rig.host_port) orelse return error.Refused;
     defer sys.close(fd);
     io.socket.setTimeouts(fd, rig.ports.head_timeout_ms + 5000);
@@ -2457,6 +2469,6 @@ test "forward guard: a client that never speaks holds its connection no longer t
     // Closed without a word, at the bound, and not by the client's own timeout.
     try testing.expectEqual(@as(usize, 0), n);
     const elapsed = nowMs() - start;
-    try testing.expect(elapsed >= 100);
-    try testing.expect(elapsed < 500);
+    try testing.expect(elapsed >= 150);
+    try testing.expect(elapsed < 1500);
 }

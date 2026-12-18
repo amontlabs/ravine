@@ -965,13 +965,13 @@ test "a mock driver's observation under way holds up the engine taking its sink 
     var obs_entered: std.atomic.Value(bool) = .init(false);
     const observer = try std.Thread.spawn(.{}, Threads.observe, .{ &mock, &obs_entered });
     while (!obs_entered.load(.acquire)) sys.sleepMs(1);
-    sys.sleepMs(15);
+    sys.sleepMs(50);
     // The engine stops: once `attach(null)` returns, it frees the sink.
     var det_entered: std.atomic.Value(bool) = .init(false);
     var detached: std.atomic.Value(bool) = .init(false);
     const detacher = try std.Thread.spawn(.{}, Threads.detach, .{ &mock, &det_entered, &detached });
     while (!det_entered.load(.acquire)) sys.sleepMs(1);
-    sys.sleepMs(15);
+    sys.sleepMs(50);
     const returned_first = detached.load(.acquire);
     sink.mutex.unlock();
     observer.join();

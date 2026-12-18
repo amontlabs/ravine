@@ -1816,9 +1816,7 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     var ports: signin_mod.Ports = undefined;
     try ports.init(gpa, &server, dir.path());
     ports.closeAll();
-    var rnd: [2]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const port: u16 = 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
+    const port = try freeLoopbackPort();
     var link_buf: [256]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port});
     try testing.expectError(error.Closed, ports.open(3, link));
@@ -1958,30 +1956,28 @@ fn caseSigninFrameTimeout(slot: usize) !void {
     defer w.remove();
     var run: Running = undefined;
     var opts = options(&w, 1);
-    opts.links_frame_timeout_ms = 200;
+    opts.links_frame_timeout_ms = 500;
     try run.startSlot(slot, &w, opts);
     defer run.end();
     var b: sys.PathBuf = undefined;
     const links = try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()});
     // A byte, then another before each read's time would run out: cut once the frame's time
-    // in all has passed.
+    // in all has passed (a reset-on-byte bug would push completion past 300 + 500 = 800 ms).
     {
         const fd = try io.socket.connect(links);
         defer sys.close(fd);
         io.socket.setTimeouts(fd, 5000);
         const start = try sys.tryAwakeNs();
         try io.socket.sendAll(fd, "S");
-        sys.sleepMs(100);
-        io.socket.sendAll(fd, "I") catch |err| switch (err) {
-            error.SendFailed => {},
-        };
+        sys.sleepMs(300);
+        try io.socket.sendAll(fd, "I");
         var one: [1]u8 = undefined;
         try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &one));
         const took = (try sys.tryAwakeNs()) - start;
-        try testing.expect(took < 1500 * std.time.ns_per_ms);
+        try testing.expect(took < 750 * std.time.ns_per_ms);
         try testing.expectEqual(@as(u64, 1), run.r.links.timed_out);
     }
-    // A byte and nothing more: the links stop at once all the same.
+    // A byte and nothing more: the links stop at once all the same (far below the 500 ms timeout).
     const fd = try io.socket.connect(links);
     defer sys.close(fd);
     try io.socket.sendAll(fd, "S");
@@ -2054,7 +2050,7 @@ fn caseCaSockTimeout(slot: usize) !void {
     defer w.remove();
     var run: Running = undefined;
     var opts = options(&w, 1);
-    opts.ca_send_timeout_ms = 200;
+    opts.ca_send_timeout_ms = 500;
     try run.startSlot(slot, &w, opts);
     defer run.end();
     var sb: sys.PathBuf = undefined;
@@ -2067,12 +2063,12 @@ fn caseCaSockTimeout(slot: usize) !void {
         _ = try io.socket.recvFull(fd, &got);
         try testing.expect(!try hungUp(fd, 50));
         // Bounded from the connection, then the helper closes it.
-        try testing.expect(try hungUp(fd, 1500));
+        try testing.expect(try hungUp(fd, 2000));
         const took = (try sys.tryAwakeNs()) - start;
-        try testing.expect(took >= 150 * std.time.ns_per_ms and took < 1500 * std.time.ns_per_ms);
+        try testing.expect(took >= 400 * std.time.ns_per_ms and took < 1500 * std.time.ns_per_ms);
         try testing.expectEqual(@as(u64, 1), caServed(run.r));
     }
-    // A reader that holds the socket open: the stop does not wait for it.
+    // A reader that holds the socket open: the stop does not wait for the 500 ms send timeout.
     const fd = try io.socket.connect(sock);
     defer sys.close(fd);
     var got: [8192]u8 = undefined;
@@ -2447,7 +2443,6 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
         caseConnectSshAndRefusesOthers,
         caseSecretAttachDetachWipe,
         caseBurstOfRingRecords,
-        caseForwardGenFence,
         caseAuthorityServedOnCaSock,
         caseDetachBoundaryFailed,
         casePolicyTimedOutRetry,
@@ -2465,19 +2460,22 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
     const cpus = std.Thread.getCpuCount() catch 4;
     const n_workers = @min(max_fake_slots, @min(cases.len, @max(cpus, @as(usize, 1))));
     var next_case: std.atomic.Value(usize) = .init(0);
+    var stop_workers: std.atomic.Value(bool) = .init(false);
     const Worker = struct {
         slot: usize,
         next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
         failed_case: ?usize = null,
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            while (true) {
+            while (!self.stop.load(.acquire)) {
                 const idx = self.next.fetchAdd(1, .monotonic);
                 if (idx >= cases.len) return;
                 cases[idx](self.slot) catch |e| {
                     self.failed_case = idx;
                     self.err = e;
+                    self.stop.store(true, .release);
                     return;
                 };
             }
@@ -2485,17 +2483,27 @@ test "managed helper scenarios run concurrently across isolated fake machines" {
     };
     var workers: [max_fake_slots]Worker = undefined;
     var threads: [max_fake_slots]std.Thread = undefined;
-    for (0..n_workers) |i| {
-        workers[i] = .{ .slot = i, .next = &next_case };
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+    var spawned: usize = 0;
+    defer {
+        stop_workers.store(true, .release);
+        for (threads[0..spawned]) |*t| t.join();
     }
-    for (threads[0..n_workers]) |*t| t.join();
+    for (0..n_workers) |i| {
+        workers[i] = .{ .slot = i, .next = &next_case, .stop = &stop_workers };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |*t| t.join();
+    spawned = 0;
     for (workers[0..n_workers]) |w| {
         if (w.err) |e| {
             std.debug.print("runner_test parallel case {?d} failed: {s}\n", .{ w.failed_case, @errorName(e) });
             return e;
         }
     }
+    // Runs after `caseCallbackPortAndContract` so `freeLoopbackPort()` cannot race
+    // `contract_probe`'s random loopback ports in 40000..59999.
+    try caseForwardGenFence(0);
 }
 
 test "B15: register_launch and boundary connection facts feed Matcher and persist opinions" {

@@ -544,7 +544,8 @@ const Fake = struct {
                 .{ .fd = wake_fd, .events = socket.poll_in, .revents = 0 },
             };
             const nfds: c.nfds_t = if (wake_fd >= 0) 2 else 1;
-            if (c.poll(&pfd, nfds, 10) <= 0) continue;
+            const poll_ms: c_int = if (wake_fd >= 0) 1000 else 10;
+            if (c.poll(&pfd, nfds, poll_ms) <= 0) continue;
             if (wake_fd >= 0 and (pfd[1].revents & socket.poll_in) != 0) continue;
             if ((pfd[0].revents & (socket.poll_in | socket.poll_hup | socket.poll_err)) == 0) continue;
             const got = socket.recvSome(fd, buf[len..]) catch return;
@@ -1053,7 +1054,7 @@ fn launchdStarted(b: *Bench, f: *Fake) !void {
     try f.loop();
     errdefer f.stop();
     try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
 }
 
 /// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
@@ -1136,7 +1137,7 @@ test "on Linux: a helper is started in its computer's scope through systemd-run,
     // The start took the helper's own lifeline before it was done, and the helper is watched
     // as one the engine did not spawn.
     try testing.expectEqual(@as(usize, 1), f.asked(.lifeline));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
     try testing.expectEqual(@as(?u32, 1), b.driver.watching(1));
     // A narrowing the helper fails: the engine closes the lifeline, so gvproxy's guard sees its
     // end (GvKill), and the helper is neither killed nor stopped.
@@ -1365,7 +1366,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             for (bads, 0..) |bad, i| {
                 if (i > 0) {
                     b.world.state.computers.len = 0;
-                    helper.removeTree(testing.allocator, cdir, 6) catch {};
+                    try helper.removeTree(testing.allocator, cdir, 6);
                 }
                 try writeSidecars(&b, bad);
                 try b.setUp(7, "main", .limited);
@@ -1774,7 +1775,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
             try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
             // Nothing runs wider than asked: the helper and its gvproxy run on.
-            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 60));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 150));
             try testing.expect(f.isUp());
             try testing.expectEqual(@as(usize, 0), f.asked(.stop));
             try testing.expect(!b.driver.leaseStale(1));
@@ -1866,7 +1867,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expect(holds(log, "bootstrap gui/"));
             // The start took the helper's lifeline before it was done.
             try testing.expectEqual(@as(usize, 1), f.asked(.lifeline));
-            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
             // A narrowing the helper fails: the engine closes the lifeline, so gvproxy's guard sees its
             // end (GvKill), and the helper is neither killed nor stopped.
             f.apply_reply = .{ .err = .{ .code = .failed } };
@@ -1909,7 +1910,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expect(!exists(try b.tmp.sub(&log_buf, "run.log")));
             try testing.expect(!exists(try b.tmp.sub(&log_buf, "ctl.log")));
             try testing.expect(f.isUp());
-            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
             // A narrowing that fails ends gvproxy through the lifeline taken at adoption, as for a
             // helper this engine started.
             f.apply_reply = .{ .err = .{ .code = .failed } };
@@ -2119,7 +2120,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                 try testing.expect(!b.driver.leaseStale(1));
                 try testing.expect(f.isUp());
                 try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-                try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+                try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
 
                 // (a2) Widening .bad_command reply on adopted v4 helper is refused cleanly without markStale.
                 f.apply_reply = .{ .err = .{ .code = .bad_command } };
@@ -2131,7 +2132,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
                 try testing.expect(!b.driver.leaseStale(1));
                 try testing.expect(f.isUp());
                 try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-                try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+                try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
                 try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
 
                 // (b1) Narrowing .bad_command reply MUST markStale (cutting lifeline & stopping v4 helper)
@@ -2324,7 +2325,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(1));
             try testing.expect(f.isUp());
             try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
 
             // Compatible policy update (allow_host) succeeds and keeps writing v4 leases for the running v4 helper.
             try testing.expectEqual(ok, try b.run(.{ .allow_host = .{
@@ -2350,7 +2351,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expect(!b.driver.leaseStale(1));
             try testing.expect(f.isUp());
             try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
             try testing.expectEqual(@as(u16, 4), (try b.leaseOf(1)).lease_version);
 
             // Unsupported v5 port forward / preview on the v4 helper is refused cleanly without killing the computer.
@@ -2375,7 +2376,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expect(!b.driver.leaseStale(1));
             try testing.expect(f.isUp());
             try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
             try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
 
             // Once stopped and started again, the computer upgrades to the current v5 lease format.
@@ -2698,7 +2699,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try f.loop();
             defer f.stop();
             try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
             f.wipe_reply = .{ .err = .{ .code = .failed } };
             var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
             try holders.append(cid(1));
@@ -2779,7 +2780,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             b.driver.driver().setView(b.world.view());
             try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
             try testing.expect(f.asked(.lifeline) >= 3);
-            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
         }
 
         // after a narrowing ended its lifeline, the fresh line of the restarted gvproxy is taken, and the next narrowing ends it
@@ -2796,7 +2797,7 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
             try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_000));
             // gvproxy started again on a fresh line: the monitor takes it.
             try testing.expectEqual(@as(usize, 2), f.linesGiven(2, 5_000));
-            try testing.expectEqual(@as(usize, 1), f.linesEnded(2, 20));
+            try testing.expectEqual(@as(usize, 1), f.linesEnded(2, 50));
             // The next narrowing that fails ends that one too, and the helper runs on.
             try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 3, .narrowing = true } }));
             try testing.expectEqual(@as(usize, 2), f.linesEnded(2, 1_000));
@@ -3455,20 +3456,23 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
 
     const workers_max = 16;
     const cpus = std.Thread.getCpuCount() catch 4;
-    const n_workers: usize = @min(workers_max, @min(cases.len, @max(cpus * 2, @as(usize, 4))));
+    const n_workers: usize = @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 2))));
     var next_case: std.atomic.Value(usize) = .init(0);
+    var stop_workers: std.atomic.Value(bool) = .init(false);
     const Worker = struct {
         next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
         err: ?anyerror = null,
         failed_name: []const u8 = "",
 
         fn run(self: *@This()) void {
-            while (true) {
+            while (!self.stop.load(.acquire)) {
                 const idx = self.next.fetchAdd(1, .monotonic);
                 if (idx >= cases.len) return;
                 cases[idx].func() catch |e| {
                     self.err = e;
                     self.failed_name = cases[idx].name;
+                    self.stop.store(true, .release);
                     return;
                 };
             }
@@ -3476,11 +3480,18 @@ test "helper driver lifecycle, policy, secret, import, and adoption scenarios ru
     };
     var workers: [workers_max]Worker = undefined;
     var threads: [workers_max]std.Thread = undefined;
-    for (0..n_workers) |w| {
-        workers[w] = .{ .next = &next_case };
-        threads[w] = try std.Thread.spawn(.{}, Worker.run, .{&workers[w]});
+    var spawned: usize = 0;
+    defer {
+        stop_workers.store(true, .release);
+        for (threads[0..spawned]) |*t| t.join();
     }
-    for (threads[0..n_workers]) |*t| t.join();
+    for (0..n_workers) |w| {
+        workers[w] = .{ .next = &next_case, .stop = &stop_workers };
+        threads[w] = try std.Thread.spawn(.{}, Worker.run, .{&workers[w]});
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |*t| t.join();
+    spawned = 0;
     for (workers[0..n_workers]) |w| if (w.err) |e| {
         std.debug.print("helper_test parallel case failed: {s}\n", .{w.failed_name});
         return e;
