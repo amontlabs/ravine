@@ -21,6 +21,7 @@ WEBSITE=$ROOT/website
 ENGINE=$ROOT/engine
 
 RAVINE_CACHE_KEY=
+unset RAVINE_BATCH_CACHE_DIR RAVINE_ENGINE_PLAN_FILE
 
 # batch_cache_prepare OUT_DIR SCOPE...: runs one memoized `cache.mjs batch-get --json` lookup for
 # all SCOPES and materializes `<safe_scope>.hit` (formatted cached verdict line) or
@@ -159,15 +160,62 @@ pid_has_exited() {
   return 1
 }
 
+# pgid_has_live_members PGID: returns 0 if any non-zombie process belongs to process group PGID.
+pgid_has_live_members() {
+  local pgid=$1
+  kill -0 -- "-$pgid" 2>/dev/null || return 1
+  ps -axo pgid=,stat= 2>/dev/null | awk -v g="$pgid" '
+    $1 == g && $2 !~ /Z/ { found = 1; exit }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+# drain_worker_pgid PID RC_FILE: top-level helper called BEFORE `wait "$pid"` and
+# `remove_bg_pid "$pid"` once a worker is detected finished. When the worker died without writing
+# RC_FILE (e.g. SIGKILL) or exited with non-zero rc, confirms PID itself has exited and signals
+# and drains any surviving members of process group `-$pid` (TERM -> wait -> KILL) before
+# `wait "$pid"` reaps the zombie. Never signals `-$pid` when RAVINE_IN_BG_WORKER=1.
+drain_worker_pgid() {
+  local pid=$1 rc_file=$2 file_rc="" tries=0
+  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] || return 0
+  if [ -f "$rc_file" ]; then
+    file_rc=$(cat "$rc_file" 2>/dev/null || true)
+    if [ "$file_rc" = "0" ]; then
+      return 0
+    fi
+    while ! pid_has_exited "$pid" && [ "$tries" -lt 50 ]; do
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+  fi
+  pid_has_exited "$pid" || return 0
+  pgid_has_live_members "$pid" || return 0
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  tries=0
+  while [ "$tries" -lt 20 ]; do
+    pgid_has_live_members "$pid" || return 0
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  if pgid_has_live_members "$pid"; then
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+      pgid_has_live_members "$pid" || return 0
+      sleep 0.05
+      tries=$((tries + 1))
+    done
+  fi
+}
+
 # run_step_bg NAME LOG COMMAND...: runs one check in its own process group (when top-level) in the
 # background, capturing its output in LOG, writing its exit status atomically to LOG.rc before exit,
 # and recording its PID in RAVINE_LAST_BG_PID.
-# Worker subshells never touch parent state or RAM disks (reusing the parent's TMPDIR/ATELIER_TMP
-# when a RAM disk is active) and clean up only their own child jobs and temporary files on exit.
+# Worker subshells never mount RAM disks (callers manage RAM disk setup in the parent) and clean up
+# only their own child jobs, temporary files, and (as defense-in-depth) any worker-owned RAM disk.
 run_step_bg() {
-  local name=$1 log=$2 rc_file="${2}.rc" parent_has_ramdisk=0 use_pgid=1
+  local name=$1 log=$2 rc_file="${2}.rc" use_pgid=1
   shift 2
-  [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
   [ "${RAVINE_IN_BG_WORKER:-0}" = "1" ] && use_pgid=0
   rm -f "$rc_file" "${rc_file}.tmp"
   [ "$use_pgid" -eq 1 ] && set -m
@@ -182,23 +230,27 @@ run_step_bg() {
     RAVINE_RAMDISK_MNT=
     RAVINE_RC_FILE=$rc_file
     worker_rc=1
-    if [ "$parent_has_ramdisk" -eq 1 ]; then
-      export RAVINE_NO_RAMDISK=1
-    fi
+    export RAVINE_NO_RAMDISK=1
     worker_cleanup() {
-      if [ -n "${RAVINE_READY_FILE:-}" ]; then
-        touch "$RAVINE_READY_FILE" 2>/dev/null || true
-        RAVINE_READY_FILE=
-      fi
+      local rc_out=${worker_rc:-1}
       stop_bg_jobs
       cleanup_temp_dirs
-      if [ -n "${RAVINE_DONE_FILE:-}" ]; then
-        touch "$RAVINE_DONE_FILE" 2>/dev/null || true
-        RAVINE_DONE_FILE=
+      if [ -n "${RAVINE_RAMDISK_MNT:-}" ] || [ -n "${RAVINE_RAMDISK_CONTAINER:-}" ] || [ -n "${RAVINE_RAMDISK_DEV:-}" ]; then
+        cleanup_ramdisk || true
       fi
       if [ -n "${RAVINE_RC_FILE:-}" ] && [ ! -f "$RAVINE_RC_FILE" ]; then
-        printf '%s\n' "${worker_rc:-1}" >"${RAVINE_RC_FILE}.tmp" 2>/dev/null &&
+        printf '%s\n' "$rc_out" >"${RAVINE_RC_FILE}.tmp" 2>/dev/null &&
           mv "${RAVINE_RC_FILE}.tmp" "$RAVINE_RC_FILE" 2>/dev/null || true
+      fi
+      if [ "$rc_out" -eq 0 ] || [ "${RAVINE_FAIL_FAST:-1}" = "0" ]; then
+        if [ -n "${RAVINE_READY_FILE:-}" ]; then
+          touch "$RAVINE_READY_FILE" 2>/dev/null || true
+          RAVINE_READY_FILE=
+        fi
+        if [ -n "${RAVINE_DONE_FILE:-}" ]; then
+          touch "$RAVINE_DONE_FILE" 2>/dev/null || true
+          RAVINE_DONE_FILE=
+        fi
       fi
     }
     trap 'worker_cleanup' EXIT
@@ -249,6 +301,7 @@ wait_job_group() {
         pid=${pids[$i]}
         rc_file="${logs[$i]}.rc"
         if [ -f "$rc_file" ] || { [ "$check_proc" -eq 1 ] && pid_has_exited "$pid"; }; then
+          drain_worker_pgid "$pid" "$rc_file"
           rc=0
           wait "$pid" || rc=$?
           done_flags[$i]=1
@@ -305,10 +358,10 @@ tests() {
   if batch_cache_prepare "$batch_dir" website-tests plan-tests workshop-tests ci-checks-tests; then
     batch_ok=1
     export RAVINE_BATCH_CACHE_DIR="$batch_dir"
-    if [ -f "$batch_dir/website-tests.miss" ] \
-      || [ -f "$batch_dir/plan-tests.miss" ] \
-      || [ -f "$batch_dir/workshop-tests.miss" ] \
-      || [ -f "$batch_dir/ci-checks-tests.miss" ]; then
+    if [ ! -f "$batch_dir/website-tests.hit" ] \
+      || [ ! -f "$batch_dir/plan-tests.hit" ] \
+      || [ ! -f "$batch_dir/workshop-tests.hit" ] \
+      || [ ! -f "$batch_dir/ci-checks-tests.hit" ]; then
       need_ramdisk=1
     fi
   else
@@ -634,7 +687,7 @@ default_sim_threads() {
 
 # engine_plan_inspect PLAN_FILE...: validates one or more `cache.mjs engine-plan --json` files and
 # emits newline-separated `key=value` summary fields on stdout. Exits non-zero if any plan file is
-# invalid, has `!graphOk`, or has `total === 0`.
+# invalid, has `!graphOk`, has `total === 0`, or contains any unrecognized scope `kind`.
 engine_plan_inspect() {
   node -e '
     const fs = require("node:fs");
@@ -643,6 +696,7 @@ engine_plan_inspect() {
     let hitsCount = 0;
     let missesCount = 0;
     let totalCount = 0;
+    let preflightTotal = 0;
     let preflightMiss = 0;
     let prodTotal = 0;
     let tinyTotal = 0;
@@ -664,21 +718,27 @@ engine_plan_inspect() {
       missesCount += p.misses.length;
       totalCount += p.total;
       for (const h of p.hits) {
-        if (h.kind === "test-prod") prodTotal += 1;
+        if (!h || typeof h !== "object") process.exit(1);
+        if (h.kind === "preflight") preflightTotal += 1;
+        else if (h.kind === "test-prod") prodTotal += 1;
         else if (h.kind === "test-tiny") tinyTotal += 1;
         else if (h.kind === "sim") simsTotal += 1;
+        else process.exit(1);
       }
       for (const m of p.misses) {
-        if (m.kind === "preflight") preflightMiss = 1;
+        if (!m || typeof m !== "object") process.exit(1);
+        if (m.kind === "preflight") { preflightTotal += 1; preflightMiss = 1; }
         else if (m.kind === "test-prod") { prodTotal += 1; prodMiss.push(m.name); }
         else if (m.kind === "test-tiny") { tinyTotal += 1; tinyMiss.push(m.name); }
         else if (m.kind === "sim") { simsTotal += 1; simsMiss.push(m.name); }
+        else process.exit(1);
       }
     }
     const out = [
       `hits_count=${hitsCount}`,
       `misses_count=${missesCount}`,
       `total_count=${totalCount}`,
+      `preflight_total=${preflightTotal}`,
       `preflight_miss=${preflightMiss}`,
       `prod_total=${prodTotal}`,
       `prod_miss_count=${prodMiss.length}`,
@@ -695,44 +755,6 @@ engine_plan_inspect() {
   ' "$@"
 }
 
-# engine_plan_needs_ramdisk PLAN_FILE: exits 0 iff PLAN_FILE requires a RAM disk (any missed
-# prod/tiny test module, or invalid/unparseable plan file — fail closed).
-engine_plan_needs_ramdisk() {
-  local plan_file=$1
-  [ -f "$plan_file" ] || return 0
-  node -e '
-    const fs = require("node:fs");
-    try {
-      const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      if (!p || p.graphOk !== true || !Number.isInteger(p.total) || p.total <= 0 || !Array.isArray(p.misses)) {
-        process.exit(0);
-      }
-      const needs = p.misses.some((m) => m && (m.kind === "test-prod" || m.kind === "test-tiny"));
-      process.exit(needs ? 0 : 1);
-    } catch {
-      process.exit(0);
-    }
-  ' "$plan_file"
-}
-
-# engine_plan_has_misses PLAN_FILE: exits 0 iff PLAN_FILE has any missed scope or is invalid.
-engine_plan_has_misses() {
-  local plan_file=$1
-  [ -f "$plan_file" ] || return 0
-  node -e '
-    const fs = require("node:fs");
-    try {
-      const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      if (!p || p.graphOk !== true || !Number.isInteger(p.total) || p.total <= 0 || !Array.isArray(p.misses)) {
-        process.exit(0);
-      }
-      process.exit(p.misses.length > 0 ? 0 : 1);
-    } catch {
-      process.exit(0);
-    }
-  ' "$plan_file"
-}
-
 # engine_plan_batch_put PROD_COUNTS_FILE TINY_COUNTS_FILE PLAN_FILE...: builds the batch-put
 # payload from ONLY the newly-passed cacheable missed items in PLAN_FILE... (with their pre-computed
 # expectedKey) and records them atomically via `cache.mjs batch-put`.
@@ -741,6 +763,7 @@ engine_plan_batch_put() {
   shift 2
   [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 0
   put_json=$(mktemp "${TMPDIR:-/tmp}/ravine-engine-batch-put.XXXXXX") || return 0
+  RAVINE_TEMP_DIRS+=("$put_json")
   put_count=$(node -e '
     const fs = require("node:fs");
     const prodCountsFile = process.argv[1];
@@ -883,10 +906,10 @@ zig_engine_tests_chain() {
 # (`test_c_api` runs in `.debug` inside `zig build test`), using granular per-module receipts
 # shared with `zig_engine` (`engine-preflight`, `engine-test-prod:*`, `engine-test-tiny:*`).
 zig_engine_tests() {
-  local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_prod plan_tiny inspect_out
-  local use_plan=0 hits_count=0 misses_count=0 total_count=0 preflight_miss=1
+  local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_tests inspect_out
+  local use_plan=0 hits_count=0 misses_count=0 total_count=0 preflight_total=0 preflight_miss=1
   local prod_total=0 prod_miss_count=0 prod_miss_csv=""
-  local tiny_total=0 tiny_miss_count=0 tiny_miss_csv=""
+  local tiny_total=0 tiny_miss_count=0 tiny_miss_csv="" sims_total=0
   local k v prod_counts tiny_counts p1 p2
   prefer_direct_git
   zig_present "$zig" || return 1
@@ -896,20 +919,19 @@ zig_engine_tests() {
 
   work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-tests.XXXXXX") || return 1
   RAVINE_TEMP_DIRS+=("$work_dir")
-  plan_prod="$work_dir/plan-prod.json"
-  plan_tiny="$work_dir/plan-tiny.json"
+  plan_tests="$work_dir/plan-tests.json"
   prod_counts="$work_dir/prod.counts"
   tiny_counts="$work_dir/tiny.counts"
 
   if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
-    if node "$ROOT/tools/ci/cache.mjs" engine-plan prod --root "$ROOT" --json >"$plan_prod" 2>/dev/null \
-      && node "$ROOT/tools/ci/cache.mjs" engine-plan tiny --root "$ROOT" --json >"$plan_tiny" 2>/dev/null \
-      && inspect_out=$(engine_plan_inspect "$plan_prod" "$plan_tiny" 2>/dev/null); then
+    if node "$ROOT/tools/ci/cache.mjs" engine-plan tests --root "$ROOT" --json >"$plan_tests" 2>/dev/null \
+      && inspect_out=$(engine_plan_inspect "$plan_tests" 2>/dev/null); then
       while IFS='=' read -r k v; do
         case "$k" in
           hits_count) hits_count=$v ;;
           misses_count) misses_count=$v ;;
           total_count) total_count=$v ;;
+          preflight_total) preflight_total=$v ;;
           preflight_miss) preflight_miss=$v ;;
           prod_total) prod_total=$v ;;
           prod_miss_count) prod_miss_count=$v ;;
@@ -917,12 +939,13 @@ zig_engine_tests() {
           tiny_total) tiny_total=$v ;;
           tiny_miss_count) tiny_miss_count=$v ;;
           tiny_miss_csv) tiny_miss_csv=$v ;;
+          sims_total) sims_total=$v ;;
         esac
       done <<< "$inspect_out"
-      if [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ]; then
+      if [ "$preflight_total" -eq 1 ] && [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ] && [ "$sims_total" -eq 0 ]; then
         use_plan=1
       else
-        echo "engine-tests: engine-plan root counts (prod=$prod_total, tiny=$tiny_total) differed from build.zig (prod=$expected_prod, tiny=$expected_tiny); running full uncached suite" >&2
+        echo "engine-tests: engine-plan root counts (preflight=$preflight_total, prod=$prod_total, tiny=$tiny_total, sims=$sims_total) differed from build.zig (preflight=1, prod=$expected_prod, tiny=$expected_tiny, sims=0); running full uncached suite" >&2
       fi
     else
       echo "engine-tests: engine-plan unavailable; falling back to full uncached suite" >&2
@@ -996,7 +1019,7 @@ zig_engine_tests() {
   fi
 
   if [ "$use_plan" -eq 1 ]; then
-    engine_plan_batch_put "$prod_counts" "$tiny_counts" "$plan_prod" "$plan_tiny"
+    engine_plan_batch_put "$prod_counts" "$tiny_counts" "$plan_tests"
   fi
   rm -rf "$work_dir"
   if [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ]; then
@@ -1029,10 +1052,10 @@ zig_engine_sims() {
           sims_miss_csv) sims_miss_csv=$v ;;
         esac
       done <<< "$inspect_out"
-      if [ "$sims_total" -eq 6 ]; then
+      if [ "$sims_total" -eq 6 ] && [ "$total_count" -eq 6 ]; then
         use_plan=1
       else
-        echo "engine-sims: unexpected simulator count $sims_total from engine-plan; running all 6 uncached" >&2
+        echo "engine-sims: unexpected simulator count (sims=$sims_total, total=$total_count) from engine-plan; running all 6 uncached" >&2
       fi
     else
       echo "engine-sims: engine-plan unavailable; falling back to running all 6 simulators uncached" >&2
@@ -1083,7 +1106,7 @@ zig_engine_sims() {
 zig_engine() {
   local ready_file=${1:-} done_file=${2:-} fast_done_file=${3:-} parent_pid=${4:-} app_done_file=${5:-} app_pid=${6:-}
   local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_all inspect_out
-  local use_plan=0 hits_count=0 misses_count=0 total_count=0 preflight_miss=1
+  local use_plan=0 hits_count=0 misses_count=0 total_count=0 preflight_total=0 preflight_miss=1
   local prod_total=0 prod_miss_count=0 prod_miss_csv=""
   local tiny_total=0 tiny_miss_count=0 tiny_miss_csv=""
   local sims_total=6 sims_miss_count=6 sims_miss_csv=""
@@ -1100,15 +1123,20 @@ zig_engine() {
       RAVINE_READY_FILE=
     fi
   }
+  signal_ready_on_failure() {
+    if [ "${RAVINE_FAIL_FAST:-1}" = "0" ] && [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ]; then
+      signal_ready
+    fi
+  }
   prefer_direct_git
   if ! zig_present "$zig" || ! zig_tests_selfcheck; then
-    signal_ready
+    signal_ready_on_failure
     return 1
   fi
-  expected_prod=$(tested_roots prod) || { signal_ready; return 1; }
-  expected_tiny=$(tested_roots tiny) || { signal_ready; return 1; }
+  expected_prod=$(tested_roots prod) || { signal_ready_on_failure; return 1; }
+  expected_tiny=$(tested_roots tiny) || { signal_ready_on_failure; return 1; }
 
-  work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || { signal_ready; return 1; }
+  work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || { signal_ready_on_failure; return 1; }
   RAVINE_TEMP_DIRS+=("$work_dir")
   plan_all="$work_dir/plan-all.json"
   prod_counts="$work_dir/prod.counts"
@@ -1126,6 +1154,7 @@ zig_engine() {
           hits_count) hits_count=$v ;;
           misses_count) misses_count=$v ;;
           total_count) total_count=$v ;;
+          preflight_total) preflight_total=$v ;;
           preflight_miss) preflight_miss=$v ;;
           prod_total) prod_total=$v ;;
           prod_miss_count) prod_miss_count=$v ;;
@@ -1138,10 +1167,10 @@ zig_engine() {
           sims_miss_csv) sims_miss_csv=$v ;;
         esac
       done <<< "$inspect_out"
-      if [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ] && [ "$sims_total" -eq 6 ]; then
+      if [ "$preflight_total" -eq 1 ] && [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ] && [ "$sims_total" -eq 6 ]; then
         use_plan=1
       else
-        echo "engine: engine-plan counts (prod=$prod_total, tiny=$tiny_total, sims=$sims_total) differed from build.zig; running full uncached suite" >&2
+        echo "engine: engine-plan counts (preflight=$preflight_total, prod=$prod_total, tiny=$tiny_total, sims=$sims_total) differed from build.zig; running full uncached suite" >&2
       fi
     else
       echo "engine: engine-plan unavailable; falling back to full uncached suite" >&2
@@ -1174,7 +1203,7 @@ zig_engine() {
 
   if [ "$preflight_miss" -eq 1 ]; then
     if ! zig_engine_preflight "$zig"; then
-      signal_ready
+      signal_ready_on_failure
       rm -rf "$work_dir"
       return 1
     fi
@@ -1190,7 +1219,11 @@ zig_engine() {
     fi
     wait_barrier_file "$app_done_file" "$app_pid"
     if [ -n "$app_done_file" ] && [ ! -f "$app_done_file" ]; then
-      echo "zig_engine: aborted before tests/sims (app exited before completing)" >&2
+      if [ -n "$parent_pid" ] && [ "$app_pid" = "$parent_pid" ]; then
+        echo "zig_engine: aborted before tests/sims (parent exited before app completed)" >&2
+      else
+        echo "zig_engine: aborted before tests/sims (app exited before completing)" >&2
+      fi
       rm -rf "$work_dir"
       return 1
     fi
@@ -1210,7 +1243,9 @@ zig_engine() {
       RAVINE_BG_PIDS=()
     elif [ "$sims_miss_count" -gt 0 ]; then
       local sim_contended=0
-      [ "${RAVINE_IN_BG_WORKER:-0}" = "1" ] && sim_contended=1
+      if [ "${RAVINE_IN_BG_WORKER:-0}" = "1" ] && { [ -z "$fast_done_file" ] || [ -z "$app_done_file" ]; }; then
+        sim_contended=1
+      fi
       if ! zig_run_sims "$zig" "$sim_contended" "$sims_total" "$sims_miss_count" "$sims_miss_csv"; then
         rm -rf "$work_dir"
         return 1
@@ -1245,24 +1280,23 @@ zig_engine() {
 }
 
 # count_csv_items CSV: prints the count of non-empty comma-separated entries in CSV, failing closed
-# on empty input or any empty segment (`a,,b`, `,a`, `a,`).
+# on empty input, newlines, or any empty segment (`a,,b`, `,a`, `a,`). Bash 3.2-safe, unset-IFS-safe,
+# and immune to pathname globbing.
 count_csv_items() {
-  local csv=$1 count=0 item old_ifs=$IFS
+  local csv=$1 items=() item
   [ -n "$csv" ] || { echo "empty comma-separated selector list" >&2; return 1; }
   case "$csv" in
-    ,* | *, | *,,*)
+    ,* | *, | *,,* | *$'\n'*)
       echo "malformed comma-separated selector list: $csv" >&2
       return 1
       ;;
   esac
-  IFS=','
-  for item in $csv; do
-    [ -n "$item" ] || { IFS=$old_ifs; echo "empty entry in selector list: $csv" >&2; return 1; }
-    count=$((count + 1))
+  IFS=',' read -r -a items <<< "$csv"
+  [ "${#items[@]}" -gt 0 ] || return 1
+  for item in "${items[@]}"; do
+    [ -n "$item" ] || { echo "empty entry in selector list: $csv" >&2; return 1; }
   done
-  IFS=$old_ifs
-  [ "$count" -gt 0 ] || return 1
-  printf '%s\n' "$count"
+  printf '%s\n' "${#items[@]}"
 }
 
 # tested_roots [prod|tiny] [BUILD_ZIG]: how many modules of BUILD_ZIG's table run their tests for
@@ -1365,7 +1399,8 @@ EOF
     fi
     [ "$(count_csv_items "test_command")" = "1" ] || { echo "check.sh: count_csv_items failed on single item" >&2; status=1; }
     [ "$(count_csv_items "source_check,test_command,io")" = "3" ] || { echo "check.sh: count_csv_items failed on 3 items" >&2; status=1; }
-    for bad_csv in "" "," ",a" "a," "a,,b"; do
+    [ "$(count_csv_items "a,*,b")" = "3" ] || { echo "check.sh: count_csv_items expanded globs" >&2; status=1; }
+    for bad_csv in "" "," ",a" "a," "a,,b" $'a\nb'; do
       if count_csv_items "$bad_csv" >/dev/null 2>&1; then
         echo "check.sh: count_csv_items accepted malformed '$bad_csv'" >&2
         status=1
@@ -1633,7 +1668,11 @@ mac_app() {
   zig_present "$zig" || return 1
   setup_ramdisk
   swift_tests_selfcheck || return 1
-  wait_barrier_file "$wait_file" "$engine_pid"
+  wait_barrier_file "$wait_file" "${parent_pid:-$engine_pid}"
+  if [ -n "$wait_file" ] && [ ! -f "$wait_file" ]; then
+    echo "mac_app: aborted before build-engine-lib (parent exited before engine preflight completed)" >&2
+    return 1
+  fi
   RAVINE_SKIP_HELPER_CODESIGN=1 ZIG=$zig "$app/Scripts/build-engine-lib.sh" safe || return 1
   zig_build "$zig" e2e-engine --prefix "$app/.zig-out" || return 1
   (cd "$app" && swift build --build-tests -Xswiftc -warnings-as-errors) || return 1
@@ -1832,8 +1871,10 @@ website_deps_barrier() {
   if [ "$rc" -eq 0 ]; then
     touch "$ok_file" 2>/dev/null || rc=1
   fi
-  touch "$ready_file" 2>/dev/null || true
-  RAVINE_READY_FILE=
+  if [ "$rc" -eq 0 ] || { [ "${RAVINE_FAIL_FAST:-1}" = "0" ] && [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ]; }; then
+    touch "$ready_file" 2>/dev/null || true
+    RAVINE_READY_FILE=
+  fi
   return "$rc"
 }
 
@@ -1885,7 +1926,9 @@ run_parallel_waves() {
       ep_pid=$!
       RAVINE_BG_PIDS=("$bp_pid" "$ep_pid")
       if wait "$bp_pid"; then batch_ok=1; fi
+      remove_bg_pid "$bp_pid"
       if wait "$ep_pid"; then engine_plan_ok=1; else rm -f "$engine_plan_file"; fi
+      remove_bg_pid "$ep_pid"
       RAVINE_BG_PIDS=()
     fi
   fi
@@ -1898,14 +1941,14 @@ run_parallel_waves() {
     need_ramdisk=1
     [ "$mode" != "fast" ] && engine_or_app_ran=1
   else
-    if [ -f "$batch_dir/website-tests.miss" ] \
-      || [ -f "$batch_dir/plan-tests.miss" ] \
-      || [ -f "$batch_dir/workshop-tests.miss" ] \
-      || [ -f "$batch_dir/ci-checks-tests.miss" ]; then
+    if [ ! -f "$batch_dir/website-tests.hit" ] \
+      || [ ! -f "$batch_dir/plan-tests.hit" ] \
+      || [ ! -f "$batch_dir/workshop-tests.hit" ] \
+      || [ ! -f "$batch_dir/ci-checks-tests.hit" ]; then
       need_ramdisk=1
     fi
     if [ "$mode" != "fast" ]; then
-      if [ "$(uname -s)" = "Darwin" ] && [ -f "$batch_dir/app.miss" ]; then
+      if [ "$(uname -s)" = "Darwin" ] && [ ! -f "$batch_dir/app.hit" ]; then
         need_ramdisk=1
         engine_or_app_ran=1
       fi
@@ -1913,10 +1956,39 @@ run_parallel_waves() {
         need_ramdisk=1
         engine_or_app_ran=1
       else
-        if engine_plan_needs_ramdisk "$engine_plan_file"; then
+        local ep_inspect ep_k ep_v ep_expected_prod="" ep_expected_tiny=""
+        local ep_preflight_total=0 ep_prod_total=0 ep_tiny_total=0 ep_sims_total=0
+        local ep_prod_miss_count=0 ep_tiny_miss_count=0 ep_misses_count=0
+        if ep_expected_prod=$(tested_roots prod 2>/dev/null) \
+          && ep_expected_tiny=$(tested_roots tiny 2>/dev/null) \
+          && ep_inspect=$(engine_plan_inspect "$engine_plan_file" 2>/dev/null); then
+          while IFS='=' read -r ep_k ep_v; do
+            case "$ep_k" in
+              misses_count) ep_misses_count=$ep_v ;;
+              preflight_total) ep_preflight_total=$ep_v ;;
+              prod_total) ep_prod_total=$ep_v ;;
+              prod_miss_count) ep_prod_miss_count=$ep_v ;;
+              tiny_total) ep_tiny_total=$ep_v ;;
+              tiny_miss_count) ep_tiny_miss_count=$ep_v ;;
+              sims_total) ep_sims_total=$ep_v ;;
+            esac
+          done <<< "$ep_inspect"
+          if [ "$ep_preflight_total" -eq 1 ] \
+            && [ "$ep_prod_total" -eq "$ep_expected_prod" ] \
+            && [ "$ep_tiny_total" -eq "$ep_expected_tiny" ] \
+            && [ "$ep_sims_total" -eq 6 ]; then
+            if [ "$ep_prod_miss_count" -gt 0 ] || [ "$ep_tiny_miss_count" -gt 0 ]; then
+              need_ramdisk=1
+            fi
+            if [ "$ep_misses_count" -gt 0 ]; then
+              engine_or_app_ran=1
+            fi
+          else
+            need_ramdisk=1
+            engine_or_app_ran=1
+          fi
+        else
           need_ramdisk=1
-        fi
-        if engine_plan_has_misses "$engine_plan_file"; then
           engine_or_app_ran=1
         fi
       fi
@@ -2009,6 +2081,7 @@ run_parallel_waves() {
         pid=${pids[$i]}
         rc_file="${logs[$i]}.rc"
         if [ -f "$rc_file" ] || { [ "$check_proc" -eq 1 ] && pid_has_exited "$pid"; }; then
+          drain_worker_pgid "$pid" "$rc_file"
           rc=0
           wait "$pid" || rc=$?
           done_flags[$i]=1

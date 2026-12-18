@@ -6,7 +6,7 @@
 //   cache.mjs get <scope> [--root <dir>] [--cache-dir <dir>] [--print-key] [--json]
 //   cache.mjs put <scope> --verdict <text> --count <n> [--expected-key <hex>] [--root <dir>] [--cache-dir <dir>] [--json]
 //   cache.mjs batch-get <scope1> [<scope2> ...] [--root <dir>] [--cache-dir <dir>] [--json]
-//   cache.mjs engine-plan <prod|tiny|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]
+//   cache.mjs engine-plan <prod|tiny|tests|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]
 //   cache.mjs batch-put [--root <dir>] [--cache-dir <dir>] [--input <file>] [--json]
 //   cache.mjs selfcheck
 
@@ -2892,17 +2892,21 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
         fallbackReason = `failed to parse b.addFmt in engine/build.zig: ${buildGraph.fmtError ?? 'unknown error'}`;
       } else {
         const preflightPaths = [
-          'engine/build.zig',
-          'engine/build.zig.zon',
-          'engine/include',
-          'engine/src',
-          'engine/check',
-          'engine/sim',
-          'engine/test',
-          ...buildGraph.fmtPaths,
-          'extensions',
-          'vm/image/guest-setup.sh',
-          ...CI_INPUTS,
+          ...new Set([
+            'engine/build.zig',
+            'engine/build.zig.zon',
+            'engine/include',
+            'engine/src',
+            'engine/check',
+            'engine/sim',
+            'engine/test',
+            ...buildGraph.fmtPaths,
+            ...buildGraph.anonymousImports.values(),
+            ...buildGraph.boundaryCPaths,
+            'extensions',
+            'vm/image/guest-setup.sh',
+            ...CI_INPUTS,
+          ]),
         ];
         resolvedFiles = listClosureFiles(absRoot, preflightPaths, env, session);
       }
@@ -3483,17 +3487,17 @@ export function batchGetCachedVerdicts({ root, scopes, cacheDir, env = process.e
 
 /**
  * Computes keys and checks cache receipts for every granular scope in an engine group
- * (`prod`, `tiny`, `sims`, or `all`) inside ONE memoized pass.
+ * (`prod`, `tiny`, `tests`, `sims`, or `all`) inside ONE memoized pass.
  * @param {{
  *   root: string,
- *   group: 'prod' | 'tiny' | 'sims' | 'all',
+ *   group: 'prod' | 'tiny' | 'tests' | 'sims' | 'all',
  *   cacheDir?: string,
  *   env?: NodeJS.ProcessEnv,
  *   toolchain?: Record<string, string>,
  * }} options
  */
 export function computeEnginePlan({ root, group, cacheDir, env = process.env, toolchain }) {
-  if (group !== 'prod' && group !== 'tiny' && group !== 'sims' && group !== 'all') {
+  if (group !== 'prod' && group !== 'tiny' && group !== 'tests' && group !== 'sims' && group !== 'all') {
     throw new Error(`unknown engine-plan group: ${String(group)}`);
   }
   const absRoot = resolve(root);
@@ -3515,7 +3519,7 @@ export function computeEnginePlan({ root, group, cacheDir, env = process.env, to
 
   /** @type {{ scope: string, kind: 'preflight' | 'test-prod' | 'test-tiny' | 'sim', name: string, step: string | null }[]} */
   const items = [];
-  if (group === 'prod' || group === 'all') {
+  if (group === 'prod' || group === 'tests' || group === 'all') {
     items.push({ scope: 'engine-preflight', kind: 'preflight', name: 'preflight', step: null });
     for (const m of buildGraph.modules) {
       if (m.tested) {
@@ -3523,7 +3527,7 @@ export function computeEnginePlan({ root, group, cacheDir, env = process.env, to
       }
     }
   }
-  if (group === 'tiny' || group === 'all') {
+  if (group === 'tiny' || group === 'tests' || group === 'all') {
     for (const m of buildGraph.modules) {
       if (m.tested && m.tiny) {
         items.push({ scope: `engine-test-tiny:${m.name}`, kind: 'test-tiny', name: m.name, step: m.step });
@@ -3917,7 +3921,7 @@ function cli(argv) {
         '  cache.mjs get <scope> [--root <dir>] [--cache-dir <dir>] [--print-key] [--json]',
         '  cache.mjs put <scope> --verdict <text> --count <n> [--expected-key <hex>] [--root <dir>] [--cache-dir <dir>] [--json]',
         '  cache.mjs batch-get <scope1> [<scope2> ...] [--root <dir>] [--cache-dir <dir>] [--json]',
-        '  cache.mjs engine-plan <prod|tiny|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]',
+        '  cache.mjs engine-plan <prod|tiny|tests|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]',
         '  cache.mjs batch-put [--root <dir>] [--cache-dir <dir>] [--input <file>] [--json]',
         '  cache.mjs selfcheck',
       ].join('\n') + '\n',
@@ -4005,8 +4009,8 @@ function cli(argv) {
         return 2;
       }
     }
-    if (group !== 'prod' && group !== 'tiny' && group !== 'sims' && group !== 'all') {
-      process.stderr.write(`error: engine-plan requires group <prod|tiny|sims|all> (got '${String(group ?? '')}')\n`);
+    if (group !== 'prod' && group !== 'tiny' && group !== 'tests' && group !== 'sims' && group !== 'all') {
+      process.stderr.write(`error: engine-plan requires group <prod|tiny|tests|sims|all> (got '${String(group ?? '')}')\n`);
       return 2;
     }
     try {

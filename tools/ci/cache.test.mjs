@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -1267,13 +1268,24 @@ test('batch-get, engine-plan, and batch-put match single-scope keys identically,
       /unknown cache scope/,
     );
 
-    // Group subsets partition `all` cleanly (prod + tiny + sims === all).
+    // Group subsets partition `all` cleanly (prod + tiny === tests; tests + sims === all).
     const planProd = computeEnginePlan({ root: repo, group: 'prod', cacheDir, env, toolchain: ENGINE_TC });
     const planTiny = computeEnginePlan({ root: repo, group: 'tiny', cacheDir, env, toolchain: ENGINE_TC });
+    const planTests = computeEnginePlan({ root: repo, group: 'tests', cacheDir, env, toolchain: ENGINE_TC });
     const planSims = computeEnginePlan({ root: repo, group: 'sims', cacheDir, env, toolchain: ENGINE_TC });
     assert.equal(planSims.total, 6);
     assert.ok(planProd.misses[0].scope === 'engine-preflight');
-    assert.equal(planProd.total + planTiny.total + planSims.total, planAll.total);
+    assert.equal(planTests.total, planProd.total + planTiny.total);
+    assert.equal(planTests.total + planSims.total, planAll.total);
+    assert.deepEqual(
+      planTests.misses.map((m) => [m.scope, m.kind, m.key]),
+      [...planProd.misses, ...planTiny.misses].map((m) => [m.scope, m.kind, m.key]),
+    );
+    assert.equal(
+      planTests.misses.some((m) => m.kind === 'sim'),
+      false,
+      'engine-plan tests must not include simulators',
+    );
 
     // Simulate mid-run edit to matcher.zig before batch-put: matcher-sim MUST be rejected (TOCTOU) while sim & storage-sim?
     // (storage-sim imports matcher too, so edit engine/sim/matcher_sim.zig to isolate matcher-sim only!)
@@ -1346,6 +1358,17 @@ test('batch-get, engine-plan, and batch-put match single-scope keys identically,
     const parsedCliPlan = JSON.parse(cliPlan.stdout);
     assert.equal(parsedCliPlan.group, 'sims');
     assert.equal(parsedCliPlan.total, 6);
+
+    const cliTestsPlan = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'engine-plan', 'tests', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(cliTestsPlan.status, 0, cliTestsPlan.stderr);
+    const parsedCliTestsPlan = JSON.parse(cliTestsPlan.stdout);
+    assert.equal(parsedCliTestsPlan.group, 'tests');
+    assert.equal(parsedCliTestsPlan.total, planTests.total);
+    assert.equal(parsedCliTestsPlan.misses[0]?.scope, 'engine-preflight');
 
     const cliBatchGet = spawnSync(
       process.execPath,
@@ -1495,6 +1518,22 @@ test('real repository engine/build.zig parses cleanly and computes narrow granul
   assert.equal(plan.uncacheable, false, 'every real engine granular scope must be cacheable without fallback');
   assert.equal(plan.hits.length, 0);
   assert.equal(plan.misses.length, plan.total);
+
+  const testsPlan = computeEnginePlan({
+    root: REPO_ROOT,
+    group: 'tests',
+    cacheDir: join(resolveTmpDir(process.env), 'ravine-nonexistent-cache-test-dir'),
+    env: cleanEnv(),
+    toolchain: ENGINE_TC,
+  });
+  assert.equal(testsPlan.uncacheable, false);
+  assert.equal(testsPlan.total, plan.total - 6);
+  assert.equal(testsPlan.misses.filter((m) => m.kind === 'preflight').length, 1);
+  assert.equal(testsPlan.misses.filter((m) => m.kind === 'sim').length, 0);
+  assert.deepEqual(
+    testsPlan.misses.map((m) => [m.scope, m.key]),
+    plan.misses.filter((m) => m.kind !== 'sim').map((m) => [m.scope, m.key]),
+  );
 
   const byScope = new Map(plan.misses.map((m) => [m.scope, m]));
   const preflight = byScope.get('engine-preflight');
@@ -1902,5 +1941,64 @@ test('batchPutCachedVerdicts validates semantic scope validity upfront before an
     assert.equal(lines[1][0], 'engine-sim:sim');
     assert.equal(lines[1][1], 'miss');
     assert.equal(lines[1][2], '', 'uncacheable scope must print empty string in TSV key column');
+  });
+});
+
+test('planted fault: 1-byte mutations to check-bitrot files, anonymousImports, and boundaryCPaths invalidate engine-preflight', () => {
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+
+    // Add check-bitrot harness files plus an external anonymous import and external boundary C file
+    // outside engine/src/ and extensions/ so we prove preflight hashes buildGraph.anonymousImports
+    // and buildGraph.boundaryCPaths directly.
+    mkdirSync(join(repo, 'engine/test/acceptance'), { recursive: true });
+    mkdirSync(join(repo, 'shared-assets'), { recursive: true });
+    mkdirSync(join(repo, 'external-c'), { recursive: true });
+    writeFileSync(join(repo, 'engine/test/acceptance/acceptance_runner.zig'), 'pub fn main() void {}\n');
+    writeFileSync(join(repo, 'engine/test/read_bench.zig'), 'pub const bench_v: u32 = 1;\n');
+    writeFileSync(join(repo, 'shared-assets/embedded.txt'), 'asset-v1\n');
+    writeFileSync(join(repo, 'external-c/extra_glue.c'), 'int extra_glue(void) { return 1; }\n');
+
+    const origBuild = readFileSync(join(repo, 'engine/build.zig'), 'utf8');
+    const updatedBuild = origBuild
+      .replace(
+        'mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });',
+        'mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });\n    mod.addAnonymousImport("extra_asset", .{ .root_source_file = b.path("../shared-assets/embedded.txt") });',
+      )
+      .replace(
+        'const shipped = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c" };',
+        'const shipped = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c", "../external-c/extra_glue.c" };',
+      );
+    assert.notEqual(updatedBuild, origBuild);
+    writeFileSync(join(repo, 'engine/build.zig'), updatedBuild);
+    execFileSync(GIT, ['-C', repo, 'add', '.'], { stdio: 'ignore' });
+
+    seedAllEngineScopes(repo, cacheDir, env);
+    const baseline = computeScopeKey({ root: repo, scope: 'engine-preflight', env, toolchain: ENGINE_TC }).key;
+
+    // 1. 1-byte mutation to check-bitrot target `engine/test/acceptance/acceptance_runner.zig`.
+    writeFileSync(join(repo, 'engine/test/acceptance/acceptance_runner.zig'), 'pub fn main() void { }\n');
+    let plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.ok(plan.misses.some((m) => m.scope === 'engine-preflight'), 'acceptance_runner.zig edit must miss engine-preflight');
+    assert.ok(plan.hits.some((h) => h.scope === 'engine-sim:sim'), 'unrelated sim must remain HIT');
+    writeFileSync(join(repo, 'engine/test/acceptance/acceptance_runner.zig'), 'pub fn main() void {}\n');
+
+    // 2. 1-byte mutation to check-bitrot target `engine/test/read_bench.zig`.
+    writeFileSync(join(repo, 'engine/test/read_bench.zig'), 'pub const bench_v: u32 = 2;\n');
+    plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.ok(plan.misses.some((m) => m.scope === 'engine-preflight'), 'read_bench.zig edit must miss engine-preflight');
+    assert.ok(plan.hits.some((h) => h.scope === 'engine-sim:sim'), 'unrelated sim must remain HIT');
+    writeFileSync(join(repo, 'engine/test/read_bench.zig'), 'pub const bench_v: u32 = 1;\n');
+
+    // 3. 1-byte mutation to anonymousImport outside engine/ and extensions/.
+    writeFileSync(join(repo, 'shared-assets/embedded.txt'), 'asset-v2\n');
+    const afterAnon = computeScopeKey({ root: repo, scope: 'engine-preflight', env, toolchain: ENGINE_TC }).key;
+    assert.notEqual(afterAnon, baseline, 'anonymousImports mutation must invalidate engine-preflight');
+    writeFileSync(join(repo, 'shared-assets/embedded.txt'), 'asset-v1\n');
+
+    // 4. 1-byte mutation to linkBoundary C path outside engine/src/.
+    writeFileSync(join(repo, 'external-c/extra_glue.c'), 'int extra_glue(void) { return 2; }\n');
+    const afterBoundaryC = computeScopeKey({ root: repo, scope: 'engine-preflight', env, toolchain: ENGINE_TC }).key;
+    assert.notEqual(afterBoundaryC, baseline, 'boundaryCPaths mutation must invalidate engine-preflight');
   });
 });

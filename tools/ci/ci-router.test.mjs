@@ -109,21 +109,71 @@ function verifyBuildZigSimulatorClosure({
 
   // Discover every simulator step wired into `sims_step` (either directly via
   // `sims_step.dependOn(&<run_var>.step)` or via `const all_sims = [_]struct { ... }{ ... }`
-  // iterated into `sims_step.dependOn(...)`).
-  const simRunVarSet = new Set(
-    [...buildZigSource.matchAll(/sims_step\.dependOn\(&([a-zA-Z0-9_]+)\.step\)/g)].map((m) => m[1]),
-  );
+  // iterated into `sims_step.dependOn(<var>.step)`). Reject any unrecognized argument shape.
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {Set<string>} */
+  const simRunVarSet = new Set();
   const allSimsBlock = buildZigSource.match(
     /const\s+all_sims\s*=\s*\[_\]struct\s*\{[^}]*\}\s*\{([\s\S]*?)\};/,
   );
-  if (allSimsBlock && /for\s*\(\s*all_sims\b[\s\S]*?sims_step\.dependOn\([a-zA-Z0-9_]+\.step\)/.test(buildZigSource)) {
-    for (const m of allSimsBlock[1].matchAll(/\.step\s*=\s*&([a-zA-Z0-9_]+)\.step/g)) {
-      simRunVarSet.add(m[1]);
+  const allSimsLoopVars = new Set(
+    [
+      ...buildZigSource.matchAll(
+        /for\s*\(\s*all_sims(?:\s*,\s*[^)]+)?\)\s*\|\s*([a-zA-Z0-9_]+)(?:\s*,\s*[a-zA-Z0-9_]+)*\s*\|/g,
+      ),
+    ].map((m) => m[1]),
+  );
+
+  // Extract every `sims_step.dependOn(<arg>)` call with balanced parentheses so nested calls like
+  // `sims_step.dependOn(helperStep(b))` are captured intact and rejected cleanly.
+  const dependOnRe = /sims_step\.dependOn\(/g;
+  let usedAllSimsLoop = false;
+  let callMatch;
+  while ((callMatch = dependOnRe.exec(buildZigSource)) !== null) {
+    const argStart = callMatch.index + callMatch[0].length;
+    let depth = 1;
+    let pos = argStart;
+    while (pos < buildZigSource.length && depth > 0) {
+      const ch = buildZigSource[pos];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      pos += 1;
+    }
+    if (depth !== 0) {
+      errors.push('unclosed sims_step.dependOn(...) call in build.zig');
+      break;
+    }
+    const arg = buildZigSource.slice(argStart, pos - 1).trim();
+    const directMatch = arg.match(/^&([a-zA-Z0-9_]+)\.step$/);
+    if (directMatch) {
+      simRunVarSet.add(directMatch[1]);
+      continue;
+    }
+    const loopVarMatch = arg.match(/^([a-zA-Z0-9_]+)\.step$/);
+    if (loopVarMatch && allSimsBlock && allSimsLoopVars.has(loopVarMatch[1])) {
+      usedAllSimsLoop = true;
+      continue;
+    }
+    errors.push(`unrecognized sims_step.dependOn(...) argument: ${arg}`);
+  }
+  if (usedAllSimsLoop && allSimsBlock) {
+    for (const m of allSimsBlock[1].matchAll(/\.step\s*=\s*([^,}]+)/g)) {
+      const stepExpr = m[1].trim();
+      const stepMatch = stepExpr.match(/^&([a-zA-Z0-9_]+)\.step$/);
+      if (stepMatch) {
+        simRunVarSet.add(stepMatch[1]);
+      } else {
+        errors.push(`unrecognized all_sims .step expression: ${stepExpr}`);
+      }
     }
   }
   const simRunVars = [...simRunVarSet];
   if (simRunVars.length === 0) {
-    return { ok: false, errors: ['no sims_step.dependOn(...) entries found in build.zig'] };
+    if (errors.length === 0) {
+      errors.push('no sims_step.dependOn(...) entries found in build.zig');
+    }
+    return { ok: false, errors };
   }
 
   // Map each `run_*` variable -> `exe_*` variable -> module name or direct root file.
@@ -131,8 +181,6 @@ function verifyBuildZigSimulatorClosure({
   const entryModules = [];
   /** @type {string[]} */
   const directFiles = [];
-  /** @type {string[]} */
-  const errors = [];
 
   for (const runVar of simRunVars) {
     const runMatch = buildZigSource.match(
@@ -622,6 +670,23 @@ test('simulator closure matches real engine/build.zig for all 6 simulators and c
   assert.ok(
     fault5.errors.some((e) => e.includes('panels_read.zig') && e.includes('server-only module')),
     `expected planted transitive panels_read.zig error, got: ${fault5.errors.join('; ')}`,
+  );
+
+  // Planted fault 6: an unrecognized `sims_step.dependOn(...)` shape must be rejected fail-closed.
+  const plantedUnknownDependOn = buildZigSource.replace(
+    'for (all_sims) |s| sims_step.dependOn(s.step);',
+    'for (all_sims) |s| sims_step.dependOn(s.step);\n        sims_step.dependOn(extraStep(b));',
+  );
+  assert.notEqual(plantedUnknownDependOn, buildZigSource);
+  const fault6 = verifyBuildZigSimulatorClosure({
+    buildZigSource: plantedUnknownDependOn,
+    loopSimSource,
+    loopRuntimeFiles,
+  });
+  assert.equal(fault6.ok, false);
+  assert.ok(
+    fault6.errors.some((e) => e.includes('unrecognized sims_step.dependOn(...) argument: extraStep(b)')),
+    `expected unrecognized sims_step.dependOn error, got: ${fault6.errors.join('; ')}`,
   );
 });
 

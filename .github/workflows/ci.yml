@@ -135,7 +135,8 @@ jobs:
             check-cache-${{ runner.os }}-fast-
       - name: Run fast gate
         run: |
-          mkdir -p "$HOME/.cache/ravine/check-cache"
+          export RAVINE_CHECK_CACHE_DIR="$HOME/.cache/ravine/check-cache"
+          mkdir -p "$RAVINE_CHECK_CACHE_DIR"
           tools/ci/check.sh fast-gate
       - name: Save check verdicts
         if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
@@ -207,7 +208,8 @@ jobs:
       - name: Run engine tests
         id: run-check
         run: |
-          mkdir -p "$HOME/.cache/ravine/check-cache"
+          export RAVINE_CHECK_CACHE_DIR="$HOME/.cache/ravine/check-cache"
+          mkdir -p "$RAVINE_CHECK_CACHE_DIR"
           touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh engine-tests
           if find engine/.zig-cache "$HOME/.cache/zig" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
@@ -236,8 +238,6 @@ jobs:
     if: ${{ needs.detect.outputs.run_engine_sims == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      RAVINE_SIM_THREADS: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -293,7 +293,8 @@ jobs:
       - name: Run engine simulators
         id: run-check
         run: |
-          mkdir -p "$HOME/.cache/ravine/check-cache"
+          export RAVINE_CHECK_CACHE_DIR="$HOME/.cache/ravine/check-cache"
+          mkdir -p "$RAVINE_CHECK_CACHE_DIR"
           touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh engine-sims
           if find engine/.zig-cache "$HOME/.cache/zig" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
@@ -396,7 +397,8 @@ jobs:
       - name: Run Mac app check
         id: run-check
         run: |
-          mkdir -p "$HOME/.cache/ravine/check-cache"
+          export RAVINE_CHECK_CACHE_DIR="$HOME/.cache/ravine/check-cache"
+          mkdir -p "$RAVINE_CHECK_CACHE_DIR"
           touch "$RUNNER_TEMP/pre-check"
           tools/ci/check.sh app
           if find engine/.zig-cache "$HOME/.cache/zig" app/.build -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null | grep -q .; then
