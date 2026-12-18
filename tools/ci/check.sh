@@ -1404,6 +1404,18 @@ app_cross_os() {
   "$ROOT/app/Scripts/test-linux-bundle.sh"
 }
 
+# wait_pid_exit PID: waits until background process PID exits (or becomes a zombie).
+wait_pid_exit() {
+  local pid=${1:-}
+  [ -n "$pid" ] || return 0
+  while kill -0 "$pid" 2>/dev/null; do
+    case "$(ps -o stat= -p "$pid" 2>/dev/null || true)" in
+      "" | *Z*) break ;;
+    esac
+    sleep 0.1
+  done
+}
+
 # The Mac app: its Swift boundary everywhere (`swift_boundary_check`); then, on macOS only, the
 # verdict's own check, the engine's library and its E2E harness
 # into app/.zig-out, the package and its tests with every warning an error, every test, and the
@@ -1481,6 +1493,12 @@ mac_app() {
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
     [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
+    # In `check.sh parallel`, wait for `zig_engine` to finish compiling/testing before running
+    # Swift tests so timing-sensitive tests and @MainActor suites do not contend with 16-core
+    # LLVM compilation (`swift build` and `bundle-app.sh` still overlap fully with `zig_engine`).
+    # When `engine` hits cache, `engine_pid` exits immediately so `swift_tests` runs in parallel
+    # with `bundle-app.sh` with zero delay.
+    wait_pid_exit "$engine_pid"
     RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
   ) </dev/null >"$tests_log" 2>&1 &
   tests_pid=$!

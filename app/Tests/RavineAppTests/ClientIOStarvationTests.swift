@@ -37,14 +37,30 @@ struct ClientIOStarvationTests {
 
             // Wait until every session has converged to `.live` and actively entered its blocking
             // `follow(timeoutMs: 15_000)` call (proving all `sessionCount` followers are blocked
-            // concurrently rather than relying on a fixed sleep).
-            let enterDeadline = ContinuousClock.now + .seconds(5)
-            while ContinuousClock.now < enterDeadline {
+            // concurrently rather than relying on a fixed sleep). Account for @MainActor FIFO
+            // starvation from concurrent synchronous @MainActor sibling suites on low-core runners.
+            let enterWallDeadline = ContinuousClock.now + .seconds(45)
+            let enterTimeout: Duration = .seconds(5)
+            let enterStep: Duration = .milliseconds(5)
+            var enterActive: Duration = .zero
+            var postYields = 0
+            while true {
                 let allLive = sessions.allSatisfy {
                     $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection
                 }
                 if allLive && tracker.count == Self.sessionCount { break }
-                try await Task.sleep(for: .milliseconds(5))
+                if enterActive >= enterTimeout || ContinuousClock.now >= enterWallDeadline {
+                    if postYields < 32 {
+                        postYields += 1
+                        await Task.yield()
+                        continue
+                    }
+                    break
+                }
+                let before = ContinuousClock.now
+                try await Task.sleep(for: enterStep)
+                let waited = ContinuousClock.now - before
+                enterActive += waited > .milliseconds(250) ? enterStep : waited
             }
             let liveCount = sessions.filter {
                 $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection
@@ -105,9 +121,24 @@ struct ClientIOStarvationTests {
 
             // Wait until all factories are actively blocked (on a capped GCD queue this stalls at
             // `64 + processorCount`, never reaching `sessionCount`).
-            let enterDeadline = ContinuousClock.now + .seconds(5)
-            while gate.waitingCount < Self.sessionCount, ContinuousClock.now < enterDeadline {
-                try await Task.sleep(for: .milliseconds(5))
+            let enterWallDeadline = ContinuousClock.now + .seconds(45)
+            let enterTimeout: Duration = .seconds(5)
+            let enterStep: Duration = .milliseconds(5)
+            var enterActive: Duration = .zero
+            var postYields = 0
+            while gate.waitingCount < Self.sessionCount {
+                if enterActive >= enterTimeout || ContinuousClock.now >= enterWallDeadline {
+                    if postYields < 32 {
+                        postYields += 1
+                        await Task.yield()
+                        continue
+                    }
+                    break
+                }
+                let before = ContinuousClock.now
+                try await Task.sleep(for: enterStep)
+                let waited = ContinuousClock.now - before
+                enterActive += waited > .milliseconds(250) ? enterStep : waited
             }
             #expect(
                 gate.waitingCount == Self.sessionCount,

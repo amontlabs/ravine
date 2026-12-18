@@ -108,14 +108,30 @@ final class Harness {
         _ condition: () -> Bool
     ) async throws {
         let clock = ContinuousClock()
-        let deadline = clock.now + timeout
+        let wallDeadline = clock.now + max(timeout * 8, .seconds(60))
+        var activeElapsed: Duration = .zero
+        var postDeadlineYields = 0
         while !condition() {
-            if clock.now > deadline {
+            if activeElapsed >= timeout || clock.now >= wallDeadline {
+                if postDeadlineYields < 16 {
+                    postDeadlineYields += 1
+                    await Task.yield()
+                    continue
+                }
                 throw TimedOut(description: "\(what): store \(store.connectionState) at \(store.projection.map { "\($0.history):\($0.seq)" } ?? "none"), engine at \(engine.currentState.history):\(engine.currentState.seq)")
             }
-            let remaining = deadline - clock.now
+            let remaining = timeout - activeElapsed
             let step = remaining < fallback ? max(remaining, .microseconds(100)) : fallback
+            let beforeWait = clock.now
             await waitForChange(timeout: step)
+            let waited = clock.now - beforeWait
+            // When 350+ synchronous @MainActor sibling tests monopolize the main actor FIFO queue
+            // (e.g. on 3-vCPU CI runners), one 20ms fallback wait can stall for many seconds before
+            // already-queued sessionLive callbacks get a turn. Credit only `step` for starved turns
+            // while keeping `wallDeadline` as a hard upper bound; responsive hangs still fail in
+            // exactly `timeout`.
+            let stallThreshold = max(step * 10, .milliseconds(250))
+            activeElapsed += waited > stallThreshold ? step : waited
             try Task.checkCancellation()
         }
     }
