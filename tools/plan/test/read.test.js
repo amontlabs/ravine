@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PlanError, loadDir, loadRef, parsePlan, readPlan, readPlanAt } from '../read/index.js';
-import { SAMPLE_DIR, basePlan, cleanup, FAST_GIT_ENV, filesOf, git, initRepo, temp, writePlan } from './helpers.js';
+import { SAMPLE_DIR, basePlan, cleanup, copyBaseRepo, FAST_GIT_ENV, filesOf, git, initRepo, temp, writePlan } from './helpers.js';
 
 Object.assign(process.env, FAST_GIT_ENV);
 
@@ -48,9 +48,8 @@ test('the sample tree reads as the contract plan object', () => {
 });
 
 test('reading the tree at a git ref gives the same object as reading it from disk', () => {
-  const root = writePlan(basePlan());
+  const root = copyBaseRepo();
   try {
-    initRepo(root);
     assert.deepEqual(readPlanAt(root, 'HEAD'), readPlan(SAMPLE_DIR));
     assert.deepEqual(readPlan(join(root, 'plan')), readPlan(SAMPLE_DIR));
     // The ref, not the working tree.

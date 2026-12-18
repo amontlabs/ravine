@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { WHAT, entryHistory, ownerRuled, readSteps } from '../history/index.js';
-import { cleanup, FAST_GIT_ENV, git, gitWith, temp } from './helpers.js';
+import { cleanup, FAST_GIT_ENV, git, gitWith, headHash, initEmptyRepo, temp } from './helpers.js';
 
 Object.assign(process.env, FAST_GIT_ENV);
 
@@ -228,7 +228,7 @@ const roots = [];
 const repo = () => {
   const root = temp('history-test-');
   roots.push(root);
-  git(root, 'init', '-q', '-b', 'main');
+  initEmptyRepo(root);
   return root;
 };
 let clock = Date.UTC(2026, 10, 1, 12, 0, 0);
@@ -249,7 +249,7 @@ function commit(root, files, message = 'step') {
   const date = new Date(clock).toISOString().replace('.000Z', '+00:00');
   git(root, 'add', '-A');
   gitWith({ GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date }, root, 'commit', '-q', '--allow-empty', '-m', message);
-  return git(root, 'rev-parse', 'HEAD').trim();
+  return headHash(root);
 }
 const dateOf = (n) => new Date(Date.UTC(2026, 10, 1, 12 + n, 0, 0)).toISOString().replace('.000Z', 'Z');
 const run = (root) => {

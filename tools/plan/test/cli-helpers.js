@@ -1,13 +1,13 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalText } from '../model/canonical.js';
-import { canonicalFile, cleanup, copyBaseRepo, FAST_GIT_ENV, git, initRepo, run, writePlan } from './helpers.js';
+import { canonicalFile, cleanup, copyBaseRepo, FAST_GIT_ENV, git, headHash, initRepo, run, writePlan } from './helpers.js';
 
 // The command commits with the identity and config of its environment: a fixed one, and no user config.
 Object.assign(process.env, FAST_GIT_ENV);
 
 export const readJson = (root, rel) => JSON.parse(readFileSync(join(root, 'plan', rel), 'utf8'));
-export const head = (root) => git(root, 'rev-parse', 'HEAD').trim();
+export const head = (root) => headHash(root);
 export const clean = (root) => git(root, 'status', '--porcelain') === '';
 /** Writes a file of plan/ in canonical form. @param {string} root @param {string} rel @param {any} value */
 export const writeJson = (root, rel, value) => writeFileSync(join(root, 'plan', rel), canonicalText(canonicalFile(rel)(value)));
