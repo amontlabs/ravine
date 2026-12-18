@@ -15,7 +15,7 @@ struct ClientIOStarvationTests {
     /// 3–4-core CI runners, 80 on a 16-core Mac, 96 on a 32-core Mac).
     private static let sessionCount = max(96, ProcessInfo.processInfo.processorCount + 80)
 
-    /// Concurrent sessions blocking inside `follow(timeoutMs: 15_000)` must not prevent
+    /// Concurrent sessions blocking inside `follow(timeoutMs: 90_000)` must not prevent
     /// remaining sessions from completing `first sync`, nor starve `CallQueue` reads/actions.
     @Test @MainActor func blockingFollowersDoNotStarveCallQueueOrNewSessions() async throws {
         let tracker = FollowTracker()
@@ -24,21 +24,26 @@ struct ClientIOStarvationTests {
             let store = RavineStore(
                 clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
                     let inner = try engine.connect()
-                    return RecordingClient(inner: inner, onEnterFollow: { tracker.record(index) })
+                    return RecordingClient(
+                        inner: inner,
+                        onEnterFollow: { tracker.enter(index) },
+                        onLeaveFollow: { tracker.leave(index) })
                 },
-                followTimeoutMs: 15_000,
+                followTimeoutMs: 90_000,
                 reconnectBackoff: ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)))
             return (engine, store)
         }
-        let newcomer = Harness(followTimeoutMs: 15_000)
+        let newcomer = Harness(followTimeoutMs: 90_000)
         var readTask: Task<Void, Never>?
         do {
             for (_, store) in sessions { store.start() }
 
-            // Wait until every session has converged to `.live` and actively entered its blocking
-            // `follow(timeoutMs: 15_000)` call (proving all `sessionCount` followers are blocked
-            // concurrently rather than relying on a fixed sleep). Account for @MainActor FIFO
-            // starvation from concurrent synchronous @MainActor sibling suites on low-core runners.
+            // Wait until every session has converged to `.live` and is simultaneously blocked
+            // inside `follow(timeoutMs: 90_000)` (proving all `sessionCount` followers are blocked
+            // concurrently rather than cycling sequentially or relying on a fixed sleep). Account
+            // for @MainActor FIFO starvation from concurrent synchronous @MainActor sibling suites
+            // on low-core runners; `followTimeoutMs` exceeds the 45s/60s wall deadlines so no
+            // follower can expire while waiting.
             let enterWallDeadline = ContinuousClock.now + .seconds(45)
             let enterTimeout: Duration = .seconds(5)
             let enterStep: Duration = .milliseconds(5)
@@ -48,7 +53,7 @@ struct ClientIOStarvationTests {
                 let allLive = sessions.allSatisfy {
                     $0.store.connectionState == .live && $0.store.projection == $0.engine.currentProjection
                 }
-                if allLive && tracker.count == Self.sessionCount { break }
+                if allLive && tracker.activeCount == Self.sessionCount { break }
                 if enterActive >= enterTimeout || ContinuousClock.now >= enterWallDeadline {
                     if postYields < 32 {
                         postYields += 1
@@ -69,10 +74,10 @@ struct ClientIOStarvationTests {
                 liveCount == Self.sessionCount,
                 "expected all \(Self.sessionCount) sessions live, only \(liveCount) converged")
             #expect(
-                tracker.count == Self.sessionCount,
-                "expected all \(Self.sessionCount) sessions inside follow(), only \(tracker.count) entered")
+                tracker.activeCount == Self.sessionCount,
+                "expected all \(Self.sessionCount) sessions actively blocked inside follow(), only \(tracker.activeCount) active")
 
-            // A `CallQueue` read must complete promptly rather than waiting 15s behind `follow`.
+            // A `CallQueue` read must complete promptly rather than waiting 90s behind `follow`.
             let queue = CallQueue()
             let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 42, timeout: .seconds(4))
             readTask = task
@@ -88,6 +93,9 @@ struct ClientIOStarvationTests {
             newcomer.store.start()
             try await newcomer.converge("newcomer first sync", timeout: .seconds(4))
             #expect(await newcomer.store.loadEngineStatus())
+            #expect(
+                tracker.activeCount == Self.sessionCount,
+                "expected all \(Self.sessionCount) sessions to remain blocked in follow() throughout probe, only \(tracker.activeCount) active")
 
             await newcomer.stop()
             for (_, store) in sessions { await store.stop() }
@@ -298,12 +306,16 @@ private final class ConnectGate: @unchecked Sendable {
 }
 
 private final class FollowTracker: Sendable {
-    private let entered = Mutex<Set<Int>>([])
+    private let active = Mutex<Set<Int>>([])
 
-    var count: Int { entered.withLock { $0.count } }
+    var activeCount: Int { active.withLock { $0.count } }
 
-    func record(_ index: Int) {
-        entered.withLock { _ = $0.insert(index) }
+    func enter(_ index: Int) {
+        active.withLock { _ = $0.insert(index) }
+    }
+
+    func leave(_ index: Int) {
+        active.withLock { _ = $0.remove(index) }
     }
 }
 
@@ -352,15 +364,18 @@ private final class RecordingClient: RavineClientProtocol, @unchecked Sendable {
     private let inner: any RavineClientProtocol
     private let recorder: ThreadRecorder?
     private let onEnterFollow: (@Sendable () -> Void)?
+    private let onLeaveFollow: (@Sendable () -> Void)?
 
     init(
         inner: any RavineClientProtocol,
         recorder: ThreadRecorder? = nil,
-        onEnterFollow: (@Sendable () -> Void)? = nil
+        onEnterFollow: (@Sendable () -> Void)? = nil,
+        onLeaveFollow: (@Sendable () -> Void)? = nil
     ) {
         self.inner = inner
         self.recorder = recorder
         self.onEnterFollow = onEnterFollow
+        self.onLeaveFollow = onLeaveFollow
     }
 
     func close() { inner.close() }
@@ -375,6 +390,7 @@ private final class RecordingClient: RavineClientProtocol, @unchecked Sendable {
             thread: pthread_mach_thread_np(pthread_self()),
             stackBytes: pthread_get_stacksize_np(pthread_self()))
         onEnterFollow?()
+        defer { onLeaveFollow?() }
         return try inner.follow(timeoutMs: timeoutMs)
     }
     func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult { try inner.computersSetup(name: name, networkMode: networkMode) }
