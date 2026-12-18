@@ -36,8 +36,9 @@ engine="$repo/engine"
 out="$app/.zig-out"
 archive="$out/lib/libravine_client.a"
 
-# Use the shared zig_target_flags() helper from tools/ci/common.sh (matching `platforms` in
-# app/Package.swift) so engine checks, build-engine-lib.sh, and e2e-engine share one Zig cache.
+# Use the shared zig_target_flags() and zig_cache_flags() helpers from tools/ci/common.sh (matching
+# `platforms` in app/Package.swift) so engine checks, build-engine-lib.sh, e2e-engine, linked
+# worktrees, and .gate share one Zig cache.
 RAVINE_NO_TRAPS=1 source "$repo/tools/ci/common.sh"
 set -euo pipefail
 
@@ -47,10 +48,20 @@ if [[ -z "$target_flag" ]]; then
   exit 1
 fi
 
+cache_flags=()
+if cache_flags_str="$(zig_cache_flags "$repo")" && [[ -n "$cache_flags_str" ]]; then
+  export RAVINE_ZIG_CACHE_DIR="${cache_flags_str#--cache-dir }"
+  cache_flags=(--cache-dir "$RAVINE_ZIG_CACHE_DIR")
+fi
+
 before=""
 if [[ -f "$archive" ]]; then before="$(shasum -a 256 "$archive")"; fi
 
-(cd "$engine" && "$zig" build "$target_flag" -Doptimize="$optimize" --prefix "$out")
+(cd "$engine" && "$zig" build "$target_flag" ${cache_flags[@]+"${cache_flags[@]}"} -Doptimize="$optimize" --prefix "$out")
+
+if [[ ${#cache_flags[@]} -gt 0 ]]; then
+  prune_zig_cache "$RAVINE_ZIG_CACHE_DIR"
+fi
 
 for made in lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin/ravine-helper bin/ravine; do
   if [[ ! -f "$out/$made" ]]; then

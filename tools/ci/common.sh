@@ -37,11 +37,85 @@ die() {
   exit 2
 }
 
+# apfs_clone_dir SRC DST: clones directory SRC to nonexistent path DST via APFS copy-on-write on
+# macOS. Prefers the single-syscall clonefile(2) directory clone (~0.1s for node_modules) over
+# `cp -Rc` (which walks every file in userspace), falling back to `cp -Rc` if python3 is absent.
+apfs_clone_dir() {
+  local src=$1 dst=$2
+  if command -v python3 >/dev/null 2>&1 && python3 -c '
+import ctypes, os, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+rc = libc.clonefile(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0x0002)
+sys.exit(0 if rc == 0 else 1)
+' "$src" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -rf "$dst" 2>/dev/null || true
+  cp -Rc "$src" "$dst" 2>/dev/null
+}
+
 # npm_deps DIR: installs DIR's npm dependencies when they are missing or older
-# than its package-lock.json.
+# than its package-lock.json. On macOS linked worktrees whose package-lock.json is
+# byte-identical to the main checkout's up-to-date install, APFS copy-on-write clones
+# node_modules into a temp dir and atomically swaps it in (<0.5s), falling back
+# seamlessly to `npm ci` on any mismatch or error.
 npm_deps() {
   local dir=$1
   if [ ! -f "$dir/node_modules/.package-lock.json" ] || [ "$dir/package-lock.json" -nt "$dir/node_modules/.package-lock.json" ]; then
+    if [ "$(uname -s)" = "Darwin" ] && [ -f "$dir/package-lock.json" ]; then
+      local dir_abs worktree_top common_dir main_top rel main_dir tmp_nm
+      dir_abs=$(cd "$dir" 2>/dev/null && pwd -P) || dir_abs=""
+      worktree_top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)
+      common_dir=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+      if [ -n "$dir_abs" ] && [ -n "$worktree_top" ] && [ -n "$common_dir" ]; then
+        worktree_top=$(cd "$worktree_top" 2>/dev/null && pwd -P) || worktree_top=""
+        main_top=$(dirname "$common_dir")
+        main_top=$(cd "$main_top" 2>/dev/null && pwd -P) || main_top=""
+        if [ -n "$worktree_top" ] && [ -n "$main_top" ] && [ "$worktree_top" != "$main_top" ]; then
+          main_dir=""
+          if [ "$dir_abs" = "$worktree_top" ]; then
+            main_dir="$main_top"
+          else
+            case "$dir_abs" in
+              "$worktree_top"/*)
+                rel=${dir_abs#"$worktree_top"/}
+                main_dir="$main_top/$rel"
+                ;;
+            esac
+          fi
+          if [ -n "$main_dir" ] \
+            && [ -d "$main_dir/node_modules" ] \
+            && [ -f "$main_dir/node_modules/.package-lock.json" ] \
+            && [ -f "$main_dir/package-lock.json" ] \
+            && [ ! "$main_dir/package-lock.json" -nt "$main_dir/node_modules/.package-lock.json" ] \
+            && cmp -s "$dir/package-lock.json" "$main_dir/package-lock.json"; then
+            tmp_nm=$(mktemp -d "$dir/.node_modules.clone.XXXXXX" 2>/dev/null || true)
+            if [ -n "$tmp_nm" ]; then
+              RAVINE_TEMP_DIRS+=("$tmp_nm")
+              if apfs_clone_dir "$main_dir/node_modules" "$tmp_nm/node_modules" \
+                && [ -f "$tmp_nm/node_modules/.package-lock.json" ]; then
+                touch "$tmp_nm/node_modules/.package-lock.json" 2>/dev/null || true
+                if [ -e "$dir/node_modules" ] || [ -L "$dir/node_modules" ]; then
+                  if mv "$dir/node_modules" "$tmp_nm/old_node_modules" 2>/dev/null; then
+                    if mv "$tmp_nm/node_modules" "$dir/node_modules" 2>/dev/null; then
+                      rm -rf "$tmp_nm" 2>/dev/null || true
+                      return 0
+                    fi
+                    mv "$tmp_nm/old_node_modules" "$dir/node_modules" 2>/dev/null || true
+                  fi
+                else
+                  if mv "$tmp_nm/node_modules" "$dir/node_modules" 2>/dev/null; then
+                    rmdir "$tmp_nm" 2>/dev/null || true
+                    return 0
+                  fi
+                fi
+              fi
+              rm -rf "$tmp_nm" 2>/dev/null || true
+            fi
+          fi
+        fi
+      fi
+    fi
     (cd "$dir" && npm ci)
   fi
 }
@@ -335,6 +409,156 @@ zig_target_flags() {
   esac
 }
 
+# zig_cache_dir [REPO_ROOT]: prints the shared local Zig build cache path when CI is unset and
+# RAVINE_ISOLATED_ZIG_CACHE != 1, ensuring the directory exists and exporting RAVINE_ZIG_CACHE_DIR.
+# All worktrees and .gate sharing the same git common dir resolve to the same cache directory.
+zig_cache_dir() {
+  [ -z "${CI:-}" ] || return 0
+  [ "${RAVINE_ISOLATED_ZIG_CACHE:-0}" != "1" ] || return 0
+  local root=${1:-$ROOT} common_dir repo_hash cache_base cache_dir
+  common_dir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  [ -n "$common_dir" ] || return 0
+  if [ -d "$common_dir" ]; then
+    common_dir=$(cd "$common_dir" 2>/dev/null && pwd -P) || return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    repo_hash=$(printf '%s' "$common_dir" | shasum -a 256 | awk '{print substr($1, 1, 16)}')
+  elif command -v sha256sum >/dev/null 2>&1; then
+    repo_hash=$(printf '%s' "$common_dir" | sha256sum | awk '{print substr($1, 1, 16)}')
+  else
+    return 0
+  fi
+  [ -n "$repo_hash" ] || return 0
+  cache_base="${XDG_CACHE_HOME:-$HOME/.cache}"
+  cache_dir="$cache_base/ravine/zig-local-cache/$repo_hash"
+  mkdir -p "$cache_dir" 2>/dev/null && [ -w "$cache_dir" ] || return 0
+  export RAVINE_ZIG_CACHE_DIR="$cache_dir"
+  printf '%s\n' "$cache_dir"
+}
+
+# zig_cache_flags [REPO_ROOT]: prints `--cache-dir <dir>` (and exports RAVINE_ZIG_CACHE_DIR=<dir>)
+# when running locally with the shared Zig cache enabled; prints nothing under CI or when
+# RAVINE_ISOLATED_ZIG_CACHE=1 so CI keeps using engine/.zig-cache matching .github/workflows/ci.yml.
+zig_cache_flags() {
+  local cache_dir
+  cache_dir=$(zig_cache_dir "${1:-$ROOT}") || return 0
+  [ -n "$cache_dir" ] || return 0
+  export RAVINE_ZIG_CACHE_DIR="$cache_dir"
+  printf '%s %s\n' "--cache-dir" "$cache_dir"
+}
+
+# prune_zig_cache [CACHE_DIR]: when the local shared Zig cache is active (CI unset and
+# RAVINE_ISOLATED_ZIG_CACHE != 1), safely prunes oldest entries under o/, z/, h/, tmp/ when total
+# size exceeds RAVINE_ZIG_CACHE_MAX_MB (default 6144 = 6 GiB) or entries have been untouched for
+# more than 7 days. Uses a non-blocking lock and never deletes entries modified in the last 60 min.
+prune_zig_cache() {
+  [ -z "${CI:-}" ] || return 0
+  [ "${RAVINE_ISOLATED_ZIG_CACHE:-0}" != "1" ] || return 0
+  local cache_dir=${1:-${RAVINE_ZIG_CACHE_DIR:-}}
+  if [ -z "$cache_dir" ]; then
+    cache_dir=$(zig_cache_dir "$ROOT" 2>/dev/null || true)
+  fi
+  [ -n "$cache_dir" ] && [ -d "$cache_dir" ] || return 0
+  local max_mb=${RAVINE_ZIG_CACHE_MAX_MB:-6144}
+  case "$max_mb" in
+    '' | *[!0-9]*) max_mb=6144 ;;
+  esac
+  local max_age_days=${RAVINE_ZIG_CACHE_MAX_AGE_DAYS:-7}
+  case "$max_age_days" in
+    '' | *[!0-9]*) max_age_days=7 ;;
+  esac
+  local lock_dir="$cache_dir/.prune.lock"
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    if perl -e 'my @st = stat(shift); exit((@st && (time - $st[9]) > 600) ? 0 : 1)' "$lock_dir" 2>/dev/null; then
+      rmdir "$lock_dir" 2>/dev/null || true
+      mkdir "$lock_dir" 2>/dev/null || return 0
+    else
+      return 0
+    fi
+  fi
+  (
+    trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+    trap 'rmdir "$lock_dir" 2>/dev/null || true; exit 130' INT
+    trap 'rmdir "$lock_dir" 2>/dev/null || true; exit 143' TERM
+    perl -MFile::Find -MFile::Path=remove_tree -e '
+      use strict;
+      use warnings;
+      my ($root, $max_mb, $max_age_days) = @ARGV;
+      my $now = time();
+      my $protect_cutoff = $now - 3600;
+      my $age_cutoff = $now - ($max_age_days * 86400);
+      my $max_bytes = $max_mb * 1024 * 1024;
+      my @entries;
+      my $total_bytes = 0;
+
+      for my $sub (qw(o z h tmp)) {
+        my $d = "$root/$sub";
+        next unless -d $d;
+        opendir(my $dh, $d) or next;
+        while (defined(my $name = readdir($dh))) {
+          next if $name eq "." || $name eq "..";
+          my $path = "$d/$name";
+          my @st = lstat($path);
+          next unless @st;
+          my $is_dir = (-d _) ? 1 : 0;
+          my $size = 0;
+          my $newest = $st[9];
+          if ($is_dir) {
+            find({
+              no_chdir => 1,
+              wanted => sub {
+                my @s = lstat($File::Find::name);
+                return unless @s;
+                $size += $s[7] if -f _;
+                $newest = $s[9] if $s[9] > $newest;
+              },
+            }, $path);
+          } else {
+            $size = $st[7];
+          }
+          $total_bytes += $size;
+          push @entries, {
+            path   => $path,
+            size   => $size,
+            mtime  => $newest,
+            is_dir => $is_dir,
+          };
+        }
+        closedir($dh);
+      }
+
+      my $delete_entry = sub {
+        my ($e) = @_;
+        if ($e->{is_dir}) {
+          my $err;
+          remove_tree($e->{path}, { error => \$err });
+        } else {
+          unlink($e->{path});
+        }
+        $total_bytes -= $e->{size};
+      };
+
+      my @kept;
+      for my $e (@entries) {
+        if ($e->{mtime} < $age_cutoff && $e->{mtime} <= $protect_cutoff) {
+          $delete_entry->($e);
+        } else {
+          push @kept, $e;
+        }
+      }
+
+      if ($total_bytes > $max_bytes) {
+        my @eligible = sort { $a->{mtime} <=> $b->{mtime} }
+          grep { $_->{mtime} <= $protect_cutoff } @kept;
+        for my $e (@eligible) {
+          last if $total_bytes <= $max_bytes;
+          $delete_entry->($e);
+        }
+      }
+    ' "$cache_dir" "$max_mb" "$max_age_days" 2>/dev/null || true
+  )
+}
+
 # cpu_count: prints the host logical CPU count, defaulting to 2 if unavailable.
 cpu_count() {
   local n=""
@@ -354,6 +578,14 @@ setup_ramdisk() {
   [ "$(uname -s)" = "Darwin" ] || return 0
   [ "${RAVINE_NO_RAMDISK:-0}" != "1" ] || return 0
   [ -z "${RAVINE_RAMDISK_MNT:-}" ] || return 0
+  case "${TMPDIR:-}" in
+    /tmp/sr-* | /private/tmp/sr-*)
+      if [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ]; then
+        [ -n "${ATELIER_TMP:-}" ] || export ATELIER_TMP="$TMPDIR"
+        return 0
+      fi
+      ;;
+  esac
   command -v hdiutil >/dev/null 2>&1 && command -v diskutil >/dev/null 2>&1 || return 0
   reclaim_stale_ramdisks
   local dev cdev_name cdev vol_name vdev_name vdev mnt
