@@ -510,6 +510,17 @@ fn isPlainShScript(chunks: []const []const u8) bool {
     return false;
 }
 
+fn writeDirectUnderForkLock(path: [:0]const u8, mode: c.mode_t, chunks: []const []const u8) !void {
+    fork_lock.lock();
+    defer fork_lock.unlock();
+    {
+        const fd = try sys.open(path, .write_create);
+        defer sys.close(fd);
+        for (chunks) |chunk| try sys.writeAll(fd, chunk);
+    }
+    try sys.chmod(path, mode);
+}
+
 fn writeTestScriptChunks(dir: [:0]const u8, name: []const u8, mode: c.mode_t, chunks: []const []const u8, buf: *sys.PathBuf) ![:0]const u8 {
     const dir_clean = std.mem.trimEnd(u8, dir, "/");
     const path = try sys.pathZ(buf, "{s}/{s}", .{ dir_clean, name });
@@ -539,22 +550,24 @@ fn writeTestScriptChunks(dir: [:0]const u8, name: []const u8, mode: c.mode_t, ch
             return path;
         }
     }
-    {
-        fork_lock.lock();
-        defer fork_lock.unlock();
-        {
-            const fd = try sys.open(path, .write_create);
-            defer sys.close(fd);
-            for (chunks) |chunk| try sys.writeAll(fd, chunk);
-        }
-        try sys.chmod(path, mode);
-    }
+    try writeDirectUnderForkLock(path, mode, chunks);
     return path;
 }
 
 /// Writes an executable shell script for tests at `dir/name` with `body` and permissions `mode`.
 pub fn writeTestExecutable(dir: [:0]const u8, name: []const u8, body: []const u8, mode: c.mode_t, buf: *sys.PathBuf) ![:0]const u8 {
     return writeTestScriptChunks(dir, name, mode, &.{body}, buf);
+}
+
+/// Writes a regular executable test file at `dir/name` with `chunks` and permissions `mode`,
+/// serialized against `forkChild()` so sibling threads never observe `ETXTBSY` on Linux.
+/// Unlike `writeTestExecutable`, this always writes a regular file (never a macOS trampoline
+/// symlink), for callers whose code under test rejects symlinks or checks the file's mode.
+pub fn writeTestExecutableFile(dir: [:0]const u8, name: []const u8, mode: c.mode_t, chunks: []const []const u8, buf: *sys.PathBuf) ![:0]const u8 {
+    const dir_clean = std.mem.trimEnd(u8, dir, "/");
+    const path = try sys.pathZ(buf, "{s}/{s}", .{ dir_clean, name });
+    try writeDirectUnderForkLock(path, mode, chunks);
+    return path;
 }
 
 /// A program for a test to run in place of ssh: a script that drops ssh's options and the

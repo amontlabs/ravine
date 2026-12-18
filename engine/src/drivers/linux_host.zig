@@ -119,13 +119,10 @@ const testing = std.testing;
 
 /// Makes `{dir}/systemd-run` a program that writes where it was told the user's systemd is and
 /// its arguments to `{dir}/asked`, and ends with `code`.
-fn fakeSystemdRun(dir: [:0]const u8, path: [:0]const u8, code: u8) !void {
+fn fakeSystemdRun(dir: [:0]const u8, out: *sys.PathBuf, code: u8) ![:0]const u8 {
     var text_buf: [2 * sys.path_max]u8 = undefined;
     const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$XDG_RUNTIME_DIR $*\" > '{s}/asked'\nexit {d}\n", .{ dir, code });
-    const fd = try sys.open(path, .write_create);
-    defer sys.close(fd);
-    try sys.writeAll(fd, text);
-    try sys.chmod(path, 0o700);
+    return io.remote.writeTestExecutable(dir, "systemd-run", text, 0o700, out);
 }
 
 test "a host gives scopes exactly when systemd-run makes one for the user, asked where its systemd is" {
@@ -139,17 +136,16 @@ test "a host gives scopes exactly when systemd-run makes one for the user, asked
     const asked = try sys.pathZ(&asked_buf, "{s}/asked", .{dir});
     defer sys.unlink(asked) catch {};
     var run_buf: sys.PathBuf = undefined;
-    const program = try sys.pathZ(&run_buf, "{s}/systemd-run", .{dir});
+    const program = try fakeSystemdRun(dir, &run_buf, 0);
     defer sys.unlink(program) catch {};
 
     // The scope was made: helpers get theirs.
-    try fakeSystemdRun(dir, program, 0);
     try testing.expect(scopes(.{ .systemd_run = program, .runtime_dir = "/run/user/4242" }));
     const said = try sys.readFileAlloc(testing.allocator, asked, 4096);
     defer testing.allocator.free(said);
     try testing.expectEqualStrings("/run/user/4242 --user --scope --quiet --collect -- /usr/bin/true\n", said);
     // systemd-run fails, as with no systemd of the user's to ask: none.
-    try fakeSystemdRun(dir, program, 1);
+    _ = try fakeSystemdRun(dir, &run_buf, 1);
     try testing.expect(!scopes(.{ .systemd_run = program, .runtime_dir = "/run/user/4242" }));
     // No systemd-run at all: none.
     try testing.expect(!scopes(.{ .systemd_run = "/nowhere-at-all/systemd-run", .runtime_dir = "/run/user/4242" }));

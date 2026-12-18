@@ -69,7 +69,7 @@ pub fn run(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []co
             return error.SpawnFailed;
         }
     }
-    const pid = c.fork();
+    const pid = io.remote.forkChild();
     if (pid < 0) {
         sys.close(read_end);
         sys.close(write_end);

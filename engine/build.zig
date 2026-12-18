@@ -182,6 +182,9 @@ pub fn build(b: *std.Build) void {
             if (limits_profile == .tiny and !m.tiny) {
                 std.process.fatal("module {s} in -Droots is excluded from -Dlimits_profile=tiny", .{name});
             }
+            if (selected_roots[idx]) {
+                std.process.fatal("duplicate module in -Droots: {s}", .{name});
+            }
             selected_roots[idx] = true;
         }
     }
@@ -401,6 +404,9 @@ pub fn build(b: *std.Build) void {
             const idx = for (all_sims, 0..) |s, i| {
                 if (std.mem.eql(u8, s.name, name)) break i;
             } else std.process.fatal("unknown simulator in -Dsims: {s} (expected one of: sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim)", .{name});
+            if (selected_sims[idx]) {
+                std.process.fatal("duplicate simulator in -Dsims: {s}", .{name});
+            }
             selected_sims[idx] = true;
         }
         for (all_sims, selected_sims) |s, on| {
@@ -442,20 +448,12 @@ pub fn build(b: *std.Build) void {
     // (RavineE2ETests runtime is identical: ~15.7s vs ~16.0s in ReleaseSafe).
     const e2e_exe = b.addExecutable(.{ .name = "ravine-e2e-engine", .root_module = moduleOf(debug_made, "e2e_engine") });
     const install_e2e = b.addInstallArtifact(e2e_exe, .{});
-    // `test` compiles `e2e_engine`, `acceptance`, `acceptance_linux`, `bench` under `prod` (when
-    // `-Droots` is omitted) so they never bitrot; `tiny` runs only tests that depend on
-    // `limits_profile` and skips re-compiling these non-tested executables.
-    if (limits_profile == .prod and roots_arg == null) {
-        test_step.dependOn(&e2e_exe.step);
-    }
     b.step("e2e-engine", "Build the test-only E2E engine harness, the engine with a mock driver").dependOn(&install_e2e.step);
 
-    // `acceptance`, the real-stack macOS VM acceptance runner. `zig build test` compiles it so it
-    // never bitrots; `zig build acceptance` runs it (or `-Dacceptance_mode=list|self-check`).
+    // `acceptance`, the real-stack macOS VM acceptance runner. `zig build check-bitrot` (and
+    // `zig build test` under `prod` without `-Droots`) compiles it so it never bitrots;
+    // `zig build acceptance` runs it (or `-Dacceptance_mode=list|self-check`).
     const acceptance_exe = b.addExecutable(.{ .name = "ravine-acceptance", .root_module = moduleOf(debug_made, "acceptance") });
-    if (limits_profile == .prod and roots_arg == null) {
-        test_step.dependOn(&acceptance_exe.step);
-    }
     const run_acceptance = b.addRunArtifact(acceptance_exe);
     const acceptance_mode = b.option([]const u8, "acceptance_mode", "Mode for `zig build acceptance`: run (default), list, or self-check") orelse "run";
     if (std.mem.eql(u8, acceptance_mode, "list")) {
@@ -467,9 +465,6 @@ pub fn build(b: *std.Build) void {
     b.step("acceptance", "Run real-stack macOS VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance.step);
 
     const acceptance_linux_exe = b.addExecutable(.{ .name = "ravine-acceptance-linux", .root_module = moduleOf(debug_made, "acceptance_linux") });
-    if (limits_profile == .prod and roots_arg == null) {
-        test_step.dependOn(&acceptance_linux_exe.step);
-    }
     const run_acceptance_linux = b.addRunArtifact(acceptance_linux_exe);
     if (std.mem.eql(u8, acceptance_mode, "list")) {
         run_acceptance_linux.addArg("--list");
@@ -479,14 +474,11 @@ pub fn build(b: *std.Build) void {
     run_acceptance_linux.has_side_effects = true;
     b.step("acceptance-linux", "Run real-stack x86_64 Linux KVM VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance_linux.step);
 
-    // `bench`, which measures what reads of a large record cost the engine. `zig build test`
-    // compile-checks it in fast `Debug` (unless `-Doptimize` is set) so it never bitrots;
-    // `zig build bench` builds and runs it with `optimize` (`ReleaseSafe`) so measurements match
-    // what ships.
+    // `bench`, which measures what reads of a large record cost the engine. `zig build check-bitrot`
+    // (and `zig build test` under `prod` without `-Droots`) compile-checks it in fast `Debug`
+    // (unless `-Doptimize` is set) so it never bitrots; `zig build bench` builds and runs it with
+    // `optimize` (`ReleaseSafe`) so measurements match what ships.
     const bench_check_exe = b.addExecutable(.{ .name = "bench-check", .root_module = moduleOf(debug_made, "bench") });
-    if (limits_profile == .prod and roots_arg == null) {
-        test_step.dependOn(&bench_check_exe.step);
-    }
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = moduleOf(made, "bench") });
     const run_bench = b.addRunArtifact(bench_exe);
     const bench_mode = b.option([]const u8, "bench", "What `zig build bench` measures: reads, startup or vault (default reads)") orelse "reads";
@@ -494,6 +486,18 @@ pub fn build(b: *std.Build) void {
     run_bench.addArgs(&.{ bench_mode, b.fmt("{d}", .{bench_n}) });
     run_bench.has_side_effects = true;
     b.step("bench", "Measure what reads of a large record cost the engine: -Dbench=reads|startup|vault -Dbench_n=<lines|scopes|secrets>").dependOn(&run_bench.step);
+
+    // Compile-check the non-tested harness executables so they never bitrot. `zig build test`
+    // depends on this under `prod` when `-Droots` is omitted; `tiny` runs only tests that depend
+    // on `limits_profile` and skips re-compiling these non-tested executables.
+    const check_bitrot_step = b.step("check-bitrot", "Compile-check non-tested harness executables (e2e-engine, acceptance, acceptance-linux, bench) in Debug");
+    check_bitrot_step.dependOn(&e2e_exe.step);
+    check_bitrot_step.dependOn(&acceptance_exe.step);
+    check_bitrot_step.dependOn(&acceptance_linux_exe.step);
+    check_bitrot_step.dependOn(&bench_check_exe.step);
+    if (limits_profile == .prod and roots_arg == null) {
+        test_step.dependOn(check_bitrot_step);
+    }
 }
 
 const SharedInputs = struct {

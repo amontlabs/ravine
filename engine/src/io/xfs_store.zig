@@ -26,6 +26,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("sys.zig");
+const remote = @import("remote.zig");
 
 const c = std.c;
 const is_linux = builtin.os.tag == .linux;
@@ -506,7 +507,7 @@ fn runTool(argv: [*:null]const ?[*:0]const u8) error{ ToolMissing, Failed }!u8 {
         if (c.access(candidate.ptr, c.X_OK) == 0) break candidate;
     } else return error.ToolMissing;
     const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C" };
-    const pid = c.fork();
+    const pid = remote.forkChild();
     if (pid < 0) return error.Failed;
     if (pid == 0) {
         // Between the fork and the program, system calls alone.

@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const io = @import("io");
 const c = std.c;
 
 const is_darwin = builtin.os.tag.isDarwin();
@@ -229,7 +230,7 @@ fn spawnLinux(spec: Spec, kin: Kin) SpawnError!c.pid_t {
     var before: std.posix.sigset_t = undefined;
     std.posix.sigprocmask(std.posix.SIG.SETMASK, &all, &before);
     const parent = linux.getpid();
-    const pid = c.fork();
+    const pid = io.remote.forkChild();
     if (pid == 0) childLinux(spec, top, report, parent, kin);
     std.posix.sigprocmask(std.posix.SIG.SETMASK, &before, null);
     _ = c.close(report);

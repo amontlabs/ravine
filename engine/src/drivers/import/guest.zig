@@ -361,7 +361,7 @@ fn spawnDarwin(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8, env: [*:n
 /// Starts a child off a Mac: `fork`, then in the child only calls that are safe between `fork`
 /// and `exec`.
 fn forkExec(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8, env: [*:null]const ?[*:0]const u8, in_fd: c.fd_t, out_fd: c.fd_t) StartError!c.pid_t {
-    const pid = c.fork();
+    const pid = io.remote.forkChild();
     if (pid < 0) return error.SpawnFailed;
     if (pid == 0) {
         _ = c.setpgid(0, 0);
@@ -1077,8 +1077,8 @@ const Bin = struct {
 
     /// Puts the program `name`, a shell script, in the folder.
     fn program(b: *Bin, name: []const u8, text: []const u8) !void {
-        const p = try b.tmp.writeFile(try std.fmt.allocPrint(b.tmp.arena.allocator(), "bin/{s}", .{name}), text);
-        try sys.chmod(p, 0o755);
+        var path_buf: sys.PathBuf = undefined;
+        _ = try io.remote.writeTestExecutable(b.bin, name, text, 0o755, &path_buf);
     }
 
     /// Runs the script of `step` with `args` and `input`, and `env` beside `HOME` and `PATH`.
