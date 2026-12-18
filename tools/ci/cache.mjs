@@ -166,7 +166,7 @@ export const SCOPES = Object.freeze({
     toolchain: () => ['platform', 'node'],
   },
   'ci-checks-tests': {
-    paths: ['tools/ci', 'plan', 'tools/plan'],
+    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh'],
     excludePaths: [APP_SWIFT_TESTS_LIB],
     toolchain: () => ['platform', 'node'],
   },
@@ -365,6 +365,7 @@ function scopeDirName(scope) {
  *   libc: boolean,
  *   tested: boolean,
  *   tiny: boolean,
+ *   testSafe: boolean,
  *   header: boolean,
  *   ravine_bin: boolean,
  *   native: boolean,
@@ -790,7 +791,8 @@ function inspectCleanGitlink(root, rel, env) {
  * @returns {boolean}
  */
 function isWithinRoot(realRoot, candidate) {
-  return candidate === realRoot || candidate.startsWith(realRoot + sep);
+  const normRoot = realRoot.length > 1 && realRoot.endsWith(sep) ? realRoot.slice(0, -1) : realRoot;
+  return candidate === normRoot || candidate.startsWith(normRoot + sep);
 }
 
 /**
@@ -913,8 +915,21 @@ function inspectFsEntry({ absRoot, realRoot, rel, absPath, env, session }) {
       result = { kind: 'symlink', ok: true, linkTarget: sym.linkTarget, targetKind: 'dangling' };
     }
   } else if (st.isFile()) {
+    let realPath;
+    try {
+      realPath = realpathSync(absPath);
+    } catch {
+      result = { kind: 'unsupported', reason: `unresolvable file path in scope: ${rel}` };
+      if (session) session.entryCache.set(absPath, result);
+      return result;
+    }
+    if (!isWithinRoot(realRoot, realPath)) {
+      result = { kind: 'unsupported', reason: `file path escapes repository root via symlinked parent: ${rel}` };
+      if (session) session.entryCache.set(absPath, result);
+      return result;
+    }
     const mode = (st.mode & 0o100) !== 0 ? '100755' : '100644';
-    const content = readFileSync(absPath);
+    const content = readFileSync(realPath);
     result = {
       kind: 'file',
       mode,
@@ -1409,6 +1424,15 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
     return res;
   };
 
+  let canonicalRoot = realRoot;
+  if (!session) {
+    try {
+      canonicalRoot = realpathSync(realRoot);
+    } catch {
+      return finish({ ok: false, reason: 'unresolvable repository root' });
+    }
+  }
+
   const buildRel = 'engine/build.zig';
   const buildAbs = join(absRoot, buildRel);
   let st;
@@ -1419,13 +1443,24 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
   }
   let readTarget = buildAbs;
   if (st.isSymbolicLink()) {
-    const sym = inspectSymlink(realRoot, buildAbs);
+    const sym = inspectSymlink(canonicalRoot, buildAbs);
     if (!sym.ok || !sym.exists || !sym.realTarget || !sym.targetStat?.isFile()) {
       return finish({ ok: false, reason: 'unsafe or unreadable engine/build.zig symlink' });
     }
     readTarget = sym.realTarget;
   } else if (!st.isFile()) {
     return finish({ ok: false, reason: 'engine/build.zig is not a regular file' });
+  } else {
+    let realBuild;
+    try {
+      realBuild = realpathSync(buildAbs);
+    } catch {
+      return finish({ ok: false, reason: 'unresolvable engine/build.zig path' });
+    }
+    if (!isWithinRoot(canonicalRoot, realBuild)) {
+      return finish({ ok: false, reason: 'engine/build.zig escapes repository root via symlinked parent' });
+    }
+    readTarget = realBuild;
   }
 
   let src;
@@ -1858,6 +1893,7 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
     let libc = true;
     let tested = true;
     let tiny = true;
+    let testSafe = false;
     let header = false;
     let ravine_bin = false;
     let native = false;
@@ -1894,6 +1930,7 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
         fieldName === 'libc' ||
         fieldName === 'tested' ||
         fieldName === 'tiny' ||
+        fieldName === 'test_safe' ||
         fieldName === 'header' ||
         fieldName === 'ravine_bin' ||
         fieldName === 'native'
@@ -1905,6 +1942,7 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
         if (fieldName === 'libc') libc = bVal;
         else if (fieldName === 'tested') tested = bVal;
         else if (fieldName === 'tiny') tiny = bVal;
+        else if (fieldName === 'test_safe') testSafe = bVal;
         else if (fieldName === 'header') header = bVal;
         else if (fieldName === 'ravine_bin') ravine_bin = bVal;
         else if (fieldName === 'native') native = bVal;
@@ -1945,6 +1983,7 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
       libc,
       tested,
       tiny,
+      testSafe,
       header,
       ravine_bin,
       native,
@@ -2018,6 +2057,7 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
     return null;
   };
 
+  // Pass 2a: Collect all `addCopyFile` bindings first so order relative to `makeModules` does not matter.
   for (let i = 0; i < len; i += 1) {
     // `const <var> = <owner>.addCopyFile(b.path("<src>"), ...)`
     if (
@@ -2040,6 +2080,30 @@ export function parseEngineBuildZig(absRoot, realRoot, session) {
       continue;
     }
 
+    // `.<field> = <owner>.addCopyFile(b.path("<src>"), ...)`
+    if (
+      tokens[i].type === 'punct' &&
+      tokens[i].text === '.' &&
+      i + 7 < len &&
+      tokens[i + 1].type === 'ident' &&
+      tokens[i + 2].text === '=' &&
+      tokens[i + 3].type === 'ident' &&
+      tokens[i + 4].text === '.' &&
+      tokens[i + 5].type === 'ident' &&
+      tokens[i + 5].text === 'addCopyFile' &&
+      tokens[i + 6].text === '('
+    ) {
+      const fieldName = tokens[i + 1].text;
+      const parsedPath = parseBPathCall(i + 7, len);
+      if (parsedPath) {
+        copyFileVars.set(fieldName, parsedPath.rel);
+      }
+      continue;
+    }
+  }
+
+  // Pass 2b: Extract literal `addAnonymousImport`, `b.addFmt`, and `linkBoundary` C paths.
+  for (let i = 0; i < len; i += 1) {
     // `.addAnonymousImport("<name>", .{ .root_source_file = b.path("<rel>") | <var> | shared.<var> })`
     if (
       tokens[i].type === 'ident' &&
@@ -2234,7 +2298,17 @@ function readAndScanZigFile({ absRoot, realRoot, rel, env, session }) {
     return store({ ok: false, reason: `Zig import target is not a regular file: ${rel}` });
   }
 
-  const content = readFileSync(absPath);
+  let realPath;
+  try {
+    realPath = realpathSync(absPath);
+  } catch {
+    return store({ ok: false, reason: `unresolvable Zig source path: ${rel}` });
+  }
+  if (!isWithinRoot(realRoot, realPath)) {
+    return store({ ok: false, reason: `Zig source path escapes repository root via symlinked parent: ${rel}` });
+  }
+
+  const content = readFileSync(realPath);
   if (session && !session.entryCache.has(absPath)) {
     const mode = (st.mode & 0o100) !== 0 ? '100755' : '100644';
     session.entryCache.set(absPath, {
@@ -2277,6 +2351,15 @@ function verifyRepoFileExists(absRoot, realRoot, rel) {
   if (!st.isFile()) {
     return { ok: false, reason: `referenced path is not a regular file: ${rel}` };
   }
+  let realPath;
+  try {
+    realPath = realpathSync(absPath);
+  } catch {
+    return { ok: false, reason: `unresolvable referenced file path: ${rel}` };
+  }
+  if (!isWithinRoot(realRoot, realPath)) {
+    return { ok: false, reason: `referenced file escapes repository root via symlinked parent: ${rel}` };
+  }
   return { ok: true };
 }
 
@@ -2309,6 +2392,15 @@ export function resolveZigModuleClosure({ absRoot, realRoot, buildGraph, moduleN
     return store({ ok: false, reason: `module '${moduleName}' not found in engine/build.zig` });
   }
 
+  let canonicalRoot = realRoot;
+  if (!session) {
+    try {
+      canonicalRoot = realpathSync(realRoot);
+    } catch {
+      return store({ ok: false, reason: 'unresolvable repository root' });
+    }
+  }
+
   /** @type {Set<string>} */
   const files = new Set(['engine/build.zig', 'engine/build.zig.zon']);
   /** @type {Set<string>} */
@@ -2325,7 +2417,7 @@ export function resolveZigModuleClosure({ absRoot, realRoot, buildGraph, moduleN
    * @returns {boolean}
    */
   const addVerifiedFile = (rel) => {
-    const check = verifyRepoFileExists(absRoot, realRoot, rel);
+    const check = verifyRepoFileExists(absRoot, canonicalRoot, rel);
     if (!check.ok) {
       failReason = check.reason;
       return false;
@@ -2378,13 +2470,13 @@ export function resolveZigModuleClosure({ absRoot, realRoot, buildGraph, moduleN
     if (visitedFileCtx.has(key)) return;
     visitedFileCtx.add(key);
 
-    const lexical = resolve(realRoot, rel);
-    if (!isWithinRoot(realRoot, lexical)) {
+    const lexical = resolve(canonicalRoot, rel);
+    if (!isWithinRoot(canonicalRoot, lexical)) {
       failReason = `Zig source path escapes repository root: ${rel}`;
       return;
     }
 
-    const scanned = readAndScanZigFile({ absRoot, realRoot, rel, env, session });
+    const scanned = readAndScanZigFile({ absRoot, realRoot: canonicalRoot, rel, env, session });
     if (!scanned.ok) {
       failReason = scanned.reason;
       return;
@@ -2451,7 +2543,11 @@ export function resolveZigModuleClosure({ absRoot, realRoot, buildGraph, moduleN
       }
       const anonMapped = buildGraph.anonymousImports.get(arg);
       if (anonMapped) {
-        addVerifiedFile(anonMapped);
+        if (anonMapped.endsWith('.zig')) {
+          visitFile(anonMapped, { name: `__anon:${arg}`, imports: [] });
+        } else {
+          addVerifiedFile(anonMapped);
+        }
         continue;
       }
       if (arg.endsWith('.zig')) {
@@ -2598,6 +2694,21 @@ function hashPlanAtExistence({ hash, absRoot, realRoot, env, uncacheableReasons,
       }
       hash.update(`plan-at:${relPath}\0symlink:${sym.exists ? '1' : '0'}\0target:${sym.linkTarget}\0`);
       continue;
+    }
+    if (st) {
+      let realTarget;
+      try {
+        realTarget = realpathSync(abs);
+      } catch {
+        uncacheableReasons.push(`unresolvable plan-at path: ${relPath}`);
+        hash.update(`plan-at:${relPath}\0unresolvable\0`);
+        continue;
+      }
+      if (!isWithinRoot(realRoot, realTarget)) {
+        uncacheableReasons.push(`plan-at path escapes repository root via symlinked parent: ${relPath}`);
+        hash.update(`plan-at:${relPath}\0unsafe-path\0`);
+        continue;
+      }
     }
     const present = existsSync(abs);
     hash.update(`plan-at:${relPath}\0exists:${present ? '1' : '0'}\0`);
@@ -2769,9 +2880,14 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
 
   if (granular) {
     hash.update(`limitsProfile:${granular.limitsProfile}\0`);
-    hash.update(`optimize:${granular.optimize}\0`);
 
     const buildGraph = parseEngineBuildZig(absRoot, realRoot, session);
+    let effectiveOptimize = granular.optimize;
+    if (buildGraph.ok && (granular.kind === 'test-prod' || granular.kind === 'test-tiny')) {
+      const optMod = buildGraph.modulesByName.get(granular.moduleName);
+      if (optMod) effectiveOptimize = optMod.testSafe ? 'safe' : 'debug';
+    }
+    hash.update(`optimize:${effectiveOptimize}\0`);
     /** @type {string[] | null} */
     let resolvedFiles = null;
     /** @type {string | null} */
@@ -2933,7 +3049,20 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
           hash.update(`repo-path:${trackTag}:unexpected-dir:${rel}\0`);
         }
       } else {
-        hash.update(`repo-path:${trackTag}:file:${rel}\0`);
+        let realTarget;
+        try {
+          realTarget = realpathSync(abs);
+        } catch {
+          uncacheableReasons.push(`unresolvable path in repo manifest: ${rel}`);
+          hash.update(`repo-path:${trackTag}:unresolvable:${rel}\0`);
+          continue;
+        }
+        if (!isWithinRoot(realRoot, realTarget)) {
+          uncacheableReasons.push(`path escapes repository root via symlinked parent: ${rel}`);
+          hash.update(`repo-path:${trackTag}:unsafe-path:${rel}\0`);
+        } else {
+          hash.update(`repo-path:${trackTag}:file:${rel}\0`);
+        }
       }
     }
 
@@ -3198,6 +3327,63 @@ function isUnwritableFsError(err) {
 }
 
 /**
+ * @typedef {{
+ *   version: number,
+ *   scope: string,
+ *   key: string,
+ *   status: 'passed',
+ *   testCount: number,
+ *   verdict: string,
+ *   createdAt: string,
+ * }} CacheReceipt
+ */
+
+/**
+ * @typedef {{
+ *   written: true,
+ *   key: string,
+ *   entryPath: string,
+ *   receipt: CacheReceipt,
+ * } | {
+ *   written: false,
+ *   key?: string,
+ *   expectedKey?: string,
+ *   reason: string,
+ * }} PutCachedVerdictResult
+ */
+
+/**
+ * Atomically writes a validated receipt file to disk.
+ * @param {{
+ *   dir: string,
+ *   scope: string,
+ *   receipt: CacheReceipt,
+ * }} opts
+ * @returns {PutCachedVerdictResult}
+ */
+function writeVerifiedReceipt({ dir, scope, receipt }) {
+  const scopeDir = join(dir, scopeDirName(scope));
+  const entryPath = join(scopeDir, `${receipt.key}.json`);
+  const tmpPath = `${entryPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    mkdirSync(scopeDir, { recursive: true });
+    writeFileSync(tmpPath, `${JSON.stringify(receipt, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 });
+    renameSync(tmpPath, entryPath);
+    return { written: true, key: receipt.key, entryPath, receipt };
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore missing temp file.
+    }
+    if (isUnwritableFsError(err)) {
+      return { written: false, key: receipt.key, reason: 'cache directory is not writable' };
+    }
+    throw err;
+  }
+}
+
+/**
  * Atomically writes a verified passing verdict receipt to the cache.
  * When `expectedKey` is provided, recomputes the scope key and refuses to write if inputs changed
  * during the check run (prevents TOCTOU cache poisoning without failing a passing run).
@@ -3206,7 +3392,7 @@ function isUnwritableFsError(err) {
  *   scope: string,
  *   verdict: string,
  *   testCount: number,
- *   expectedKey?: string,
+ *   expectedKey?: string | null,
  *   cacheDir?: string,
  *   env?: NodeJS.ProcessEnv,
  *   toolchain?: Record<string, string>,
@@ -3214,6 +3400,7 @@ function isUnwritableFsError(err) {
  *   session?: CacheSession,
  *   skipPrune?: boolean,
  * }} options
+ * @returns {PutCachedVerdictResult}
  */
 export function putCachedVerdict({
   root,
@@ -3232,6 +3419,9 @@ export function putCachedVerdict({
     return { written: false, reason: 'bypassed by RAVINE_NO_CACHE=1' };
   }
   const computed = computeScopeKey({ root, scope, env, toolchain, session });
+  if (expectedKey === null) {
+    return { written: false, reason: 'uncacheable (null expectedKey)' };
+  }
   if (computed.unavailableToolchain.length > 0) {
     return {
       written: false,
@@ -3268,26 +3458,11 @@ export function putCachedVerdict({
     throw new Error(`refusing to cache invalid receipt: ${check.reason}`);
   }
   const dir = resolveCacheDir(env, cacheDir);
-  const scopeDir = join(dir, scopeDirName(scope));
-  const entryPath = join(scopeDir, `${computed.key}.json`);
-  const tmpPath = `${entryPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
-  try {
-    mkdirSync(scopeDir, { recursive: true });
-    writeFileSync(tmpPath, `${JSON.stringify(check.receipt, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 });
-    renameSync(tmpPath, entryPath);
-    if (!skipPrune) pruneCacheDir(dir, maxEntries);
-    return { written: true, key: computed.key, entryPath, receipt: check.receipt };
-  } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Ignore missing temp file.
-    }
-    if (isUnwritableFsError(err)) {
-      return { written: false, key: computed.key, reason: 'cache directory is not writable' };
-    }
-    throw err;
+  const written = writeVerifiedReceipt({ dir, scope, receipt: check.receipt });
+  if (written.written && !skipPrune) {
+    pruneCacheDir(dir, maxEntries);
   }
+  return written;
 }
 
 /**
@@ -3336,6 +3511,7 @@ export function computeEnginePlan({ root, group, cacheDir, env = process.env, to
   if (!buildGraph.ok) {
     return {
       group,
+      graphOk: false,
       hits: [],
       misses: [],
       total: 0,
@@ -3397,7 +3573,7 @@ export function computeEnginePlan({ root, group, cacheDir, env = process.env, to
         kind: item.kind,
         name: item.name,
         step: item.step,
-        key: res.key ?? null,
+        key: res.cacheable ? (res.key ?? null) : null,
         ...(res.fileCount !== undefined ? { fileCount: res.fileCount } : {}),
         cacheable: res.cacheable,
         ...(res.reason ? { reason: res.reason } : {}),
@@ -3407,6 +3583,7 @@ export function computeEnginePlan({ root, group, cacheDir, env = process.env, to
 
   return {
     group,
+    graphOk: true,
     hits,
     misses,
     total: items.length,
@@ -3419,7 +3596,7 @@ export function computeEnginePlan({ root, group, cacheDir, env = process.env, to
  * pass, pruning the cache directory once at the end.
  * @param {{
  *   root: string,
- *   entries: readonly { scope: string, verdict: string, testCount: number, expectedKey?: string }[],
+ *   entries: readonly { scope: string, verdict: string, testCount: number, expectedKey?: string | null }[],
  *   cacheDir?: string,
  *   env?: NodeJS.ProcessEnv,
  *   toolchain?: Record<string, string>,
@@ -3441,7 +3618,15 @@ export function batchPutCachedVerdicts({
   const realRoot = realpathSync(absRoot);
   const session = createCacheSession(absRoot, realRoot, env);
 
-  // Validate shape and receipt invariants of all entries upfront so a malformed batch never half-writes.
+  // Pass 1: Validate shape, receipt invariants, and full semantic scope validity (via computeScopeKey)
+  // for EVERY entry BEFORE writing ANY receipt file to disk, so a malformed batch never half-writes.
+  /**
+   * @type {(
+   *   | { scope: string, action: 'skip', result: { written: false, key?: string, expectedKey?: string, reason: string } }
+   *   | { scope: string, action: 'write', receipt: { version: number, scope: string, key: string, status: 'passed', testCount: number, verdict: string, createdAt: string } }
+   * )[]}
+   */
+  const plan = [];
   for (let idx = 0; idx < entries.length; idx += 1) {
     const item = entries[idx];
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
@@ -3461,37 +3646,103 @@ export function batchPutCachedVerdicts({
     if (typeof item.testCount !== 'number' || !Number.isInteger(item.testCount) || item.testCount < 1) {
       throw new Error(`refusing to cache invalid receipt for ${item.scope}: invalid or zero testCount`);
     }
-    if (item.expectedKey !== undefined && typeof item.expectedKey !== 'string') {
+    if (item.expectedKey !== undefined && item.expectedKey !== null && typeof item.expectedKey !== 'string') {
       throw new Error(`batch-put entry ${idx} (${item.scope}) has non-string expectedKey`);
     }
+
+    const computed = computeScopeKey({ root: absRoot, scope: item.scope, env, toolchain, session });
+
+    if (env.RAVINE_NO_CACHE === '1') {
+      plan.push({
+        scope: item.scope,
+        action: 'skip',
+        result: { written: false, reason: 'bypassed by RAVINE_NO_CACHE=1' },
+      });
+      continue;
+    }
+    if (item.expectedKey === null) {
+      plan.push({
+        scope: item.scope,
+        action: 'skip',
+        result: { written: false, reason: 'uncacheable (null expectedKey)' },
+      });
+      continue;
+    }
+    if (computed.unavailableToolchain.length > 0) {
+      plan.push({
+        scope: item.scope,
+        action: 'skip',
+        result: {
+          written: false,
+          key: computed.key,
+          reason: `unavailable toolchain: ${computed.unavailableToolchain.join(', ')}`,
+        },
+      });
+      continue;
+    }
+    if (computed.uncacheableReasons.length > 0) {
+      plan.push({
+        scope: item.scope,
+        action: 'skip',
+        result: {
+          written: false,
+          key: computed.key,
+          reason: computed.uncacheableReasons.join('; '),
+        },
+      });
+      continue;
+    }
+    if (item.expectedKey !== undefined && computed.key !== item.expectedKey) {
+      plan.push({
+        scope: item.scope,
+        action: 'skip',
+        result: {
+          written: false,
+          key: computed.key,
+          expectedKey: item.expectedKey,
+          reason: `inputs changed during check run (expected ${item.expectedKey.slice(0, 12) || 'none'}, got ${computed.key.slice(0, 12)}); refusing to cache`,
+        },
+      });
+      continue;
+    }
+
+    const candidate = {
+      version: CACHE_SCHEMA_VERSION,
+      scope: item.scope,
+      key: computed.key,
+      status: /** @type {const} */ ('passed'),
+      testCount: item.testCount,
+      verdict: item.verdict.trim(),
+      createdAt: new Date().toISOString(),
+    };
+    const check = validateReceipt(candidate, item.scope, computed.key);
+    if (!check.ok) {
+      throw new Error(`refusing to cache invalid receipt for ${item.scope}: ${check.reason}`);
+    }
+    plan.push({ scope: item.scope, action: 'write', receipt: check.receipt });
   }
 
-  /** @type {(ReturnType<typeof putCachedVerdict> & { scope: string })[]} */
+  // Pass 2: Perform atomic receipt writes now that every entry in the batch is validated.
+  const dir = resolveCacheDir(env, cacheDir);
+  /** @type {(PutCachedVerdictResult & { scope: string })[]} */
   const results = [];
   let written = 0;
   let skipped = 0;
 
-  for (const item of entries) {
-    const res = putCachedVerdict({
-      root: absRoot,
-      scope: item.scope,
-      verdict: item.verdict,
-      testCount: item.testCount,
-      expectedKey: item.expectedKey,
-      cacheDir,
-      env,
-      toolchain,
-      maxEntries,
-      session,
-      skipPrune: true,
-    });
-    results.push({ scope: item.scope, ...res });
+  for (const step of plan) {
+    if (step.action === 'skip') {
+      results.push({ scope: step.scope, ...step.result });
+      skipped += 1;
+      continue;
+    }
+    const res = writeVerifiedReceipt({ dir, scope: step.scope, receipt: step.receipt });
+    results.push({ scope: step.scope, ...res });
     if (res.written) written += 1;
     else skipped += 1;
   }
 
   if (written > 0) {
-    pruneCacheDir(resolveCacheDir(env, cacheDir), maxEntries);
+    pruneCacheDir(dir, maxEntries);
   }
 
   return { written, skipped, results };
@@ -3733,8 +3984,9 @@ function cli(argv) {
         for (const s of scopes) {
           const entry = res.scopes[s];
           const status = entry.hit ? 'hit' : 'miss';
+          const keyCol = entry.cacheable && entry.key ? entry.key : '';
           const detail = entry.hit && entry.receipt ? entry.receipt.verdict : (entry.reason ?? 'cache miss');
-          process.stdout.write(`${s}\t${status}\t${entry.key ?? ''}\t${detail}\n`);
+          process.stdout.write(`${s}\t${status}\t${keyCol}\t${detail}\n`);
         }
       }
       return 0;
@@ -3775,6 +4027,10 @@ function cli(argv) {
         process.stdout.write(
           `engine-plan (${res.group}): ${res.hits.length} hit, ${res.misses.length} miss, ${res.total} total${res.uncacheable ? ' [uncacheable]' : ''}\n`,
         );
+      }
+      if (!res.graphOk || res.total === 0) {
+        process.stderr.write(`error: ${res.reason ?? `engine-plan (${res.group}) produced 0 scopes`}\n`);
+        return 1;
       }
       return 0;
     } catch (err) {
@@ -3826,7 +4082,7 @@ function cli(argv) {
         process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       } else {
         for (const r of res.results) {
-          if (r.written && r.key) {
+          if (r.written) {
             process.stdout.write(`cached (${r.scope} ${r.key.slice(0, 12)}): stored\n`);
           } else if (r.reason) {
             process.stderr.write(`cache note (${r.scope}): ${r.reason}\n`);
@@ -3923,7 +4179,7 @@ function cli(argv) {
     try {
       const res = putCachedVerdict({ root, scope, verdict, testCount, expectedKey, cacheDir });
       if (jsonOut) process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-      else if (res.written && res.key) {
+      else if (res.written) {
         process.stdout.write(`cached (${scope} ${res.key.slice(0, 12)}): stored\n`);
       } else if (res.reason) {
         process.stderr.write(`cache note (${scope}): ${res.reason}\n`);
