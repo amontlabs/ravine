@@ -191,13 +191,91 @@ pub fn runEnv(gpa: std.mem.Allocator, exe: [:0]const u8, argv: []const []const u
 
 /// Runs `argv` and fails unless it exits 0.
 pub fn expectRun(argv: []const []const u8) !void {
-    const r = try run(testing.allocator, argv, "", null);
-    defer testing.allocator.free(r.out);
+    return expectRunWith(testing.allocator, argv);
+}
+
+/// Runs `argv` using `gpa` and fails unless it exits 0.
+pub fn expectRunWith(gpa: std.mem.Allocator, argv: []const []const u8) !void {
+    const r = try run(gpa, argv, "", null);
+    defer gpa.free(r.out);
     if (r.code != 0) {
         std.debug.print("{s} exited {d}: {s}\n", .{ argv[0], r.code, r.out });
         return error.TestUnexpectedResult;
     }
 }
+
+extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+
+/// A once-initialized empty `.git` directory cloned into test repositories instead of spawning
+/// `git init -q` for every case.
+pub const GitTemplate = struct {
+    tmp: Tmp,
+    git_dir: [:0]const u8,
+
+    pub fn init(gpa: std.mem.Allocator) !GitTemplate {
+        var tmp = try Tmp.makeWith(gpa);
+        errdefer tmp.remove();
+        const repo = try tmp.mkdir("tpl");
+        try expectRunWith(gpa, &.{ "git", "init", "-q", repo });
+        const git_dir = try tmp.path("tpl/.git");
+        return .{ .tmp = tmp, .git_dir = git_dir };
+    }
+
+    pub fn deinit(self: *GitTemplate) void {
+        self.tmp.remove();
+    }
+
+    /// Clones the template `.git` tree into `{dst_repo}/.git`.
+    pub fn cloneInto(self: *const GitTemplate, gpa: std.mem.Allocator, dst_repo: []const u8) !void {
+        var dst_buf: sys.PathBuf = undefined;
+        const dst_git = try sys.pathZ(&dst_buf, "{s}/.git", .{dst_repo});
+        if (sys.is_darwin) {
+            if (clonefile(self.git_dir.ptr, dst_git.ptr, 0) == 0) return;
+        }
+        try copyTree(gpa, self.git_dir, dst_git);
+    }
+
+    fn copyTree(gpa: std.mem.Allocator, src: [:0]const u8, dst: [:0]const u8) !void {
+        const info = try sys.stat(src);
+        switch (info.kind) {
+            .directory => {
+                if (c.mkdir(dst.ptr, 0o755) != 0) return error.MkdirFailed;
+                const names = try sys.listDir(gpa, src);
+                defer sys.freeNames(gpa, names);
+                for (names) |name| {
+                    var sb: sys.PathBuf = undefined;
+                    var db: sys.PathBuf = undefined;
+                    try copyTree(
+                        gpa,
+                        try sys.pathZ(&sb, "{s}/{s}", .{ src, name }),
+                        try sys.pathZ(&db, "{s}/{s}", .{ dst, name }),
+                    );
+                }
+            },
+            .file => {
+                const bytes = try sys.readFileAlloc(gpa, src, 4 << 20);
+                defer gpa.free(bytes);
+                const fd = while (true) {
+                    const rc = c.open(dst.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c.mode_t, @intCast(info.mode & 0o777)));
+                    if (rc >= 0) break rc;
+                    switch (c.errno(rc)) {
+                        .INTR => continue,
+                        else => return error.OpenFailed,
+                    }
+                };
+                defer sys.close(fd);
+                try sys.writeAll(fd, bytes);
+            },
+            .symlink => {
+                var target: [4096]u8 = undefined;
+                const n = c.readlink(src.ptr, &target, target.len);
+                if (n < 0 or @as(usize, @intCast(n)) >= target.len) return error.NotALink;
+                try symlink(target[0..@intCast(n)], dst);
+            },
+            .socket, .other => {},
+        }
+    }
+};
 
 /// `s` written `n` times, known at compile time.
 pub fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
@@ -237,7 +315,19 @@ pub const GuestBox = struct {
         var tmp = try Tmp.make();
         errdefer tmp.remove();
         const home = try tmp.mkdir("home");
-        return .{ .arena = .init(testing.allocator), .tmp = tmp, .home = home, .guest = .{ .local = .{ .home = home, .portable = opts.portable } } };
+        // Avoid host-wide `sync(2)` stalls in local test runs; `guest.zig` verifies real `flush`
+        // ordering explicitly via `Bin` and its recording `sync` stub.
+        const bin = try tmp.mkdir("bin");
+        const sync_stub = try tmp.writeFile("bin/sync", "#!/bin/sh\nexit 0\n");
+        try sys.chmod(sync_stub, 0o755);
+        return .{ .arena = .init(testing.allocator), .tmp = tmp, .home = home, .guest = .{ .local = .{ .home = home, .portable = opts.portable, .path_prefix = bin } } };
+    }
+
+    pub fn localPathPrefix(b: *const GuestBox) ?[]const u8 {
+        return switch (b.guest) {
+            .local => |l| l.path_prefix,
+            .ssh, .remote => null,
+        };
     }
 
     pub fn remote(host: []const u8) !GuestBox {
@@ -319,6 +409,14 @@ pub const GuestBox = struct {
 
     /// Whether `rel`, under the guest's home, is there, of any kind.
     pub fn exists(b: *GuestBox, rel: []const u8) !bool {
+        switch (b.guest) {
+            .local => {
+                var pb: sys.PathBuf = undefined;
+                const full = try sys.pathZ(&pb, "{s}/{s}", .{ b.home, rel });
+                return lexists(full);
+            },
+            .remote, .ssh => {},
+        }
         var w: std.Io.Writer.Allocating = .init(b.arena.allocator());
         try w.writer.writeAll("[ -e ");
         try guest.quote(&w.writer, rel);
@@ -332,6 +430,14 @@ pub const GuestBox = struct {
 
     /// What the file `rel` under the guest's home holds.
     pub fn read(b: *GuestBox, gpa: std.mem.Allocator, rel: []const u8) ![]u8 {
+        switch (b.guest) {
+            .local => {
+                var pb: sys.PathBuf = undefined;
+                const full = try sys.pathZ(&pb, "{s}/{s}", .{ b.home, rel });
+                return sys.readFileAlloc(gpa, full, 1 << 30);
+            },
+            .remote, .ssh => {},
+        }
         var w: std.Io.Writer.Allocating = .init(b.arena.allocator());
         try w.writer.writeAll("cat ");
         try guest.quote(&w.writer, rel);

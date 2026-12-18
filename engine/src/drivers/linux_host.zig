@@ -122,7 +122,9 @@ const testing = std.testing;
 fn fakeSystemdRun(dir: [:0]const u8, path: [:0]const u8, code: u8) !void {
     var text_buf: [2 * sys.path_max]u8 = undefined;
     const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$XDG_RUNTIME_DIR $*\" > '{s}/asked'\nexit {d}\n", .{ dir, code });
-    try sys.writeFileAtomic(dir, "systemd-run", text);
+    const fd = try sys.open(path, .write_create);
+    defer sys.close(fd);
+    try sys.writeAll(fd, text);
     try sys.chmod(path, 0o700);
 }
 

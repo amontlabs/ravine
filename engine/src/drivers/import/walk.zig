@@ -1458,10 +1458,14 @@ const Got = struct { kind: Kind, data: []const u8 };
 /// Extracts `archive` with the system's tar into a new folder `into` of `tmp`, and reads back
 /// every entry under it by its path below `item`.
 fn extract(tmp: *fixture.Tmp, archive: []const u8, into: []const u8, out: *std.StringArrayHashMapUnmanaged(Got)) !void {
+    try extractWith(testing.allocator, tmp, archive, into, out);
+}
+
+fn extractWith(gpa: std.mem.Allocator, tmp: *fixture.Tmp, archive: []const u8, into: []const u8, out: *std.StringArrayHashMapUnmanaged(Got)) !void {
     const a = tmp.arena.allocator();
     const file = try tmp.writeFile(try std.fmt.allocPrint(a, "{s}.tar", .{into}), archive);
     const dir = try tmp.mkdir(into);
-    try fixture.expectRun(&.{ "tar", "-x", "-f", file, "-C", dir });
+    try fixture.expectRunWith(gpa, &.{ "tar", "-x", "-f", file, "-C", dir });
     try readTree(a, try std.fmt.allocPrint(a, "{s}/item", .{dir}), "", out);
 }
 
@@ -1618,11 +1622,14 @@ test "files imported: the walk sends exactly what a reference filter keeps, over
     const workers_max = 16;
     const cpus = std.Thread.getCpuCount() catch 4;
     const n_workers = @min(workers_max, @min(cases, @max(cpus, @as(usize, 1))));
+    var git_tpl = try fixture.GitTemplate.init(testing.allocator);
+    defer git_tpl.deinit();
     var next_case: std.atomic.Value(usize) = .init(0);
 
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{}) = .init,
         next: *std.atomic.Value(usize) = undefined,
+        git_tpl: *const fixture.GitTemplate = undefined,
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
@@ -1638,7 +1645,6 @@ test "files imported: the walk sends exactly what a reference filter keeps, over
         }
 
         fn runCase(self: *@This(), w_gpa: std.mem.Allocator, case: usize) !void {
-            _ = self;
             var prng = std.Random.DefaultPrng.init(0x00C0_FFEE_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
             const r = prng.random();
             const names = [_][]const u8{ "a", "b", "c.txt", "d.log", ".env", ".env.local", ".envrc", ".Env.prod", "sub", "x" };
@@ -1652,7 +1658,7 @@ test "files imported: the walk sends exactly what a reference filter keeps, over
             _ = try tmp.mkdir("repo/root");
             _ = try tmp.mkdir("outside");
             _ = try tmp.writeFile("outside/secret", "THE-SECRET-OUTSIDE");
-            try fixture.expectRun(&.{ "git", "init", "-q", repo });
+            try self.git_tpl.cloneInto(w_gpa, repo);
             const root_path = try tmp.path("repo/root");
             const fold = try fixture.caseInsensitive(root_path);
             var nodes: std.ArrayList(Node) = .empty;
@@ -1742,7 +1748,7 @@ test "files imported: the walk sends exactly what a reference filter keeps, over
             defer walked.deinit();
             try testing.expect(std.mem.indexOf(u8, walked.archive, "THE-SECRET-OUTSIDE") == null);
             var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
-            try extract(&tmp, walked.archive, "out", &got);
+            try extractWith(w_gpa, &tmp, walked.archive, "out", &got);
             for (want.keys(), want.values()) |k, v| {
                 const g = got.get(k) orelse {
                     std.debug.print("case {d}: {s} missing from the archive\n", .{ case, k });
@@ -1772,7 +1778,7 @@ test "files imported: the walk sends exactly what a reference filter keeps, over
         }
     }
     for (0..n_workers) |i| {
-        workers[i] = .{ .next = &next_case };
+        workers[i] = .{ .next = &next_case, .git_tpl = &git_tpl };
         threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
         spawned += 1;
     }
@@ -1809,18 +1815,6 @@ test "files imported: a link to a file outside the folder is left behind, and th
     try testing.expectEqual(@as(u32, 1), walked.summary.files);
 }
 
-test "a FIFO never blocks the walk, below the root or as the root" {
-    var tmp = try fixture.Tmp.make();
-    defer tmp.remove();
-    _ = try tmp.mkdir("root");
-    if (mkfifo((try tmp.path("root/pipe")).ptr, 0o644) != 0) return error.TestUnexpectedResult;
-    if (mkfifo((try tmp.path("pipe")).ptr, 0o644) != 0) return error.TestUnexpectedResult;
-    var walked = try walkTo(try tmp.path("root"), &.{});
-    defer walked.deinit();
-    try testing.expectEqual(@as(u32, 1), walked.summary.skipped_special);
-    try testing.expectError(error.SourceUnreadable, Root.open(testing.allocator, try tmp.path("pipe"), &.{}));
-}
-
 const Swap = struct {
     tmp: *fixture.Tmp,
     armed: bool,
@@ -1839,34 +1833,6 @@ const Swap = struct {
     }
 };
 
-test "files imported: a folder swapped for a link between its classification and its open ends the walk, never followed" {
-    var tmp = try fixture.Tmp.make();
-    defer tmp.remove();
-    _ = try tmp.mkdir("root");
-    _ = try tmp.mkdir("root/d");
-    _ = try tmp.writeFile("root/d/in", "in");
-    _ = try tmp.mkdir("outside");
-    _ = try tmp.writeFile("outside/secret", "SWAPPED-SECRET");
-    // In the plan.
-    var swap: Swap = .{ .tmp = &tmp, .armed = true };
-    const opts: Options = .{ .hooks = .{ .ctx = &swap, .before_open = Swap.hook } };
-    var root = try Root.open(testing.allocator, try tmp.path("root"), &opts);
-    defer root.close();
-    try testing.expectError(error.SourceChanged, plan(testing.allocator, &root, &opts));
-    try testing.expect(swap.fired);
-    // In the stream, after a plan that saw the folder.
-    _ = c.unlink((try tmp.path("root/d")).ptr);
-    _ = c.rename((try tmp.path("root/d-moved")).ptr, (try tmp.path("root/d")).ptr);
-    swap = .{ .tmp = &tmp, .armed = false };
-    _ = try plan(testing.allocator, &root, &opts);
-    swap.armed = true;
-    var out: Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try testing.expectError(error.SourceChanged, stream(testing.allocator, &root, &opts, &out.writer));
-    try testing.expect(swap.fired);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "SWAPPED-SECRET") == null);
-}
-
 const Grow = struct {
     fn hook(_: ?*anyopaque, dir: Fd, name: []const u8) void {
         var zb: [256]u8 = undefined;
@@ -1878,173 +1844,266 @@ const Grow = struct {
     }
 };
 
-test "files imported: a file that grows while it is read ends the walk" {
-    var tmp = try fixture.Tmp.make();
-    defer tmp.remove();
-    _ = try tmp.mkdir("root");
-    _ = try tmp.writeFile("root/log", "first");
-    const opts: Options = .{ .hooks = .{ .mid_read = Grow.hook } };
-    try testing.expectError(error.SourceChanged, walkTo(try tmp.path("root"), &opts));
-}
+test "walk FIFO, swap, grow, env, ignore, Git config, repository count and AppleDouble checks run concurrently" {
+    const Cases = struct {
+        fn fifoNeverBlocks() !void {
+            var tmp = try fixture.Tmp.make();
+            defer tmp.remove();
+            _ = try tmp.mkdir("root");
+            if (mkfifo((try tmp.path("root/pipe")).ptr, 0o644) != 0) return error.TestUnexpectedResult;
+            if (mkfifo((try tmp.path("pipe")).ptr, 0o644) != 0) return error.TestUnexpectedResult;
+            var walked = try walkTo(try tmp.path("root"), &.{});
+            defer walked.deinit();
+            try testing.expectEqual(@as(u32, 1), walked.summary.skipped_special);
+            try testing.expectError(error.SourceUnreadable, Root.open(testing.allocator, try tmp.path("pipe"), &.{}));
+        }
 
-test "env files are left behind unless asked for, and a root that is one gives nothing to import" {
-    var tmp = try fixture.Tmp.make();
-    defer tmp.remove();
-    _ = try tmp.mkdir("root");
-    for ([_][]const u8{ ".env", ".env.local", ".envrc", "keep" }) |n| _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "root/{s}", .{n}), "SECRET=1");
-    _ = try tmp.mkdir("root/.env.d");
-    _ = try tmp.writeFile("root/.env.d/inner", "x");
-    var left = try walkTo(try tmp.path("root"), &.{});
-    defer left.deinit();
-    try testing.expectEqual(@as(u32, 4), left.summary.skipped_env);
-    try testing.expectEqual(@as(u32, 1), left.summary.files);
-    var sent = try walkTo(try tmp.path("root"), &.{ .include_env = true });
-    defer sent.deinit();
-    try testing.expectEqual(@as(u32, 0), sent.summary.skipped_env);
-    try testing.expectEqual(@as(u32, 5), sent.summary.files);
-    try testing.expectError(error.NothingToImport, walkTo(try tmp.path("root/.env"), &.{}));
-    try testing.expectError(error.NothingToImport, walkTo(try tmp.path("root/.env.d"), &.{}));
-    var alone = try walkTo(try tmp.path("root/.env"), &.{ .include_env = true });
-    defer alone.deinit();
-    try testing.expectEqual(@as(u32, 1), alone.summary.files);
-}
+        fn swappedDirEndsWalk() !void {
+            var tmp = try fixture.Tmp.make();
+            defer tmp.remove();
+            _ = try tmp.mkdir("root");
+            _ = try tmp.mkdir("root/d");
+            _ = try tmp.writeFile("root/d/in", "in");
+            _ = try tmp.mkdir("outside");
+            _ = try tmp.writeFile("outside/secret", "SWAPPED-SECRET");
+            // In the plan.
+            var swap: Swap = .{ .tmp = &tmp, .armed = true };
+            const opts: Options = .{ .hooks = .{ .ctx = &swap, .before_open = Swap.hook } };
+            var root = try Root.open(testing.allocator, try tmp.path("root"), &opts);
+            defer root.close();
+            try testing.expectError(error.SourceChanged, plan(testing.allocator, &root, &opts));
+            try testing.expect(swap.fired);
+            // In the stream, after a plan that saw the folder.
+            _ = c.unlink((try tmp.path("root/d")).ptr);
+            _ = c.rename((try tmp.path("root/d-moved")).ptr, (try tmp.path("root/d")).ptr);
+            swap = .{ .tmp = &tmp, .armed = false };
+            _ = try plan(testing.allocator, &root, &opts);
+            swap.armed = true;
+            var out: Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            try testing.expectError(error.SourceChanged, stream(testing.allocator, &root, &opts, &out.writer));
+            try testing.expect(swap.fired);
+            try testing.expect(std.mem.indexOf(u8, out.written(), "SWAPPED-SECRET") == null);
+        }
 
-test "Git-ignored entries are left behind unless asked for, by the patterns above the root, of the user and of info/exclude" {
-    var tmp = try fixture.Tmp.make();
-    defer tmp.remove();
-    _ = try tmp.mkdir("repo");
-    _ = try tmp.mkdir("repo/.git");
-    _ = try tmp.mkdir("repo/.git/info");
-    _ = try tmp.writeFile("repo/.git/info/exclude", "*.tmp\n");
-    _ = try tmp.writeFile("repo/.gitignore", "app/build/\n");
-    _ = try tmp.mkdir("repo/app");
-    _ = try tmp.mkdir("repo/app/build");
-    _ = try tmp.writeFile("repo/app/build/out.o", "o");
-    _ = try tmp.writeFile("repo/app/x.tmp", "t");
-    _ = try tmp.writeFile("repo/app/x.bak", "b");
-    _ = try tmp.writeFile("repo/app/main.c", "int main;");
-    // The user's own excludes, named by `core.excludesFile`.
-    const home = try tmp.mkdir("home");
-    _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = ~/my-ignore\n");
-    _ = try tmp.writeFile("home/my-ignore", "*.bak\n");
-    // A nested repository starts its own scope: the outer patterns do not reach into it.
-    _ = try tmp.mkdir("repo/app/vendor");
-    _ = try tmp.mkdir("repo/app/vendor/.git");
-    _ = try tmp.writeFile("repo/app/vendor/y.tmp", "kept");
-    var left = try walkTo(try tmp.path("repo/app"), &.{ .home = home });
-    defer left.deinit();
-    try testing.expectEqual(@as(u32, 3), left.summary.skipped_ignored);
-    var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
-    try extract(&tmp, left.archive, "out", &got);
-    try testing.expect(got.contains("main.c"));
-    try testing.expect(!got.contains("build"));
-    try testing.expect(!got.contains("x.tmp"));
-    try testing.expect(!got.contains("x.bak"));
-    try testing.expect(got.contains("vendor/y.tmp"));
-    var sent = try walkTo(try tmp.path("repo/app"), &.{ .home = home, .include_ignored = true });
-    defer sent.deinit();
-    try testing.expectEqual(@as(u32, 0), sent.summary.skipped_ignored);
-    // A file of patterns that cannot be read whole fails the walk, never goes on without it.
-    _ = try tmp.writeFile("repo/app/.gitignore", fixture.rep("x", 2048));
-    try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home, .limits = .{ .ignore_file = 1024 } }));
-    // And so does one the walk may not read: the owner may read a file of mode 0 only as root.
-    _ = c.chmod((try tmp.path("repo/app/.gitignore")).ptr, 0);
-    if (c.geteuid() != 0) try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home }));
-    _ = c.chmod((try tmp.path("home/my-ignore")).ptr, 0);
-    _ = c.chmod((try tmp.path("repo/app/.gitignore")).ptr, 0o644);
-    if (c.geteuid() != 0) try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home }));
-}
+        fn growingFileEndsWalk() !void {
+            var tmp = try fixture.Tmp.make();
+            defer tmp.remove();
+            _ = try tmp.mkdir("root");
+            _ = try tmp.writeFile("root/log", "first");
+            const opts: Options = .{ .hooks = .{ .mid_read = Grow.hook } };
+            try testing.expectError(error.SourceChanged, walkTo(try tmp.path("root"), &opts));
+        }
 
-test "a Git config inside .git is sent without its credentials, and with HTTPS remotes when asked" {
-    var tmp = try fixture.Tmp.make();
-    defer tmp.remove();
-    _ = try tmp.mkdir("repo");
-    _ = try tmp.mkdir("repo/.git");
-    _ = try tmp.writeFile("repo/.git/config", "[remote \"origin\"]\n\turl = git@github.com:o/r.git\n[remote \"b\"]\n\turl = https://u:TOKEN-9@h/x\n[credential]\n\thelper = store\n");
-    _ = try tmp.writeFile("repo/config", "url = https://u:KEEP-ME@h/x\n");
-    var walked = try walkTo(try tmp.path("repo"), &.{ .https_remotes = true });
-    defer walked.deinit();
-    try testing.expect(std.mem.indexOf(u8, walked.archive, "TOKEN-9") == null);
-    try testing.expect(std.mem.indexOf(u8, walked.archive, "helper") == null);
-    try testing.expect(std.mem.indexOf(u8, walked.archive, "https://github.com/o/r.git") != null);
-    // A file named `config` outside `.git` is sent as it is.
-    try testing.expect(std.mem.indexOf(u8, walked.archive, "KEEP-ME") != null);
-    try testing.expectEqual(@as(u16, 1), walked.summary.ssh_remotes);
-    try testing.expectEqual(@as(u16, 1), walked.summary.remotes_rewritten);
-    try testing.expectEqual(@as(u16, 2), walked.summary.credentials_removed);
-    var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
-    try extract(&tmp, walked.archive, "out", &got);
-    try testing.expect(std.mem.indexOf(u8, got.get(".git/config").?.data, "url = https://h/x") != null);
-}
+        fn envFilesLeftBehind() !void {
+            var tmp = try fixture.Tmp.make();
+            defer tmp.remove();
+            _ = try tmp.mkdir("root");
+            for ([_][]const u8{ ".env", ".env.local", ".envrc", "keep" }) |n| _ = try tmp.writeFile(try std.fmt.allocPrint(tmp.arena.allocator(), "root/{s}", .{n}), "SECRET=1");
+            _ = try tmp.mkdir("root/.env.d");
+            _ = try tmp.writeFile("root/.env.d/inner", "x");
+            var left = try walkTo(try tmp.path("root"), &.{});
+            defer left.deinit();
+            try testing.expectEqual(@as(u32, 4), left.summary.skipped_env);
+            try testing.expectEqual(@as(u32, 1), left.summary.files);
+            var sent = try walkTo(try tmp.path("root"), &.{ .include_env = true });
+            defer sent.deinit();
+            try testing.expectEqual(@as(u32, 0), sent.summary.skipped_env);
+            try testing.expectEqual(@as(u32, 5), sent.summary.files);
+            try testing.expectError(error.NothingToImport, walkTo(try tmp.path("root/.env"), &.{}));
+            try testing.expectError(error.NothingToImport, walkTo(try tmp.path("root/.env.d"), &.{}));
+            var alone = try walkTo(try tmp.path("root/.env"), &.{ .include_env = true });
+            defer alone.deinit();
+            try testing.expectEqual(@as(u32, 1), alone.summary.files);
+        }
 
-test "the walk counts the Git repositories it sends: a folder, a nested one, a worktree's file, none in a plain folder" {
-    var tmp = try fixture.Tmp.make();
-    defer tmp.remove();
-    _ = try tmp.mkdir("plain");
-    _ = try tmp.writeFile("plain/a.txt", "a");
-    _ = try tmp.mkdir("plain/sub");
-    {
-        var walked = try walkTo(try tmp.path("plain"), &.{});
-        defer walked.deinit();
-        try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
-    }
-    _ = try tmp.mkdir("one");
-    _ = try tmp.mkdir("one/.git");
-    _ = try tmp.writeFile("one/.git/HEAD", "ref: refs/heads/main\n");
-    _ = try tmp.writeFile("one/a.txt", "a");
-    {
-        var walked = try walkTo(try tmp.path("one"), &.{});
-        defer walked.deinit();
-        try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
-    }
-    // A repository inside one counts; a `.git` file of a worktree or a submodule does not: the
-    // history it names stays on the Mac.
-    _ = try tmp.mkdir("one/vendor");
-    _ = try tmp.mkdir("one/vendor/lib");
-    _ = try tmp.mkdir("one/vendor/lib/.git");
-    _ = try tmp.mkdir("one/wt");
-    _ = try tmp.writeFile("one/wt/.git", "gitdir: ../.git/worktrees/wt\n");
-    {
-        var walked = try walkTo(try tmp.path("one"), &.{});
-        defer walked.deinit();
-        try testing.expectEqual(@as(u16, 2), walked.summary.repositories);
-    }
-    // A name that only contains `.git` is not one, and neither is a file inside `.git`.
-    _ = try tmp.mkdir("near");
-    _ = try tmp.mkdir("near/.github");
-    _ = try tmp.writeFile("near/.gitignore", "x\n");
-    _ = try tmp.writeFile("near/.gitmodules", "");
-    {
-        var walked = try walkTo(try tmp.path("near"), &.{});
-        defer walked.deinit();
-        try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
-    }
-    // The `.git` folder chosen as the root is one repository.
-    {
-        var walked = try walkTo(try tmp.path("one/.git"), &.{});
-        defer walked.deinit();
-        try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
-    }
-}
+        fn gitIgnoredEntries() !void {
+            var tmp = try fixture.Tmp.make();
+            defer tmp.remove();
+            _ = try tmp.mkdir("repo");
+            _ = try tmp.mkdir("repo/.git");
+            _ = try tmp.mkdir("repo/.git/info");
+            _ = try tmp.writeFile("repo/.git/info/exclude", "*.tmp\n");
+            _ = try tmp.writeFile("repo/.gitignore", "app/build/\n");
+            _ = try tmp.mkdir("repo/app");
+            _ = try tmp.mkdir("repo/app/build");
+            _ = try tmp.writeFile("repo/app/build/out.o", "o");
+            _ = try tmp.writeFile("repo/app/x.tmp", "t");
+            _ = try tmp.writeFile("repo/app/x.bak", "b");
+            _ = try tmp.writeFile("repo/app/main.c", "int main;");
+            // The user's own excludes, named by `core.excludesFile`.
+            const home = try tmp.mkdir("home");
+            _ = try tmp.writeFile("home/.gitconfig", "[core]\n\texcludesFile = ~/my-ignore\n");
+            _ = try tmp.writeFile("home/my-ignore", "*.bak\n");
+            // A nested repository starts its own scope: the outer patterns do not reach into it.
+            _ = try tmp.mkdir("repo/app/vendor");
+            _ = try tmp.mkdir("repo/app/vendor/.git");
+            _ = try tmp.writeFile("repo/app/vendor/y.tmp", "kept");
+            var left = try walkTo(try tmp.path("repo/app"), &.{ .home = home });
+            defer left.deinit();
+            try testing.expectEqual(@as(u32, 3), left.summary.skipped_ignored);
+            var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
+            try extract(&tmp, left.archive, "out", &got);
+            try testing.expect(got.contains("main.c"));
+            try testing.expect(!got.contains("build"));
+            try testing.expect(!got.contains("x.tmp"));
+            try testing.expect(!got.contains("x.bak"));
+            try testing.expect(got.contains("vendor/y.tmp"));
+            var sent = try walkTo(try tmp.path("repo/app"), &.{ .home = home, .include_ignored = true });
+            defer sent.deinit();
+            try testing.expectEqual(@as(u32, 0), sent.summary.skipped_ignored);
+            // A file of patterns that cannot be read whole fails the walk, never goes on without it.
+            _ = try tmp.writeFile("repo/app/.gitignore", fixture.rep("x", 2048));
+            try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home, .limits = .{ .ignore_file = 1024 } }));
+            // And so does one the walk may not read: the owner may read a file of mode 0 only as root.
+            _ = c.chmod((try tmp.path("repo/app/.gitignore")).ptr, 0);
+            if (c.geteuid() != 0) try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home }));
+            _ = c.chmod((try tmp.path("home/my-ignore")).ptr, 0);
+            _ = c.chmod((try tmp.path("repo/app/.gitignore")).ptr, 0o644);
+            if (c.geteuid() != 0) try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("repo/app"), &.{ .home = home }));
+        }
 
-test "AppleDouble files are left behind, an unreadable entry is counted, and the bounds hold" {
-    var tmp = try fixture.Tmp.make();
-    defer tmp.remove();
-    _ = try tmp.mkdir("root");
-    _ = try tmp.writeFile("root/._f", "\x00\x05\x16\x07rest");
-    _ = try tmp.writeFile("root/._plain", "just a name");
-    _ = try tmp.writeFile("root/locked", "x");
-    _ = c.chmod((try tmp.path("root/locked")).ptr, 0);
-    var walked = try walkTo(try tmp.path("root"), &.{});
-    defer walked.deinit();
-    try testing.expectEqual(@as(u32, 1), walked.summary.skipped_special);
-    // The owner may read a file of mode 0 only as root.
-    if (c.geteuid() != 0) try testing.expectEqual(@as(u32, 1), walked.summary.skipped_unreadable);
-    try testing.expectError(error.TooLarge, walkTo(try tmp.path("root"), &.{ .limits = .{ .entries = 1 } }));
-    try testing.expectError(error.TooLarge, walkTo(try tmp.path("root"), &.{ .limits = .{ .bytes = 4 } }));
-    _ = try tmp.mkdir("root/a");
-    _ = try tmp.mkdir("root/a/b");
-    try testing.expectError(error.TooLarge, walkTo(try tmp.path("root"), &.{ .limits = .{ .depth = 1 } }));
-    try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("missing"), &.{}));
-    try testing.expectError(error.SourceUnreadable, walkTo("relative/path", &.{}));
+        fn gitConfigCredentials() !void {
+            var tmp = try fixture.Tmp.make();
+            defer tmp.remove();
+            _ = try tmp.mkdir("repo");
+            _ = try tmp.mkdir("repo/.git");
+            _ = try tmp.writeFile("repo/.git/config", "[remote \"origin\"]\n\turl = git@github.com:o/r.git\n[remote \"b\"]\n\turl = https://u:TOKEN-9@h/x\n[credential]\n\thelper = store\n");
+            _ = try tmp.writeFile("repo/config", "url = https://u:KEEP-ME@h/x\n");
+            var walked = try walkTo(try tmp.path("repo"), &.{ .https_remotes = true });
+            defer walked.deinit();
+            try testing.expect(std.mem.indexOf(u8, walked.archive, "TOKEN-9") == null);
+            try testing.expect(std.mem.indexOf(u8, walked.archive, "helper") == null);
+            try testing.expect(std.mem.indexOf(u8, walked.archive, "https://github.com/o/r.git") != null);
+            // A file named `config` outside `.git` is sent as it is.
+            try testing.expect(std.mem.indexOf(u8, walked.archive, "KEEP-ME") != null);
+            try testing.expectEqual(@as(u16, 1), walked.summary.ssh_remotes);
+            try testing.expectEqual(@as(u16, 1), walked.summary.remotes_rewritten);
+            try testing.expectEqual(@as(u16, 2), walked.summary.credentials_removed);
+            var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
+            try extract(&tmp, walked.archive, "out", &got);
+            try testing.expect(std.mem.indexOf(u8, got.get(".git/config").?.data, "url = https://h/x") != null);
+        }
+
+        fn countsGitRepositories() !void {
+            var tmp = try fixture.Tmp.make();
+            defer tmp.remove();
+            _ = try tmp.mkdir("plain");
+            _ = try tmp.writeFile("plain/a.txt", "a");
+            _ = try tmp.mkdir("plain/sub");
+            {
+                var walked = try walkTo(try tmp.path("plain"), &.{});
+                defer walked.deinit();
+                try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
+            }
+            _ = try tmp.mkdir("one");
+            _ = try tmp.mkdir("one/.git");
+            _ = try tmp.writeFile("one/.git/HEAD", "ref: refs/heads/main\n");
+            _ = try tmp.writeFile("one/a.txt", "a");
+            {
+                var walked = try walkTo(try tmp.path("one"), &.{});
+                defer walked.deinit();
+                try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
+            }
+            // A repository inside one counts; a `.git` file of a worktree or a submodule does not: the
+            // history it names stays on the Mac.
+            _ = try tmp.mkdir("one/vendor");
+            _ = try tmp.mkdir("one/vendor/lib");
+            _ = try tmp.mkdir("one/vendor/lib/.git");
+            _ = try tmp.mkdir("one/wt");
+            _ = try tmp.writeFile("one/wt/.git", "gitdir: ../.git/worktrees/wt\n");
+            {
+                var walked = try walkTo(try tmp.path("one"), &.{});
+                defer walked.deinit();
+                try testing.expectEqual(@as(u16, 2), walked.summary.repositories);
+            }
+            // A name that only contains `.git` is not one, and neither is a file inside `.git`.
+            _ = try tmp.mkdir("near");
+            _ = try tmp.mkdir("near/.github");
+            _ = try tmp.writeFile("near/.gitignore", "x\n");
+            _ = try tmp.writeFile("near/.gitmodules", "");
+            {
+                var walked = try walkTo(try tmp.path("near"), &.{});
+                defer walked.deinit();
+                try testing.expectEqual(@as(u16, 0), walked.summary.repositories);
+            }
+            // The `.git` folder chosen as the root is one repository.
+            {
+                var walked = try walkTo(try tmp.path("one/.git"), &.{});
+                defer walked.deinit();
+                try testing.expectEqual(@as(u16, 1), walked.summary.repositories);
+            }
+        }
+
+        fn appleDoubleAndBounds() !void {
+            var tmp = try fixture.Tmp.make();
+            defer tmp.remove();
+            _ = try tmp.mkdir("root");
+            _ = try tmp.writeFile("root/._f", "\x00\x05\x16\x07rest");
+            _ = try tmp.writeFile("root/._plain", "just a name");
+            _ = try tmp.writeFile("root/locked", "x");
+            _ = c.chmod((try tmp.path("root/locked")).ptr, 0);
+            var walked = try walkTo(try tmp.path("root"), &.{});
+            defer walked.deinit();
+            try testing.expectEqual(@as(u32, 1), walked.summary.skipped_special);
+            // The owner may read a file of mode 0 only as root.
+            if (c.geteuid() != 0) try testing.expectEqual(@as(u32, 1), walked.summary.skipped_unreadable);
+            try testing.expectError(error.TooLarge, walkTo(try tmp.path("root"), &.{ .limits = .{ .entries = 1 } }));
+            try testing.expectError(error.TooLarge, walkTo(try tmp.path("root"), &.{ .limits = .{ .bytes = 4 } }));
+            _ = try tmp.mkdir("root/a");
+            _ = try tmp.mkdir("root/a/b");
+            try testing.expectError(error.TooLarge, walkTo(try tmp.path("root"), &.{ .limits = .{ .depth = 1 } }));
+            try testing.expectError(error.SourceUnreadable, walkTo(try tmp.path("missing"), &.{}));
+            try testing.expectError(error.SourceUnreadable, walkTo("relative/path", &.{}));
+        }
+    };
+
+    const CaseFn = *const fn () anyerror!void;
+    const cases = [_]CaseFn{
+        Cases.envFilesLeftBehind,
+        Cases.countsGitRepositories,
+        Cases.appleDoubleAndBounds,
+        Cases.gitIgnoredEntries,
+        Cases.swappedDirEndsWalk,
+        Cases.fifoNeverBlocks,
+        Cases.growingFileEndsWalk,
+        Cases.gitConfigCredentials,
+    };
+    const workers_max = 8;
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_workers: usize = @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 2))));
+    var next_case: std.atomic.Value(usize) = .init(0);
+    var stop_workers: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= cases.len) return;
+                cases[idx]() catch |e| {
+                    self.err = e;
+                    self.stop.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+    var workers: [workers_max]Worker = undefined;
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        stop_workers.store(true, .release);
+        for (threads[0..spawned]) |*t| t.join();
+    }
+    for (0..n_workers) |i| {
+        workers[i] = .{ .next = &next_case, .stop = &stop_workers };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |*t| t.join();
+    spawned = 0;
+    for (workers[0..n_workers]) |w| if (w.err) |e| return e;
 }

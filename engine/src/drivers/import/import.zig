@@ -386,10 +386,6 @@ fn folderLandsWhole(b: *fixture.GuestBox) !void {
     try b.shOk("[ -z \"$(ls .ravine/import | grep -v -e '^lock$' -e '\\.done$')\" ]");
 }
 
-test "files imported: a folder lands whole in the computer with env and Git-ignored files left on the Mac" {
-    try fixture.eachGuest(folderLandsWhole);
-}
-
 fn outsideLinkAndEnv(b: *fixture.GuestBox) !void {
     var m = try Mac.make();
     defer m.deinit();
@@ -416,72 +412,6 @@ fn outsideLinkAndEnv(b: *fixture.GuestBox) !void {
     try b.shOk("! grep -r -q -e OUTSIDE-SECRET-41 -e ENV-SECRET-42 .");
 }
 
-test "files imported: a symlink to outside the folder and an env file never reach the computer while the clean files do" {
-    try fixture.eachGuest(outsideLinkAndEnv);
-}
-
-test "a retry with the journal goes straight to the commit and ends done" {
-    var box = try fixture.GuestBox.local(.{});
-    defer box.deinit();
-    var m = try Mac.make();
-    defer m.deinit();
-    try m.dir("app");
-    try m.file("app/f", "one\n");
-    // The commit's session is lost after the rename: unknown, the stage journaled.
-    var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .lost_after = .commit } });
-    const lost = (try expectFailed(run(testing.allocator, &ctx), .unknown)).?;
-    try testing.expectEqual(@as(u32, 1), lost.files);
-    try testing.expect(try box.exists("app/f"));
-    // The engine starts again and issues the effect again: no new stage, done, the same summary.
-    try m.file("app/g", "added after the stage\n");
-    ctx.guest = box.guest;
-    const summary = try expectDone(run(testing.allocator, &ctx));
-    try testing.expectEqual(lost, summary);
-    try testing.expectEqual(@as(u8, 1), summary.attempts);
-    try testing.expect(!try box.exists("app/g"));
-    const d = journal.digest(ctx.key, .{ .source = ctx.spec.source, .dest = ctx.spec.dest, .include_ignored = false, .include_env = false, .https_remotes = false });
-    try testing.expectEqual(@as(u8, 1), (try journal.readSending(testing.allocator, ctx.journal_dir, ctx.key.effect, d)).?.attempts);
-}
-
-test "a commit asked again after a hang-up between the rename and the mark ends done" {
-    var box = try fixture.GuestBox.local(.{});
-    defer box.deinit();
-    var m = try Mac.make();
-    defer m.deinit();
-    try m.dir("app");
-    try m.file("app/f", "one\n");
-    // The session is lost before the commit runs: unknown, with the stage whole and journaled.
-    var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .lost_before = .commit } });
-    _ = try expectFailed(run(testing.allocator, &ctx), .unknown);
-    // What a hang-up between the rename and the mark leaves.
-    try box.shOk("cd .ravine/import && for s in *.stage; do n=${s%.stage}; : > \"$n.committing\"; mv \"$s/item\" \"$HOME/app\"; done");
-    ctx.guest = box.guest;
-    _ = try expectDone(run(testing.allocator, &ctx));
-    try testing.expect(try box.exists("app/f"));
-}
-
-test "a retry without a journal stages again under a new nonce" {
-    var box = try fixture.GuestBox.local(.{});
-    defer box.deinit();
-    var m = try Mac.make();
-    defer m.deinit();
-    try m.dir("app");
-    try m.file("app/f", "one\n");
-    // The stage's session is lost after the script ran: failed, nothing journaled as staged.
-    var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .lost_after = .stage } });
-    _ = try expectFailed(run(testing.allocator, &ctx), .failed);
-    try testing.expect(!try box.exists("app"));
-    const d = journal.digest(ctx.key, .{ .source = ctx.spec.source, .dest = ctx.spec.dest, .include_ignored = false, .include_env = false, .https_remotes = false });
-    try testing.expect(try journal.readStaged(testing.allocator, ctx.journal_dir, ctx.key.effect, d) == null);
-    const first = (try journal.readSending(testing.allocator, ctx.journal_dir, ctx.key.effect, d)).?;
-    ctx.guest = box.guest;
-    const summary = try expectDone(run(testing.allocator, &ctx));
-    try testing.expectEqual(@as(u8, 2), summary.attempts);
-    const second = (try journal.readSending(testing.allocator, ctx.journal_dir, ctx.key.effect, d)).?;
-    try testing.expect(second.nonce != first.nonce);
-    try testing.expect(try box.exists("app/f"));
-}
-
 const StopAfter = struct {
     flag: *std.atomic.Value(bool),
     left: u32,
@@ -492,124 +422,259 @@ const StopAfter = struct {
     }
 };
 
-test "stopping set mid-stream kills the child and ends the import stopping" {
-    var box = try fixture.GuestBox.local(.{});
-    defer box.deinit();
-    var m = try Mac.make();
-    defer m.deinit();
-    try m.dir("app");
-    for (0..20) |i| try m.file(try std.fmt.allocPrint(m.tmp.arena.allocator(), "app/f{d}", .{i}), fixture.rep("data ", 20_000));
-    var ctx = try m.context("app", "app", box.guest);
-    var stop: StopAfter = .{ .flag = &m.stopping, .left = 5 };
-    ctx.hooks = .{ .ctx = &stop, .between = StopAfter.hook };
-    _ = try expectFailed(run(testing.allocator, &ctx), .stopping);
-    try testing.expect(!try box.exists("app"));
-}
+test "import end-to-end, retry, refusal and journal checks run concurrently" {
+    const Cases = struct {
+        fn folderLands() !void {
+            try fixture.eachGuest(folderLandsWhole);
+        }
 
-test "a lost stage session ends failed, a lost commit session unknown, and the guest's refusals map to their failures" {
-    var box = try fixture.GuestBox.local(.{});
-    defer box.deinit();
-    var m = try Mac.make();
-    defer m.deinit();
-    try m.dir("app");
-    try m.file("app/f", "one\n");
-    var ctx = try m.context("app", "lost", .{ .local = .{ .home = box.home, .lost_before = .stage } });
-    _ = try expectFailed(run(testing.allocator, &ctx), .failed);
-    ctx = try m.context("app", "lost2", .{ .local = .{ .home = box.home, .lost_after = .commit } });
-    ctx.key.effect = 0x60;
-    const s = (try expectFailed(run(testing.allocator, &ctx), .unknown)).?;
-    try testing.expectEqual(@as(u32, 1), s.files);
-    // A destination that is there: destination_exists, with what was walked unknown (the stage
-    // refused before it read).
-    try box.shOk("mkdir taken");
-    ctx = try m.context("app", "taken", box.guest);
-    ctx.key.effect = 0x61;
-    _ = try expectFailed(run(testing.allocator, &ctx), .destination_exists);
-    // The Mac's own refusals.
-    try m.file(".env", "X=1");
-    ctx = try m.context(".env", "env", box.guest);
-    ctx.key.effect = 0x62;
-    _ = try expectFailed(run(testing.allocator, &ctx), .nothing_to_import);
-    ctx = try m.context("missing", "missing", box.guest);
-    ctx.key.effect = 0x63;
-    _ = try expectFailed(run(testing.allocator, &ctx), .source_unreadable);
-    ctx = try m.context("app", "big", box.guest);
-    ctx.key.effect = 0x64;
-    ctx.limits.bytes = 2;
-    _ = try expectFailed(run(testing.allocator, &ctx), .too_large);
-    // A single file lands as the destination itself.
-    ctx = try m.context("app/f", "one.txt", box.guest);
-    ctx.key.effect = 0x65;
-    _ = try expectDone(run(testing.allocator, &ctx));
-    const got = try box.read(testing.allocator, "one.txt");
-    defer testing.allocator.free(got);
-    try testing.expectEqualStrings("one\n", got);
-}
+        fn outsideLink() !void {
+            try fixture.eachGuest(outsideLinkAndEnv);
+        }
 
-test "a computer that prints without end once it took the archive ends the import failed at the stage's deadlines" {
-    var box = try fixture.GuestBox.local(.{});
-    defer box.deinit();
-    var m = try Mac.make();
-    defer m.deinit();
-    try m.dir("app");
-    try m.file("app/f", "one\n");
-    var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .chatter = .stage } });
-    ctx.stage_deadlines.first_ms = 80;
-    ctx.stage_deadlines.stall_ms = 80;
-    // Past this bound the test would end the import itself, as `stopping`.
-    var dog: guest.Watchdog = .{ .flag = &m.stopping, .ms = 10_000 };
-    try dog.start();
-    defer dog.stop();
-    _ = try expectFailed(run(testing.allocator, &ctx), .failed);
-    try testing.expect(!try box.exists("app"));
-}
+        fn retryWithJournal() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            try m.file("app/f", "one\n");
+            // The commit's session is lost after the rename: unknown, the stage journaled.
+            var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .lost_after = .commit, .path_prefix = box.localPathPrefix() } });
+            const lost = (try expectFailed(run(testing.allocator, &ctx), .unknown)).?;
+            try testing.expectEqual(@as(u32, 1), lost.files);
+            try testing.expect(try box.exists("app/f"));
+            // The engine starts again and issues the effect again: no new stage, done, the same summary.
+            try m.file("app/g", "added after the stage\n");
+            ctx.guest = box.guest;
+            const summary = try expectDone(run(testing.allocator, &ctx));
+            try testing.expectEqual(lost, summary);
+            try testing.expectEqual(@as(u8, 1), summary.attempts);
+            try testing.expect(!try box.exists("app/g"));
+            const d = journal.digest(ctx.key, .{ .source = ctx.spec.source, .dest = ctx.spec.dest, .include_ignored = false, .include_env = false, .https_remotes = false });
+            try testing.expectEqual(@as(u8, 1), (try journal.readSending(testing.allocator, ctx.journal_dir, ctx.key.effect, d)).?.attempts);
+        }
 
-test "a commit refused before its rename ends failed, not unknown" {
-    var box = try fixture.GuestBox.local(.{});
-    defer box.deinit();
-    var m = try Mac.make();
-    defer m.deinit();
-    try m.dir("app");
-    try m.file("app/f", "one\n");
-    // A file where the destination's folder would be made.
-    try box.shOk("printf theirs > blocked");
-    const ctx = try m.context("app", "blocked/app", box.guest);
-    const s = (try expectFailed(run(testing.allocator, &ctx), .failed)).?;
-    try testing.expectEqual(@as(u32, 1), s.files);
-    try box.shOk("[ \"$(cat blocked)\" = theirs ]");
-}
+        fn commitAfterHangUp() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            try m.file("app/f", "one\n");
+            // The session is lost before the commit runs: unknown, with the stage whole and journaled.
+            var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .lost_before = .commit, .path_prefix = box.localPathPrefix() } });
+            _ = try expectFailed(run(testing.allocator, &ctx), .unknown);
+            // What a hang-up between the rename and the mark leaves.
+            try box.shOk("cd .ravine/import && for s in *.stage; do n=${s%.stage}; : > \"$n.committing\"; mv \"$s/item\" \"$HOME/app\"; done");
+            ctx.guest = box.guest;
+            _ = try expectDone(run(testing.allocator, &ctx));
+            try testing.expect(try box.exists("app/f"));
+        }
 
-test "a journal that does not read ends the import unknown: an earlier issue of it may have placed it" {
-    var box = try fixture.GuestBox.local(.{});
-    defer box.deinit();
-    var m = try Mac.make();
-    defer m.deinit();
-    try m.dir("app");
-    try m.file("app/f", "one\n");
-    // The computer's folder is gone: the journal's folder cannot be made.
-    var ctx = try m.context("app", "app", box.guest);
-    ctx.journal_dir = try m.tmp.path("gone/imports");
-    try testing.expectEqual(@as(?Summary, null), try expectFailed(run(testing.allocator, &ctx), .unknown));
-    // This import's `staged` file does not read.
-    ctx = try m.context("app", "app", box.guest);
-    _ = try m.tmp.mkdir("computer/imports");
-    _ = try m.tmp.mkdir("computer/imports/000000000000005e.staged");
-    _ = try expectFailed(run(testing.allocator, &ctx), .unknown);
-    try testing.expect(!try box.exists("app"));
-    // The journal's folder cannot be listed, unless the tests run as a user no mode stops.
-    ctx.key.effect = 0x70;
-    try sys.chmod(ctx.journal_dir, 0);
-    const listed = if (sys.listDir(testing.allocator, ctx.journal_dir)) |names| blk: {
-        sys.freeNames(testing.allocator, names);
-        break :blk true;
-    } else |_| false;
-    if (!listed) _ = try expectFailed(run(testing.allocator, &ctx), .unknown);
-    try sys.chmod(ctx.journal_dir, 0o700);
-    // Once the journal read and held no stage of this import, no commit was ever asked: what
-    // fails after that placed nothing.
-    ctx.key.effect = 0x71;
-    try testing.expectEqual(@as(c_int, 0), std.c.rmdir(try m.tmp.path("computer/imports/000000000000005e.staged")));
-    _ = try m.tmp.mkdir("computer/imports/0000000000000071.sending");
-    _ = try expectFailed(run(testing.allocator, &ctx), .failed);
-    try testing.expect(!try box.exists("app"));
+        fn retryWithoutJournal() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            try m.file("app/f", "one\n");
+            // The stage's session is lost after the script ran: failed, nothing journaled as staged.
+            var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .lost_after = .stage, .path_prefix = box.localPathPrefix() } });
+            _ = try expectFailed(run(testing.allocator, &ctx), .failed);
+            try testing.expect(!try box.exists("app"));
+            const d = journal.digest(ctx.key, .{ .source = ctx.spec.source, .dest = ctx.spec.dest, .include_ignored = false, .include_env = false, .https_remotes = false });
+            try testing.expect(try journal.readStaged(testing.allocator, ctx.journal_dir, ctx.key.effect, d) == null);
+            const first = (try journal.readSending(testing.allocator, ctx.journal_dir, ctx.key.effect, d)).?;
+            ctx.guest = box.guest;
+            const summary = try expectDone(run(testing.allocator, &ctx));
+            try testing.expectEqual(@as(u8, 2), summary.attempts);
+            const second = (try journal.readSending(testing.allocator, ctx.journal_dir, ctx.key.effect, d)).?;
+            try testing.expect(second.nonce != first.nonce);
+            try testing.expect(try box.exists("app/f"));
+        }
+
+        fn stoppingMidStream() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            for (0..20) |i| try m.file(try std.fmt.allocPrint(m.tmp.arena.allocator(), "app/f{d}", .{i}), fixture.rep("data ", 20_000));
+            var ctx = try m.context("app", "app", box.guest);
+            var stop: StopAfter = .{ .flag = &m.stopping, .left = 5 };
+            ctx.hooks = .{ .ctx = &stop, .between = StopAfter.hook };
+            _ = try expectFailed(run(testing.allocator, &ctx), .stopping);
+            try testing.expect(!try box.exists("app"));
+        }
+
+        fn lostStageAndCommit() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            try m.file("app/f", "one\n");
+            var ctx = try m.context("app", "lost", .{ .local = .{ .home = box.home, .lost_before = .stage, .path_prefix = box.localPathPrefix() } });
+            _ = try expectFailed(run(testing.allocator, &ctx), .failed);
+            ctx = try m.context("app", "lost2", .{ .local = .{ .home = box.home, .lost_after = .commit, .path_prefix = box.localPathPrefix() } });
+            ctx.key.effect = 0x60;
+            const s = (try expectFailed(run(testing.allocator, &ctx), .unknown)).?;
+            try testing.expectEqual(@as(u32, 1), s.files);
+        }
+
+        fn guestAndMacRefusals() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            try m.file("app/f", "one\n");
+            // A destination that is there: destination_exists, with what was walked unknown (the stage
+            // refused before it read).
+            try box.shOk("mkdir taken");
+            var ctx = try m.context("app", "taken", box.guest);
+            ctx.key.effect = 0x61;
+            _ = try expectFailed(run(testing.allocator, &ctx), .destination_exists);
+            // The Mac's own refusals.
+            try m.file(".env", "X=1");
+            ctx = try m.context(".env", "env", box.guest);
+            ctx.key.effect = 0x62;
+            _ = try expectFailed(run(testing.allocator, &ctx), .nothing_to_import);
+            ctx = try m.context("missing", "missing", box.guest);
+            ctx.key.effect = 0x63;
+            _ = try expectFailed(run(testing.allocator, &ctx), .source_unreadable);
+            ctx = try m.context("app", "big", box.guest);
+            ctx.key.effect = 0x64;
+            ctx.limits.bytes = 2;
+            _ = try expectFailed(run(testing.allocator, &ctx), .too_large);
+            // A single file lands as the destination itself.
+            ctx = try m.context("app/f", "one.txt", box.guest);
+            ctx.key.effect = 0x65;
+            _ = try expectDone(run(testing.allocator, &ctx));
+            const got = try box.read(testing.allocator, "one.txt");
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings("one\n", got);
+        }
+
+        fn chatterStageDeadline() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            try m.file("app/f", "one\n");
+            var ctx = try m.context("app", "app", .{ .local = .{ .home = box.home, .chatter = .stage, .path_prefix = box.localPathPrefix() } });
+            ctx.stage_deadlines.first_ms = 80;
+            ctx.stage_deadlines.stall_ms = 80;
+            // Past this bound the test would end the import itself, as `stopping`.
+            var dog: guest.Watchdog = .{ .flag = &m.stopping, .ms = 10_000 };
+            try dog.start();
+            defer dog.stop();
+            _ = try expectFailed(run(testing.allocator, &ctx), .failed);
+            try testing.expect(!try box.exists("app"));
+        }
+
+        fn commitRefusedBeforeRename() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            try m.file("app/f", "one\n");
+            // A file where the destination's folder would be made.
+            try box.shOk("printf theirs > blocked");
+            const ctx = try m.context("app", "blocked/app", box.guest);
+            const s = (try expectFailed(run(testing.allocator, &ctx), .failed)).?;
+            try testing.expectEqual(@as(u32, 1), s.files);
+            try box.shOk("[ \"$(cat blocked)\" = theirs ]");
+        }
+
+        fn journalUnreadable() !void {
+            var box = try fixture.GuestBox.local(.{});
+            defer box.deinit();
+            var m = try Mac.make();
+            defer m.deinit();
+            try m.dir("app");
+            try m.file("app/f", "one\n");
+            // The computer's folder is gone: the journal's folder cannot be made.
+            var ctx = try m.context("app", "app", box.guest);
+            ctx.journal_dir = try m.tmp.path("gone/imports");
+            try testing.expectEqual(@as(?Summary, null), try expectFailed(run(testing.allocator, &ctx), .unknown));
+            // This import's `staged` file does not read.
+            ctx = try m.context("app", "app", box.guest);
+            _ = try m.tmp.mkdir("computer/imports");
+            _ = try m.tmp.mkdir("computer/imports/000000000000005e.staged");
+            _ = try expectFailed(run(testing.allocator, &ctx), .unknown);
+            try testing.expect(!try box.exists("app"));
+            // The journal's folder cannot be listed, unless the tests run as a user no mode stops.
+            ctx.key.effect = 0x70;
+            try sys.chmod(ctx.journal_dir, 0);
+            const listed = if (sys.listDir(testing.allocator, ctx.journal_dir)) |names| blk: {
+                sys.freeNames(testing.allocator, names);
+                break :blk true;
+            } else |_| false;
+            if (!listed) _ = try expectFailed(run(testing.allocator, &ctx), .unknown);
+            try sys.chmod(ctx.journal_dir, 0o700);
+            // Once the journal read and held no stage of this import, no commit was ever asked: what
+            // fails after that placed nothing.
+            ctx.key.effect = 0x71;
+            try testing.expectEqual(@as(c_int, 0), std.c.rmdir(try m.tmp.path("computer/imports/000000000000005e.staged")));
+            _ = try m.tmp.mkdir("computer/imports/0000000000000071.sending");
+            _ = try expectFailed(run(testing.allocator, &ctx), .failed);
+            try testing.expect(!try box.exists("app"));
+        }
+    };
+
+    const CaseFn = *const fn () anyerror!void;
+    const cases = [_]CaseFn{
+        Cases.chatterStageDeadline,
+        Cases.guestAndMacRefusals,
+        Cases.lostStageAndCommit,
+        Cases.retryWithJournal,
+        Cases.retryWithoutJournal,
+        Cases.commitAfterHangUp,
+        Cases.folderLands,
+        Cases.outsideLink,
+        Cases.stoppingMidStream,
+        Cases.commitRefusedBeforeRename,
+        Cases.journalUnreadable,
+    };
+    const workers_max = 8;
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_workers: usize = if (fixture.linuxHost() != null) 1 else @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 1))));
+    var next_case: std.atomic.Value(usize) = .init(0);
+    var stop_workers: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= cases.len) return;
+                cases[idx]() catch |e| {
+                    self.err = e;
+                    self.stop.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+    var workers: [workers_max]Worker = undefined;
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        stop_workers.store(true, .release);
+        for (threads[0..spawned]) |*t| t.join();
+    }
+    for (0..n_workers) |i| {
+        workers[i] = .{ .next = &next_case, .stop = &stop_workers };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |*t| t.join();
+    spawned = 0;
+    for (workers[0..n_workers]) |w| if (w.err) |e| return e;
 }

@@ -483,6 +483,7 @@ const TestServer = struct {
     requests: std.atomic.Value(u32) = .init(0),
     saw_range: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(bool) = .init(false),
+    wake: sys.Wake = undefined,
     thread: ?std.Thread = null,
 
     fn start(payload: []const u8, mode: TestServerMode, redirect_target: []const u8) !*TestServer {
@@ -509,12 +510,16 @@ const TestServer = struct {
         var blen: c.socklen_t = @sizeOf(c.sockaddr.in);
         if (c.getsockname(fd, @ptrCast(&bound), &blen) != 0) return error.TestUnexpectedResult;
 
+        var wake = try sys.Wake.init();
+        errdefer wake.deinit();
+
         self.* = .{
             .listen_fd = fd,
             .port = std.mem.bigToNative(u16, bound.port),
             .payload = payload,
             .mode = mode,
             .redirect_target = redirect_target,
+            .wake = wake,
         };
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
@@ -522,18 +527,25 @@ const TestServer = struct {
 
     fn deinit(self: *TestServer) void {
         self.stop.store(true, .release);
+        self.wake.signal();
+        if (self.thread) |th| th.join();
         _ = c.shutdown(self.listen_fd, c.SHUT.RDWR);
         _ = c.close(self.listen_fd);
-        if (self.thread) |th| th.join();
+        self.wake.deinit();
         testing.allocator.destroy(self);
     }
 
     fn run(self: *TestServer) void {
         while (!self.stop.load(.acquire)) {
-            var pfd = [_]io.socket.PollFd{.{ .fd = self.listen_fd, .events = io.socket.poll_in, .revents = 0 }};
-            const ready = io.socket.pollMany(&pfd, 50) catch break;
+            var pfd = [_]io.socket.PollFd{
+                .{ .fd = self.listen_fd, .events = io.socket.poll_in, .revents = 0 },
+                .{ .fd = self.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
+            };
+            const ready = io.socket.pollMany(&pfd, 1000) catch break;
             if (ready == 0) continue;
+            if ((pfd[1].revents & io.socket.poll_in) != 0) self.wake.drain();
             if (self.stop.load(.acquire)) break;
+            if ((pfd[0].revents & io.socket.poll_in) == 0) continue;
             const cfd = c.accept(self.listen_fd, null, null);
             if (cfd < 0) continue;
             defer _ = c.close(cfd);

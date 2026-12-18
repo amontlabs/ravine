@@ -38,12 +38,13 @@ const exchange_timeout_ms = 10_000;
 /// holds the port's one thread longer.
 const exchange_total_ms = 15_000;
 /// What a link's sender has to write its frame.
-const frame_timeout_ms = 2_000;
+pub const frame_timeout_ms = 2_000;
 
 /// The links sent by the guest's `BROWSER`, read off `{computer}/signin.sock`.
 pub const Links = struct {
     server: *serve.Server,
     listener: control.Listener,
+    frame_timeout_ms: u32 = frame_timeout_ms,
     wake: sys.Wake = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -113,7 +114,7 @@ pub const Links = struct {
         const began = sys.tryAwakeNs() catch |err| switch (err) {
             error.ClockFailed => return,
         };
-        const until = began + @as(u64, frame_timeout_ms) * std.time.ns_per_ms;
+        const until = began + @as(u64, l.frame_timeout_ms) * std.time.ns_per_ms;
         var got: usize = 0;
         while (got < buf.len) {
             if (signin.browser.decode(buf[0..got])) |d| {
@@ -193,7 +194,7 @@ pub const Port = struct {
 
     fn run(p: *Port) void {
         while (!p.closing.load(.acquire)) {
-            p.port.pump(200) catch break;
+            p.port.pump(p.ports.pump_ms) catch break;
         }
         p.port.close();
     }
@@ -249,6 +250,8 @@ pub const Ports = struct {
     slots: [ports_max]?*Port = @splat(null),
     /// `closeAll` began: no port opens any more, so none outlives the ports.
     closed: bool = false,
+    /// How long each callback listener pump waits before checking `closing`.
+    pump_ms: u32 = 200,
 
     pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, dir: []const u8) error{NameTooLong}!void {
         p.* = .{ .gpa = gpa, .server = server };

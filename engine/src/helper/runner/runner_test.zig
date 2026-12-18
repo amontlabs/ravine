@@ -42,374 +42,405 @@ fn backoffUs(step_us: *u64, max_us: u64) u64 {
 
 // --- A stand-in libkrun.
 
-const Fake = struct {
+const FakeState = struct {
     const max = 128;
-    var tokens: [max]u8 = @splat(0);
-    var alive: [max]bool = @splat(false);
-    var parent: [max]?usize = @splat(null);
-    var next: usize = 0;
-    var bad_frees: u32 = 0;
-    var mutex: sys.Mutex = .{};
+    tokens: [max]u8 = @splat(0),
+    alive: [max]bool = @splat(false),
+    parent: [max]?usize = @splat(null),
+    next: usize = 0,
+    bad_frees: u32 = 0,
+    mutex: sys.Mutex = .{},
 
-    var shutdown_asked = std.atomic.Value(bool).init(false);
-    var shutdown_fails = false;
-    var pauses = std.atomic.Value(u32).init(0);
-    var resumes = std.atomic.Value(u32).init(0);
-    var runs: u32 = 0;
-    var vcpus: u8 = 0;
-    var ram_mib: u32 = 0;
-    var ring_bytes: usize = 0;
+    shutdown_asked: std.atomic.Value(bool) = .init(false),
+    shutdown_fails: bool = false,
+    pauses: std.atomic.Value(u32) = .init(0),
+    resumes: std.atomic.Value(u32) = .init(0),
+    runs: u32 = 0,
+    vcpus: u8 = 0,
+    ram_mib: u32 = 0,
+    ring_bytes: usize = 0,
     /// The report rings the machine gives, laid out as the guest's kernel lays them out, or none.
     /// `reset` leaves it: a test that sets it clears it.
-    var ring: ?[]align(8) u8 = null;
+    ring: ?[]align(8) u8 = null,
     /// Rings whose pages the machine's loop unmaps as it ends, as libkrun's does, after it writes
     /// `last_reports` records in them: the guest's last. `reset` leaves them.
-    var unmap_on_run: ?*Rings = null;
-    var last_reports: u32 = 0;
-    var cmdline_buf: [512]u8 = undefined;
-    var cmdline_len: usize = 0;
-    var disk_buf: [1024]u8 = undefined;
-    var disk_len: usize = 0;
-    var disks: u32 = 0;
-    var read_only: [2]bool = @splat(false);
-    var console_out: c_int = -2;
-    var net_fd: c_int = -1;
-    var net_mac: [6]u8 = @splat(0);
-    var port_numbers: [8]u32 = @splat(0);
-    var port_listen: [8]bool = @splat(false);
-    var port_paths: [8][256]u8 = undefined;
-    var port_lens: [8]usize = @splat(0);
-    var n_ports: usize = 0;
-    var write_hook: ?*const anyopaque = null;
-    var written_hook: ?*const anyopaque = null;
-    var done_hook: ?*const anyopaque = null;
-    var hook_user: ?*const anyopaque = null;
+    unmap_on_run: ?*Rings = null,
+    last_reports: u32 = 0,
+    cmdline_buf: [512]u8 = undefined,
+    cmdline_len: usize = 0,
+    disk_buf: [1024]u8 = undefined,
+    disk_len: usize = 0,
+    disks: u32 = 0,
+    read_only: [2]bool = @splat(false),
+    console_out: c_int = -2,
+    net_fd: c_int = -1,
+    net_mac: [6]u8 = @splat(0),
+    port_numbers: [8]u32 = @splat(0),
+    port_listen: [8]bool = @splat(false),
+    port_paths: [8][256]u8 = undefined,
+    port_lens: [8]usize = @splat(0),
+    n_ports: usize = 0,
+    write_hook: ?*const anyopaque = null,
+    written_hook: ?*const anyopaque = null,
+    done_hook: ?*const anyopaque = null,
+    hook_user: ?*const anyopaque = null,
 
-    fn reset() void {
-        alive = @splat(false);
-        parent = @splat(null);
-        next = 0;
-        bad_frees = 0;
-        shutdown_asked.store(false, .release);
-        shutdown_fails = false;
-        pauses.store(0, .release);
-        resumes.store(0, .release);
-        runs = 0;
-        vcpus = 0;
-        ram_mib = 0;
-        ring_bytes = 0;
-        cmdline_len = 0;
-        disk_len = 0;
-        disks = 0;
-        read_only = @splat(false);
-        console_out = -2;
-        net_fd = -1;
-        net_mac = @splat(0);
-        n_ports = 0;
-        write_hook = null;
-        written_hook = null;
-        done_hook = null;
-        hook_user = null;
+    fn reset(s: *FakeState) void {
+        s.alive = @splat(false);
+        s.parent = @splat(null);
+        s.next = 0;
+        s.bad_frees = 0;
+        s.shutdown_asked.store(false, .release);
+        s.shutdown_fails = false;
+        s.pauses.store(0, .release);
+        s.resumes.store(0, .release);
+        s.runs = 0;
+        s.vcpus = 0;
+        s.ram_mib = 0;
+        s.ring_bytes = 0;
+        s.cmdline_len = 0;
+        s.disk_len = 0;
+        s.disks = 0;
+        s.read_only = @splat(false);
+        s.console_out = -2;
+        s.net_fd = -1;
+        s.net_mac = @splat(0);
+        s.n_ports = 0;
+        s.write_hook = null;
+        s.written_hook = null;
+        s.done_hook = null;
+        s.hook_user = null;
     }
 
-    fn live() usize {
-        mutex.lock();
-        defer mutex.unlock();
+    fn live(s: *FakeState) usize {
+        s.mutex.lock();
+        defer s.mutex.unlock();
         var n: usize = 0;
-        for (alive) |a| n += @intFromBool(a);
+        for (s.alive) |a| n += @intFromBool(a);
         return n;
     }
 
-    fn new() *anyopaque {
-        mutex.lock();
-        defer mutex.unlock();
-        const i = next;
-        next += 1;
-        alive[i] = true;
-        parent[i] = null;
-        return &tokens[i];
+    fn new(s: *FakeState) *anyopaque {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        const i = s.next;
+        s.next += 1;
+        s.alive[i] = true;
+        s.parent[i] = null;
+        return &s.tokens[i];
     }
 
-    fn index(h: krun.KrunHandle) usize {
+    fn index(s: *const FakeState, h: krun.KrunHandle) usize {
         const p: *u8 = @ptrCast(h orelse return max);
-        return @intFromPtr(p) - @intFromPtr(&tokens[0]);
+        return @intFromPtr(p) - @intFromPtr(&s.tokens[0]);
     }
 
-    fn freeLocked(i: usize) void {
-        if (i >= max or !alive[i]) {
-            bad_frees += 1;
+    fn freeLocked(s: *FakeState, i: usize) void {
+        if (i >= max or !s.alive[i]) {
+            s.bad_frees += 1;
             return;
         }
-        alive[i] = false;
-        for (0..next) |k| if (alive[k] and parent[k] == i) freeLocked(k);
+        s.alive[i] = false;
+        for (0..s.next) |k| if (s.alive[k] and s.parent[k] == i) s.freeLocked(k);
     }
 
-    fn free(h: krun.KrunHandle) void {
-        mutex.lock();
-        defer mutex.unlock();
-        freeLocked(index(h));
+    fn free(s: *FakeState, h: krun.KrunHandle) void {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        s.freeLocked(s.index(h));
     }
 
-    fn adopt(child: krun.KrunHandle, owner: krun.KrunHandle) void {
-        mutex.lock();
-        defer mutex.unlock();
-        const i = index(child);
-        if (i >= max or !alive[i]) {
-            bad_frees += 1;
+    fn adopt(s: *FakeState, child: krun.KrunHandle, owner: krun.KrunHandle) void {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        const i = s.index(child);
+        if (i >= max or !s.alive[i]) {
+            s.bad_frees += 1;
             return;
         }
-        parent[i] = index(owner);
+        s.parent[i] = s.index(owner);
     }
 
-    fn text(s: krun.KrunStr) []const u8 {
-        const p = s.data orelse return "";
-        return p[0..s.len];
+    fn text(str: krun.KrunStr) []const u8 {
+        const p = str.data orelse return "";
+        return p[0..str.len];
     }
 
-    fn init_log(_: c_int, _: u32, _: u32, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        return krun.result_success;
-    }
-    fn result_name(_: krun.KrunResult) callconv(.c) ?[*:0]const u8 {
-        return "fake";
-    }
-    fn error_code(_: krun.KrunError) callconv(.c) u32 {
-        return 9;
-    }
-    fn error_result(_: krun.KrunError) callconv(.c) u64 {
-        return krun.error_vmm_internal;
-    }
-    fn error_message(_: krun.KrunError, _: krun.KrunPushStr) callconv(.c) void {}
-    fn destroy(h: krun.KrunHandle) callconv(.c) void {
-        free(h);
-    }
-    fn manager_new() callconv(.c) krun.KrunMmioDeviceManager {
-        return new();
-    }
-    fn manager_add(m: krun.KrunMmioDeviceManager, d: krun.KrunAttachDevice) callconv(.c) void {
-        adopt(d, m);
-    }
-    fn console_builder() callconv(.c) krun.KrunConsoleBuilder {
-        return new();
-    }
-    fn console_add_default(_: krun.KrunConsoleBuilder, _: c_int, out: c_int, _: c_int, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        console_out = out;
-        return krun.result_success;
-    }
-    fn console_build(b: krun.KrunConsoleBuilder, _: *krun.KrunError) callconv(.c) krun.KrunConsoleDevice {
-        free(b);
-        return new();
-    }
-    fn block_new(_: krun.KrunStr, path: krun.KrunStr, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunBlockDevice {
-        if (disks == 0) {
-            const p = text(path);
-            @memcpy(disk_buf[0..p.len], p);
-            disk_len = p.len;
-        }
-        disks += 1;
-        return new();
-    }
-    fn block_read_only(_: krun.KrunBlockDevice, ro: bool) callconv(.c) void {
-        read_only[@min(disks, 2) - 1] = ro;
-    }
-    fn block_sync(_: krun.KrunBlockDevice, _: u32) callconv(.c) void {}
-    fn block_write_hook(_: krun.KrunBlockDevice, hook: ?*const anyopaque, user: ?*const anyopaque, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        write_hook = hook;
-        hook_user = user;
-        return krun.result_success;
-    }
-    fn block_written_hook(_: krun.KrunBlockDevice, hook: ?*const anyopaque, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        written_hook = hook;
-        return krun.result_success;
-    }
-    fn block_done_hook(_: krun.KrunBlockDevice, hook: ?*const anyopaque, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        done_hook = hook;
-        return krun.result_success;
-    }
-    fn net_new(_: krun.KrunStr, fd: c_int, mac: krun.KrunBytes, _: u32, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunNetDevice {
-        net_fd = fd;
-        if (mac.data) |m| @memcpy(&net_mac, m[0..6]);
-        return new();
-    }
-    fn vsock_new(_: u64, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunVsockDevice {
-        return new();
-    }
-    fn vsock_port(_: krun.KrunVsockDevice, port: u32, path: krun.KrunStr, listen: bool) callconv(.c) void {
-        const p = text(path);
-        port_numbers[n_ports] = port;
-        port_listen[n_ports] = listen;
-        @memcpy(port_paths[n_ports][0..p.len], p);
-        port_lens[n_ports] = p.len;
-        n_ports += 1;
-    }
-    fn balloon_new(_: *krun.KrunError) callconv(.c) krun.KrunBalloonDevice {
-        return new();
-    }
-    fn balloon_mode(_: krun.KrunBalloonDevice, _: u32) callconv(.c) void {}
-    fn rng_new(_: *krun.KrunError) callconv(.c) krun.KrunRngDevice {
-        return new();
-    }
-    fn payload_external(_: krun.KrunStr, _: u32, _: krun.KrunStr, cmd: krun.KrunStr, _: *krun.KrunError) callconv(.c) krun.KrunPayload {
-        const t = text(cmd);
-        cmdline_len = @min(t.len, cmdline_buf.len);
-        @memcpy(cmdline_buf[0..cmdline_len], t[0..cmdline_len]);
-        return new();
-    }
-    fn builder_new() callconv(.c) krun.KrunVmmBuilder {
-        return new();
-    }
-    fn builder_vcpus(_: *krun.KrunVmmBuilder, n: u8, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        vcpus = n;
-        return krun.result_success;
-    }
-    fn builder_ram(_: *krun.KrunVmmBuilder, mib: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        ram_mib = mib;
-        return krun.result_success;
-    }
-    fn builder_payload(b: *krun.KrunVmmBuilder, p: krun.KrunPayload) callconv(.c) void {
-        adopt(p, b.*);
-    }
-    fn builder_devices(b: *krun.KrunVmmBuilder, m: krun.KrunMmioDeviceManager) callconv(.c) void {
-        adopt(m, b.*);
-    }
-    fn builder_acpi(_: *krun.KrunVmmBuilder, _: bool, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        return krun.result_success;
-    }
-    fn builder_shutdown(_: *krun.KrunVmmBuilder, _: bool) callconv(.c) void {}
-    fn builder_ring(_: *krun.KrunVmmBuilder, bytes: usize) callconv(.c) void {
-        ring_bytes = bytes;
-    }
-    fn builder_build(b: *krun.KrunVmmBuilder, _: *krun.KrunError) callconv(.c) krun.KrunVmm {
-        const vmm = new();
-        adopt(b.*, vmm);
-        return vmm;
-    }
-    fn vmm_handle(_: krun.KrunVmm, _: *krun.KrunError) callconv(.c) krun.KrunVmmHandle {
-        return new();
-    }
-    fn ring_addr(_: krun.KrunVmm) callconv(.c) u64 {
-        return if (ring) |b| @intFromPtr(b.ptr) else 0;
-    }
-    fn ring_len(_: krun.KrunVmm) callconv(.c) u64 {
-        return if (ring) |b| b.len else 0;
-    }
-    /// The machine runs until the helper asks the guest to power off, then its loop returns,
-    /// as a stand-in for libkrun's ending of the process.
-    fn vmm_run(v: krun.KrunVmm) callconv(.c) void {
-        runs += 1;
-        while (!shutdown_asked.load(.acquire)) sleepUs(500);
-        if (unmap_on_run) |rings| {
-            for (0..last_reports) |i| rings.write(200 + i, managed.root_devs[0], 1);
-            rings.unmap();
-        }
-        if (net_fd >= 0) _ = c.close(net_fd);
-        net_fd = -1;
-        free(v);
-    }
-    fn pause_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        _ = pauses.fetchAdd(1, .acq_rel);
-        return krun.result_success;
-    }
-    fn resume_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        _ = resumes.fetchAdd(1, .acq_rel);
-        return krun.result_success;
-    }
-    fn shutdown(_: krun.KrunVmmHandle, _: *krun.KrunError) callconv(.c) krun.KrunResult {
-        if (shutdown_fails) return krun.error_vmm_feature_disabled;
-        shutdown_asked.store(true, .release);
-        return krun.result_success;
-    }
-
-    const table: krun.Syms = .{
-        .krun_init_log = init_log,
-        .krun_result_name_cstr = result_name,
-        .krun_error_code = error_code,
-        .krun_error_result = error_result,
-        .krun_error_message = error_message,
-        .krun_error_destroy = destroy,
-        .krun_mmio_device_manager_new = manager_new,
-        .krun_mmio_device_manager_add = manager_add,
-        .krun_mmio_device_manager_destroy = destroy,
-        .krun_console_device_builder = console_builder,
-        .krun_console_builder_add_default_console = console_add_default,
-        .krun_console_builder_build = console_build,
-        .krun_console_builder_destroy = destroy,
-        .krun_console_device_destroy = destroy,
-        .krun_block_device_new = block_new,
-        .krun_block_device_set_read_only = block_read_only,
-        .krun_block_device_set_sync_mode = block_sync,
-        .krun_block_device_set_write_hook = block_write_hook,
-        .krun_block_device_set_written_hook = block_written_hook,
-        .krun_block_device_set_done_hook = block_done_hook,
-        .krun_block_device_destroy = destroy,
-        .krun_net_device_new_unixgram_fd = net_new,
-        .krun_net_device_destroy = destroy,
-        .krun_vsock_device_new = vsock_new,
-        .krun_vsock_device_add_unix_port = vsock_port,
-        .krun_vsock_device_destroy = destroy,
-        .krun_balloon_device_new = balloon_new,
-        .krun_balloon_device_set_free_page_reporting_mode = balloon_mode,
-        .krun_balloon_device_destroy = destroy,
-        .krun_rng_device_new = rng_new,
-        .krun_rng_device_destroy = destroy,
-        .krun_payload_load_external = payload_external,
-        .krun_payload_destroy = destroy,
-        .krun_vmm_builder_new = builder_new,
-        .krun_vmm_builder_vcpus = builder_vcpus,
-        .krun_vmm_builder_ram_mib = builder_ram,
-        .krun_vmm_builder_payload = builder_payload,
-        .krun_vmm_builder_devices = builder_devices,
-        .krun_vmm_builder_acpi = builder_acpi,
-        .krun_vmm_builder_shutdown_support = builder_shutdown,
-        .krun_vmm_builder_ravine_ring = builder_ring,
-        .krun_vmm_builder_build = builder_build,
-        .krun_vmm_builder_destroy = destroy,
-        .krun_vmm_handle = vmm_handle,
-        .krun_vmm_ravine_ring_address = ring_addr,
-        .krun_vmm_ravine_ring_size = ring_len,
-        .krun_vmm_run = vmm_run,
-        .krun_vmm_destroy = destroy,
-        .krun_vmm_handle_pause_wait = pause_wait,
-        .krun_vmm_handle_resume_wait = resume_wait,
-        .krun_vmm_handle_shutdown = shutdown,
-        .krun_vmm_handle_destroy = destroy,
-    };
-
-    fn portPath(port: u32) ?[]const u8 {
-        for (0..n_ports) |i| {
-            if (port_numbers[i] == port) return port_paths[i][0..port_lens[i]];
+    fn portPath(s: *const FakeState, port: u32) ?[]const u8 {
+        for (0..s.n_ports) |i| {
+            if (s.port_numbers[i] == port) return s.port_paths[i][0..s.port_lens[i]];
         }
         return null;
     }
 
-    fn portListens(port: u32) ?bool {
-        for (0..n_ports) |i| {
-            if (port_numbers[i] == port) return port_listen[i];
+    fn portListens(s: *const FakeState, port: u32) ?bool {
+        for (0..s.n_ports) |i| {
+            if (s.port_numbers[i] == port) return s.port_listen[i];
         }
         return null;
     }
 
-    fn diskPath(buf: *sys.PathBuf) ![:0]const u8 {
-        return sys.pathZ(buf, "{s}", .{disk_buf[0..disk_len]});
+    fn diskPath(s: *const FakeState, buf: *sys.PathBuf) ![:0]const u8 {
+        return sys.pathZ(buf, "{s}", .{s.disk_buf[0..s.disk_len]});
     }
 
     /// A write of the guest to the root disk, as libkrun makes one: the write hook first, then
     /// the bytes land, then the written hook when the bytes were asked for, then done.
-    fn guestWrite(offset: u64, bytes: []const u8) !void {
-        const before: *const krun.CWriteHook = @ptrCast(@alignCast(write_hook orelse return error.NoHook));
-        const verdict = before(hook_user, 0, offset, bytes.len);
+    fn guestWrite(s: *const FakeState, offset: u64, bytes: []const u8) !void {
+        const before: *const krun.CWriteHook = @ptrCast(@alignCast(s.write_hook orelse return error.NoHook));
+        const verdict = before(s.hook_user, 0, offset, bytes.len);
         if (verdict < 0) return error.Refused;
         var buf: sys.PathBuf = undefined;
-        const fd = try sys.open(try diskPath(&buf), .write_existing);
+        const fd = try sys.open(try s.diskPath(&buf), .write_existing);
         defer sys.close(fd);
         try sys.pwriteAll(fd, bytes, offset);
         if (verdict == 1) {
-            const written: *const krun.CWrittenHook = @ptrCast(@alignCast(written_hook orelse return error.NoHook));
-            written(hook_user, offset, bytes.ptr, bytes.len);
+            const written: *const krun.CWrittenHook = @ptrCast(@alignCast(s.written_hook orelse return error.NoHook));
+            written(s.hook_user, offset, bytes.ptr, bytes.len);
         }
-        const done: *const krun.CDoneHook = @ptrCast(@alignCast(done_hook orelse return error.NoHook));
-        done(hook_user, 0, offset, bytes.len, true);
+        const done: *const krun.CDoneHook = @ptrCast(@alignCast(s.done_hook orelse return error.NoHook));
+        done(s.hook_user, 0, offset, bytes.len, true);
     }
 };
+
+const max_fake_slots = 8;
+var fake_states: [max_fake_slots]FakeState = @splat(.{});
+
+fn fakeTableFor(comptime slot: usize) krun.Syms {
+    const T = struct {
+        inline fn st() *FakeState {
+            return &fake_states[slot];
+        }
+        fn init_log(_: c_int, _: u32, _: u32, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            return krun.result_success;
+        }
+        fn result_name(_: krun.KrunResult) callconv(.c) ?[*:0]const u8 {
+            return "fake";
+        }
+        fn error_code(_: krun.KrunError) callconv(.c) u32 {
+            return 9;
+        }
+        fn error_result(_: krun.KrunError) callconv(.c) u64 {
+            return krun.error_vmm_internal;
+        }
+        fn error_message(_: krun.KrunError, _: krun.KrunPushStr) callconv(.c) void {}
+        fn destroy(h: krun.KrunHandle) callconv(.c) void {
+            st().free(h);
+        }
+        fn manager_new() callconv(.c) krun.KrunMmioDeviceManager {
+            return st().new();
+        }
+        fn manager_add(m: krun.KrunMmioDeviceManager, d: krun.KrunAttachDevice) callconv(.c) void {
+            st().adopt(d, m);
+        }
+        fn console_builder() callconv(.c) krun.KrunConsoleBuilder {
+            return st().new();
+        }
+        fn console_add_default(_: krun.KrunConsoleBuilder, _: c_int, out: c_int, _: c_int, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            st().console_out = out;
+            return krun.result_success;
+        }
+        fn console_build(b: krun.KrunConsoleBuilder, _: *krun.KrunError) callconv(.c) krun.KrunConsoleDevice {
+            st().free(b);
+            return st().new();
+        }
+        fn block_new(_: krun.KrunStr, path: krun.KrunStr, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunBlockDevice {
+            const s = st();
+            if (s.disks == 0) {
+                const p = FakeState.text(path);
+                @memcpy(s.disk_buf[0..p.len], p);
+                s.disk_len = p.len;
+            }
+            s.disks += 1;
+            return s.new();
+        }
+        fn block_read_only(_: krun.KrunBlockDevice, ro: bool) callconv(.c) void {
+            const s = st();
+            s.read_only[@min(s.disks, 2) - 1] = ro;
+        }
+        fn block_sync(_: krun.KrunBlockDevice, _: u32) callconv(.c) void {}
+        fn block_write_hook(_: krun.KrunBlockDevice, hook: ?*const anyopaque, user: ?*const anyopaque, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            const s = st();
+            s.write_hook = hook;
+            s.hook_user = user;
+            return krun.result_success;
+        }
+        fn block_written_hook(_: krun.KrunBlockDevice, hook: ?*const anyopaque, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            st().written_hook = hook;
+            return krun.result_success;
+        }
+        fn block_done_hook(_: krun.KrunBlockDevice, hook: ?*const anyopaque, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            st().done_hook = hook;
+            return krun.result_success;
+        }
+        fn net_new(_: krun.KrunStr, fd: c_int, mac: krun.KrunBytes, _: u32, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunNetDevice {
+            const s = st();
+            s.net_fd = fd;
+            if (mac.data) |m| @memcpy(&s.net_mac, m[0..6]);
+            return s.new();
+        }
+        fn vsock_new(_: u64, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunVsockDevice {
+            return st().new();
+        }
+        fn vsock_port(_: krun.KrunVsockDevice, port: u32, path: krun.KrunStr, listen: bool) callconv(.c) void {
+            const s = st();
+            const p = FakeState.text(path);
+            s.port_numbers[s.n_ports] = port;
+            s.port_listen[s.n_ports] = listen;
+            @memcpy(s.port_paths[s.n_ports][0..p.len], p);
+            s.port_lens[s.n_ports] = p.len;
+            s.n_ports += 1;
+        }
+        fn balloon_new(_: *krun.KrunError) callconv(.c) krun.KrunBalloonDevice {
+            return st().new();
+        }
+        fn balloon_mode(_: krun.KrunBalloonDevice, _: u32) callconv(.c) void {}
+        fn rng_new(_: *krun.KrunError) callconv(.c) krun.KrunRngDevice {
+            return st().new();
+        }
+        fn payload_external(_: krun.KrunStr, _: u32, _: krun.KrunStr, cmd: krun.KrunStr, _: *krun.KrunError) callconv(.c) krun.KrunPayload {
+            const s = st();
+            const t = FakeState.text(cmd);
+            s.cmdline_len = @min(t.len, s.cmdline_buf.len);
+            @memcpy(s.cmdline_buf[0..s.cmdline_len], t[0..s.cmdline_len]);
+            return s.new();
+        }
+        fn builder_new() callconv(.c) krun.KrunVmmBuilder {
+            return st().new();
+        }
+        fn builder_vcpus(_: *krun.KrunVmmBuilder, n: u8, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            st().vcpus = n;
+            return krun.result_success;
+        }
+        fn builder_ram(_: *krun.KrunVmmBuilder, mib: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            st().ram_mib = mib;
+            return krun.result_success;
+        }
+        fn builder_payload(b: *krun.KrunVmmBuilder, p: krun.KrunPayload) callconv(.c) void {
+            st().adopt(p, b.*);
+        }
+        fn builder_devices(b: *krun.KrunVmmBuilder, m: krun.KrunMmioDeviceManager) callconv(.c) void {
+            st().adopt(m, b.*);
+        }
+        fn builder_acpi(_: *krun.KrunVmmBuilder, _: bool, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            return krun.result_success;
+        }
+        fn builder_shutdown(_: *krun.KrunVmmBuilder, _: bool) callconv(.c) void {}
+        fn builder_ring(_: *krun.KrunVmmBuilder, bytes: usize) callconv(.c) void {
+            st().ring_bytes = bytes;
+        }
+        fn builder_build(b: *krun.KrunVmmBuilder, _: *krun.KrunError) callconv(.c) krun.KrunVmm {
+            const s = st();
+            const vmm = s.new();
+            s.adopt(b.*, vmm);
+            return vmm;
+        }
+        fn vmm_handle(_: krun.KrunVmm, _: *krun.KrunError) callconv(.c) krun.KrunVmmHandle {
+            return st().new();
+        }
+        fn ring_addr(_: krun.KrunVmm) callconv(.c) u64 {
+            return if (st().ring) |b| @intFromPtr(b.ptr) else 0;
+        }
+        fn ring_len(_: krun.KrunVmm) callconv(.c) u64 {
+            return if (st().ring) |b| b.len else 0;
+        }
+        /// The machine runs until the helper asks the guest to power off, then its loop returns,
+        /// as a stand-in for libkrun's ending of the process.
+        fn vmm_run(v: krun.KrunVmm) callconv(.c) void {
+            const s = st();
+            s.runs += 1;
+            while (!s.shutdown_asked.load(.acquire)) sleepUs(500);
+            if (s.unmap_on_run) |rings| {
+                for (0..s.last_reports) |i| rings.write(200 + i, managed.root_devs[0], 1);
+                rings.unmap();
+            }
+            if (s.net_fd >= 0) _ = c.close(s.net_fd);
+            s.net_fd = -1;
+            s.free(v);
+        }
+        fn pause_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            _ = st().pauses.fetchAdd(1, .acq_rel);
+            return krun.result_success;
+        }
+        fn resume_wait(_: krun.KrunVmmHandle, _: u32, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            _ = st().resumes.fetchAdd(1, .acq_rel);
+            return krun.result_success;
+        }
+        fn shutdown(_: krun.KrunVmmHandle, _: *krun.KrunError) callconv(.c) krun.KrunResult {
+            const s = st();
+            if (s.shutdown_fails) return krun.error_vmm_feature_disabled;
+            s.shutdown_asked.store(true, .release);
+            return krun.result_success;
+        }
+    };
+    return .{
+        .krun_init_log = T.init_log,
+        .krun_result_name_cstr = T.result_name,
+        .krun_error_code = T.error_code,
+        .krun_error_result = T.error_result,
+        .krun_error_message = T.error_message,
+        .krun_error_destroy = T.destroy,
+        .krun_mmio_device_manager_new = T.manager_new,
+        .krun_mmio_device_manager_add = T.manager_add,
+        .krun_mmio_device_manager_destroy = T.destroy,
+        .krun_console_device_builder = T.console_builder,
+        .krun_console_builder_add_default_console = T.console_add_default,
+        .krun_console_builder_build = T.console_build,
+        .krun_console_builder_destroy = T.destroy,
+        .krun_console_device_destroy = T.destroy,
+        .krun_block_device_new = T.block_new,
+        .krun_block_device_set_read_only = T.block_read_only,
+        .krun_block_device_set_sync_mode = T.block_sync,
+        .krun_block_device_set_write_hook = T.block_write_hook,
+        .krun_block_device_set_written_hook = T.block_written_hook,
+        .krun_block_device_set_done_hook = T.block_done_hook,
+        .krun_block_device_destroy = T.destroy,
+        .krun_net_device_new_unixgram_fd = T.net_new,
+        .krun_net_device_destroy = T.destroy,
+        .krun_vsock_device_new = T.vsock_new,
+        .krun_vsock_device_add_unix_port = T.vsock_port,
+        .krun_vsock_device_destroy = T.destroy,
+        .krun_balloon_device_new = T.balloon_new,
+        .krun_balloon_device_set_free_page_reporting_mode = T.balloon_mode,
+        .krun_balloon_device_destroy = T.destroy,
+        .krun_rng_device_new = T.rng_new,
+        .krun_rng_device_destroy = T.destroy,
+        .krun_payload_load_external = T.payload_external,
+        .krun_payload_destroy = T.destroy,
+        .krun_vmm_builder_new = T.builder_new,
+        .krun_vmm_builder_vcpus = T.builder_vcpus,
+        .krun_vmm_builder_ram_mib = T.builder_ram,
+        .krun_vmm_builder_payload = T.builder_payload,
+        .krun_vmm_builder_devices = T.builder_devices,
+        .krun_vmm_builder_acpi = T.builder_acpi,
+        .krun_vmm_builder_shutdown_support = T.builder_shutdown,
+        .krun_vmm_builder_ravine_ring = T.builder_ring,
+        .krun_vmm_builder_build = T.builder_build,
+        .krun_vmm_builder_destroy = T.destroy,
+        .krun_vmm_handle = T.vmm_handle,
+        .krun_vmm_ravine_ring_address = T.ring_addr,
+        .krun_vmm_ravine_ring_size = T.ring_len,
+        .krun_vmm_run = T.vmm_run,
+        .krun_vmm_destroy = T.destroy,
+        .krun_vmm_handle_pause_wait = T.pause_wait,
+        .krun_vmm_handle_resume_wait = T.resume_wait,
+        .krun_vmm_handle_shutdown = T.shutdown,
+        .krun_vmm_handle_destroy = T.destroy,
+    };
+}
+
+const fake_tables: [max_fake_slots]krun.Syms = blk: {
+    var tables: [max_fake_slots]krun.Syms = undefined;
+    for (0..max_fake_slots) |i| tables[i] = fakeTableFor(i);
+    break :blk tables;
+};
+
+fn fakeOf(slot: usize) *FakeState {
+    return &fake_states[slot];
+}
+
+const Fake = &fake_states[0];
+const fake_table0 = fake_tables[0];
 
 // --- The world of one test: a data directory, a computer's folder, its lease and its disk.
 
@@ -496,16 +527,15 @@ const World = struct {
 
 /// The `gvguard` program the build makes, gvproxy's guard on its own.
 fn guardProgram() [:0]const u8 {
-    const path = @import("runner_guard").gvguard_path;
-    const z = struct {
-        var buf: [1024:0]u8 = @splat(0);
-    };
-    @memcpy(z.buf[0..path.len], path);
-    return z.buf[0..path.len :0];
+    return @import("runner_guard").gvguard_path ++ "";
 }
 
 /// A stand-in for gvproxy under its guard: it runs until it is ended.
 const stand_in_argv = [_:null]?[*:0]const u8{ "sleep", "600" };
+
+fn gvproxyOption() ?managed.Gvproxy {
+    return if (is_darwin) .{ .program = "/bin/sleep", .guard = guardProgram(), .guard_flag = null, .argv = &stand_in_argv } else null;
+}
 
 fn options(w: *const World, generation: u64) managed.Options {
     return .{
@@ -513,17 +543,21 @@ fn options(w: *const World, generation: u64) managed.Options {
         .data = w.data(),
         .generation = generation,
         .kernel = "/nowhere/Image",
-        .gvproxy = if (is_darwin) .{ .program = "/bin/sleep", .guard = guardProgram(), .guard_flag = null, .argv = &stand_in_argv } else null,
+        .gvproxy = null,
         .roots = if (is_darwin) "/etc/ssl/cert.pem" else "/etc/ssl/certs/ca-certificates.crt",
         .vcpus = 2,
         .ram_mib = 1024,
+        .pty = false,
         .lock_poll_ms = 5,
-        .tick_ms = 20,
+        .tick_ms = 10,
+        .record = .{ .bytes_max = 16 * 1024, .entries_max = 64, .boundary_scale = 1 },
+        .callback_pump_ms = 10,
     };
 }
 
 /// A runner started on the stand-in, its machine running on a thread of its own.
 const Running = struct {
+    slot: usize = 0,
     lib: krun.Lib,
     r: *managed.Runner,
     thread: std.Thread = undefined,
@@ -536,10 +570,35 @@ const Running = struct {
     joined: bool = false,
 
     fn start(self: *Running, w: *const World, generation: u64) !void {
+        try self.startSlot(0, w, options(w, generation));
+    }
+
+    fn startIn(self: *Running, slot: usize, w: *const World, generation: u64) !void {
+        try self.startSlot(slot, w, options(w, generation));
+    }
+
+    fn startGvproxy(self: *Running, w: *const World, generation: u64) !void {
+        try self.startGvproxyIn(0, w, generation);
+    }
+
+    fn startGvproxyIn(self: *Running, slot: usize, w: *const World, generation: u64) !void {
+        var opts = options(w, generation);
+        opts.gvproxy = gvproxyOption();
+        try self.startSlot(slot, w, opts);
+    }
+
+    fn startWith(self: *Running, w: *const World, opts: managed.Options) !void {
+        try self.startSlot(0, w, opts);
+    }
+
+    fn startSlot(self: *Running, slot: usize, w: *const World, opts: managed.Options) !void {
+        self.slot = slot;
         self.done = true;
-        Fake.reset();
-        self.lib = krun.Lib.fromTable(Fake.table);
-        self.r = try managed.Runner.create(gpa, &self.lib, options(w, generation));
+        self.joined = false;
+        const fake = fakeOf(slot);
+        fake.reset();
+        self.lib = krun.Lib.fromTable(fake_tables[slot]);
+        self.r = try managed.Runner.create(gpa, &self.lib, opts);
         errdefer self.r.deinit();
         try testing.expectEqual(managed.Claimed.boot, try self.r.claim());
         try self.r.start();
@@ -587,8 +646,9 @@ const Running = struct {
         const closed = self.lib.close();
         try testing.expectEqual(managed.Ended.stopped, self.ended);
         try closed;
-        try testing.expectEqual(@as(usize, 0), Fake.live());
-        try testing.expectEqual(@as(u32, 0), Fake.bad_frees);
+        const fake = fakeOf(self.slot);
+        try testing.expectEqual(@as(usize, 0), fake.live());
+        try testing.expectEqual(@as(u32, 0), fake.bad_frees);
         // Stopped: what it left in the data directory is what the registry names.
         try expectRegistered(data, computer);
     }
@@ -599,7 +659,7 @@ const Running = struct {
     fn end(self: *Running) void {
         if (self.done) return;
         self.done = true;
-        Fake.shutdown_fails = false;
+        fakeOf(self.slot).shutdown_fails = false;
         _ = self.r.requestStop();
         if (!self.joined) self.thread.join();
         self.ssh.close();
@@ -699,39 +759,43 @@ fn monitor(r: *managed.Runner) !*control.Client {
 
 // --- Tests.
 
-test "a managed helper boots its machine as the engine starts it, answers status, and stops with nothing left" {
+fn caseManagedHelperBootsAndStops(slot: usize) !void {
+    const fake = fakeOf(slot);
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    var opts = options(&w, 1);
+    opts.gvproxy = gvproxyOption();
+    opts.pty = true;
+    try run.startSlot(slot, &w, opts);
     defer run.end();
 
     // The machine libkrun was given.
-    try testing.expectEqual(@as(u8, 2), Fake.vcpus);
-    try testing.expectEqual(@as(u32, 1024), Fake.ram_mib);
-    try testing.expectEqual(managed.ring_bytes, Fake.ring_bytes);
-    try testing.expectEqualStrings(krun.default_cmdline, Fake.cmdline_buf[0..Fake.cmdline_len]);
-    try testing.expect(std.mem.endsWith(u8, Fake.disk_buf[0..Fake.disk_len], "/disk.raw"));
-    try testing.expectEqual(@as(u32, 1), Fake.disks);
-    try testing.expect(Fake.write_hook != null and Fake.written_hook != null and Fake.done_hook != null);
-    try testing.expect(std.mem.endsWith(u8, Fake.portPath(22).?, "/ssh.sock"));
-    try testing.expect(Fake.portListens(22).?);
+    try testing.expectEqual(@as(u8, 2), fake.vcpus);
+    try testing.expectEqual(@as(u32, 1024), fake.ram_mib);
+    try testing.expectEqual(managed.ring_bytes, fake.ring_bytes);
+    try testing.expectEqualStrings(krun.default_cmdline, fake.cmdline_buf[0..fake.cmdline_len]);
+    try testing.expect(std.mem.endsWith(u8, fake.disk_buf[0..fake.disk_len], "/disk.raw"));
+    try testing.expectEqual(@as(u32, 1), fake.disks);
+    try testing.expect(fake.write_hook != null and fake.written_hook != null and fake.done_hook != null);
+    try testing.expect(std.mem.endsWith(u8, fake.portPath(22) orelse return error.TestUnexpectedResult, "/ssh.sock"));
+    try testing.expect(fake.portListens(22) orelse return error.TestUnexpectedResult);
     // The guest's BROWSER connects out to the Mac: libkrun connects to the helper's socket.
-    try testing.expect(std.mem.endsWith(u8, Fake.portPath(2201).?, "/signin.sock"));
-    try testing.expect(!Fake.portListens(2201).?);
-    try testing.expect(Fake.portListens(2202).?);
+    try testing.expect(std.mem.endsWith(u8, fake.portPath(2201) orelse return error.TestUnexpectedResult, "/signin.sock"));
+    try testing.expect(!(fake.portListens(2201) orelse return error.TestUnexpectedResult));
+    try testing.expect(fake.portListens(2202) orelse return error.TestUnexpectedResult);
     if (is_darwin) {
-        try testing.expect(Fake.net_fd >= 0);
-        try testing.expectEqual(managed.macOf(computer_id), Fake.net_mac);
+        try testing.expect(fake.net_fd >= 0);
+        try testing.expectEqual(managed.macOf(computer_id), fake.net_mac);
         // hvc0 is a terminal the helper reads.
-        try testing.expectEqual(@as(c_int, 1), c.isatty(Fake.console_out));
+        try testing.expectEqual(@as(c_int, 1), c.isatty(fake.console_out));
         // gvproxy runs under its guard, and the engine may take the lifeline once.
         try testing.expect(run.r.net.gvproxyRunning());
         const line = run.r.takeLifelineFd() orelse return error.TestUnexpectedResult;
         defer sys.close(line);
         try testing.expect(run.r.takeLifelineFd() == null);
     } else {
-        try testing.expectEqual(@as(c_int, -1), Fake.net_fd);
+        try testing.expectEqual(@as(c_int, -1), fake.net_fd);
     }
 
     const s = try status(run.r);
@@ -744,8 +808,8 @@ test "a managed helper boots its machine as the engine starts it, answers status
     try run.stop();
 
     // Started again with the same generation under an unchanged lease, it never boots twice.
-    Fake.reset();
-    var lib = krun.Lib.fromTable(Fake.table);
+    fake.reset();
+    var lib = krun.Lib.fromTable(fake_tables[slot]);
     const again = try managed.Runner.create(gpa, &lib, options(&w, 1));
     try testing.expectEqual(managed.Claimed.not_named, try again.claim());
     again.deinit();
@@ -757,16 +821,19 @@ test "a managed helper boots its machine as the engine starts it, answers status
     try lib.close();
 }
 
-test "connect hands ravine proxy a connection to the guest's SSH, and refuses every other port" {
+fn caseConnectSshAndRefusesOthers(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     // Seed known_hosts so connectSsh exercises the SSH connect path without waiting on host-key peek timeout.
     var ssh_dir_buf: sys.PathBuf = undefined;
     const ssh_dir = try sys.pathZ(&ssh_dir_buf, "{s}/ssh", .{w.dir()});
     try sys.mkdirPrivate(ssh_dir);
-    try sys.writeFileAtomic(ssh_dir, "known_hosts", "ravine-1 ssh-ed25519 AAAA\n");
+    var kh_buf: sys.PathBuf = undefined;
+    const kh_fd = try sys.open(try sys.pathZ(&kh_buf, "{s}/known_hosts", .{ssh_dir}), .write_create);
+    defer sys.close(kh_fd);
+    try sys.writeAll(kh_fd, "ravine-1 ssh-ed25519 AAAA\n");
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     const fd = try control.connectSsh(run.r.socketPath(), sys.geteuid(), 5000);
     defer sys.close(fd);
@@ -791,7 +858,7 @@ test "a policy is applied only when newer, cuts what it no longer allows, and st
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startGvproxy(&w, 1);
     defer run.end();
     const first_gv = if (run.r.net.supervisor) |sup| sup.pid else null;
     try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .open } }));
@@ -818,23 +885,24 @@ test "a policy is applied only when newer, cuts what it no longer allows, and st
     try run.stop();
 }
 
-test "gvproxy that ends by itself is started again with the lease's newer policy" {
+fn caseGvproxyEndsByItself(slot: usize) !void {
     if (!is_darwin) return;
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startGvproxyIn(slot, &w, 1);
     defer run.end();
-    const first = run.r.net.supervisor.?.pid.?;
+    const sup0 = run.r.net.supervisor orelse return error.TestUnexpectedResult;
+    const first = sup0.pid orelse return error.TestUnexpectedResult;
     // The engine narrows the lease, then gvproxy dies before the helper heard of it.
     try w.setLease(1, .{ .epoch = 5, .mode = .closed });
-    const gv = run.r.net.supervisor.?.gv_pid.?;
+    const gv = sup0.gv_pid orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(c_int, 0), c.kill(gv, .KILL));
     var waited_us: u64 = 0;
     var step_us: u64 = 250;
     while (waited_us < 5_000_000) {
         run.r.mutex.lock();
-        const again = if (run.r.net.supervisor.?.pid) |p| p != first else false;
+        const again = if (run.r.net.supervisor) |s| (if (s.pid) |p| p != first else false) else false;
         const epoch = run.r.helper.applied.epoch;
         run.r.mutex.unlock();
         if (again and epoch == 5) break;
@@ -842,21 +910,23 @@ test "gvproxy that ends by itself is started again with the lease's newer policy
     } else return error.TestUnexpectedResult;
     // The helper adopted the narrower policy, and so did the boundary.
     try testing.expectEqual(@as(u64, 5), (try status(run.r)).policy_epoch);
-    try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(boundaryMode(.closed), shared.policies.current.cfg.mode);
     try run.stop();
 }
 
-test "a secret attached reaches the boundary with its placeholder, and is wiped once detached or wiped" {
+fn caseSecretAttachDetachWipe(slot: usize) !void {
     var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     const value = "sk-ant-api03-not-a-real-key";
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = value, .name = "anthropic" } }));
     try testing.expect(run.r.vault.holds(5));
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
     {
-        const cfg = &run.r.net.shared.?.policies.current.cfg;
+        const cfg = &shared.policies.current.cfg;
         try testing.expectEqual(@as(usize, 1), cfg.secrets.len);
         try testing.expectEqualStrings("ravine-secret-0000000000000005", cfg.secrets[0].placeholder);
         try testing.expectEqualStrings(value, cfg.secrets[0].value);
@@ -868,61 +938,63 @@ test "a secret attached reaches the boundary with its placeholder, and is wiped 
     }
     // A placeholder the engine names is kept as given.
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 6, .hosts = &.{"api.openai.com"}, .value = "sk-proj-also-not-real", .placeholder = "sk-proj-PLACEHOLDER" } }));
-    try testing.expectEqual(@as(usize, 2), run.r.net.shared.?.policies.current.cfg.secrets.len);
+    try testing.expectEqual(@as(usize, 2), shared.policies.current.cfg.secrets.len);
     // A placeholder that holds another is refused, and its value is not kept.
     try expectErr(.refused, try ask(run.r, .{ .attach_secret = .{ .id = 7, .hosts = &.{"example.com"}, .value = "v7-value", .placeholder = "ravine-secret-0000000000000005-x" } }));
     try testing.expect(!run.r.vault.holds(7));
-    try testing.expectEqual(@as(usize, 2), run.r.net.shared.?.policies.current.cfg.secrets.len);
+    try testing.expectEqual(@as(usize, 2), shared.policies.current.cfg.secrets.len);
 
     try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
     try testing.expect(!run.r.vault.holds(5));
-    try testing.expectEqual(@as(usize, 1), run.r.net.shared.?.policies.current.cfg.secrets.len);
+    try testing.expectEqual(@as(usize, 1), shared.policies.current.cfg.secrets.len);
     try expectOk(try ask(run.r, .{ .wipe_secret = .{ .id = 6 } }));
     try testing.expect(!run.r.vault.holds(6));
-    try testing.expectEqual(@as(usize, 0), run.r.net.shared.?.policies.current.cfg.secrets.len);
+    try testing.expectEqual(@as(usize, 0), shared.policies.current.cfg.secrets.len);
     // Detaching a secret not attached changes nothing and is no error.
     try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 9 } }));
     // No slot of the vault holds a byte of a value once every secret is detached.
-    for (&run.r.vault.slots) |*slot| {
-        try testing.expectEqual(@as(u64, 0), slot.ref);
-        try testing.expect(std.mem.indexOf(u8, &slot.value, value) == null);
+    for (&run.r.vault.slots) |*s| {
+        try testing.expectEqual(@as(u64, 0), s.ref);
+        try testing.expect(std.mem.indexOf(u8, &s.value, value) == null);
     }
     try run.stop();
 }
 
-test "pause and resume wait for the machine, and a repeat changes nothing" {
+fn casePauseAndResume(slot: usize) !void {
+    const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     try expectOk(try ask(run.r, .pause));
     try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
     try expectOk(try ask(run.r, .pause));
-    try testing.expectEqual(@as(u32, 1), Fake.pauses.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), fake.pauses.load(.acquire));
     try expectOk(try ask(run.r, .@"resume"));
     try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
     try expectOk(try ask(run.r, .@"resume"));
-    try testing.expectEqual(@as(u32, 1), Fake.resumes.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), fake.resumes.load(.acquire));
     try run.stop();
 }
 
-test "a checkpoint keeps the disk as it was, and a fork of it gets that disk, scrubbed, with a token of its own" {
+fn caseCheckpointAndFork(slot: usize) !void {
+    const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     const block: u64 = 300;
     var disk_buf: sys.PathBuf = undefined;
-    const disk = try Fake.diskPath(&disk_buf);
+    const disk = try fake.diskPath(&disk_buf);
     var before: [storage.ext4.block_size]u8 = undefined;
     try readBlock(disk, block, &before);
 
     try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
     // The guest writes after the checkpoint: the store copies the old bytes first.
     const after: [storage.ext4.block_size]u8 = @splat('X');
-    try Fake.guestWrite(block * storage.ext4.block_size, &after);
+    try fake.guestWrite(block * storage.ext4.block_size, &after);
     var now: [storage.ext4.block_size]u8 = undefined;
     try readBlock(disk, block, &now);
     try testing.expectEqualSlices(u8, &after, &now);
@@ -957,22 +1029,26 @@ test "a checkpoint keeps the disk as it was, and a fork of it gets that disk, sc
     try run.stop();
 }
 
-test "a fork's token puts ravine.fork on its kernel line" {
+fn caseForkTokenCmdline(slot: usize) !void {
+    const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
-    try sys.writeFileAtomic(w.dir(), "fork.token", "00ff00ff00ff00ff\n");
+    var tb: sys.PathBuf = undefined;
+    const tfd = try sys.open(try sys.pathZ(&tb, "{s}/fork.token", .{w.dir()}), .write_create);
+    defer sys.close(tfd);
+    try sys.writeAll(tfd, "00ff00ff00ff00ff\n");
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
-    try testing.expectEqualStrings(krun.default_cmdline ++ " ravine.fork=00ff00ff00ff00ff", Fake.cmdline_buf[0..Fake.cmdline_len]);
+    try testing.expectEqualStrings(krun.default_cmdline ++ " ravine.fork=00ff00ff00ff00ff", fake.cmdline_buf[0..fake.cmdline_len]);
     try run.stop();
 }
 
-test "a link the guest's BROWSER sends reaches every monitor, and a link the Mac would not open reaches none" {
+fn caseLinkReachesMonitors(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     const mon = try monitor(run.r);
     defer closeClient(mon);
@@ -999,45 +1075,66 @@ test "a link the guest's BROWSER sends reaches every monitor, and a link the Mac
     try run.stop();
 }
 
-test "a callback port opens on the link's port, and its end reaches the monitors once" {
-    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
-    defer w.remove();
-    var run: Running = undefined;
-    try run.start(&w, 1);
-    defer run.end();
-    const mon = try monitor(run.r);
-    defer closeClient(mon);
-    var rnd: [2]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const port: u16 = 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
-    var link_buf: [256]u8 = undefined;
-    const link = try std.fmt.bufPrint(&link_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port});
-    try expectOk(try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
-    try testing.expect(run.r.ports.isOpen(9));
-    // The port is the helper's now: a second open of it is refused.
-    try expectErr(.refused, try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
-    // A link with no redirect opens no port.
-    try expectErr(.refused, try ask(run.r, .{ .open_port = .{ .port_id = 10, .link_url = "https://example.com/authorize" } }));
-    try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 9 } }));
-    try testing.expect(!run.r.ports.isOpen(9));
-    switch (try mon.next()) {
-        .port_finished => |f| try testing.expectEqual(@as(u64, 9), f.port_id),
-        else => return error.TestUnexpectedResult,
-    }
-    // Closing it again is no error, and says nothing more.
-    try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 9 } }));
-    try run.stop();
+fn freeLoopbackPort() !u16 {
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.TestUnexpectedResult;
+    defer sys.close(fd);
+    var addr: c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) return error.TestUnexpectedResult;
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    if (c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.TestUnexpectedResult;
+    return std.mem.bigToNative(u16, addr.port);
 }
 
-test "a forward opens only for the helper's own generation, and never again once closed or refused" {
+fn caseCallbackPortAndContract(slot: usize) !void {
+    // Runs callback port and contract probe back-to-back on one worker so their loopback ports never contend.
+    {
+        var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+        defer w.remove();
+        var run: Running = undefined;
+        try run.startIn(slot, &w, 1);
+        defer run.end();
+        const mon = try monitor(run.r);
+        defer closeClient(mon);
+        const port = try freeLoopbackPort();
+        var link_buf: [256]u8 = undefined;
+        const link = try std.fmt.bufPrint(&link_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port});
+        try expectOk(try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
+        try testing.expect(run.r.ports.isOpen(9));
+        // The port is the helper's now: a second open of it is refused.
+        try expectErr(.refused, try ask(run.r, .{ .open_port = .{ .port_id = 9, .link_url = link } }));
+        // A link with no redirect opens no port.
+        try expectErr(.refused, try ask(run.r, .{ .open_port = .{ .port_id = 10, .link_url = "https://example.com/authorize" } }));
+        try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 9 } }));
+        try testing.expect(!run.r.ports.isOpen(9));
+        switch (try mon.next()) {
+            .port_finished => |f| try testing.expectEqual(@as(u64, 9), f.port_id),
+            else => return error.TestUnexpectedResult,
+        }
+        // Closing it again is no error, and says nothing more.
+        try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 9 } }));
+        try run.stop();
+    }
+    {
+        var w = try World.make(1, try limited(1, &.{"example.com"}));
+        defer w.remove();
+        var run: Running = undefined;
+        try run.startIn(slot, &w, 1);
+        defer run.end();
+        try contract_probe.probe(run.r.socketPath());
+        try run.stopMachine();
+        try contract_probe.probeStopped(run.r.socketPath());
+        try run.finish();
+    }
+}
+
+fn caseForwardGenFence(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
-    var rnd: [2]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const port: u16 = 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
+    const port = try freeLoopbackPort();
     // An open asked of another generation reached this helper on the computer's socket: nothing
     // is bound, and the id is never bound after.
     try expectErr(.refused, try ask(run.r, .{ .open_forward = .{ .port_id = 5, .guest_port = 3000, .host_port = port, .helper_gen = 2 } }));
@@ -1057,28 +1154,17 @@ test "a forward opens only for the helper's own generation, and never again once
     try run.stop();
 }
 
-test "the helper's control socket keeps the contract the engine's fake of it is held to" {
-    var w = try World.make(1, try limited(1, &.{"example.com"}));
-    defer w.remove();
-    var run: Running = undefined;
-    try run.start(&w, 1);
-    defer run.end();
-    try contract_probe.probe(run.r.socketPath());
-    try run.stopMachine();
-    try contract_probe.probeStopped(run.r.socketPath());
-    try run.finish();
-}
-
-test "a stop libkrun cannot pass on is answered failed, and the plain line shutdown stops it after" {
+fn caseStopShutdownFailsPlainFallback(slot: usize) !void {
+    const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
-    Fake.shutdown_fails = true;
+    fake.shutdown_fails = true;
     try expectErr(.failed, try ask(run.r, .stop));
     try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
-    Fake.shutdown_fails = false;
+    fake.shutdown_fails = false;
     {
         const fd = try io.socket.connect(run.r.socketPath());
         defer sys.close(fd);
@@ -1095,7 +1181,7 @@ test "the prep boot answers shutdown as prep-base.sh sends it, and ends with not
     const dir = try daemon.lock.TestDir.make();
     defer removeTree(dir.path());
     Fake.reset();
-    var lib = krun.Lib.fromTable(Fake.table);
+    var lib = krun.Lib.fromTable(fake_table0);
     var b1: sys.PathBuf = undefined;
     var b2: sys.PathBuf = undefined;
     var b3: sys.PathBuf = undefined;
@@ -1238,11 +1324,11 @@ fn boundaryValue(r: *managed.Runner, placeholder: []const u8) ?[]const u8 {
     return null;
 }
 
-test "a detach the boundary failed is no detach: its retry applies again, and only a success answers ok" {
+fn caseDetachBoundaryFailed(slot: usize) !void {
     var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "value-five-0123456789" } }));
     for ([_]managed.Net.ApplyError{ error.Failed, error.TimedOut }) |fault| {
@@ -1250,15 +1336,18 @@ test "a detach the boundary failed is no detach: its retry applies again, and on
         try expectErr(.failed, try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
         // The retry is a detach again, and fails again: never an ok while it is not done.
         try expectErr(.failed, try ask(run.r, .{ .wipe_secret = .{ .id = 5 } }));
-        if (fault == error.Failed) {
-            // The boundary still holds the value: so does the helper, for the retry.
-            try testing.expectEqualStrings("value-five-0123456789", heldValue(run.r, 5).?);
-            try testing.expectEqualStrings("value-five-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005").?);
-        } else {
-            // In force at the boundary but not acknowledged: the helper keeps it until a retry
-            // succeeds.
-            try testing.expect(heldValue(run.r, 5) != null);
-            try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "value-five-0123456789" } }));
+        switch (fault) {
+            error.Failed => {
+                // The boundary still holds the value: so does the helper, for the retry.
+                try testing.expectEqualStrings("value-five-0123456789", heldValue(run.r, 5) orelse return error.TestUnexpectedResult);
+                try testing.expectEqualStrings("value-five-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005") orelse return error.TestUnexpectedResult);
+            },
+            else => {
+                // In force at the boundary but not acknowledged: the helper keeps it until a retry
+                // succeeds.
+                try testing.expect(heldValue(run.r, 5) != null);
+                try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "value-five-0123456789" } }));
+            },
         }
     }
     try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
@@ -1267,11 +1356,11 @@ test "a detach the boundary failed is no detach: its retry applies again, and on
     try run.stop();
 }
 
-test "a policy whose apply timed out is not applied: its retry applies again, and only a success answers ok" {
+fn casePolicyTimedOutRetry(slot: usize) !void {
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     plantFault(run.r, error.TimedOut, 2);
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
@@ -1285,17 +1374,18 @@ test "a policy whose apply timed out is not applied: its retry applies again, an
     {
         run.r.mutex.lock();
         defer run.r.mutex.unlock();
-        try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+        const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(boundaryMode(.closed), shared.policies.current.cfg.mode);
     }
     try run.stop();
 }
 
-test "gvproxy that ended stays down while a timed out apply still has connections leaving, and starts once they are gone" {
+fn caseGvproxyStaysDownLingering(slot: usize) !void {
     if (!is_darwin) return;
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startGvproxyIn(slot, &w, 1);
     defer run.end();
     plantFault(run.r, error.TimedOut, 1);
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
@@ -1308,12 +1398,12 @@ test "gvproxy that ended stays down while a timed out apply still has connection
     try run.stop();
 }
 
-test "a read-host widening whose apply timed out is rolled back: nothing is read, and the network stays up" {
+fn caseReadHostWideningRollback(slot: usize) !void {
     if (!is_darwin) return;
     var w = try World.make(1, try limited(1, &.{"api.example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startGvproxyIn(slot, &w, 1);
     defer run.end();
     const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
     const widening: control.Command = .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{"api.example.com"}, .read_hosts = &.{"api.example.com"}, .narrowing = false } };
@@ -1324,21 +1414,23 @@ test "a read-host widening whose apply timed out is rolled back: nothing is read
     {
         run.r.mutex.lock();
         defer run.r.mutex.unlock();
-        try testing.expectEqual(@as(usize, 0), run.r.net.shared.?.policies.current.cfg.read.len);
+        const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 0), shared.policies.current.cfg.read.len);
         try testing.expectEqual(@as(u8, 0), run.r.helper.applied.read_hosts.len);
         try testing.expectEqual(@as(u8, 0), run.r.net.in_force.read_hosts.len);
     }
     // gvproxy was not cut: what the computer reached before, it still reaches.
-    try testing.expectEqual(first, gvproxyOtherThan(run.r, null).?);
+    try testing.expectEqual(first, gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult);
     // Its retry applies it.
     try expectOk(try ask(run.r, widening));
     try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
     {
         run.r.mutex.lock();
         defer run.r.mutex.unlock();
-        try testing.expectEqual(@as(usize, 1), run.r.net.shared.?.policies.current.cfg.read.len);
+        const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 1), shared.policies.current.cfg.read.len);
     }
-    try testing.expectEqual(first, gvproxyOtherThan(run.r, null).?);
+    try testing.expectEqual(first, gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult);
     // A widening whose rollback fails too ends the network: reading could not be taken back.
     const wider: control.Command = .{ .apply_policy = .{ .epoch = 3, .mode = .limited, .hosts = &.{ "api.example.com", "api.other.com" }, .read_hosts = &.{ "api.example.com", "api.other.com" }, .narrowing = false } };
     plantFault(run.r, error.TimedOut, 2);
@@ -1363,12 +1455,12 @@ fn gvproxyRunningNow(r: *managed.Runner) bool {
     return r.net.gvproxyRunning();
 }
 
-test "a widening whose rollback fails before it is in force never comes back with gvproxy: the boundary takes the policy applied first, or gvproxy stays down" {
+fn caseWideningRollbackFails(slot: usize) !void {
     if (!is_darwin) return;
     var w = try World.make(1, try limited(1, &.{"api.example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startGvproxyIn(slot, &w, 1);
     defer run.end();
     const wider: control.Command = .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{ "api.example.com", "api.other.com" }, .read_hosts = &.{"api.other.com"}, .narrowing = false } };
     for ([_]bool{ true, false }) |lease_readable| {
@@ -1425,7 +1517,7 @@ test "a widening whose rollback fails before it is in force never comes back wit
     try run.stop();
 }
 
-test "an apply at the epoch applied with another payload is no no-op: a widening is answered failed with nothing read, a narrowing never ends wider than either" {
+fn caseApplyAtSameEpoch(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .limited });
     defer w.remove();
     try w.setLease(1, blk: {
@@ -1434,7 +1526,7 @@ test "an apply at the epoch applied with another payload is no no-op: a widening
         break :blk p;
     });
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     try testing.expectEqual(@as(u64, 4), (try status(run.r)).policy_epoch);
     // The same payload at the same epoch: a repeat, answered ok.
@@ -1465,26 +1557,27 @@ test "an apply at the epoch applied with another payload is no no-op: a widening
     try testing.expect(!run.r.helper.applied.hosts.contains("api.keep.com"));
     // A narrowing at the epoch applied that only takes away: applied, and answered ok.
     try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 4, .mode = .closed } }));
-    try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(boundaryMode(.closed), shared.policies.current.cfg.mode);
     try testing.expectEqual(lease.Mode.closed, run.r.helper.applied.mode);
     try testing.expectEqual(@as(u64, 4), (try status(run.r)).policy_epoch);
     try run.stop();
 }
 
-test "a new value for a secret the boundary refused leaves the old one held, at the helper and the boundary" {
+fn caseNewSecretValueRefused(slot: usize) !void {
     var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "first-value-0123456789" } }));
     plantFault(run.r, error.Failed, 1);
     try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "second-value-0123456789" } }));
-    try testing.expectEqualStrings("first-value-0123456789", heldValue(run.r, 5).?);
-    try testing.expectEqualStrings("first-value-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005").?);
+    try testing.expectEqualStrings("first-value-0123456789", heldValue(run.r, 5) orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("first-value-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005") orelse return error.TestUnexpectedResult);
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "second-value-0123456789" } }));
-    try testing.expectEqualStrings("second-value-0123456789", heldValue(run.r, 5).?);
-    try testing.expectEqualStrings("second-value-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005").?);
+    try testing.expectEqualStrings("second-value-0123456789", heldValue(run.r, 5) orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("second-value-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005") orelse return error.TestUnexpectedResult);
     try run.stop();
 }
 
@@ -1518,12 +1611,12 @@ fn processGone(pid: c.pid_t) bool {
     return false;
 }
 
-test "each gvproxy started after its lifeline ended gets a fresh one, which the engine takes, and its cut ends that gvproxy" {
+fn caseLifelinesFreshEachRestart(slot: usize) !void {
     if (!is_darwin) return;
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startGvproxyIn(slot, &w, 1);
     defer run.end();
     const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
     // The engine takes lifeline 1 over the control socket; the helper keeps no copy.
@@ -1536,7 +1629,7 @@ test "each gvproxy started after its lifeline ended gets a fresh one, which the 
     try testing.expectEqual(@as(u32, 2), run.r.net.lifelines_made);
     // Its line holds: it is not started again and again.
     sys.sleepMs(40);
-    try testing.expectEqual(second, gvproxyOtherThan(run.r, null).?);
+    try testing.expectEqual(second, gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult);
     try testing.expectEqual(@as(u32, 2), run.r.net.lifelines_made);
     const line2 = try control.takeLifeline(run.r.socketPath(), sys.geteuid(), 5000);
     try testing.expect(run.r.takeLifelineFd() == null);
@@ -1549,15 +1642,16 @@ test "each gvproxy started after its lifeline ended gets a fresh one, which the 
     try run.stop();
 }
 
-test "the lifeline the engine gave at launch ends gvproxy, and the next one is the helper's to give" {
+fn caseLifelineEngineAtLaunch(slot: usize) !void {
     if (!is_darwin) return;
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var pipe: [2]c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), c.pipe(&pipe));
-    Fake.reset();
-    var lib = krun.Lib.fromTable(Fake.table);
+    fakeOf(slot).reset();
+    var lib = krun.Lib.fromTable(fake_tables[slot]);
     var opts = options(&w, 1);
+    opts.gvproxy = gvproxyOption();
     opts.lifeline = pipe[0];
     const r = try managed.Runner.create(gpa, &lib, opts);
     try testing.expectEqual(managed.Claimed.boot, try r.claim());
@@ -1575,17 +1669,17 @@ test "the lifeline the engine gave at launch ends gvproxy, and the next one is t
     try lib.close();
 }
 
-test "a secret whose attach timed out is held at the boundary, and a detach of it takes it out there" {
+fn caseAttachTimedOutDetach(slot: usize) !void {
     var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     plantFault(run.r, error.TimedOut, 1);
     try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 8, .hosts = &.{"api.anthropic.com"}, .value = "value-eight-0123456789" } }));
     // In force at the boundary, not acknowledged: the helper never took it.
     try testing.expect(heldValue(run.r, 8) == null);
-    try testing.expectEqualStrings("value-eight-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000008").?);
+    try testing.expectEqualStrings("value-eight-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000008") orelse return error.TestUnexpectedResult);
     // The engine detaches it: the boundary lets go of the value before the answer.
     try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 8 } }));
     try testing.expect(boundaryValue(run.r, "ravine-secret-0000000000000008") == null);
@@ -1609,7 +1703,7 @@ fn elapsedMs(since: u64) u64 {
     return (now - since) / std.time.ns_per_ms;
 }
 
-test "a monitor that does not read, or whose reply is still being written, never holds up an event or the server's stop" {
+fn caseMonitorStalledOrBusy(_: usize) !void {
     const dir = try daemon.lock.TestDir.make();
     defer removeTree(dir.path());
     const Gate = struct {
@@ -1619,10 +1713,13 @@ test "a monitor that does not read, or whose reply is still being written, never
 
         fn command(ctx: *anyopaque, _: *serve.Conn, cmd: *const control.Command) control.Reply {
             const g: *@This() = @ptrCast(@alignCast(ctx));
-            if (cmd.* == .status and g.block_status.load(.acquire)) {
-                g.in_status.store(true, .release);
-                var waited: u32 = 0;
-                while (!g.release_status.load(.acquire) and waited < 5000) : (waited += 1) sys.sleepMs(1);
+            switch (cmd.*) {
+                .status => if (g.block_status.load(.acquire)) {
+                    g.in_status.store(true, .release);
+                    var waited: u32 = 0;
+                    while (!g.release_status.load(.acquire) and waited < 5000) : (waited += 1) sys.sleepMs(1);
+                },
+                else => {},
             }
             return .ok;
         }
@@ -1638,6 +1735,8 @@ test "a monitor that does not read, or whose reply is still being written, never
         .listener = try control.Listener.open(path),
         .target = .{ .ctx = &gate, .command_fn = Gate.command, .connect_fn = Gate.connect },
         .uid = sys.geteuid(),
+        .monitor_send_ms = 30,
+        .monitor_lock_grace_ms = 30,
     };
     var stopped = false;
     var started = false;
@@ -1717,9 +1816,7 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     var ports: signin_mod.Ports = undefined;
     try ports.init(gpa, &server, dir.path());
     ports.closeAll();
-    var rnd: [2]u8 = undefined;
-    try sys.randomBytes(&rnd);
-    const port: u16 = 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
+    const port = try freeLoopbackPort();
     var link_buf: [256]u8 = undefined;
     const link = try std.fmt.bufPrint(&link_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port});
     try testing.expectError(error.Closed, ports.open(3, link));
@@ -1731,15 +1828,16 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     try testing.expectEqual(@as(c_int, 0), c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
 }
 
-test "the boundary's authority is served on ca.sock as PEM with no key and writes no orphan authority.pem" {
+fn caseAuthorityServedOnCaSock(slot: usize) !void {
+    const fake = fakeOf(slot);
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     // The guest connects out to read it: libkrun connects to the helper's socket.
-    try testing.expect(std.mem.endsWith(u8, Fake.portPath(2203).?, "/ca.sock"));
-    try testing.expect(!Fake.portListens(2203).?);
+    try testing.expect(std.mem.endsWith(u8, fake.portPath(2203) orelse return error.TestUnexpectedResult, "/ca.sock"));
+    try testing.expect(!(fake.portListens(2203) orelse return error.TestUnexpectedResult));
 
     var pb: sys.PathBuf = undefined;
     const pem_path = try sys.pathZ(&pb, "{s}/authority.pem", .{w.dir()});
@@ -1809,11 +1907,11 @@ test "the matcher's opinions are kept in the computer's folder, outside the reco
     try run.stop();
 }
 
-test "a link whose sender waits before it writes still reaches the monitors" {
+fn caseLinkDelayedSender(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     const mon = try monitor(run.r);
     defer closeClient(mon);
@@ -1836,11 +1934,11 @@ test "a link whose sender waits before it writes still reaches the monitors" {
     try run.stop();
 }
 
-test "the authority's text reaches a reader that waits before it reads" {
+fn caseCaDelayedReader(slot: usize) !void {
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     var sb: sys.PathBuf = undefined;
     const fd = try io.socket.connect(try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()}));
@@ -1853,37 +1951,37 @@ test "the authority's text reaches a reader that waits before it reads" {
     try run.stop();
 }
 
-test "a sender that never finishes its frame is cut at the frame's time in all, and never holds up the links' stop" {
+fn caseSigninFrameTimeout(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    var opts = options(&w, 1);
+    opts.links_frame_timeout_ms = 500;
+    try run.startSlot(slot, &w, opts);
     defer run.end();
     var b: sys.PathBuf = undefined;
     const links = try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()});
     // A byte, then another before each read's time would run out: cut once the frame's time
-    // in all has passed.
+    // in all has passed (a reset-on-byte bug would push completion past 300 + 500 = 800 ms).
     {
         const fd = try io.socket.connect(links);
         defer sys.close(fd);
         io.socket.setTimeouts(fd, 5000);
         const start = try sys.tryAwakeNs();
         try io.socket.sendAll(fd, "S");
-        sys.sleepMs(1500);
-        io.socket.sendAll(fd, "I") catch |err| switch (err) {
-            error.SendFailed => {},
-        };
+        sys.sleepMs(300);
+        try io.socket.sendAll(fd, "I");
         var one: [1]u8 = undefined;
         try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &one));
         const took = (try sys.tryAwakeNs()) - start;
-        try testing.expect(took < 3 * std.time.ns_per_s);
+        try testing.expect(took < 750 * std.time.ns_per_ms);
         try testing.expectEqual(@as(u64, 1), run.r.links.timed_out);
     }
-    // A byte and nothing more: the links stop at once all the same.
+    // A byte and nothing more: the links stop at once all the same (far below the 500 ms timeout).
     const fd = try io.socket.connect(links);
     defer sys.close(fd);
     try io.socket.sendAll(fd, "S");
-    sys.sleepMs(50);
+    sys.sleepMs(15);
     const start = try sys.tryAwakeNs();
     run.r.links.stop();
     run.r.links_running = false;
@@ -1912,11 +2010,11 @@ fn caServed(r: *managed.Runner) u64 {
     return r.net.ca.served.load(.acquire);
 }
 
-test "ca.sock ends its writing side after the text and keeps the connection until the reader closes it" {
+fn caseCaSockHalfClose(slot: usize) !void {
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     const pem = run.r.net.authority_pem orelse return error.TestUnexpectedResult;
     var sb: sys.PathBuf = undefined;
@@ -1947,11 +2045,13 @@ test "ca.sock ends its writing side after the text and keeps the connection unti
     try run.stop();
 }
 
-test "a ca.sock reader that never closes is cut at the send's time in all, and never holds up the stop" {
+fn caseCaSockTimeout(slot: usize) !void {
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    var opts = options(&w, 1);
+    opts.ca_send_timeout_ms = 500;
+    try run.startSlot(slot, &w, opts);
     defer run.end();
     var sb: sys.PathBuf = undefined;
     const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
@@ -1961,14 +2061,14 @@ test "a ca.sock reader that never closes is cut at the send's time in all, and n
         defer sys.close(fd);
         var got: [8192]u8 = undefined;
         _ = try io.socket.recvFull(fd, &got);
-        try testing.expect(!try hungUp(fd, 500));
-        // Two seconds in all from the connection, then the helper closes it.
-        try testing.expect(try hungUp(fd, 3000));
+        try testing.expect(!try hungUp(fd, 50));
+        // Bounded from the connection, then the helper closes it.
+        try testing.expect(try hungUp(fd, 2000));
         const took = (try sys.tryAwakeNs()) - start;
-        try testing.expect(took >= 1900 * std.time.ns_per_ms and took < 3 * std.time.ns_per_s);
+        try testing.expect(took >= 400 * std.time.ns_per_ms and took < 1500 * std.time.ns_per_ms);
         try testing.expectEqual(@as(u64, 1), caServed(run.r));
     }
-    // A reader that holds the socket open: the stop does not wait for it.
+    // A reader that holds the socket open: the stop does not wait for the 500 ms send timeout.
     const fd = try io.socket.connect(sock);
     defer sys.close(fd);
     var got: [8192]u8 = undefined;
@@ -2052,15 +2152,16 @@ const Rings = struct {
     }
 };
 
-test "a commit the disk source gives gets its opinion written to opinions.jsonl" {
+fn caseDiskCommitOpinionsRunning(slot: usize) !void {
+    const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var rings = try Rings.make(64);
     defer rings.free();
-    Fake.ring = rings.buf;
-    defer Fake.ring = null;
+    fake.ring = rings.buf;
+    defer fake.ring = null;
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     // The observer reads a file changed in transaction 1, which no kernel report accounts for.
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
@@ -2084,11 +2185,11 @@ test "a commit the disk source gives gets its opinion written to opinions.jsonl"
     try run.stop();
 }
 
-test "a commit the disk source gives just before the stop still gets its opinion" {
+fn caseDiskCommitBeforeStop(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     var f: matcher.types.FileFact = .{ .op = .change, .file = .{ .dev = managed.root_devs[0], .ino = 21, .gen = 1 } };
@@ -2122,14 +2223,14 @@ fn opinionsText(w: *const World, out: []u8) ![]const u8 {
     return out[0..try sys.readFull(fd, out)];
 }
 
-test "a disk commit drains the rings, gives its facts and writes their opinions before it returns" {
+fn caseDiskCommitDrainsRings(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     // Freed after the runner is torn down.
     var rings = try Rings.make(64);
     defer rings.free();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     // Rings no loop of the helper drains: what reaches the matcher is what the commit drains.
     // libkrun ends the process when the guest powers off, so nothing after the last commit
@@ -2139,38 +2240,41 @@ test "a disk commit drains the rings, gives its facts and writes their opinions 
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     obs.sink.emit(obs.sink.ctx, changed(22, 1));
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
-    try testing.expectEqual(@as(u32, 1), run.r.matcher.?.report_len);
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1), m.report_len);
     var text: [4096]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_index\":0") != null);
     try run.stop();
 }
 
-test "a burst of more records than one drain takes is drained whole" {
+fn caseBurstOfRingRecords(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     // Freed after the runner is torn down.
     var rings = try Rings.make(2048);
     defer rings.free();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     for (0..1500) |i| rings.write(100 + i, managed.root_devs[0], 1);
     run.r.region = rings.buf;
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
-    try testing.expectEqual(@as(u32, 1500), run.r.matcher.?.report_len);
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1500), m.report_len);
     try run.stop();
 }
 
-test "once the machine has run, the helper holds no ring, and its last facts still get opinions" {
+fn caseMachineEndedNoRing(slot: usize) !void {
+    const fake = fakeOf(slot);
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var rings = try Rings.make(64);
     defer rings.free();
-    Fake.ring = rings.buf;
-    defer Fake.ring = null;
+    fake.ring = rings.buf;
+    defer fake.ring = null;
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
     try testing.expect(run.r.region != null);
     try run.stopMachine();
@@ -2272,11 +2376,11 @@ test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking se
     try run.stop();
 }
 
-test "B10: fork uses fork_id rather than target_id when staging fork disk" {
+fn caseB10ForkUsesForkId(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
 
     try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
@@ -2293,11 +2397,11 @@ test "B10: fork uses fork_id rather than target_id when staging fork disk" {
     try run.stop();
 }
 
-test "B20f: pauseOnFault pushes paused_by_fault to monitors and records disk_gap" {
+fn caseB20fPauseOnFault(slot: usize) !void {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
-    try run.start(&w, 1);
+    try run.startIn(slot, &w, 1);
     defer run.end();
 
     const mon = try monitor(run.r);
@@ -2313,6 +2417,93 @@ test "B20f: pauseOnFault pushes paused_by_fault to monitors and records disk_gap
     }
     try testing.expectEqual(daemon.control.Phase.paused, run.r.phase);
     try run.stop();
+}
+
+test "managed helper scenarios run concurrently across isolated fake machines" {
+    const CaseFn = *const fn (usize) anyerror!void;
+    const cases = [_]CaseFn{
+        caseGvproxyEndsByItself,
+        caseSigninFrameTimeout,
+        caseCaSockTimeout,
+        caseWideningRollbackFails,
+        caseMonitorStalledOrBusy,
+        caseLifelinesFreshEachRestart,
+        caseGvproxyStaysDownLingering,
+        caseCallbackPortAndContract,
+        caseCaSockHalfClose,
+        caseCheckpointAndFork,
+        caseLinkDelayedSender,
+        caseCaDelayedReader,
+        caseB10ForkUsesForkId,
+        caseLifelineEngineAtLaunch,
+        caseManagedHelperBootsAndStops,
+        caseApplyAtSameEpoch,
+        caseReadHostWideningRollback,
+        caseForkTokenCmdline,
+        caseConnectSshAndRefusesOthers,
+        caseSecretAttachDetachWipe,
+        caseBurstOfRingRecords,
+        caseAuthorityServedOnCaSock,
+        caseDetachBoundaryFailed,
+        casePolicyTimedOutRetry,
+        caseAttachTimedOutDetach,
+        caseB20fPauseOnFault,
+        caseNewSecretValueRefused,
+        casePauseAndResume,
+        caseDiskCommitOpinionsRunning,
+        caseStopShutdownFailsPlainFallback,
+        caseLinkReachesMonitors,
+        caseDiskCommitBeforeStop,
+        caseDiskCommitDrainsRings,
+        caseMachineEndedNoRing,
+    };
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_workers = @min(max_fake_slots, @min(cases.len, @max(cpus, @as(usize, 1))));
+    var next_case: std.atomic.Value(usize) = .init(0);
+    var stop_workers: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        slot: usize,
+        next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
+        failed_case: ?usize = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= cases.len) return;
+                cases[idx](self.slot) catch |e| {
+                    self.failed_case = idx;
+                    self.err = e;
+                    self.stop.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+    var workers: [max_fake_slots]Worker = undefined;
+    var threads: [max_fake_slots]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        stop_workers.store(true, .release);
+        for (threads[0..spawned]) |*t| t.join();
+    }
+    for (0..n_workers) |i| {
+        workers[i] = .{ .slot = i, .next = &next_case, .stop = &stop_workers };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |*t| t.join();
+    spawned = 0;
+    for (workers[0..n_workers]) |w| {
+        if (w.err) |e| {
+            std.debug.print("runner_test parallel case {?d} failed: {s}\n", .{ w.failed_case, @errorName(e) });
+            return e;
+        }
+    }
+    // Runs after `caseCallbackPortAndContract` so `freeLoopbackPort()` cannot race
+    // `contract_probe`'s random loopback ports in 40000..59999.
+    try caseForwardGenFence(0);
 }
 
 test "B15: register_launch and boundary connection facts feed Matcher and persist opinions" {

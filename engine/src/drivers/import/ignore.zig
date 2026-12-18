@@ -468,11 +468,14 @@ test "the matcher agrees with git check-ignore on random patterns and paths" {
     const workers_max = 12;
     const cpus = std.Thread.getCpuCount() catch 4;
     const n_workers = @min(workers_max, @min(cases, @max(cpus, @as(usize, 1))));
+    var git_tpl = try fixture.GitTemplate.init(testing.allocator);
+    defer git_tpl.deinit();
     var next_case: std.atomic.Value(usize) = .init(0);
 
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{}) = .init,
         next: *std.atomic.Value(usize) = undefined,
+        git_tpl: *const fixture.GitTemplate = undefined,
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
@@ -489,14 +492,13 @@ test "the matcher agrees with git check-ignore on random patterns and paths" {
         }
 
         fn runCase(self: *@This(), w_gpa: std.mem.Allocator, names: []const []const u8, case: usize) !void {
-            _ = self;
             var prng = std.Random.DefaultPrng.init(0x1A0E_2026 +% @as(u64, case) *% 0x9e3779b97f4a7c15);
             const r = prng.random();
             var tmp = try fixture.Tmp.makeWith(w_gpa);
             defer tmp.remove();
             const top = try tmp.mkdir("repo");
             const home = try tmp.mkdir("home");
-            try fixture.expectRun(&.{ "git", "init", "-q", top });
+            try self.git_tpl.cloneInto(w_gpa, top);
             const fold = try fixture.caseInsensitive(top);
             // A tree of folders and files, every path kept with its kind.
             var paths: std.ArrayList([]const u8) = .empty;
@@ -584,7 +586,7 @@ test "the matcher agrees with git check-ignore on random patterns and paths" {
         }
     }
     for (0..n_workers) |i| {
-        workers[i] = .{ .next = &next_case };
+        workers[i] = .{ .next = &next_case, .git_tpl = &git_tpl };
         threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
         spawned += 1;
     }

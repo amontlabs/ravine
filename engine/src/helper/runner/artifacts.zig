@@ -739,8 +739,10 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
                 sys.mkdirPrivate(d) catch {};
             }
             var fb: sys.PathBuf = undefined;
-            const dir = try sys.pathZ(&fb, "{s}/{s}", .{ root, std.fs.path.dirname(rel) orelse "." });
-            _ = try sys.writeFileNew(dir, std.fs.path.basename(rel), "x");
+            const path = try sys.pathZ(&fb, "{s}/{s}", .{ root, rel });
+            const fd = try sys.open(path, .write_create);
+            defer sys.close(fd);
+            try sys.writeAll(fd, "x");
         }
 
         fn removeTree(path: [:0]const u8) void {

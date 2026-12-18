@@ -34,6 +34,10 @@ pub const peekHostKey = hostkey.peekHostKey;
 /// first only spares the exchange; the write itself creates the file or leaves the one another
 /// writer put there meanwhile.
 pub fn ensureKnownHosts(dir: [:0]const u8, computer: u64, sock: [:0]const u8) void {
+    ensureKnownHostsWithin(dir, computer, sock, peek_timeout_ms);
+}
+
+pub fn ensureKnownHostsWithin(dir: [:0]const u8, computer: u64, sock: [:0]const u8, timeout_ms: u32) void {
     var kh_buf: sys.PathBuf = undefined;
     const kh = sys.pathZ(&kh_buf, "{s}/ssh/known_hosts", .{dir}) catch return;
     if (sys.stat(kh)) |_| return else |err| switch (err) {
@@ -41,7 +45,7 @@ pub fn ensureKnownHosts(dir: [:0]const u8, computer: u64, sock: [:0]const u8) vo
         else => return,
     }
     var key: Key = undefined;
-    peekHostKey(sock, peek_timeout_ms, &key) catch return;
+    peekHostKey(sock, timeout_ms, &key) catch return;
     var line: [line_max_len]u8 = undefined;
     const text = knownHostsLine(&line, computer, &key) orelse return;
     var ssh_buf: sys.PathBuf = undefined;
@@ -169,7 +173,7 @@ const Server = struct {
             var b: sys.PathBuf = undefined;
             const ssh_dir = try sys.pathZ(&b, "{s}/ssh", .{s.dir});
             try sys.mkdirPrivate(ssh_dir);
-            try sys.writeFileAtomic(ssh_dir, "known_hosts", text);
+            try writeTestKnownHosts(ssh_dir, text);
         }
         var reply: std.ArrayList(u8) = .empty;
         defer reply.deinit(gpa);
@@ -239,13 +243,25 @@ const Pinned = struct {
     }
 };
 
+fn writeTestKnownHosts(ssh_dir: [:0]const u8, text: []const u8) !void {
+    var pb: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&pb, "{s}/known_hosts", .{ssh_dir});
+    const fd = try sys.open(path, .write_create);
+    defer sys.close(fd);
+    try sys.writeAll(fd, text);
+}
+
 fn pinWith(p: *Pinned, script: Script) !void {
+    try pinWithTimeout(p, script, peek_timeout_ms);
+}
+
+fn pinWithTimeout(p: *Pinned, script: Script, timeout_ms: u32) !void {
     p.* = .{};
     try p.dir.make();
     errdefer p.dir.remove();
     var s: Server = .{ .script = script };
     try s.start(p.dir.path);
-    ensureKnownHosts(p.dir.path, 42, s.path);
+    ensureKnownHostsWithin(p.dir.path, 42, s.path, timeout_ms);
     s.join();
     if (try p.dir.knownHosts(&p.buf)) |t| p.len = t.len;
 }
@@ -294,8 +310,9 @@ test "a known_hosts already there is never replaced, and no connection is made f
     try d.make();
     defer d.remove();
     var b: sys.PathBuf = undefined;
-    try sys.mkdirPrivate(try sys.pathZ(&b, "{s}/ssh", .{d.path}));
-    try sys.writeFileAtomic(try sys.pathZ(&b, "{s}/ssh", .{d.path}), "known_hosts", "ravine-42 ssh-ed25519 KEPT\n");
+    const ssh_dir = try sys.pathZ(&b, "{s}/ssh", .{d.path});
+    try sys.mkdirPrivate(ssh_dir);
+    try writeTestKnownHosts(ssh_dir, "ravine-42 ssh-ed25519 KEPT\n");
     // No server listens: a connection would fail, and nothing changes either way.
     var sb: sys.PathBuf = undefined;
     ensureKnownHosts(d.path, 42, try sys.pathZ(&sb, "{s}/ssh.sock", .{d.path}));
@@ -304,14 +321,15 @@ test "a known_hosts already there is never replaced, and no connection is made f
 }
 
 test "a server that stalls after its version is left at the peek's time in all, and nothing is pinned" {
+    const timeout_ms: u32 = 150;
     const start = try sys.tryAwakeNs();
     var r: Pinned = undefined;
-    try pinWith(&r, .{ .stall = true });
+    try pinWithTimeout(&r, .{ .stall = true }, timeout_ms);
     defer r.dir.remove();
     const took = (try sys.tryAwakeNs()) - start;
     try testing.expectEqual(@as(?[]const u8, null), r.text());
-    try testing.expect(took >= (peek_timeout_ms - 100) * std.time.ns_per_ms);
-    try testing.expect(took < (peek_timeout_ms + 1000) * std.time.ns_per_ms);
+    try testing.expect(took >= (timeout_ms - 50) * std.time.ns_per_ms);
+    try testing.expect(took < (timeout_ms + 1000) * std.time.ns_per_ms);
 }
 
 test "a known_hosts another pin writes while the exchange runs is kept, never replaced" {
@@ -341,9 +359,9 @@ test "a listener whose queue is full holds the peek no longer than its time in a
     }
     const start = try sys.tryAwakeNs();
     var key: Key = undefined;
-    if (peekHostKey(path, 300, &key)) |_| return error.TestUnexpectedResult else |err| switch (err) {
+    if (peekHostKey(path, 100, &key)) |_| return error.TestUnexpectedResult else |err| switch (err) {
         error.Unreachable, error.TimedOut => {},
         error.Protocol, error.NoCommonAlgorithm, error.BadKey => return error.TestUnexpectedResult,
     }
-    try testing.expect((try sys.tryAwakeNs()) - start < 1300 * std.time.ns_per_ms);
+    try testing.expect((try sys.tryAwakeNs()) - start < 1100 * std.time.ns_per_ms);
 }

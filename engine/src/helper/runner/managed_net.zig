@@ -58,7 +58,7 @@ pub const services_port: u32 = 2206;
 /// `{computer}/services-list.sock`, which writes them one per line and closes.
 pub const services_list_port: u32 = 2207;
 /// What the guest has to read the authority's PEM text or placeholder env lines.
-const ca_send_timeout_ms = 2_000;
+pub const ca_send_timeout_ms = 2_000;
 /// Maximum rendered placeholder env payload (`ENV_VAR=ravine-secret-<16hex>\n` * `secrets_max`).
 pub const env_text_max = lease.secrets_max * 128;
 
@@ -174,6 +174,8 @@ pub const Net = struct {
     /// do, until a test clears it. While it is above zero `lingering` counts it, so gvproxy
     /// stays down as after a real timeout.
     test_lingering: usize = 0,
+    /// What the guest has to read the authority's PEM text and close `ca.sock`.
+    ca_send_timeout_ms: u32 = ca_send_timeout_ms,
 
     /// Starts the boundary with `policy` and `secrets`, Ravine's resolver and the hand-off socket
     /// in `dir`, and gvproxy when `gv` is given. `lifeline` is the engine's: without one, the
@@ -261,7 +263,11 @@ pub const Net = struct {
         n.authority_pem = pem;
         var sock_buf: sys.PathBuf = undefined;
         const sp = sys.pathZ(&sock_buf, "{s}/ca.sock", .{dir}) catch return error.BadPath;
-        n.ca = .{ .pem = pem, .listener = daemon.control.Listener.open(sp) catch return error.AuthorityFailed };
+        n.ca = .{
+            .pem = pem,
+            .listener = daemon.control.Listener.open(sp) catch return error.AuthorityFailed,
+            .send_timeout_ms = n.ca_send_timeout_ms,
+        };
         n.ca.start() catch {
             n.ca.listener.close();
             return error.AuthorityFailed;
@@ -511,6 +517,7 @@ pub const Net = struct {
 pub const CaServer = struct {
     pem: []const u8,
     listener: daemon.control.Listener,
+    send_timeout_ms: u32 = ca_send_timeout_ms,
     wake: sys.Wake = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -546,7 +553,7 @@ pub const CaServer = struct {
         const began = sys.tryAwakeNs() catch |err| switch (err) {
             error.ClockFailed => return false,
         };
-        const until = began + @as(u64, ca_send_timeout_ms) * std.time.ns_per_ms;
+        const until = began + @as(u64, s.send_timeout_ms) * std.time.ns_per_ms;
         var done: usize = 0;
         while (done < s.pem.len) {
             const n = io.socket.sendSome(fd, s.pem[done..]) catch |err| switch (err) {
@@ -610,6 +617,7 @@ pub const CaServer = struct {
 /// Read-only channel: real secret values are never placed in this buffer.
 pub const EnvServer = struct {
     listener: daemon.control.Listener,
+    send_timeout_ms: u32 = ca_send_timeout_ms,
     mutex: sys.Mutex = .{},
     buf: [env_text_max]u8 = @splat(0),
     len: usize = 0,
@@ -659,7 +667,7 @@ pub const EnvServer = struct {
         const began = sys.tryAwakeNs() catch |err| switch (err) {
             error.ClockFailed => return false,
         };
-        const until = began + @as(u64, ca_send_timeout_ms) * std.time.ns_per_ms;
+        const until = began + @as(u64, s.send_timeout_ms) * std.time.ns_per_ms;
         var done: usize = 0;
         while (done < payload.len) {
             const n = io.socket.sendSome(fd, payload[done..]) catch |err| switch (err) {
@@ -1175,7 +1183,7 @@ test "tool rules a lease carries decide a limited computer's model calls: Anthro
         errdefer std.debug.print("case {s}\n", .{case.record});
         var cfg = try configOf(testing.allocator, "00000000000000aa", "r", 1, &p, &.{}, &.{});
         // A hold ends at once here: nobody answers it.
-        cfg.hold_limit_ms = 200;
+        cfg.hold_limit_ms = 50;
         const got = try relay.testing_probe.once(cfg, adapter.decoders(), "api.anthropic.com", case.request, &hb, &pb, &rb);
         try testing.expect(std.mem.find(u8, got.record, case.record) != null);
         if (case.sent) {
