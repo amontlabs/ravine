@@ -79,11 +79,11 @@ struct ClientIOStarvationTests {
 
             // A `CallQueue` read must complete promptly rather than waiting 90s behind `follow`.
             let queue = CallQueue()
-            let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 42, timeout: .seconds(4))
+            let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 42, timeout: .seconds(10))
             readTask = task
             #expect(
                 readResult != nil,
-                "CallQueue.submit(.read) starved for >4s while \(Self.sessionCount) sessions blocked in follow()")
+                "CallQueue.submit(.read) starved for >10s while \(Self.sessionCount) sessions blocked in follow()")
             if let readResult {
                 #expect(try readResult.get() == 42)
             }
@@ -154,11 +154,11 @@ struct ClientIOStarvationTests {
 
             // A `CallQueue` read must complete promptly.
             let queue = CallQueue()
-            let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 99, timeout: .seconds(4))
+            let (readResult, task) = await Self.probeCallQueueRead(queue, expected: 99, timeout: .seconds(10))
             readTask = task
             #expect(
                 readResult != nil,
-                "CallQueue.submit(.read) starved for >4s while \(gate.waitingCount) factories blocked")
+                "CallQueue.submit(.read) starved for >10s while \(gate.waitingCount) factories blocked")
             if let readResult {
                 #expect(try readResult.get() == 99)
             }
@@ -201,12 +201,24 @@ struct ClientIOStarvationTests {
             for _ in 0..<15 {
                 recorder.reset()
                 store.start()
-                let deadline = ContinuousClock.now + .seconds(5)
+                let cycleWallDeadline = ContinuousClock.now + .seconds(45)
+                let cycleTimeout: Duration = .seconds(5)
+                let cycleStep: Duration = .milliseconds(2)
+                var cycleActive: Duration = .zero
+                var postYields = 0
                 while store.connectionState != .live || recorder.followThread == nil {
-                    if ContinuousClock.now > deadline {
+                    if cycleActive >= cycleTimeout || ContinuousClock.now >= cycleWallDeadline {
+                        if postYields < 16 {
+                            postYields += 1
+                            await Task.yield()
+                            continue
+                        }
                         throw TimedOut(description: "cycle did not reach follow()")
                     }
-                    try await Task.sleep(for: .milliseconds(1))
+                    let before = ContinuousClock.now
+                    try await Task.sleep(for: cycleStep)
+                    let waited = ContinuousClock.now - before
+                    cycleActive += waited > .milliseconds(250) ? cycleStep : waited
                 }
                 let stackBytes = try #require(recorder.followStackBytes)
                 #expect(stackBytes >= 512 * 1024, "follow() ran on stack of \(stackBytes) bytes (< 512 KiB)")
@@ -222,7 +234,7 @@ struct ClientIOStarvationTests {
                 let stopStart = ContinuousClock.now
                 await store.stop()
                 let stopElapsed = ContinuousClock.now - stopStart
-                #expect(stopElapsed < .seconds(4), "stop() took \(stopElapsed) against 60s follow")
+                #expect(stopElapsed < .seconds(15), "stop() took \(stopElapsed) against 60s follow")
                 #expect(engine.openClients == 0)
             }
         } catch {

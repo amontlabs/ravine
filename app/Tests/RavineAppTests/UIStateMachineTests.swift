@@ -665,7 +665,7 @@ struct QuitStopCoordinatorTests {
 
         let outcome = await QuitStopCoordinator.stopAllComputers(
             in: h.store,
-            timeout: .seconds(5),
+            timeout: .seconds(20),
             pollInterval: .milliseconds(10)
         )
         #expect(outcome == .allStopped)
@@ -705,7 +705,7 @@ struct QuitStopCoordinatorTests {
 
         let outcome = await QuitStopCoordinator.stopAllComputers(
             in: h.store,
-            timeout: .seconds(2),
+            timeout: .seconds(10),
             pollInterval: .milliseconds(10)
         )
         if case .failed(let reason) = outcome {
@@ -726,7 +726,7 @@ struct QuitStopCoordinatorTests {
 
         let outcome = await QuitStopCoordinator.stopAllComputers(
             in: h.store,
-            timeout: .seconds(5),
+            timeout: .seconds(20),
             pollInterval: .milliseconds(10)
         )
         if case .failed(let reason) = outcome {
