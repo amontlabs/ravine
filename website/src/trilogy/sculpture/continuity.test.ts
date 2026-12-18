@@ -367,39 +367,37 @@ parentPort.on('message', async (job) => {
 
 class ContinuityPool {
   private readonly workers: Worker[];
+  private readonly live: Set<Worker>;
   private readonly idle: Worker[] = [];
   private readonly queue: Array<{ job: WorkerJob; resolve: (r: WorkerReply) => void; reject: (e: unknown) => void }> = [];
   private readonly inflight = new Map<number, { worker: Worker; resolve: (r: WorkerReply) => void; reject: (e: unknown) => void }>();
+  private closed = false;
+  private fatalError: Error | null = null;
+  private closePromise: Promise<void> | null = null;
   private nextId = 1;
 
   constructor(workers: Worker[]) {
     this.workers = workers;
+    this.live = new Set(workers);
     for (const w of workers) {
       this.idle.push(w);
       w.on('message', (reply: WorkerReply) => {
         const entry = this.inflight.get(reply.id);
         if (!entry) return;
         this.inflight.delete(reply.id);
-        this.idle.push(entry.worker);
-        this.drain();
+        if (!this.closed && this.live.has(entry.worker)) {
+          this.idle.push(entry.worker);
+          this.drain();
+        }
         if (reply.ok) entry.resolve(reply);
         else entry.reject(new Error(reply.error));
       });
       w.on('error', (err) => {
-        for (const [id, entry] of this.inflight) {
-          if (entry.worker === w) {
-            this.inflight.delete(id);
-            entry.reject(err);
-          }
-        }
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.failWorker(w, error);
       });
       w.on('exit', (code) => {
-        for (const [id, entry] of this.inflight) {
-          if (entry.worker === w) {
-            this.inflight.delete(id);
-            entry.reject(new Error(`continuity worker exited unexpectedly with code ${code}`));
-          }
-        }
+        this.failWorker(w, new Error(`continuity worker exited unexpectedly with code ${code}`));
       });
     }
   }
@@ -409,6 +407,12 @@ class ContinuityPool {
   }
 
   run(job: WorkerJobPayload): Promise<WorkerReply> {
+    if (this.closed) {
+      return Promise.reject(new Error('continuity pool is closed'));
+    }
+    if (this.live.size === 0) {
+      return Promise.reject(this.fatalError ?? new Error('continuity pool has no live workers'));
+    }
     return new Promise((resolve, reject) => {
       const fullJob: WorkerJob = { ...job, id: this.nextId++ };
       this.queue.push({ job: fullJob, resolve, reject });
@@ -416,17 +420,62 @@ class ContinuityPool {
     });
   }
 
-  private drain() {
-    while (this.idle.length > 0 && this.queue.length > 0) {
-      const worker = this.idle.pop()!;
-      const next = this.queue.shift()!;
-      this.inflight.set(next.job.id, { worker, resolve: next.resolve, reject: next.reject });
-      worker.postMessage(next.job);
+  private failWorker(w: Worker, error: Error) {
+    this.live.delete(w);
+    const idx = this.idle.indexOf(w);
+    if (idx !== -1) this.idle.splice(idx, 1);
+    if (this.closed) return;
+    if (!this.fatalError) this.fatalError = error;
+    for (const [id, entry] of this.inflight) {
+      if (entry.worker === w) {
+        this.inflight.delete(id);
+        entry.reject(error);
+      }
+    }
+    if (this.live.size === 0) {
+      this.rejectQueued(this.fatalError);
     }
   }
 
-  async close() {
-    await Promise.all(this.workers.map((w) => w.terminate()));
+  private rejectQueued(error: Error) {
+    while (this.queue.length > 0) {
+      const pending = this.queue.shift()!;
+      pending.reject(error);
+    }
+  }
+
+  private drain() {
+    if (this.closed) return;
+    while (this.idle.length > 0 && this.queue.length > 0) {
+      const worker = this.idle.pop()!;
+      if (!this.live.has(worker)) continue;
+      const next = this.queue.shift()!;
+      this.inflight.set(next.job.id, { worker, resolve: next.resolve, reject: next.reject });
+      try {
+        worker.postMessage(next.job);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.failWorker(worker, error);
+      }
+    }
+    if (this.live.size === 0 && this.queue.length > 0) {
+      this.rejectQueued(this.fatalError ?? new Error('continuity pool has no live workers'));
+    }
+  }
+
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closed = true;
+    this.idle.length = 0;
+    this.live.clear();
+    const closeErr = new Error('continuity pool closed');
+    this.rejectQueued(closeErr);
+    for (const [id, entry] of this.inflight) {
+      this.inflight.delete(id);
+      entry.reject(closeErr);
+    }
+    this.closePromise = Promise.allSettled(this.workers.map((w) => w.terminate())).then(() => undefined);
+    return this.closePromise;
   }
 }
 
@@ -455,7 +504,15 @@ async function getPool(): Promise<ContinuityPool> {
         overviewUrl: pathToFileURL(resolve(dir, 'overview.ts')).href,
         archUrl: pathToFileURL(resolve(dir, 'architecture.ts')).href,
       };
-      const workers = Array.from({ length: count }, () => new Worker(WORKER_SCRIPT, { eval: true, workerData }));
+      const workers: Worker[] = [];
+      try {
+        for (let i = 0; i < count; i++) {
+          workers.push(new Worker(WORKER_SCRIPT, { eval: true, workerData }));
+        }
+      } catch (err) {
+        await Promise.allSettled(workers.map((w) => w.terminate()));
+        throw err;
+      }
       return new ContinuityPool(workers);
     })();
   }
@@ -463,10 +520,13 @@ async function getPool(): Promise<ContinuityPool> {
 }
 
 afterAll(async () => {
-  if (poolPromise) {
-    const pool = await poolPromise;
+  const current = poolPromise;
+  if (!current) return;
+  try {
+    const pool = await current.catch(() => null);
+    await pool?.close();
+  } finally {
     poolPromise = null;
-    await pool.close();
   }
 });
 
@@ -577,5 +637,65 @@ describe('sculpture live motion continuity', () => {
     const archPose = arch.capturePose?.();
     expect(archPose?.mark, 'architecture closing pose should capture mark').toBeTruthy();
     expect(archPose?.mark?.alpha).toBeGreaterThan(0.99);
+  });
+});
+
+describe('ContinuityPool lifecycle', () => {
+  it('rejects inflight, queued, and subsequent jobs cleanly if all workers exit unexpectedly', async () => {
+    const crashWorker = new Worker(
+      "import('node:worker_threads').then(({ parentPort }) => parentPort.once('message', () => process.exit(1)))",
+      { eval: true },
+    );
+    const pool = new ContinuityPool([crashWorker]);
+    try {
+      const inflightResult = expect(pool.run({ kind: 'coarse', film: 'overview', times: [0] })).rejects.toThrow(
+        /exited unexpectedly with code 1/,
+      );
+      const queuedResult = expect(pool.run({ kind: 'coarse', film: 'overview', times: [1] })).rejects.toThrow(
+        /exited unexpectedly with code 1/,
+      );
+      await Promise.all([inflightResult, queuedResult]);
+      await expect(pool.run({ kind: 'coarse', film: 'overview', times: [2] })).rejects.toThrow(
+        /exited unexpectedly with code 1/,
+      );
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it('captures worker error event and rejects queued and subsequent jobs without hanging', async () => {
+    const errorWorker = new Worker(
+      "import('node:worker_threads').then(({ parentPort }) => parentPort.once('message', () => { throw new Error('worker boom'); }))",
+      { eval: true },
+    );
+    const pool = new ContinuityPool([errorWorker]);
+    try {
+      const inflightResult = expect(pool.run({ kind: 'coarse', film: 'overview', times: [0] })).rejects.toThrow(
+        /worker boom/,
+      );
+      const queuedResult = expect(pool.run({ kind: 'coarse', film: 'overview', times: [1] })).rejects.toThrow(
+        /worker boom/,
+      );
+      await Promise.all([inflightResult, queuedResult]);
+      await expect(pool.run({ kind: 'coarse', film: 'overview', times: [2] })).rejects.toThrow(/worker boom/);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it('rejects pending inflight and queued jobs when closed', async () => {
+    const hangingWorker = new Worker('setInterval(() => {}, 1000)', { eval: true });
+    const pool = new ContinuityPool([hangingWorker]);
+    const inflightResult = expect(pool.run({ kind: 'coarse', film: 'overview', times: [0] })).rejects.toThrow(
+      /continuity pool closed/,
+    );
+    const queuedResult = expect(pool.run({ kind: 'coarse', film: 'overview', times: [1] })).rejects.toThrow(
+      /continuity pool closed/,
+    );
+    await pool.close();
+    await Promise.all([inflightResult, queuedResult]);
+    await expect(pool.run({ kind: 'coarse', film: 'overview', times: [2] })).rejects.toThrow(
+      /continuity pool is closed/,
+    );
   });
 });

@@ -156,7 +156,10 @@ export function headHash(root) {
     if (/^[0-9a-f]{40}$/.test(raw)) return raw;
     if (raw.startsWith('ref: ')) {
       const refPath = join(root, '.git', raw.slice(5).trim());
-      if (existsSync(refPath)) return readFileSync(refPath, 'utf8').trim();
+      if (existsSync(refPath)) {
+        const refSha = readFileSync(refPath, 'utf8').trim();
+        if (/^[0-9a-f]{40}$/.test(refSha)) return refSha;
+      }
     }
   } catch {
     // Fall back to git below.

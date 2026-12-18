@@ -208,7 +208,6 @@ const Client = struct {
     first: *First,
     follower: *Follower,
     connected: bool = true,
-    checked: bool = false,
 };
 
 /// An effect a driver has not answered yet.
@@ -474,7 +473,6 @@ pub fn World(comptime core_fault: core.Planted) type {
                 c.has_pending = false;
                 c.has_first = false;
                 c.connected = true;
-                c.checked = false;
             }
             try w.newHistory();
             for (w.clients) |*c| c.follower.resetTo(w.lockstep.view());
@@ -1686,7 +1684,6 @@ pub fn World(comptime core_fault: core.Planted) type {
                     // The client starts again from the whole state, as the engine sends it.
                     cl.follower.resetTo(w.lockstep.view());
                     w.checkClient(cl);
-                    cl.checked = true;
                     return .resynced;
                 },
                 .events => {
@@ -1706,23 +1703,13 @@ pub fn World(comptime core_fault: core.Planted) type {
                                 w.fail(.app_shows_only_real_states, @errorName(err));
                                 return .events;
                             };
-                            w.checkClient(cl);
-                            cl.checked = true;
                         } else {
-                            const shown_before = cl.follower.shown;
                             cl.follower.receive(w.state.history, record) catch |err| {
                                 w.fail(.app_shows_only_real_states, @errorName(err));
                                 return .events;
                             };
-                            // Staging an intermediate event leaves `cl.follower.view()` untouched;
-                            // re-hashing and re-checking an unchanged verified view is redundant.
-                            if (cl.follower.shown != shown_before or !cl.checked) {
-                                w.checkClient(cl);
-                                cl.checked = true;
-                            } else {
-                                w.cov.checked(.app_shows_only_real_states);
-                            }
                         }
+                        w.checkClient(cl);
                         if (w.violation != null) return .events;
                     }
                     return if (w.batch.len == 0) .nothing else .events;
