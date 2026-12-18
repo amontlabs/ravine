@@ -545,7 +545,7 @@ pub const ReadClient = struct {
 // read client registers, none, see the rest.
 comptime {
     if (@hasField(ReadClient, "session")) @compileError("a read client carries out no call");
-    for ([_][]const u8{ "call", "send", "encodeRequest", "register", "newSession" }) |name| {
+    for ([_][]const u8{ "call", "callReply", "send", "sendReply", "encodeRequest", "register", "newSession" }) |name| {
         if (@hasDecl(ReadClient, name)) @compileError("a read client carries out no call");
     }
 }
@@ -691,9 +691,24 @@ pub const Client = struct {
         return refusedLocally(body, 1, 1, self.check);
     }
 
-    /// Carries out a mutating call. A call that validation refuses is refused here, before it is
-    /// sent, so that it takes no number of the session.
-    pub fn call(self: *Client, c: *const api.MutationCall) Error!api.Reply {
+    /// The reply to a mutating call, borrowing an accepted payload from `self.reply` until the
+    /// next call on this client so callers on small stacks do not copy `api.Reply` by value.
+    pub const CallReply = union(enum) {
+        accepted: *const api.Accepted,
+        refused: api.ErrorCode,
+
+        fn isRefused(self: CallReply, code: api.ErrorCode) bool {
+            return switch (self) {
+                .accepted => false,
+                .refused => |got| std.meta.eql(got, code),
+            };
+        }
+    };
+
+    /// Carries out a mutating call and returns its reply without copying `api.Reply` onto the
+    /// stack. An `.accepted` pointer points into `self.reply` and stays valid until the next call
+    /// on this client.
+    pub fn callReply(self: *Client, c: *const api.MutationCall) Error!CallReply {
         if (self.reads.history_changed) return error.HistoryChanged;
         if (self.refusedBeforeSending(c)) |code| return .{ .refused = code };
         // A number whose outcome is unknown is never used for another call: the next call goes
@@ -701,7 +716,7 @@ pub const Client = struct {
         if (self.unresolved) try self.newSession();
         var body = try self.encodeRequest(c);
         defer std.crypto.secureZero(u8, self.scratch);
-        var reply = self.send(body, self.next_number) catch |err| {
+        var reply = self.sendReply(body, self.next_number) catch |err| {
             self.noteUnresolved(err);
             return err;
         };
@@ -710,11 +725,11 @@ pub const Client = struct {
         // fails to open leaves the next call to open one. A call that was sent before, and is
         // sent again after a drop, may have been carried out before the eviction: it is not sent
         // again.
-        if (self.last_sends == 1 and refusedWith(&reply, .session_evicted)) {
+        if (self.last_sends == 1 and reply.isRefused(.session_evicted)) {
             self.unresolved = true;
             try self.newSession();
             body = try self.encodeRequest(c);
-            reply = self.send(body, self.next_number) catch |err| {
+            reply = self.sendReply(body, self.next_number) catch |err| {
                 self.noteUnresolved(err);
                 return err;
             };
@@ -723,13 +738,22 @@ pub const Client = struct {
         // and the number goes to no other call. A call sent more than once may have been carried
         // out when it was first sent, and the engine cannot give that first reply: the outcome is
         // unknown, never a refusal.
-        if (refusedWith(&reply, .session_evicted) or refusedWith(&reply, .number_too_low)) {
+        if (reply.isRefused(.session_evicted) or reply.isRefused(.number_too_low)) {
             self.unresolved = true;
             if (self.last_sends > 1) return error.OutcomeUnknown;
             return reply;
         }
         if (self.number_taken) self.next_number += 1;
         return reply;
+    }
+
+    /// Carries out a mutating call. A call that validation refuses is refused here, before it is
+    /// sent, so that it takes no number of the session.
+    pub fn call(self: *Client, c: *const api.MutationCall) Error!api.Reply {
+        return switch (try self.callReply(c)) {
+            .accepted => |a| .{ .accepted = a.* },
+            .refused => |code| .{ .refused = code },
+        };
     }
 
     /// Whether `reply` is the engine's refusal `code`. Read through a pointer, so no reply is
@@ -774,6 +798,15 @@ pub const Client = struct {
     /// connection, until its reply comes. With no reply, `OutcomeUnknown` once a try wrote it
     /// whole, and `EngineUnreachable` when none did.
     pub fn send(self: *Client, body: []const u8, number: u64) Error!api.Reply {
+        return switch (try self.sendReply(body, number)) {
+            .accepted => |a| .{ .accepted = a.* },
+            .refused => |code| .{ .refused = code },
+        };
+    }
+
+    /// Sends the request `body` with `number`, borrowing an accepted payload from `self.reply`
+    /// without copying `api.Reply` onto the stack.
+    fn sendReply(self: *Client, body: []const u8, number: u64) Error!CallReply {
         if (self.reads.history_changed) return error.HistoryChanged;
         const conn = &self.reads.conn;
         // A send that fails may leave the rest of a frame, or a frame of no call, on the
@@ -821,15 +854,17 @@ pub const Client = struct {
                         const r = self.reply;
                         try decodeReply(conn.negotiated_version, &msg, r);
                         const reply = switch (api.tagOf(api.ReplyBody, r)) {
-                            .call => api.caseOf(api.ReplyBody, "call", r).*,
+                            .call => api.caseOf(api.ReplyBody, "call", r),
                             .read, .stop_engine => return error.ProtocolViolation,
                         };
                         self.number_taken = msg.header.number != 0;
-                        switch (reply) {
-                            .accepted => if (!self.number_taken) return error.ProtocolViolation,
-                            .refused => {},
-                        }
-                        return reply;
+                        return switch (api.tagOf(api.Reply, reply)) {
+                            .accepted => blk: {
+                                if (!self.number_taken) return error.ProtocolViolation;
+                                break :blk .{ .accepted = api.constCaseOf(api.Reply, "accepted", reply) };
+                            },
+                            .refused => .{ .refused = api.constCaseOf(api.Reply, "refused", reply).* },
+                        };
                     },
                     .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
                 },
