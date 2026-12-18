@@ -46,7 +46,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - name: Classify changed files
@@ -95,7 +95,7 @@ jobs:
           persist-credentials: false
           # The plan and commits checks read full git history.
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -104,7 +104,7 @@ jobs:
       # release asset digest and cached across runs.
       - name: Cache lychee
         id: cache-lychee
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/tools/lychee
           key: tool-lychee-${{ runner.os }}-${{ runner.arch }}-${{ env.LYCHEE_RELEASE }}-${{ env.LYCHEE_SHA256 }}
@@ -127,7 +127,7 @@ jobs:
           echo "LYCHEE=$lychee_bin" >> "$GITHUB_ENV"
       - name: Restore check verdicts
         id: restore-verdicts
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/check-cache
           key: check-cache-${{ runner.os }}-fast-${{ github.run_id }}-${{ github.run_attempt }}
@@ -140,7 +140,7 @@ jobs:
           tools/ci/check.sh fast-gate
       - name: Save check verdicts
         if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/check-cache
           key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
@@ -155,12 +155,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - name: Restore Zig toolchain
         id: restore-zig
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/tools/zig
           key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
@@ -237,7 +237,7 @@ jobs:
           echo "$zig_dir" >> "$GITHUB_PATH"
       - name: Save Zig toolchain
         if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/tools/zig
           key: ${{ steps.restore-zig.outputs.cache-primary-key }}
@@ -253,7 +253,7 @@ jobs:
           fi
       - name: Restore Zig build cache
         id: restore-zig-build
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             engine/.zig-cache
@@ -264,7 +264,7 @@ jobs:
             zig-build-tests-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-
       - name: Restore check verdicts
         id: restore-verdicts
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/check-cache
           key: check-cache-${{ runner.os }}-engine-tests-${{ github.run_id }}-${{ github.run_attempt }}
@@ -293,7 +293,7 @@ jobs:
           fi
       - name: Save Zig build cache
         if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             engine/.zig-cache
@@ -301,7 +301,7 @@ jobs:
           key: ${{ steps.restore-zig-build.outputs.cache-primary-key }}
       - name: Save check verdicts
         if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/check-cache
           key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
@@ -316,12 +316,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - name: Restore Zig toolchain
         id: restore-zig
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/tools/zig
           key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
@@ -398,7 +398,7 @@ jobs:
           echo "$zig_dir" >> "$GITHUB_PATH"
       - name: Save Zig toolchain
         if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/tools/zig
           key: ${{ steps.restore-zig.outputs.cache-primary-key }}
@@ -412,7 +412,7 @@ jobs:
           fi
       - name: Restore Zig build cache
         id: restore-zig-build
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             engine/.zig-cache
@@ -423,7 +423,7 @@ jobs:
             zig-build-sims-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-
       - name: Restore check verdicts
         id: restore-verdicts
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/check-cache
           key: check-cache-${{ runner.os }}-engine-sims-${{ github.run_id }}-${{ github.run_attempt }}
@@ -452,7 +452,7 @@ jobs:
           fi
       - name: Save Zig build cache
         if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             engine/.zig-cache
@@ -460,7 +460,7 @@ jobs:
           key: ${{ steps.restore-zig-build.outputs.cache-primary-key }}
       - name: Save check verdicts
         if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/check-cache
           key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
@@ -477,12 +477,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
       - name: Restore Zig toolchain
         id: restore-zig
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/tools/zig
           key: tool-zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_MACOS_ARM64_SHA256 }}
@@ -559,7 +559,7 @@ jobs:
           echo "$zig_dir" >> "$GITHUB_PATH"
       - name: Save Zig toolchain
         if: ${{ steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/tools/zig
           key: ${{ steps.restore-zig.outputs.cache-primary-key }}
@@ -589,7 +589,7 @@ jobs:
           echo "hash=$tc_hash" >> "$GITHUB_OUTPUT"
       - name: Restore Zig and Swift build cache
         id: restore-app-build
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             engine/.zig-cache
@@ -601,7 +601,7 @@ jobs:
             app-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-
       - name: Restore check verdicts
         id: restore-verdicts
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/check-cache
           key: check-cache-${{ runner.os }}-app-${{ github.run_id }}-${{ github.run_attempt }}
@@ -630,7 +630,7 @@ jobs:
           fi
       - name: Save Zig and Swift build cache
         if: ${{ always() && !cancelled() && steps.restore-app-build.outcome == 'success' && steps.restore-app-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             engine/.zig-cache
@@ -639,7 +639,7 @@ jobs:
           key: ${{ steps.restore-app-build.outputs.cache-primary-key }}
       - name: Save check verdicts
         if: ${{ always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ravine/check-cache
           key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
