@@ -107,10 +107,21 @@ function verifyBuildZigSimulatorClosure({
     modules.set(name, { name, root, imports });
   }
 
-  // Discover every simulator step wired into `sims_step.dependOn(&<run_var>.step)`.
-  const simRunVars = [
-    ...buildZigSource.matchAll(/sims_step\.dependOn\(&([a-zA-Z0-9_]+)\.step\)/g),
-  ].map((m) => m[1]);
+  // Discover every simulator step wired into `sims_step` (either directly via
+  // `sims_step.dependOn(&<run_var>.step)` or via `const all_sims = [_]struct { ... }{ ... }`
+  // iterated into `sims_step.dependOn(...)`).
+  const simRunVarSet = new Set(
+    [...buildZigSource.matchAll(/sims_step\.dependOn\(&([a-zA-Z0-9_]+)\.step\)/g)].map((m) => m[1]),
+  );
+  const allSimsBlock = buildZigSource.match(
+    /const\s+all_sims\s*=\s*\[_\]struct\s*\{[^}]*\}\s*\{([\s\S]*?)\};/,
+  );
+  if (allSimsBlock && /for\s*\(\s*all_sims\b[\s\S]*?sims_step\.dependOn\([a-zA-Z0-9_]+\.step\)/.test(buildZigSource)) {
+    for (const m of allSimsBlock[1].matchAll(/\.step\s*=\s*&([a-zA-Z0-9_]+)\.step/g)) {
+      simRunVarSet.add(m[1]);
+    }
+  }
+  const simRunVars = [...simRunVarSet];
   if (simRunVars.length === 0) {
     return { ok: false, errors: ['no sims_step.dependOn(...) entries found in build.zig'] };
   }
@@ -555,9 +566,11 @@ test('simulator closure matches real engine/build.zig for all 6 simulators and c
       '    .{ .name = "driver_sim", .root = "sim/driver_sim.zig", .imports = &.{"drivers"}, .tested = false },\n    .{ .name = "helper_sim", .root = "sim/helper_sim.zig",',
     )
     .replace(
-      '    sims_step.dependOn(&run_helper_sim.step);',
-      '    const driver_sim_exe = b.addExecutable(.{ .name = "driver-sim", .root_module = moduleOf(made, "driver_sim") });\n    const run_driver_sim = b.addRunArtifact(driver_sim_exe);\n    sims_step.dependOn(&run_driver_sim.step);\n    sims_step.dependOn(&run_helper_sim.step);',
+      '    const all_sims = [_]struct { name: []const u8, step: *std.Build.Step }{',
+      '    const driver_sim_exe = b.addExecutable(.{ .name = "driver-sim", .root_module = moduleOf(made, "driver_sim") });\n    const run_driver_sim = b.addRunArtifact(driver_sim_exe);\n    const all_sims = [_]struct { name: []const u8, step: *std.Build.Step }{\n        .{ .name = "driver-sim", .step = &run_driver_sim.step },',
     );
+  assert.notEqual(plantedSeventhSim, buildZigSource);
+  assert.ok(plantedSeventhSim.includes('run_driver_sim.step'));
   const fault2 = verifyBuildZigSimulatorClosure({
     buildZigSource: plantedSeventhSim,
     loopSimSource,

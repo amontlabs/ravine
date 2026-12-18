@@ -6,11 +6,14 @@
 #                     engine, engine-tests, engine-sims, app, plan, design, commits, links or acceptance
 #
 # Set RAVINE_NO_CACHE=1 to bypass the content-addressed verdict cache (tools/ci/cache.mjs).
+# Set RAVINE_FAIL_FAST=0 to wait for remaining parallel siblings after a failure (default: 1).
+# Set RAVINE_SIM_THREADS=<n> to override the per-simulator worker thread cap.
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
 # The engine and app parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
 # The app part checks the Swift boundary everywhere; the rest of it runs on macOS only, with swift
 # on PATH, and elsewhere it says it is skipped.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+source "$CI_DIR/lib/swift-tests.sh"
 
 LYCHEE_VERSION=0.24.2
 ZIG_VERSION=0.17.1
@@ -19,10 +22,60 @@ ENGINE=$ROOT/engine
 
 RAVINE_CACHE_KEY=
 
+# batch_cache_prepare OUT_DIR SCOPE...: runs one memoized `cache.mjs batch-get --json` lookup for
+# all SCOPES and materializes `<safe_scope>.hit` (formatted cached verdict line) or
+# `<safe_scope>.miss` (64-hex expectedKey or empty if uncacheable) in OUT_DIR.
+# Returns non-zero if RAVINE_NO_CACHE=1 or batch-get fails (callers treat missing files as misses).
+batch_cache_prepare() {
+  local out_dir=$1 json_file
+  shift
+  [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 1
+  [ $# -gt 0 ] || return 0
+  mkdir -p "$out_dir" || return 1
+  json_file="$out_dir/_batch_get.json"
+  node "$ROOT/tools/ci/cache.mjs" batch-get "$@" --root "$ROOT" --json >"$json_file" 2>/dev/null || return 1
+  node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const outDir = process.argv[1];
+    const data = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    if (!data || typeof data !== "object" || !data.scopes || typeof data.scopes !== "object") {
+      process.exit(1);
+    }
+    for (const [scope, entry] of Object.entries(data.scopes)) {
+      const safe = scope.replaceAll(":", "__");
+      if (entry && entry.hit && entry.receipt && typeof entry.key === "string") {
+        const line = `cached (${scope} ${entry.key.slice(0, 12)}): ${entry.receipt.verdict}\n`;
+        fs.writeFileSync(path.join(outDir, `${safe}.hit`), line, "utf8");
+      } else {
+        const key = entry && entry.cacheable && typeof entry.key === "string" && /^[0-9a-f]{64}$/.test(entry.key)
+          ? entry.key
+          : "";
+        fs.writeFileSync(path.join(outDir, `${safe}.miss`), key ? `${key}\n` : "", "utf8");
+      }
+    }
+  ' "$out_dir" "$json_file" 2>/dev/null || return 1
+  rm -f "$json_file"
+}
+
 cache_get() {
-  local scope=$1 out rc
+  local scope=$1 out rc safe_scope
   RAVINE_CACHE_KEY=
   [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 1
+  if [ -n "${RAVINE_BATCH_CACHE_DIR:-}" ]; then
+    safe_scope=${scope//:/__}
+    if [ -f "$RAVINE_BATCH_CACHE_DIR/$safe_scope.hit" ]; then
+      cat "$RAVINE_BATCH_CACHE_DIR/$safe_scope.hit"
+      return 0
+    fi
+    if [ -f "$RAVINE_BATCH_CACHE_DIR/$safe_scope.miss" ]; then
+      out=$(cat "$RAVINE_BATCH_CACHE_DIR/$safe_scope.miss" 2>/dev/null || true)
+      if [ "${#out}" -eq 64 ] && [[ "$out" =~ ^[0-9a-f]{64}$ ]]; then
+        RAVINE_CACHE_KEY=$out
+      fi
+      return 1
+    fi
+  fi
   out=$(node "$ROOT/tools/ci/cache.mjs" get "$scope" --print-key 2>/dev/null)
   rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -47,13 +100,19 @@ cache_put() {
 # website_needs_deps: exits 0 if any website npm-backed check needs to run (cache miss or RAVINE_NO_CACHE=1).
 website_needs_deps() {
   [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 0
-  local scope
-  for scope in website-typecheck website-tests website-build; do
-    if ! node "$ROOT/tools/ci/cache.mjs" get "$scope" >/dev/null 2>&1; then
-      return 0
+  if [ -n "${RAVINE_BATCH_CACHE_DIR:-}" ]; then
+    if [ -f "$RAVINE_BATCH_CACHE_DIR/website-typecheck.hit" ] \
+      && [ -f "$RAVINE_BATCH_CACHE_DIR/website-tests.hit" ] \
+      && [ -f "$RAVINE_BATCH_CACHE_DIR/website-build.hit" ]; then
+      return 1
     fi
-  done
-  return 1
+    return 0
+  fi
+  local out hits
+  out=$(node "$ROOT/tools/ci/cache.mjs" batch-get website-typecheck website-tests website-build --root "$ROOT" 2>/dev/null) || return 0
+  hits=$(printf '%s\n' "$out" | awk -F'\t' '$2 == "hit" { n++ } END { print n + 0 }')
+  [ "$hits" -eq 3 ] && return 1
+  return 0
 }
 
 deps() { step website-deps npm_deps "$WEBSITE"; }
@@ -70,15 +129,48 @@ typecheck_check() {
 
 typecheck() { step website-typecheck typecheck_check; }
 
-# run_step_bg NAME LOG COMMAND...: runs one check in its own process group in the background,
-# capturing its output in LOG and recording its PID/PGID in RAVINE_LAST_BG_PID.
+# remove_bg_pid PID: drops PID from RAVINE_BG_PIDS safely under Bash 3.2 `set -u`.
+remove_bg_pid() {
+  local target=$1 p next=()
+  if [ "${#RAVINE_BG_PIDS[@]}" -gt 0 ]; then
+    for p in "${RAVINE_BG_PIDS[@]}"; do
+      if [ "$p" != "$target" ]; then
+        next+=("$p")
+      fi
+    done
+  fi
+  if [ "${#next[@]}" -gt 0 ]; then
+    RAVINE_BG_PIDS=("${next[@]}")
+  else
+    RAVINE_BG_PIDS=()
+  fi
+}
+
+# pid_has_exited PID: returns 0 if PID is gone or a zombie (ready to reap without blocking).
+pid_has_exited() {
+  local pid=$1 stat
+  if ! kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  stat=$(ps -o stat= -p "$pid" 2>/dev/null || true)
+  case "$stat" in
+    "" | *Z*) return 0 ;;
+  esac
+  return 1
+}
+
+# run_step_bg NAME LOG COMMAND...: runs one check in its own process group (when top-level) in the
+# background, capturing its output in LOG, writing its exit status atomically to LOG.rc before exit,
+# and recording its PID in RAVINE_LAST_BG_PID.
 # Worker subshells never touch parent state or RAM disks (reusing the parent's TMPDIR/ATELIER_TMP
 # when a RAM disk is active) and clean up only their own child jobs and temporary files on exit.
 run_step_bg() {
-  local name=$1 log=$2 parent_has_ramdisk=0
+  local name=$1 log=$2 rc_file="${2}.rc" parent_has_ramdisk=0 use_pgid=1
   shift 2
   [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
-  set -m
+  [ "${RAVINE_IN_BG_WORKER:-0}" = "1" ] && use_pgid=0
+  rm -f "$rc_file" "${rc_file}.tmp"
+  [ "$use_pgid" -eq 1 ] && set -m
   (
     RAVINE_IN_BG_WORKER=1
     RAVINE_BG_PIDS=()
@@ -88,6 +180,8 @@ run_step_bg() {
     RAVINE_RAMDISK_DEV=
     RAVINE_RAMDISK_CONTAINER=
     RAVINE_RAMDISK_MNT=
+    RAVINE_RC_FILE=$rc_file
+    worker_rc=1
     if [ "$parent_has_ramdisk" -eq 1 ]; then
       export RAVINE_NO_RAMDISK=1
     fi
@@ -102,21 +196,88 @@ run_step_bg() {
         touch "$RAVINE_DONE_FILE" 2>/dev/null || true
         RAVINE_DONE_FILE=
       fi
+      if [ -n "${RAVINE_RC_FILE:-}" ] && [ ! -f "$RAVINE_RC_FILE" ]; then
+        printf '%s\n' "${worker_rc:-1}" >"${RAVINE_RC_FILE}.tmp" 2>/dev/null &&
+          mv "${RAVINE_RC_FILE}.tmp" "$RAVINE_RC_FILE" 2>/dev/null || true
+      fi
     }
     trap 'worker_cleanup' EXIT
-    trap 'worker_cleanup; exit 130' INT
-    trap 'worker_cleanup; exit 143' TERM
+    trap 'worker_rc=130; worker_cleanup; exit 130' INT
+    trap 'worker_rc=143; worker_cleanup; exit 143' TERM
     local started=$SECONDS
     echo "== $name: $*"
     if "$@"; then
+      worker_rc=0
       echo "== $name: ok ($((SECONDS - started)) s)"
     else
+      worker_rc=$?
+      [ "$worker_rc" -eq 0 ] && worker_rc=1
       echo "== $name: FAILED ($((SECONDS - started)) s)" >&2
-      exit 1
     fi
+    exit "$worker_rc"
   ) </dev/null >"$log" 2>&1 &
   RAVINE_LAST_BG_PID=$!
-  set +m
+  [ "$use_pgid" -eq 1 ] && set +m
+}
+
+# wait_job_group RECORD_FAILED NAME1 PID1 LOG1 [NAME2 PID2 LOG2 ...]:
+# Bash 3.2-safe fail-fast waiter over concurrent background jobs started via `run_step_bg`.
+# Polls at 0.1s intervals, captures exact exit codes, prints each log as it finishes, and when
+# `RAVINE_FAIL_FAST` != 0 (default 1) immediately stops remaining siblings via `stop_bg_jobs` on
+# the first failure. When RECORD_FAILED=1, appends failed job names to `failed[]`.
+wait_job_group() {
+  local record_failed=$1 fail_fast=${RAVINE_FAIL_FAST:-1}
+  shift
+  local names=() pids=() logs=() done_flags=()
+  while [ $# -ge 3 ]; do
+    names+=("$1")
+    pids+=("$2")
+    logs+=("$3")
+    done_flags+=(0)
+    shift 3
+  done
+  local count=${#pids[@]} remaining=${#pids[@]} any_failed=0 ticks=0 i pid rc rc_file check_proc progressed
+  while [ "$remaining" -gt 0 ]; do
+    progressed=0
+    check_proc=0
+    if [ $((ticks % 10)) -eq 9 ]; then
+      check_proc=1
+    fi
+    i=0
+    while [ "$i" -lt "$count" ]; do
+      if [ "${done_flags[$i]}" -eq 0 ]; then
+        pid=${pids[$i]}
+        rc_file="${logs[$i]}.rc"
+        if [ -f "$rc_file" ] || { [ "$check_proc" -eq 1 ] && pid_has_exited "$pid"; }; then
+          rc=0
+          wait "$pid" || rc=$?
+          done_flags[$i]=1
+          remaining=$((remaining - 1))
+          progressed=1
+          remove_bg_pid "$pid"
+          if [ "$rc" -eq 0 ]; then
+            cat "${logs[$i]}"
+          else
+            cat "${logs[$i]}" >&2
+            any_failed=1
+            if [ "$record_failed" -eq 1 ]; then
+              failed+=("${names[$i]}")
+            fi
+            if [ "$fail_fast" != "0" ]; then
+              stop_bg_jobs
+              return 1
+            fi
+          fi
+        fi
+      fi
+      i=$((i + 1))
+    done
+    if [ "$remaining" -gt 0 ] && [ "$progressed" -eq 0 ]; then
+      sleep 0.1
+      ticks=$((ticks + 1))
+    fi
+  done
+  return "$any_failed"
 }
 
 vitest_worker_flags() {
@@ -132,38 +293,57 @@ vitest_worker_flags() {
   printf '%s\n' "--maxWorkers=$workers"
 }
 
-# Every test suite, run concurrently and reported in order: the verdict check, the website's
+# Every test suite, run concurrently and reported with fail-fast: the verdict check, the website's
 # (node --test, then vitest), the plan tool's, the Workshop tool's, and the CI checks verifier's.
 tests() {
   prefer_direct_git
-  setup_ramdisk
-  local dir names pids logs i pid vw
-  vw=$(vitest_worker_flags)
-  names=(tests-verdict website-tests plan-tests workshop-tests ci-checks-tests)
-  dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-tests-par.XXXXXX") || { failed+=(tests); return 1; }
-  RAVINE_TEMP_DIRS+=("$dir")
-  logs=("$dir/0.log" "$dir/1.log" "$dir/2.log" "$dir/3.log" "$dir/4.log")
-  pids=()
-  run_step_bg tests-verdict "${logs[0]}" node_tests_selfcheck
-  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  run_step_bg website-tests "${logs[1]}" cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
-  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  run_step_bg plan-tests "${logs[2]}" cached_node_suite plan-tests 1 "$ROOT/tools/plan"
-  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  run_step_bg workshop-tests "${logs[3]}" cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
-  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  run_step_bg ci-checks-tests "${logs[4]}" ci_checks_suite
-  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  for i in 0 1 2 3 4; do
-    if wait "${pids[$i]}"; then
-      cat "${logs[$i]}"
-    else
-      cat "${logs[$i]}" >&2
-      failed+=("${names[$i]}")
+  local coord_dir batch_dir batch_ok=0 need_ramdisk=0 dir vw
+  local p0 p1 p2 p3 p4
+  coord_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-tests-coord.XXXXXX") || { failed+=(tests); return 1; }
+  RAVINE_TEMP_DIRS+=("$coord_dir")
+  batch_dir="$coord_dir/batch"
+  if batch_cache_prepare "$batch_dir" website-tests plan-tests workshop-tests ci-checks-tests; then
+    batch_ok=1
+    export RAVINE_BATCH_CACHE_DIR="$batch_dir"
+    if [ -f "$batch_dir/website-tests.miss" ] \
+      || [ -f "$batch_dir/plan-tests.miss" ] \
+      || [ -f "$batch_dir/workshop-tests.miss" ] \
+      || [ -f "$batch_dir/ci-checks-tests.miss" ]; then
+      need_ramdisk=1
     fi
-  done
+  else
+    need_ramdisk=1
+  fi
+  if [ "$need_ramdisk" -eq 1 ]; then
+    setup_ramdisk
+  fi
+  vw=$(vitest_worker_flags)
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-tests-par.XXXXXX") || {
+    [ "$batch_ok" -eq 1 ] && unset RAVINE_BATCH_CACHE_DIR
+    rm -rf "$coord_dir"
+    failed+=(tests)
+    return 1
+  }
+  RAVINE_TEMP_DIRS+=("$dir")
+  run_step_bg tests-verdict "$dir/0.log" node_tests_selfcheck
+  p0=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p0")
+  run_step_bg website-tests "$dir/1.log" cached_node_suite website-tests 2 "$WEBSITE" -- "$vw"
+  p1=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p1")
+  run_step_bg plan-tests "$dir/2.log" cached_node_suite plan-tests 1 "$ROOT/tools/plan"
+  p2=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p2")
+  run_step_bg workshop-tests "$dir/3.log" cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
+  p3=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p3")
+  run_step_bg ci-checks-tests "$dir/4.log" ci_checks_suite
+  p4=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p4")
+  wait_job_group 1 \
+    tests-verdict "$p0" "$dir/0.log" \
+    website-tests "$p1" "$dir/1.log" \
+    plan-tests "$p2" "$dir/2.log" \
+    workshop-tests "$p3" "$dir/3.log" \
+    ci-checks-tests "$p4" "$dir/4.log" || true
   RAVINE_BG_PIDS=()
-  rm -rf "$dir"
+  [ "$batch_ok" -eq 1 ] && unset RAVINE_BATCH_CACHE_DIR
+  rm -rf "$dir" "$coord_dir"
 }
 
 ci_checks_suite() {
@@ -179,7 +359,7 @@ ci_checks_suite() {
     trap "rm -f $log_q" EXIT
     trap "rm -f $log_q; exit 130" INT
     trap "rm -f $log_q; exit 143" TERM
-    node --test "$ROOT/tools/ci/verify-checks.test.mjs" "$ROOT/tools/ci/cache.test.mjs" 2>&1 | tee "$log"
+    node --test "$ROOT/tools/ci/verify-checks.test.mjs" "$ROOT/tools/ci/cache.test.mjs" "$ROOT/tools/ci/ci-router.test.mjs" 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}
     if [ "$status" -eq 0 ]; then
       if verdict=$(node_tests_verdict "$log" 1); then
@@ -389,120 +569,525 @@ zig_present() {
   fi
 }
 
-# zig_engine_preflight ZIG TARGET_FLAG: checks header, builds default artifacts, and runs check-source.
-zig_engine_preflight() {
-  local zig=$1 target_flag=${2:-}
-  (cd "$ENGINE" && "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsyntax-only include/ravine_client.h) || return 1
-  (cd "$ENGINE" && "$zig" build ${target_flag:+"$target_flag"}) || return 1
-  (cd "$ENGINE" && "$zig" build check-source ${target_flag:+"$target_flag"}) || return 1
+# zig_build ZIG [ARG...]: runs `ZIG build` inside `$ENGINE` with unified target flags and shared
+# local Zig cache flags (`zig_cache_flags`) when enabled (omitted cleanly under CI=1 or
+# RAVINE_ISOLATED_ZIG_CACHE=1). Safe under Bash 3.2 `set -u` and cache paths with spaces.
+zig_build() {
+  local zig=$1 target_flag cache_str cache_dir
+  shift
+  local args=()
+  target_flag=$(zig_target_flags)
+  if [ -n "$target_flag" ]; then
+    args+=("$target_flag")
+  fi
+  if cache_str=$(zig_cache_flags "$ROOT") && [ -n "$cache_str" ]; then
+    cache_dir=${cache_str#--cache-dir }
+    export RAVINE_ZIG_CACHE_DIR="$cache_dir"
+    args+=(--cache-dir "$cache_dir")
+  fi
+  (cd "$ENGINE" && "$zig" build ${1+"$@"} ${args[@]+"${args[@]}"})
 }
 
-# zig_engine_tests: C header, build, source check, prod tests, tiny tests, and debug C-API tests.
-# Used directly by CI's engine-tests job and check.sh engine-tests.
+# zig_engine_preflight ZIG: checks C header, builds default artifacts, runs check-source, and
+# runs check-bitrot (compiling non-tested harness executables that `-Droots=...` does not wire).
+zig_engine_preflight() {
+  local zig=$1
+  (cd "$ENGINE" && "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsyntax-only include/ravine_client.h) || return 1
+  zig_build "$zig" || return 1
+  zig_build "$zig" check-source || return 1
+  zig_build "$zig" check-bitrot || return 1
+}
+
+# default_sim_threads CONTENDED SIM_COUNT: prints the per-simulator worker thread cap.
+# Honors caller's `RAVINE_SIM_THREADS` verbatim; caps cleanly under CI or parallel contention
+# without underutilizing solo simulator runs.
+default_sim_threads() {
+  local contended=$1 sim_count=$2 cpus t
+  if [ -n "${RAVINE_SIM_THREADS:-}" ]; then
+    printf '%s\n' "$RAVINE_SIM_THREADS"
+    return 0
+  fi
+  cpus=$(cpu_count)
+  if [ -n "${CI:-}" ]; then
+    if [ "$sim_count" -le 1 ]; then
+      printf '%s\n' "$cpus"
+    else
+      t=$((cpus / 2))
+      [ "$t" -lt 1 ] && t=1
+      printf '%s\n' "$t"
+    fi
+  elif [ "$contended" -eq 1 ]; then
+    t=$((cpus / 3))
+    [ "$t" -lt 2 ] && t=2
+    [ "$t" -gt "$cpus" ] && t=$cpus
+    printf '%s\n' "$t"
+  else
+    if [ "$sim_count" -le 1 ]; then
+      return 0
+    fi
+    t=$((cpus / 2))
+    [ "$t" -lt 2 ] && t=2
+    [ "$t" -gt "$cpus" ] && t=$cpus
+    printf '%s\n' "$t"
+  fi
+}
+
+# engine_plan_inspect PLAN_FILE...: validates one or more `cache.mjs engine-plan --json` files and
+# emits newline-separated `key=value` summary fields on stdout. Exits non-zero if any plan file is
+# invalid, has `!graphOk`, or has `total === 0`.
+engine_plan_inspect() {
+  node -e '
+    const fs = require("node:fs");
+    const files = process.argv.slice(1);
+    if (files.length === 0) process.exit(1);
+    let hitsCount = 0;
+    let missesCount = 0;
+    let totalCount = 0;
+    let preflightMiss = 0;
+    let prodTotal = 0;
+    let tinyTotal = 0;
+    let simsTotal = 0;
+    const prodMiss = [];
+    const tinyMiss = [];
+    const simsMiss = [];
+    let uncacheable = 0;
+    for (const file of files) {
+      const p = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!p || typeof p !== "object" || p.graphOk !== true || !Number.isInteger(p.total) || p.total <= 0) {
+        process.exit(1);
+      }
+      if (!Array.isArray(p.hits) || !Array.isArray(p.misses) || p.hits.length + p.misses.length !== p.total) {
+        process.exit(1);
+      }
+      if (p.uncacheable) uncacheable = 1;
+      hitsCount += p.hits.length;
+      missesCount += p.misses.length;
+      totalCount += p.total;
+      for (const h of p.hits) {
+        if (h.kind === "test-prod") prodTotal += 1;
+        else if (h.kind === "test-tiny") tinyTotal += 1;
+        else if (h.kind === "sim") simsTotal += 1;
+      }
+      for (const m of p.misses) {
+        if (m.kind === "preflight") preflightMiss = 1;
+        else if (m.kind === "test-prod") { prodTotal += 1; prodMiss.push(m.name); }
+        else if (m.kind === "test-tiny") { tinyTotal += 1; tinyMiss.push(m.name); }
+        else if (m.kind === "sim") { simsTotal += 1; simsMiss.push(m.name); }
+      }
+    }
+    const out = [
+      `hits_count=${hitsCount}`,
+      `misses_count=${missesCount}`,
+      `total_count=${totalCount}`,
+      `preflight_miss=${preflightMiss}`,
+      `prod_total=${prodTotal}`,
+      `prod_miss_count=${prodMiss.length}`,
+      `prod_miss_csv=${prodMiss.join(",")}`,
+      `tiny_total=${tinyTotal}`,
+      `tiny_miss_count=${tinyMiss.length}`,
+      `tiny_miss_csv=${tinyMiss.join(",")}`,
+      `sims_total=${simsTotal}`,
+      `sims_miss_count=${simsMiss.length}`,
+      `sims_miss_csv=${simsMiss.join(",")}`,
+      `uncacheable=${uncacheable}`,
+    ];
+    process.stdout.write(out.join("\n") + "\n");
+  ' "$@"
+}
+
+# engine_plan_needs_ramdisk PLAN_FILE: exits 0 iff PLAN_FILE requires a RAM disk (any missed
+# prod/tiny test module, or invalid/unparseable plan file — fail closed).
+engine_plan_needs_ramdisk() {
+  local plan_file=$1
+  [ -f "$plan_file" ] || return 0
+  node -e '
+    const fs = require("node:fs");
+    try {
+      const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      if (!p || p.graphOk !== true || !Number.isInteger(p.total) || p.total <= 0 || !Array.isArray(p.misses)) {
+        process.exit(0);
+      }
+      const needs = p.misses.some((m) => m && (m.kind === "test-prod" || m.kind === "test-tiny"));
+      process.exit(needs ? 0 : 1);
+    } catch {
+      process.exit(0);
+    }
+  ' "$plan_file"
+}
+
+# engine_plan_has_misses PLAN_FILE: exits 0 iff PLAN_FILE has any missed scope or is invalid.
+engine_plan_has_misses() {
+  local plan_file=$1
+  [ -f "$plan_file" ] || return 0
+  node -e '
+    const fs = require("node:fs");
+    try {
+      const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      if (!p || p.graphOk !== true || !Number.isInteger(p.total) || p.total <= 0 || !Array.isArray(p.misses)) {
+        process.exit(0);
+      }
+      process.exit(p.misses.length > 0 ? 0 : 1);
+    } catch {
+      process.exit(0);
+    }
+  ' "$plan_file"
+}
+
+# engine_plan_batch_put PROD_COUNTS_FILE TINY_COUNTS_FILE PLAN_FILE...: builds the batch-put
+# payload from ONLY the newly-passed cacheable missed items in PLAN_FILE... (with their pre-computed
+# expectedKey) and records them atomically via `cache.mjs batch-put`.
+engine_plan_batch_put() {
+  local prod_counts_file=$1 tiny_counts_file=$2 put_json put_count=""
+  shift 2
+  [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 0
+  put_json=$(mktemp "${TMPDIR:-/tmp}/ravine-engine-batch-put.XXXXXX") || return 0
+  put_count=$(node -e '
+    const fs = require("node:fs");
+    const prodCountsFile = process.argv[1];
+    const tinyCountsFile = process.argv[2];
+    const outFile = process.argv[3];
+    const planFiles = process.argv.slice(4);
+    const readCounts = (file) => {
+      if (!file || !fs.existsSync(file)) return [];
+      const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const nums = lines.map((s) => Number(s));
+      if (nums.some((n) => !Number.isInteger(n) || n < 1)) {
+        throw new Error(`invalid test count in ${file}`);
+      }
+      return nums;
+    };
+    const prodCounts = readCounts(prodCountsFile);
+    const tinyCounts = readCounts(tinyCountsFile);
+    const missedPreflight = [];
+    const missedProd = [];
+    const missedTiny = [];
+    const missedSims = [];
+    for (const pf of planFiles) {
+      const p = JSON.parse(fs.readFileSync(pf, "utf8"));
+      if (!p || p.graphOk !== true || !Array.isArray(p.misses)) process.exit(1);
+      for (const m of p.misses) {
+        if (m.kind === "preflight") missedPreflight.push(m);
+        else if (m.kind === "test-prod") missedProd.push(m);
+        else if (m.kind === "test-tiny") missedTiny.push(m);
+        else if (m.kind === "sim") missedSims.push(m);
+      }
+    }
+    const entries = [];
+    const validKey = (m) => Boolean(m && m.cacheable === true && typeof m.key === "string" && /^[0-9a-f]{64}$/.test(m.key));
+    for (const m of missedPreflight) {
+      if (validKey(m)) {
+        entries.push({
+          scope: m.scope,
+          verdict: "engine-preflight: C header, zig build, check-source, check-bitrot ok",
+          testCount: 4,
+          expectedKey: m.key,
+        });
+      }
+    }
+    if (missedProd.length > 0 && prodCounts.length === missedProd.length) {
+      for (let i = 0; i < missedProd.length; i += 1) {
+        const m = missedProd[i];
+        if (validKey(m)) {
+          entries.push({
+            scope: m.scope,
+            verdict: `${m.scope}: ${prodCounts[i]} passed (prod)`,
+            testCount: prodCounts[i],
+            expectedKey: m.key,
+          });
+        }
+      }
+    }
+    if (missedTiny.length > 0 && tinyCounts.length === missedTiny.length) {
+      for (let i = 0; i < missedTiny.length; i += 1) {
+        const m = missedTiny[i];
+        if (validKey(m)) {
+          entries.push({
+            scope: m.scope,
+            verdict: `${m.scope}: ${tinyCounts[i]} passed (tiny)`,
+            testCount: tinyCounts[i],
+            expectedKey: m.key,
+          });
+        }
+      }
+    }
+    for (const m of missedSims) {
+      if (validKey(m)) {
+        entries.push({
+          scope: m.scope,
+          verdict: `${m.scope}: ok`,
+          testCount: 1,
+          expectedKey: m.key,
+        });
+      }
+    }
+    fs.writeFileSync(outFile, JSON.stringify(entries), "utf8");
+    process.stdout.write(String(entries.length));
+  ' "$prod_counts_file" "$tiny_counts_file" "$put_json" "$@" 2>/dev/null || true)
+  case "$put_count" in
+    '' | *[!0-9]* | 0) ;;
+    *)
+      node "$ROOT/tools/ci/cache.mjs" batch-put --root "$ROOT" --input "$put_json" >/dev/null || true
+      ;;
+  esac
+  rm -f "$put_json"
+}
+
+# zig_run_profile_tests ZIG PROFILE TOTAL MISS_COUNT MISS_CSV COUNTS_FILE: runs either full or
+# partial `-Droots=...` tests for PROFILE (`prod` or `tiny`), recording per-step pass counts into
+# COUNTS_FILE when provided.
+zig_run_profile_tests() {
+  local zig=$1 profile=$2 total=$3 miss_count=$4 miss_csv=$5 counts_file=${6:-}
+  local opts=()
+  if [ "$profile" = "tiny" ]; then
+    opts+=(-Dlimits_profile=tiny)
+  fi
+  if [ "$miss_count" -lt "$total" ] && [ -n "$miss_csv" ]; then
+    opts+=("-Droots=$miss_csv")
+  fi
+  RAVINE_ZIG_COUNTS_FILE="$counts_file" zig_tests "$zig" ${opts[@]+"${opts[@]}"}
+}
+
+# zig_run_sims ZIG CONTENDED TOTAL MISS_COUNT MISS_CSV: builds and runs all 6 simulators (or only
+# the missed subset via `-Dsims=...`) honoring `RAVINE_SIM_THREADS` or `default_sim_threads`.
+zig_run_sims() {
+  local zig=$1 contended=$2 total=$3 miss_count=$4 miss_csv=$5 sim_threads
+  local opts=(sims)
+  if [ -n "${CI:-}" ]; then
+    opts+=(--summary all)
+  fi
+  if [ "$miss_count" -lt "$total" ] && [ -n "$miss_csv" ]; then
+    opts+=("-Dsims=$miss_csv")
+  fi
+  sim_threads=$(default_sim_threads "$contended" "$miss_count")
+  if [ -n "$sim_threads" ]; then
+    RAVINE_SIM_THREADS="$sim_threads" zig_build "$zig" "${opts[@]}"
+  else
+    zig_build "$zig" "${opts[@]}"
+  fi
+}
+
+# zig_engine_tests_chain ZIG PROD_TOTAL PROD_MISS_COUNT PROD_MISS_CSV PROD_COUNTS_FILE
+# TINY_TOTAL TINY_MISS_COUNT TINY_MISS_CSV TINY_COUNTS_FILE: runs missed prod then tiny tests.
+zig_engine_tests_chain() {
+  local zig=$1 prod_total=$2 prod_miss_count=$3 prod_miss_csv=$4 prod_counts=$5
+  local tiny_total=$6 tiny_miss_count=$7 tiny_miss_csv=$8 tiny_counts=$9
+  if [ "$prod_miss_count" -gt 0 ]; then
+    zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts" || return 1
+  fi
+  if [ "$tiny_miss_count" -gt 0 ]; then
+    zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts" || return 1
+  fi
+}
+
+# zig_engine_tests: C header, build, source check, bitrot check, prod tests, and tiny tests
+# (`test_c_api` runs in `.debug` inside `zig build test`), using granular per-module receipts
+# shared with `zig_engine` (`engine-preflight`, `engine-test-prod:*`, `engine-test-tiny:*`).
 zig_engine_tests() {
-  local zig=${ZIG:-zig} target_flag key_before="" log_dir p1 p2 s1 s2 prod_n tiny_n count parent_has_ramdisk=0
+  local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_prod plan_tiny inspect_out
+  local use_plan=0 hits_count=0 misses_count=0 total_count=0 preflight_miss=1
+  local prod_total=0 prod_miss_count=0 prod_miss_csv=""
+  local tiny_total=0 tiny_miss_count=0 tiny_miss_csv=""
+  local k v prod_counts tiny_counts p1 p2
   prefer_direct_git
   zig_present "$zig" || return 1
   zig_tests_selfcheck || return 1
-  if cache_get engine-tests; then
-    return 0
+  expected_prod=$(tested_roots prod) || return 1
+  expected_tiny=$(tested_roots tiny) || return 1
+
+  work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-tests.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$work_dir")
+  plan_prod="$work_dir/plan-prod.json"
+  plan_tiny="$work_dir/plan-tiny.json"
+  prod_counts="$work_dir/prod.counts"
+  tiny_counts="$work_dir/tiny.counts"
+
+  if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
+    if node "$ROOT/tools/ci/cache.mjs" engine-plan prod --root "$ROOT" --json >"$plan_prod" 2>/dev/null \
+      && node "$ROOT/tools/ci/cache.mjs" engine-plan tiny --root "$ROOT" --json >"$plan_tiny" 2>/dev/null \
+      && inspect_out=$(engine_plan_inspect "$plan_prod" "$plan_tiny" 2>/dev/null); then
+      while IFS='=' read -r k v; do
+        case "$k" in
+          hits_count) hits_count=$v ;;
+          misses_count) misses_count=$v ;;
+          total_count) total_count=$v ;;
+          preflight_miss) preflight_miss=$v ;;
+          prod_total) prod_total=$v ;;
+          prod_miss_count) prod_miss_count=$v ;;
+          prod_miss_csv) prod_miss_csv=$v ;;
+          tiny_total) tiny_total=$v ;;
+          tiny_miss_count) tiny_miss_count=$v ;;
+          tiny_miss_csv) tiny_miss_csv=$v ;;
+        esac
+      done <<< "$inspect_out"
+      if [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ]; then
+        use_plan=1
+      else
+        echo "engine-tests: engine-plan root counts (prod=$prod_total, tiny=$tiny_total) differed from build.zig (prod=$expected_prod, tiny=$expected_tiny); running full uncached suite" >&2
+      fi
+    else
+      echo "engine-tests: engine-plan unavailable; falling back to full uncached suite" >&2
+    fi
   fi
-  key_before=$RAVINE_CACHE_KEY
-  setup_ramdisk
-  [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
-  target_flag=$(zig_target_flags)
 
-  if [ -n "${CI:-}" ]; then
-    echo "== engine-tests: preflight"
-    zig_engine_preflight "$zig" "$target_flag" || return 1
-    echo "== engine-tests: prod tests"
-    (cd "$ENGINE" && zig_tests "$zig" ${target_flag:+"$target_flag"}) || return 1
-    echo "== engine-tests: tiny tests"
-    (cd "$ENGINE" && zig_tests "$zig" ${target_flag:+"$target_flag"} -Dlimits_profile=tiny) || return 1
-    echo "== engine-tests: debug C-API tests"
-    (cd "$ENGINE" && "$zig" build test-c-api --summary all -Drerun=true ${target_flag:+"$target_flag"} -Doptimize=debug) || return 1
+  if [ "$use_plan" -eq 0 ]; then
+    preflight_miss=1
+    prod_total=$expected_prod
+    prod_miss_count=$expected_prod
+    prod_miss_csv=""
+    tiny_total=$expected_tiny
+    tiny_miss_count=$expected_tiny
+    tiny_miss_csv=""
+  elif [ "$preflight_miss" -eq 0 ] && [ "$prod_miss_count" -eq 0 ] && [ "$tiny_miss_count" -eq 0 ]; then
+    echo "cached (engine-tests): $hits_count/$total_count granular scopes hit (preflight + $prod_total prod + $tiny_total tiny)"
+    rm -rf "$work_dir"
+    return 0
   else
-    zig_engine_preflight "$zig" "$target_flag" || return 1
-    (cd "$ENGINE" && zig_tests "$zig" ${target_flag:+"$target_flag"}) || return 1
+    echo "engine-tests plan: $hits_count/$total_count hit (preflight_miss=$preflight_miss, prod_miss=$prod_miss_count/$prod_total, tiny_miss=$tiny_miss_count/$tiny_total)"
+  fi
 
-    log_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-tests-par.XXXXXX") || return 1
-    RAVINE_TEMP_DIRS+=("$log_dir")
-    [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set -m
-    (
-      trap - EXIT INT TERM
-      RAVINE_BG_PIDS=()
-      RAVINE_TEMP_DIRS=()
-      RAVINE_READY_FILE=
-      RAVINE_RAMDISK_DEV=
-      RAVINE_RAMDISK_CONTAINER=
-      RAVINE_RAMDISK_MNT=
-      [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
-      cd "$ENGINE" && zig_tests "$zig" ${target_flag:+"$target_flag"} -Dlimits_profile=tiny
-    ) </dev/null >"$log_dir/tiny.log" 2>&1 &
-    p1=$!
-    RAVINE_BG_PIDS=("$p1")
-    (
-      trap - EXIT INT TERM
-      RAVINE_BG_PIDS=()
-      RAVINE_TEMP_DIRS=()
-      RAVINE_READY_FILE=
-      RAVINE_RAMDISK_DEV=
-      RAVINE_RAMDISK_CONTAINER=
-      RAVINE_RAMDISK_MNT=
-      [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
-      cd "$ENGINE" && "$zig" build test-c-api ${target_flag:+"$target_flag"} -Doptimize=debug
-    ) </dev/null >"$log_dir/capi.log" 2>&1 &
-    p2=$!
-    RAVINE_BG_PIDS+=("$p2")
-    [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set +m
-    wait "$p1"; s1=$?
-    wait "$p2"; s2=$?
-    RAVINE_BG_PIDS=()
-    if [ "$s1" -ne 0 ]; then cat "$log_dir/tiny.log" >&2; else cat "$log_dir/tiny.log"; fi
-    if [ "$s2" -ne 0 ]; then cat "$log_dir/capi.log" >&2; else cat "$log_dir/capi.log"; fi
-    rm -rf "$log_dir"
-    if [ "$s1" -ne 0 ] || [ "$s2" -ne 0 ]; then
+  if [ "$prod_miss_count" -gt 0 ] || [ "$tiny_miss_count" -gt 0 ]; then
+    setup_ramdisk
+  fi
+
+  if [ "$preflight_miss" -eq 1 ]; then
+    [ -n "${CI:-}" ] && echo "== engine-tests: preflight"
+    if ! zig_engine_preflight "$zig"; then
+      rm -rf "$work_dir"
       return 1
     fi
   fi
 
-  prod_n=$(tested_roots prod)
-  tiny_n=$(tested_roots tiny)
-  count=$((prod_n + tiny_n + 1))
-  cache_put engine-tests "engine-tests: prod=$prod_n steps, tiny=$tiny_n steps, debug C-API ok" "$count" "$key_before"
+  if [ -n "${CI:-}" ]; then
+    if [ "$prod_miss_count" -gt 0 ]; then
+      echo "== engine-tests: prod tests ($prod_miss_count/$prod_total)"
+      if ! zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts"; then
+        rm -rf "$work_dir"
+        return 1
+      fi
+    fi
+    if [ "$tiny_miss_count" -gt 0 ]; then
+      echo "== engine-tests: tiny tests ($tiny_miss_count/$tiny_total)"
+      if ! zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"; then
+        rm -rf "$work_dir"
+        return 1
+      fi
+    fi
+  elif [ "$prod_miss_count" -gt 0 ] && [ "$tiny_miss_count" -gt 0 ]; then
+    run_step_bg engine-prod "$work_dir/prod.log" zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts"
+    p1=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p1")
+    run_step_bg engine-tiny "$work_dir/tiny.log" zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"
+    p2=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p2")
+    if ! wait_job_group 0 engine-prod "$p1" "$work_dir/prod.log" engine-tiny "$p2" "$work_dir/tiny.log"; then
+      RAVINE_BG_PIDS=()
+      rm -rf "$work_dir"
+      return 1
+    fi
+    RAVINE_BG_PIDS=()
+  elif [ "$prod_miss_count" -gt 0 ]; then
+    if ! zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts"; then
+      rm -rf "$work_dir"
+      return 1
+    fi
+  elif [ "$tiny_miss_count" -gt 0 ]; then
+    if ! zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"; then
+      rm -rf "$work_dir"
+      return 1
+    fi
+  fi
+
+  if [ "$use_plan" -eq 1 ]; then
+    engine_plan_batch_put "$prod_counts" "$tiny_counts" "$plan_prod" "$plan_tiny"
+  fi
+  rm -rf "$work_dir"
+  if [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ]; then
+    prune_zig_cache
+  fi
 }
 
-# zig_engine_sims: builds and runs all six deterministic simulators concurrently.
-# Used directly by CI's engine-sims job and check.sh engine-sims.
+# zig_engine_sims: builds and runs missed deterministic simulators concurrently via granular
+# `engine-sim:*` receipts shared with `zig_engine`. Needs no RAM disk.
 zig_engine_sims() {
-  local zig=${ZIG:-zig} target_flag key_before=""
+  local zig=${ZIG:-zig} work_dir plan_sims inspect_out
+  local use_plan=0 hits_count=0 misses_count=0 total_count=0 sims_total=6 sims_miss_count=6 sims_miss_csv="" k v
   prefer_direct_git
   zig_present "$zig" || return 1
-  if cache_get engine-sims; then
+
+  work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-sims.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$work_dir")
+  plan_sims="$work_dir/plan-sims.json"
+
+  if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
+    if node "$ROOT/tools/ci/cache.mjs" engine-plan sims --root "$ROOT" --json >"$plan_sims" 2>/dev/null \
+      && inspect_out=$(engine_plan_inspect "$plan_sims" 2>/dev/null); then
+      while IFS='=' read -r k v; do
+        case "$k" in
+          hits_count) hits_count=$v ;;
+          misses_count) misses_count=$v ;;
+          total_count) total_count=$v ;;
+          sims_total) sims_total=$v ;;
+          sims_miss_count) sims_miss_count=$v ;;
+          sims_miss_csv) sims_miss_csv=$v ;;
+        esac
+      done <<< "$inspect_out"
+      if [ "$sims_total" -eq 6 ]; then
+        use_plan=1
+      else
+        echo "engine-sims: unexpected simulator count $sims_total from engine-plan; running all 6 uncached" >&2
+      fi
+    else
+      echo "engine-sims: engine-plan unavailable; falling back to running all 6 simulators uncached" >&2
+    fi
+  fi
+
+  if [ "$use_plan" -eq 0 ]; then
+    sims_total=6
+    sims_miss_count=6
+    sims_miss_csv=""
+  elif [ "$sims_miss_count" -eq 0 ]; then
+    echo "cached (engine-sims): $hits_count/$total_count simulators hit"
+    rm -rf "$work_dir"
     return 0
-  fi
-  key_before=$RAVINE_CACHE_KEY
-  setup_ramdisk
-  target_flag=$(zig_target_flags)
-  if [ -n "${CI:-}" ]; then
-    echo "== engine-sims: running sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim"
-    (cd "$ENGINE" && "$zig" build sims --summary all ${target_flag:+"$target_flag"}) || return 1
   else
-    (cd "$ENGINE" && "$zig" build sims ${target_flag:+"$target_flag"}) || return 1
+    echo "engine-sims plan: $hits_count/$total_count hit; running $sims_miss_count missed: $sims_miss_csv"
   fi
-  cache_put engine-sims "6 simulators (sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim) ok" 6 "$key_before"
+
+  if [ -n "${CI:-}" ]; then
+    if [ "$sims_miss_count" -lt "$sims_total" ] && [ -n "$sims_miss_csv" ]; then
+      echo "== engine-sims: running $sims_miss_csv"
+    else
+      echo "== engine-sims: running sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim"
+    fi
+  fi
+  if ! zig_run_sims "$zig" 0 "$sims_total" "$sims_miss_count" "$sims_miss_csv"; then
+    rm -rf "$work_dir"
+    return 1
+  fi
+
+  if [ "$use_plan" -eq 1 ]; then
+    engine_plan_batch_put "" "" "$plan_sims"
+  fi
+  rm -rf "$work_dir"
+  if [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ]; then
+    prune_zig_cache
+  fi
 }
 
-# zig_engine [READY_FILE [DONE_FILE [FAST_DONE_FILE [PARENT_PID]]]]: full engine suite with
-# pipelined Wave A (prod -> tiny) and Wave B (sims -> test-c-api debug) to eliminate idle gaps
-# between waves. When READY_FILE is supplied, touches READY_FILE once preflight `zig build`
-# finishes (or on early failure/cache hit/exit trap) so `app` can immediately compile against the
-# warm unified Zig object cache without deadlocking. When FAST_DONE_FILE is supplied, waits for
-# the fast JS/plan/website wave to finish before launching the many-core test+sim waves so
-# timing-sensitive Vitest suites never starve behind 100+ Zig threads.
+# zig_engine [READY_FILE [DONE_FILE [FAST_DONE_FILE [PARENT_PID [APP_DONE_FILE [APP_PID]]]]]]:
+# full engine suite sharing exact granular scopes (`engine-preflight`, `engine-test-prod:*`,
+# `engine-test-tiny:*`, `engine-sim:*`) with `zig_engine_tests` and `zig_engine_sims`.
+# When READY_FILE is supplied, touches READY_FILE once preflight finishes (or on cache hit / early
+# failure / exit trap) so `app` can compile against the warm unified Zig object cache immediately.
+# When FAST_DONE_FILE / APP_DONE_FILE are supplied, waits for the fast wave and `app`'s Swift
+# tests (which run right after the fast wave with uncontended CPUs for ~6s fail-fast) before
+# launching multi-core test+sim storms.
 zig_engine() {
-  local ready_file=${1:-} done_file=${2:-} fast_done_file=${3:-} parent_pid=${4:-}
-  local zig=${ZIG:-zig} target_flag key_before="" log_dir p1 p2 s1 s2 prod_n tiny_n count parent_has_ramdisk=0
+  local ready_file=${1:-} done_file=${2:-} fast_done_file=${3:-} parent_pid=${4:-} app_done_file=${5:-} app_pid=${6:-}
+  local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_all inspect_out
+  local use_plan=0 hits_count=0 misses_count=0 total_count=0 preflight_miss=1
+  local prod_total=0 prod_miss_count=0 prod_miss_csv=""
+  local tiny_total=0 tiny_miss_count=0 tiny_miss_csv=""
+  local sims_total=6 sims_miss_count=6 sims_miss_csv=""
+  local k v prod_counts tiny_counts p1 p2
   if [ -n "$ready_file" ]; then
     RAVINE_READY_FILE=$ready_file
   fi
@@ -520,75 +1105,164 @@ zig_engine() {
     signal_ready
     return 1
   fi
-  if cache_get engine; then
-    signal_ready
-    return 0
+  expected_prod=$(tested_roots prod) || { signal_ready; return 1; }
+  expected_tiny=$(tested_roots tiny) || { signal_ready; return 1; }
+
+  work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || { signal_ready; return 1; }
+  RAVINE_TEMP_DIRS+=("$work_dir")
+  plan_all="$work_dir/plan-all.json"
+  prod_counts="$work_dir/prod.counts"
+  tiny_counts="$work_dir/tiny.counts"
+
+  if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
+    if [ -n "${RAVINE_ENGINE_PLAN_FILE:-}" ] && [ -s "$RAVINE_ENGINE_PLAN_FILE" ]; then
+      cp "$RAVINE_ENGINE_PLAN_FILE" "$plan_all" 2>/dev/null || true
+    else
+      node "$ROOT/tools/ci/cache.mjs" engine-plan all --root "$ROOT" --json >"$plan_all" 2>/dev/null || rm -f "$plan_all"
+    fi
+    if [ -s "$plan_all" ] && inspect_out=$(engine_plan_inspect "$plan_all" 2>/dev/null); then
+      while IFS='=' read -r k v; do
+        case "$k" in
+          hits_count) hits_count=$v ;;
+          misses_count) misses_count=$v ;;
+          total_count) total_count=$v ;;
+          preflight_miss) preflight_miss=$v ;;
+          prod_total) prod_total=$v ;;
+          prod_miss_count) prod_miss_count=$v ;;
+          prod_miss_csv) prod_miss_csv=$v ;;
+          tiny_total) tiny_total=$v ;;
+          tiny_miss_count) tiny_miss_count=$v ;;
+          tiny_miss_csv) tiny_miss_csv=$v ;;
+          sims_total) sims_total=$v ;;
+          sims_miss_count) sims_miss_count=$v ;;
+          sims_miss_csv) sims_miss_csv=$v ;;
+        esac
+      done <<< "$inspect_out"
+      if [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ] && [ "$sims_total" -eq 6 ]; then
+        use_plan=1
+      else
+        echo "engine: engine-plan counts (prod=$prod_total, tiny=$tiny_total, sims=$sims_total) differed from build.zig; running full uncached suite" >&2
+      fi
+    else
+      echo "engine: engine-plan unavailable; falling back to full uncached suite" >&2
+    fi
   fi
-  key_before=$RAVINE_CACHE_KEY
-  setup_ramdisk
-  [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
-  target_flag=$(zig_target_flags)
-  if ! zig_engine_preflight "$zig" "$target_flag"; then
+
+  if [ "$use_plan" -eq 0 ]; then
+    preflight_miss=1
+    prod_total=$expected_prod
+    prod_miss_count=$expected_prod
+    prod_miss_csv=""
+    tiny_total=$expected_tiny
+    tiny_miss_count=$expected_tiny
+    tiny_miss_csv=""
+    sims_total=6
+    sims_miss_count=6
+    sims_miss_csv=""
+  elif [ "$preflight_miss" -eq 0 ] && [ "$prod_miss_count" -eq 0 ] && [ "$tiny_miss_count" -eq 0 ] && [ "$sims_miss_count" -eq 0 ]; then
+    echo "cached (engine): $hits_count/$total_count granular scopes hit (preflight + $prod_total prod + $tiny_total tiny + $sims_total sims)"
     signal_ready
-    return 1
+    rm -rf "$work_dir"
+    return 0
+  else
+    echo "engine plan: $hits_count/$total_count hit (preflight_miss=$preflight_miss, prod_miss=$prod_miss_count/$prod_total, tiny_miss=$tiny_miss_count/$tiny_total, sims_miss=$sims_miss_count/$sims_total)"
+  fi
+
+  if [ "$prod_miss_count" -gt 0 ] || [ "$tiny_miss_count" -gt 0 ]; then
+    setup_ramdisk
+  fi
+
+  if [ "$preflight_miss" -eq 1 ]; then
+    if ! zig_engine_preflight "$zig"; then
+      signal_ready
+      rm -rf "$work_dir"
+      return 1
+    fi
   fi
   signal_ready
-  wait_barrier_file "$fast_done_file" "$parent_pid"
-  if [ -n "$fast_done_file" ] && [ ! -f "$fast_done_file" ]; then
-    echo "zig_engine: aborted before tests/sims (parent exited before fast wave completed)" >&2
-    return 1
+
+  if [ "$prod_miss_count" -gt 0 ] || [ "$tiny_miss_count" -gt 0 ] || [ "$sims_miss_count" -gt 0 ]; then
+    wait_barrier_file "$fast_done_file" "$parent_pid"
+    if [ -n "$fast_done_file" ] && [ ! -f "$fast_done_file" ]; then
+      echo "zig_engine: aborted before tests/sims (parent exited before fast wave completed)" >&2
+      rm -rf "$work_dir"
+      return 1
+    fi
+    wait_barrier_file "$app_done_file" "$app_pid"
+    if [ -n "$app_done_file" ] && [ ! -f "$app_done_file" ]; then
+      echo "zig_engine: aborted before tests/sims (app exited before completing)" >&2
+      rm -rf "$work_dir"
+      return 1
+    fi
+
+    if [ "$sims_miss_count" -gt 0 ] && { [ "$prod_miss_count" -gt 0 ] || [ "$tiny_miss_count" -gt 0 ]; }; then
+      run_step_bg engine-tests "$work_dir/tests.log" zig_engine_tests_chain \
+        "$zig" "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts" \
+        "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"
+      p1=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p1")
+      run_step_bg engine-sims "$work_dir/sims.log" zig_run_sims "$zig" 1 "$sims_total" "$sims_miss_count" "$sims_miss_csv"
+      p2=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p2")
+      if ! wait_job_group 0 engine-tests "$p1" "$work_dir/tests.log" engine-sims "$p2" "$work_dir/sims.log"; then
+        RAVINE_BG_PIDS=()
+        rm -rf "$work_dir"
+        return 1
+      fi
+      RAVINE_BG_PIDS=()
+    elif [ "$sims_miss_count" -gt 0 ]; then
+      local sim_contended=0
+      [ "${RAVINE_IN_BG_WORKER:-0}" = "1" ] && sim_contended=1
+      if ! zig_run_sims "$zig" "$sim_contended" "$sims_total" "$sims_miss_count" "$sims_miss_csv"; then
+        rm -rf "$work_dir"
+        return 1
+      fi
+    elif [ "$prod_miss_count" -gt 0 ] && [ "$tiny_miss_count" -gt 0 ] && [ -z "${CI:-}" ]; then
+      run_step_bg engine-prod "$work_dir/prod.log" zig_run_profile_tests "$zig" prod "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts"
+      p1=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p1")
+      run_step_bg engine-tiny "$work_dir/tiny.log" zig_run_profile_tests "$zig" tiny "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"
+      p2=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$p2")
+      if ! wait_job_group 0 engine-prod "$p1" "$work_dir/prod.log" engine-tiny "$p2" "$work_dir/tiny.log"; then
+        RAVINE_BG_PIDS=()
+        rm -rf "$work_dir"
+        return 1
+      fi
+      RAVINE_BG_PIDS=()
+    else
+      if ! zig_engine_tests_chain "$zig" "$prod_total" "$prod_miss_count" "$prod_miss_csv" "$prod_counts" \
+        "$tiny_total" "$tiny_miss_count" "$tiny_miss_csv" "$tiny_counts"; then
+        rm -rf "$work_dir"
+        return 1
+      fi
+    fi
   fi
 
-  log_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || return 1
-  RAVINE_TEMP_DIRS+=("$log_dir")
-  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set -m
-  (
-    trap - EXIT INT TERM
-    RAVINE_BG_PIDS=()
-    RAVINE_TEMP_DIRS=()
-    RAVINE_READY_FILE=
-    RAVINE_DONE_FILE=
-    RAVINE_RAMDISK_DEV=
-    RAVINE_RAMDISK_CONTAINER=
-    RAVINE_RAMDISK_MNT=
-    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
-    cd "$ENGINE" &&
-      zig_tests "$zig" ${target_flag:+"$target_flag"} &&
-      zig_tests "$zig" ${target_flag:+"$target_flag"} -Dlimits_profile=tiny
-  ) </dev/null >"$log_dir/tests.log" 2>&1 &
-  p1=$!
-  RAVINE_BG_PIDS=("$p1")
-  (
-    trap - EXIT INT TERM
-    RAVINE_BG_PIDS=()
-    RAVINE_TEMP_DIRS=()
-    RAVINE_READY_FILE=
-    RAVINE_DONE_FILE=
-    RAVINE_RAMDISK_DEV=
-    RAVINE_RAMDISK_CONTAINER=
-    RAVINE_RAMDISK_MNT=
-    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
-    cd "$ENGINE" &&
-      "$zig" build sims ${target_flag:+"$target_flag"} &&
-      "$zig" build test-c-api ${target_flag:+"$target_flag"} -Doptimize=debug
-  ) </dev/null >"$log_dir/sims_capi.log" 2>&1 &
-  p2=$!
-  RAVINE_BG_PIDS+=("$p2")
-  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set +m
-  wait "$p1"; s1=$?
-  wait "$p2"; s2=$?
-  RAVINE_BG_PIDS=()
-  if [ "$s1" -ne 0 ]; then cat "$log_dir/tests.log" >&2; else cat "$log_dir/tests.log"; fi
-  if [ "$s2" -ne 0 ]; then cat "$log_dir/sims_capi.log" >&2; else cat "$log_dir/sims_capi.log"; fi
-  rm -rf "$log_dir"
-  if [ "$s1" -ne 0 ] || [ "$s2" -ne 0 ]; then
-    return 1
+  if [ "$use_plan" -eq 1 ]; then
+    engine_plan_batch_put "$prod_counts" "$tiny_counts" "$plan_all"
   fi
+  rm -rf "$work_dir"
+  if [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ]; then
+    prune_zig_cache
+  fi
+}
 
-  prod_n=$(tested_roots prod)
-  tiny_n=$(tested_roots tiny)
-  count=$((prod_n + tiny_n + 6 + 1))
-  cache_put engine "engine: prod=$prod_n steps, tiny=$tiny_n steps, 6 sims, debug C-API ok" "$count" "$key_before"
+# count_csv_items CSV: prints the count of non-empty comma-separated entries in CSV, failing closed
+# on empty input or any empty segment (`a,,b`, `,a`, `a,`).
+count_csv_items() {
+  local csv=$1 count=0 item old_ifs=$IFS
+  [ -n "$csv" ] || { echo "empty comma-separated selector list" >&2; return 1; }
+  case "$csv" in
+    ,* | *, | *,,*)
+      echo "malformed comma-separated selector list: $csv" >&2
+      return 1
+      ;;
+  esac
+  IFS=','
+  for item in $csv; do
+    [ -n "$item" ] || { IFS=$old_ifs; echo "empty entry in selector list: $csv" >&2; return 1; }
+    count=$((count + 1))
+  done
+  IFS=$old_ifs
+  [ "$count" -gt 0 ] || return 1
+  printf '%s\n' "$count"
 }
 
 # tested_roots [prod|tiny] [BUILD_ZIG]: how many modules of BUILD_ZIG's table run their tests for
@@ -635,7 +1309,8 @@ tests_verdict() {
 # zig_tests_selfcheck: the verdict on test steps catches what it must (`check-must-catch-a-fault`):
 # it takes a summary whose steps all ran tests, one of which printed to stderr, refuses one with a
 # step whose tests were all skipped, one with a step that holds none, and one that lacks a step,
-# and verifies profile-aware expected-step counting (`tested_roots prod` vs `tiny`).
+# verifies profile-aware expected-step counting (`tested_roots prod` vs `tiny`), and checks
+# `count_csv_items` for partial `-Droots=...` selectors.
 zig_tests_selfcheck() {
   (
     local dir dir_q log fake_build status=0 prod_n tiny_n
@@ -688,32 +1363,47 @@ EOF
       echo "check.sh: unexpected tested_roots counts on build.zig: prod=$prod_n tiny=$tiny_n" >&2
       status=1
     fi
+    [ "$(count_csv_items "test_command")" = "1" ] || { echo "check.sh: count_csv_items failed on single item" >&2; status=1; }
+    [ "$(count_csv_items "source_check,test_command,io")" = "3" ] || { echo "check.sh: count_csv_items failed on 3 items" >&2; status=1; }
+    for bad_csv in "" "," ",a" "a," "a,,b"; do
+      if count_csv_items "$bad_csv" >/dev/null 2>&1; then
+        echo "check.sh: count_csv_items accepted malformed '$bad_csv'" >&2
+        status=1
+      fi
+    done
     exit "$status"
   )
 }
 
-# zig_tests ZIG [OPTION...]: runs every test step of the engine for its profile, none from its
-# cache, and fails unless each module that runs its tests ran some (`tests_verdict`).
+# zig_tests ZIG [OPTION...]: runs every selected test step of the engine for its profile (full
+# profile when `-Droots=...` is omitted, or the exact comma-separated subset when `-Droots=...` is
+# given), none from Zig's test result cache, and fails unless every expected module ran tests
+# (`tests_verdict`). When RAVINE_ZIG_COUNTS_FILE is set, writes one passing-test count per step.
 zig_tests() {
   (
-    local zig=$1 log log_q status expected profile=prod arg
+    local zig=$1 log log_q status expected profile=prod has_roots=0 roots_csv="" arg count_lines
     shift
-    for arg in "$@"; do
+    for arg in ${1+"$@"}; do
       case "$arg" in
         -Dlimits_profile=tiny) profile=tiny ;;
+        -Droots=*) has_roots=1; roots_csv=${arg#-Droots=} ;;
       esac
     done
-    expected=$(tested_roots "$profile") || exit 1
+    if [ "$has_roots" -eq 1 ]; then
+      expected=$(count_csv_items "$roots_csv") || exit 1
+    else
+      expected=$(tested_roots "$profile") || exit 1
+    fi
     log=$(mktemp "${TMPDIR:-/tmp}/ravine-engine-tests.XXXXXX") || exit 1
     log_q=$(printf '%q' "$log")
     trap "rm -f $log_q" EXIT
     trap "rm -f $log_q; exit 130" INT
     trap "rm -f $log_q; exit 143" TERM
     if [ -n "${CI:-}" ]; then
-      "$zig" build test --summary all -Drerun=true "$@" 2>&1 | tee "$log"
+      zig_build "$zig" test --summary all -Drerun=true ${1+"$@"} 2>&1 | tee "$log"
       status=${PIPESTATUS[0]}
     else
-      "$zig" build test --summary all -Drerun=true "$@" >"$log" 2>&1
+      zig_build "$zig" test --summary all -Drerun=true ${1+"$@"} >"$log" 2>&1
       status=$?
     fi
     if [ "$status" -ne 0 ]; then
@@ -721,6 +1411,14 @@ zig_tests() {
     elif ! tests_verdict "$log" "$expected" | sed "s/^/zig build test $*: /"; then
       echo "zig build test $*: the test steps did not all run" >&2
       status=1
+    elif [ -n "${RAVINE_ZIG_COUNTS_FILE:-}" ]; then
+      test_steps "$log" | sed -E 's/.*run test ([1-9][0-9]*) pass.*/\1/' >"$RAVINE_ZIG_COUNTS_FILE"
+      count_lines=$(grep -cE '^[1-9][0-9]*$' "$RAVINE_ZIG_COUNTS_FILE" 2>/dev/null || true)
+      if [ "$count_lines" -ne "$expected" ]; then
+        rm -f "$RAVINE_ZIG_COUNTS_FILE"
+        echo "zig build test $*: failed to extract $expected passing test counts (got $count_lines)" >&2
+        status=1
+      fi
     fi
     exit "$status"
   )
@@ -729,553 +1427,6 @@ zig_tests() {
 engine() { step engine zig_engine; }
 engine_tests() { step engine-tests zig_engine_tests; }
 engine_sims() { step engine-sims zig_engine_sims; }
-
-# The marks Swift Testing starts its own lines with: a test or suite started, passed, failed,
-# passed with a known issue, did not run to its end (skipped or cancelled), and details.
-SWIFT_TESTING_MARK='(◇|✔|✘|━|➜|↳)'
-
-# swift_tests_verdict LOG: fails unless the swift test run of LOG passed with at least one test,
-# and every test ran to its end with no issue (`every-check-runs`). Only the runners' own lines
-# count, so a test named with the word skipped, or a line a test printed, changes nothing. The
-# summary counts skipped and cancelled tests among those it ran, so they are looked for apart. An
-# XCTest failure that XCTExpectFailure expected, XCTest's known issue, counts in no summary: its
-# own lines are looked for.
-swift_tests_verdict() {
-  local log=$1 summary count bad
-  bad=$(grep -E "^✘ |^➜ |^$SWIFT_TESTING_MARK (Test|Suite) .* with [1-9][0-9]* known issues?\.\$|^Test Case '.*' skipped \(|with [1-9][0-9]* tests? skipped|^XCTExpectFailure: |:[0-9]+: Expected failure in -\[" "$log" | head -n 20)
-  if [ -n "$bad" ]; then
-    echo "a test failed, was skipped, was cancelled or has a known issue:" >&2
-    printf '%s\n' "$bad" >&2
-    return 1
-  fi
-  summary=$(grep -E '^✔ Test run with [0-9]+ tests? in [0-9]+ suites? passed after [0-9.]+ seconds\.$' "$log" | tail -n 1)
-  if [ -z "$summary" ]; then
-    echo "no passing Swift Testing summary" >&2
-    return 1
-  fi
-  count=$(printf '%s\n' "$summary" | sed -E 's/^✔ Test run with ([0-9]+) tests?.*/\1/')
-  if [ "$count" -eq 0 ]; then
-    echo "the run held no test: $summary" >&2
-    return 1
-  fi
-  printf '%s\n' "${summary#✔ }"
-}
-
-# swift_tests_failures LOG: prints up to 80 lines of LOG that name what failed in a swift test run.
-# Progress lines (`◇`, `✔`, `➜`) are skipped first so parameterised test labels like `error:` in
-# `malformedManifestsAreRefused(from:to:error:)` never crowd out the real failures.
-swift_tests_failures() {
-  awk '
-    {
-      gsub(/\033\[[0-9;]*m/, "")
-      if ($0 ~ /^(◇|✔|➜) /) next
-      if ($0 ~ /^✘ |^[[:space:]]*↳ |recorded an issue|^Test Case \047.*\047 failed|(^|:[0-9]+: )error:|Fatal error:/) {
-        print
-        if (++n >= 80) exit
-      }
-    }
-  ' "$1"
-}
-
-# swift_tests_selfcheck: the verdict and failure filter on a swift test run catch what they must
-# (`check-must-catch-a-fault`). It takes a run whose tests all passed, with a test named with the
-# word skipped and a line a test printed with it. It refuses a run that held no test, one with a
-# skipped test, a skipped suite, a cancelled test, a known issue, a failed test, an XCTest test
-# skipped, an XCTest failure XCTExpectFailure expected, one with no summary, and one whose only
-# summary is a line a test printed. It also checks that `swift_tests_failures` drops parameterised
-# `◇` lines containing `error:` while keeping Swift Testing, XCTest, SwiftPM and fatal failures.
-# swift_test_targets PACKAGE_SWIFT: prints each active `.testTarget(name: "...")` declared in
-# PACKAGE_SWIFT (ignoring // and nested /* ... */ comments), sorted cleanly.
-swift_test_targets() {
-  local manifest=$1
-  [ -f "$manifest" ] || { echo "swift test: missing manifest $manifest" >&2; return 1; }
-  perl -e '
-    use strict;
-    use warnings;
-    my $file = shift @ARGV;
-    open my $fh, "<", $file or die "swift test: cannot open $file: $!\n";
-    my $t = do { local $/; <$fh> };
-    close $fh;
-    $t =~ s/\r\n/\n/g;
-    my $o = "";
-    pos($t) = 0;
-    while (pos($t) < length $t) {
-      if ($t =~ /\G\/\*/gc) {
-        my $depth = 1;
-        while ($depth && pos($t) < length $t) {
-          if ($t =~ /\G\/\*/gc) { $depth++ }
-          elsif ($t =~ /\G\*\//gc) { $depth-- }
-          elsif ($t =~ /\G\n/gc) { $o .= "\n" }
-          else { $t =~ /\G./gcs }
-        }
-        $o .= " ";
-      }
-      elsif ($t =~ /\G\/\/[^\n]*/gc) { }
-      elsif ($t =~ /\G("(?:\\.|[^"\\])*")/gcs) { $o .= $1 }
-      elsif ($t =~ /\G([^\/*"]+)/gc) { $o .= $1 }
-      else { $t =~ /\G(.)/gcs; $o .= $1 }
-    }
-    my @targets;
-    my %seen;
-    while ($o =~ /\.testTarget\s*\(\s*name\s*:\s*"([^"]+)"/gs) {
-      if (!$seen{$1}++) { push @targets, $1; }
-    }
-    if (!@targets) {
-      print STDERR "swift test: no .testTarget(name: ...) found in $file\n";
-      exit 1;
-    }
-    for my $name (sort @targets) {
-      print "$name\n";
-    }
-  ' "$manifest"
-}
-
-# swift_test_shard_filters TARGET SHARDS: reads newline-delimited test IDs emitted by
-# `swiftpm-testing-helper --list-tests` on stdin, validates that every entry belongs to TARGET with
-# no duplicates, and prints up to SHARDS lines of `<expected_count>\t<anchored_regex>` partitioning
-# every discovered test round-robin across shards.
-swift_test_shard_filters() {
-  local target=$1 shards=$2
-  perl -e '
-    use strict;
-    use warnings;
-    my ($target, $shards) = @ARGV;
-    die "swift test shard: invalid arguments\n"
-      unless defined $target && $target ne "" && defined $shards && $shards =~ /^[1-9][0-9]*$/;
-    my $prefix = "$target.";
-    my @tests;
-    my %seen;
-    while (my $line = <STDIN>) {
-      $line =~ s/\r?\n$//;
-      next if $line eq "";
-      if (index($line, $prefix) != 0 || $line =~ /[\t\0]/) {
-        print STDERR "swift test shard: unexpected test id for $target: $line\n";
-        exit 1;
-      }
-      if ($seen{$line}++) {
-        print STDERR "swift test shard: duplicate test id: $line\n";
-        exit 1;
-      }
-      push @tests, $line;
-    }
-    if (!@tests) {
-      print STDERR "swift test shard: no tests discovered for $target\n";
-      exit 1;
-    }
-    for my $t (@tests) {
-      my $pos = 0;
-      while ((my $slash = index($t, "/", $pos)) != -1) {
-        my $pfx = substr($t, 0, $slash);
-        if ($seen{$pfx}) {
-          print STDERR "swift test shard: prefix collision: $pfx vs $t\n";
-          exit 1;
-        }
-        $pos = $slash + 1;
-      }
-    }
-    $shards = scalar(@tests) if $shards > scalar(@tests);
-    my @buckets = map { [] } (1 .. $shards);
-    for (my $i = 0; $i < @tests; $i++) {
-      push @{ $buckets[$i % $shards] }, $tests[$i];
-    }
-    for my $b (@buckets) {
-      my @escaped = map {
-        my $s = $_;
-        $s =~ s/([\\\.\+\*\?\^\$\(\)\[\]\{\}\|])/\\$1/g;
-        $s;
-      } @$b;
-      print scalar(@escaped), "\t^(", join("|", @escaped), ")(/|\$)\n";
-    }
-  ' "$target" "$shards"
-}
-
-swift_tests_selfcheck() {
-  (
-    local dir dir_q log fake_pkg status=0 out i parsed
-    dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-selfcheck.XXXXXX") || exit 1
-    dir_q=$(printf '%q' "$dir")
-    trap "rm -rf $dir_q" EXIT
-    trap "rm -rf $dir_q; exit 130" INT
-    trap "rm -rf $dir_q; exit 143" TERM
-    log="$dir/run.log"
-    fake_pkg="$dir/Package.swift"
-    swift_run() {
-      printf '\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds\n'
-      printf '◇ Test run started.\n'
-      printf '%s\n' "$@"
-    }
-    taken() {
-      swift_run "$@" >"$log"
-      swift_tests_verdict "$log" >/dev/null 2>&1
-    }
-    taken '◇ Test "restore is skipped: the head holds" started.' 'engine: Test connection skipped.' \
-      '✔ Test "restore is skipped: the head holds" passed after 0.001 seconds.' '✔ Test a() passed after 0.001 seconds.' \
-      '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' ||
-      { echo "check.sh: a run whose every test passed was refused" >&2; status=1; }
-    taken '✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.' &&
-      { echo "check.sh: a run that held no test was taken" >&2; status=1; }
-    taken '➜ Test b() skipped: "off"' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-      { echo "check.sh: a run with a skipped test was taken" >&2; status=1; }
-    taken '➜ Suite S skipped.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-      { echo "check.sh: a run with a skipped suite was taken" >&2; status=1; }
-    taken '➜ Test c() was cancelled after 0.001 seconds: "not now"' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-      { echo "check.sh: a run with a cancelled test was taken" >&2; status=1; }
-    taken '━ Test k() passed after 0.001 seconds with 1 known issue.' \
-      '━ Test run with 2 tests in 1 suite passed after 0.001 seconds with 1 known issue.' &&
-      { echo "check.sh: a run with a known issue was taken" >&2; status=1; }
-    taken '✘ Test a() failed after 0.001 seconds with 1 issue.' '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-      { echo "check.sh: a run with a failed test was taken" >&2; status=1; }
-    taken "Test Case '-[T.X testSkip]' skipped (0.001 seconds)." \
-      '	 Executed 1 test, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.001) seconds' \
-      '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-      { echo "check.sh: a run with an XCTest test skipped was taken" >&2; status=1; }
-    taken 'XCTExpectFailure: matcher accepted Assertion Failure at T.swift:4: XCTAssertEqual failed: ("1") is not equal to ("2")' \
-      "T.swift:4: Expected failure in -[T.X testKnown]: XCTAssertEqual failed: (\"1\") is not equal to (\"2\")Reason: (known bug)" \
-      "Test Case '-[T.X testKnown]' passed (0.001 seconds)." \
-      '	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds' \
-      '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-      { echo "check.sh: a run with an XCTest expected failure was taken" >&2; status=1; }
-    taken '✔ Test a() passed after 0.001 seconds.' &&
-      { echo "check.sh: a run with no summary was taken" >&2; status=1; }
-    taken '✔ Test a() passed after 0.001 seconds.' 'engine: ✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
-      { echo "check.sh: a run whose only summary a test printed was taken" >&2; status=1; }
-    : >"$log"
-    for i in $(seq 1 100); do
-      printf '◇ Test case passing 3 arguments from → "a", to → "b", error → badVersion at v to malformedManifestsAreRefused(from:to:error:) started.\n' >>"$log"
-      printf '✔ Test case passing 3 arguments from → "a", to → "b", error → badVersion at v to malformedManifestsAreRefused(from:to:error:) passed after 0.001 seconds.\n' >>"$log"
-    done
-    printf 'engine: error: expected negative check\n' >>"$log"
-    printf '\033[31m✘\033[0m Test foo() recorded an issue at T.swift:9:5: Expectation failed\n' >>"$log"
-    printf '↳ first sync timed out\n' >>"$log"
-    printf '✘ Test foo() failed after 5.001 seconds with 1 issue.\n' >>"$log"
-    printf 'T.swift:4: error: -[T.X testBad] : XCTAssertEqual failed\n' >>"$log"
-    printf "Test Case '-[T.X testBad]' failed (0.002 seconds).\n" >>"$log"
-    printf 'error: no tests found\n' >>"$log"
-    printf 'App.swift:12: Fatal error: unexpected nil\n' >>"$log"
-    out=$(swift_tests_failures "$log")
-    if printf '%s\n' "$out" | grep -qE '^(◇|✔|➜) |engine: error:'; then
-      echo "check.sh: swift_tests_failures kept a progress or benign log line" >&2
-      status=1
-    fi
-    for i in 'Test foo() recorded an issue' '↳ first sync timed out' 'Test foo() failed' \
-      'T.swift:4: error:' "Test Case '-[T.X testBad]' failed" 'error: no tests found' 'Fatal error: unexpected nil'; do
-      if ! printf '%s\n' "$out" | grep -Fq "$i"; then
-        echo "check.sh: swift_tests_failures missed: $i" >&2
-        status=1
-      fi
-    done
-
-    cat >"$fake_pkg" <<'EOF'
-let package = Package(
-    targets: [
-        // .testTarget(name: "CommentedOutTests"),
-        /* outer /* inner */ .testTarget(name: "BlockCommentTests"), */
-        .testTarget(
-            name: "AlphaTests",
-            dependencies: []
-        ),
-        .testTarget(name: "BetaTests"),
-    ]
-)
-EOF
-    parsed=$(swift_test_targets "$fake_pkg" | tr '\n' ',')
-    if [ "$parsed" != "AlphaTests,BetaTests," ]; then
-      echo "check.sh: swift_test_targets parsed '$parsed', expected 'AlphaTests,BetaTests,'" >&2
-      status=1
-    fi
-    printf 'let package = Package(targets: [])\n' >"$fake_pkg"
-    if swift_test_targets "$fake_pkg" >/dev/null 2>&1; then
-      echo "check.sh: swift_test_targets accepted a manifest with zero test targets" >&2
-      status=1
-    fi
-    parsed=$(swift_test_targets "$ROOT/app/Package.swift" | tr '\n' ',')
-    if [ -z "$parsed" ] || ! printf '%s' "$parsed" | grep -Fq 'RavineAppTests,'; then
-      echo "check.sh: swift_test_targets failed on app/Package.swift (got '$parsed')" >&2
-      status=1
-    fi
-
-    local shard_out shard_counts shard_lines
-    shard_out=$(printf '%s\n' \
-      'RavineE2ETests.S/a()' \
-      'RavineE2ETests.S/b(x:)' \
-      'RavineE2ETests.S/c()' \
-      'RavineE2ETests.S/d()' \
-      'RavineE2ETests.S/e()' | swift_test_shard_filters RavineE2ETests 3) || {
-      echo "check.sh: swift_test_shard_filters failed on valid 5-test input" >&2
-      status=1
-    }
-    shard_counts=$(printf '%s\n' "$shard_out" | cut -f1 | tr '\n' ',')
-    if [ "$shard_counts" != "2,2,1," ]; then
-      echo "check.sh: swift_test_shard_filters counts '$shard_counts', expected '2,2,1,'" >&2
-      status=1
-    fi
-    if ! printf '%s\n' "$shard_out" | grep -Fq '^(RavineE2ETests\.S/a\(\)|RavineE2ETests\.S/d\(\))(/|$)'; then
-      echo "check.sh: swift_test_shard_filters produced unexpected anchored regex: $shard_out" >&2
-      status=1
-    fi
-    shard_lines=$(printf '%s\n' 'RavineE2ETests.S/a()' 'RavineE2ETests.S/b()' | swift_test_shard_filters RavineE2ETests 4 | wc -l | tr -d ' ')
-    if [ "$shard_lines" != "2" ]; then
-      echo "check.sh: swift_test_shard_filters did not cap shard count to test count (got $shard_lines)" >&2
-      status=1
-    fi
-    if printf '' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
-      echo "check.sh: swift_test_shard_filters accepted empty input" >&2
-      status=1
-    fi
-    if printf '%s\n' 'RavineE2ETests.S/a()' 'RavineE2ETests.S/a()' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
-      echo "check.sh: swift_test_shard_filters accepted duplicate test IDs" >&2
-      status=1
-    fi
-    if printf '%s\n' 'OtherTarget.S/a()' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
-      echo "check.sh: swift_test_shard_filters accepted foreign target test ID" >&2
-      status=1
-    fi
-    if printf '%s\n' 'RavineE2ETests.S' 'RavineE2ETests.S!' 'RavineE2ETests.S/a()' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
-      echo "check.sh: swift_test_shard_filters accepted /-prefix collision" >&2
-      status=1
-    fi
-    if printf '%s\n' 'RavineE2ETests.S/f()' 'RavineE2ETests.S/f()/File.swift:12:6' | swift_test_shard_filters RavineE2ETests 2 >/dev/null 2>&1; then
-      echo "check.sh: swift_test_shard_filters accepted overload /-prefix collision" >&2
-      status=1
-    fi
-    exit "$status"
-  )
-}
-
-# swift_tests APP [VERDICT_FILE]: runs declared `.testTarget` bundles in APP concurrently via
-# `swiftpm-testing-helper` and `swiftpm-xctest-helper` on 3+ CPU hosts (falling back to serial
-# `swift test --skip-build` on 1-2 CPU hosts or if either helper is unavailable), shards serialized
-# `RavineE2ETests` dynamically across concurrent OS processes with fail-closed per-shard and total
-# test-count verification, validates every log with `swift_tests_verdict`, and optionally records
-# `<total_count>\t<verdict>` to VERDICT_FILE. Honors `RAVINE_SWIFT_BIN_DIR` when precomputed.
-swift_tests() {
-  (
-    local app=$1 verdict_file=${2:-} bin_dir swift_bin tc_usr helper xctest_helper dev_dir plat cpus targets_raw
-    local targets=() bundle tgt exe logs=() names=() expected_counts=() i status=0 total=0 combined="" summary n exp
-    local e2e_shards e2e_ids e2e_spec shard_exps=() shard_pats=() s_exp s_pat shard_n s run_xc
-    local e2e_sharded=0 e2e_expected_total=0 e2e_ran_total=0
-    swift_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
-    swift_test_pids=()
-    cleanup_swift_tests() {
-      local p d kill_list=()
-      if [ "${#swift_test_pids[@]}" -gt 0 ]; then
-        for p in "${swift_test_pids[@]}"; do
-          kill_list+=("$p")
-          while IFS= read -r d; do
-            [ -n "$d" ] && kill_list+=("$d")
-          done < <(descendants_of "$p")
-        done
-        kill -TERM "${kill_list[@]}" 2>/dev/null || true
-        for p in "${swift_test_pids[@]}"; do
-          wait "$p" 2>/dev/null || true
-        done
-        swift_test_pids=()
-      fi
-      if [ -n "${swift_test_dir:-}" ]; then
-        rm -rf "$swift_test_dir" 2>/dev/null || true
-        swift_test_dir=
-      fi
-    }
-    trap 'cleanup_swift_tests' EXIT
-    trap 'cleanup_swift_tests; exit 130' INT
-    trap 'cleanup_swift_tests; exit 143' TERM
-
-    cpus=$(cpu_count)
-    swift_bin=$(xcrun --find swift 2>/dev/null || true)
-    tc_usr=""
-    [ -n "$swift_bin" ] && tc_usr=$(dirname "$(dirname "$swift_bin")")
-    helper="${tc_usr:+$tc_usr/libexec/swift/pm/swiftpm-testing-helper}"
-    xctest_helper="${tc_usr:+$tc_usr/libexec/swift/pm/swiftpm-xctest-helper}"
-    dev_dir=$(xcode-select -p 2>/dev/null || true)
-    plat="${dev_dir:+$dev_dir/Platforms/MacOSX.platform/Developer}"
-
-    if [ "$cpus" -ge 3 ] && [ -x "$helper" ] && [ -x "$xctest_helper" ] && [ -d "$plat/Library/Frameworks" ] && [ -d "$plat/usr/lib" ]; then
-      if [ -n "${RAVINE_SWIFT_BIN_DIR:-}" ]; then
-        if [ ! -d "$RAVINE_SWIFT_BIN_DIR" ]; then
-          echo "swift test: RAVINE_SWIFT_BIN_DIR is not a directory: $RAVINE_SWIFT_BIN_DIR" >&2
-          exit 1
-        fi
-        bin_dir=$RAVINE_SWIFT_BIN_DIR
-      else
-        bin_dir=$(cd "$app" && swift build --show-bin-path -Xswiftc -warnings-as-errors) || exit 1
-      fi
-
-      targets_raw=$(swift_test_targets "$app/Package.swift") || exit 1
-      while IFS= read -r tgt; do
-        [ -n "$tgt" ] && targets+=("$tgt")
-      done <<< "$targets_raw"
-      if [ "${#targets[@]}" -eq 0 ]; then
-        echo "swift test: no test targets declared in $app/Package.swift" >&2
-        exit 1
-      fi
-
-      for tgt in "${targets[@]}"; do
-        bundle="$bin_dir/$tgt.xctest"
-        exe="$bundle/Contents/MacOS/$tgt"
-        if [ ! -d "$bundle" ] || [ ! -x "$exe" ]; then
-          echo "swift test: missing declared test bundle executable $exe" >&2
-          exit 1
-        fi
-      done
-
-      export DYLD_FRAMEWORK_PATH="$plat/Library/Frameworks${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}"
-      export DYLD_LIBRARY_PATH="$plat/usr/lib:$tc_usr/lib/swift/macosx${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-      i=0
-      for tgt in "${targets[@]}"; do
-        bundle="$bin_dir/$tgt.xctest"
-        exe="$bundle/Contents/MacOS/$tgt"
-        if [ "$tgt" = "RavineE2ETests" ]; then
-          if [ "$cpus" -ge 6 ]; then
-            e2e_shards=4
-          else
-            e2e_shards=2
-          fi
-          if e2e_ids=$(cd "$app" && "$helper" --test-bundle-path "$exe" "$exe" --list-tests --testing-library swift-testing 2>/dev/null) \
-            && [ -n "$e2e_ids" ] \
-            && e2e_spec=$(printf '%s\n' "$e2e_ids" | swift_test_shard_filters "$tgt" "$e2e_shards" 2>/dev/null); then
-            shard_exps=()
-            shard_pats=()
-            while IFS=$'\t' read -r s_exp s_pat; do
-              if [ -n "$s_exp" ] && [ -n "$s_pat" ]; then
-                shard_exps+=("$s_exp")
-                shard_pats+=("$s_pat")
-              fi
-            done <<< "$e2e_spec"
-            shard_n=${#shard_exps[@]}
-            if [ "$shard_n" -ge 2 ]; then
-              e2e_sharded=1
-              e2e_expected_total=0
-              s=0
-              while [ "$s" -lt "$shard_n" ]; do
-                s_exp=${shard_exps[$s]}
-                s_pat=${shard_pats[$s]}
-                e2e_expected_total=$((e2e_expected_total + s_exp))
-                names+=("$tgt[$((s + 1))/$shard_n]")
-                logs+=("$swift_test_dir/$i.log")
-                expected_counts+=("$s_exp")
-                run_xc=0
-                [ "$s" -eq $((shard_n - 1)) ] && run_xc=1
-                (
-                  cd "$app" || exit 1
-                  if [ "$run_xc" -eq 1 ]; then
-                    xc_json="$swift_test_dir/$i.xc.json"
-                    SWIFT_TESTING_ENABLED=0 "$xctest_helper" "$bundle" "$xc_json" || exit $?
-                    xc_count=$(node -e '
-                      const fs = require("node:fs");
-                      const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-                      if (!d || typeof d !== "object" || !Array.isArray(d.tests)) {
-                        throw new Error("invalid xctest discovery JSON: missing tests array");
-                      }
-                      process.stdout.write(String(d.tests.length));
-                    ' "$xc_json") || exit $?
-                    if [ "$xc_count" -gt 0 ]; then
-                      SWIFT_TESTING_ENABLED=0 xcrun xctest "$bundle" || exit $?
-                    fi
-                  fi
-                  "$helper" --test-bundle-path "$exe" "$exe" --testing-library swift-testing --filter "$s_pat"
-                ) >"$swift_test_dir/$i.log" 2>&1 &
-                swift_test_pids+=("$!")
-                i=$((i + 1))
-                s=$((s + 1))
-              done
-              continue
-            fi
-          else
-            echo "swift test: note: $tgt sharding unavailable; running unsharded" >&2
-          fi
-        fi
-        names+=("$tgt")
-        logs+=("$swift_test_dir/$i.log")
-        expected_counts+=("")
-        (
-          cd "$app" || exit 1
-          xc_json="$swift_test_dir/$i.xc.json"
-          SWIFT_TESTING_ENABLED=0 "$xctest_helper" "$bundle" "$xc_json" || exit $?
-          xc_count=$(node -e '
-            const fs = require("node:fs");
-            const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            if (!d || typeof d !== "object" || !Array.isArray(d.tests)) {
-              throw new Error("invalid xctest discovery JSON: missing tests array");
-            }
-            process.stdout.write(String(d.tests.length));
-          ' "$xc_json") || exit $?
-          if [ "$xc_count" -gt 0 ]; then
-            SWIFT_TESTING_ENABLED=0 xcrun xctest "$bundle" || exit $?
-          fi
-          "$helper" --test-bundle-path "$exe" "$exe" --testing-library swift-testing
-        ) >"$swift_test_dir/$i.log" 2>&1 &
-        swift_test_pids+=("$!")
-        i=$((i + 1))
-      done
-
-      i=0
-      for pid in "${swift_test_pids[@]}"; do
-        tgt=${names[$i]}
-        exp=${expected_counts[$i]}
-        if ! wait "$pid"; then
-          echo "swift test failed ($tgt); what failed:" >&2
-          swift_tests_failures "${logs[$i]}" >&2
-          echo "the end of the run ($tgt):" >&2
-          tail -n 60 "${logs[$i]}" >&2
-          status=1
-        elif ! summary=$(swift_tests_verdict "${logs[$i]}"); then
-          echo "swift test verdict failed ($tgt):" >&2
-          tail -n 60 "${logs[$i]}" >&2
-          status=1
-        else
-          n=$(printf '%s\n' "$summary" | sed -E 's/^Test run with ([0-9]+) tests?.*/\1/')
-          if [ -n "$exp" ] && [ "$n" -ne "$exp" ]; then
-            echo "swift test shard count mismatch ($tgt): ran $n tests, expected $exp" >&2
-            tail -n 60 "${logs[$i]}" >&2
-            status=1
-          else
-            if [ -n "$exp" ]; then
-              e2e_ran_total=$((e2e_ran_total + n))
-            fi
-            total=$((total + n))
-            combined="${combined:+$combined; }$tgt: $summary"
-          fi
-        fi
-        i=$((i + 1))
-      done
-      swift_test_pids=()
-      if [ "$status" -eq 0 ] && [ "$e2e_sharded" -eq 1 ] && [ "$e2e_ran_total" -ne "$e2e_expected_total" ]; then
-        echo "swift test shard total mismatch (RavineE2ETests): ran $e2e_ran_total tests, discovered $e2e_expected_total" >&2
-        status=1
-      fi
-      [ "$status" -eq 0 ] || exit "$status"
-      printf 'swift test: %s\n' "$combined"
-      if [ -n "$verdict_file" ]; then
-        printf '%s\t%s\n' "$total" "swift test: $combined" >"$verdict_file"
-      fi
-    else
-      local log="$swift_test_dir/serial.log"
-      if [ -n "${CI:-}" ]; then
-        (cd "$app" && swift test --skip-build) 2>&1 | tee "$log"
-        status=${PIPESTATUS[0]}
-      else
-        (cd "$app" && swift test --skip-build) >"$log" 2>&1
-        status=$?
-      fi
-      if [ "$status" -ne 0 ]; then
-        echo "swift test failed; what failed:" >&2
-        swift_tests_failures "$log" >&2
-        echo "the end of the run:" >&2
-        tail -n 60 "$log" >&2
-        exit "$status"
-      fi
-      if ! summary=$(swift_tests_verdict "$log"); then
-        tail -n 60 "$log" >&2
-        exit 1
-      fi
-      printf 'swift test: %s\n' "$summary"
-      if [ -n "$verdict_file" ]; then
-        total=$(printf '%s\n' "$summary" | sed -E 's/^Test run with ([0-9]+) tests?.*/\1/')
-        printf '%s\t%s\n' "$total" "swift test: $summary" >"$verdict_file"
-      fi
-    fi
-  )
-}
 
 # swift_boundary_check SOURCES: fails when a Swift file anywhere under SOURCES/RavineClient or
 # SOURCES/RavineAppCore imports AppKit or SwiftUI, in any form Swift takes: with an attribute
@@ -1430,24 +1581,39 @@ wait_barrier_file() {
   local file=${1:-} pid=${2:-}
   [ -n "$file" ] || return 0
   while [ ! -f "$file" ]; do
-    if [ -n "$pid" ]; then
-      if ! kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
-      case "$(ps -o stat= -p "$pid" 2>/dev/null || true)" in
-        "" | *Z*) break ;;
-      esac
+    if [ -n "$pid" ] && pid_has_exited "$pid"; then
+      break
     fi
     sleep 0.1
   done
 }
 
+mac_app_bundle_step() {
+  local zig=$1 bin_dir=$2 app=$3
+  RAVINE_SWIFT_BIN_DIR="$bin_dir" RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug &&
+    codesign --verify "$app/.build/Ravine.app"
+}
+
+mac_app_tests_step() {
+  local app=$1 bin_dir=$2 verdict_file=$3 fast_done_file=${4:-} parent_pid=${5:-} engine_done_file=${6:-} engine_pid=${7:-}
+  wait_barrier_file "$fast_done_file" "$parent_pid"
+  if [ -n "$fast_done_file" ] && [ ! -f "$fast_done_file" ]; then
+    echo "mac_app: aborted before swift_tests (parent exited before fast wave completed)" >&2
+    return 1
+  fi
+  wait_barrier_file "$engine_done_file" "$engine_pid"
+  RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
+}
+
 # The Mac app: its Swift boundary everywhere (`swift_boundary_check`); then, on macOS only, the
 # verdict's own check, the engine's library and its E2E harness
 # into app/.zig-out, the package and its tests with every warning an error, every test, and the
-# signed bundle, built with the same unified target flags so nothing is compiled twice.
+# signed bundle, built with the same unified target flags and shared Zig cache.
 mac_app() {
-  local wait_file=${1:-} engine_pid=${2:-} engine_done_file=${3:-} fast_done_file=${4:-} parent_pid=${5:-} key_before=""
+  local wait_file=${1:-} engine_pid=${2:-} engine_done_file=${3:-} fast_done_file=${4:-} parent_pid=${5:-} app_done_file=${6:-} key_before=""
+  if [ -n "$app_done_file" ]; then
+    RAVINE_DONE_FILE=$app_done_file
+  fi
   if cache_get app; then
     return 0
   fi
@@ -1458,20 +1624,18 @@ mac_app() {
     echo "mac-app: skipped on $(uname -s) (macOS only)"
     return 0
   fi
-  local zig=${ZIG:-zig} app=$ROOT/app target_flag bin_dir app_par_dir verdict_file bundle_log bundle_pid tests_log tests_pid
-  local tests_status bundle_status verdict_line count verdict parent_has_ramdisk=0
+  local zig=${ZIG:-zig} app=$ROOT/app bin_dir app_par_dir verdict_file bundle_log bundle_pid tests_log tests_pid
+  local verdict_line count verdict
   if ! command -v swift >/dev/null 2>&1; then
     echo "swift is not installed; install Xcode or its command line tools" >&2
     return 1
   fi
   zig_present "$zig" || return 1
   setup_ramdisk
-  [ -n "${RAVINE_RAMDISK_MNT:-}" ] && parent_has_ramdisk=1
   swift_tests_selfcheck || return 1
   wait_barrier_file "$wait_file" "$engine_pid"
-  target_flag=$(zig_target_flags)
   RAVINE_SKIP_HELPER_CODESIGN=1 ZIG=$zig "$app/Scripts/build-engine-lib.sh" safe || return 1
-  (cd "$ENGINE" && "$zig" build e2e-engine ${target_flag:+"$target_flag"} --prefix "$app/.zig-out") || return 1
+  zig_build "$zig" e2e-engine --prefix "$app/.zig-out" || return 1
   (cd "$app" && swift build --build-tests -Xswiftc -warnings-as-errors) || return 1
   bin_dir=$(cd "$app" && swift build --show-bin-path -Xswiftc -warnings-as-errors) || return 1
   if [ ! -x "$bin_dir/RavineApp" ] || [ "$app/.zig-out/lib/libravine_client.a" -nt "$bin_dir/RavineApp" ]; then
@@ -1484,72 +1648,26 @@ mac_app() {
   verdict_file="$app_par_dir/verdict"
   bundle_log="$app_par_dir/bundle.log"
   tests_log="$app_par_dir/tests.log"
-  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set -m
-  (
-    trap - EXIT INT TERM
-    RAVINE_BG_PIDS=()
-    RAVINE_TEMP_DIRS=()
-    RAVINE_READY_FILE=
-    RAVINE_DONE_FILE=
-    RAVINE_RAMDISK_DEV=
-    RAVINE_RAMDISK_CONTAINER=
-    RAVINE_RAMDISK_MNT=
-    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
-    RAVINE_SWIFT_BIN_DIR="$bin_dir" RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug &&
-      codesign --verify "$app/.build/Ravine.app"
-  ) </dev/null >"$bundle_log" 2>&1 &
-  bundle_pid=$!
-  (
-    trap - EXIT INT TERM
-    RAVINE_BG_PIDS=()
-    RAVINE_TEMP_DIRS=()
-    RAVINE_READY_FILE=
-    RAVINE_DONE_FILE=
-    RAVINE_RAMDISK_DEV=
-    RAVINE_RAMDISK_CONTAINER=
-    RAVINE_RAMDISK_MNT=
-    [ "$parent_has_ramdisk" -eq 1 ] && export RAVINE_NO_RAMDISK=1
-    # In `check.sh parallel`, wait for the fast wave and `zig_engine` to finish before running
-    # Swift tests so timing-sensitive tests and @MainActor suites do not contend with Vitest or
-    # 16-core LLVM/sim storms (`swift build` and `bundle-app.sh` still overlap fully).
-    # When `engine` or fast checks hit cache, their barrier files already exist so `swift_tests`
-    # runs in parallel with `bundle-app.sh` with zero delay and no PID-reuse hazard.
-    wait_barrier_file "$fast_done_file" "$parent_pid"
-    if [ -n "$fast_done_file" ] && [ ! -f "$fast_done_file" ]; then
-      echo "mac_app: aborted before swift_tests (parent exited before fast wave completed)" >&2
-      exit 1
-    fi
-    wait_barrier_file "$engine_done_file" "$engine_pid"
-    RAVINE_SWIFT_BIN_DIR="$bin_dir" swift_tests "$app" "$verdict_file"
-  ) </dev/null >"$tests_log" 2>&1 &
-  tests_pid=$!
-  RAVINE_BG_PIDS=("$bundle_pid" "$tests_pid")
-  [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ] && set +m
 
-  wait "$tests_pid"
-  tests_status=$?
-  wait "$bundle_pid"
-  bundle_status=$?
-  RAVINE_BG_PIDS=()
-  if [ "$tests_status" -ne 0 ]; then
-    cat "$tests_log" >&2
-  else
-    cat "$tests_log"
-  fi
-  if [ "$bundle_status" -ne 0 ]; then
-    cat "$bundle_log" >&2
-  else
-    cat "$bundle_log"
-  fi
-  if [ "$tests_status" -ne 0 ] || [ "$bundle_status" -ne 0 ]; then
+  run_step_bg app-bundle "$bundle_log" mac_app_bundle_step "$zig" "$bin_dir" "$app"
+  bundle_pid=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$bundle_pid")
+  run_step_bg app-tests "$tests_log" mac_app_tests_step "$app" "$bin_dir" "$verdict_file" "$fast_done_file" "$parent_pid" "$engine_done_file" "$engine_pid"
+  tests_pid=$RAVINE_LAST_BG_PID; RAVINE_BG_PIDS+=("$tests_pid")
+
+  if ! wait_job_group 0 app-bundle "$bundle_pid" "$bundle_log" app-tests "$tests_pid" "$tests_log"; then
+    RAVINE_BG_PIDS=()
     rm -rf "$app_par_dir"
     return 1
   fi
+  RAVINE_BG_PIDS=()
   verdict_line=$(cat "$verdict_file")
   rm -rf "$app_par_dir"
   count=${verdict_line%%$'\t'*}
   verdict=${verdict_line#*$'\t'}
   cache_put app "$verdict" "$count" "$key_before"
+  if [ "${RAVINE_IN_BG_WORKER:-0}" != "1" ]; then
+    prune_zig_cache
+  fi
 }
 
 app() { step app mac_app; }
@@ -1586,7 +1704,7 @@ acceptance_check() {
     echo "acceptance: skipped on $(uname -s) (macOS real-VM acceptance only)"
     return 0
   fi
-  local zig=${ZIG:-zig} manifest vm_out cached_disk="$HOME/.cache/ravine/acceptance-base/disk.raw" target_flag
+  local zig=${ZIG:-zig} manifest vm_out cached_disk="$HOME/.cache/ravine/acceptance-base/disk.raw"
   zig_present "$zig" || return 1
   vm_out=$(acceptance_vm_out) || return 1
   local base_disk=${RAVINE_BASE_DISK:-}
@@ -1599,22 +1717,20 @@ acceptance_check() {
   [ -n "$base_disk" ] || [ ! -f "$cached_disk" ] || base_disk="$cached_disk"
 
   # Build the live engine, CLI, and hypervisor-entitled helper binaries used by the acceptance runner.
-  target_flag=$(zig_target_flags)
-  (cd "$ENGINE" && "$zig" build ${target_flag:+"$target_flag"}) || return 1
+  zig_build "$zig" || return 1
   codesign --force --sign - --entitlements "$ENGINE/entitlements/ravine-helper.plist" "$ENGINE/zig-out/bin/ravine-helper" || return 1
 
   manifest=$(mktemp "${TMPDIR:-/tmp}/ravine-executed-checks.XXXXXX") || return 1
   RAVINE_TEMP_DIRS+=("$manifest")
   rm -f "$manifest"
   (
-    cd "$ENGINE" &&
-      RAVINE_CHECKS_MANIFEST="$manifest" \
-      RAVINE_ACCEPTANCE_BIN_DIR="$ENGINE/zig-out/bin" \
-      RAVINE_BASE_DISK="$base_disk" \
-      RAVINE_KERNEL="$kernel" \
-      RAVINE_LIBKRUN="$libkrun" \
-      RAVINE_GVPROXY="$gvproxy" \
-      "$zig" build acceptance ${target_flag:+"$target_flag"}
+    RAVINE_CHECKS_MANIFEST="$manifest" \
+    RAVINE_ACCEPTANCE_BIN_DIR="$ENGINE/zig-out/bin" \
+    RAVINE_BASE_DISK="$base_disk" \
+    RAVINE_KERNEL="$kernel" \
+    RAVINE_LIBKRUN="$libkrun" \
+    RAVINE_GVPROXY="$gvproxy" \
+    zig_build "$zig" acceptance
   ) || return 1
   if [ -f "$manifest" ]; then
     node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT" --manifest "$manifest" --manifest-scope engine/test/acceptance/acceptance_runner.zig
@@ -1726,17 +1842,7 @@ website_deps_barrier() {
 after_barrier() {
   local ready_file=$1 ok_file=$2 dep_pid=$3
   shift 3
-  while [ ! -f "$ready_file" ]; do
-    if [ -n "$dep_pid" ]; then
-      if ! kill -0 "$dep_pid" 2>/dev/null; then
-        break
-      fi
-      case "$(ps -o stat= -p "$dep_pid" 2>/dev/null || true)" in
-        "" | *Z*) break ;;
-      esac
-    fi
-    sleep 0.1
-  done
+  wait_barrier_file "$ready_file" "$dep_pid"
   if [ ! -f "$ok_file" ]; then
     echo "skipped: website-deps failed" >&2
     return 1
@@ -1744,53 +1850,128 @@ after_barrier() {
   "$@"
 }
 
-# run_parallel_waves MODE: runs fast checks concurrently on ONE shared RAM disk.
+# run_parallel_waves MODE: runs fast checks concurrently using one memoized `batch-get` lookup and
+# a lazy shared RAM disk (mounted only when at least one disk-using step misses cache).
 # MODE=fast runs only the fast cross-OS gate (used by CI's `fast` job); MODE=all also launches
-# `engine` immediately at t=0 alongside the fast wave and starts `app` once `engine`'s `zig build`
-# warms the shared unified Zig object cache. When website npm dependencies are missing or stale,
-# `website-deps` runs in the background and gates only website-typecheck/tests/build.
+# `engine` and `app` immediately at t=0 alongside the fast wave:
+#   engine.preflight -> ready_file -> app.build -> (fast_done_file) -> app.swift_tests (~6s,
+#   uncontended CPUs, fast fail-fast!) -> app_done_file -> engine.tests+sims (uncontended CPUs).
+# Uses a Bash 3.2-safe fail-fast poll loop (`RAVINE_FAIL_FAST`, default 1) across all jobs.
 run_parallel_waves() {
-  local mode=$1 dir ready_file engine_done_file fast_done_file engine_pid deps_ready deps_ok deps_pid parent_pid=$$
-  local names pids logs heavy_indices fast_indices i h_pos rem_pos pid vw
+  local mode=$1 coord_dir batch_dir engine_plan_file dir ready_file fast_done_file app_done_file engine_pid deps_ready deps_ok deps_pid
+  local parent_pid=$$ fail_fast=${RAVINE_FAIL_FAST:-1}
+  local batch_ok=0 engine_plan_ok=0 need_ramdisk=0 engine_or_app_ran=0 bp_pid ep_pid
+  local names=() pids=() logs=() groups=() done_flags=()
+  local fast_remaining=0 heavy_remaining=0 fast_signaled=0
+  local count i pid rc rc_file ticks=0 check_proc progressed vw
   prefer_direct_git
-  setup_ramdisk
+
+  coord_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-par-coord-${mode}.XXXXXX") || { failed+=("$mode"); return 1; }
+  RAVINE_TEMP_DIRS+=("$coord_dir")
+  batch_dir="$coord_dir/batch"
+  engine_plan_file="$coord_dir/engine-plan.json"
+
+  if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
+    if [ "$mode" = "fast" ]; then
+      if batch_cache_prepare "$batch_dir" \
+        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests design links; then
+        batch_ok=1
+      fi
+    else
+      batch_cache_prepare "$batch_dir" \
+        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests design links app &
+      bp_pid=$!
+      node "$ROOT/tools/ci/cache.mjs" engine-plan all --root "$ROOT" --json >"$engine_plan_file" 2>/dev/null &
+      ep_pid=$!
+      RAVINE_BG_PIDS=("$bp_pid" "$ep_pid")
+      if wait "$bp_pid"; then batch_ok=1; fi
+      if wait "$ep_pid"; then engine_plan_ok=1; else rm -f "$engine_plan_file"; fi
+      RAVINE_BG_PIDS=()
+    fi
+  fi
+
+  if [ "$batch_ok" -eq 1 ]; then
+    export RAVINE_BATCH_CACHE_DIR="$batch_dir"
+  fi
+
+  if [ "${RAVINE_NO_CACHE:-0}" = "1" ] || [ "$batch_ok" -eq 0 ]; then
+    need_ramdisk=1
+    [ "$mode" != "fast" ] && engine_or_app_ran=1
+  else
+    if [ -f "$batch_dir/website-tests.miss" ] \
+      || [ -f "$batch_dir/plan-tests.miss" ] \
+      || [ -f "$batch_dir/workshop-tests.miss" ] \
+      || [ -f "$batch_dir/ci-checks-tests.miss" ]; then
+      need_ramdisk=1
+    fi
+    if [ "$mode" != "fast" ]; then
+      if [ "$(uname -s)" = "Darwin" ] && [ -f "$batch_dir/app.miss" ]; then
+        need_ramdisk=1
+        engine_or_app_ran=1
+      fi
+      if [ "$engine_plan_ok" -eq 0 ]; then
+        need_ramdisk=1
+        engine_or_app_ran=1
+      else
+        if engine_plan_needs_ramdisk "$engine_plan_file"; then
+          need_ramdisk=1
+        fi
+        if engine_plan_has_misses "$engine_plan_file"; then
+          engine_or_app_ran=1
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$need_ramdisk" -eq 1 ]; then
+    setup_ramdisk
+  fi
+
   vw=$(vitest_worker_flags)
-  dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-par-${mode}.XXXXXX") || { failed+=("$mode"); return 1; }
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-par-${mode}.XXXXXX") || {
+    [ "$batch_ok" -eq 1 ] && unset RAVINE_BATCH_CACHE_DIR
+    rm -rf "$coord_dir"
+    failed+=("$mode")
+    return 1
+  }
   RAVINE_TEMP_DIRS+=("$dir")
-  names=()
-  pids=()
-  logs=()
-  heavy_indices=()
-  fast_indices=()
 
   launch() {
     local group=$1 name=$2 idx=${#names[@]}
     shift 2
     names+=("$name")
     logs+=("$dir/$idx.log")
+    groups+=("$group")
+    done_flags+=(0)
     run_step_bg "$name" "$dir/$idx.log" "$@"
     pid=$RAVINE_LAST_BG_PID
     pids+=("$pid")
     RAVINE_BG_PIDS+=("$pid")
     if [ "$group" = "heavy" ]; then
-      heavy_indices+=("$idx")
+      heavy_remaining=$((heavy_remaining + 1))
     else
-      fast_indices+=("$idx")
+      fast_remaining=$((fast_remaining + 1))
     fi
   }
 
   if [ "$mode" != "fast" ]; then
-    ready_file="$dir/zig-build-ready"
-    engine_done_file="$dir/zig-engine-done"
-    fast_done_file="$dir/fast-wave-done"
-    launch heavy engine zig_engine "$ready_file" "$engine_done_file" "$fast_done_file" "$parent_pid"
+    ready_file="$coord_dir/zig-build-ready"
+    fast_done_file="$coord_dir/fast-wave-done"
+    app_done_file="$coord_dir/app-done"
+    if [ "$engine_plan_ok" -eq 1 ]; then
+      export RAVINE_ENGINE_PLAN_FILE="$engine_plan_file"
+    fi
+    launch heavy engine zig_engine "$ready_file" "" "$fast_done_file" "$parent_pid" "$app_done_file" "$parent_pid"
     engine_pid=$RAVINE_LAST_BG_PID
-    launch heavy app mac_app "$ready_file" "$engine_pid" "$engine_done_file" "$fast_done_file" "$parent_pid"
+    if [ "$engine_plan_ok" -eq 1 ]; then
+      unset RAVINE_ENGINE_PLAN_FILE
+    fi
+    launch heavy app mac_app "$ready_file" "$engine_pid" "" "$fast_done_file" "$parent_pid" "$app_done_file"
   fi
 
-  if [ ! -f "$WEBSITE/node_modules/.package-lock.json" ] || [ "$WEBSITE/package-lock.json" -nt "$WEBSITE/node_modules/.package-lock.json" ]; then
-    deps_ready="$dir/website-deps-ready"
-    deps_ok="$dir/website-deps-ok"
+  if website_needs_deps && { [ ! -s "$WEBSITE/node_modules/.package-lock.json" ] || [ "$WEBSITE/package-lock.json" -nt "$WEBSITE/node_modules/.package-lock.json" ]; }; then
+    deps_ready="$coord_dir/website-deps-ready"
+    deps_ok="$coord_dir/website-deps-ok"
     launch fast website-deps website_deps_barrier "$deps_ready" "$deps_ok"
     deps_pid=$RAVINE_LAST_BG_PID
     launch fast website-typecheck after_barrier "$deps_ready" "$deps_ok" "$deps_pid" typecheck_check
@@ -1815,59 +1996,78 @@ run_parallel_waves() {
     launch fast app-cross-os app_cross_os
   fi
 
-  # Wait on the fast wave first and signal `fast_done_file` so `engine`'s multi-core test+sim
-  # storm and `app`'s Swift tests run with uncontended CPUs after the ~1-10s fast wave ends.
-  if [ "${#fast_indices[@]}" -gt 0 ]; then
-    for i in "${fast_indices[@]}"; do
-      if wait "${pids[$i]}"; then
-        cat "${logs[$i]}"
-      else
-        cat "${logs[$i]}" >&2
-        failed+=("${names[$i]}")
-      fi
-    done
-  fi
-  # Drop already-reaped fast-wave PIDs from RAVINE_BG_PIDS before the heavy wave runs,
-  # preventing signal cleanup from killing a reused PID later.
-  RAVINE_BG_PIDS=()
-  if [ "${#heavy_indices[@]}" -gt 0 ]; then
-    for i in "${heavy_indices[@]}"; do
-      RAVINE_BG_PIDS+=("${pids[$i]}")
-    done
-  fi
-  if [ -n "${fast_done_file:-}" ] && ! touch "$fast_done_file"; then
-    echo "check.sh: failed to create $fast_done_file" >&2
-    stop_bg_jobs
-    RAVINE_BG_PIDS=()
-    failed+=("$mode")
-    rm -rf "$dir"
-    return 1
-  fi
-
-  if [ "${#heavy_indices[@]}" -gt 0 ]; then
-    for h_pos in "${!heavy_indices[@]}"; do
-      i=${heavy_indices[$h_pos]}
-      if wait "${pids[$i]}"; then
-        cat "${logs[$i]}"
-      else
-        cat "${logs[$i]}" >&2
-        failed+=("${names[$i]}")
-      fi
-      # Keep only still-unreaped heavy PIDs in RAVINE_BG_PIDS.
-      RAVINE_BG_PIDS=()
-      for rem_pos in "${!heavy_indices[@]}"; do
-        if [ "$rem_pos" -gt "$h_pos" ]; then
-          RAVINE_BG_PIDS+=("${pids[${heavy_indices[$rem_pos]}]}")
+  count=${#pids[@]}
+  while [ $((fast_remaining + heavy_remaining)) -gt 0 ]; do
+    progressed=0
+    check_proc=0
+    if [ $((ticks % 10)) -eq 9 ]; then
+      check_proc=1
+    fi
+    i=0
+    while [ "$i" -lt "$count" ]; do
+      if [ "${done_flags[$i]}" -eq 0 ]; then
+        pid=${pids[$i]}
+        rc_file="${logs[$i]}.rc"
+        if [ -f "$rc_file" ] || { [ "$check_proc" -eq 1 ] && pid_has_exited "$pid"; }; then
+          rc=0
+          wait "$pid" || rc=$?
+          done_flags[$i]=1
+          progressed=1
+          remove_bg_pid "$pid"
+          if [ "${groups[$i]}" = "heavy" ]; then
+            heavy_remaining=$((heavy_remaining - 1))
+          else
+            fast_remaining=$((fast_remaining - 1))
+          fi
+          if [ "$rc" -eq 0 ]; then
+            cat "${logs[$i]}"
+          else
+            cat "${logs[$i]}" >&2
+            failed+=("${names[$i]}")
+            if [ "$fail_fast" != "0" ]; then
+              stop_bg_jobs
+              RAVINE_BG_PIDS=()
+              [ "$batch_ok" -eq 1 ] && unset RAVINE_BATCH_CACHE_DIR
+              rm -rf "$dir" "$coord_dir"
+              return 1
+            fi
+          fi
+          if [ "${names[$i]}" = "engine" ] && [ -n "${ready_file:-}" ]; then
+            touch "$ready_file" 2>/dev/null || true
+          fi
+          if [ "${names[$i]}" = "app" ] && [ -n "${app_done_file:-}" ]; then
+            touch "$app_done_file" 2>/dev/null || true
+          fi
         fi
-      done
-      if [ "${names[$i]}" = "engine" ]; then
-        [ -n "${ready_file:-}" ] && touch "$ready_file" 2>/dev/null || true
-        [ -n "${engine_done_file:-}" ] && touch "$engine_done_file" 2>/dev/null || true
       fi
+      i=$((i + 1))
     done
-  fi
+
+    if [ "$fast_remaining" -eq 0 ] && [ "$fast_signaled" -eq 0 ]; then
+      fast_signaled=1
+      if [ -n "${fast_done_file:-}" ] && ! touch "$fast_done_file"; then
+        echo "check.sh: failed to create $fast_done_file" >&2
+        stop_bg_jobs
+        RAVINE_BG_PIDS=()
+        failed+=("$mode")
+        [ "$batch_ok" -eq 1 ] && unset RAVINE_BATCH_CACHE_DIR
+        rm -rf "$dir" "$coord_dir"
+        return 1
+      fi
+    fi
+
+    if [ $((fast_remaining + heavy_remaining)) -gt 0 ] && [ "$progressed" -eq 0 ]; then
+      sleep 0.1
+      ticks=$((ticks + 1))
+    fi
+  done
+
   RAVINE_BG_PIDS=()
-  rm -rf "$dir"
+  [ "$batch_ok" -eq 1 ] && unset RAVINE_BATCH_CACHE_DIR
+  rm -rf "$dir" "$coord_dir"
+  if [ "$mode" != "fast" ] && [ "$engine_or_app_ran" -eq 1 ] && [ "${#failed[@]}" -eq 0 ]; then
+    prune_zig_cache
+  fi
 }
 
 fast_gate() { run_parallel_waves fast; }
