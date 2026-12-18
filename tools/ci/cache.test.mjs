@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -28,6 +29,7 @@ import {
   detectToolchain,
   getCachedVerdict,
   parseEngineBuildZig,
+  parseGranularScope,
   putCachedVerdict,
   resolveExec,
   resolveTmpDir,
@@ -1036,7 +1038,7 @@ test('planted fault: 1-byte mutation in engine/test/command_test.zig invalidates
     for (const simName of Object.keys(ENGINE_SIMULATORS)) {
       assert.ok(hit.has(`engine-sim:${simName}`), `engine-sim:${simName} must stay HIT`);
     }
-    // Unrelated prod tests & debug C-API MUST remain HIT.
+    // Unrelated prod tests MUST remain HIT.
     for (const unrelated of [
       'engine-test-prod:engine',
       'engine-test-prod:io',
@@ -1048,7 +1050,6 @@ test('planted fault: 1-byte mutation in engine/test/command_test.zig invalidates
       'engine-test-prod:loop_sim',
       'engine-test-prod:test_c_api',
       'engine-test-prod:fast_suite_tests',
-      'engine-capi-debug',
     ]) {
       assert.ok(hit.has(unrelated), `${unrelated} must stay HIT`);
     }
@@ -1138,23 +1139,23 @@ test('planted fault: 1-byte mutation in @embedFile, boundary C files, ravine_cli
     assert.ok(hit.has('engine-sim:sim'));
     writeFileSync(join(repo, 'engine/src/helper/boundary/c/tlsglue.h'), '#define TLSGLUE_V 1\n');
 
-    // 5. C header (engine/include/ravine_client.h) -> invalidates engine-capi-debug, test_c_api, preflight.
+    // 5. C header (engine/include/ravine_client.h) -> invalidates test_c_api (prod & tiny) and preflight.
     writeFileSync(join(repo, 'engine/include/ravine_client.h'), 'typedef long ravine_handle;\n');
     plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
     missed = new Set(plan.misses.map((m) => m.scope));
     hit = new Set(plan.hits.map((h) => h.scope));
-    assert.ok(missed.has('engine-capi-debug'));
     assert.ok(missed.has('engine-test-prod:test_c_api'));
+    assert.ok(missed.has('engine-test-tiny:test_c_api'));
     assert.ok(missed.has('engine-preflight'));
     assert.ok(hit.has('engine-sim:sim'));
     writeFileSync(join(repo, 'engine/include/ravine_client.h'), 'typedef int ravine_handle;\n');
 
-    // 6. ravine_bin dependency (engine/src/command/command.zig) -> invalidates engine-capi-debug & test_command.
+    // 6. ravine_bin dependency (engine/src/command/command.zig) -> invalidates test_c_api & test_command.
     writeFileSync(join(repo, 'engine/src/command/command.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const info = @import("build_info");\npub const v: u8 = 2;\n');
     plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
     missed = new Set(plan.misses.map((m) => m.scope));
     hit = new Set(plan.hits.map((h) => h.scope));
-    assert.ok(missed.has('engine-capi-debug'));
+    assert.ok(missed.has('engine-test-prod:test_c_api'));
     assert.ok(missed.has('engine-test-prod:test_command'));
     assert.ok(hit.has('engine-sim:sim'));
     writeFileSync(join(repo, 'engine/src/command/command.zig'), 'pub const engine = @import("engine");\npub const io = @import("io");\npub const info = @import("build_info");\n');
@@ -1256,19 +1257,35 @@ test('batch-get, engine-plan, and batch-put match single-scope keys identically,
       assert.equal(batchGet.scopes[item.scope].key, single.key, `batch-get key mismatch for ${item.scope}`);
     }
 
-    // Distinct keys for prod vs tiny and safe vs debug.
+    // Distinct keys for prod vs tiny; removed redundant engine-capi-debug scope is rejected.
     const byScope = new Map(planAll.misses.map((m) => [m.scope, m.key]));
     assert.notEqual(byScope.get('engine-test-prod:engine'), byScope.get('engine-test-tiny:engine'));
     assert.notEqual(byScope.get('engine-sim:sim'), byScope.get('engine-sim:sim-tiny'));
-    assert.notEqual(byScope.get('engine-test-prod:test_c_api'), byScope.get('engine-capi-debug'));
+    assert.equal(parseGranularScope('engine-capi-debug'), null);
+    assert.equal('engine-capi-debug' in SCOPES, false);
+    assert.throws(
+      () => computeScopeKey({ root: repo, scope: 'engine-capi-debug', env, toolchain: ENGINE_TC }),
+      /unknown cache scope/,
+    );
 
-    // Group subsets match expected scopes.
+    // Group subsets partition `all` cleanly (prod + tiny === tests; tests + sims === all).
     const planProd = computeEnginePlan({ root: repo, group: 'prod', cacheDir, env, toolchain: ENGINE_TC });
     const planTiny = computeEnginePlan({ root: repo, group: 'tiny', cacheDir, env, toolchain: ENGINE_TC });
+    const planTests = computeEnginePlan({ root: repo, group: 'tests', cacheDir, env, toolchain: ENGINE_TC });
     const planSims = computeEnginePlan({ root: repo, group: 'sims', cacheDir, env, toolchain: ENGINE_TC });
     assert.equal(planSims.total, 6);
     assert.ok(planProd.misses[0].scope === 'engine-preflight');
-    assert.equal(planProd.total + planTiny.total + 1 + planSims.total, planAll.total);
+    assert.equal(planTests.total, planProd.total + planTiny.total);
+    assert.equal(planTests.total + planSims.total, planAll.total);
+    assert.deepEqual(
+      planTests.misses.map((m) => [m.scope, m.kind, m.key]),
+      [...planProd.misses, ...planTiny.misses].map((m) => [m.scope, m.kind, m.key]),
+    );
+    assert.equal(
+      planTests.misses.some((m) => m.kind === 'sim'),
+      false,
+      'engine-plan tests must not include simulators',
+    );
 
     // Simulate mid-run edit to matcher.zig before batch-put: matcher-sim MUST be rejected (TOCTOU) while sim & storage-sim?
     // (storage-sim imports matcher too, so edit engine/sim/matcher_sim.zig to isolate matcher-sim only!)
@@ -1341,6 +1358,17 @@ test('batch-get, engine-plan, and batch-put match single-scope keys identically,
     const parsedCliPlan = JSON.parse(cliPlan.stdout);
     assert.equal(parsedCliPlan.group, 'sims');
     assert.equal(parsedCliPlan.total, 6);
+
+    const cliTestsPlan = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'engine-plan', 'tests', '--root', repo, '--cache-dir', cacheDir, '--json'],
+      { encoding: 'utf8', env },
+    );
+    assert.equal(cliTestsPlan.status, 0, cliTestsPlan.stderr);
+    const parsedCliTestsPlan = JSON.parse(cliTestsPlan.stdout);
+    assert.equal(parsedCliTestsPlan.group, 'tests');
+    assert.equal(parsedCliTestsPlan.total, planTests.total);
+    assert.equal(parsedCliTestsPlan.misses[0]?.scope, 'engine-preflight');
 
     const cliBatchGet = spawnSync(
       process.execPath,
@@ -1491,6 +1519,22 @@ test('real repository engine/build.zig parses cleanly and computes narrow granul
   assert.equal(plan.hits.length, 0);
   assert.equal(plan.misses.length, plan.total);
 
+  const testsPlan = computeEnginePlan({
+    root: REPO_ROOT,
+    group: 'tests',
+    cacheDir: join(resolveTmpDir(process.env), 'ravine-nonexistent-cache-test-dir'),
+    env: cleanEnv(),
+    toolchain: ENGINE_TC,
+  });
+  assert.equal(testsPlan.uncacheable, false);
+  assert.equal(testsPlan.total, plan.total - 6);
+  assert.equal(testsPlan.misses.filter((m) => m.kind === 'preflight').length, 1);
+  assert.equal(testsPlan.misses.filter((m) => m.kind === 'sim').length, 0);
+  assert.deepEqual(
+    testsPlan.misses.map((m) => [m.scope, m.key]),
+    plan.misses.filter((m) => m.kind !== 'sim').map((m) => [m.scope, m.key]),
+  );
+
   const byScope = new Map(plan.misses.map((m) => [m.scope, m]));
   const preflight = byScope.get('engine-preflight');
   const matcherSim = byScope.get('engine-sim:matcher-sim');
@@ -1502,10 +1546,22 @@ test('real repository engine/build.zig parses cleanly and computes narrow granul
   assert.ok((engineTest.fileCount ?? 0) < 40, `expected small engine test closure, got ${engineTest.fileCount}`);
   assert.ok((preflight.fileCount ?? 0) > 200, `expected full preflight closure, got ${preflight.fileCount}`);
 
-  // Verify single-scope key matches engine-plan key identically on real repo.
-  for (const s of ['engine-sim:sim', 'engine-sim:matcher-sim', 'engine-test-prod:test_command', 'engine-capi-debug']) {
+  // Verify single-scope key matches engine-plan key identically on real repo, and optimize matches `.test_safe`.
+  for (const [s, expectedOpt] of [
+    ['engine-preflight', 'safe'],
+    ['engine-sim:sim', 'safe'],
+    ['engine-sim:matcher-sim', 'safe'],
+    ['engine-test-prod:engine', 'safe'],
+    ['engine-test-tiny:engine', 'safe'],
+    ['engine-test-prod:boundary', 'safe'],
+    ['engine-test-prod:test_c_api', 'debug'],
+    ['engine-test-tiny:test_c_api', 'debug'],
+    ['engine-test-prod:test_command', 'debug'],
+    ['engine-test-tiny:test_command', 'debug'],
+  ]) {
     const single = computeScopeKey({ root: REPO_ROOT, scope: s, env: cleanEnv(), toolchain: ENGINE_TC });
     assert.equal(single.key, byScope.get(s)?.key, `single-scope key must match engine-plan for ${s}`);
+    assert.equal(single.optimize, expectedOpt, `unexpected optimize mode for ${s}`);
   }
 
   // Verify scanZigDirectives unit edge cases.
@@ -1589,10 +1645,33 @@ pub fn build(b: *std.Build) void {
     assert.equal(parsed.anonymousImports.get('anon_zig_mod'), 'engine/src/anon_root.zig');
 
     // Transitive `@import` inside an anonymous `.zig` import (`anon_root.zig` -> `anon_dep.zig`) MUST be walked,
-    // and out-of-order `copyFileVars` (`boundary_relay_text` -> `relay.zig`) MUST invalidate `recorder`.
+    // out-of-order `copyFileVars` (`boundary_relay_text` -> `relay.zig`) MUST invalidate `recorder`,
+    // and `engine-test-prod:*` / `engine-test-tiny:*` MUST derive `optimize` accurately from `.test_safe`.
     const env = cleanEnv();
+    assert.equal(computeScopeKey({ root: repo, scope: 'engine-test-prod:engine', env, toolchain: ENGINE_TC }).optimize, 'safe');
+    assert.equal(computeScopeKey({ root: repo, scope: 'engine-test-tiny:engine', env, toolchain: ENGINE_TC }).optimize, 'safe');
+    assert.equal(computeScopeKey({ root: repo, scope: 'engine-test-prod:io', env, toolchain: ENGINE_TC }).optimize, 'debug');
     const recKey0 = computeScopeKey({ root: repo, scope: 'engine-test-prod:recorder', env, toolchain: ENGINE_TC });
+    const recTiny0 = computeScopeKey({ root: repo, scope: 'engine-test-tiny:recorder', env, toolchain: ENGINE_TC });
     assert.equal(recKey0.uncacheableReasons.length, 0);
+    assert.equal(recKey0.optimize, 'debug');
+    assert.equal(recTiny0.optimize, 'debug');
+
+    // Toggling `.test_safe` on `recorder` flips resolved optimize from `'debug'` to `'safe'` and invalidates both profiles.
+    writeFileSync(
+      join(repo, 'engine/build.zig'),
+      buildWithTestSafe.replace(
+        '.{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .step = "test-recorder" }',
+        '.{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .test_safe = true, .step = "test-recorder" }',
+      ),
+    );
+    const recKeySafe = computeScopeKey({ root: repo, scope: 'engine-test-prod:recorder', env, toolchain: ENGINE_TC });
+    const recTinySafe = computeScopeKey({ root: repo, scope: 'engine-test-tiny:recorder', env, toolchain: ENGINE_TC });
+    assert.equal(recKeySafe.optimize, 'safe');
+    assert.equal(recTinySafe.optimize, 'safe');
+    assert.notEqual(recKeySafe.key, recKey0.key);
+    assert.notEqual(recTinySafe.key, recTiny0.key);
+    writeFileSync(join(repo, 'engine/build.zig'), buildWithTestSafe);
 
     writeFileSync(join(repo, 'engine/src/anon_dep.zig'), 'pub const val: u32 = 2;\n');
     const recKeyAnonDep = computeScopeKey({ root: repo, scope: 'engine-test-prod:recorder', env, toolchain: ENGINE_TC });
@@ -1862,5 +1941,64 @@ test('batchPutCachedVerdicts validates semantic scope validity upfront before an
     assert.equal(lines[1][0], 'engine-sim:sim');
     assert.equal(lines[1][1], 'miss');
     assert.equal(lines[1][2], '', 'uncacheable scope must print empty string in TSV key column');
+  });
+});
+
+test('planted fault: 1-byte mutations to check-bitrot files, anonymousImports, and boundaryCPaths invalidate engine-preflight', () => {
+  makeGranularEngineRepo(({ repo, cacheDir }) => {
+    const env = cleanEnv();
+
+    // Add check-bitrot harness files plus an external anonymous import and external boundary C file
+    // outside engine/src/ and extensions/ so we prove preflight hashes buildGraph.anonymousImports
+    // and buildGraph.boundaryCPaths directly.
+    mkdirSync(join(repo, 'engine/test/acceptance'), { recursive: true });
+    mkdirSync(join(repo, 'shared-assets'), { recursive: true });
+    mkdirSync(join(repo, 'external-c'), { recursive: true });
+    writeFileSync(join(repo, 'engine/test/acceptance/acceptance_runner.zig'), 'pub fn main() void {}\n');
+    writeFileSync(join(repo, 'engine/test/read_bench.zig'), 'pub const bench_v: u32 = 1;\n');
+    writeFileSync(join(repo, 'shared-assets/embedded.txt'), 'asset-v1\n');
+    writeFileSync(join(repo, 'external-c/extra_glue.c'), 'int extra_glue(void) { return 1; }\n');
+
+    const origBuild = readFileSync(join(repo, 'engine/build.zig'), 'utf8');
+    const updatedBuild = origBuild
+      .replace(
+        'mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });',
+        'mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });\n    mod.addAnonymousImport("extra_asset", .{ .root_source_file = b.path("../shared-assets/embedded.txt") });',
+      )
+      .replace(
+        'const shipped = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c" };',
+        'const shipped = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c", "../external-c/extra_glue.c" };',
+      );
+    assert.notEqual(updatedBuild, origBuild);
+    writeFileSync(join(repo, 'engine/build.zig'), updatedBuild);
+    execFileSync(GIT, ['-C', repo, 'add', '.'], { stdio: 'ignore' });
+
+    seedAllEngineScopes(repo, cacheDir, env);
+    const baseline = computeScopeKey({ root: repo, scope: 'engine-preflight', env, toolchain: ENGINE_TC }).key;
+
+    // 1. 1-byte mutation to check-bitrot target `engine/test/acceptance/acceptance_runner.zig`.
+    writeFileSync(join(repo, 'engine/test/acceptance/acceptance_runner.zig'), 'pub fn main() void { }\n');
+    let plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.ok(plan.misses.some((m) => m.scope === 'engine-preflight'), 'acceptance_runner.zig edit must miss engine-preflight');
+    assert.ok(plan.hits.some((h) => h.scope === 'engine-sim:sim'), 'unrelated sim must remain HIT');
+    writeFileSync(join(repo, 'engine/test/acceptance/acceptance_runner.zig'), 'pub fn main() void {}\n');
+
+    // 2. 1-byte mutation to check-bitrot target `engine/test/read_bench.zig`.
+    writeFileSync(join(repo, 'engine/test/read_bench.zig'), 'pub const bench_v: u32 = 2;\n');
+    plan = computeEnginePlan({ root: repo, group: 'all', cacheDir, env, toolchain: ENGINE_TC });
+    assert.ok(plan.misses.some((m) => m.scope === 'engine-preflight'), 'read_bench.zig edit must miss engine-preflight');
+    assert.ok(plan.hits.some((h) => h.scope === 'engine-sim:sim'), 'unrelated sim must remain HIT');
+    writeFileSync(join(repo, 'engine/test/read_bench.zig'), 'pub const bench_v: u32 = 1;\n');
+
+    // 3. 1-byte mutation to anonymousImport outside engine/ and extensions/.
+    writeFileSync(join(repo, 'shared-assets/embedded.txt'), 'asset-v2\n');
+    const afterAnon = computeScopeKey({ root: repo, scope: 'engine-preflight', env, toolchain: ENGINE_TC }).key;
+    assert.notEqual(afterAnon, baseline, 'anonymousImports mutation must invalidate engine-preflight');
+    writeFileSync(join(repo, 'shared-assets/embedded.txt'), 'asset-v1\n');
+
+    // 4. 1-byte mutation to linkBoundary C path outside engine/src/.
+    writeFileSync(join(repo, 'external-c/extra_glue.c'), 'int extra_glue(void) { return 2; }\n');
+    const afterBoundaryC = computeScopeKey({ root: repo, scope: 'engine-preflight', env, toolchain: ENGINE_TC }).key;
+    assert.notEqual(afterBoundaryC, baseline, 'boundaryCPaths mutation must invalidate engine-preflight');
   });
 });

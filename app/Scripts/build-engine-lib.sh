@@ -54,10 +54,18 @@ if cache_flags_str="$(zig_cache_flags "$repo")" && [[ -n "$cache_flags_str" ]]; 
   cache_flags=(--cache-dir "$RAVINE_ZIG_CACHE_DIR")
 fi
 
+# `engine/build.zig` defaults shipped binaries to `.safe` while keeping `debug_optimize = .debug`
+# for `gvguard` and test harnesses; passing `-Doptimize=safe` explicitly would flip `debug_optimize`
+# to `.safe` and split the shared Zig cache against `engine-tests` / `engine`.
+optimize_flags=()
+if [[ "$optimize" == "debug" ]]; then
+  optimize_flags=(-Doptimize=debug)
+fi
+
 before=""
 if [[ -f "$archive" ]]; then before="$(shasum -a 256 "$archive")"; fi
 
-(cd "$engine" && "$zig" build "$target_flag" ${cache_flags[@]+"${cache_flags[@]}"} -Doptimize="$optimize" --prefix "$out")
+(cd "$engine" && "$zig" build "$target_flag" ${cache_flags[@]+"${cache_flags[@]}"} ${optimize_flags[@]+"${optimize_flags[@]}"} --prefix "$out")
 
 for made in lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin/ravine-helper bin/ravine; do
   if [[ ! -f "$out/$made" ]]; then

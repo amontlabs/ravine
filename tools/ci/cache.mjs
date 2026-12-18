@@ -6,7 +6,7 @@
 //   cache.mjs get <scope> [--root <dir>] [--cache-dir <dir>] [--print-key] [--json]
 //   cache.mjs put <scope> --verdict <text> --count <n> [--expected-key <hex>] [--root <dir>] [--cache-dir <dir>] [--json]
 //   cache.mjs batch-get <scope1> [<scope2> ...] [--root <dir>] [--cache-dir <dir>] [--json]
-//   cache.mjs engine-plan <prod|tiny|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]
+//   cache.mjs engine-plan <prod|tiny|tests|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]
 //   cache.mjs batch-put [--root <dir>] [--cache-dir <dir>] [--input <file>] [--json]
 //   cache.mjs selfcheck
 
@@ -101,7 +101,7 @@ const LYCHEE_CONFIG_FILES = Object.freeze([
  *   linksMode?: boolean,
  *   websiteMode?: boolean,
  *   appMode?: boolean,
- *   granularKind?: 'preflight' | 'capi-debug',
+ *   granularKind?: 'preflight',
  * }} ScopeSpec
  */
 
@@ -123,11 +123,6 @@ export const SCOPES = Object.freeze({
     paths: CI_INPUTS,
     toolchain: () => ENGINE_TOOLCHAIN,
     granularKind: 'preflight',
-  },
-  'engine-capi-debug': {
-    paths: CI_INPUTS,
-    toolchain: () => ENGINE_TOOLCHAIN,
-    granularKind: 'capi-debug',
   },
   app: {
     paths: [
@@ -207,20 +202,15 @@ const ZIG_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *   limitsProfile: 'prod',
  *   optimize: 'safe',
  * } | {
- *   kind: 'capi-debug',
- *   moduleName: 'test_c_api',
- *   limitsProfile: 'prod',
- *   optimize: 'debug',
- * } | {
  *   kind: 'test-prod',
  *   moduleName: string,
  *   limitsProfile: 'prod',
- *   optimize: 'safe',
+ *   optimize: 'auto',
  * } | {
  *   kind: 'test-tiny',
  *   moduleName: string,
  *   limitsProfile: 'tiny',
- *   optimize: 'safe',
+ *   optimize: 'auto',
  * } | {
  *   kind: 'sim',
  *   simName: string,
@@ -239,18 +229,15 @@ export function parseGranularScope(scope) {
   if (scope === 'engine-preflight') {
     return { kind: 'preflight', limitsProfile: 'prod', optimize: 'safe' };
   }
-  if (scope === 'engine-capi-debug') {
-    return { kind: 'capi-debug', moduleName: 'test_c_api', limitsProfile: 'prod', optimize: 'debug' };
-  }
   if (scope.startsWith('engine-test-prod:')) {
     const moduleName = scope.slice('engine-test-prod:'.length);
     if (!ZIG_IDENT_RE.test(moduleName)) return null;
-    return { kind: 'test-prod', moduleName, limitsProfile: 'prod', optimize: 'safe' };
+    return { kind: 'test-prod', moduleName, limitsProfile: 'prod', optimize: 'auto' };
   }
   if (scope.startsWith('engine-test-tiny:')) {
     const moduleName = scope.slice('engine-test-tiny:'.length);
     if (!ZIG_IDENT_RE.test(moduleName)) return null;
-    return { kind: 'test-tiny', moduleName, limitsProfile: 'tiny', optimize: 'safe' };
+    return { kind: 'test-tiny', moduleName, limitsProfile: 'tiny', optimize: 'auto' };
   }
   if (scope.startsWith('engine-sim:')) {
     const simName = scope.slice('engine-sim:'.length);
@@ -2853,6 +2840,7 @@ function hashStagedDir({ hash, absRoot, realRoot, relDir, env, uncacheableReason
  *   toolchain: Record<string, string>,
  *   unavailableToolchain: string[],
  *   uncacheableReasons: string[],
+ *   optimize?: 'safe' | 'debug' | 'unknown',
  *   fallback?: boolean,
  * }}
  */
@@ -2867,6 +2855,8 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
   /** @type {string[]} */
   const uncacheableReasons = [];
   let fallback = false;
+  /** @type {'safe' | 'debug' | 'unknown' | undefined} */
+  let resolvedOptimize;
 
   const hash = createHash('sha256');
   hash.update(`ravine-check-cache-v${CACHE_SCHEMA_VERSION}\0`);
@@ -2882,11 +2872,13 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
     hash.update(`limitsProfile:${granular.limitsProfile}\0`);
 
     const buildGraph = parseEngineBuildZig(absRoot, realRoot, session);
-    let effectiveOptimize = granular.optimize;
+    /** @type {'safe' | 'debug' | 'unknown'} */
+    let effectiveOptimize = granular.optimize === 'auto' ? 'unknown' : granular.optimize;
     if (buildGraph.ok && (granular.kind === 'test-prod' || granular.kind === 'test-tiny')) {
       const optMod = buildGraph.modulesByName.get(granular.moduleName);
       if (optMod) effectiveOptimize = optMod.testSafe ? 'safe' : 'debug';
     }
+    resolvedOptimize = effectiveOptimize;
     hash.update(`optimize:${effectiveOptimize}\0`);
     /** @type {string[] | null} */
     let resolvedFiles = null;
@@ -2900,17 +2892,21 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
         fallbackReason = `failed to parse b.addFmt in engine/build.zig: ${buildGraph.fmtError ?? 'unknown error'}`;
       } else {
         const preflightPaths = [
-          'engine/build.zig',
-          'engine/build.zig.zon',
-          'engine/include',
-          'engine/src',
-          'engine/check',
-          'engine/sim',
-          'engine/test',
-          ...buildGraph.fmtPaths,
-          'extensions',
-          'vm/image/guest-setup.sh',
-          ...CI_INPUTS,
+          ...new Set([
+            'engine/build.zig',
+            'engine/build.zig.zon',
+            'engine/include',
+            'engine/src',
+            'engine/check',
+            'engine/sim',
+            'engine/test',
+            ...buildGraph.fmtPaths,
+            ...buildGraph.anonymousImports.values(),
+            ...buildGraph.boundaryCPaths,
+            'extensions',
+            'vm/image/guest-setup.sh',
+            ...CI_INPUTS,
+          ]),
         ];
         resolvedFiles = listClosureFiles(absRoot, preflightPaths, env, session);
       }
@@ -2922,7 +2918,7 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
       if (granular.kind === 'test-tiny' && (!mod || !mod.tested || !mod.tiny)) {
         throw new Error(`unknown cache scope: ${scope}`);
       }
-      if ((granular.kind === 'sim' || granular.kind === 'capi-debug') && !mod) {
+      if (granular.kind === 'sim' && !mod) {
         fallbackReason = `module '${granular.moduleName}' missing from engine/build.zig`;
       } else {
         const closure = resolveZigModuleClosure({
@@ -3136,6 +3132,7 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
     toolchain,
     unavailableToolchain: unavailable,
     uncacheableReasons,
+    ...(resolvedOptimize !== undefined ? { optimize: resolvedOptimize } : {}),
     ...(fallback ? { fallback: true } : {}),
   };
 }
@@ -3490,17 +3487,17 @@ export function batchGetCachedVerdicts({ root, scopes, cacheDir, env = process.e
 
 /**
  * Computes keys and checks cache receipts for every granular scope in an engine group
- * (`prod`, `tiny`, `sims`, or `all`) inside ONE memoized pass.
+ * (`prod`, `tiny`, `tests`, `sims`, or `all`) inside ONE memoized pass.
  * @param {{
  *   root: string,
- *   group: 'prod' | 'tiny' | 'sims' | 'all',
+ *   group: 'prod' | 'tiny' | 'tests' | 'sims' | 'all',
  *   cacheDir?: string,
  *   env?: NodeJS.ProcessEnv,
  *   toolchain?: Record<string, string>,
  * }} options
  */
 export function computeEnginePlan({ root, group, cacheDir, env = process.env, toolchain }) {
-  if (group !== 'prod' && group !== 'tiny' && group !== 'sims' && group !== 'all') {
+  if (group !== 'prod' && group !== 'tiny' && group !== 'tests' && group !== 'sims' && group !== 'all') {
     throw new Error(`unknown engine-plan group: ${String(group)}`);
   }
   const absRoot = resolve(root);
@@ -3520,9 +3517,9 @@ export function computeEnginePlan({ root, group, cacheDir, env = process.env, to
     };
   }
 
-  /** @type {{ scope: string, kind: 'preflight' | 'test-prod' | 'test-tiny' | 'capi-debug' | 'sim', name: string, step: string | null }[]} */
+  /** @type {{ scope: string, kind: 'preflight' | 'test-prod' | 'test-tiny' | 'sim', name: string, step: string | null }[]} */
   const items = [];
-  if (group === 'prod' || group === 'all') {
+  if (group === 'prod' || group === 'tests' || group === 'all') {
     items.push({ scope: 'engine-preflight', kind: 'preflight', name: 'preflight', step: null });
     for (const m of buildGraph.modules) {
       if (m.tested) {
@@ -3530,15 +3527,12 @@ export function computeEnginePlan({ root, group, cacheDir, env = process.env, to
       }
     }
   }
-  if (group === 'tiny' || group === 'all') {
+  if (group === 'tiny' || group === 'tests' || group === 'all') {
     for (const m of buildGraph.modules) {
       if (m.tested && m.tiny) {
         items.push({ scope: `engine-test-tiny:${m.name}`, kind: 'test-tiny', name: m.name, step: m.step });
       }
     }
-  }
-  if (group === 'all') {
-    items.push({ scope: 'engine-capi-debug', kind: 'capi-debug', name: 'test-c-api', step: 'test-c-api' });
   }
   if (group === 'sims' || group === 'all') {
     for (const simName of ENGINE_SIMULATOR_ORDER) {
@@ -3927,7 +3921,7 @@ function cli(argv) {
         '  cache.mjs get <scope> [--root <dir>] [--cache-dir <dir>] [--print-key] [--json]',
         '  cache.mjs put <scope> --verdict <text> --count <n> [--expected-key <hex>] [--root <dir>] [--cache-dir <dir>] [--json]',
         '  cache.mjs batch-get <scope1> [<scope2> ...] [--root <dir>] [--cache-dir <dir>] [--json]',
-        '  cache.mjs engine-plan <prod|tiny|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]',
+        '  cache.mjs engine-plan <prod|tiny|tests|sims|all> [--root <dir>] [--cache-dir <dir>] [--json]',
         '  cache.mjs batch-put [--root <dir>] [--cache-dir <dir>] [--input <file>] [--json]',
         '  cache.mjs selfcheck',
       ].join('\n') + '\n',
@@ -4015,8 +4009,8 @@ function cli(argv) {
         return 2;
       }
     }
-    if (group !== 'prod' && group !== 'tiny' && group !== 'sims' && group !== 'all') {
-      process.stderr.write(`error: engine-plan requires group <prod|tiny|sims|all> (got '${String(group ?? '')}')\n`);
+    if (group !== 'prod' && group !== 'tiny' && group !== 'tests' && group !== 'sims' && group !== 'all') {
+      process.stderr.write(`error: engine-plan requires group <prod|tiny|tests|sims|all> (got '${String(group ?? '')}')\n`);
       return 2;
     }
     try {
