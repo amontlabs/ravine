@@ -1715,14 +1715,65 @@ fn connectLoopback(port: u16) ?Fd {
     return fd;
 }
 
-/// A loopback port nothing listens on, for now.
-fn freePort() !u16 {
-    const fd = try bindLoopback(false, 0);
-    defer sys.close(fd);
-    var addr: c.sockaddr.in = undefined;
-    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
-    if (c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.BindFailed;
-    return std.mem.bigToNative(u16, addr.port);
+/// A host port free on both wildcard addresses and both loopback addresses, for now.
+/// Callers that subsequently bind it still use `openFresh` (or retry on `InUse`) in case
+/// another process claims the port between probing it and binding it.
+fn freePort() error{BindFailed}!u16 {
+    for (0..64) |_| {
+        const port = blk: {
+            const fd = bindLoopback(false, 0) catch |err| switch (err) {
+                error.InUse => continue,
+                error.NoIpv6, error.BindFailed => return error.BindFailed,
+            };
+            defer sys.close(fd);
+            var addr: c.sockaddr.in = undefined;
+            var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+            if (c.getsockname(fd, @ptrCast(&addr), &len) != 0) return error.BindFailed;
+            break :blk std.mem.bigToNative(u16, addr.port);
+        };
+        wildcardFree(port) catch |err| switch (err) {
+            error.InUse => continue,
+            error.BindFailed => return error.BindFailed,
+        };
+        const fd6 = bindLoopback(true, port) catch |err| switch (err) {
+            error.NoIpv6 => return port,
+            error.InUse => continue,
+            error.BindFailed => return error.BindFailed,
+        };
+        sys.close(fd6);
+        return port;
+    }
+    return error.BindFailed;
+}
+
+const Opened = struct { id: u64, port: u16 };
+
+fn nextId(next_id: *u64) u64 {
+    const id = next_id.*;
+    next_id.* += 1;
+    return id;
+}
+
+/// A non-zero port distinct from `port` (for small non-zero `offset`), avoiding wrapping to 0.
+fn otherPort(port: u16, offset: u16) u16 {
+    const base: u32 = if (port == 0) 0 else @as(u32, port) - 1;
+    return @intCast(((base + offset) % 65535) + 1);
+}
+
+/// Opens a forward or preview on a freshly probed free host port, retrying with a fresh id and
+/// port on `BindFailed` if another process claimed the port between probing and binding it.
+/// Every other error fails immediately.
+fn openFresh(p: *Ports, next_id: *u64, kind: Kind, guest_port: u16) Ports.OpenError!Opened {
+    for (0..32) |_| {
+        const id = nextId(next_id);
+        const port = try freePort();
+        p.open(id, kind, guest_port, port) catch |err| switch (err) {
+            error.BindFailed => continue,
+            error.BadPort, error.InUse, error.Full, error.OutOfMemory, error.ThreadFailed, error.Closed => return err,
+        };
+        return .{ .id = id, .port = port };
+    }
+    return error.BindFailed;
 }
 
 /// Serves one connection on `fd`: reads to its end and answers `echo:` and what it read.
@@ -1789,15 +1840,16 @@ test "a forward bridges the Mac's port to the guest's, refuses while paused, and
     var glen: c.socklen_t = @sizeOf(c.sockaddr.in);
     try testing.expectEqual(@as(c_int, 0), c.getsockname(guest, @ptrCast(&gaddr), &glen));
     const guest_port = std.mem.bigToNative(u16, gaddr.port);
-    const host_port = try freePort();
+    var next_id: u64 = 1;
+    const first = try openFresh(&ports, &next_id, .forward, guest_port);
+    const host_port = first.port;
 
-    try ports.open(1, .forward, guest_port, host_port);
     // Asked again with the same ports it is open already; another id on the same Mac port, or
     // the same id on other ports, is refused.
-    try ports.open(1, .forward, guest_port, host_port);
-    try testing.expectError(error.InUse, ports.open(2, .forward, guest_port +% 1, host_port));
-    try testing.expectError(error.InUse, ports.open(1, .forward, guest_port, host_port +% 1));
-    try testing.expectError(error.BadPort, ports.open(3, .forward, 0, host_port +% 1));
+    try ports.open(first.id, .forward, guest_port, host_port);
+    try testing.expectError(error.InUse, ports.open(nextId(&next_id), .forward, otherPort(guest_port, 1), host_port));
+    try testing.expectError(error.InUse, ports.open(first.id, .forward, guest_port, otherPort(host_port, 1)));
+    try testing.expectError(error.BadPort, ports.open(nextId(&next_id), .forward, 0, otherPort(host_port, 1)));
 
     const echo = try std.Thread.spawn(.{}, echoOnce, .{guest});
     var out: [1100]u8 = undefined;
@@ -1821,21 +1873,28 @@ test "a forward bridges the Mac's port to the guest's, refuses while paused, and
     const other = try std.fmt.bufPrint(&req_buf, "GET / HTTP/1.1\r\nHost: {d}.c8.localhost:{d}\r\n\r\n", .{ guest_port, host_port });
     try testing.expect(std.mem.startsWith(u8, try exchange(host_port, other, &out), "HTTP/1.1 421 "));
 
-    ports.close(1);
-    try testing.expect(!ports.isOpen(1));
+    ports.close(first.id);
+    try testing.expect(!ports.isOpen(first.id));
     try testing.expectError(error.Refused, exchange(host_port, "hello", &out));
     // Its Mac port is free again, and its id is never bound again.
-    try testing.expectError(error.Closed, ports.open(1, .forward, guest_port, host_port));
-    try ports.open(4, .forward, guest_port, host_port);
+    try testing.expectError(error.Closed, ports.open(first.id, .forward, guest_port, host_port));
+    const reopen_id = nextId(&next_id);
+    try ports.open(reopen_id, .forward, guest_port, host_port);
     // Another program holding [::1] at a port refuses the open: a browser asks ::1 first.
-    const v6_port = try freePort();
-    const held6 = try bindLoopback(true, v6_port);
-    try testing.expectError(error.BindFailed, ports.open(6, .forward, guest_port +% 2, v6_port));
-    sys.close(held6);
+    {
+        const held6 = try bindLoopback(true, 0);
+        defer sys.close(held6);
+        var v6addr: c.sockaddr.in6 = undefined;
+        var v6len: c.socklen_t = @sizeOf(c.sockaddr.in6);
+        try testing.expectEqual(@as(c_int, 0), c.getsockname(held6, @ptrCast(&v6addr), &v6len));
+        const v6_port = std.mem.bigToNative(u16, v6addr.port);
+        try testing.expectError(error.BindFailed, ports.open(nextId(&next_id), .forward, otherPort(guest_port, 2), v6_port));
+    }
     // A port the Mac holds is refused, and so is the id from then on.
-    try testing.expectError(error.InUse, ports.open(5, .forward, guest_port +% 1, host_port));
-    ports.close(4);
-    try testing.expectError(error.Closed, ports.open(5, .forward, guest_port +% 1, host_port));
+    const refused_id = nextId(&next_id);
+    try testing.expectError(error.InUse, ports.open(refused_id, .forward, otherPort(guest_port, 1), host_port));
+    ports.close(reopen_id);
+    try testing.expectError(error.Closed, ports.open(refused_id, .forward, otherPort(guest_port, 1), host_port));
 }
 
 test "a forward answers HTTP only for its own name, from pages of its own computer" {
@@ -1931,8 +1990,9 @@ test "a close of a port read while the preview dials it ends that bridge" {
     var ports: Ports = undefined;
     try ports.init(testing.allocator, undefined, dir.path(), 7);
     defer ports.closeAll();
-    try ports.open(1, .forward, 3000, try freePort());
-    try ports.open(2, .preview, 0, try freePort());
+    var next_id: u64 = 1;
+    const forward = try openFresh(&ports, &next_id, .forward, 3000);
+    _ = try openFresh(&ports, &next_id, .preview, 0);
     const preview = blk: {
         for (ports.slots) |slot| if (slot) |s| if (s.kind == .preview) break :blk s;
         unreachable;
@@ -1953,7 +2013,7 @@ test "a close of a port read while the preview dials it ends that bridge" {
     // the dial returns is closed unused.
     try testing.expect(preview.claim(&preview.bridges[0], 3000));
     try testing.expect(preview.claim(&preview.bridges[1], 3001));
-    ports.close(1);
+    ports.close(forward.id);
     try testing.expect(!preview.admit(&preview.bridges[0], c.socket(c.AF.INET, c.SOCK.STREAM, 0)));
     try testing.expectEqual(@as(Fd, -1), preview.bridges[0].guest);
     // A bridge to another port is untouched.
@@ -1961,12 +2021,14 @@ test "a close of a port read while the preview dials it ends that bridge" {
 }
 
 test "a program of the Mac listening on every address at a port keeps it" {
-    const port = try freePort();
     const wild = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     try testing.expect(wild >= 0);
     defer _ = c.close(wild);
-    var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = 0 };
+    var addr: c.sockaddr.in = .{ .port = 0, .addr = 0 };
     try testing.expectEqual(@as(c_int, 0), c.bind(wild, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    try testing.expectEqual(@as(c_int, 0), c.getsockname(wild, @ptrCast(&addr), &len));
+    const port = std.mem.bigToNative(u16, addr.port);
     try testing.expectEqual(@as(c_int, 0), c.listen(wild, 4));
     try testing.expectError(error.InUse, wildcardFree(port));
     const dir = try daemon.lock.TestDir.make();
@@ -1975,7 +2037,19 @@ test "a program of the Mac listening on every address at a port keeps it" {
     try ports.init(testing.allocator, undefined, dir.path(), 7);
     defer ports.closeAll();
     try testing.expectError(error.BindFailed, ports.open(1, .forward, 3000, port));
-    try wildcardFree(try freePort());
+    // A port nothing listens on passes `wildcardFree` (retrying on `InUse` if another process
+    // grabs the freshly probed port in between).
+    var ok = false;
+    for (0..32) |_| {
+        const unused = try freePort();
+        wildcardFree(unused) catch |err| switch (err) {
+            error.InUse => continue,
+            error.BindFailed => return err,
+        };
+        ok = true;
+        break;
+    }
+    try testing.expect(ok);
 }
 
 test "a preview's plain request gets one reply, whose head says the connection closes" {
@@ -2037,11 +2111,10 @@ test "the preview bridges its computer's open ports, hands CONNECT to the bounda
     var glen: c.socklen_t = @sizeOf(c.sockaddr.in);
     try testing.expectEqual(@as(c_int, 0), c.getsockname(guest, @ptrCast(&gaddr), &glen));
     const guest_port = std.mem.bigToNative(u16, gaddr.port);
-    const forward_port = try freePort();
-    try ports.open(1, .forward, guest_port, forward_port);
-    const proxy = try freePort();
-    try ports.open(2, .preview, 0, proxy);
-    try testing.expectError(error.InUse, ports.open(3, .preview, 0, proxy +% 1));
+    var next_id: u64 = 1;
+    const forward_port = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
+    const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
+    try testing.expectError(error.InUse, ports.open(nextId(&next_id), .preview, 0, otherPort(proxy, 1)));
 
     var out: [1100]u8 = undefined;
     var req_buf: [256]u8 = undefined;
@@ -2183,12 +2256,14 @@ const GuardRig = struct {
     guest: Recorder,
     guest_port: u16,
     host_port: u16,
+    next_id: u64,
 
     fn make(r: *GuardRig, greeting: ?[]const u8) !void {
         try r.makeWith(testing.allocator, greeting);
     }
 
     fn makeWith(r: *GuardRig, gpa: std.mem.Allocator, greeting: ?[]const u8) !void {
+        r.next_id = 1;
         r.dir = try daemon.lock.TestDir.make();
         errdefer r.dir.remove();
         try r.ports.init(gpa, undefined, r.dir.path(), 7);
@@ -2205,8 +2280,7 @@ const GuardRig = struct {
         r.guest_port = std.mem.bigToNative(u16, addr.port);
         try r.guest.start();
         errdefer r.guest.stop();
-        r.host_port = try freePort();
-        try r.ports.open(1, .forward, r.guest_port, r.host_port);
+        r.host_port = (try openFresh(&r.ports, &r.next_id, .forward, r.guest_port)).port;
     }
 
     fn destroy(r: *GuardRig) void {
@@ -2308,8 +2382,7 @@ test "forward guard: a page of the same computer reaches another of its ports, a
     try rig.make(null);
     defer rig.destroy();
     // The computer's front end, forwarded on another Mac port.
-    const front_host = try freePort();
-    try rig.ports.open(2, .forward, 5173, front_host);
+    const front_host = (try openFresh(&rig.ports, &rig.next_id, .forward, 5173)).port;
     var out: [4096]u8 = undefined;
     var req: [512]u8 = undefined;
     const same = try std.fmt.bufPrint(&req, "POST /api-same HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nOrigin: http://5173.c7.localhost:{d}\r\nContent-Length: 0\r\n\r\n", .{ rig.guest_port, rig.host_port, front_host });
