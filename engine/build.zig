@@ -90,7 +90,7 @@ const modules = [_]Mod{
     // What the suites share; its own code is tested through them, and it holds no test.
     .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client", "recorder" }, .tested = false },
     .{ .name = "test_auth", .root = "test/auth_hostile.zig", .imports = &suite_imports, .header = true, .step = "test-auth", .about = "Every call is authenticated: hostile peers, frames and secrets" },
-    .{ .name = "test_record_version", .root = "test/record_version_test.zig", .imports = &suite_imports, .tested = false, .header = true, .step = "test-record-version", .about = "Old records stay readable" },
+    .{ .name = "test_record_version", .root = "test/record_version_test.zig", .imports = &.{ "engine", "io", "recorder", "support" }, .tested = false, .step = "test-record-version", .about = "Old records stay readable" },
     .{ .name = "test_record_reads", .root = "test/record_reads_test.zig", .imports = &suite_imports, .step = "test-record-reads", .about = "Reads of a record, its checkpoints and receipts, against a reading of the whole record" },
     .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .ravine_bin = true, .step = "test-c-api", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
     .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
@@ -112,7 +112,7 @@ const modules = [_]Mod{
     // Grouped fast test roots for `zig build test` (preserving every standalone `test-*` step above).
     .{ .name = "fast_tiny_client_tests", .root = "src/fast_tiny_client_test.zig", .imports = &.{ "engine", "io", "loop", "drivers" } },
     .{ .name = "fast_tiny_cli_tests", .root = "src/fast_tiny_cli_test.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh", "recipes" } },
-    .{ .name = "fast_unit_base_tests", .root = "src/fast_unit_base_test.zig", .imports = &.{"io"}, .tiny = false },
+    .{ .name = "fast_unit_base_tests", .root = "src/fast_unit_base_test.zig", .imports = &.{}, .libc = false, .tiny = false },
     .{ .name = "fast_unit_records_tests", .root = "src/fast_unit_records_test.zig", .imports = &.{ "engine", "io", "decoders", "panels" }, .tiny = false },
     .{ .name = "fast_unit_adapters_tests", .root = "src/fast_unit_adapters_test.zig", .imports = &.{ "decoders", "extensions", "boundary", "helper_daemon", "matcher", "storage", "io" }, .tiny = false },
     .{ .name = "fast_unit_helper_tests", .root = "src/fast_unit_helper_test.zig", .imports = &.{ "io", "helper_daemon", "helper_runner", "storage", "ssh" }, .tiny = false },
@@ -145,7 +145,9 @@ const LimitsProfile = enum { prod, tiny };
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // The engine ships with runtime safety checks on (`tigerstyle-by-place`).
-    const optimize = b.option(std.builtin.Optimize, "optimize", "Optimization mode: safe (default) or debug") orelse .safe;
+    const opt_arg = b.option(std.builtin.Optimize, "optimize", "Optimization mode: safe (default) or debug");
+    const optimize = opt_arg orelse .safe;
+    const harness_optimize = opt_arg orelse .debug;
     switch (optimize) {
         .debug, .safe => {},
         // Every build of the engine keeps its runtime safety checks.
@@ -202,37 +204,38 @@ pub fn build(b: *std.Build) void {
     const made = makeModules(b, target, optimize, limits_profile, strip, header_mod, native, shared);
     // Test-only harness executables (`gvguard`, `ravine-e2e-engine`, `ravine-acceptance`,
     // `ravine-acceptance-linux`, and `test`'s bitrot check of `bench`) never ship and are I/O-bound:
-    // compile them in fast `Debug` (with `prod` limits) while keeping all shipped binaries,
-    // simulators, `source-check`, `zig build bench`, and every `zig build test` root in `optimize`.
-    const debug_header_mod = if (optimize == .debug) header_mod else b.addTranslateC(.{
+    // default them to fast `Debug` while honoring explicit `-Doptimize=...` and `-Dlimits_profile=...`,
+    // and keeping all shipped binaries, simulators, `source-check`, `zig build bench`, and every
+    // `zig build test` root in `optimize`.
+    const harness_header_mod = if (harness_optimize == optimize) header_mod else b.addTranslateC(.{
         .root_source_file = b.path("include/ravine_client.h"),
         .target = target,
-        .optimize = .debug,
+        .optimize = harness_optimize,
     }).createModule();
-    const debug_made = if (optimize == .debug and limits_profile == .prod) made else makeModules(b, target, .debug, .prod, strip, debug_header_mod, native, shared);
+    const harness_made = if (harness_optimize == optimize) made else makeModules(b, target, harness_optimize, limits_profile, strip, harness_header_mod, native, shared);
 
     // `gvguard`, gvproxy's guard as a program of its own, and its path for the helper's tests.
     // Its module is gvproxy's file alone, so that the helper's module, which the tests import
-    // with the path, is not part of it. Never ships: built in `Debug` once across profiles.
-    const guard_mod = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvproxy.zig"), .target = target, .optimize = .debug, .link_libc = true });
-    guard_mod.addImport("io", moduleOf(debug_made, "io"));
-    const guard_main = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvguard_main.zig"), .target = target, .optimize = .debug, .link_libc = true });
+    // with the path, is not part of it. Never ships: defaults to `Debug` unless `-Doptimize` is set.
+    const guard_mod = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvproxy.zig"), .target = target, .optimize = harness_optimize, .link_libc = true });
+    guard_mod.addImport("io", moduleOf(harness_made, "io"));
+    const guard_main = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvguard_main.zig"), .target = target, .optimize = harness_optimize, .link_libc = true });
     guard_main.addImport("helper_guard", guard_mod);
     const gvguard_exe = b.addExecutable(.{ .name = "gvguard", .root_module = guard_main });
     const gvguard = b.addOptions();
     gvguard.addOptionPath("path", gvguard_exe.getEmittedBin());
     moduleOf(made, "helper_daemon").addOptions("gvguard", gvguard);
-    moduleOf(made, "fast_unit_base_tests").addOptions("gvguard", gvguard);
+    moduleOf(made, "fast_unit_records_tests").addOptions("gvguard", gvguard);
 
     // The runner's tests start gvproxy under `gvguard` too. Its options hold the path under a
     // name of their own: two modules of one file would not build.
     const runner_guard = b.addOptions();
     runner_guard.addOptionPath("gvguard_path", gvguard_exe.getEmittedBin());
     moduleOf(made, "helper_runner").addOptions("runner_guard", runner_guard);
-    if (optimize != .debug or limits_profile != .prod) {
-        moduleOf(debug_made, "helper_daemon").addOptions("gvguard", gvguard);
-        moduleOf(debug_made, "fast_unit_base_tests").addOptions("gvguard", gvguard);
-        moduleOf(debug_made, "helper_runner").addOptions("runner_guard", runner_guard);
+    if (harness_optimize != optimize) {
+        moduleOf(harness_made, "helper_daemon").addOptions("gvguard", gvguard);
+        moduleOf(harness_made, "fast_unit_records_tests").addOptions("gvguard", gvguard);
+        moduleOf(harness_made, "helper_runner").addOptions("runner_guard", runner_guard);
     }
 
     // `ravine`, the command, and its path for the suite that runs it as a program.
@@ -382,7 +385,7 @@ pub fn build(b: *std.Build) void {
     // its own step installs it: it is not a product, and `zig build` never installs it. Built in
     // `Debug` so cold builds of `e2e-engine` and `zig build test` skip redundant LLVM optimization
     // (RavineE2ETests runtime is identical: ~15.7s vs ~16.0s in ReleaseSafe).
-    const e2e_exe = b.addExecutable(.{ .name = "ravine-e2e-engine", .root_module = moduleOf(debug_made, "e2e_engine") });
+    const e2e_exe = b.addExecutable(.{ .name = "ravine-e2e-engine", .root_module = moduleOf(harness_made, "e2e_engine") });
     const install_e2e = b.addInstallArtifact(e2e_exe, .{});
     // `test` compiles `e2e_engine`, `acceptance`, `acceptance_linux`, `bench` under `prod` so they
     // never bitrot; `tiny` runs only tests that depend on `limits_profile` and skips re-compiling
@@ -394,7 +397,7 @@ pub fn build(b: *std.Build) void {
 
     // `acceptance`, the real-stack macOS VM acceptance runner. `zig build test` compiles it so it
     // never bitrots; `zig build acceptance` runs it (or `-Dacceptance_mode=list|self-check`).
-    const acceptance_exe = b.addExecutable(.{ .name = "ravine-acceptance", .root_module = moduleOf(debug_made, "acceptance") });
+    const acceptance_exe = b.addExecutable(.{ .name = "ravine-acceptance", .root_module = moduleOf(harness_made, "acceptance") });
     if (limits_profile == .prod) {
         test_step.dependOn(&acceptance_exe.step);
     }
@@ -408,7 +411,7 @@ pub fn build(b: *std.Build) void {
     run_acceptance.has_side_effects = true;
     b.step("acceptance", "Run real-stack macOS VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance.step);
 
-    const acceptance_linux_exe = b.addExecutable(.{ .name = "ravine-acceptance-linux", .root_module = moduleOf(debug_made, "acceptance_linux") });
+    const acceptance_linux_exe = b.addExecutable(.{ .name = "ravine-acceptance-linux", .root_module = moduleOf(harness_made, "acceptance_linux") });
     if (limits_profile == .prod) {
         test_step.dependOn(&acceptance_linux_exe.step);
     }
@@ -422,9 +425,10 @@ pub fn build(b: *std.Build) void {
     b.step("acceptance-linux", "Run real-stack x86_64 Linux KVM VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance_linux.step);
 
     // `bench`, which measures what reads of a large record cost the engine. `zig build test`
-    // compile-checks it in fast `Debug` so it never bitrots; `zig build bench` builds and runs it
-    // with `optimize` (`ReleaseSafe`) so measurements match what ships.
-    const bench_check_exe = b.addExecutable(.{ .name = "bench-check", .root_module = moduleOf(debug_made, "bench") });
+    // compile-checks it in fast `Debug` (unless `-Doptimize` is set) so it never bitrots;
+    // `zig build bench` builds and runs it with `optimize` (`ReleaseSafe`) so measurements match
+    // what ships.
+    const bench_check_exe = b.addExecutable(.{ .name = "bench-check", .root_module = moduleOf(harness_made, "bench") });
     if (limits_profile == .prod) {
         test_step.dependOn(&bench_check_exe.step);
     }
