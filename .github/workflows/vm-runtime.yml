@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache: false
@@ -94,7 +94,7 @@ jobs:
           echo "rustc_hash=$rustc_hash" >> "$GITHUB_OUTPUT"
           echo "go_hash=$go_hash" >> "$GITHUB_OUTPUT"
       - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -106,7 +106,7 @@ jobs:
             vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_hash }}-
             vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache Go modules and build cache
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/go/pkg/mod
@@ -201,7 +201,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
           cache: false
@@ -226,7 +226,7 @@ jobs:
       # stage.sh copies libkrun.so from the ephemeral clone's target/release/, so cache Cargo's
       # registry and git caches without overriding CARGO_TARGET_DIR.
       - name: Cache Cargo registry and git dependencies
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -237,7 +237,7 @@ jobs:
             vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.rustc_hash }}-
             vm-runtime-cargo-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache Go modules and build cache
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/go/pkg/mod
