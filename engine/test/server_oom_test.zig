@@ -541,8 +541,10 @@ const Rig = struct {
             }
         }
         const step_copy = tgpa.dupe(u8, rig.step) catch return;
-        errdefer tgpa.free(step_copy);
-        const detail = std.fmt.allocPrint(tgpa, fmt, args) catch return;
+        const detail = std.fmt.allocPrint(tgpa, fmt, args) catch {
+            tgpa.free(step_copy);
+            return;
+        };
         rig.findings.append(tgpa, .{ .step = step_copy, .what = what, .mode = rig.step_mode, .at = rig.step_at, .detail = detail, .times = 1 }) catch {
             tgpa.free(detail);
             tgpa.free(step_copy);
