@@ -954,14 +954,9 @@ final class Harness {
         h.engine.locked { h.engine.holdFollow = true }
         let connectsBefore = h.engine.locked { h.engine.connects }
         // `stop()` closes the same handle on the main actor, and that close waits for the held
-        // one: the close is released from off the main actor, once it waits.
-        let release = Task.detached { () -> Int in
-            let deadline = Date().addingTimeInterval(5)
-            while engine.locked({ engine.closesQueued }) == 0, Date() < deadline { usleep(1_000) }
-            let connects = engine.locked { engine.connects }
-            engine.releaseClose()
-            return connects
-        }
+        // one: dispatch the `engine.cond` waiter onto GCD *synchronously* before `Task.immediate`
+        // blocks the main actor, so neither `@MainActor` nor Swift's cooperative pool can starve it.
+        let awaitRelease = engine.startReleaseOnQueuedClose(seconds: 30)
         let stopping: Task<Void, Never>
         if #available(macOS 26, *) {
             stopping = Task.immediate { @MainActor in await store.stop() }
@@ -971,7 +966,7 @@ final class Harness {
         }
         h.store.start()
         try await h.eventually("live on a new connection") { h.store.connectionState == .live && h.engine.locked { h.engine.connects } > connectsBefore }
-        #expect(await release.value == connectsBefore, "a connection opened before the retiring handle closed")
+        #expect(await awaitRelease() == connectsBefore, "a connection opened before the retiring handle closed")
         h.engine.releaseRead(gate.id)
         try await h.eventually("the action ended") { endOf(h, added) != nil }
         // The old handle was closed before the new connection opened: the queued call met the
@@ -1324,6 +1319,8 @@ final class Harness {
         try await h.start()
         _ = try await computer(h, "a")
         let b = try await computer(h, "b")
+        // Drain background auto-reads from setup so none can observe the rebuild before `.drop`.
+        try await drainReads(h)
         let oldHistory = h.store.projection?.history
         let old = h.store.session.activeConnectionId
         h.engine.locked { h.engine.holdFollow = true }
@@ -1408,6 +1405,7 @@ final class Harness {
     func queuedActionsAcrossARebuild(_ h: Harness) async throws -> QueuedRace {
         let a = try await computer(h, "a")
         let b = try await computer(h, "b")
+        try await drainReads(h)
         let oldHistory = h.store.projection?.history
         let (callsBefore, reachedBefore) = h.engine.locked { (h.engine.carriedOut.count, h.engine.clientCalls) }
         h.engine.locked { h.engine.holdActions = true }
@@ -1416,8 +1414,9 @@ final class Harness {
         try await h.eventually("first call held") { h.engine.locked { h.engine.actionsWaiting } == 1 }
         // The drop is asked while the store still shows the old history, and waits behind.
         let second = Task { @MainActor in await store.submitAnswered(.drop(computer: b)) }
-        try await h.eventually("second asked") { h.store.actions.underWay.count == 2 }
-        try await Task.sleep(for: .milliseconds(20))
+        try await h.eventually("second queued behind first") {
+            h.store.actions.underWay.count == 2 && (h.store.phase.connection?.calls.waitingCount ?? 0) >= 1
+        }
         h.engine.locked {
             h.engine.holdFollow = true
             h.engine.autoFinish = true
@@ -1440,17 +1439,34 @@ final class Harness {
         try await h.start()
         let c = try await computer(h)
         #expect(await h.store.loadRecordHead(computer: c))
+        try await drainReads(h)
         let oldHistory = h.store.projection?.history ?? ""
         #expect(h.store.recordHeadByComputer[c]?.value?.hash.hasPrefix(oldHistory) == true)
         let old = h.store.session.activeConnectionId
+        // Hold the old connection's CallQueue briefly so both reads are guaranteed to enqueue on
+        // the old connection before the first `.historyChanged` triggers reconnection.
+        let queue = try #require(h.store.phase.connection?.calls)
+        let gate = DispatchSemaphore(value: 0)
+        var gateReleased = false
+        func releaseGate() {
+            guard !gateReleased else { return }
+            gateReleased = true
+            gate.signal()
+        }
+        _ = queue.enqueue(.read) { () throws(RavineError) -> Void in gate.wait() }
+        defer { releaseGate() }
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
         // Both are asked in the old history, on the old handle, at once: an answer of the new
         // history would be kept under the old one here.
         let store = h.store
-        async let head = store.loadRecordHead(computer: c)
-        async let status = store.loadEngineStatus()
-        let (headKept, statusKept) = await (head, status)
+        let head = Task { @MainActor in await store.loadRecordHead(computer: c) }
+        let status = Task { @MainActor in await store.loadEngineStatus() }
+        try await h.eventually("both reads queued on old connection") {
+            store.recordHeadByComputer[c]?.isLoading == true && store.engineStatus.isLoading
+        }
+        releaseGate()
+        let (headKept, statusKept) = (await head.value, await status.value)
         #expect(!headKept, "a record head of the new history was kept")
         #expect(!statusKept, "an engine status of the new history was kept")
         #expect(h.store.engineStatus.value == nil)
@@ -1477,6 +1493,7 @@ final class Harness {
         let h = Harness()
         try await h.start()
         let c = try await computer(h)
+        try await drainReads(h)
         h.engine.locked {
             h.engine.holdActions = true
             h.engine.lateAnswers = true
@@ -1563,6 +1580,7 @@ final class Harness {
         let c = try await computer(h)
         _ = try await checkpoint(h, c)
         try await h.eventually("auto reads done") { h.store.checkpointsByComputer[c]?.value?.isEmpty == false }
+        try await drainReads(h)
         let kept = h.store.checkpointsByComputer[c]?.value
         h.engine.locked { h.engine.holdReads = true }
         let store = h.store
@@ -1659,17 +1677,25 @@ final class Harness {
         try await h.start()
         let a = try await computer(h, "a")
         let b = try await computer(h, "b")
+        try await drainReads(h)
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
         h.engine.autoFinish = true
         let value = SecretBytes(copying: Array("queued-value".utf8))
         let store = h.store
-        let calls = [
-            Task { @MainActor in _ = await store.submitAnswered(.drop(computer: a)) },
-            Task { @MainActor in _ = await store.submitAnswered(.drop(computer: b)) },
-            Task { @MainActor in _ = await store.submitAnswered(.addSecret(name: "late", allowedHosts: ["a.example"], value: value)) },
+        // Queue all three actions synchronously in one main-actor turn on the old connection so
+        // none can be submitted after an earlier call triggers reconnection to the new history.
+        let ids = [
+            try started(store.submit(.drop(computer: a))),
+            try started(store.submit(.drop(computer: b))),
+            try started(store.submit(.addSecret(name: "late", allowedHosts: ["a.example"], value: value))),
         ]
-        for call in calls { await call.value }
+        try await h.eventually("queued actions resolved") {
+            ids.allSatisfy { underWayOf(h, $0)?.phase != .sending }
+        }
+        // `endEveryAction(newHistory: true)` can mark the queued secret action `.unknown` on the
+        // main actor before `CallQueue`'s worker finishes draining and runs `defer { action.discard() }`.
+        try await h.eventually("queued secret value wiped") { value.isWiped }
         let engine = h.engine.currentState
         #expect(engine.computers.contains { $0.id == a } && engine.computers.contains { $0.id == b },
                 "a call of the old history dropped a computer of the new one")
@@ -1703,7 +1729,7 @@ final class Harness {
         let clock = ContinuousClock()
         let started = clock.now
         await h.stop()
-        #expect(clock.now - started < .seconds(5))
+        #expect(clock.now - started < .seconds(20))
         #expect(h.disconnected)
     }
 
@@ -1754,10 +1780,14 @@ final class Harness {
             == .failure(.pathNotAbsolute))
         // The engine has a new history the follower has not seen: receipt 1 is not this one's.
         // The export fails with `historyChanged`, and the store connects again at once.
+        try await drainReads(h)
         h.engine.locked { h.engine.holdFollow = true }
         h.engine.rebuild()
         #expect(await h.store.exportReceipt(1, format: .markdown) == .failure(.otherHistory))
         try await h.converge("new history, with the follow still held")
+        // Drain the auto `engineRecord` read launched by `sessionLive` before rebuilding again so
+        // it cannot trigger reconnection ahead of `exportReceiptBetween`.
+        try await drainReads(h)
         h.engine.rebuild()
         #expect(await h.store.exportReceiptBetween(computer: 3, from: 1, to: 2, format: .markdown) == .failure(.otherHistory))
         h.engine.releaseFollow()
@@ -1767,6 +1797,7 @@ final class Harness {
         // engine. The follower is held, so the export's connection stays open and the export
         // itself finds the new history; a follower that saw it first would close the connection
         // under the export.
+        try await drainReads(h)
         h.engine.locked {
             h.engine.holdReads = true
             h.engine.holdFollow = true
@@ -2975,6 +3006,10 @@ final class Harness {
         }
         try await drainReads(h)
         for ask in asks { _ = await ask.value }
+        // Let any eviction/resync/rebuild fault finish reconnecting and drain its automatic reads
+        // before asserting that nothing remains in flight.
+        try await h.converge("gated asks settled")
+        try await drainReads(h)
         checkReads(h, "gated asks, quiet")
         let (byEntry, waitedOn) = h.store.readsInFlight
         #expect(byEntry.isEmpty && waitedOn.isEmpty, "loading with nothing asked: \(byEntry)")

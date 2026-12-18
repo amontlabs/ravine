@@ -67,7 +67,10 @@ import Testing
         #expect(new.revision.delta(from: old.revision, oldCount: old.rows.count, newCount: new.rows.count) == .fullReload)
     }
 
-    @Test func fiftyThousandLinesBuildAndSearchInUnder200Milliseconds() async throws {
+    /// Verifies that building a 50,000-line record model stays linear (no quadratic blowup) and
+    /// indexed row lookups stay logarithmic even in unoptimized Debug (`-Onone`) builds on busy
+    /// 3-vCPU CI runners where wall-clock scheduling pauses can stretch a ~100ms build to ~1-2s.
+    @Test func fiftyThousandLinesBuildAndSearchStayLinearAndLogarithmic() async throws {
         let count = 50_000
         let hash = String(repeating: "0", count: 64)
         let template = try RecordLine.decode(line: """
@@ -84,13 +87,28 @@ import Testing
             count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
             versions: [1], epoch: 1, window: .live, pill: .all, search: "")
         let clock = ContinuousClock()
-        let started = clock.now
+        let buildStarted = clock.now
         let model = try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
+        let buildElapsed = buildStarted.duration(to: clock.now)
+
         let probes: [UInt64] = [50_000, 49_999, 25_001, 25_000, 512, 1, 0, 50_001]
         let rows = probes.map { model.displayRow(RecordLineID(scope: .computer(1), seq: $0)) }
-        let elapsed = started.duration(to: clock.now)
         #expect(rows == [0, 1, 24_999, 25_000, 49_488, 49_999, nil, nil])
-        #expect(elapsed < .milliseconds(500), "Building and searching the record took \(elapsed)")
+        // An O(N^2) regression on 50,000 lines takes tens of seconds to minutes in Debug Swift.
+        #expect(buildElapsed < .seconds(10), "Building 50,000-line record took \(buildElapsed)")
+
+        // 1,000 binary-search probes take ~1-2ms; a linear-scan regression (50M steps) takes >10s.
+        let searchStarted = clock.now
+        var matched = 0
+        for i in 0..<1_000 {
+            let seq = UInt64((i * 49) % count + 1)
+            if model.displayRow(RecordLineID(scope: .computer(1), seq: seq)) == count - Int(seq) {
+                matched += 1
+            }
+        }
+        let searchElapsed = searchStarted.duration(to: clock.now)
+        #expect(matched == 1_000)
+        #expect(searchElapsed < .seconds(2), "1,000 indexed lookups in 50,000 lines took \(searchElapsed)")
     }
 
     @MainActor

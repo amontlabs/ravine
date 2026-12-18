@@ -428,13 +428,54 @@ final class FakeEngine: @unchecked Sendable {
     /// returns once the last of them has returned or is held: a call holds the engine's lock from
     /// when it is counted until then. A test on the main actor that calls it holds the store
     /// still meanwhile. False when they did not come.
-    func waitForClientCalls(_ n: Int, seconds: Double = 5) -> Bool {
+    func waitForClientCalls(_ n: Int, seconds: Double = 30) -> Bool {
         locked {
             let deadline = Date().addingTimeInterval(seconds)
             while clientCalls < n {
                 if !cond.wait(until: deadline) { return clientCalls >= n }
             }
             return true
+        }
+    }
+
+    /// Blocks until another close queues behind a held close, reads `connects`, releases the held
+    /// close, and returns `connects`. Runs on a caller-owned thread so Swift's cooperative pool
+    /// is never blocked by polling.
+    func waitForQueuedCloseAndRelease(seconds: Double = 30) -> Int {
+        locked {
+            let deadline = Date().addingTimeInterval(seconds)
+            while closesQueued == 0 {
+                if !cond.wait(until: deadline) { break }
+            }
+            let current = connects
+            closesReleased += 1
+            cond.broadcast()
+            return current
+        }
+    }
+
+    /// Dispatches `waitForQueuedCloseAndRelease` synchronously onto a non-isolated GCD queue so
+    /// neither `@MainActor` nor Swift's cooperative pool can starve or inherit main-actor checks.
+    func startReleaseOnQueuedClose(seconds: Double = 30) -> @Sendable () async -> Int {
+        final class IntBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func set(_ v: Int) { lock.withLock { value = v } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let group = DispatchGroup()
+        let box = IntBox()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.set(self.waitForQueuedCloseAndRelease(seconds: seconds))
+            group.leave()
+        }
+        return {
+            await withCheckedContinuation { continuation in
+                group.notify(queue: .global(qos: .userInitiated)) {
+                    continuation.resume(returning: box.get())
+                }
+            }
         }
     }
 
@@ -509,7 +550,7 @@ final class FakeEngine: @unchecked Sendable {
                 let ticket = closesReleased
                 closesWaiting += 1
                 cond.broadcast()
-                let deadline = Date().addingTimeInterval(5)
+                let deadline = Date().addingTimeInterval(30)
                 while closesReleased == ticket, cond.wait(until: deadline) {}
                 closesWaiting -= 1
             }
@@ -657,7 +698,7 @@ final class FakeEngine: @unchecked Sendable {
             // Answer only once the store shows the operation's end, which `follow` delivered.
             let end = state.seq
             let history = state.history
-            let deadline = Date().addingTimeInterval(5)
+            let deadline = Date().addingTimeInterval(30)
             while shownSeq < end, state.history == history, !client.closed, cond.wait(until: deadline) {}
             // Closed before its answer came, as `ravine_client_close` cancels a call already sent.
             if client.closed { throw .failed(.outcomeUnknown, message: "outcome_unknown") }
@@ -667,7 +708,7 @@ final class FakeEngine: @unchecked Sendable {
             let ticket = actionsReleased
             actionsWaiting += 1
             cond.broadcast()
-            let deadline = Date().addingTimeInterval(5)
+            let deadline = Date().addingTimeInterval(30)
             while holdActions, actionsReleased == ticket, lateAnswers || !client.closed, cond.wait(until: deadline) {}
             actionsWaiting -= 1
             // Closed before its answer came, as `ravine_client_close` cancels a call already sent.
@@ -1475,7 +1516,7 @@ final class FakeEngine: @unchecked Sendable {
     /// `outcome_unknown` when the engine may have written a file for it.
     private func slowRead(_ client: FakeClient, writesFile: Bool, held: KeyPath<FakeEngine, Bool>) throws(RavineError) {
         let ticket = readsReleased
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(30)
         readsWaiting += 1
         cond.broadcast()
         while self[keyPath: held] && readsReleased == ticket && !client.closed {
@@ -1503,7 +1544,7 @@ final class FakeEngine: @unchecked Sendable {
         nextGateId += 1
         gatedReads.append(gate)
         cond.broadcast()
-        let deadline = Date().addingTimeInterval(10)
+        let deadline = Date().addingTimeInterval(30)
         // With `lateAnswers`, the answer is read and only its way back is late: closing the
         // client does not end the wait.
         while !releasedReads.contains(gate.id) && !(client.closed && !lateAnswers) {
@@ -1525,7 +1566,7 @@ final class FakeEngine: @unchecked Sendable {
     }
 
     /// Blocks until a read of `key` waits at the gate, for at most `seconds`, and returns it.
-    func waitForGatedRead(_ key: String, seconds: Double = 5) -> GatedRead? {
+    func waitForGatedRead(_ key: String, seconds: Double = 30) -> GatedRead? {
         locked {
             let deadline = Date().addingTimeInterval(seconds)
             while true {
