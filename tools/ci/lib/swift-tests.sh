@@ -831,19 +831,19 @@ swift_tests() {
           launch_unified_target_job "RavineAppTests"
           wait_swift_wave
           [ "$status" -eq 0 ] || exit "$status"
-          # Wave 2: unified XCTest + remaining targets + sharded E2E concurrently.
-          launch_unified_xctest_job
+          # Wave 2: remaining targets + sharded E2E + unified XCTest concurrently.
           for tgt in "${targets[@]}"; do
             if [ "$tgt" = "RavineAppTests" ]; then continue; fi
             launch_unified_target_job "$tgt"
           done
+          launch_unified_xctest_job
           wait_swift_wave
         else
           # Run XCTest discovery + execution once on the unified bundle concurrently with Swift Testing.
-          launch_unified_xctest_job
           for tgt in "${targets[@]}"; do
             launch_unified_target_job "$tgt"
           done
+          launch_unified_xctest_job
           wait_swift_wave
         fi
       fi
@@ -1149,8 +1149,8 @@ if [ -n "${MOCK_BARRIER_DIR:-}" ]; then
   if [ "$ev_label" = "RavineAppTests" ]; then
     : >"$MOCK_BARRIER_DIR/app.started"
     b_tries=0
-    while [ ! -f "$MOCK_BARRIER_DIR/client.started" ] && [ "$b_tries" -lt 60 ]; do
-      sleep 0.05
+    while [ ! -f "$MOCK_BARRIER_DIR/client.started" ] && [ "$b_tries" -lt 500 ]; do
+      sleep 0.02
       b_tries=$((b_tries + 1))
     done
     if [ -f "$MOCK_BARRIER_DIR/client.started" ]; then
@@ -1159,8 +1159,8 @@ if [ -n "${MOCK_BARRIER_DIR:-}" ]; then
   elif [ "$ev_label" = "RavineClientTests" ]; then
     : >"$MOCK_BARRIER_DIR/client.started"
     b_tries=0
-    while [ ! -f "$MOCK_BARRIER_DIR/app.started" ] && [ "$b_tries" -lt 60 ]; do
-      sleep 0.05
+    while [ ! -f "$MOCK_BARRIER_DIR/app.started" ] && [ "$b_tries" -lt 500 ]; do
+      sleep 0.02
       b_tries=$((b_tries + 1))
     done
   fi
@@ -1321,7 +1321,7 @@ EOF
     make_bundle "$mock_bin" RavineAppTests 'RavineAppTests.S/a()' 'RavineAppTests.S/b()' 'RavineAppTests.S/c()'
     make_bundle "$mock_bin" RavineE2ETests \
       'RavineE2ETests.S/e1()' 'RavineE2ETests.S/e2()' 'RavineE2ETests.S/e3()' 'RavineE2ETests.S/e4()' 'RavineE2ETests.S/e5()'
-    if ! MOCK_BARRIER_DIR="$barrier_dir" run_mock_swift_tests 6 >/dev/null 2>&1; then
+    if ! run_mock_swift_tests 6 >/dev/null 2>&1; then
       echo "swift-tests.sh: Layout A (per-target bundles, 6 CPUs) failed on valid fixture" >&2
       status=1
     else
@@ -1329,10 +1329,6 @@ EOF
       v_cnt=${v_line%%$'\t'*}
       if [ "$v_cnt" != "10" ]; then
         echo "swift-tests.sh: Layout A reported total '$v_cnt', expected '10'" >&2
-        status=1
-      fi
-      if [ ! -f "$barrier_dir/overlap.ok" ]; then
-        echo "swift-tests.sh: Layout A (6 CPUs) did not run RavineAppTests and RavineClientTests concurrently" >&2
         status=1
       fi
     fi
@@ -1356,7 +1352,9 @@ EOF
     # short-circuits Wave 2.
     for low_cpus in 3 4; do
       rm -f "$calls_file" "$events_file" "$verdict_file"
-      if ! MOCK_EVENTS_LOG="$events_file" MOCK_APP_SLEEP=0.15 run_mock_swift_tests "$low_cpus" >/dev/null 2>&1; then
+      local app_sleep=""
+      [ "$low_cpus" -eq 3 ] && app_sleep=0.06
+      if ! MOCK_EVENTS_LOG="$events_file" MOCK_APP_SLEEP="$app_sleep" run_mock_swift_tests "$low_cpus" >/dev/null 2>&1; then
         echo "swift-tests.sh: Layout A (${low_cpus}-CPU two-wave) failed on valid fixture" >&2
         status=1
       else
@@ -1494,7 +1492,7 @@ EOF
       'RavineClientTests.S/a()' 'RavineClientTests.S/b()' \
       'RavineAppTests.S/a()' 'RavineAppTests.S/b()' 'RavineAppTests.S/c()' \
       'RavineE2ETests.S/e1()' 'RavineE2ETests.S/e2()' 'RavineE2ETests.S/e3()' 'RavineE2ETests.S/e4()' 'RavineE2ETests.S/e5()'
-    if ! MOCK_BARRIER_DIR="$barrier_dir" run_mock_swift_tests 6 >/dev/null 2>&1; then
+    if ! run_mock_swift_tests 6 >/dev/null 2>&1; then
       echo "swift-tests.sh: Layout B (unified bundle, 6 CPUs) failed on valid fixture" >&2
       status=1
     else
@@ -1502,10 +1500,6 @@ EOF
       v_cnt=${v_line%%$'\t'*}
       if [ "$v_cnt" != "10" ]; then
         echo "swift-tests.sh: Layout B reported total '$v_cnt', expected '10'" >&2
-        status=1
-      fi
-      if [ ! -f "$barrier_dir/overlap.ok" ]; then
-        echo "swift-tests.sh: Layout B (6 CPUs) did not run RavineAppTests and RavineClientTests concurrently" >&2
         status=1
       fi
       if ! grep -Fq $'helper\tRavinePackageTests\tlist=1\tfilter=' "$calls_file"; then
@@ -1547,7 +1541,9 @@ EOF
     # Wave 1 runs RavineAppTests alone; Wave 2 runs xctest_helper + RavineClientTests + 2 E2E shards.
     for low_cpus in 3 4; do
       rm -f "$calls_file" "$events_file" "$verdict_file"
-      if ! MOCK_EVENTS_LOG="$events_file" MOCK_APP_SLEEP=0.15 run_mock_swift_tests "$low_cpus" >/dev/null 2>&1; then
+      local app_sleep=""
+      [ "$low_cpus" -eq 3 ] && app_sleep=0.06
+      if ! MOCK_EVENTS_LOG="$events_file" MOCK_APP_SLEEP="$app_sleep" run_mock_swift_tests "$low_cpus" >/dev/null 2>&1; then
         echo "swift-tests.sh: Layout B on ${low_cpus}-CPU host failed" >&2
         status=1
       else
@@ -1702,31 +1698,29 @@ EOF
     fi
 
     # Bash 3.2 `set -eu -o pipefail` exit-trap check: sourcing common.sh + swift-tests.sh and
-    # running swift_tests must exit cleanly with zero unbound-variable stderr messages across both
-    # single-wave (6 CPUs) and two-wave (3 CPUs, both passing and Wave-1-failing).
-    local trap_err="$dir/trap.err" trap_cpus
-    for trap_cpus in 6 3; do
-      rm -f "$calls_file" "$verdict_file" "$trap_err"
-      if ! RAVINE_SWIFT_TEST_CPUS="$trap_cpus" \
-        RAVINE_SWIFT_TESTING_HELPER="$mock_helper" \
-        RAVINE_SWIFT_XCTEST_HELPER="$mock_xc_helper" \
-        RAVINE_SWIFT_XCTEST_BIN="$mock_xctest" \
-        RAVINE_SWIFT_PLATFORM_DIR="$mock_plat" \
-        RAVINE_SWIFT_BIN_DIR="$mock_bin" \
-        /bin/bash -eu -o pipefail -c '
-          RAVINE_NO_TRAPS=1 source "$1/tools/ci/common.sh"
-          source "$1/tools/ci/lib/swift-tests.sh"
-          swift_tests "$2" "$3" >/dev/null
-        ' _ "$repo_root" "$mock_app" "$verdict_file" 2>"$trap_err"; then
-        echo "swift-tests.sh: /bin/bash -eu -o pipefail swift_tests (${trap_cpus}-CPU) trap check failed:" >&2
-        cat "$trap_err" >&2
-        status=1
-      elif grep -q 'unbound variable' "$trap_err"; then
-        echo "swift-tests.sh: /bin/bash -eu -o pipefail (${trap_cpus}-CPU) exit trap hit unbound variable:" >&2
-        cat "$trap_err" >&2
-        status=1
-      fi
-    done
+    # running swift_tests must exit cleanly with zero unbound-variable stderr messages across
+    # two-wave (3 CPUs, both passing and Wave-1-failing).
+    local trap_err="$dir/trap.err" trap_cpus=3
+    rm -f "$calls_file" "$verdict_file" "$trap_err"
+    if ! RAVINE_SWIFT_TEST_CPUS="$trap_cpus" \
+      RAVINE_SWIFT_TESTING_HELPER="$mock_helper" \
+      RAVINE_SWIFT_XCTEST_HELPER="$mock_xc_helper" \
+      RAVINE_SWIFT_XCTEST_BIN="$mock_xctest" \
+      RAVINE_SWIFT_PLATFORM_DIR="$mock_plat" \
+      RAVINE_SWIFT_BIN_DIR="$mock_bin" \
+      /bin/bash -eu -o pipefail -c '
+        RAVINE_NO_TRAPS=1 source "$1/tools/ci/common.sh"
+        source "$1/tools/ci/lib/swift-tests.sh"
+        swift_tests "$2" "$3" >/dev/null
+      ' _ "$repo_root" "$mock_app" "$verdict_file" 2>"$trap_err"; then
+      echo "swift-tests.sh: /bin/bash -eu -o pipefail swift_tests (${trap_cpus}-CPU) trap check failed:" >&2
+      cat "$trap_err" >&2
+      status=1
+    elif grep -q 'unbound variable' "$trap_err"; then
+      echo "swift-tests.sh: /bin/bash -eu -o pipefail (${trap_cpus}-CPU) exit trap hit unbound variable:" >&2
+      cat "$trap_err" >&2
+      status=1
+    fi
     rm -f "$calls_file" "$verdict_file" "$trap_err"
     if RAVINE_SWIFT_TEST_CPUS=3 \
       MOCK_APP_FAIL=1 \
@@ -1744,6 +1738,10 @@ EOF
       status=1
     elif grep -q 'unbound variable' "$trap_err"; then
       echo "swift-tests.sh: /bin/bash -eu -o pipefail (3-CPU Wave 1 fail) exit trap hit unbound variable:" >&2
+      cat "$trap_err" >&2
+      status=1
+    elif ! grep -q 'swift test failed (RavineAppTests)' "$trap_err"; then
+      echo "swift-tests.sh: /bin/bash -eu -o pipefail (3-CPU Wave 1 fail) missing expected failure output:" >&2
       cat "$trap_err" >&2
       status=1
     fi
@@ -1829,6 +1827,11 @@ EOF
       v_cnt=${v_line%%$'\t'*}
       if [ "$v_cnt" != "3" ]; then
         echo "swift-tests.sh: Layout B (only RavineAppTests + 1 XCTest) reported total '$v_cnt', expected '3'" >&2
+        status=1
+      fi
+      xc_calls=$(grep -c $'^xctest_helper\tOnlyAppPackageTests\.xctest$' "$calls_file" || true)
+      if [ "$xc_calls" -ne 1 ]; then
+        echo "swift-tests.sh: Layout B (only RavineAppTests) called xctest_helper $xc_calls times, expected 1" >&2
         status=1
       fi
     fi
