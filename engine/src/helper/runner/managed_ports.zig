@@ -1754,8 +1754,10 @@ fn nextId(next_id: *u64) u64 {
     return id;
 }
 
-/// A non-zero port distinct from `port` (for small non-zero `offset`), avoiding wrapping to 0.
+/// A non-zero port distinct from `port` (for `0 < offset < 65535`), avoiding wrapping to 0.
 fn otherPort(port: u16, offset: u16) u16 {
+    std.debug.assert(offset > 0);
+    std.debug.assert(offset < 65535);
     const base: u32 = if (port == 0) 0 else @as(u32, port) - 1;
     return @intCast(((base + offset) % 65535) + 1);
 }
@@ -1882,13 +1884,27 @@ test "a forward bridges the Mac's port to the guest's, refuses while paused, and
     try ports.open(reopen_id, .forward, guest_port, host_port);
     // Another program holding [::1] at a port refuses the open: a browser asks ::1 first.
     {
-        const held6 = try bindLoopback(true, 0);
-        defer sys.close(held6);
-        var v6addr: c.sockaddr.in6 = undefined;
-        var v6len: c.socklen_t = @sizeOf(c.sockaddr.in6);
-        try testing.expectEqual(@as(c_int, 0), c.getsockname(held6, @ptrCast(&v6addr), &v6len));
-        const v6_port = std.mem.bigToNative(u16, v6addr.port);
-        try testing.expectError(error.BindFailed, ports.open(nextId(&next_id), .forward, otherPort(guest_port, 2), v6_port));
+        var checked_v6 = false;
+        var tries: usize = 0;
+        while (tries < 8) : (tries += 1) {
+            const held6 = bindLoopback(true, 0) catch |err| switch (err) {
+                error.NoIpv6 => {
+                    checked_v6 = true;
+                    break;
+                },
+                else => return err,
+            };
+            defer sys.close(held6);
+            var v6addr: c.sockaddr.in6 = undefined;
+            var v6len: c.socklen_t = @sizeOf(c.sockaddr.in6);
+            try testing.expectEqual(@as(c_int, 0), c.getsockname(held6, @ptrCast(&v6addr), &v6len));
+            const v6_port = std.mem.bigToNative(u16, v6addr.port);
+            if (v6_port == guest_port) continue;
+            try testing.expectError(error.BindFailed, ports.open(nextId(&next_id), .forward, otherPort(guest_port, 2), v6_port));
+            checked_v6 = true;
+            break;
+        }
+        try testing.expect(checked_v6);
     }
     // A port the Mac holds is refused, and so is the id from then on.
     const refused_id = nextId(&next_id);
@@ -2114,7 +2130,8 @@ test "the preview bridges its computer's open ports, hands CONNECT to the bounda
     var next_id: u64 = 1;
     const forward_port = (try openFresh(&ports, &next_id, .forward, guest_port)).port;
     const proxy = (try openFresh(&ports, &next_id, .preview, 0)).port;
-    try testing.expectError(error.InUse, ports.open(nextId(&next_id), .preview, 0, otherPort(proxy, 1)));
+    const second_proxy = if (otherPort(proxy, 1) == forward_port) otherPort(proxy, 2) else otherPort(proxy, 1);
+    try testing.expectError(error.InUse, ports.open(nextId(&next_id), .preview, 0, second_proxy));
 
     var out: [1100]u8 = undefined;
     var req_buf: [256]u8 = undefined;
