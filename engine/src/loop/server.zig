@@ -4527,18 +4527,7 @@ const HostCalls = struct {
     }
 };
 
-fn readsLife(setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator) !void {
-    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
-    defer sim.deinit();
-    const ops = sim.ops();
-    const e = try setup_gpa.create(Engine);
-    defer setup_gpa.destroy(e);
-    try readyForReadsWith(e, setup_gpa, gpa, &ops);
-    defer {
-        e.dropIndexes();
-        e.rt.close(.crash);
-        setup_gpa.destroy(e.reply);
-    }
+fn runReadsLifeOn(e: *Engine, gpa: std.mem.Allocator) !void {
     try shippedExtensionsOnly(e, gpa);
     defer e.registry.deinit();
     // A driver whose computers' records hold file changes: `checkpoints.diff` reads them.
@@ -4605,7 +4594,39 @@ fn readsLife(setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator) !void {
 }
 
 test "the answers to every read and to an export, every allocation failed" {
-    try @import("server_test.zig").checkAllAllocationFailuresParallel(readsLife, std.Thread.getCpuCount() catch 4, struct {
+    const Fixture = struct {
+        setup_gpa: std.mem.Allocator,
+        sim: io.sim_sys.SimSys,
+        ops: sys.Sys,
+        e: *Engine,
+
+        pub fn init(self: *@This(), setup_gpa: std.mem.Allocator) !void {
+            self.setup_gpa = setup_gpa;
+            self.sim = .init(setup_gpa, .{});
+            errdefer self.sim.deinit();
+            self.ops = self.sim.ops();
+            self.e = try setup_gpa.create(Engine);
+            errdefer setup_gpa.destroy(self.e);
+            try readyForReadsWith(self.e, setup_gpa, setup_gpa, &self.ops);
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.e.dropIndexes();
+            self.e.rt.close(.crash);
+            self.setup_gpa.destroy(self.e.reply);
+            self.setup_gpa.destroy(self.e);
+            self.sim.deinit();
+        }
+
+        pub fn step(self: *@This(), gpa: std.mem.Allocator) !void {
+            removeStaging(&self.ops, "/out");
+            self.e.gpa = gpa;
+            defer self.e.gpa = self.setup_gpa;
+            defer self.e.dropIndexes();
+            try runReadsLifeOn(self.e, gpa);
+        }
+    };
+    try @import("server_test.zig").checkAllAllocationFailuresWithFixture(Fixture, std.Thread.getCpuCount() catch 4, struct {
         fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
             var threads: [16]std.Thread = undefined;
             var spawned: usize = 0;
@@ -4623,148 +4644,246 @@ test "the answers to every read and to an export, every allocation failed" {
 }
 
 test "a read the engine has no memory to answer closes its connection, and the engine goes on" {
-    const setup_gpa = std.testing.allocator;
-    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
-    defer sim.deinit();
-    const ops = sim.ops();
-    var failing: std.testing.FailingAllocator = .init(setup_gpa, .{});
-    const e = try setup_gpa.create(Engine);
-    defer setup_gpa.destroy(e);
-    try readyForReads(e, failing.allocator(), &ops);
-    defer {
-        e.dropIndexes();
-        e.rt.close(.crash);
-        setup_gpa.destroy(e.reply);
-    }
-    try shippedExtensionsOnly(e, failing.allocator());
-    defer e.registry.deinit();
-    e.stats = .{};
-    e.read_request = try setup_gpa.create(api.Read);
-    defer setup_gpa.destroy(e.read_request);
-    e.out_buf = try setup_gpa.create(socket.FrameBuf);
-    defer setup_gpa.destroy(e.out_buf);
-    e.projection = try setup_gpa.create(core.projection.Projection);
-    defer setup_gpa.destroy(e.projection);
-    e.chunk = try setup_gpa.create(api.StateChunk);
-    defer setup_gpa.destroy(e.chunk);
-    const main = e.rt.state().computers.items[0].id;
-    // From `main` through `fork`, dropped, to `grand`.
-    const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
-    // Reads that take memory to answer: the whole state, a list made from the record, an export
-    // of one receipt and of one across forks, the engine's whole record, and the panels, one of
-    // them folded over a computer's record.
-    const reads = [_]api.ReadCall{
-        .{ .engine = .snapshot },
-        .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
-        .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
-        .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
-        .{ .record = .{ .query = .{ .computer = null, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
-        .{ .panels = .{ .list = .{ .where = null } } },
-        .{ .panels = .{ .show = .{ .computer = main, .extension = try api.ExtensionId.init("anthropic"), .panel = try api.PanelId.init("anthropic-traffic") } } },
-    };
-    for (reads) |read_call| {
-        // The read with its first allocation failed, then its second, and so on, until it runs
-        // with every allocation it makes.
-        var at: usize = 0;
-        while (true) : (at += 1) {
+    const Fixture = struct {
+        pub const item_count = 7;
+
+        setup_gpa: std.mem.Allocator,
+        sim: io.sim_sys.SimSys,
+        ops: sys.Sys,
+        e: *Engine,
+        reads: [item_count]api.ReadCall,
+
+        pub fn init(self: *@This(), setup_gpa: std.mem.Allocator) !void {
+            self.setup_gpa = setup_gpa;
+            self.sim = .init(setup_gpa, .{});
+            errdefer self.sim.deinit();
+            self.ops = self.sim.ops();
+            self.e = try setup_gpa.create(Engine);
+            errdefer setup_gpa.destroy(self.e);
+            try readyForReadsWith(self.e, setup_gpa, setup_gpa, &self.ops);
+            errdefer {
+                self.e.dropIndexes();
+                self.e.rt.close(.crash);
+                setup_gpa.destroy(self.e.reply);
+            }
+            try shippedExtensionsOnly(self.e, setup_gpa);
+            errdefer self.e.registry.deinit();
+            self.e.stats = .{};
+            self.e.read_request = try setup_gpa.create(api.Read);
+            errdefer setup_gpa.destroy(self.e.read_request);
+            self.e.out_buf = try setup_gpa.create(socket.FrameBuf);
+            errdefer setup_gpa.destroy(self.e.out_buf);
+            self.e.projection = try setup_gpa.create(core.projection.Projection);
+            errdefer setup_gpa.destroy(self.e.projection);
+            self.e.chunk = try setup_gpa.create(api.StateChunk);
+            errdefer setup_gpa.destroy(self.e.chunk);
+            const main = self.e.rt.state().computers.items[0].id;
+            // From `main` through `fork`, dropped, to `grand`.
+            const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
+            // Reads that take memory to answer: the whole state, a list made from the record, an export
+            // of one receipt and of one across forks, the engine's whole record, and the panels, one of
+            // them folded over a computer's record.
+            self.reads = .{
+                .{ .engine = .snapshot },
+                .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
+                .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
+                .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
+                .{ .record = .{ .query = .{ .computer = null, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
+                .{ .panels = .{ .list = .{ .where = null } } },
+                .{ .panels = .{ .show = .{ .computer = main, .extension = try api.ExtensionId.init("anthropic"), .panel = try api.PanelId.init("anthropic-traffic") } } },
+            };
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.e.dropIndexes();
+            self.setup_gpa.destroy(self.e.chunk);
+            self.setup_gpa.destroy(self.e.projection);
+            self.setup_gpa.destroy(self.e.out_buf);
+            self.setup_gpa.destroy(self.e.read_request);
+            self.e.registry.deinit();
+            self.e.rt.close(.crash);
+            self.setup_gpa.destroy(self.e.reply);
+            self.setup_gpa.destroy(self.e);
+            self.sim.deinit();
+        }
+
+        fn runRead(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, fail_at: ?usize) !bool {
+            const read_call = self.reads[item_idx];
             var fds: [2]sys.Fd = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
             defer sys.close(fds[1]);
             var c: Conn = .{ .fd = fds[0], .ready = true };
             // As every connection of the engine: an answer larger than the socket holds waits in
             // the connection's queue, never in a send.
+            errdefer if (c.live()) self.e.closeConn(&c);
             try socket.setNonBlocking(c.fd);
             var body_buf: [256]u8 = undefined;
-            const request: api.Read = .{ .history = e.rt.state().history, .call = read_call };
+            const request: api.Read = .{ .history = self.e.rt.state().history, .call = read_call };
             const body = try api.encodeToBuffer(api.Read, &request, &body_buf);
             const msg: socket.Message = .{
                 .header = .{ .version = api.version, .kind = .read, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = 0, .number = 0 },
                 .body = body,
             };
-            failing.fail_index = failing.alloc_index + at;
+            self.e.gpa = failing.allocator();
+            defer self.e.gpa = self.setup_gpa;
+            defer self.e.dropIndexes();
+            failing.fail_index = if (fail_at) |at| failing.alloc_index + at else std.math.maxInt(usize);
             failing.has_induced_failure = false;
-            const closed = e.stats.load(.closed_out_of_memory);
-            e.read(&c, &msg);
+            const closed = self.e.stats.load(.closed_out_of_memory);
+            self.e.read(&c, &msg);
             failing.fail_index = std.math.maxInt(usize);
             const memory = !failing.has_induced_failure;
             // Without memory the read is not answered: its connection is closed, and its client
             // sends it again. With memory, the same engine answers it.
             const live = c.live();
-            if (live) e.closeConn(&c);
+            if (live) self.e.closeConn(&c);
             if (live != memory) {
-                std.debug.print("{t} with allocation {d} failed {}: the connection is live {}\n", .{ std.meta.activeTag(read_call), at, !memory, live });
+                std.debug.print("{t} with allocation {?d} failed {}: the connection is live {}\n", .{ std.meta.activeTag(read_call), fail_at, !memory, live });
                 return error.TestUnexpectedResult;
             }
-            try std.testing.expectEqual(closed + @intFromBool(!memory), e.stats.load(.closed_out_of_memory));
-            if (memory) {
-                // The read was failed at each allocation it makes, at least one.
-                try std.testing.expect(at > 0);
-                break;
+            try std.testing.expectEqual(closed + @intFromBool(!memory), self.e.stats.load(.closed_out_of_memory));
+            return memory;
+        }
+
+        pub fn probeItem(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator) !usize {
+            try std.testing.expect(try self.runRead(item_idx, failing, null));
+            try std.testing.expect(failing.alloc_index > 0);
+            return failing.alloc_index;
+        }
+
+        pub fn checkAt(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, at: usize, is_final: bool) !void {
+            const memory = try self.runRead(item_idx, failing, at);
+            if (memory != is_final) {
+                std.debug.print("{t} with allocation {d} expected memory={} got {}\n", .{ std.meta.activeTag(self.reads[item_idx]), at, is_final, memory });
+                return error.TestUnexpectedResult;
             }
         }
-    }
+    };
+    try @import("server_test.zig").runIndexedOomSweepParallel(Fixture, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                        f(c, idx);
+                    }
+                }.call, .{ step, ctx, i });
+                spawned += 1;
+            }
+        }
+    }.spawn);
 }
 
 test "an extension's list or inspection the engine has no memory to answer closes its connection, and the engine goes on" {
-    const setup_gpa = std.testing.allocator;
-    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
-    defer sim.deinit();
-    const ops = sim.ops();
-    var failing: std.testing.FailingAllocator = .init(setup_gpa, .{});
-    const e = try setup_gpa.create(Engine);
-    defer setup_gpa.destroy(e);
-    try readyForReads(e, failing.allocator(), &ops);
-    defer {
-        e.dropIndexes();
-        e.rt.close(.crash);
-        setup_gpa.destroy(e.reply);
-    }
-    e.stats = .{};
-    e.registry = .init(failing.allocator());
-    defer e.registry.deinit();
-    try e.registry.loadShipped();
-    e.store_refused = null;
-    e.disk_store = .{};
-    e.out_buf = try setup_gpa.create(socket.FrameBuf);
-    defer setup_gpa.destroy(e.out_buf);
-    e.read_request = try setup_gpa.create(api.Read);
-    defer setup_gpa.destroy(e.read_request);
-    const main = e.rt.state().computers.items[0].id;
-    const reads = [_]api.ReadCall{
-        .{ .extensions = .list },
-        .{ .extensions = .{ .inspect = .{ .id = try api.ExtensionId.init("anthropic"), .computer = main } } },
-    };
-    for (reads) |read_call| {
-        var at: usize = 0;
-        while (true) : (at += 1) {
+    const Fixture = struct {
+        pub const item_count = 2;
+
+        setup_gpa: std.mem.Allocator,
+        sim: io.sim_sys.SimSys,
+        ops: sys.Sys,
+        e: *Engine,
+        reads: [item_count]api.ReadCall,
+
+        pub fn init(self: *@This(), setup_gpa: std.mem.Allocator) !void {
+            self.setup_gpa = setup_gpa;
+            self.sim = .init(setup_gpa, .{});
+            errdefer self.sim.deinit();
+            self.ops = self.sim.ops();
+            self.e = try setup_gpa.create(Engine);
+            errdefer setup_gpa.destroy(self.e);
+            try readyForReadsWith(self.e, setup_gpa, setup_gpa, &self.ops);
+            errdefer {
+                self.e.dropIndexes();
+                self.e.rt.close(.crash);
+                setup_gpa.destroy(self.e.reply);
+            }
+            self.e.stats = .{};
+            self.e.registry = .init(setup_gpa);
+            errdefer self.e.registry.deinit();
+            try self.e.registry.loadShipped();
+            self.e.store_refused = null;
+            self.e.disk_store = .{};
+            self.e.out_buf = try setup_gpa.create(socket.FrameBuf);
+            errdefer setup_gpa.destroy(self.e.out_buf);
+            self.e.read_request = try setup_gpa.create(api.Read);
+            errdefer setup_gpa.destroy(self.e.read_request);
+            const main = self.e.rt.state().computers.items[0].id;
+            self.reads = .{
+                .{ .extensions = .list },
+                .{ .extensions = .{ .inspect = .{ .id = try api.ExtensionId.init("anthropic"), .computer = main } } },
+            };
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.e.dropIndexes();
+            self.setup_gpa.destroy(self.e.read_request);
+            self.setup_gpa.destroy(self.e.out_buf);
+            self.e.registry.deinit();
+            self.e.rt.close(.crash);
+            self.setup_gpa.destroy(self.e.reply);
+            self.setup_gpa.destroy(self.e);
+            self.sim.deinit();
+        }
+
+        fn runRead(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, fail_at: ?usize) !bool {
+            const read_call = self.reads[item_idx];
             var fds: [2]sys.Fd = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
             defer sys.close(fds[1]);
             var c: Conn = .{ .fd = fds[0], .ready = true };
+            errdefer if (c.live()) self.e.closeConn(&c);
             try socket.setNonBlocking(c.fd);
             var body_buf: [256]u8 = undefined;
-            const request: api.Read = .{ .history = e.rt.state().history, .call = read_call };
+            const request: api.Read = .{ .history = self.e.rt.state().history, .call = read_call };
             const body = try api.encodeToBuffer(api.Read, &request, &body_buf);
             const msg: socket.Message = .{
                 .header = .{ .version = api.version, .kind = .read, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = 0, .number = 0 },
                 .body = body,
             };
-            failing.fail_index = failing.alloc_index + at;
+            self.e.gpa = failing.allocator();
+            defer self.e.gpa = self.setup_gpa;
+            defer self.e.dropIndexes();
+            failing.fail_index = if (fail_at) |at| failing.alloc_index + at else std.math.maxInt(usize);
             failing.has_induced_failure = false;
-            const closed = e.stats.load(.closed_out_of_memory);
-            e.read(&c, &msg);
+            const closed = self.e.stats.load(.closed_out_of_memory);
+            self.e.read(&c, &msg);
             failing.fail_index = std.math.maxInt(usize);
             const memory = !failing.has_induced_failure;
             const live = c.live();
-            if (live) e.closeConn(&c);
+            if (live) self.e.closeConn(&c);
             try std.testing.expectEqual(memory, live);
-            try std.testing.expectEqual(closed + @intFromBool(!memory), e.stats.load(.closed_out_of_memory));
-            if (memory) {
-                try std.testing.expect(at > 0);
-                break;
+            try std.testing.expectEqual(closed + @intFromBool(!memory), self.e.stats.load(.closed_out_of_memory));
+            return memory;
+        }
+
+        pub fn probeItem(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator) !usize {
+            try std.testing.expect(try self.runRead(item_idx, failing, null));
+            try std.testing.expect(failing.alloc_index > 0);
+            return failing.alloc_index;
+        }
+
+        pub fn checkAt(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, at: usize, is_final: bool) !void {
+            const memory = try self.runRead(item_idx, failing, at);
+            try std.testing.expectEqual(is_final, memory);
+        }
+    };
+    try @import("server_test.zig").runIndexedOomSweepParallel(Fixture, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                        f(c, idx);
+                    }
+                }.call, .{ step, ctx, i });
+                spawned += 1;
             }
         }
-    }
+    }.spawn);
 }
 
 test "a follower that takes its events is active, and one that stopped reading is closed first to make room" {
@@ -5213,28 +5332,7 @@ fn writeRecord(e: *Engine, computer: u64, added: ?[]const struct { []const u8, s
     try scope.commit();
 }
 
-/// Reads of lineages whose records the test wrote, `gpa` what the reads allocate with.
-fn lineageReads(gpa: std.mem.Allocator) !void {
-    return lineageReadsWith(std.testing.allocator, gpa);
-}
-
-fn lineageReadsWith(setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator) !void {
-    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
-    defer sim.deinit();
-    const ops = sim.ops();
-    const e = try setup_gpa.create(Engine);
-    defer setup_gpa.destroy(e);
-    try readyForReadsWith(e, setup_gpa, gpa, &ops);
-    defer {
-        e.dropIndexes();
-        e.rt.close(.crash);
-        setup_gpa.destroy(e.reply);
-    }
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var loaded: Engine.Loaded = .{};
-    defer loaded.deinit(gpa);
+fn setupLineageRecords(e: *Engine) !void {
     const int = struct {
         fn of(n: i64) std.json.Value {
             return .{ .integer = n };
@@ -5273,6 +5371,14 @@ fn lineageReadsWith(setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator) !void 
     try writeRecord(e, 62, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(6) } }, 112);
     // Set up, not forked: no earlier checkpoint is in its past.
     try writeRecord(e, 61, &.{ .{ "parent_computer", .null }, .{ "parent_checkpoint", .null } }, 111);
+}
+
+fn checkLineageReadsOn(e: *Engine, gpa: std.mem.Allocator) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
 
     for ([_]u64{ 50, 52, 53, 54, 57, 58, 56 }) |computer| {
         std.testing.expectEqual(api.ErrorCode.log_damaged, try refusalFor(e, arena, &loaded, spanOf(computer, 1, computer + 50))) catch |err| {
@@ -5296,12 +5402,66 @@ fn lineageReadsWith(setup_gpa: std.mem.Allocator, gpa: std.mem.Allocator) !void 
     try expectSameLines(&.{try recordSpan(e, arena, &loaded, 60, null, 110)}, held.lines);
 }
 
+/// Reads of lineages whose records the test wrote, `gpa` what the reads allocate with.
+fn lineageReads(gpa: std.mem.Allocator) !void {
+    const setup_gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try setup_gpa.create(Engine);
+    defer setup_gpa.destroy(e);
+    try readyForReadsWith(e, setup_gpa, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        setup_gpa.destroy(e.reply);
+    }
+    try setupLineageRecords(e);
+    try checkLineageReadsOn(e, gpa);
+}
+
 test "a lineage whose records do not agree is damage, and one written before parents were named is followed" {
     try lineageReads(std.testing.allocator);
 }
 
 test "lineages read across records the test wrote, every allocation failed" {
-    try @import("server_test.zig").checkAllAllocationFailuresParallel(lineageReadsWith, std.Thread.getCpuCount() catch 4, struct {
+    const Fixture = struct {
+        setup_gpa: std.mem.Allocator,
+        sim: io.sim_sys.SimSys,
+        ops: sys.Sys,
+        e: *Engine,
+
+        pub fn init(self: *@This(), setup_gpa: std.mem.Allocator) !void {
+            self.setup_gpa = setup_gpa;
+            self.sim = .init(setup_gpa, .{});
+            errdefer self.sim.deinit();
+            self.ops = self.sim.ops();
+            self.e = try setup_gpa.create(Engine);
+            errdefer setup_gpa.destroy(self.e);
+            try readyForReadsWith(self.e, setup_gpa, setup_gpa, &self.ops);
+            errdefer {
+                self.e.dropIndexes();
+                self.e.rt.close(.crash);
+                setup_gpa.destroy(self.e.reply);
+            }
+            try setupLineageRecords(self.e);
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.e.dropIndexes();
+            self.e.rt.close(.crash);
+            self.setup_gpa.destroy(self.e.reply);
+            self.setup_gpa.destroy(self.e);
+            self.sim.deinit();
+        }
+
+        pub fn step(self: *@This(), gpa: std.mem.Allocator) !void {
+            self.e.gpa = gpa;
+            defer self.e.dropIndexes();
+            try checkLineageReadsOn(self.e, gpa);
+        }
+    };
+    try @import("server_test.zig").checkAllAllocationFailuresWithFixture(Fixture, std.Thread.getCpuCount() catch 4, struct {
         fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
             var threads: [16]std.Thread = undefined;
             var spawned: usize = 0;
@@ -5494,15 +5654,19 @@ fn answerBytes(e: *Engine, call: *const api.ReadCall) ![]u8 {
     };
 }
 
-/// Answers `call` with what the engine kept of each record, then with what an engine started
-/// now would make of them, and expects the same bytes.
-fn expectKeptAsMadeAnew(e: *Engine, call: *const api.ReadCall) !void {
+/// Answers `call` with what the engine kept of each record, then with `fresh` (the indexes an
+/// engine started at this step makes from the files on disk), and expects the same bytes.
+fn expectKeptAsMadeAnew(
+    e: *Engine,
+    fresh: *std.AutoHashMapUnmanaged(u64, *receipt_index.Index),
+    call: *const api.ReadCall,
+) !void {
     const kept = try answerBytes(e, call);
     defer e.gpa.free(kept);
     const held = e.indexes;
-    e.indexes = .empty;
+    e.indexes = fresh.*;
     defer {
-        e.dropIndexes();
+        fresh.* = e.indexes;
         e.indexes = held;
     }
     const anew = try answerBytes(e, call);
@@ -5514,83 +5678,97 @@ fn expectKeptAsMadeAnew(e: *Engine, call: *const api.ReadCall) !void {
 }
 
 /// Every read of checkpoints and receipts of computers 1 to `computers`, and of checkpoints 1 to
-/// `checkpoints` and one past them, held to `expectKeptAsMadeAnew`.
+/// `checkpoints` and one past them, held to `expectKeptAsMadeAnew` against an index map built
+/// anew from the files at this step.
 fn expectIndexesAsMadeAnew(e: *Engine, computers: u64, checkpoints: u64) !void {
+    var fresh: std.AutoHashMapUnmanaged(u64, *receipt_index.Index) = .empty;
+    defer {
+        const held = e.indexes;
+        e.indexes = fresh;
+        e.dropIndexes();
+        e.indexes = held;
+    }
     var c: u64 = 1;
     while (c <= computers) : (c += 1) {
         const id: api.ComputerId = @fromBackingInt(c);
         for ([_]?u64{ null, 1 }) |after| {
-            try expectKeptAsMadeAnew(e, &.{ .checkpoints = .{ .list = .{ .computer = id, .after = if (after) |a| @fromBackingInt(a) else null } } });
-            try expectKeptAsMadeAnew(e, &.{ .receipts = .{ .list = .{ .computer = id, .since_ns = null, .until_ns = null, .after = if (after) |a| @fromBackingInt(a) else null } } });
+            try expectKeptAsMadeAnew(e, &fresh, &.{ .checkpoints = .{ .list = .{ .computer = id, .after = if (after) |a| @fromBackingInt(a) else null } } });
+            try expectKeptAsMadeAnew(e, &fresh, &.{ .receipts = .{ .list = .{ .computer = id, .since_ns = null, .until_ns = null, .after = if (after) |a| @fromBackingInt(a) else null } } });
         }
         var from: u64 = 1;
         while (from <= checkpoints) : (from += 1) {
             var to: u64 = 1;
             while (to <= checkpoints + 1) : (to += 1) {
-                try expectKeptAsMadeAnew(e, &.{ .receipts = .{ .get = .{ .between = .{ .computer = id, .from = @fromBackingInt(from), .to = @fromBackingInt(to) } } } });
+                try expectKeptAsMadeAnew(e, &fresh, &.{ .receipts = .{ .get = .{ .between = .{ .computer = id, .from = @fromBackingInt(from), .to = @fromBackingInt(to) } } } });
             }
         }
     }
     var cp: u64 = 1;
     while (cp <= checkpoints + 1) : (cp += 1) {
-        try expectKeptAsMadeAnew(e, &.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(cp) } } });
-        try expectKeptAsMadeAnew(e, &.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(cp) }, .format = .jsonl, .include_record = true, .include_diffs = true, .dest_path = null } } });
+        try expectKeptAsMadeAnew(e, &fresh, &.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(cp) } } });
+        try expectKeptAsMadeAnew(e, &fresh, &.{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(cp) }, .format = .jsonl, .include_record = true, .include_diffs = true, .dest_path = null } } });
     }
 }
 
 test "the index of each record, kept between reads as the record grows, answers as one made anew" {
-    const gpa = std.testing.allocator;
-    var sim: io.sim_sys.SimSys = .init(gpa, .{});
-    defer sim.deinit();
-    const ops = sim.ops();
-    const e = try gpa.create(Engine);
-    defer gpa.destroy(e);
-    var host = try openForReads(e, gpa, &ops);
-    defer {
-        e.dropIndexes();
-        e.rt.close(.crash);
-        gpa.destroy(e.reply);
-    }
-    const id = struct {
-        fn computer(n: u64) api.ComputerId {
-            return @fromBackingInt(n);
+    var pool = @import("server_test.zig").PoolAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const gpa = pool.allocator();
+    {
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        const ops = sim.ops();
+        const e = try gpa.create(Engine);
+        defer gpa.destroy(e);
+        var host = try openForReadsWith(e, gpa, gpa, &ops);
+        defer {
+            e.dropIndexes();
+            e.rt.close(.crash);
+            gpa.destroy(e.reply);
         }
-        fn checkpoint(n: u64) api.CheckpointId {
-            return @fromBackingInt(n);
-        }
-    };
-    // Each call, then every read, with each record's index kept from the reads before it: lines
-    // taken by checkpoints, restores, forks that inherit a parent's checkpoints, and drops.
-    const Step = struct { call: api.MutationCall, computers: u64, checkpoints: u64 };
-    const steps = [_]Step{
-        .{ .call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }, .computers = 1, .checkpoints = 0 },
-        .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(1), .label = try api.Label.init("one") } } }, .computers = 1, .checkpoints = 1 },
-        .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(1), .label = null } } }, .computers = 1, .checkpoints = 2 },
-        .{ .call = .{ .checkpoints = .{ .restore = .{ .computer = id.computer(1), .checkpoint = id.checkpoint(1) } } }, .computers = 1, .checkpoints = 3 },
-        .{ .call = .{ .checkpoints = .{ .fork = .{ .computer = id.computer(1), .checkpoint = id.checkpoint(2), .name = try api.ComputerName.init("fork") } } }, .computers = 2, .checkpoints = 3 },
-        .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(2), .label = try api.Label.init("on the fork") } } }, .computers = 2, .checkpoints = 4 },
-        .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(1), .label = try api.Label.init("main again") } } }, .computers = 2, .checkpoints = 5 },
-        .{ .call = .{ .checkpoints = .{ .fork = .{ .computer = id.computer(2), .checkpoint = id.checkpoint(1), .name = try api.ComputerName.init("grand") } } }, .computers = 3, .checkpoints = 5 },
-        .{ .call = .{ .computers = .{ .drop = .{ .computer = id.computer(2) } } }, .computers = 3, .checkpoints = 6 },
-        .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(3), .label = try api.Label.init("grand's") } } }, .computers = 3, .checkpoints = 7 },
-        .{ .call = .{ .checkpoints = .{ .restore = .{ .computer = id.computer(3), .checkpoint = id.checkpoint(1) } } }, .computers = 3, .checkpoints = 8 },
-    };
-    try expectIndexesAsMadeAnew(e, 1, 0);
-    for (steps, 0..) |step, i| {
-        try host.run(step.call);
-        expectIndexesAsMadeAnew(e, step.computers, step.checkpoints + 1) catch |err| {
-            std.debug.print("after step {d}\n", .{i});
-            return err;
+        const id = struct {
+            fn computer(n: u64) api.ComputerId {
+                return @fromBackingInt(n);
+            }
+            fn checkpoint(n: u64) api.CheckpointId {
+                return @fromBackingInt(n);
+            }
         };
+        // Each call, then every read, with each record's index kept from the reads before it: lines
+        // taken by checkpoints, restores, forks that inherit a parent's checkpoints, and drops.
+        const Step = struct { call: api.MutationCall, computers: u64, checkpoints: u64 };
+        const steps = [_]Step{
+            .{ .call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }, .computers = 1, .checkpoints = 0 },
+            .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(1), .label = try api.Label.init("one") } } }, .computers = 1, .checkpoints = 1 },
+            .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(1), .label = null } } }, .computers = 1, .checkpoints = 2 },
+            .{ .call = .{ .checkpoints = .{ .restore = .{ .computer = id.computer(1), .checkpoint = id.checkpoint(1) } } }, .computers = 1, .checkpoints = 3 },
+            .{ .call = .{ .checkpoints = .{ .fork = .{ .computer = id.computer(1), .checkpoint = id.checkpoint(2), .name = try api.ComputerName.init("fork") } } }, .computers = 2, .checkpoints = 3 },
+            .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(2), .label = try api.Label.init("on the fork") } } }, .computers = 2, .checkpoints = 4 },
+            .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(1), .label = try api.Label.init("main again") } } }, .computers = 2, .checkpoints = 5 },
+            .{ .call = .{ .checkpoints = .{ .fork = .{ .computer = id.computer(2), .checkpoint = id.checkpoint(1), .name = try api.ComputerName.init("grand") } } }, .computers = 3, .checkpoints = 5 },
+            .{ .call = .{ .computers = .{ .drop = .{ .computer = id.computer(2) } } }, .computers = 3, .checkpoints = 6 },
+            .{ .call = .{ .checkpoints = .{ .create = .{ .computer = id.computer(3), .label = try api.Label.init("grand's") } } }, .computers = 3, .checkpoints = 7 },
+            .{ .call = .{ .checkpoints = .{ .restore = .{ .computer = id.computer(3), .checkpoint = id.checkpoint(1) } } }, .computers = 3, .checkpoints = 8 },
+        };
+        try expectIndexesAsMadeAnew(e, 1, 0);
+        for (steps, 0..) |step, i| {
+            try host.run(step.call);
+            expectIndexesAsMadeAnew(e, step.computers, step.checkpoints + 1) catch |err| {
+                std.debug.print("after step {d}\n", .{i});
+                return err;
+            };
+        }
+        // Started again: the indexes are made from the files, then kept as the record grows.
+        e.dropIndexes();
+        e.rt.close(.clean);
+        try e.rt.open(gpa, &ops, .{ .data = "/data", .segment_size_max = 700 });
+        try expectIndexesAsMadeAnew(e, 3, 9);
+        var again = try openSession(e);
+        again.setup_gpa = gpa;
+        try again.run(.{ .checkpoints = .{ .create = .{ .computer = id.computer(1), .label = try api.Label.init("after a start") } } });
+        try expectIndexesAsMadeAnew(e, 3, 10);
     }
-    // Started again: the indexes are made from the files, then kept as the record grows.
-    e.dropIndexes();
-    e.rt.close(.clean);
-    try e.rt.open(gpa, &ops, .{ .data = "/data", .segment_size_max = 700 });
-    try expectIndexesAsMadeAnew(e, 3, 9);
-    var again = try openSession(e);
-    try again.run(.{ .checkpoints = .{ .create = .{ .computer = id.computer(1), .label = try api.Label.init("after a start") } } });
-    try expectIndexesAsMadeAnew(e, 3, 10);
+    try std.testing.expectEqual(@as(usize, 0), pool.live_allocs);
 }
 
 /// A new session of the host on the engine's runtime.
@@ -5601,60 +5779,117 @@ fn openSession(e: *Engine) !HostCalls {
 }
 
 test "an index whose making ran out of memory part way is finished by the next read, and answers as one made whole" {
-    const setup_gpa = std.testing.allocator;
-    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
-    defer sim.deinit();
-    const ops = sim.ops();
-    var failing: std.testing.FailingAllocator = .init(setup_gpa, .{});
-    const e = try setup_gpa.create(Engine);
-    defer setup_gpa.destroy(e);
-    try readyForReads(e, failing.allocator(), &ops);
-    defer {
-        e.dropIndexes();
-        e.rt.close(.crash);
-        setup_gpa.destroy(e.reply);
-    }
-    const main: api.ComputerId = @fromBackingInt(1);
-    const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
-    const reads = [_]api.ReadCall{
-        .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
-        .{ .receipts = .{ .list = .{ .computer = main, .since_ns = null, .until_ns = null, .after = null } } },
-        // Found by looking through every computer's index, dropped computers' too.
-        .{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(11) } } },
-        .{ .receipts = .{ .get = across } },
-        .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
-    };
-    for (&reads) |*call| {
-        e.dropIndexes();
-        const want = try answerBytes(e, call);
-        defer e.gpa.free(want);
-        // Each allocation the read makes from no index at all, failed in turn; then the same
-        // engine, with whatever it kept, reads again with memory.
-        var at: usize = 0;
-        while (true) : (at += 1) {
-            e.dropIndexes();
+    const Fixture = struct {
+        pub const item_count = 5;
+
+        setup_gpa: std.mem.Allocator,
+        sim: io.sim_sys.SimSys,
+        ops: sys.Sys,
+        e: *Engine,
+        reads: [item_count]api.ReadCall,
+        wants: [item_count][]u8,
+        wants_len: usize = 0,
+
+        pub fn init(self: *@This(), setup_gpa: std.mem.Allocator) !void {
+            self.setup_gpa = setup_gpa;
+            self.wants_len = 0;
+            self.sim = .init(setup_gpa, .{});
+            errdefer self.sim.deinit();
+            self.ops = self.sim.ops();
+            self.e = try setup_gpa.create(Engine);
+            errdefer setup_gpa.destroy(self.e);
+            try readyForReadsWith(self.e, setup_gpa, setup_gpa, &self.ops);
+            errdefer {
+                self.e.dropIndexes();
+                self.e.rt.close(.crash);
+                setup_gpa.destroy(self.e.reply);
+            }
+            const main: api.ComputerId = @fromBackingInt(1);
+            const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
+            self.reads = .{
+                .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
+                .{ .receipts = .{ .list = .{ .computer = main, .since_ns = null, .until_ns = null, .after = null } } },
+                // Found by looking through every computer's index, dropped computers' too.
+                .{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(11) } } },
+                .{ .receipts = .{ .get = across } },
+                .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
+            };
+            errdefer for (self.wants[0..self.wants_len]) |w| setup_gpa.free(w);
+            for (&self.reads, 0..) |*call, i| {
+                self.e.dropIndexes();
+                self.wants[i] = try answerBytes(self.e, call);
+                self.wants_len = i + 1;
+            }
+            self.e.dropIndexes();
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.e.dropIndexes();
+            for (self.wants[0..self.wants_len]) |w| self.setup_gpa.free(w);
+            self.e.rt.close(.crash);
+            self.setup_gpa.destroy(self.e.reply);
+            self.setup_gpa.destroy(self.e);
+            self.sim.deinit();
+        }
+
+        pub fn probeItem(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator) !usize {
+            const call = &self.reads[item_idx];
+            self.e.gpa = failing.allocator();
+            defer self.e.gpa = self.setup_gpa;
+            defer self.e.dropIndexes();
+            switch (try self.e.answer(call)) {
+                .text_chunks => |text| self.e.gpa.free(text),
+                .extension_text => |t| self.e.gpa.free(t.text),
+                .panel_text => |t| self.e.gpa.free(t.bytes),
+                .reply, .snapshot => {},
+            }
+            return failing.alloc_index;
+        }
+
+        pub fn checkAt(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, at: usize, is_final: bool) !void {
+            const call = &self.reads[item_idx];
+            self.e.gpa = failing.allocator();
+            defer self.e.gpa = self.setup_gpa;
+            defer self.e.dropIndexes();
+            // Each allocation the read makes from no index at all, failed in turn; then the same
+            // engine, with whatever it kept, reads again with memory.
             failing.fail_index = failing.alloc_index + at;
             failing.has_induced_failure = false;
-            const first = e.answer(call);
+            const first = self.e.answer(call);
             failing.fail_index = std.math.maxInt(usize);
             const struck = failing.has_induced_failure;
             if (first) |a| switch (a) {
-                .text_chunks => |text| e.gpa.free(text),
-                .extension_text => |t| e.gpa.free(t.text),
-                .panel_text => |t| e.gpa.free(t.bytes),
+                .text_chunks => |text| self.e.gpa.free(text),
+                .extension_text => |t| self.e.gpa.free(t.text),
+                .panel_text => |t| self.e.gpa.free(t.bytes),
                 .reply, .snapshot => {},
             } else |err| switch (err) {
                 error.OutOfMemory => try std.testing.expect(struck),
             }
-            const got = try answerBytes(e, call);
-            defer e.gpa.free(got);
-            std.testing.expectEqualSlices(u8, want, got) catch |err| {
+            try std.testing.expectEqual(!is_final, struck);
+            const got = try answerBytes(self.e, call);
+            defer self.e.gpa.free(got);
+            std.testing.expectEqualSlices(u8, self.wants[item_idx], got) catch |err| {
                 std.debug.print("{t}, allocation {d} failed: the next read answers otherwise\n", .{ std.meta.activeTag(call.*), at });
                 return err;
             };
-            if (!struck) break;
         }
-    }
+    };
+    try @import("server_test.zig").runIndexedOomSweepParallel(Fixture, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
+                        f(c, idx);
+                    }
+                }.call, .{ step, ctx, i });
+                spawned += 1;
+            }
+        }
+    }.spawn);
 }
 
 test "a checkpoint's label that holds a secret's value is refused by the lists, as the receipt that ends at it is" {

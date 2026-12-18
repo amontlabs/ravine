@@ -524,73 +524,198 @@ fn liveOutput(td: *testdir.TestDir, after: []const u8, args: []const []const u8)
 /// The policy `ravine proxy` runs with for computer 1.
 const policy_one: Policy = .{ .computer = 1 };
 
-fn judgeLive(td: *testdir.TestDir, after: []const u8, args: []const []const u8) !Verdict {
-    return judge(try liveOutput(td, after, args), policy_one);
-}
+const LiveCase = struct {
+    want: ?Reason,
+    after: []const u8 = "",
+    args: []const []const u8,
+    policy: Policy = policy_one,
+    want_value: ?[]const u8 = null,
+};
 
-fn expectLive(want: ?Reason, after: []const u8, args: []const []const u8) !void {
-    var td = try testdir.make();
-    defer td.remove();
-    const v = try judgeLive(&td, after, args);
-    if (want) |reason| switch (v) {
-        .refused => |r| try testing.expectEqual(reason, r.reason),
-        .allowed => return error.TestUnexpectedResult,
-    } else switch (v) {
-        .allowed => {},
-        .refused => |r| {
-            std.debug.print("refused {t} {s} {s}\n", .{ r.reason, r.key, r.value });
-            return error.TestUnexpectedResult;
-        },
+fn expectLiveParallel(cases: []const LiveCase) !void {
+    var shared_td = try testdir.make();
+    defer shared_td.remove();
+    var shared_path_buf: sys.PathBuf = undefined;
+    const shared_cfg = try testconf.write(&shared_td, &shared_path_buf, 1, "");
+
+    const workers_max = 16;
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    const worker_count = @min(cases.len, @min(workers_max, @max(@as(usize, 1), cpu_count)));
+    var next: std.atomic.Value(usize) = .init(0);
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const Worker = struct {
+        shared_cfg: [:0]const u8,
+        cases: []const LiveCase,
+        next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
+        gpa: std.heap.DebugAllocator(.{}) = .{},
+        failed: ?struct {
+            index: usize,
+            err: ?anyerror = null,
+            refused_reason: ?Reason = null,
+            refused_key_buf: [256]u8 = undefined,
+            refused_key_len: usize = 0,
+            refused_value_buf: [512]u8 = undefined,
+            refused_value_len: usize = 0,
+        } = null,
+
+        fn run(w: *@This()) void {
+            const alloc = w.gpa.allocator();
+            var out_buf: [32768]u8 = undefined;
+            var argv: [64][]const u8 = undefined;
+            argv[0] = "-F";
+            while (!w.stop.load(.acquire)) {
+                const i = w.next.fetchAdd(1, .monotonic);
+                if (i >= w.cases.len) return;
+                const tc = &w.cases[i];
+                var custom_td: ?testdir.TestDir = null;
+                defer if (custom_td) |*d| d.remove();
+                var custom_path_buf: sys.PathBuf = undefined;
+                const cfg: [:0]const u8 = if (tc.after.len == 0) w.shared_cfg else blk: {
+                    custom_td = testdir.make() catch |err| {
+                        w.failed = .{ .index = i, .err = err };
+                        w.stop.store(true, .release);
+                        return;
+                    };
+                    break :blk testconf.write(&custom_td.?, &custom_path_buf, 1, tc.after) catch |err| {
+                        w.failed = .{ .index = i, .err = err };
+                        w.stop.store(true, .release);
+                        return;
+                    };
+                };
+                argv[1] = cfg;
+                for (tc.args, 0..) |a, j| argv[2 + j] = a;
+                argv[2 + tc.args.len] = "main";
+                const out = effective.run(alloc, &out_buf, "/usr/bin/ssh", argv[0 .. 3 + tc.args.len]) catch |err| {
+                    w.failed = .{ .index = i, .err = err };
+                    w.stop.store(true, .release);
+                    return;
+                };
+                const v = judge(out, tc.policy);
+                if (tc.want) |reason| switch (v) {
+                    .refused => |r| {
+                        if (r.reason != reason or (tc.want_value != null and !std.mem.eql(u8, r.value, tc.want_value.?))) {
+                            var fail: @TypeOf(w.failed.?) = .{ .index = i, .refused_reason = r.reason };
+                            fail.refused_key_len = @min(r.key.len, fail.refused_key_buf.len);
+                            @memcpy(fail.refused_key_buf[0..fail.refused_key_len], r.key[0..fail.refused_key_len]);
+                            fail.refused_value_len = @min(r.value.len, fail.refused_value_buf.len);
+                            @memcpy(fail.refused_value_buf[0..fail.refused_value_len], r.value[0..fail.refused_value_len]);
+                            w.failed = fail;
+                            w.stop.store(true, .release);
+                            return;
+                        }
+                    },
+                    .allowed => {
+                        w.failed = .{ .index = i };
+                        w.stop.store(true, .release);
+                        return;
+                    },
+                } else switch (v) {
+                    .allowed => {},
+                    .refused => |r| {
+                        var fail: @TypeOf(w.failed.?) = .{ .index = i, .refused_reason = r.reason };
+                        fail.refused_key_len = @min(r.key.len, fail.refused_key_buf.len);
+                        @memcpy(fail.refused_key_buf[0..fail.refused_key_len], r.key[0..fail.refused_key_len]);
+                        fail.refused_value_len = @min(r.value.len, fail.refused_value_buf.len);
+                        @memcpy(fail.refused_value_buf[0..fail.refused_value_len], r.value[0..fail.refused_value_len]);
+                        w.failed = fail;
+                        w.stop.store(true, .release);
+                        return;
+                    },
+                }
+            }
+        }
+    };
+
+    var workers: [workers_max]Worker = undefined;
+    var threads: [workers_max]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        for (0..spawned) |i| {
+            _ = workers[i].gpa.deinit();
+        }
     }
+    for (0..worker_count) |i| {
+        workers[i] = .{ .shared_cfg = shared_cfg, .cases = cases, .next = &next, .stop = &stop };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    const joined = spawned;
+    spawned = 0;
+
+    var leak_failed = false;
+    var first_failed: ?usize = null;
+    for (0..joined) |i| {
+        if (workers[i].gpa.deinit() != .ok) leak_failed = true;
+        if (first_failed == null and workers[i].failed != null) first_failed = i;
+    }
+    if (first_failed) |idx| {
+        const f = &workers[idx].failed.?;
+        if (f.err) |err| return err;
+        const tc = &cases[f.index];
+        if (f.refused_reason) |reason| {
+            std.debug.print("refused {t} {s} {s} (want {any}) for {any}\n", .{
+                reason,
+                f.refused_key_buf[0..f.refused_key_len],
+                f.refused_value_buf[0..f.refused_value_len],
+                tc.want,
+                tc.args,
+            });
+        } else {
+            std.debug.print("allowed (want {any}) for {any}\n", .{ tc.want, tc.args });
+        }
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(!leak_failed);
 }
 
 test "live: T3 Code's arguments, a local forward and a plain session pass" {
-    // The arguments T3 Code gives, with its local forward.
-    try expectLive(null, "", &.{ "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-n", "-N", "-L", "25555:127.0.0.1:22722" });
-    try expectLive(null, "", &.{});
-    try expectLive(null, "", &.{ "-D", "25557", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15" });
-    try expectLive(null, "", &.{ "-o", "ClearAllForwardings=no", "-L", "1:h:2" });
-    // The settings of the system, `SendEnv LANG LC_*`, pass.
-    try expectLive(null, "Host *\n  SendEnv LC_ALL\n", &.{});
+    try expectLiveParallel(&.{
+        // The arguments T3 Code gives, with its local forward.
+        .{ .want = null, .args = &.{ "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-n", "-N", "-L", "25555:127.0.0.1:22722" } },
+        .{ .want = null, .args = &.{} },
+        .{ .want = null, .args = &.{ "-D", "25557", "-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15" } },
+        .{ .want = null, .args = &.{ "-o", "ClearAllForwardings=no", "-L", "1:h:2" } },
+        // The settings of the system, `SendEnv LANG LC_*`, pass.
+        .{ .want = null, .after = "Host *\n  SendEnv LC_ALL\n", .args = &.{} },
+    });
 }
 
 test "live: the agent, X11, remote forwards, tunnels and shared connections are refused" {
-    try expectLive(.forward_agent, "", &.{"-A"});
-    try expectLive(.forward_agent, "", &.{ "-o", "ForwardAgent=yes" });
-    try expectLive(.forward_x11, "", &.{"-X"});
-    try expectLive(.forward_x11, "", &.{"-Y"});
-    try expectLive(.forward_x11, "", &.{ "-o", "ForwardX11=yes" });
-    try expectLive(.forward_x11_trusted, "", &.{ "-o", "ForwardX11Trusted=yes" });
-    try expectLive(.remote_forward, "", &.{ "-R", "9999:localhost:22" });
-    try expectLive(.remote_forward, "", &.{ "-R", "1080" });
-    try expectLive(.remote_forward, "", &.{ "-R", "/tmp/a:/tmp/b" });
-    try expectLive(.remote_forward, "", &.{ "-o", "ClearAllForwardings=no", "-R", "9999:localhost:22" });
-    try expectLive(.tunnel, "", &.{ "-w", "1:1" });
-    try expectLive(.control_master, "", &.{"-M"});
-    try expectLive(.control_master, "", &.{ "-o", "ControlMaster=yes" });
-    try expectLive(.control_master, "", &.{ "-o", "ControlMaster=auto" });
-    try expectLive(.control_path, "", &.{ "-S", "/tmp/ravine-m" });
-    try expectLive(.control_path, "", &.{ "-o", "ControlPath=/tmp/ravine-m" });
-    // `-M -S`, the two together.
-    try expectLive(.control_master, "", &.{ "-M", "-S", "/tmp/ravine-m" });
+    try expectLiveParallel(&.{
+        .{ .want = .forward_agent, .args = &.{"-A"} },
+        .{ .want = .forward_agent, .args = &.{ "-o", "ForwardAgent=yes" } },
+        .{ .want = .forward_x11, .args = &.{"-X"} },
+        .{ .want = .forward_x11, .args = &.{"-Y"} },
+        .{ .want = .forward_x11, .args = &.{ "-o", "ForwardX11=yes" } },
+        .{ .want = .forward_x11_trusted, .args = &.{ "-o", "ForwardX11Trusted=yes" } },
+        .{ .want = .remote_forward, .args = &.{ "-R", "9999:localhost:22" } },
+        .{ .want = .remote_forward, .args = &.{ "-R", "1080" } },
+        .{ .want = .remote_forward, .args = &.{ "-R", "/tmp/a:/tmp/b" } },
+        .{ .want = .remote_forward, .args = &.{ "-o", "ClearAllForwardings=no", "-R", "9999:localhost:22" } },
+        .{ .want = .tunnel, .args = &.{ "-w", "1:1" } },
+        .{ .want = .control_master, .args = &.{"-M"} },
+        .{ .want = .control_master, .args = &.{ "-o", "ControlMaster=yes" } },
+        .{ .want = .control_master, .args = &.{ "-o", "ControlMaster=auto" } },
+        .{ .want = .control_path, .args = &.{ "-S", "/tmp/ravine-m" } },
+        .{ .want = .control_path, .args = &.{ "-o", "ControlPath=/tmp/ravine-m" } },
+        // `-M -S`, the two together.
+        .{ .want = .control_master, .args = &.{ "-M", "-S", "/tmp/ravine-m" } },
+    });
 }
 
 test "live: variables of the Mac sent to the computer are refused and the pattern is named" {
-    try expectLive(.send_env, "Host *\n  SendEnv AWS_*\n", &.{});
-    try expectLive(.send_env, "", &.{ "-o", "SendEnv=GITHUB_TOKEN" });
-    try expectLive(.set_env, "", &.{ "-o", "SetEnv=TOKEN=abc" });
-    try expectLive(null, "", &.{ "-o", "SetEnv=LC_ALL=C" });
-    var td = try testdir.make();
-    defer td.remove();
-    switch (try judgeLive(&td, "Host *\n  SendEnv AWS_*\n", &.{})) {
-        .refused => |r| try testing.expectEqualStrings("AWS_*", r.value),
-        .allowed => return error.TestUnexpectedResult,
-    }
-    // With the user's word for it, it passes.
-    switch (judge(try liveOutput(&td, "Host *\n  SendEnv AWS_*\n", &.{}), .{ .extra_env = &.{"AWS_*"}, .computer = 1 })) {
-        .allowed => {},
-        .refused => return error.TestUnexpectedResult,
-    }
+    try expectLiveParallel(&.{
+        .{ .want = .send_env, .after = "Host *\n  SendEnv AWS_*\n", .args = &.{}, .want_value = "AWS_*" },
+        .{ .want = .send_env, .args = &.{ "-o", "SendEnv=GITHUB_TOKEN" } },
+        .{ .want = .set_env, .args = &.{ "-o", "SetEnv=TOKEN=abc" } },
+        .{ .want = null, .args = &.{ "-o", "SetEnv=LC_ALL=C" } },
+        // With the user's word for it, it passes.
+        .{ .want = null, .after = "Host *\n  SendEnv AWS_*\n", .args = &.{}, .policy = .{ .extra_env = &.{"AWS_*"}, .computer = 1 } },
+    });
 }
 
 test "live: the entry turns off the ways to sign in that the computer could ask" {
@@ -913,17 +1038,11 @@ test "git's SendEnv of GIT_PROTOCOL is allowed beside the locale, and no other v
 }
 
 test "live: git over ssh passes with its SendEnv, and a variable the user allowed passes" {
-    try expectLive(null, "", &.{ "-o", "SendEnv=GIT_PROTOCOL", "-o", "SendEnv=LANG" });
-    var td = try testdir.make();
-    defer td.remove();
-    switch (judge(try liveOutput(&td, "", &.{ "-o", "SendEnv=AWS_REGION" }), .{ .extra_env = &.{"AWS_REGION"}, .computer = 1 })) {
-        .allowed => {},
-        .refused => return error.TestUnexpectedResult,
-    }
-    switch (judge(try liveOutput(&td, "", &.{ "-o", "SendEnv=AWS_SECRET" }), .{ .extra_env = &.{"AWS_REGION"}, .computer = 1 })) {
-        .refused => |r| try testing.expectEqual(Reason.send_env, r.reason),
-        .allowed => return error.TestUnexpectedResult,
-    }
+    try expectLiveParallel(&.{
+        .{ .want = null, .args = &.{ "-o", "SendEnv=GIT_PROTOCOL", "-o", "SendEnv=LANG" } },
+        .{ .want = null, .args = &.{ "-o", "SendEnv=AWS_REGION" }, .policy = .{ .extra_env = &.{"AWS_REGION"}, .computer = 1 } },
+        .{ .want = .send_env, .args = &.{ "-o", "SendEnv=AWS_SECRET" }, .policy = .{ .extra_env = &.{"AWS_REGION"}, .computer = 1 } },
+    });
 }
 
 test "the escape command line must be off, or the escape character none" {
@@ -942,11 +1061,13 @@ test "the escape command line must be off, or the escape character none" {
 }
 
 test "live: -o EnableEscapeCommandline=yes is refused; no, or EscapeChar none, is allowed" {
-    try expectLive(.escape_commandline, "", &.{ "-o", "EnableEscapeCommandline=yes" });
-    try expectLive(null, "", &.{ "-o", "EnableEscapeCommandline=no" });
-    try expectLive(null, "", &.{ "-o", "EscapeChar=none" });
-    try expectLive(null, "", &.{ "-o", "EnableEscapeCommandline=yes", "-e", "none" });
-    try expectLive(.escape_commandline, "", &.{ "-e", "%", "-o", "EnableEscapeCommandline=yes" });
+    try expectLiveParallel(&.{
+        .{ .want = .escape_commandline, .args = &.{ "-o", "EnableEscapeCommandline=yes" } },
+        .{ .want = null, .args = &.{ "-o", "EnableEscapeCommandline=no" } },
+        .{ .want = null, .args = &.{ "-o", "EscapeChar=none" } },
+        .{ .want = null, .args = &.{ "-o", "EnableEscapeCommandline=yes", "-e", "none" } },
+        .{ .want = .escape_commandline, .args = &.{ "-e", "%", "-o", "EnableEscapeCommandline=yes" } },
+    });
 }
 
 test "the sign-in settings, the host key check, the agent and the proxy must be the entry's" {
@@ -1041,24 +1162,18 @@ test "the proxy command must run the proxy of the machine the computer is on" {
 }
 
 test "live: sign-in options of the command line, and another computer's entry, are refused" {
-    try expectLive(.keyboard_login, "", &.{ "-o", "KbdInteractiveAuthentication=yes" });
-    try expectLive(.password_login, "", &.{ "-o", "PasswordAuthentication=yes" });
-    try expectLive(.login_methods, "", &.{ "-o", "PreferredAuthentications=keyboard-interactive" });
-    try expectLive(.host_key_checking, "", &.{ "-o", "StrictHostKeyChecking=no" });
-    try expectLive(.identity_agent, "", &.{ "-o", "IdentityAgent=/tmp/agent.sock" });
-    try expectLive(.delegated_credentials, "", &.{ "-o", "GSSAPIDelegateCredentials=yes" });
-    // The entry is computer 1's: a proxy that was given computer 2 is refused.
-    var td = try testdir.make();
-    defer td.remove();
-    switch (judge(try liveOutput(&td, "", &.{}), .{ .computer = 2 })) {
-        .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
-        .allowed => return error.TestUnexpectedResult,
-    }
-    // A command line that swaps the proxy for another is refused for the same reason.
-    switch (try judgeLive(&td, "", &.{ "-o", "ProxyCommand=nc %h %p" })) {
-        .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
-        .allowed => return error.TestUnexpectedResult,
-    }
+    try expectLiveParallel(&.{
+        .{ .want = .keyboard_login, .args = &.{ "-o", "KbdInteractiveAuthentication=yes" } },
+        .{ .want = .password_login, .args = &.{ "-o", "PasswordAuthentication=yes" } },
+        .{ .want = .login_methods, .args = &.{ "-o", "PreferredAuthentications=keyboard-interactive" } },
+        .{ .want = .host_key_checking, .args = &.{ "-o", "StrictHostKeyChecking=no" } },
+        .{ .want = .identity_agent, .args = &.{ "-o", "IdentityAgent=/tmp/agent.sock" } },
+        .{ .want = .delegated_credentials, .args = &.{ "-o", "GSSAPIDelegateCredentials=yes" } },
+        // The entry is computer 1's: a proxy that was given computer 2 is refused.
+        .{ .want = .other_computer, .args = &.{}, .policy = .{ .computer = 2 } },
+        // A command line that swaps the proxy for another is refused for the same reason.
+        .{ .want = .other_computer, .args = &.{ "-o", "ProxyCommand=nc %h %p" } },
+    });
 }
 
 test "a quoted SetEnv value is read whole, and its name is what stands before the equals sign" {

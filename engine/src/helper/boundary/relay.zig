@@ -4196,10 +4196,12 @@ pub const ApplyMeanwhile = struct {
         const self: *ApplyMeanwhile = @ptrCast(@alignCast(ctx));
         if (self.thread != null) return;
         self.thread = std.Thread.spawn(.{}, run, .{self}) catch return;
-        var tries: usize = 0;
-        while (self.h.shared.policies.registry.ruleVersion() != self.version and tries < 400) : (tries += 1) {
-            var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        const deadline = net.monotonicMs() + 2000;
+        var step_ns: isize = 100 * std.time.ns_per_us;
+        while (self.h.shared.policies.registry.ruleVersion() != self.version and net.monotonicMs() < deadline) {
+            var ts: c.timespec = .{ .sec = 0, .nsec = step_ns };
             _ = c.nanosleep(&ts, null);
+            step_ns = @min(step_ns * 2, 2 * std.time.ns_per_ms);
         }
     }
     fn run(self: *ApplyMeanwhile) void {
@@ -4215,11 +4217,13 @@ pub const ApplyMeanwhile = struct {
 
 /// Waits until `n` requests are parked in `h`'s held-request table.
 fn waitParked(h: *Harness, n: usize) !void {
-    var tries: usize = 0;
-    while (h.shared.holds.counts().parked != n) : (tries += 1) {
-        if (tries == 400) return error.TimedOut;
-        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+    const deadline = net.monotonicMs() + 2000;
+    var step_ns: isize = 100 * std.time.ns_per_us;
+    while (h.shared.holds.counts().parked != n) {
+        if (net.monotonicMs() >= deadline) return error.TimedOut;
+        var ts: c.timespec = .{ .sec = 0, .nsec = step_ns };
         _ = c.nanosleep(&ts, null);
+        step_ns = @min(step_ns * 2, 2 * std.time.ns_per_ms);
     }
 }
 
@@ -5194,7 +5198,7 @@ test "a connection a yes let go whose lookup passes Ravine's limit gives the yes
     try host.start();
     defer host.stop();
     const h = try Harness.create(
-        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r","resolve_limit_ms":300}
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r","resolve_limit_ms":120}
     , null);
     defer h.destroy();
     h.shared.dial = .{ .test_unchecked = true };
@@ -5466,24 +5470,62 @@ const MockHost = struct {
     got: [8192]u8 = undefined,
     got_len: usize = 0,
     thread: ?std.Thread = null,
+    /// Its write end is closed on stop so accept and stream waits end immediately.
+    cancel_pipe: [2]net.Fd = .{ -1, -1 },
 
     fn start(m: *MockHost) !void {
-        m.fd = try net.listenTcp(net.Address.loopback(0));
+        var pipe: [2]net.Fd = undefined;
+        if (c.pipe(&pipe) != 0) return error.NoPipe;
+        for (pipe) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        m.cancel_pipe = pipe;
+        errdefer {
+            for (&m.cancel_pipe) |*fd| {
+                if (fd.* >= 0) {
+                    net.close(fd.*);
+                    fd.* = -1;
+                }
+            }
+        }
+        const listen_fd = try net.listenTcp(net.Address.loopback(0));
+        m.fd = listen_fd;
+        errdefer {
+            if (m.fd >= 0) {
+                net.close(m.fd);
+                m.fd = -1;
+            }
+        }
         m.port = net.boundPort(m.fd);
         m.thread = try std.Thread.spawn(.{}, loop, .{m});
     }
 
     fn stop(m: *MockHost) void {
         m.stopping.store(true, .release);
-        if (m.thread) |t| t.join();
-        net.close(m.fd);
+        if (m.cancel_pipe[1] >= 0) {
+            net.close(m.cancel_pipe[1]);
+            m.cancel_pipe[1] = -1;
+        }
+        if (m.thread) |t| {
+            t.join();
+            m.thread = null;
+        }
+        if (m.cancel_pipe[0] >= 0) {
+            net.close(m.cancel_pipe[0]);
+            m.cancel_pipe[0] = -1;
+        }
+        if (m.fd >= 0) {
+            net.close(m.fd);
+            m.fd = -1;
+        }
     }
 
     fn loop(m: *MockHost) void {
         while (!m.stopping.load(.acquire)) {
-            net.wait(m.fd, true, 50) catch continue;
+            net.waitOr(m.fd, true, 50, m.cancel_pipe[0]) catch |err| switch (err) {
+                error.TimedOut => continue,
+                error.Closed => return,
+            };
             const fd = net.accept(m.fd) orelse continue;
-            var s: net.Stream = .{ .fd = fd };
+            var s: net.Stream = .{ .fd = fd, .cancel = m.cancel_pipe[0] };
             var n: usize = 0;
             while (n < m.got.len and std.mem.find(u8, m.got[0..n], "\r\n\r\n") == null) {
                 const k = s.read(m.got[n..], 2000) catch break;
@@ -5497,8 +5539,8 @@ const MockHost = struct {
             // A reply that never ends, until the other side is gone.
             while (m.stream and !m.stopping.load(.acquire)) {
                 s.writeAll("more", 2000) catch break;
-                var ts: c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
-                _ = c.nanosleep(&ts, null);
+                var pfd = [1]c.pollfd{.{ .fd = m.cancel_pipe[0], .events = c.POLL.IN, .revents = 0 }};
+                if (c.poll(&pfd, 1, 5) > 0) break;
             }
             _ = m.served.fetchAdd(1, .acq_rel);
             s.end(false);
@@ -5868,13 +5910,6 @@ test "stopping the listener cuts a connection waiting on its host's TLS handshak
 }
 
 test "listeners started together on one path: one wins, and no other takes its place" {
-    var path_buf: [128]u8 = undefined;
-    const path = try testSocketPath(&path_buf, "race");
-    var path_z: [129]u8 = undefined;
-    @memcpy(path_z[0..path.len], path);
-    path_z[path.len] = 0;
-    const pz: [*:0]const u8 = @ptrCast(&path_z);
-    defer _ = c.unlink(pz);
     const Racer = struct {
         path: []const u8,
         got: ?net.UnixListener = null,
@@ -5882,25 +5917,88 @@ test "listeners started together on one path: one wins, and no other takes its p
             r.got = net.listenUnix(r.path) catch null;
         }
     };
-    for (0..30) |_| {
-        var racers: [8]Racer = undefined;
-        var threads: [8]std.Thread = undefined;
-        for (&racers, &threads) |*r, *t| {
-            r.* = .{ .path = path };
-            t.* = try std.Thread.spawn(.{}, Racer.run, .{r});
+    const Batch = struct {
+        rounds: usize,
+        err: ?anyerror = null,
+
+        fn run(b: *@This()) void {
+            b.runInner() catch |err| {
+                b.err = err;
+            };
         }
-        for (threads) |t| t.join();
-        var winners: usize = 0;
-        const st = net.statOf(pz) orelse return error.TestUnexpectedResult;
-        for (racers) |r| {
-            const l = r.got orelse continue;
-            winners += 1;
-            // The one that won is the socket at the path.
-            try testing.expect(l.dev == st.dev and l.ino == st.ino);
+
+        fn runInner(b: *@This()) !void {
+            // Each batch uses its own directory so directory-level `flock` never contends across
+            // batches while each round still races 8 listeners on one exact path.
+            var rnd: [4]u8 = undefined;
+            net.entropy(&rnd);
+            const raw_base = if (c.getenv("ATELIER_TMP")) |d|
+                std.mem.trimEnd(u8, std.mem.span(d), "/")
+            else if (c.getenv("TMPDIR")) |d|
+                std.mem.trimEnd(u8, std.mem.span(d), "/")
+            else
+                "/tmp";
+            const base = if (raw_base.len > 0 and raw_base.len + "/ravine-race-00000000/s.sock".len < 104)
+                raw_base
+            else
+                "/tmp";
+            var dir_buf: [96]u8 = undefined;
+            const dir = try std.mem.printSentinel(&dir_buf, "{s}/ravine-race-{x}", .{ base, std.mem.readInt(u32, &rnd, .little) }, 0);
+            if (c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+            defer _ = c.rmdir(dir.ptr);
+            var path_z: [129]u8 = undefined;
+            const pz = try std.mem.printSentinel(&path_z, "{s}/s.sock", .{dir}, 0);
+            const path: []const u8 = pz;
+            defer _ = c.unlink(pz.ptr);
+
+            for (0..b.rounds) |_| {
+                var racers: [8]Racer = undefined;
+                for (&racers) |*r| r.* = .{ .path = path };
+                var threads: [8]std.Thread = undefined;
+                var spawned: usize = 0;
+                var closed = false;
+                defer {
+                    for (0..spawned) |i| threads[i].join();
+                    if (!closed) {
+                        for (racers) |r| if (r.got) |l| l.close(path);
+                    }
+                }
+                for (&racers, &threads) |*r, *t| {
+                    t.* = try std.Thread.spawn(.{}, Racer.run, .{r});
+                    spawned += 1;
+                }
+                for (0..spawned) |i| threads[i].join();
+                spawned = 0;
+                var winners: usize = 0;
+                const st = net.statOf(pz.ptr) orelse return error.TestUnexpectedResult;
+                for (racers) |r| {
+                    const l = r.got orelse continue;
+                    winners += 1;
+                    // The one that won is the socket at the path.
+                    try testing.expect(l.dev == st.dev and l.ino == st.ino);
+                }
+                try testing.expectEqual(@as(usize, 1), winners);
+                closed = true;
+                for (racers) |r| if (r.got) |l| l.close(path);
+                try testing.expect(net.statOf(pz.ptr) == null);
+            }
         }
-        try testing.expectEqual(@as(usize, 1), winners);
-        for (racers) |r| if (r.got) |l| l.close(path);
-        try testing.expect(net.statOf(pz) == null);
+    };
+
+    const batch_count = 6;
+    var batches: [batch_count]Batch = undefined;
+    var threads: [batch_count]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (0..spawned) |i| threads[i].join();
+    for (0..batch_count) |i| {
+        batches[i] = .{ .rounds = @as(usize, 30 / batch_count) };
+        threads[i] = try std.Thread.spawn(.{}, Batch.run, .{&batches[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+    for (batches) |b| {
+        if (b.err) |err| return err;
     }
 }
 

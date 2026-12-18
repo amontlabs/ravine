@@ -497,6 +497,62 @@ pub fn writeRemoteConf(
 const testing = std.testing;
 const testdir = @import("testdir.zig");
 
+fn writeFixtureFile(dir: [:0]const u8, name: []const u8, bytes: []const u8) !void {
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}/{s}", .{ dir, name });
+    const fd = try sys.open(path, .write_create);
+    defer sys.close(fd);
+    try sys.writeAll(fd, bytes);
+}
+
+fn runCasesParallel(
+    comptime count: usize,
+    ctx: anytype,
+    comptime func: fn (usize, std.mem.Allocator, @TypeOf(ctx)) anyerror!void,
+) !void {
+    const Worker = struct {
+        idx: usize = 0,
+        ctx: @TypeOf(ctx) = undefined,
+        gpa: std.heap.DebugAllocator(.{}) = .init,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            func(w.idx, w.gpa.allocator(), w.ctx) catch |err| {
+                w.err = err;
+            };
+        }
+    };
+    var workers: [count]Worker = @splat(.{});
+    var threads: [count]std.Thread = undefined;
+    var spawned: usize = 0;
+    var deinited = false;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        if (!deinited) {
+            for (0..count) |i| _ = workers[i].gpa.deinit();
+        }
+    }
+    for (0..count) |i| {
+        workers[i] = .{ .idx = i, .ctx = ctx };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+    deinited = true;
+    var leaked = false;
+    for (0..count) |i| {
+        switch (workers[i].gpa.deinit()) {
+            .leak => leaked = true,
+            .ok => {},
+        }
+    }
+    for (workers) |w| {
+        if (w.err) |err| return err;
+    }
+    try testing.expect(!leaked);
+}
+
 test "commandOn uses configured remote_ravine_path and remote_data_dir when set" {
     var words: [6][]const u8 = undefined;
     const plain: hosts.Host = .{ .name = "devbox", .ssh_target = "me@devbox", .added_at_ns = 1 };
@@ -554,14 +610,14 @@ test "syncHost signs second Mac key via server sign-key, verifies and saves cert
     const key_line = try ensureIdentityLine(gpa, mac_b_data, &key_buf);
     const signed_cert = try cert.signUserKey(gpa, srv_data, key_line);
     defer gpa.free(signed_cert);
-    try sys.writeFileAtomic(srv_data, "cert.out", signed_cert);
+    try writeFixtureFile(srv_data, "cert.out", signed_cert);
 
     var host_pair = try keygen.generateFromSeed(gpa, @splat(0x51), 1, "");
     defer host_pair.deinit(gpa);
     const host_key = clients.keyOf(host_pair.public_line).?;
     var listing_buf: [512]u8 = undefined;
     const listing = try std.fmt.bufPrint(&listing_buf, fleet.form_line ++ "\n3 api ravine {s}\n", .{host_key});
-    try sys.writeFileAtomic(srv_data, "listing.out", listing);
+    try writeFixtureFile(srv_data, "listing.out", listing);
 
     var body_buf: [2048]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buf,
@@ -661,41 +717,66 @@ test "syncHost refuses tampered or wrong-subject certificate from a hostile serv
     tampered_cert[mid] = if (tampered_cert[mid] == 'A') 'B' else 'A';
 
     const h: hosts.Host = .{ .name = "evil", .ssh_target = "me@evil", .added_at_ns = 1 };
+    const bad_certs = [_][]const u8{
+        wrong_subject_cert,
+        tampered_cert,
+        "ssh-ed25519-cert-v01@openssh.com not-base64!!\n",
+    };
+    const Ctx = struct {
+        td_path: [:0]const u8,
+        srv_data: [:0]const u8,
+        key_line: []const u8,
+        host: *const hosts.Host,
+        bad_certs: []const []const u8,
+    };
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, ctx: Ctx) !void {
+            var mac_dir_buf: sys.PathBuf = undefined;
+            const case_mac_data = try sys.pathZ(&mac_dir_buf, "{s}/mac-b-{d}", .{ ctx.td_path, idx });
+            try sys.mkdirPrivate(case_mac_data);
+            var cert_name_buf: [32]u8 = undefined;
+            const cert_name = try std.fmt.bufPrint(&cert_name_buf, "bad-{d}.cert", .{idx});
+            try writeFixtureFile(ctx.srv_data, cert_name, ctx.bad_certs[idx]);
+            var calls_name_buf: [32]u8 = undefined;
+            const calls_name = try std.fmt.bufPrint(&calls_name_buf, "calls-{d}", .{idx});
+            var body_buf: [1024]u8 = undefined;
+            const body = try std.fmt.bufPrint(&body_buf,
+                \\echo "$*" >> "{0s}/{1s}"
+                \\case "$2" in
+                \\  server) cat > /dev/null; cat "{0s}/{2s}" ;;
+                \\  host) echo "FALLBACK_SHOULD_NOT_RUN" ;;
+                \\  *) exit 2 ;;
+                \\esac
+            , .{ ctx.srv_data, calls_name, cert_name });
+            var ssh_buf: sys.PathBuf = undefined;
+            var script_name_buf: [32]u8 = undefined;
+            const fake_ssh = try remote.writeFakeSsh(ctx.td_path, try std.fmt.bufPrint(&script_name_buf, "ssh-evil-{d}", .{idx}), body, &ssh_buf);
 
-    for ([_][]const u8{ wrong_subject_cert, tampered_cert, "ssh-ed25519-cert-v01@openssh.com not-base64!!\n" }, 0..) |bad_cert, idx| {
-        try sys.writeFileAtomic(srv_data, "bad.cert", bad_cert);
-        var calls_name_buf: [32]u8 = undefined;
-        const calls_name = try std.fmt.bufPrint(&calls_name_buf, "calls-{d}", .{idx});
-        var body_buf: [1024]u8 = undefined;
-        const body = try std.fmt.bufPrint(&body_buf,
-            \\echo "$*" >> "{0s}/{1s}"
-            \\case "$2" in
-            \\  server) cat > /dev/null; cat "{0s}/bad.cert" ;;
-            \\  host) echo "FALLBACK_SHOULD_NOT_RUN" ;;
-            \\  *) exit 2 ;;
-            \\esac
-        , .{ srv_data, calls_name });
-        var ssh_buf: sys.PathBuf = undefined;
-        var script_name_buf: [32]u8 = undefined;
-        const fake_ssh = try remote.writeFakeSsh(td.path(), try std.fmt.bufPrint(&script_name_buf, "ssh-evil-{d}", .{idx}), body, &ssh_buf);
-
-        const res = try syncHost(gpa, .{ .ssh_path = fake_ssh }, mac_b_data, &h, key_line);
-        switch (res) {
-            .authorize_failed => {},
-            .done => |done| {
-                gpa.free(done.authorize_text);
-                return error.TestUnexpectedResult;
-            },
-            else => return error.TestUnexpectedResult,
+            const res = try syncHost(w_gpa, .{ .ssh_path = fake_ssh }, case_mac_data, ctx.host, ctx.key_line);
+            switch (res) {
+                .authorize_failed => {},
+                .done => |done| {
+                    w_gpa.free(done.authorize_text);
+                    return error.TestUnexpectedResult;
+                },
+                else => return error.TestUnexpectedResult,
+            }
+            // No certificate saved on disk, and no fallback to `host authorize-key`.
+            var pbuf: sys.PathBuf = undefined;
+            try testing.expectEqual(@as(?[:0]const u8, null), try fleet.certPathIfPresent(&pbuf, case_mac_data, "evil"));
+            var cpath_buf: sys.PathBuf = undefined;
+            const calls = try sys.readFileAlloc(w_gpa, try sys.pathZ(&cpath_buf, "{s}/{s}", .{ ctx.srv_data, calls_name }), 4096);
+            defer w_gpa.free(calls);
+            try testing.expectEqualStrings("ravine server sign-key\n", calls);
         }
-        // No certificate saved on disk, and no fallback to `host authorize-key`.
-        var pbuf: sys.PathBuf = undefined;
-        try testing.expectEqual(@as(?[:0]const u8, null), try fleet.certPathIfPresent(&pbuf, mac_b_data, "evil"));
-        var cpath_buf: sys.PathBuf = undefined;
-        const calls = try sys.readFileAlloc(gpa, try sys.pathZ(&cpath_buf, "{s}/{s}", .{ srv_data, calls_name }), 4096);
-        defer gpa.free(calls);
-        try testing.expectEqualStrings("ravine server sign-key\n", calls);
-    }
+    };
+    try runCasesParallel(bad_certs.len, Ctx{
+        .td_path = td.path(),
+        .srv_data = srv_data,
+        .key_line = key_line,
+        .host = &h,
+        .bad_certs = &bad_certs,
+    }, Runner.run);
 }
 
 test "syncHost falls back to host authorize-key on older servers without server sign-key" {
@@ -716,7 +797,7 @@ test "syncHost falls back to host authorize-key on older servers without server 
     defer host_pair.deinit(gpa);
     const host_key = clients.keyOf(host_pair.public_line).?;
     var listing_buf: [512]u8 = undefined;
-    try sys.writeFileAtomic(srv_data, "listing", try std.fmt.bufPrint(&listing_buf, fleet.form_line ++ "\n2 web ravine {s}\n", .{host_key}));
+    try writeFixtureFile(srv_data, "listing", try std.fmt.bufPrint(&listing_buf, fleet.form_line ++ "\n2 web ravine {s}\n", .{host_key}));
 
     var body_buf: [1024]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buf,
@@ -765,36 +846,55 @@ test "syncHost surfaces real CA errors (exit 2) without silently downgrading to 
         "ravine host: this server is preparing its base image: nothing was signed. Run this again once the image is ready.",
         "",
     };
-    for (ca_errors, 0..) |err_msg, idx| {
-        var calls_name_buf: [32]u8 = undefined;
-        const calls_name = try std.fmt.bufPrint(&calls_name_buf, "calls-{d}", .{idx});
-        var body_buf: [1024]u8 = undefined;
-        const body = try std.fmt.bufPrint(&body_buf,
-            \\echo "$*" >> "{0s}/{1s}"
-            \\case "$2" in
-            \\  server) printf '%s\n' "{2s}" >&2; exit 2 ;;
-            \\  host) echo "FALLBACK_MUST_NOT_RUN"; exit 0 ;;
-            \\  *) exit 2 ;;
-            \\esac
-        , .{ srv_data, calls_name, err_msg });
-        var ssh_buf: sys.PathBuf = undefined;
-        var script_name_buf: [32]u8 = undefined;
-        const fake_ssh = try remote.writeFakeSsh(td.path(), try std.fmt.bufPrint(&script_name_buf, "ssh-ca-err-{d}", .{idx}), body, &ssh_buf);
+    const Ctx = struct {
+        td_path: [:0]const u8,
+        srv_data: [:0]const u8,
+        key_line: []const u8,
+        host: *const hosts.Host,
+        ca_errors: []const []const u8,
+    };
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, ctx: Ctx) !void {
+            var mac_dir_buf: sys.PathBuf = undefined;
+            const case_mac_data = try sys.pathZ(&mac_dir_buf, "{s}/mac-{d}", .{ ctx.td_path, idx });
+            try sys.mkdirPrivate(case_mac_data);
+            var calls_name_buf: [32]u8 = undefined;
+            const calls_name = try std.fmt.bufPrint(&calls_name_buf, "calls-{d}", .{idx});
+            var body_buf: [1024]u8 = undefined;
+            const body = try std.fmt.bufPrint(&body_buf,
+                \\echo "$*" >> "{0s}/{1s}"
+                \\case "$2" in
+                \\  server) printf '%s\n' "{2s}" >&2; exit 2 ;;
+                \\  host) echo "FALLBACK_MUST_NOT_RUN"; exit 0 ;;
+                \\  *) exit 2 ;;
+                \\esac
+            , .{ ctx.srv_data, calls_name, ctx.ca_errors[idx] });
+            var ssh_buf: sys.PathBuf = undefined;
+            var script_name_buf: [32]u8 = undefined;
+            const fake_ssh = try remote.writeFakeSsh(ctx.td_path, try std.fmt.bufPrint(&script_name_buf, "ssh-ca-err-{d}", .{idx}), body, &ssh_buf);
 
-        const res = try syncHost(gpa, .{ .ssh_path = fake_ssh }, mac_data, &h, key_line);
-        switch (res) {
-            .authorize_failed => {},
-            .done => |done| {
-                gpa.free(done.authorize_text);
-                return error.TestUnexpectedResult;
-            },
-            else => return error.TestUnexpectedResult,
+            const res = try syncHost(w_gpa, .{ .ssh_path = fake_ssh }, case_mac_data, ctx.host, ctx.key_line);
+            switch (res) {
+                .authorize_failed => {},
+                .done => |done| {
+                    w_gpa.free(done.authorize_text);
+                    return error.TestUnexpectedResult;
+                },
+                else => return error.TestUnexpectedResult,
+            }
+            var cpath_buf: sys.PathBuf = undefined;
+            const calls = try sys.readFileAlloc(w_gpa, try sys.pathZ(&cpath_buf, "{s}/{s}", .{ ctx.srv_data, calls_name }), 4096);
+            defer w_gpa.free(calls);
+            try testing.expectEqualStrings("ravine server sign-key\n", calls);
         }
-        var cpath_buf: sys.PathBuf = undefined;
-        const calls = try sys.readFileAlloc(gpa, try sys.pathZ(&cpath_buf, "{s}/{s}", .{ srv_data, calls_name }), 4096);
-        defer gpa.free(calls);
-        try testing.expectEqualStrings("ravine server sign-key\n", calls);
-    }
+    };
+    try runCasesParallel(ca_errors.len, Ctx{
+        .td_path = td.path(),
+        .srv_data = srv_data,
+        .key_line = key_line,
+        .host = &h,
+        .ca_errors = &ca_errors,
+    }, Runner.run);
 }
 
 test "syncHost removes stale id_ed25519-cert.pub when falling back to host authorize-key" {
@@ -823,7 +923,7 @@ test "syncHost removes stale id_ed25519-cert.pub when falling back to host autho
     defer host_pair.deinit(gpa);
     const host_key = clients.keyOf(host_pair.public_line).?;
     var listing_buf: [512]u8 = undefined;
-    try sys.writeFileAtomic(srv_data, "listing", try std.fmt.bufPrint(&listing_buf, fleet.form_line ++ "\n2 web ravine {s}\n", .{host_key}));
+    try writeFixtureFile(srv_data, "listing", try std.fmt.bufPrint(&listing_buf, fleet.form_line ++ "\n2 web ravine {s}\n", .{host_key}));
 
     var body_buf: [1024]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buf,

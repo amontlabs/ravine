@@ -337,17 +337,203 @@ test "a target ssh would read as an option, or a word a shell would read as more
     try testing.expectError(error.BadWord, arguments(&words, "devbox", &@as([words_max + 1][]const u8, @splat("w")), 10, &timeout_buf));
 }
 
+const fake_ssh_preamble =
+    "#!/bin/sh\n" ++
+    "while [ $# -gt 0 ]; do\n" ++
+    "  case \"$1\" in\n" ++
+    "    -T) shift ;;\n" ++
+    "    -o) shift 2 ;;\n" ++
+    "    *) break ;;\n" ++
+    "  esac\n" ++
+    "done\n" ++
+    "RAVINE_TARGET=\"$1\"\n" ++
+    "shift\n";
+
+/// On macOS, the first `execve` of every newly written executable script pays ~140ms of kernel
+/// policy scanning. Routing test scripts through a single process-wide executable trampoline
+/// symlinked at each script's path pays that scan once per test binary while keeping each script's
+/// `$0`, arguments, and directory contents identical.
+const Trampoline = struct {
+    var lock: sys.Mutex = .{};
+    var ready: bool = false;
+    var owner_pid: c.pid_t = 0;
+    var root_buf: sys.PathBuf = undefined;
+    var root_len: usize = 0;
+    var run_buf: sys.PathBuf = undefined;
+    var run_len: usize = 0;
+
+    extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
+
+    fn root() [:0]const u8 {
+        return root_buf[0..root_len :0];
+    }
+
+    fn run() [:0]const u8 {
+        return run_buf[0..run_len :0];
+    }
+
+    fn tempBase() []const u8 {
+        const raw = if (c.getenv("ATELIER_TMP")) |d|
+            std.mem.trimEnd(u8, std.mem.span(d), "/")
+        else if (c.getenv("TMPDIR")) |d|
+            std.mem.trimEnd(u8, std.mem.span(d), "/")
+        else
+            "/tmp";
+        return if (raw.len > 0 and raw[0] == '/' and raw.len < sys.path_max / 2) raw else "/tmp";
+    }
+
+    fn ensure() !void {
+        lock.lock();
+        defer lock.unlock();
+        if (ready) return;
+        var rnd: [4]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        const pid = c.getpid();
+        const r = try sys.pathZ(&root_buf, "{s}/ravine-sh-{d}-{x}", .{ tempBase(), pid, std.mem.readInt(u32, &rnd, .little) });
+        try sys.mkdirExclusive(r);
+        errdefer _ = c.rmdir(r.ptr);
+        var b_buf: sys.PathBuf = undefined;
+        const b = try sys.pathZ(&b_buf, "{s}/b", .{r});
+        try sys.mkdirPrivate(b);
+        errdefer _ = c.rmdir(b.ptr);
+        const run_path = try sys.pathZ(&run_buf, "{s}/run", .{r});
+        errdefer _ = c.unlink(run_path.ptr);
+        {
+            const fd = try sys.open(run_path, .write_create);
+            defer sys.close(fd);
+            var script_buf: [sys.path_max * 2 + 128]u8 = undefined;
+            const script = std.fmt.bufPrint(
+                &script_buf,
+                "#!/bin/sh\ncase \"$0\" in\n  /private/tmp/*|/private/var/*) . \"{0s}/b${{0#/private}}\" ;;\n  *) . \"{0s}/b$0\" ;;\nesac\n",
+                .{r},
+            ) catch |err| switch (err) {
+                error.NoSpaceLeft => return error.NameTooLong,
+            };
+            try sys.writeAll(fd, script);
+        }
+        try sys.chmod(run_path, 0o700);
+        owner_pid = pid;
+        root_len = r.len;
+        run_len = run_path.len;
+        _ = atexit(cleanupAtExit);
+        ready = true;
+    }
+
+    fn cleanupAtExit() callconv(.c) void {
+        if (root_len == 0 or c.getpid() != owner_pid) return;
+        removeTree(root_buf[0..root_len :0], 0);
+    }
+
+    fn nextChildName(path: [:0]const u8, name_buf: *[256]u8) ?[]const u8 {
+        const dir = c.opendir(path.ptr) orelse return null;
+        defer _ = c.closedir(dir);
+        while (c.readdir(dir)) |entry| {
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&entry.name)), 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (name.len > name_buf.len) continue;
+            @memcpy(name_buf[0..name.len], name);
+            return name_buf[0..name.len];
+        }
+        return null;
+    }
+
+    fn removeTree(path: [:0]const u8, depth: u8) void {
+        if (depth >= 64) return;
+        while (true) {
+            var name_buf: [256]u8 = undefined;
+            const name = nextChildName(path, &name_buf) orelse break;
+            var child_buf: sys.PathBuf = undefined;
+            const entry_path = sys.pathZ(&child_buf, "{s}/{s}", .{ path, name }) catch break;
+            const info = sys.stat(entry_path) catch |err| switch (err) {
+                error.NotFound => continue,
+                else => break,
+            };
+            if (info.kind == .directory) {
+                removeTree(entry_path, depth + 1);
+            } else {
+                _ = c.unlink(entry_path.ptr);
+            }
+            // Stop if the entry could not be removed so teardown can never loop forever.
+            if (sys.stat(entry_path)) |_| break else |err| switch (err) {
+                error.NotFound => {},
+                else => break,
+            }
+        }
+        _ = c.rmdir(path.ptr);
+    }
+
+    fn ensureParentDirs(body_path: [:0]const u8, start: usize) !void {
+        var i: usize = start;
+        while (i < body_path.len) : (i += 1) {
+            if (body_path[i] != '/' or i == start) continue;
+            var sub_buf: sys.PathBuf = undefined;
+            @memcpy(sub_buf[0..i], body_path[0..i]);
+            sub_buf[i] = 0;
+            const sub: [:0]const u8 = sub_buf[0..i :0];
+            if (c.mkdir(sub.ptr, 0o700) != 0) {
+                if (c.errno(@as(c_int, -1)) != .EXIST) return error.WriteFailed;
+            }
+        }
+    }
+};
+
+fn isPlainShScript(chunks: []const []const u8) bool {
+    const prefix = "#!/bin/sh\n";
+    var matched: usize = 0;
+    for (chunks) |chunk| {
+        const take = @min(chunk.len, prefix.len - matched);
+        if (!std.mem.eql(u8, chunk[0..take], prefix[matched .. matched + take])) return false;
+        matched += take;
+        if (matched == prefix.len) return true;
+    }
+    return false;
+}
+
+fn writeTestScriptChunks(dir: [:0]const u8, name: []const u8, mode: c.mode_t, chunks: []const []const u8, buf: *sys.PathBuf) ![:0]const u8 {
+    const dir_clean = std.mem.trimEnd(u8, dir, "/");
+    const path = try sys.pathZ(buf, "{s}/{s}", .{ dir_clean, name });
+    if (sys.is_darwin and path.len > 0 and path[0] == '/' and (mode & 0o111) != 0 and isPlainShScript(chunks)) {
+        try Trampoline.ensure();
+        const norm: []const u8 = if (std.mem.startsWith(u8, path, "/private/tmp/") or std.mem.startsWith(u8, path, "/private/var/"))
+            path["/private".len..]
+        else
+            path;
+        if (Trampoline.root_len + 2 + norm.len < sys.path_max) {
+            var body_buf: sys.PathBuf = undefined;
+            const body_path = try sys.pathZ(&body_buf, "{s}/b{s}", .{ Trampoline.root(), norm });
+            try Trampoline.ensureParentDirs(body_path, Trampoline.root_len + 2);
+            {
+                const fd = try sys.open(body_path, .write_create);
+                defer sys.close(fd);
+                for (chunks) |chunk| try sys.writeAll(fd, chunk);
+            }
+            if (c.symlink(Trampoline.run().ptr, path.ptr) != 0) {
+                if (c.errno(@as(c_int, -1)) == .EXIST) {
+                    _ = c.unlink(path.ptr);
+                    if (c.symlink(Trampoline.run().ptr, path.ptr) != 0) return error.WriteFailed;
+                } else {
+                    return error.WriteFailed;
+                }
+            }
+            return path;
+        }
+    }
+    const fd = try sys.open(path, .write_create);
+    defer sys.close(fd);
+    for (chunks) |chunk| try sys.writeAll(fd, chunk);
+    try sys.chmod(path, mode);
+    return path;
+}
+
+/// Writes an executable shell script for tests at `dir/name` with `body` and permissions `mode`.
+pub fn writeTestExecutable(dir: [:0]const u8, name: []const u8, body: []const u8, mode: c.mode_t, buf: *sys.PathBuf) ![:0]const u8 {
+    return writeTestScriptChunks(dir, name, mode, &.{body}, buf);
+}
+
 /// A program for a test to run in place of ssh: a script that drops ssh's options and the
 /// target and runs `body` with the command's words as its arguments.
 pub fn writeFakeSsh(dir: [:0]const u8, name: []const u8, body: []const u8, buf: *sys.PathBuf) ![:0]const u8 {
-    const path = try sys.pathZ(buf, "{s}/{s}", .{ dir, name });
-    const fd = try sys.open(path, .write_create);
-    defer sys.close(fd);
-    try sys.writeAll(fd, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -T) shift ;;\n    -o) shift 2 ;;\n    *) break ;;\n  esac\ndone\nRAVINE_TARGET=\"$1\"\nshift\n");
-    try sys.writeAll(fd, body);
-    try sys.writeAll(fd, "\n");
-    try sys.chmod(path, 0o700);
-    return path;
+    return writeTestScriptChunks(dir, name, 0o700, &.{ fake_ssh_preamble, body, "\n" }, buf);
 }
 
 test "a session's bytes go both ways, and its end is taken: no process is left" {

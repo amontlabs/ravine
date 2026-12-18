@@ -1854,24 +1854,75 @@ fn cleanupTree(gpa: std.mem.Allocator, dir: [:0]const u8) void {
 }
 
 fn writeExecutable(dir: [:0]const u8, name: []const u8, body: []const u8, buf: *sys.PathBuf) ![:0]const u8 {
-    const path = try sys.pathZ(buf, "{s}/{s}", .{ dir, name });
+    return remote.writeTestExecutable(dir, name, body, 0o755, buf);
+}
+
+fn writeFixtureFile(dir: [:0]const u8, name: []const u8, body: []const u8) !void {
+    var buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&buf, "{s}/{s}", .{ dir, name });
     const fd = try sys.open(path, .write_create);
     defer sys.close(fd);
     try sys.writeAll(fd, body);
-    try sys.chmod(path, 0o755);
-    return path;
 }
 
 fn makeFakeBundle(root: [:0]const u8, buf: *sys.PathBuf) ![:0]const u8 {
     const bundle = try sys.pathZ(buf, "{s}/bundle", .{root});
     try sys.mkdirPrivate(bundle);
-    try sys.writeFileAtomic(bundle, "ravine", "#!/bin/sh\necho 'ravine 0.2.0, protocol 9'\n");
-    try sys.writeFileAtomic(bundle, "ravine-engine", "ELF_FAKE_RAVINE_ENGINE_BINARY_PAYLOAD_0123456789");
-    try sys.writeFileAtomic(bundle, "ravine-helper", "ELF_FAKE_RAVINE_HELPER_BINARY_PAYLOAD_ABCDEFGHIJ");
-    try sys.writeFileAtomic(bundle, "libkrun.so", "ELF_FAKE_LIBKRUN_SHARED_OBJECT_PAYLOAD_KLMNOPQRST");
-    try sys.writeFileAtomic(bundle, "gvproxy", "ELF_FAKE_GVPROXY_BINARY_PAYLOAD_UVWXYZ0123456789");
-    try sys.writeFileAtomic(bundle, "vmlinux", "ELF_FAKE_VMLINUX_KERNEL_IMAGE_PAYLOAD_9876543210");
+    try writeFixtureFile(bundle, "ravine", "#!/bin/sh\necho 'ravine 0.2.0, protocol 9'\n");
+    try writeFixtureFile(bundle, "ravine-engine", "ELF_FAKE_RAVINE_ENGINE_BINARY_PAYLOAD_0123456789");
+    try writeFixtureFile(bundle, "ravine-helper", "ELF_FAKE_RAVINE_HELPER_BINARY_PAYLOAD_ABCDEFGHIJ");
+    try writeFixtureFile(bundle, "libkrun.so", "ELF_FAKE_LIBKRUN_SHARED_OBJECT_PAYLOAD_KLMNOPQRST");
+    try writeFixtureFile(bundle, "gvproxy", "ELF_FAKE_GVPROXY_BINARY_PAYLOAD_UVWXYZ0123456789");
+    try writeFixtureFile(bundle, "vmlinux", "ELF_FAKE_VMLINUX_KERNEL_IMAGE_PAYLOAD_9876543210");
     return bundle;
+}
+
+fn runCasesParallel(
+    comptime count: usize,
+    ctx: anytype,
+    comptime func: fn (usize, std.mem.Allocator, @TypeOf(ctx)) anyerror!void,
+) !void {
+    const Worker = struct {
+        idx: usize = 0,
+        ctx: @TypeOf(ctx) = undefined,
+        gpa: std.heap.DebugAllocator(.{}) = .init,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            func(w.idx, w.gpa.allocator(), w.ctx) catch |err| {
+                w.err = err;
+            };
+        }
+    };
+    var workers: [count]Worker = @splat(.{});
+    var threads: [count]std.Thread = undefined;
+    var spawned: usize = 0;
+    var deinited = false;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        if (!deinited) {
+            for (0..count) |i| _ = workers[i].gpa.deinit();
+        }
+    }
+    for (0..count) |i| {
+        workers[i] = .{ .idx = i, .ctx = ctx };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+    deinited = true;
+    var leaked = false;
+    for (0..count) |i| {
+        switch (workers[i].gpa.deinit()) {
+            .leak => leaked = true,
+            .ok => {},
+        }
+    }
+    for (workers) |w| {
+        if (w.err) |err| return err;
+    }
+    try testing.expect(!leaked);
 }
 
 test "version validation, semver comparison, and version line parsing" {
@@ -2005,89 +2056,94 @@ test "checkServer: missing /dev/kvm and linger yields root_needed with exact sin
     const root = try makeTempDir(&root_buf, "ravine-chk-root");
     defer cleanupTree(gpa, root);
 
-    // Case 1: both kvm and linger missing.
-    {
-        const body =
-            \\cat >/dev/null
-            \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=denied\ncow_state=ok\ncow_detail=XFS reflink\nlinger_state=off\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
-        ;
-        var ssh_buf: sys.PathBuf = undefined;
-        const fake_ssh = try remote.writeFakeSsh(root, "ssh-both", body, &ssh_buf);
-        var res = try checkServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .local_version = "0.2.0",
-            .local_protocol = 9,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(Outcome.root_needed, res.outcome);
-        try testing.expect(!res.kvm_ok);
-        try testing.expect(!res.linger_ok);
-        try testing.expect(res.cow_ok);
-        try testing.expectEqualStrings(
-            "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'",
-            res.root_command.?,
-        );
-    }
-
-    // Case 2: only kvm missing.
-    {
-        const body =
-            \\cat >/dev/null
-            \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=denied\ncow_state=ok\ncow_detail=Btrfs\nlinger_state=on\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
-        ;
-        var ssh_buf: sys.PathBuf = undefined;
-        const fake_ssh = try remote.writeFakeSsh(root, "ssh-kvm", body, &ssh_buf);
-        var res = try checkServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .local_version = "0.2.0",
-            .local_protocol = 9,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(Outcome.root_needed, res.outcome);
-        try testing.expectEqualStrings("ssh -t me@gpu-box 'sudo usermod -aG kvm $USER'", res.root_command.?);
-    }
-
-    // Case 3: only linger missing.
-    {
-        const body =
-            \\cat >/dev/null
-            \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=ok\ncow_state=ok\ncow_detail=XFS reflink\nlinger_state=off\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
-        ;
-        var ssh_buf: sys.PathBuf = undefined;
-        const fake_ssh = try remote.writeFakeSsh(root, "ssh-linger", body, &ssh_buf);
-        var res = try checkServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .local_version = "0.2.0",
-            .local_protocol = 9,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(Outcome.root_needed, res.outcome);
-        try testing.expectEqualStrings("ssh -t me@gpu-box 'sudo loginctl enable-linger $USER'", res.root_command.?);
-    }
-
-    // Case 4: ext4 (no CoW) refuses install until CoW passes and names linux-setup-xfs-store.sh.
-    {
-        const body =
-            \\cat >/dev/null
-            \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=ok\ncow_state=no\ncow_detail=ext4 (no reflink)\nlinger_state=on\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
-        ;
-        var ssh_buf: sys.PathBuf = undefined;
-        const fake_ssh = try remote.writeFakeSsh(root, "ssh-cow", body, &ssh_buf);
-        var res = try checkServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .local_version = "0.2.0",
-            .local_protocol = 9,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(Outcome.root_needed, res.outcome);
-        try testing.expect(!res.cow_ok);
-        try testing.expect(std.mem.indexOf(u8, res.cow_detail, "linux-setup-xfs-store.sh") != null);
-        try testing.expect(std.mem.indexOf(u8, res.root_command.?, "linux-setup-xfs-store.sh") != null);
-    }
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, root_dir: [:0]const u8) !void {
+            switch (idx) {
+                0 => {
+                    // Case 1: both kvm and linger missing.
+                    const body =
+                        \\cat >/dev/null
+                        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=denied\ncow_state=ok\ncow_detail=XFS reflink\nlinger_state=off\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
+                    ;
+                    var ssh_buf: sys.PathBuf = undefined;
+                    const fake_ssh = try remote.writeFakeSsh(root_dir, "ssh-both", body, &ssh_buf);
+                    var res = try checkServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .local_version = "0.2.0",
+                        .local_protocol = 9,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(Outcome.root_needed, res.outcome);
+                    try testing.expect(!res.kvm_ok);
+                    try testing.expect(!res.linger_ok);
+                    try testing.expect(res.cow_ok);
+                    try testing.expectEqualStrings(
+                        "ssh -t me@gpu-box 'sudo usermod -aG kvm $USER && sudo loginctl enable-linger $USER'",
+                        res.root_command.?,
+                    );
+                },
+                1 => {
+                    // Case 2: only kvm missing.
+                    const body =
+                        \\cat >/dev/null
+                        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=denied\ncow_state=ok\ncow_detail=Btrfs\nlinger_state=on\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
+                    ;
+                    var ssh_buf: sys.PathBuf = undefined;
+                    const fake_ssh = try remote.writeFakeSsh(root_dir, "ssh-kvm", body, &ssh_buf);
+                    var res = try checkServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .local_version = "0.2.0",
+                        .local_protocol = 9,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(Outcome.root_needed, res.outcome);
+                    try testing.expectEqualStrings("ssh -t me@gpu-box 'sudo usermod -aG kvm $USER'", res.root_command.?);
+                },
+                2 => {
+                    // Case 3: only linger missing.
+                    const body =
+                        \\cat >/dev/null
+                        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=ok\ncow_state=ok\ncow_detail=XFS reflink\nlinger_state=off\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
+                    ;
+                    var ssh_buf: sys.PathBuf = undefined;
+                    const fake_ssh = try remote.writeFakeSsh(root_dir, "ssh-linger", body, &ssh_buf);
+                    var res = try checkServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .local_version = "0.2.0",
+                        .local_protocol = 9,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(Outcome.root_needed, res.outcome);
+                    try testing.expectEqualStrings("ssh -t me@gpu-box 'sudo loginctl enable-linger $USER'", res.root_command.?);
+                },
+                3 => {
+                    // Case 4: ext4 (no CoW) refuses install until CoW passes and names linux-setup-xfs-store.sh.
+                    const body =
+                        \\cat >/dev/null
+                        \\printf 'RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=ok\ncow_state=no\ncow_detail=ext4 (no reflink)\nlinger_state=on\nravine_path=\nravine_version=\nservice_active=no\nlib_exists=no\nRAVINE_CHECK_END\n'
+                    ;
+                    var ssh_buf: sys.PathBuf = undefined;
+                    const fake_ssh = try remote.writeFakeSsh(root_dir, "ssh-cow", body, &ssh_buf);
+                    var res = try checkServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .local_version = "0.2.0",
+                        .local_protocol = 9,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(Outcome.root_needed, res.outcome);
+                    try testing.expect(!res.cow_ok);
+                    try testing.expect(std.mem.indexOf(u8, res.cow_detail, "linux-setup-xfs-store.sh") != null);
+                    try testing.expect(std.mem.indexOf(u8, res.root_command.?, "linux-setup-xfs-store.sh") != null);
+                },
+                else => unreachable,
+            }
+        }
+    };
+    try runCasesParallel(4, root, Runner.run);
 }
 
 test "checkServer: installed, older_installed, newer_installed, Darwin, and unreachable_host" {
@@ -2096,13 +2152,14 @@ test "checkServer: installed, older_installed, newer_installed, Darwin, and unre
     const root = try makeTempDir(&root_buf, "ravine-chk-ver");
     defer cleanupTree(gpa, root);
 
-    const cases = [_]struct {
+    const Case = struct {
         name: []const u8,
         output: []const u8,
         want: Outcome,
         want_platform: Platform,
         want_ver: ?[]const u8,
-    }{
+    };
+    const cases = [_]Case{
         .{
             .name = "same",
             .output = "RAVINE_CHECK_BEGIN\nos=Linux\narch=x86_64\ndistro=Ubuntu 26.04\nhome=/home/me\ndata_dir=/home/me/.local/share/ravine\nkvm_state=ok\ncow_state=ok\ncow_detail=XFS reflink\nlinger_state=on\nravine_path=/home/me/.local/bin/ravine\nravine_version=ravine 0.2.0, protocol 9\nservice_active=yes\nlib_exists=yes\nRAVINE_CHECK_END\n",
@@ -2139,39 +2196,45 @@ test "checkServer: installed, older_installed, newer_installed, Darwin, and unre
             .want_ver = null,
         },
     };
-
-    for (cases) |tc| {
-        var body_buf: [1024]u8 = undefined;
-        const body = try std.fmt.bufPrint(&body_buf, "cat >/dev/null\nprintf '%s' '{s}'", .{tc.output});
-        var ssh_buf: sys.PathBuf = undefined;
-        const fake_ssh = try remote.writeFakeSsh(root, tc.name, body, &ssh_buf);
-        var res = try checkServer(gpa, .{
-            .ssh_target = "me@devbox",
-            .local_version = "0.2.0",
-            .local_protocol = 9,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(tc.want, res.outcome);
-        try testing.expectEqual(tc.want_platform, res.platform);
-        if (tc.want_ver) |wv| {
-            try testing.expectEqualStrings(wv, res.installed_version.?);
-        } else {
-            try testing.expectEqual(@as(?[]u8, null), res.installed_version);
+    const Ctx = struct { root: [:0]const u8, cases: []const Case };
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, ctx: Ctx) !void {
+            if (idx < ctx.cases.len) {
+                const tc = ctx.cases[idx];
+                var body_buf: [1024]u8 = undefined;
+                const body = try std.fmt.bufPrint(&body_buf, "cat >/dev/null\nprintf '%s' '{s}'", .{tc.output});
+                var ssh_buf: sys.PathBuf = undefined;
+                const fake_ssh = try remote.writeFakeSsh(ctx.root, tc.name, body, &ssh_buf);
+                var res = try checkServer(w_gpa, .{
+                    .ssh_target = "me@devbox",
+                    .local_version = "0.2.0",
+                    .local_protocol = 9,
+                    .ssh_path = fake_ssh,
+                });
+                defer res.deinit(w_gpa);
+                try testing.expectEqual(tc.want, res.outcome);
+                try testing.expectEqual(tc.want_platform, res.platform);
+                if (tc.want_ver) |wv| {
+                    try testing.expectEqualStrings(wv, res.installed_version.?);
+                } else {
+                    try testing.expectEqual(@as(?[]u8, null), res.installed_version);
+                }
+            } else {
+                // Unreachable server (ssh exit 255).
+                var dead_buf: sys.PathBuf = undefined;
+                const dead_ssh = try remote.writeFakeSsh(ctx.root, "dead", "exit 255", &dead_buf);
+                var unreachable_res = try checkServer(w_gpa, .{
+                    .ssh_target = "me@offline",
+                    .local_version = "0.2.0",
+                    .local_protocol = 9,
+                    .ssh_path = dead_ssh,
+                });
+                defer unreachable_res.deinit(w_gpa);
+                try testing.expectEqual(Outcome.unreachable_host, unreachable_res.outcome);
+            }
         }
-    }
-
-    // Unreachable server (ssh exit 255).
-    var dead_buf: sys.PathBuf = undefined;
-    const dead_ssh = try remote.writeFakeSsh(root, "dead", "exit 255", &dead_buf);
-    var unreachable_res = try checkServer(gpa, .{
-        .ssh_target = "me@offline",
-        .local_version = "0.2.0",
-        .local_protocol = 9,
-        .ssh_path = dead_ssh,
-    });
-    defer unreachable_res.deinit(gpa);
-    try testing.expectEqual(Outcome.unreachable_host, unreachable_res.outcome);
+    };
+    try runCasesParallel(cases.len + 1, Ctx{ .root = root, .cases = &cases }, Runner.run);
 }
 
 test "checkServer executes real POSIX check_script locally without writing any files" {
@@ -2295,7 +2358,7 @@ test "installServer: verified push transfers all 6 files, checks SHA-256 before 
 
     // Fake ssh executing the command in fake_home with fake_bin on PATH.
     var ssh_body_buf: [512]u8 = undefined;
-    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
+    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin:/sbin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
     var ssh_path_buf: sys.PathBuf = undefined;
     const fake_ssh = try remote.writeFakeSsh(root, "ssh", ssh_body, &ssh_path_buf);
 
@@ -2465,7 +2528,7 @@ test "installServer: tampered transfer corrupting 1 byte of ravine-helper fails 
     _ = try writeExecutable(fake_bin, "tar", tar_body, &tar_path_buf);
 
     var ssh_body_buf: [512]u8 = undefined;
-    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
+    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin:/sbin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
     var ssh_path_buf: sys.PathBuf = undefined;
     const fake_ssh = try remote.writeFakeSsh(root, "ssh", ssh_body, &ssh_path_buf);
 
@@ -2521,7 +2584,7 @@ test "installServer: failed service start returns service_start_failed with jour
     _ = try writeExecutable(fake_bin, "systemctl", sc_body, &sc_path_buf);
 
     var ssh_body_buf: [512]u8 = undefined;
-    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
+    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin:/sbin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
     var ssh_path_buf: sys.PathBuf = undefined;
     const fake_ssh = try remote.writeFakeSsh(root, "ssh", ssh_body, &ssh_path_buf);
 
@@ -2548,119 +2611,146 @@ test "uninstallServer and uninstallLocal remove only the 3 fixed paths without s
     var bundle_buf: sys.PathBuf = undefined;
     const bundle = try makeFakeBundle(root, &bundle_buf);
 
-    var fake_home_buf: sys.PathBuf = undefined;
-    const fake_home = try sys.pathZ(&fake_home_buf, "{s}/home", .{root});
-    try sys.mkdirPrivate(fake_home);
+    const Ctx = struct { root: [:0]const u8, bundle: [:0]const u8 };
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, ctx: Ctx) !void {
+            var case_dir_buf: sys.PathBuf = undefined;
+            const case_dir = try sys.pathZ(&case_dir_buf, "{s}/case-{d}", .{ ctx.root, idx });
+            try sys.mkdirPrivate(case_dir);
+            var fake_home_buf: sys.PathBuf = undefined;
+            const fake_home = try sys.pathZ(&fake_home_buf, "{s}/home", .{case_dir});
+            try sys.mkdirPrivate(fake_home);
+            var fake_bin_buf: sys.PathBuf = undefined;
+            const fake_bin = try sys.pathZ(&fake_bin_buf, "{s}/bin", .{case_dir});
+            try sys.mkdirPrivate(fake_bin);
+            var sc_log_buf: sys.PathBuf = undefined;
+            const sc_log = try sys.pathZ(&sc_log_buf, "{s}/systemctl.log", .{case_dir});
+            var sc_body_buf: [512]u8 = undefined;
+            const sc_body = try std.fmt.bufPrint(&sc_body_buf, "#!/bin/sh\necho \"$*\" >> '{s}'\nexit 0\n", .{sc_log});
+            var sc_path_buf: sys.PathBuf = undefined;
+            _ = try writeExecutable(fake_bin, "systemctl", sc_body, &sc_path_buf);
+            // Fake sudo fails loudly if invoked.
+            var sudo_path_buf: sys.PathBuf = undefined;
+            _ = try writeExecutable(fake_bin, "sudo", "#!/bin/sh\necho SUDO_FORBIDDEN >&2\nexit 99\n", &sudo_path_buf);
+            var ssh_body_buf: [512]u8 = undefined;
+            const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin:/sbin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
+            var ssh_path_buf: sys.PathBuf = undefined;
+            const fake_ssh = try remote.writeFakeSsh(case_dir, "ssh", ssh_body, &ssh_path_buf);
 
-    var fake_bin_buf: sys.PathBuf = undefined;
-    const fake_bin = try sys.pathZ(&fake_bin_buf, "{s}/bin", .{root});
-    try sys.mkdirPrivate(fake_bin);
+            switch (idx) {
+                0 => {
+                    // Install Ravine into fake_home, place sentinel, then uninstall over SSH.
+                    var inst = try installServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .version = "0.2.0",
+                        .bundle_dir = ctx.bundle,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer inst.deinit(w_gpa);
+                    try testing.expectEqual(InstallOutcome.ok, inst.outcome);
 
-    var sc_log_buf: sys.PathBuf = undefined;
-    const sc_log = try sys.pathZ(&sc_log_buf, "{s}/systemctl.log", .{root});
-    var sc_body_buf: [512]u8 = undefined;
-    const sc_body = try std.fmt.bufPrint(&sc_body_buf, "#!/bin/sh\necho \"$*\" >> '{s}'\nexit 0\n", .{sc_log});
-    var sc_path_buf: sys.PathBuf = undefined;
-    _ = try writeExecutable(fake_bin, "systemctl", sc_body, &sc_path_buf);
+                    var share_buf: sys.PathBuf = undefined;
+                    try sys.mkdirPrivate(try sys.pathZ(&share_buf, "{s}/.local/share", .{fake_home}));
+                    var data_buf: sys.PathBuf = undefined;
+                    const data_dir = try sys.pathZ(&data_buf, "{s}/.local/share/ravine", .{fake_home});
+                    try sys.mkdirPrivate(data_dir);
+                    try writeFixtureFile(data_dir, "sentinel.txt", "keep-computers-and-secrets");
 
-    // Fake sudo fails loudly if invoked.
-    var sudo_path_buf: sys.PathBuf = undefined;
-    _ = try writeExecutable(fake_bin, "sudo", "#!/bin/sh\necho SUDO_FORBIDDEN >&2\nexit 99\n", &sudo_path_buf);
+                    var un = try uninstallServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .ssh_path = fake_ssh,
+                    });
+                    defer un.deinit(w_gpa);
 
-    var ssh_body_buf: [512]u8 = undefined;
-    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
-    var ssh_path_buf: sys.PathBuf = undefined;
-    const fake_ssh = try remote.writeFakeSsh(root, "ssh", ssh_body, &ssh_path_buf);
+                    try testing.expectEqual(UninstallOutcome.ok, un.outcome);
+                    try testing.expect(un.removed_service);
+                    try testing.expect(un.removed_bin);
+                    try testing.expect(un.removed_lib);
+                    try testing.expectEqualStrings(data_dir, un.kept_data_dir.?);
 
-    // First install Ravine into fake_home.
-    var inst = try installServer(gpa, .{
-        .ssh_target = "me@gpu-box",
-        .version = "0.2.0",
-        .bundle_dir = bundle,
-        .ssh_path = fake_ssh,
-    });
-    defer inst.deinit(gpa);
-    try testing.expectEqual(InstallOutcome.ok, inst.outcome);
+                    var p_buf: sys.PathBuf = undefined;
+                    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.local/lib/ravine", .{fake_home})));
+                    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.local/bin/ravine", .{fake_home})));
+                    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.config/systemd/user/ravine-engine.service", .{fake_home})));
 
-    // Place sentinel file in $HOME/.local/share/ravine.
-    var share_buf: sys.PathBuf = undefined;
-    try sys.mkdirPrivate(try sys.pathZ(&share_buf, "{s}/.local/share", .{fake_home}));
-    var data_buf: sys.PathBuf = undefined;
-    const data_dir = try sys.pathZ(&data_buf, "{s}/.local/share/ravine", .{fake_home});
-    try sys.mkdirPrivate(data_dir);
-    try sys.writeFileAtomic(data_dir, "sentinel.txt", "keep-computers-and-secrets");
+                    const sentinel = try sys.readFileAlloc(w_gpa, try sys.pathZ(&p_buf, "{s}/sentinel.txt", .{data_dir}), 128);
+                    defer w_gpa.free(sentinel);
+                    try testing.expectEqualStrings("keep-computers-and-secrets", sentinel);
 
-    // Uninstall over SSH.
-    var un = try uninstallServer(gpa, .{
-        .ssh_target = "me@gpu-box",
-        .ssh_path = fake_ssh,
-    });
-    defer un.deinit(gpa);
+                    const sc = try sys.readFileAlloc(w_gpa, sc_log, 8192);
+                    defer w_gpa.free(sc);
+                    try testing.expect(std.mem.indexOf(u8, sc, "--user disable --now ravine-engine.service") != null);
+                },
+                1 => {
+                    // Install and test uninstallLocal directly removing all 3 fixed paths while keeping sentinel.
+                    var inst_local = try installServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .version = "0.2.0",
+                        .bundle_dir = ctx.bundle,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer inst_local.deinit(w_gpa);
+                    try testing.expectEqual(InstallOutcome.ok, inst_local.outcome);
 
-    try testing.expectEqual(UninstallOutcome.ok, un.outcome);
-    try testing.expect(un.removed_service);
-    try testing.expect(un.removed_bin);
-    try testing.expect(un.removed_lib);
-    try testing.expectEqualStrings(data_dir, un.kept_data_dir.?);
+                    var share_buf: sys.PathBuf = undefined;
+                    try sys.mkdirPrivate(try sys.pathZ(&share_buf, "{s}/.local/share", .{fake_home}));
+                    var data_buf: sys.PathBuf = undefined;
+                    const data_dir = try sys.pathZ(&data_buf, "{s}/.local/share/ravine", .{fake_home});
+                    try sys.mkdirPrivate(data_dir);
+                    try writeFixtureFile(data_dir, "sentinel.txt", "keep-computers-and-secrets");
 
-    // All 3 fixed install paths are gone.
-    var p_buf: sys.PathBuf = undefined;
-    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.local/lib/ravine", .{fake_home})));
-    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.local/bin/ravine", .{fake_home})));
-    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.config/systemd/user/ravine-engine.service", .{fake_home})));
+                    var un_local_ok = try uninstallLocal(w_gpa, fake_home, null);
+                    defer un_local_ok.deinit(w_gpa);
+                    try testing.expectEqual(UninstallOutcome.ok, un_local_ok.outcome);
+                    try testing.expect(un_local_ok.removed_service);
+                    try testing.expect(un_local_ok.removed_bin);
+                    try testing.expect(un_local_ok.removed_lib);
+                    try testing.expectEqualStrings(data_dir, un_local_ok.kept_data_dir.?);
+                    var p_buf: sys.PathBuf = undefined;
+                    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.local/lib/ravine", .{fake_home})));
+                    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.local/bin/ravine", .{fake_home})));
+                    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.config/systemd/user/ravine-engine.service", .{fake_home})));
+                    const sentinel = try sys.readFileAlloc(w_gpa, try sys.pathZ(&p_buf, "{s}/sentinel.txt", .{data_dir}), 128);
+                    defer w_gpa.free(sentinel);
+                    try testing.expectEqualStrings("keep-computers-and-secrets", sentinel);
+                },
+                2 => {
+                    // Safety check: uninstall never deletes an unrelated user file at ~/.local/bin/ravine (both SSH and local).
+                    var p_buf: sys.PathBuf = undefined;
+                    try sys.mkdirPrivate(try sys.pathZ(&p_buf, "{s}/.local", .{fake_home}));
+                    var share_buf: sys.PathBuf = undefined;
+                    try sys.mkdirPrivate(try sys.pathZ(&share_buf, "{s}/.local/share", .{fake_home}));
+                    var data_buf: sys.PathBuf = undefined;
+                    const data_dir = try sys.pathZ(&data_buf, "{s}/.local/share/ravine", .{fake_home});
+                    try sys.mkdirPrivate(data_dir);
+                    const bin_dir = try sys.pathZ(&p_buf, "{s}/.local/bin", .{fake_home});
+                    try sys.mkdirPrivate(bin_dir);
+                    try writeFixtureFile(bin_dir, "ravine", "user-script");
 
-    // Data directory sentinel is completely untouched.
-    const sentinel = try sys.readFileAlloc(gpa, try sys.pathZ(&p_buf, "{s}/sentinel.txt", .{data_dir}), 128);
-    defer gpa.free(sentinel);
-    try testing.expectEqualStrings("keep-computers-and-secrets", sentinel);
+                    var un2 = try uninstallServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .ssh_path = fake_ssh,
+                    });
+                    defer un2.deinit(w_gpa);
+                    try testing.expectEqual(UninstallOutcome.ok, un2.outcome);
+                    try testing.expect(!un2.removed_bin);
 
-    // systemctl disable --now and daemon-reload ran.
-    const sc = try sys.readFileAlloc(gpa, sc_log, 8192);
-    defer gpa.free(sc);
-    try testing.expect(std.mem.indexOf(u8, sc, "--user disable --now ravine-engine.service") != null);
+                    var un_local = try uninstallLocal(w_gpa, fake_home, null);
+                    defer un_local.deinit(w_gpa);
+                    try testing.expectEqual(UninstallOutcome.ok, un_local.outcome);
+                    try testing.expect(!un_local.removed_bin);
+                    try testing.expectEqualStrings(data_dir, un_local.kept_data_dir.?);
 
-    // Re-install and test uninstallLocal directly removing all 3 fixed paths while keeping sentinel.
-    var inst_local = try installServer(gpa, .{
-        .ssh_target = "me@gpu-box",
-        .version = "0.2.0",
-        .bundle_dir = bundle,
-        .ssh_path = fake_ssh,
-    });
-    defer inst_local.deinit(gpa);
-    try testing.expectEqual(InstallOutcome.ok, inst_local.outcome);
-
-    var un_local_ok = try uninstallLocal(gpa, fake_home, null);
-    defer un_local_ok.deinit(gpa);
-    try testing.expectEqual(UninstallOutcome.ok, un_local_ok.outcome);
-    try testing.expect(un_local_ok.removed_service);
-    try testing.expect(un_local_ok.removed_bin);
-    try testing.expect(un_local_ok.removed_lib);
-    try testing.expectEqualStrings(data_dir, un_local_ok.kept_data_dir.?);
-    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.local/lib/ravine", .{fake_home})));
-    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.local/bin/ravine", .{fake_home})));
-    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&p_buf, "{s}/.config/systemd/user/ravine-engine.service", .{fake_home})));
-
-    // Safety check: uninstall never deletes an unrelated user file at ~/.local/bin/ravine (both SSH and local).
-    const bin_dir = try sys.pathZ(&p_buf, "{s}/.local/bin", .{fake_home});
-    try sys.writeFileAtomic(bin_dir, "ravine", "user-script");
-    var un2 = try uninstallServer(gpa, .{
-        .ssh_target = "me@gpu-box",
-        .ssh_path = fake_ssh,
-    });
-    defer un2.deinit(gpa);
-    try testing.expectEqual(UninstallOutcome.ok, un2.outcome);
-    try testing.expect(!un2.removed_bin);
-
-    var un_local = try uninstallLocal(gpa, fake_home, null);
-    defer un_local.deinit(gpa);
-    try testing.expectEqual(UninstallOutcome.ok, un_local.outcome);
-    try testing.expect(!un_local.removed_bin);
-    try testing.expectEqualStrings(data_dir, un_local.kept_data_dir.?);
-
-    var bin_file_buf: sys.PathBuf = undefined;
-    const kept_user = try sys.readFileAlloc(gpa, try sys.pathZ(&bin_file_buf, "{s}/ravine", .{bin_dir}), 64);
-    defer gpa.free(kept_user);
-    try testing.expectEqualStrings("user-script", kept_user);
+                    var bin_file_buf: sys.PathBuf = undefined;
+                    const kept_user = try sys.readFileAlloc(w_gpa, try sys.pathZ(&bin_file_buf, "{s}/ravine", .{bin_dir}), 64);
+                    defer w_gpa.free(kept_user);
+                    try testing.expectEqualStrings("user-script", kept_user);
+                },
+                else => unreachable,
+            }
+        }
+    };
+    try runCasesParallel(3, Ctx{ .root = root, .bundle = bundle }, Runner.run);
 }
 
 test "installServer refuses regular file, foreign symlink, or traversal symlink at ~/.local/bin/ravine without touching bin or lib" {
@@ -2672,126 +2762,140 @@ test "installServer refuses regular file, foreign symlink, or traversal symlink 
     var bundle_buf: sys.PathBuf = undefined;
     const bundle = try makeFakeBundle(root, &bundle_buf);
 
-    var fake_home_buf: sys.PathBuf = undefined;
-    const fake_home = try sys.pathZ(&fake_home_buf, "{s}/home", .{root});
-    try sys.mkdirPrivate(fake_home);
-    var local_buf: sys.PathBuf = undefined;
-    try sys.mkdirPrivate(try sys.pathZ(&local_buf, "{s}/.local", .{fake_home}));
-    var local_bin_buf: sys.PathBuf = undefined;
-    const local_bin = try sys.pathZ(&local_bin_buf, "{s}/.local/bin", .{fake_home});
-    try sys.mkdirPrivate(local_bin);
-
     var fake_bin_buf: sys.PathBuf = undefined;
     const fake_bin = try sys.pathZ(&fake_bin_buf, "{s}/bin", .{root});
     try sys.mkdirPrivate(fake_bin);
     var sc_path_buf: sys.PathBuf = undefined;
     _ = try writeExecutable(fake_bin, "systemctl", "#!/bin/sh\nexit 0\n", &sc_path_buf);
 
-    var ssh_body_buf: [512]u8 = undefined;
-    const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, fake_bin });
-    var ssh_path_buf: sys.PathBuf = undefined;
-    const fake_ssh = try remote.writeFakeSsh(root, "ssh", ssh_body, &ssh_path_buf);
+    const Ctx = struct { root: [:0]const u8, bundle: [:0]const u8, fake_bin: [:0]const u8 };
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, ctx: Ctx) !void {
+            var case_dir_buf: sys.PathBuf = undefined;
+            const case_dir = try sys.pathZ(&case_dir_buf, "{s}/case-{d}", .{ ctx.root, idx });
+            try sys.mkdirPrivate(case_dir);
+            var fake_home_buf: sys.PathBuf = undefined;
+            const fake_home = try sys.pathZ(&fake_home_buf, "{s}/home", .{case_dir});
+            try sys.mkdirPrivate(fake_home);
+            var local_buf: sys.PathBuf = undefined;
+            try sys.mkdirPrivate(try sys.pathZ(&local_buf, "{s}/.local", .{fake_home}));
+            var local_bin_buf: sys.PathBuf = undefined;
+            const local_bin = try sys.pathZ(&local_bin_buf, "{s}/.local/bin", .{fake_home});
+            try sys.mkdirPrivate(local_bin);
 
-    var bin_ravine_buf: sys.PathBuf = undefined;
-    const bin_ravine = try sys.pathZ(&bin_ravine_buf, "{s}/ravine", .{local_bin});
-    var lib_ver_buf: sys.PathBuf = undefined;
-    const lib_ver = try sys.pathZ(&lib_ver_buf, "{s}/.local/lib/ravine/0.2.0", .{fake_home});
-    var lib_root_buf: sys.PathBuf = undefined;
-    const lib_root = try sys.pathZ(&lib_root_buf, "{s}/.local/lib/ravine", .{fake_home});
+            var ssh_body_buf: [512]u8 = undefined;
+            const ssh_body = try std.fmt.bufPrint(&ssh_body_buf, "HOME='{s}'\nPATH='{s}:/usr/bin:/bin:/sbin'\nexport HOME PATH\nshift\nexec /bin/sh \"$@\"", .{ fake_home, ctx.fake_bin });
+            var ssh_path_buf: sys.PathBuf = undefined;
+            const fake_ssh = try remote.writeFakeSsh(case_dir, "ssh", ssh_body, &ssh_path_buf);
 
-    // 1. Regular file at ~/.local/bin/ravine: refused with file_in_way, file and lib untouched.
-    try sys.writeFileAtomic(local_bin, "ravine", "user-owned-binary");
-    {
-        var res = try installServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .version = "0.2.0",
-            .bundle_dir = bundle,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(InstallOutcome.failed, res.outcome);
-        try testing.expectEqualStrings("file_in_way", res.detail.?);
+            var bin_ravine_buf: sys.PathBuf = undefined;
+            const bin_ravine = try sys.pathZ(&bin_ravine_buf, "{s}/ravine", .{local_bin});
+            var lib_ver_buf: sys.PathBuf = undefined;
+            const lib_ver = try sys.pathZ(&lib_ver_buf, "{s}/.local/lib/ravine/0.2.0", .{fake_home});
+            var lib_root_buf: sys.PathBuf = undefined;
+            const lib_root = try sys.pathZ(&lib_root_buf, "{s}/.local/lib/ravine", .{fake_home});
 
-        const kept = try sys.readFileAlloc(gpa, bin_ravine, 128);
-        defer gpa.free(kept);
-        try testing.expectEqualStrings("user-owned-binary", kept);
-        try testing.expectError(error.NotFound, sys.stat(lib_ver));
-        try testing.expectError(error.NotFound, sys.stat(lib_root));
-    }
+            switch (idx) {
+                0 => {
+                    // 1. Regular file at ~/.local/bin/ravine: refused with file_in_way, file and lib untouched.
+                    try writeFixtureFile(local_bin, "ravine", "user-owned-binary");
+                    var res = try installServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .version = "0.2.0",
+                        .bundle_dir = ctx.bundle,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(InstallOutcome.failed, res.outcome);
+                    try testing.expectEqualStrings("file_in_way", res.detail.?);
 
-    // 2. Foreign symlink at ~/.local/bin/ravine (even dangling) with pre-existing lib/0.2.0 sentinel:
-    //    refused with file_in_way, symlink and pre-existing lib/0.2.0 untouched.
-    try sys.unlink(bin_ravine);
-    try testing.expectEqual(@as(c_int, 0), c.symlink("/usr/local/bin/other-ravine", bin_ravine.ptr));
-    var lib_parent_buf: sys.PathBuf = undefined;
-    try sys.mkdirPrivate(try sys.pathZ(&lib_parent_buf, "{s}/.local/lib", .{fake_home}));
-    try sys.mkdirPrivate(lib_root);
-    try sys.mkdirPrivate(lib_ver);
-    try sys.writeFileAtomic(lib_ver, "sentinel", "original-0.2.0");
-    {
-        var res = try installServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .version = "0.2.0",
-            .bundle_dir = bundle,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(InstallOutcome.failed, res.outcome);
-        try testing.expectEqualStrings("file_in_way", res.detail.?);
+                    const kept = try sys.readFileAlloc(w_gpa, bin_ravine, 128);
+                    defer w_gpa.free(kept);
+                    try testing.expectEqualStrings("user-owned-binary", kept);
+                    try testing.expectError(error.NotFound, sys.stat(lib_ver));
+                    try testing.expectError(error.NotFound, sys.stat(lib_root));
+                },
+                1 => {
+                    // 2. Foreign symlink at ~/.local/bin/ravine (even dangling) with pre-existing lib/0.2.0 sentinel:
+                    //    refused with file_in_way, symlink and pre-existing lib/0.2.0 untouched.
+                    try testing.expectEqual(@as(c_int, 0), c.symlink("/usr/local/bin/other-ravine", bin_ravine.ptr));
+                    var lib_parent_buf: sys.PathBuf = undefined;
+                    try sys.mkdirPrivate(try sys.pathZ(&lib_parent_buf, "{s}/.local/lib", .{fake_home}));
+                    try sys.mkdirPrivate(lib_root);
+                    try sys.mkdirPrivate(lib_ver);
+                    try writeFixtureFile(lib_ver, "sentinel", "original-0.2.0");
 
-        var target_buf: [sys.path_max]u8 = undefined;
-        const n = c.readlink(bin_ravine.ptr, &target_buf, target_buf.len);
-        try testing.expect(n > 0);
-        try testing.expectEqualStrings("/usr/local/bin/other-ravine", target_buf[0..@intCast(n)]);
+                    var res = try installServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .version = "0.2.0",
+                        .bundle_dir = ctx.bundle,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(InstallOutcome.failed, res.outcome);
+                    try testing.expectEqualStrings("file_in_way", res.detail.?);
 
-        var sen_buf: sys.PathBuf = undefined;
-        const sen = try sys.readFileAlloc(gpa, try sys.pathZ(&sen_buf, "{s}/sentinel", .{lib_ver}), 64);
-        defer gpa.free(sen);
-        try testing.expectEqualStrings("original-0.2.0", sen);
-    }
+                    var target_buf: [sys.path_max]u8 = undefined;
+                    const n = c.readlink(bin_ravine.ptr, &target_buf, target_buf.len);
+                    try testing.expect(n > 0);
+                    try testing.expectEqualStrings("/usr/local/bin/other-ravine", target_buf[0..@intCast(n)]);
 
-    // 3. Symlink under ~/.local/lib/ravine/ containing `..` traversal: refused with file_in_way.
-    try sys.unlink(bin_ravine);
-    var trav_buf: sys.PathBuf = undefined;
-    const trav_target = try sys.pathZ(&trav_buf, "{s}/.local/lib/ravine/../../evil", .{fake_home});
-    try testing.expectEqual(@as(c_int, 0), c.symlink(trav_target.ptr, bin_ravine.ptr));
-    {
-        var res = try installServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .version = "0.2.0",
-            .bundle_dir = bundle,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(InstallOutcome.failed, res.outcome);
-        try testing.expectEqualStrings("file_in_way", res.detail.?);
+                    var sen_buf: sys.PathBuf = undefined;
+                    const sen = try sys.readFileAlloc(w_gpa, try sys.pathZ(&sen_buf, "{s}/sentinel", .{lib_ver}), 64);
+                    defer w_gpa.free(sen);
+                    try testing.expectEqualStrings("original-0.2.0", sen);
+                },
+                2 => {
+                    // 3. Symlink under ~/.local/lib/ravine/ containing `..` traversal: refused with file_in_way.
+                    var trav_buf: sys.PathBuf = undefined;
+                    const trav_target = try sys.pathZ(&trav_buf, "{s}/.local/lib/ravine/../../evil", .{fake_home});
+                    try testing.expectEqual(@as(c_int, 0), c.symlink(trav_target.ptr, bin_ravine.ptr));
+                    var lib_parent_buf: sys.PathBuf = undefined;
+                    try sys.mkdirPrivate(try sys.pathZ(&lib_parent_buf, "{s}/.local/lib", .{fake_home}));
+                    try sys.mkdirPrivate(lib_root);
+                    try sys.mkdirPrivate(lib_ver);
+                    try writeFixtureFile(lib_ver, "sentinel", "original-0.2.0");
 
-        var target_buf: [sys.path_max]u8 = undefined;
-        const n = c.readlink(bin_ravine.ptr, &target_buf, target_buf.len);
-        try testing.expect(n > 0);
-        try testing.expectEqualStrings(trav_target, target_buf[0..@intCast(n)]);
+                    var res = try installServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .version = "0.2.0",
+                        .bundle_dir = ctx.bundle,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(InstallOutcome.failed, res.outcome);
+                    try testing.expectEqualStrings("file_in_way", res.detail.?);
 
-        var sen_buf: sys.PathBuf = undefined;
-        const sen = try sys.readFileAlloc(gpa, try sys.pathZ(&sen_buf, "{s}/sentinel", .{lib_ver}), 64);
-        defer gpa.free(sen);
-        try testing.expectEqualStrings("original-0.2.0", sen);
-    }
+                    var target_buf: [sys.path_max]u8 = undefined;
+                    const n = c.readlink(bin_ravine.ptr, &target_buf, target_buf.len);
+                    try testing.expect(n > 0);
+                    try testing.expectEqualStrings(trav_target, target_buf[0..@intCast(n)]);
 
-    // 4. Contrast: Ravine-owned symlink under ~/.local/lib/ravine/ is updated cleanly.
-    try sys.unlink(bin_ravine);
-    var own_buf: sys.PathBuf = undefined;
-    const own_target = try sys.pathZ(&own_buf, "{s}/.local/lib/ravine/0.1.0/ravine", .{fake_home});
-    try testing.expectEqual(@as(c_int, 0), c.symlink(own_target.ptr, bin_ravine.ptr));
-    {
-        var res = try installServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .version = "0.2.0",
-            .bundle_dir = bundle,
-            .ssh_path = fake_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(InstallOutcome.ok, res.outcome);
-    }
+                    var sen_buf: sys.PathBuf = undefined;
+                    const sen = try sys.readFileAlloc(w_gpa, try sys.pathZ(&sen_buf, "{s}/sentinel", .{lib_ver}), 64);
+                    defer w_gpa.free(sen);
+                    try testing.expectEqualStrings("original-0.2.0", sen);
+                },
+                3 => {
+                    // 4. Contrast: Ravine-owned symlink under ~/.local/lib/ravine/ is updated cleanly.
+                    var own_buf: sys.PathBuf = undefined;
+                    const own_target = try sys.pathZ(&own_buf, "{s}/.local/lib/ravine/0.1.0/ravine", .{fake_home});
+                    try testing.expectEqual(@as(c_int, 0), c.symlink(own_target.ptr, bin_ravine.ptr));
+
+                    var res = try installServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .version = "0.2.0",
+                        .bundle_dir = ctx.bundle,
+                        .ssh_path = fake_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(InstallOutcome.ok, res.outcome);
+                },
+                else => unreachable,
+            }
+        }
+    };
+    try runCasesParallel(4, Ctx{ .root = root, .bundle = bundle, .fake_bin = fake_bin }, Runner.run);
 }
 
 test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_READY or RAVINE_STREAM" {
@@ -2803,41 +2907,49 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
     var bundle_buf: sys.PathBuf = undefined;
     const bundle = try makeFakeBundle(root, &bundle_buf);
 
-    // 1. Early RAVINE_ERR before RAVINE_READY.
-    var ready_ssh_buf: sys.PathBuf = undefined;
-    const ready_ssh = try remote.writeFakeSsh(root, "ssh-err-ready", "printf 'RAVINE_ERR missing_args\\n'\nexit 1", &ready_ssh_buf);
-    {
-        var res = try installServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .version = "0.2.0",
-            .bundle_dir = bundle,
-            .ssh_path = ready_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(InstallOutcome.failed, res.outcome);
-        try testing.expectEqualStrings("missing_args", res.detail.?);
-    }
-
-    // 2. RAVINE_ERR while awaiting RAVINE_STREAM (after RAVINE_READY).
-    const stream_body =
-        \\printf 'RAVINE_READY\n'
-        \\while IFS= read -r line; do
-        \\  if [ "$line" = "END" ]; then break; fi
-        \\done
-        \\printf 'RAVINE_ERR bad_manifest\n'
-        \\exit 1
-    ;
-    var stream_ssh_buf: sys.PathBuf = undefined;
-    const stream_ssh = try remote.writeFakeSsh(root, "ssh-err-stream", stream_body, &stream_ssh_buf);
-    {
-        var res = try installServer(gpa, .{
-            .ssh_target = "me@gpu-box",
-            .version = "0.2.0",
-            .bundle_dir = bundle,
-            .ssh_path = stream_ssh,
-        });
-        defer res.deinit(gpa);
-        try testing.expectEqual(InstallOutcome.failed, res.outcome);
-        try testing.expectEqualStrings("bad_manifest", res.detail.?);
-    }
+    const Ctx = struct { root: [:0]const u8, bundle: [:0]const u8 };
+    const Runner = struct {
+        fn run(idx: usize, w_gpa: std.mem.Allocator, ctx: Ctx) !void {
+            switch (idx) {
+                0 => {
+                    // 1. Early RAVINE_ERR before RAVINE_READY.
+                    var ready_ssh_buf: sys.PathBuf = undefined;
+                    const ready_ssh = try remote.writeFakeSsh(ctx.root, "ssh-err-ready", "printf 'RAVINE_ERR missing_args\\n'\nexit 1", &ready_ssh_buf);
+                    var res = try installServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .version = "0.2.0",
+                        .bundle_dir = ctx.bundle,
+                        .ssh_path = ready_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(InstallOutcome.failed, res.outcome);
+                    try testing.expectEqualStrings("missing_args", res.detail.?);
+                },
+                1 => {
+                    // 2. RAVINE_ERR while awaiting RAVINE_STREAM (after RAVINE_READY).
+                    const stream_body =
+                        \\printf 'RAVINE_READY\n'
+                        \\while IFS= read -r line; do
+                        \\  if [ "$line" = "END" ]; then break; fi
+                        \\done
+                        \\printf 'RAVINE_ERR bad_manifest\n'
+                        \\exit 1
+                    ;
+                    var stream_ssh_buf: sys.PathBuf = undefined;
+                    const stream_ssh = try remote.writeFakeSsh(ctx.root, "ssh-err-stream", stream_body, &stream_ssh_buf);
+                    var res = try installServer(w_gpa, .{
+                        .ssh_target = "me@gpu-box",
+                        .version = "0.2.0",
+                        .bundle_dir = ctx.bundle,
+                        .ssh_path = stream_ssh,
+                    });
+                    defer res.deinit(w_gpa);
+                    try testing.expectEqual(InstallOutcome.failed, res.outcome);
+                    try testing.expectEqualStrings("bad_manifest", res.detail.?);
+                },
+                else => unreachable,
+            }
+        }
+    };
+    try runCasesParallel(2, Ctx{ .root = root, .bundle = bundle }, Runner.run);
 }

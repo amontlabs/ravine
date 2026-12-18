@@ -1286,33 +1286,77 @@ const MockUpstream = struct {
     asked: usize = 0,
     udp_thread: ?std.Thread = null,
     tcp_thread: ?std.Thread = null,
+    /// Its write end is closed when stopped so UDP and TCP loops exit immediately.
+    cancel_pipe: [2]net.Fd = .{ -1, -1 },
 
     fn start(m: *MockUpstream) !void {
+        var pipe: [2]net.Fd = undefined;
+        if (c.pipe(&pipe) != 0) return error.NoPipe;
+        for (pipe) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        m.cancel_pipe = pipe;
+        errdefer {
+            for (&m.cancel_pipe) |*fd| {
+                if (fd.* >= 0) {
+                    net.close(fd.*);
+                    fd.* = -1;
+                }
+            }
+        }
         const pair = try bindLoopbackPair();
         m.udp = pair.udp;
         m.tcp = pair.tcp;
         m.port = pair.port;
         errdefer {
-            net.close(m.udp);
-            net.close(m.tcp);
-            m.udp = -1;
-            m.tcp = -1;
+            if (m.udp >= 0) {
+                net.close(m.udp);
+                m.udp = -1;
+            }
+            if (m.tcp >= 0) {
+                net.close(m.tcp);
+                m.tcp = -1;
+            }
         }
         m.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{m});
         errdefer {
             m.stopping.store(true, .release);
-            if (m.udp_thread) |t| t.join();
-            m.udp_thread = null;
+            if (m.cancel_pipe[1] >= 0) {
+                net.close(m.cancel_pipe[1]);
+                m.cancel_pipe[1] = -1;
+            }
+            if (m.udp_thread) |t| {
+                t.join();
+                m.udp_thread = null;
+            }
         }
         m.tcp_thread = try std.Thread.spawn(.{}, tcpLoop, .{m});
     }
 
     fn stop(m: *MockUpstream) void {
         m.stopping.store(true, .release);
-        if (m.udp_thread) |t| t.join();
-        if (m.tcp_thread) |t| t.join();
-        net.close(m.udp);
-        net.close(m.tcp);
+        if (m.cancel_pipe[1] >= 0) {
+            net.close(m.cancel_pipe[1]);
+            m.cancel_pipe[1] = -1;
+        }
+        if (m.udp_thread) |t| {
+            t.join();
+            m.udp_thread = null;
+        }
+        if (m.tcp_thread) |t| {
+            t.join();
+            m.tcp_thread = null;
+        }
+        if (m.cancel_pipe[0] >= 0) {
+            net.close(m.cancel_pipe[0]);
+            m.cancel_pipe[0] = -1;
+        }
+        if (m.udp >= 0) {
+            net.close(m.udp);
+            m.udp = -1;
+        }
+        if (m.tcp >= 0) {
+            net.close(m.tcp);
+            m.tcp = -1;
+        }
     }
 
     fn upstream(m: *const MockUpstream) Upstream {
@@ -1440,7 +1484,10 @@ const MockUpstream = struct {
         var buf: [message_max]u8 = undefined;
         var out: [message_max]u8 = undefined;
         while (!m.stopping.load(.acquire)) {
-            const got = net.recvFrom(m.udp, &buf, 50) catch continue;
+            const got = net.recvFromOr(m.udp, &buf, 50, m.cancel_pipe[0]) catch |err| switch (err) {
+                error.TimedOut => continue,
+                error.Closed => return,
+            };
             const answer = m.reply(buf[0..got.n], &out) orelse continue;
             if (m.cut_udp) {
                 // The header and the question, and TC.
@@ -1464,9 +1511,12 @@ const MockUpstream = struct {
         var in: [message_max]u8 = undefined;
         var out: [message_max]u8 = undefined;
         while (!m.stopping.load(.acquire)) {
-            net.wait(m.tcp, true, 50) catch continue;
+            net.waitOr(m.tcp, true, 50, m.cancel_pipe[0]) catch |err| switch (err) {
+                error.TimedOut => continue,
+                error.Closed => return,
+            };
             const fd = net.accept(m.tcp) orelse continue;
-            var s: net.Stream = .{ .fd = fd };
+            var s: net.Stream = .{ .fd = fd, .cancel = m.cancel_pipe[0] };
             defer s.end(false);
             var len_buf: [2]u8 = undefined;
             readFull(&s, &len_buf, net.monotonicMs() + 1000) catch continue;

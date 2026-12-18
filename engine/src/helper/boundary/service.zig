@@ -950,22 +950,58 @@ const FakeService = struct {
     got_len: usize = 0,
     events: ?*Events = null,
     thread: ?std.Thread = null,
+    /// Its write end is closed when the service stops: accept and connection waits end at once.
+    cancel_pipe: [2]net.Fd = .{ -1, -1 },
     /// One thread per connection taken, joined on `stop`.
     conns: [16]std.Thread = undefined,
     conns_n: usize = 0,
 
     /// Listens on `port`, or on a free one when it is 0.
     fn start(f: *FakeService) !void {
-        f.fd = try net.listenTcp(net.Address.loopback(f.port));
+        var pipe: [2]net.Fd = undefined;
+        if (c.pipe(&pipe) != 0) return error.NoPipe;
+        for (pipe) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        f.cancel_pipe = pipe;
+        errdefer {
+            for (&f.cancel_pipe) |*fd| {
+                if (fd.* >= 0) {
+                    net.close(fd.*);
+                    fd.* = -1;
+                }
+            }
+        }
+        const listen_fd = try net.listenTcp(net.Address.loopback(f.port));
+        f.fd = listen_fd;
+        errdefer {
+            if (f.fd >= 0) {
+                net.close(f.fd);
+                f.fd = -1;
+            }
+        }
         f.port = net.boundPort(f.fd);
         f.thread = try std.Thread.spawn(.{}, loop, .{f});
     }
 
     fn stop(f: *FakeService) void {
         f.stopping.store(true, .release);
-        if (f.thread) |t| t.join();
+        if (f.cancel_pipe[1] >= 0) {
+            net.close(f.cancel_pipe[1]);
+            f.cancel_pipe[1] = -1;
+        }
+        if (f.thread) |t| {
+            t.join();
+            f.thread = null;
+        }
         for (f.conns[0..f.conns_n]) |t| t.join();
-        net.close(f.fd);
+        f.conns_n = 0;
+        if (f.cancel_pipe[0] >= 0) {
+            net.close(f.cancel_pipe[0]);
+            f.cancel_pipe[0] = -1;
+        }
+        if (f.fd >= 0) {
+            net.close(f.fd);
+            f.fd = -1;
+        }
     }
 
     /// Everything received so far.
@@ -977,7 +1013,10 @@ const FakeService = struct {
 
     fn loop(f: *FakeService) void {
         while (!f.stopping.load(.acquire)) {
-            net.wait(f.fd, true, 50) catch continue;
+            net.waitOr(f.fd, true, 50, f.cancel_pipe[0]) catch |err| switch (err) {
+                error.TimedOut => continue,
+                error.Closed => return,
+            };
             const fd = net.accept(f.fd) orelse continue;
             _ = f.connects.fetchAdd(1, .acq_rel);
             if (f.conns_n == f.conns.len) {
@@ -993,7 +1032,7 @@ const FakeService = struct {
     }
 
     fn serveOne(f: *FakeService, fd: net.Fd) void {
-        var s: net.Stream = .{ .fd = fd };
+        var s: net.Stream = .{ .fd = fd, .cancel = f.cancel_pipe[0] };
         f.serveConn(&s);
         s.end(false);
     }
@@ -1036,8 +1075,8 @@ const FakeService = struct {
             // Stalled: no answer, until the other side is gone.
             while (f.stall.load(.acquire) and !f.stopping.load(.acquire)) {
                 if (relay.peerGone(s.fd, true)) return;
-                var ts: c.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-                _ = c.nanosleep(&ts, null);
+                var pfd = [1]c.pollfd{.{ .fd = f.cancel_pipe[0], .events = c.POLL.IN, .revents = 0 }};
+                if (c.poll(&pfd, 1, 2) > 0) return;
             }
             s.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}", 3000) catch return;
         }
@@ -1130,20 +1169,24 @@ fn chatCall(comptime model: []const u8, comptime extra_headers: []const u8) []co
 }
 
 fn waitFor(counter: *std.atomic.Value(u32), n: u32) !void {
-    var tries: usize = 0;
-    while (counter.load(.acquire) < n) : (tries += 1) {
-        if (tries == 400) return error.TimedOut;
-        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+    const deadline = net.monotonicMs() + 2000;
+    var step_ns: isize = 100 * std.time.ns_per_us;
+    while (counter.load(.acquire) < n) {
+        if (net.monotonicMs() >= deadline) return error.TimedOut;
+        var ts: c.timespec = .{ .sec = 0, .nsec = step_ns };
         _ = c.nanosleep(&ts, null);
+        step_ns = @min(step_ns * 2, 2 * std.time.ns_per_ms);
     }
 }
 
 fn waitParked(h: *relay.Harness, n: usize) !void {
-    var tries: usize = 0;
-    while (h.shared.holds.counts().parked != n) : (tries += 1) {
-        if (tries == 400) return error.TimedOut;
-        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+    const deadline = net.monotonicMs() + 2000;
+    var step_ns: isize = 100 * std.time.ns_per_us;
+    while (h.shared.holds.counts().parked != n) {
+        if (net.monotonicMs() >= deadline) return error.TimedOut;
+        var ts: c.timespec = .{ .sec = 0, .nsec = step_ns };
         _ = c.nanosleep(&ts, null);
+        step_ns = @min(step_ns * 2, 2 * std.time.ns_per_ms);
     }
 }
 
@@ -1795,23 +1838,43 @@ fn rulesChangeInFlight(dialing: bool, after_rules: []const u8, cut: bool) !void 
     if (!cut) try testing.expect(std.mem.find(u8, try b.lines(), "\"verdict\":\"cut\"") == null);
 }
 
+fn runRulesChangeInFlightBoth(after_rules: []const u8, cut: bool) !void {
+    const Run = struct {
+        dialing: bool,
+        after_rules: []const u8,
+        cut: bool,
+        err: ?anyerror = null,
+        fn go(r: *@This()) void {
+            rulesChangeInFlight(r.dialing, r.after_rules, r.cut) catch |err| {
+                r.err = err;
+            };
+        }
+    };
+    var dial_run: Run = .{ .dialing = true, .after_rules = after_rules, .cut = cut };
+    const th = try std.Thread.spawn(.{}, Run.go, .{&dial_run});
+    var joined = false;
+    defer if (!joined) th.join();
+    const ans_res = rulesChangeInFlight(false, after_rules, cut);
+    th.join();
+    joined = true;
+    try ans_res;
+    if (dial_run.err) |err| return err;
+}
+
 test "a deny put in force cuts a call to a service being dialed and one being answered, before the policy is acknowledged" {
     const deny_tags = all_rule ++ ",{\"id\":\"no-tags\",\"action\":\"deny\",\"host\":\"\",\"service\":PORT,\"path_prefix\":\"/api/tags\"}";
-    try rulesChangeInFlight(true, deny_tags, true);
-    try rulesChangeInFlight(false, deny_tags, true);
+    try runRulesChangeInFlightBoth(deny_tags, true);
 }
 
 test "All calls taken out cuts a call to a service being dialed and one being answered, before the policy is acknowledged" {
     const others_only = "{\"id\":\"version\",\"action\":\"allow\",\"host\":\"\",\"service\":PORT,\"path_prefix\":\"/api/version\"}";
-    try rulesChangeInFlight(true, others_only, true);
-    try rulesChangeInFlight(false, others_only, true);
+    try runRulesChangeInFlightBoth(others_only, true);
 }
 
 test "rules widened, or narrowed only for other calls, cut neither a call being dialed nor one being answered" {
     const widened = all_rule ++ ",{\"id\":\"chat\",\"action\":\"allow\",\"host\":\"\",\"service\":PORT,\"path_prefix\":\"/api/chat\"}" ++
         ",{\"id\":\"no-pull\",\"action\":\"deny\",\"host\":\"\",\"service\":PORT,\"path_prefix\":\"/api/pull\"}";
-    try rulesChangeInFlight(true, widened, false);
-    try rulesChangeInFlight(false, widened, false);
+    try runRulesChangeInFlightBoth(widened, false);
 }
 
 /// A revoke put in force once a call to a service is decided, before the service is dialed:
