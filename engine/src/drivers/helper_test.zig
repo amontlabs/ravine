@@ -110,6 +110,15 @@ var base_disk_mutex: sys.Mutex = .{};
 var base_disk_ready = false;
 var base_disk_template: [40 * storage.image.block_size]u8 = undefined;
 
+fn writeTestFile(dir: [:0]const u8, name: []const u8, bytes: []const u8, mode: c.mode_t) !void {
+    var buf: sys.PathBuf = undefined;
+    const p = try sys.pathZ(&buf, "{s}/{s}", .{ dir, name });
+    const fd = c.open(p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, mode);
+    if (fd < 0) return error.OpenFailed;
+    defer sys.close(fd);
+    try sys.writeAll(fd, bytes);
+}
+
 fn writeBaseDisk(tmp: *const Tmp, buf: *sys.PathBuf) ![:0]const u8 {
     {
         base_disk_mutex.lock();
@@ -120,7 +129,7 @@ fn writeBaseDisk(tmp: *const Tmp, buf: *sys.PathBuf) ![:0]const u8 {
         }
     }
     const p = try tmp.sub(buf, "base.raw");
-    try sys.writeFileAtomic(tmp.path(), "base.raw", &base_disk_template);
+    try writeTestFile(tmp.path(), "base.raw", &base_disk_template, 0o600);
     return p;
 }
 
@@ -198,11 +207,11 @@ const World = struct {
     }
 };
 
-var next_effect: u64 = 1000;
+var next_effect: std.atomic.Value(u64) = .init(1000);
 
 fn rowOf(effect: core.Effect) EffectRow {
-    next_effect += 1;
-    return .{ .id = @fromBackingInt(next_effect), .op = @fromBackingInt(next_effect), .effect = effect };
+    const id = next_effect.fetchAdd(1, .monotonic) + 1;
+    return .{ .id = @fromBackingInt(id), .op = @fromBackingInt(id), .effect = effect };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -304,6 +313,7 @@ const Fake = struct {
     conns: [32]?std.Thread = @splat(null),
     /// Set by a connection's thread as it ends: its place is taken again once joined.
     ended: [32]std.atomic.Value(bool) = @splat(.init(false)),
+    wake: ?sys.Wake = null,
     events: [4]?sys.Fd = @splat(null),
     /// Counts each time the helper ended the connections that pinged, the helper running on.
     hang_ups: u64 = 0,
@@ -366,6 +376,11 @@ const Fake = struct {
 
     /// Starts the loop alone: the helper comes up once it is launched.
     fn loop(f: *Fake) !void {
+        f.wake = try sys.Wake.init();
+        errdefer if (f.wake) |*w| {
+            w.deinit();
+            f.wake = null;
+        };
         f.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{f});
     }
 
@@ -415,11 +430,16 @@ const Fake = struct {
 
     fn stop(f: *Fake) void {
         f.quit.store(true, .release);
+        if (f.wake) |*w| w.signal();
         if (f.accept_thread) |t| t.join();
         for (&f.conns) |*t| if (t.*) |th| {
             th.join();
             t.* = null;
         };
+        if (f.wake) |*w| {
+            w.deinit();
+            f.wake = null;
+        }
         f.goDown();
         if (f.line_read) |fd| sys.close(fd);
         f.line_read = null;
@@ -518,8 +538,15 @@ const Fake = struct {
             const same = f.run == my_run and (f.hang_ups == my_hang_ups or !f.isEventsLocked(fd));
             f.mutex.unlock();
             if (!same) return;
-            var pfd = [_]socket.PollFd{.{ .fd = fd, .events = socket.poll_in, .revents = 0 }};
-            if (c.poll(&pfd, 1, 10) <= 0) continue;
+            const wake_fd = if (f.wake) |w| w.read_fd else -1;
+            var pfd = [_]socket.PollFd{
+                .{ .fd = fd, .events = socket.poll_in, .revents = 0 },
+                .{ .fd = wake_fd, .events = socket.poll_in, .revents = 0 },
+            };
+            const nfds: c.nfds_t = if (wake_fd >= 0) 2 else 1;
+            if (c.poll(&pfd, nfds, 10) <= 0) continue;
+            if (wake_fd >= 0 and (pfd[1].revents & socket.poll_in) != 0) continue;
+            if ((pfd[0].revents & (socket.poll_in | socket.poll_hup | socket.poll_err)) == 0) continue;
             const got = socket.recvSome(fd, buf[len..]) catch return;
             const n = got orelse continue;
             if (n == 0) return;
@@ -789,7 +816,8 @@ const Bench = struct {
             .start_timeout_ms = 3_000,
             .cmd_timeout_ms = 2_000,
             .poll_ms = 1,
-            .workers = 3,
+            .workers = 2,
+            .import_workers = 1,
         };
         inline for (@typeInfo(@TypeOf(tune)).@"struct".field_names) |name| @field(config, name) = @field(tune, name);
         self.driver = try HelperDriver.init(testing.allocator, config);
@@ -856,580 +884,6 @@ fn holds(hay: []const u8, needle: []const u8) bool {
 // Tests
 // ---------------------------------------------------------------------------------------------
 
-test "a setup makes the computer's private folder, its disk from the base, its lease and its SSH entry" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(7, "main", .limited);
-    var buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&buf, b.tmp.path(), 7);
-    try testing.expectEqual(@as(u32, 0o700), (try sys.stat(dir)).mode & 0o777);
-    var h_buf: sys.PathBuf = undefined;
-    try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try b.tmp.sub(&h_buf, "h"))).mode & 0o777);
-    // The disk is the base's, byte for byte.
-    var disk_buf: sys.PathBuf = undefined;
-    const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
-    defer testing.allocator.free(disk);
-    var base_buf: sys.PathBuf = undefined;
-    const base = try readAll(try b.tmp.sub(&base_buf, "base.raw"));
-    defer testing.allocator.free(base);
-    try testing.expectEqualSlices(u8, base, disk);
-    // The lease names the computer, lets no helper run yet, and holds its mode.
-    const l = try b.leaseOf(7);
-    try testing.expectEqual(@as(u64, 7), l.computer);
-    try testing.expect(!l.run);
-    switch (l.policy.mode) {
-        .limited => {},
-        .closed, .open => return error.TestUnexpectedResult,
-    }
-    // The managed SSH entries hold the computer, through `ravine proxy`.
-    var ssh_buf: sys.PathBuf = undefined;
-    const text = try readAll(try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()}));
-    defer testing.allocator.free(text);
-    try testing.expect(holds(text, "\nHost main\n"));
-    try testing.expect(holds(text, "proxy 7 --data"));
-    // The same setup again, after a restart, is the same request: done, and nothing changes.
-    try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
-}
-
-test "a setup whose base disk does not read fails, and leaves no disk" {
-    var b: Bench = undefined;
-    try b.make(.{ .base_disk_path = "/nonexistent/base.raw" });
-    defer b.deinit();
-    try b.world.computer(1, "main", .setting_up, .open, 0);
-    try testing.expectEqual(failed, try b.run(.{ .setup_computer = .{ .computer = cid(1), .name = try api.ComputerName.init("main"), .network_mode = .open } }));
-    var buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&buf, b.tmp.path(), 1);
-    var disk_buf: sys.PathBuf = undefined;
-    try testing.expect(!exists(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir})));
-}
-
-test "a start leases the generation and its policy, finds its helper booted, and hands it every secret attached" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(3, "main", .limited);
-    try b.computerRow(0).hosts.append(try api.Host.init("example.com"));
-    b.computerRow(0).state = .starting;
-    try b.world.secret(5, "gh", "ghp_value", "api.github.com");
-    try b.world.attach(5, 3);
-    var f: Fake = undefined;
-    try b.fake(&f, 3);
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(3), .helper_gen = 4, .policy_epoch = 2 } }));
-    const l = try b.leaseOf(3);
-    try testing.expectEqual(@as(u64, 4), l.generation);
-    try testing.expect(l.run);
-    try testing.expectEqual(@as(u64, 2), l.policy.epoch);
-    try testing.expect(l.policy.allows("example.com"));
-    try testing.expect(!l.policy.allows("other.example.com"));
-    try testing.expect(l.attaches(5));
-    // The secret reached the helper with its name and placeholder, before the start was done.
-    try testing.expectEqual(@as(u64, 5), f.secret_id);
-    try testing.expectEqualStrings("ghp_value", f.secret_value[0..f.secret_len]);
-    try testing.expectEqualStrings("gh", f.secret_name[0..f.secret_name_len]);
-    try testing.expectEqualStrings("ravine-secret-0000000000000005", f.secret_placeholder[0..f.secret_placeholder_len]);
-    try testing.expectEqual(@as(?u32, 4), b.driver.watching(3));
-}
-
-test "a start whose helper cannot be launched is given up, its lease fenced, and fails since the lock is free" {
-    var b: Bench = undefined;
-    try b.make(.{ .start_timeout_ms = 200, .helper_bin = "/nonexistent/ravine-helper" });
-    defer b.deinit();
-    try b.setUp(2, "main", .open);
-    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(2), .helper_gen = 1, .policy_epoch = 1 } }));
-    const l = try b.leaseOf(2);
-    try testing.expect(!l.run);
-    try testing.expect(l.fence_effect != 0);
-    try testing.expect(b.driver.watching(2) == null);
-}
-
-test "a policy reaches the lease and the running helper; a stopped computer's lease alone, read when it starts" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .limited);
-    try b.setUp(2, "work", .limited);
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    b.computerRow(0).state = .starting;
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    // Allowed: in the lease and applied.
-    try testing.expectEqual(ok, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("example.com") }, .epoch = 3 } }));
-    try testing.expect((try b.leaseOf(1)).policy.allows("example.com"));
-    try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
-    try testing.expect(f.policy.?.allows("example.com"));
-    // The engine's row holds the host from now on.
-    try b.computerRow(0).hosts.append(try api.Host.init("example.com"));
-    // Revoked: gone from both.
-    try testing.expectEqual(ok, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("example.com") }, .epoch = 4, .narrowing = true } }));
-    try testing.expect(!(try b.leaseOf(1)).policy.allows("example.com"));
-    try testing.expect(!f.policy.?.allows("example.com"));
-    // A mode set.
-    try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 5, .narrowing = true } }));
-    try testing.expect(!(try b.leaseOf(1)).policy.allows("anything.example.com"));
-    try testing.expectEqual(@as(u64, 5), f.policy.?.epoch);
-    // A narrowing the helper does not apply fails; its lease holds it all the same.
-    f.apply_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 6, .narrowing = true } }));
-    try testing.expectEqual(@as(u64, 6), (try b.leaseOf(1)).policy.epoch);
-    // A stopped computer: its lease alone.
-    try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(2), .mode = .open }, .epoch = 2 } }));
-    const l2 = try b.leaseOf(2);
-    try testing.expect(l2.policy.allows("anything.example.com"));
-    try testing.expectEqual(@as(u64, 2), l2.policy.epoch);
-    // An older policy never takes the place of a newer one in a lease, and a widening a newer
-    // policy passed is never told applied.
-    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(2), .mode = .closed }, .epoch = 1 } }));
-    try testing.expect((try b.leaseOf(2)).policy.allows("anything.example.com"));
-}
-
-test "a service granted reaches the lease and the running helper with its grant's id, and a revoke takes it out of both" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .closed);
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    b.computerRow(0).state = .starting;
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    const name = try api.ServiceName.init("ollama");
-    try testing.expectEqual(ok, try b.run(.{ .grant_service = .{ .change = .{ .computer = cid(1), .port = 11434, .name = name }, .epoch = 2 } }));
-    const granted = try b.leaseOf(1);
-    try testing.expectEqual(@as(u64, 2), granted.policy.services.byPort(11434).?.grant);
-    try testing.expectEqualStrings("ollama", granted.policy.services.byPort(11434).?.name());
-    try testing.expectEqual(@as(u64, 2), f.policy.?.services.byPort(11434).?.grant);
-    // The engine's row holds the grant from now on, under its id.
-    try b.computerRow(0).services.append(.{ .port = 11434, .name = name, .grant = 2 });
-    try testing.expectEqual(ok, try b.run(.{ .revoke_service = .{ .change = .{ .computer = cid(1), .port = 11434 }, .epoch = 3, .narrowing = true } }));
-    try testing.expect((try b.leaseOf(1)).policy.services.byPort(11434) == null);
-    try testing.expect(f.policy.?.services.byPort(11434) == null);
-    try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
-}
-
-test "a revoke the engine confirms while no helper runs is never undone by a start that took the policy before it" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .closed);
-    const name = try api.ServiceName.init("ollama");
-    // No helper runs: the lease alone holds the grant, which the next helper reads whole.
-    try testing.expectEqual(ok, try b.run(.{ .grant_service = .{ .change = .{ .computer = cid(1), .port = 11434, .name = name }, .epoch = 2 } }));
-    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.services.byPort(11434).?.grant);
-    // The revoke, with no helper running: in the lease at once, confirmed by the engine itself.
-    try testing.expectEqual(ok, try b.run(.{ .revoke_service = .{ .change = .{ .computer = cid(1), .port = 11434 }, .epoch = 3, .narrowing = true } }));
-    const revoked = try b.leaseOf(1);
-    try testing.expectEqual(@as(u64, 3), revoked.policy.epoch);
-    try testing.expect(revoked.policy.services.byPort(11434) == null);
-    // A start that took the row's policy before the revoke, the grant in it, runs only now: the
-    // helper it starts reads the newer policy, and the revoked grant never comes back.
-    try b.computerRow(0).services.append(.{ .port = 11434, .name = name, .grant = 2 });
-    b.computerRow(0).state = .starting;
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 2 } }));
-    const started = try b.leaseOf(1);
-    try testing.expect(started.run);
-    try testing.expectEqual(@as(u64, 3), started.policy.epoch);
-    try testing.expect(started.policy.services.byPort(11434) == null);
-}
-
-test "a widening the running helper does not apply leaves the lease as it was, and one a newer policy passed fails" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .limited);
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    b.computerRow(0).state = .starting;
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    const host = try api.Host.init("api.anthropic.com");
-    // Refused by the helper: a gvproxy started again from the lease would read the host all the
-    // same, were it written first.
-    f.apply_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .read_host = .{ .change = .{ .computer = cid(1), .host = host }, .epoch = 2 } }));
-    const kept = try b.leaseOf(1);
-    try testing.expectEqual(@as(u64, 1), kept.policy.epoch);
-    try testing.expect(!kept.policy.read_hosts.contains("api.anthropic.com"));
-    // Applied: the lease holds it once the helper does.
-    f.apply_reply = .ok;
-    try testing.expectEqual(ok, try b.run(.{ .read_host = .{ .change = .{ .computer = cid(1), .host = host }, .epoch = 3 } }));
-    const read = try b.leaseOf(1);
-    try testing.expectEqual(@as(u64, 3), read.policy.epoch);
-    try testing.expect(read.policy.read_hosts.contains("api.anthropic.com"));
-    try testing.expect(f.policy.?.read_hosts.contains("api.anthropic.com"));
-    // A widening older than the policy the lease holds: a newer one, a narrowing among them,
-    // was applied after it was asked, so it is not told applied.
-    try testing.expectEqual(failed, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } }));
-    try testing.expect(!(try b.leaseOf(1)).policy.allows("pypi.org"));
-}
-
-test "a secret is attached, detached and deleted on every holder, and a holder that fails the wipe fails the delete" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "one", .open);
-    try b.setUp(2, "two", .open);
-    try b.setUp(3, "three", .open);
-    try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
-    var f1: Fake = undefined;
-    try b.fake(&f1, 1);
-    defer f1.stop();
-    var f2: Fake = undefined;
-    try b.fake(&f2, 2);
-    defer f2.stop();
-    // Attached to a running computer: leased and handed over at once.
-    try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
-    try testing.expectEqualStrings("sk-ant-secret", f1.secret_value[0..f1.secret_len]);
-    try testing.expectEqual(@as(u64, 2), f1.secret_epoch);
-    try testing.expect((try b.leaseOf(1)).attaches(9));
-    // Attached to a stopped one: leased, for its start.
-    try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(3), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
-    try testing.expect((try b.leaseOf(3)).attaches(9));
-    try testing.expectEqual(@as(usize, 0), f2.asked(.attach_secret));
-    // A secret whose value the engine does not hold is never attached.
-    try b.world.state.secrets.append(.{ .id = @fromBackingInt(10), .name = try api.SecretName.init("gone"), .hosts = .{} });
-    try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(10), .computer = cid(1), .env_var = try api.EnvVar.init("GONE") }, .epoch = 3 } }));
-    try testing.expect(!(try b.leaseOf(1)).attaches(10));
-    // Detached: out of the lease, and the helper told with its epoch.
-    try testing.expectEqual(ok, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 4 } }));
-    try testing.expect(!(try b.leaseOf(1)).attaches(9));
-    try testing.expectEqual(@as(u64, 4), f1.detached.?.epoch);
-    // Deleted from every holder: the running ones wipe it, the stopped one's lease drops it.
-    var holders: api.List(core.ids.ComputerId, core.limits.computers) = .{};
-    for ([_]u64{ 1, 2, 3 }) |h| try holders.append(cid(h));
-    try testing.expectEqual(ok, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } }));
-    try testing.expectEqual(@as(u64, 9), f1.wiped);
-    try testing.expectEqual(@as(u64, 9), f2.wiped);
-    try testing.expect(!(try b.leaseOf(3)).attaches(9));
-    // A running holder that fails the wipe has not confirmed it.
-    f2.wipe_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } }));
-}
-
-test "pause, resume, a checkpoint by the running helper, a stop, a checkpoint of the stopped disk, a restore, a fork and a drop" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .pause_computer = .{ .computer = cid(1) } }));
-    try testing.expectEqual(ok, try b.run(.{ .resume_computer = .{ .computer = cid(1) } }));
-    try testing.expectEqual(@as(usize, 1), f.asked(.pause));
-    try testing.expectEqual(@as(usize, 1), f.asked(.@"resume"));
-    // Running: the helper takes the checkpoint.
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(3), .label = null, .trigger = .asked } }));
-    try testing.expectEqual(@as(u64, 3), f.checkpointed);
-    f.checkpoint_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .label = null, .trigger = .asked } }));
-    // Stopped: its lock is free, and its lease lets no helper run.
-    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
-    try testing.expect(!f.isUp());
-    try testing.expect(!(try b.leaseOf(1)).run);
-    try testing.expect(b.driver.watching(1) == null);
-    // A paused computer's helper that is gone cannot be resumed.
-    try testing.expectEqual(failed, try b.run(.{ .resume_computer = .{ .computer = cid(1) } }));
-    // A stopped computer's checkpoint is taken of its disk here, once.
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
-    var buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&buf, b.tmp.path(), 1);
-    var idx_buf: sys.PathBuf = undefined;
-    try testing.expect(exists(try sys.pathZ(&idx_buf, "{s}/ckpt-000000000007.idx", .{dir})));
-    // The save a restore takes first, then the restore: the swap is marked by its effect.
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .label = null, .trigger = .before_restore } }));
-    try b.world.operation(50, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .before = .stopped, .save = .{ .checkpoint = @fromBackingInt(8), .taken = true }, .helper_gen = 2 } });
-    const restore: EffectRow = .{ .id = @fromBackingInt(50), .op = @fromBackingInt(50), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .save = @fromBackingInt(8), .helper_gen = 2 } } };
-    try testing.expectEqual(ok, try b.runRow(&restore));
-    try testing.expectEqual(@as(u64, 50), (try b.leaseOf(1)).disk);
-    try testing.expect(!(try b.leaseOf(1)).run);
-    var base_buf: sys.PathBuf = undefined;
-    try testing.expect(exists(try sys.pathZ(&base_buf, "{s}/base-000000000008.raw", .{dir})));
-    // Asked again, the swap is not run twice.
-    try testing.expectEqual(ok, try b.runRow(&restore));
-    // A checkpoint it never took is unknown.
-    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(99), .save = @fromBackingInt(8), .helper_gen = 3 } }));
-    // A fork of the stopped computer from its checkpoint: its own folder, disk and lease.
-    try b.world.computer(2, "fork", .setting_up, .open, 0);
-    try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
-    var fork_buf: sys.PathBuf = undefined;
-    const fork_dir = try computerDir(&fork_buf, b.tmp.path(), 2);
-    var fork_disk: sys.PathBuf = undefined;
-    try testing.expect(exists(try sys.pathZ(&fork_disk, "{s}/disk.raw", .{fork_dir})));
-    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(2)).computer);
-    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(98), .fork = cid(3), .name = try api.ComputerName.init("other") } }));
-    var ssh_buf: sys.PathBuf = undefined;
-    const ssh_path = try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()});
-    {
-        const text = try readAll(ssh_path);
-        defer testing.allocator.free(text);
-        try testing.expect(holds(text, "\nHost fork\n"));
-    }
-    // Dropped: its folder gone, and its SSH entry.
-    try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(2) } }));
-    try testing.expect(!exists(fork_dir));
-    const text = try readAll(ssh_path);
-    defer testing.allocator.free(text);
-    try testing.expect(!holds(text, "\nHost fork\n"));
-    try testing.expect(holds(text, "\nHost main\n"));
-}
-
-test "a fork of a running source is made by its helper, from the checkpoint asked, in the fork's own folder" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    try b.world.computer(2, "fork", .setting_up, .open, 0);
-    try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
-    var buf: sys.PathBuf = undefined;
-    const fork_dir = try computerDir(&buf, b.tmp.path(), 2);
-    try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
-    try testing.expectEqualStrings(fork_dir, f.fork_dir[0..f.fork_dir_len]);
-    try testing.expectEqual(@as(u32, 0o700), (try sys.stat(fork_dir)).mode & 0o777);
-    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(2)).computer);
-    var ssh_buf: sys.PathBuf = undefined;
-    const text = try readAll(try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()}));
-    defer testing.allocator.free(text);
-    try testing.expect(holds(text, "\nHost fork\n"));
-    // A fork the helper does not make fails, and no lease is written for it.
-    f.fork_reply = .{ .err = .{ .code = .failed } };
-    try b.world.computer(3, "other", .setting_up, .open, 0);
-    try testing.expectEqual(failed, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(3), .name = try api.ComputerName.init("other") } }));
-    try testing.expectError(error.NotFound, b.leaseOf(3));
-    try testing.expectEqual(@as(usize, 2), f.asked(.fork));
-}
-
-test "a restore whose swap committed before the engine stopped, its lease not yet written, is the same request" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .label = null, .trigger = .before_restore } }));
-    // The swap runs and commits; the engine stops before the lease takes the restore's effect.
-    var buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&buf, b.tmp.path(), 1);
-    try helper.markRestore(dir, 80, 8);
-    {
-        var posix = try storage.io.PosixStorageIo.init(dir);
-        defer posix.deinit();
-        const s = posix.storage();
-        const chain = try storage.chain.Chain.load(s);
-        var store = try storage.Store.init(testing.allocator, s, .{}, .{ .kept = chain.deltaIds() });
-        defer store.deinit();
-        try storage.restore.run(&store, 7, 8);
-    }
-    try testing.expectEqual(@as(u64, 0), (try b.leaseOf(1)).disk);
-    // Issued again after the restart: the swap is not run twice, and the lease takes it.
-    try b.world.operation(80, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .before = .stopped, .save = .{ .checkpoint = @fromBackingInt(8), .taken = true }, .helper_gen = 2 } });
-    const restore: EffectRow = .{ .id = @fromBackingInt(80), .op = @fromBackingInt(80), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .save = @fromBackingInt(8), .helper_gen = 2 } } };
-    try testing.expectEqual(ok, try b.runRow(&restore));
-    try testing.expectEqual(@as(u64, 80), (try b.leaseOf(1)).disk);
-    var mark_buf: sys.PathBuf = undefined;
-    try testing.expect(!exists(try sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, helper.restore_mark_name })));
-    // Another restore that names the same save is not taken for this one's swap.
-    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(99), .save = @fromBackingInt(8), .helper_gen = 3 } }));
-}
-
-test "a port opens with its sign-in's link, a port taken is port_busy, a port closes, and a link opens in the browser" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    const link = "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fcb&state=s";
-    const open_link: core.effects.OpenLink = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init(link) };
-    const port: core.effects.OpenPort = .{ .port = @fromBackingInt(6), .computer = cid(1), .guest_port = 5000, .host_port = 5000, .kind = .oneshot_callback, .helper_gen = 1 };
-    try b.world.operation(60, .{ .bind_callback = .{ .link = open_link, .port = port, .requested_awake_ns = 0, .port_finished = false, .helper_gen = 1 } });
-    const bind: EffectRow = .{ .id = @fromBackingInt(60), .op = @fromBackingInt(60), .effect = .{ .open_port = port } };
-    try testing.expectEqual(ok, try b.runRow(&bind));
-    try testing.expectEqual(@as(u64, 6), f.port);
-    try testing.expectEqualStrings(link, f.port_url[0..f.port_url_len]);
-    // Refused: another program holds the port.
-    f.open_port_reply = .{ .err = .{ .code = .refused } };
-    const again: EffectRow = .{ .id = @fromBackingInt(61), .op = @fromBackingInt(60), .effect = .{ .open_port = port } };
-    try testing.expectEqual(Outcome{ .failed = .port_busy }, try b.runRow(&again));
-    // A forward and a preview name the ports and the generation the engine gave; the helper's
-    // refusal is the only failure, anything else gave up.
-    f.open_port_reply = .ok;
-    try testing.expectEqual(ok, try b.run(.{ .open_port = .{ .port = @fromBackingInt(7), .computer = cid(1), .guest_port = 8080, .host_port = 49152, .kind = .forward, .helper_gen = 3 } }));
-    try testing.expectEqual(@as(u64, 7), f.port);
-    try testing.expectEqual(.{ @as(u16, 8080), @as(u16, 49152), @as(u64, 3) }, f.forward);
-    try testing.expectEqual(ok, try b.run(.{ .open_port = .{ .port = @fromBackingInt(8), .computer = cid(1), .guest_port = 0, .host_port = 49153, .kind = .preview, .helper_gen = 3 } }));
-    try testing.expectEqual(.{ @as(u16, 0), @as(u16, 49153), @as(u64, 3) }, f.forward);
-    f.open_port_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(Outcome.gave_up, try b.run(.{ .open_port = .{ .port = @fromBackingInt(9), .computer = cid(1), .guest_port = 8081, .host_port = 49154, .kind = .forward, .helper_gen = 3 } }));
-    f.open_port_reply = .ok;
-    // Closed.
-    try b.world.operation(62, .{ .close_port = .{ .port = @fromBackingInt(6), .computer = cid(1), .port_finished = false, .helper_gen = 1, .must = false } });
-    const close: EffectRow = .{ .id = @fromBackingInt(62), .op = @fromBackingInt(62), .effect = .{ .close_port = .{ .port = @fromBackingInt(6) } } };
-    try testing.expectEqual(ok, try b.runRow(&close));
-    try testing.expectEqual(@as(usize, 1), f.asked(.close_port));
-    // The link opens with `open -- <link>`, the link one argument; a link not to open never does.
-    try testing.expectEqual(ok, try b.run(.{ .open_link = open_link }));
-    try testing.expectEqual(@as(usize, 1), b.opened.calls);
-    try testing.expectEqualStrings(signin.opener.open_path, b.opened.path[0..b.opened.path_len]);
-    try testing.expectEqualStrings("--", b.opened.args[0][0..b.opened.lens[0]]);
-    try testing.expectEqualStrings(link, b.opened.args[1][0..b.opened.lens[1]]);
-    try testing.expectEqual(failed, try b.run(.{ .open_link = .{ .link = @fromBackingInt(2), .computer = cid(1), .url = try api.Url.init("http://127.0.0.1/steal") } }));
-    try testing.expectEqual(@as(usize, 1), b.opened.calls);
-}
-
-test "what a running helper says unasked reaches the sink, and its exit once its lock is free" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(4, "main", .open);
-    b.computerRow(0).state = .starting;
-    b.sink.setLive(&.{cid(4)});
-    var f: Fake = undefined;
-    try b.fake(&f, 4);
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(4), .helper_gen = 6, .policy_epoch = 1 } }));
-    // The monitor's connection comes, with `ping`.
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    while (!f.pinged() and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expect(f.pinged());
-    try f.emit(.{ .link_requested = .{ .url = "https://auth.example.com/login?state=x" } });
-    try f.emit(.{ .port_finished = .{ .port_id = 12 } });
-    try f.emit(.{ .listeners = .{ .ports = "5173 3000/loopback" } });
-    try waitSeen(b.sink, &b.seen, struct {
-        fn both(s: *const Seen) bool {
-            var link = false;
-            var port = false;
-            for (s.all()) |o| switch (o) {
-                .link_requested => |l| link = link or (@backingInt(l.computer) == 4 and l.helper_gen == 6 and std.mem.eql(u8, l.url.slice(), "https://auth.example.com/login?state=x")),
-                .port_finished => |p| port = port or @backingInt(p.port) == 12,
-                .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
-            };
-            return link and port and s.listenersOf(4) != null;
-        }
-    }.both);
-    try testing.expect(b.seen.exitOf(4) == null);
-    // The helper ends on its own: its exit, of its generation.
-    f.goDown();
-    try waitSeen(b.sink, &b.seen, struct {
-        fn exited(s: *const Seen) bool {
-            return s.exitOf(4) != null;
-        }
-    }.exited);
-    try testing.expectEqual(@as(?u32, 6), b.seen.exitOf(4));
-    try testing.expect(b.driver.watching(4) == null);
-}
-
-test "a helper the monitor reaches again is said to listen again, of its generation, and asked again of what it holds" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(4, "main", .open);
-    b.computerRow(0).state = .starting;
-    b.sink.setLive(&.{cid(4)});
-    var f: Fake = undefined;
-    try b.fake(&f, 4);
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(4), .helper_gen = 6, .policy_epoch = 1 } }));
-    const Listening = struct {
-        fn count(s: *const Seen) usize {
-            var n: usize = 0;
-            for (s.all()) |o| switch (o) {
-                .helper_listening => |l| {
-                    if (@backingInt(l.computer) == 4 and l.helper_gen == 6) n += 1;
-                },
-                .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .listeners_seen => {},
-            };
-            return n;
-        }
-        fn once(s: *const Seen) bool {
-            return count(s) >= 1;
-        }
-        fn twice(s: *const Seen) bool {
-            return count(s) >= 2;
-        }
-    };
-    try waitSeen(b.sink, &b.seen, Listening.once);
-    try testing.expectEqual(@as(usize, 1), Listening.count(&b.seen));
-    // The driver says so once it connected; the fake serves the connection once it took it in,
-    // which it shows by being asked again of what it holds.
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    while (f.asked(.ask_again) < 1 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expectEqual(@as(usize, 1), f.asked(.ask_again));
-    // The helper runs on and drops the monitor's connection: the monitor comes back, and the
-    // engine is told the helper listens again, so the answers it never confirmed go again.
-    f.hangUp();
-    try waitSeen(b.sink, &b.seen, Listening.twice);
-    waited_us = 0;
-    step_us = 250;
-    while (f.asked(.ask_again) < 2 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expectEqual(@as(usize, 2), f.asked(.ask_again));
-    try testing.expect(b.seen.exitOf(4) == null);
-}
-
-test "a computer the engine holds as running whose helper ended while no engine ran is seen gone" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(5, "main", .open);
-    b.computerRow(0).state = .running;
-    b.computerRow(0).helper_gen = 3;
-    b.sink.setLive(&.{cid(5)});
-    // The engine starts again and hands the driver its view: the lock is free.
-    b.driver.driver().setView(b.world.view());
-    try waitSeen(b.sink, &b.seen, struct {
-        fn exited(s: *const Seen) bool {
-            return s.exitOf(5) != null;
-        }
-    }.exited);
-    try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(5));
-}
-
-test "with no view or no sink, an effect that needs one fails at once" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    b.driver.driver().setView(null);
-    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    b.driver.driver().attach(null);
-    const row = rowOf(.{ .pause_computer = .{ .computer = cid(1) } });
-    b.driver.driver().issue(&row, b.sink);
-    try testing.expectEqual(failed, b.sink.take().?.driver.outcome);
-    b.driver.driver().attach(b.sink);
-}
-
-test "letting the driver go stops a start that waits for its helper, and answers nothing after" {
-    if (!spawns_helpers) return error.SkipZigTest;
-    var b: Bench = undefined;
-    try b.make(.{ .start_timeout_ms = 60_000, .helper_bin = "/usr/bin/true" });
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .starting;
-    const row = rowOf(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } });
-    b.driver.driver().issue(&row, b.sink);
-    // The same effect issued again while it waits is the same request.
-    b.driver.driver().issue(&row, b.sink);
-    sys.sleepMs(20);
-    const before = try sys.tryAwakeNs();
-    b.driver.driver().attach(null);
-    const after = try sys.tryAwakeNs();
-    try testing.expect(after - before < 5 * std.time.ns_per_s);
-    // Nothing was answered: the engine issues the start again when it starts.
-    try testing.expect(b.sink.take() == null);
-    // Attached again, the driver takes effects again.
-    b.driver.driver().attach(b.sink);
-}
-
 /// The whole result of `row`, once the driver answered.
 fn resultOf(sink: *Sink, row: *const EffectRow) !core.effects.DriverResult {
     var waited_us: u64 = 0;
@@ -1448,8 +902,8 @@ fn resultOf(sink: *Sink, row: *const EffectRow) !core.effects.DriverResult {
 fn importSource(b: *Bench, buf: *sys.PathBuf) ![:0]const u8 {
     const src = try b.tmp.sub(buf, "src");
     try sys.mkdirPrivate(src);
-    try sys.writeFileAtomic(src, "notes.txt", "kept\n");
-    try sys.writeFileAtomic(src, ".env", "TOKEN=left\n");
+    try writeTestFile(src, "notes.txt", "kept\n", 0o600);
+    try writeTestFile(src, ".env", "TOKEN=left\n", 0o600);
     return src;
 }
 
@@ -1467,70 +921,13 @@ fn importOn(computer: u64, source: []const u8) !core.Effect {
     } } };
 }
 
-test "an import has a thread of its own: a hung one holds no worker, is the same request when issued again, and letting the driver go kills its ssh and answers nothing" {
-    var b: Bench = undefined;
-    try b.make(.{ .workers = 1 });
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .running;
-    var src_buf: sys.PathBuf = undefined;
-    const src = try importSource(&b, &src_buf);
-    // An ssh that never connects: it says its process and waits.
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "hung-ssh");
-    var text_buf: [512]u8 = undefined;
-    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho $$ > {s}/ssh.pid\nexec /bin/sleep 30\n", .{b.tmp.path()});
-    try sys.writeFileAtomic(b.tmp.path(), "hung-ssh", text);
-    try sys.chmod(script, 0o700);
-    var dir_buf: sys.PathBuf = undefined;
-    b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
-    b.driver.config.import_excludes_home = .none;
-
-    const row = rowOf(try importOf(src));
-    b.driver.driver().issue(&row, b.sink);
-    // The same effect issued again while it runs is the same request.
-    b.driver.driver().issue(&row, b.sink);
-    var pid_buf: sys.PathBuf = undefined;
-    const pid_path = try b.tmp.sub(&pid_buf, "ssh.pid");
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    var pid: c.pid_t = 0;
-    while (waited_us < 10_000_000) {
-        if (readAll(pid_path)) |pid_text| {
-            defer testing.allocator.free(pid_text);
-            const trimmed = std.mem.trim(u8, pid_text, " \t\r\n");
-            if (trimmed.len > 0) {
-                if (std.fmt.parseInt(c.pid_t, trimmed, 10)) |parsed| {
-                    pid = parsed;
-                    break;
-                } else |_| {}
-            }
-        } else |_| {}
-        waited_us += backoffUs(&step_us, 2_000);
-    }
-    try testing.expect(pid > 0);
-    // The only worker answers another effect meanwhile.
-    try testing.expectEqual(ok, try b.run(.{ .open_link = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init("https://example.com/login") } }));
-
-    const before = try sys.tryAwakeNs();
-    b.driver.driver().attach(null);
-    const after = try sys.tryAwakeNs();
-    try testing.expect(after - before < 5 * std.time.ns_per_s);
-    // Nothing was answered, and the ssh is gone: the engine issues the import again.
-    try testing.expect(b.sink.take() == null);
-    // Signal 0 asks only whether the process is there.
-    try testing.expect(std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0);
-    b.driver.driver().attach(b.sink);
-}
-
 /// A fake ssh that records each try in `tries` and answers like a computer whose sshd does not
 /// listen: it ends at once, failed.
 fn refusedSsh(b: *Bench, script_buf: *sys.PathBuf) ![:0]const u8 {
     const script = try b.tmp.sub(script_buf, "refused-ssh");
     var text_buf: [512]u8 = undefined;
     const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho try >> {s}/tries\nexit 255\n", .{b.tmp.path()});
-    try sys.writeFileAtomic(b.tmp.path(), "refused-ssh", text);
-    try sys.chmod(script, 0o700);
+    try writeTestFile(b.tmp.path(), "refused-ssh", text, 0o700);
     return script;
 }
 
@@ -1541,406 +938,6 @@ fn countTries(b: *Bench) !usize {
     const text = try readAll(path);
     defer testing.allocator.free(text);
     return std.mem.count(u8, text, "try\n");
-}
-
-test "an import waits for sshd only up to its bound: past it the import goes on, ends failed, and the teardown ends the wait at once" {
-    var b: Bench = undefined;
-    try b.make(.{ .workers = 1 });
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .running;
-    var src_buf: sys.PathBuf = undefined;
-    const src = try importSource(&b, &src_buf);
-    var script_buf: sys.PathBuf = undefined;
-    const script = try refusedSsh(&b, &script_buf);
-    var dir_buf: sys.PathBuf = undefined;
-    b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
-    b.driver.config.import_excludes_home = .none;
-
-    // sshd never answers: the wait tries again each second, then ends by itself at its bound.
-    const bound_ms: u32 = 2_500;
-    b.driver.config.import_ssh_wait_ms = bound_ms;
-    const row = rowOf(try importOf(src));
-    const started = try sys.tryAwakeNs();
-    b.driver.driver().issue(&row, b.sink);
-    const result = try resultOf(b.sink, &row);
-    const took_ms = (try sys.tryAwakeNs() - started) / std.time.ns_per_ms;
-    try testing.expectEqual(Outcome{ .failed = .failed }, result.outcome);
-    // It waited the bound out, and not much longer.
-    try testing.expect(took_ms >= bound_ms);
-    try testing.expect(took_ms < bound_ms + 10_000);
-    // The wait made several tries, and the import's own session met the same refusal after them.
-    try testing.expect(try countTries(&b) >= 3);
-
-    // With a bound that would not end the test, letting the driver go ends the wait between two
-    // tries: no result is answered, and the engine issues the import again when it starts.
-    b.driver.config.import_ssh_wait_ms = 600_000;
-    const again = rowOf(try importOf(src));
-    b.driver.driver().issue(&again, b.sink);
-    const seen = try countTries(&b);
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    while (try countTries(&b) <= seen and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expect(try countTries(&b) > seen);
-    const before = try sys.tryAwakeNs();
-    b.driver.driver().attach(null);
-    const after = try sys.tryAwakeNs();
-    try testing.expect(after - before < 5 * std.time.ns_per_s);
-    try testing.expect(b.sink.take() == null);
-    b.driver.driver().attach(b.sink);
-}
-
-test "an import's result carries what the Mac sent: done, a commit whose session was lost given up, and a source that does not read failed with nothing sent" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .running;
-    var src_buf: sys.PathBuf = undefined;
-    const src = try importSource(&b, &src_buf);
-    var home_buf: sys.PathBuf = undefined;
-    const home = try b.tmp.sub(&home_buf, "guest");
-    try sys.mkdirPrivate(home);
-    b.driver.config.import_excludes_home = .none;
-
-    // A commit whose session is lost after its script ran: the copy may be in place.
-    b.driver.config.import_guest = .{ .local = .{ .home = home, .lost_after = .commit } };
-    const lost = rowOf(try importOf(src));
-    b.driver.driver().issue(&lost, b.sink);
-    const given_up = try resultOf(b.sink, &lost);
-    try testing.expectEqual(Outcome.gave_up, given_up.outcome);
-    try testing.expectEqual(@as(u32, 1), given_up.summary.?.files);
-    try testing.expectEqual(@as(u32, 1), given_up.summary.?.skipped_env);
-
-    // Issued again, as the engine does after a restart: the journal sends it to the commit,
-    // which finds it done.
-    b.driver.config.import_guest = .{ .local = .{ .home = home } };
-    b.driver.driver().issue(&lost, b.sink);
-    const done = try resultOf(b.sink, &lost);
-    try testing.expectEqual(ok, done.outcome);
-    try testing.expectEqual(@as(u32, 1), done.summary.?.files);
-    var landed_buf: sys.PathBuf = undefined;
-    try testing.expect(exists(try sys.pathZ(&landed_buf, "{s}/app/notes.txt", .{home})));
-
-    // A source that is not there: nothing was walked, nothing sent.
-    var gone_buf: sys.PathBuf = undefined;
-    const gone = rowOf(try importOf(try b.tmp.sub(&gone_buf, "nothing-here")));
-    b.driver.driver().issue(&gone, b.sink);
-    const unread = try resultOf(b.sink, &gone);
-    try testing.expectEqual(Outcome{ .failed = .source_unreadable }, unread.outcome);
-    try testing.expect(unread.summary == null);
-}
-
-test "imports of two computers run side by side: one under way never holds the other's back" {
-    var b: Bench = undefined;
-    try b.make(.{ .workers = 1 });
-    defer b.deinit();
-    try b.setUp(1, "one", .open);
-    try b.setUp(2, "two", .open);
-    b.computerRow(0).state = .running;
-    b.computerRow(1).state = .running;
-    var src_buf: sys.PathBuf = undefined;
-    const src = try importSource(&b, &src_buf);
-    const one = rowOf(try importOn(1, src));
-    const two = rowOf(try importOn(2, src));
-    // An ssh whose sshd answers at once. The stage of computer 2's import, named by its effect
-    // in the command, ends at once and leaves a mark; computer 1's says it started, then waits
-    // for that mark, at most 5 s.
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "paired-ssh");
-    var text_buf: [1024]u8 = undefined;
-    const text = try std.fmt.bufPrint(&text_buf,
-        \\#!/bin/sh
-        \\for last; do :; done
-        \\[ "$last" = "exit 0" ] && exit 0
-        \\case $last in *"'{1x:0>16}'"*) : > {0s}/two-ran; cat >/dev/null; exit 255;; esac
-        \\: > {0s}/one-started
-        \\i=0
-        \\while [ ! -e {0s}/two-ran ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
-        \\[ -e {0s}/two-ran ] && : > {0s}/one-saw-two
-        \\cat >/dev/null
-        \\exit 255
-        \\
-    , .{ b.tmp.path(), @as(u64, @backingInt(two.id)) });
-    try sys.writeFileAtomic(b.tmp.path(), "paired-ssh", text);
-    try sys.chmod(script, 0o700);
-    var dir_buf: sys.PathBuf = undefined;
-    b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
-    b.driver.config.import_excludes_home = .none;
-
-    b.driver.driver().issue(&one, b.sink);
-    var mark_buf: sys.PathBuf = undefined;
-    const started = try b.tmp.sub(&mark_buf, "one-started");
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    while (!exists(started) and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expect(exists(started));
-    // Computer 1's import is under way when computer 2's is issued.
-    b.driver.driver().issue(&two, b.sink);
-    // Both end, and computer 1's saw computer 2's run while it was itself under way.
-    var answered: [2]bool = .{ false, false };
-    waited_us = 0;
-    step_us = 250;
-    while (!(answered[0] and answered[1]) and waited_us < 20_000_000) {
-        while (b.sink.take()) |p| switch (p) {
-            .driver => |d| {
-                if (d.effect == one.id) answered[0] = true;
-                if (d.effect == two.id) answered[1] = true;
-            },
-            .observation => {},
-        };
-        waited_us += backoffUs(&step_us, 2_000);
-    }
-    try testing.expect(answered[0] and answered[1]);
-    var saw_buf: sys.PathBuf = undefined;
-    try testing.expect(exists(try b.tmp.sub(&saw_buf, "one-saw-two")));
-}
-
-test "an import the driver cannot take or place ends given up: an earlier issue of it may have placed it" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .running;
-    var src_buf: sys.PathBuf = undefined;
-    const src = try importSource(&b, &src_buf);
-    var home_buf: sys.PathBuf = undefined;
-    const home = try b.tmp.sub(&home_buf, "guest");
-    try sys.mkdirPrivate(home);
-    b.driver.config.import_guest = .{ .local = .{ .home = home } };
-    b.driver.config.import_excludes_home = .none;
-
-    // Issued while the driver is let go: no import thread takes it.
-    b.driver.driver().attach(null);
-    const untaken = rowOf(try importOf(src));
-    b.driver.driver().issue(&untaken, b.sink);
-    try testing.expectEqual(Outcome.gave_up, (try resultOf(b.sink, &untaken)).outcome);
-    // Any other effect not taken failed: it placed nothing.
-    const link = rowOf(.{ .open_link = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init("https://example.com/login") } });
-    b.driver.driver().issue(&link, b.sink);
-    try testing.expectEqual(failed, (try resultOf(b.sink, &link)).outcome);
-
-    // A computer whose folder the driver cannot name.
-    const data_dir = b.driver.config.data_dir;
-    defer b.driver.config.data_dir = data_dir;
-    const long = try testing.allocator.alloc(u8, 2048);
-    defer testing.allocator.free(long);
-    @memset(long, 'd');
-    long[0] = '/';
-    b.driver.config.data_dir = long;
-    b.driver.driver().attach(b.sink);
-    const unnamed = rowOf(try importOf(src));
-    b.driver.driver().issue(&unnamed, b.sink);
-    try testing.expectEqual(Outcome.gave_up, (try resultOf(b.sink, &unnamed)).outcome);
-    b.driver.driver().attach(null);
-    b.driver.config.data_dir = data_dir;
-    b.driver.driver().attach(b.sink);
-    // The contrast: the same import, with its folder, runs and ends done.
-    const placed = rowOf(try importOf(src));
-    b.driver.driver().issue(&placed, b.sink);
-    try testing.expectEqual(ok, (try resultOf(b.sink, &placed)).outcome);
-}
-
-test "on a Mac: a helper launched by the driver boots, a narrowing it fails ends gvproxy through the lifeline, and a restore launches the next generation" {
-    if (!spawns_helpers) return error.SkipZigTest;
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    // The helper program: it records its arguments, and holds the lifeline's read end until the
-    // engine closes the write end, then says so.
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "ravine-helper");
-    var text_buf: [1024]u8 = undefined;
-    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\n( cat <&3 > /dev/null; echo cut >> {s}/cut ) &\necho \"$@\" > {s}/args\nexit 0\n", .{ b.tmp.path(), b.tmp.path() });
-    try sys.writeFileAtomic(b.tmp.path(), "ravine-helper", text);
-    try sys.chmod(script, 0o700);
-    b.driver.config.helper_bin = script;
-    try b.setUp(1, "main", .limited);
-    b.computerRow(0).state = .starting;
-    try b.world.secret(2, "gh", "ghp_launched", "api.github.com");
-    try b.world.attach(2, 1);
-    var args_buf: sys.PathBuf = undefined;
-    const args_path = try b.tmp.sub(&args_buf, "args");
-    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = args_path, .needs_generation = true };
-    try f.loop();
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    const args = try readAll(args_path);
-    defer testing.allocator.free(args);
-    try testing.expect(std.mem.startsWith(u8, args, "run --computer 0000000000000001 --data "));
-    try testing.expect(holds(args, "--generation 1"));
-    try testing.expect(holds(args, "--lifeline 3"));
-    try testing.expectEqualStrings("ghp_launched", f.secret_value[0..f.secret_len]);
-    // The start asked again, as after a restart of the engine, finds its helper booted and keeps
-    // its lifeline: gvproxy runs on.
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    var cut_buf: sys.PathBuf = undefined;
-    const cut = try b.tmp.sub(&cut_buf, "cut");
-    sys.sleepMs(20);
-    try testing.expect(!exists(cut));
-    // A narrowing the helper fails: gvproxy's lifeline is closed.
-    f.apply_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    while (!exists(cut) and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expect(exists(cut));
-    // A restore of the running computer: stopped, swapped, launched again under the next
-    // generation, its secrets handed over again.
-    f.apply_reply = .ok;
-    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .label = null, .trigger = .asked } }));
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(5), .label = null, .trigger = .before_restore } }));
-    f.mutex.lock();
-    f.secret_len = 0;
-    f.mutex.unlock();
-    b.computerRow(0).state = .restoring;
-    try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 2 } });
-    const restore: EffectRow = .{ .id = @fromBackingInt(70), .op = @fromBackingInt(70), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 2 } } };
-    try testing.expectEqual(ok, try b.runRow(&restore));
-    const l = try b.leaseOf(1);
-    try testing.expectEqual(@as(u64, 2), l.generation);
-    try testing.expect(l.run);
-    try testing.expectEqual(@as(u64, 70), l.disk);
-    try testing.expectEqualStrings("ghp_launched", f.secret_value[0..f.secret_len]);
-    try testing.expectEqual(@as(?u32, 2), b.driver.watching(1));
-    // Stopped: the second helper's lifeline closes with it, and nothing of it outlives the test.
-    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
-    waited_us = 0;
-    step_us = 250;
-    while (waited_us < 5_000_000) {
-        const marks = try readAll(cut);
-        defer testing.allocator.free(marks);
-        if (std.mem.count(u8, marks, "cut") >= 2) break;
-        waited_us += backoffUs(&step_us, 2_000);
-    }
-    const marks = try readAll(cut);
-    defer testing.allocator.free(marks);
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, marks, "cut"));
-}
-
-test "on a Mac: a launchd helper's job is written and bootstrapped through launchctl, and booted out once stopped" {
-    if (!sys.is_darwin) return error.SkipZigTest;
-    var b: Bench = undefined;
-    try b.make(.{ .launch_mode = .launchd });
-    defer b.deinit();
-    // launchctl: it records each call.
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "launchctl");
-    var text_buf: [512]u8 = undefined;
-    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" >> {s}/launchctl.log\nexit 0\n", .{b.tmp.path()});
-    try sys.writeFileAtomic(b.tmp.path(), "launchctl", text);
-    try sys.chmod(script, 0o700);
-    b.driver.config.launchctl_path = script;
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .starting;
-    var log_buf: sys.PathBuf = undefined;
-    const log_path = try b.tmp.sub(&log_buf, "launchctl.log");
-    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = log_path };
-    try f.loop();
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    var buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&buf, b.tmp.path(), 1);
-    var plist_buf: sys.PathBuf = undefined;
-    const plist = try readAll(try sys.pathZ(&plist_buf, "{s}/helper.plist", .{dir}));
-    defer testing.allocator.free(plist);
-    try testing.expect(holds(plist, "<string>com.amontlabs.ravine.helper.0000000000000001</string>"));
-    try testing.expect(!holds(plist, "--lifeline"));
-    const log = try readAll(log_path);
-    defer testing.allocator.free(log);
-    try testing.expect(holds(log, "bootstrap gui/"));
-    // The start took the helper's lifeline before it was done.
-    try testing.expectEqual(@as(usize, 1), f.asked(.lifeline));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-    // A narrowing the helper fails: the engine closes the lifeline, so gvproxy's guard sees its
-    // end (GvKill), and the helper is neither killed nor stopped.
-    f.apply_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
-    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
-    try testing.expect(f.isUp());
-    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-    {
-        const calls = try readAll(log_path);
-        defer testing.allocator.free(calls);
-        try testing.expect(!holds(calls, "kill"));
-    }
-    f.apply_reply = .ok;
-    // Stopped: the job is unloaded once the lock is free.
-    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
-    const after = try readAll(log_path);
-    defer testing.allocator.free(after);
-    try testing.expect(std.mem.count(u8, after, "bootout gui/") >= 2);
-}
-
-test "on a Mac: a restore of a paused computer whose new helper does not pause stops it, and reports its exit before the result" {
-    if (!spawns_helpers) return error.SkipZigTest;
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "ravine-helper");
-    var text_buf: [512]u8 = undefined;
-    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()});
-    try sys.writeFileAtomic(b.tmp.path(), "ravine-helper", text);
-    try sys.chmod(script, 0o700);
-    b.driver.config.helper_bin = script;
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .starting;
-    b.sink.setLive(&.{cid(1)});
-    var args_buf: sys.PathBuf = undefined;
-    const args_path = try b.tmp.sub(&args_buf, "args");
-    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = args_path, .needs_generation = true };
-    try f.loop();
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .label = null, .trigger = .asked } }));
-    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(5), .label = null, .trigger = .before_restore } }));
-    // The computer was paused; its next helper refuses to pause.
-    f.pause_reply = .{ .err = .{ .code = .failed } };
-    b.computerRow(0).state = .restoring;
-    try b.world.operation(90, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .paused, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 2 } });
-    const restore: EffectRow = .{ .id = @fromBackingInt(90), .op = @fromBackingInt(90), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 2 } } };
-    b.seen = .{};
-    try testing.expectEqual(ok, try b.runRow(&restore));
-    // The exit of the helper the swap launched came first: the core lands the computer stopped,
-    // never paused with a helper that runs.
-    try testing.expectEqual(@as(?u32, 2), b.seen.exitOf(1));
-    try testing.expectEqual(@as(usize, 1), f.asked(.pause));
-    try testing.expect(!f.isUp());
-    const l = try b.leaseOf(1);
-    try testing.expect(!l.run);
-    try testing.expectEqual(@as(u64, 90), l.disk);
-    try testing.expect(b.driver.watching(1) == null);
-}
-
-test "on a Mac: a launchd helper that gives no lifeline is not started: the engine could not end its gvproxy" {
-    if (!sys.is_darwin) return error.SkipZigTest;
-    var b: Bench = undefined;
-    try b.make(.{ .launch_mode = .launchd });
-    defer b.deinit();
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "launchctl");
-    var text_buf: [512]u8 = undefined;
-    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" >> {s}/launchctl.log\nexit 0\n", .{b.tmp.path()});
-    try sys.writeFileAtomic(b.tmp.path(), "launchctl", text);
-    try sys.chmod(script, 0o700);
-    b.driver.config.launchctl_path = script;
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .starting;
-    var log_buf: sys.PathBuf = undefined;
-    const log_path = try b.tmp.sub(&log_buf, "launchctl.log");
-    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = log_path, .gives_lifeline = false };
-    try f.loop();
-    defer f.stop();
-    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    try testing.expect(f.asked(.lifeline) >= 1);
-    try testing.expect(!f.isUp());
-    const l = try b.leaseOf(1);
-    try testing.expect(!l.run);
-    try testing.expect(l.fence_effect != 0);
-    try testing.expect(b.driver.watching(1) == null);
 }
 
 /// Whether helpers get scopes here: only Linux starts a program detached.
@@ -1956,15 +953,134 @@ const starts_scopes = switch (@import("builtin").os.tag) {
 fn fakeSystemd(b: *Bench, run_buf: *sys.PathBuf, ctl_buf: *sys.PathBuf) !void {
     var text_buf: [2 * sys.path_max]u8 = undefined;
     const run = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$XDG_RUNTIME_DIR $* \" > {s}/run.log\necho out\necho err >&2\nexit 0\n", .{b.tmp.path()});
-    try sys.writeFileAtomic(b.tmp.path(), "systemd-run", run);
+    try writeTestFile(b.tmp.path(), "systemd-run", run, 0o700);
     const ctl = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$XDG_RUNTIME_DIR $*\" >> {s}/ctl.log\nexit 0\n", .{b.tmp.path()});
-    try sys.writeFileAtomic(b.tmp.path(), "systemctl", ctl);
+    try writeTestFile(b.tmp.path(), "systemctl", ctl, 0o700);
     const run_path = try b.tmp.sub(run_buf, "systemd-run");
     const ctl_path = try b.tmp.sub(ctl_buf, "systemctl");
-    try sys.chmod(run_path, 0o700);
-    try sys.chmod(ctl_path, 0o700);
     b.driver.config.systemd_run_path = run_path;
     b.driver.config.systemctl_path = ctl_path;
+}
+
+/// A launchd helper, running and held by the engine as running, whose lifeline the monitor
+/// takes once the engine hands the driver its view, as after a restart.
+fn adoptLaunchd(b: *Bench, f: *Fake) !void {
+    try b.setUp(1, "main", .limited);
+    try b.fake(f, 1);
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.driver.driver().setView(b.world.view());
+}
+
+fn writeUserConfig(path: [:0]const u8, text: []const u8) !void {
+    const fd = try sys.open(path, .write_create);
+    defer sys.close(fd);
+    try sys.pwriteAll(fd, text, 0);
+}
+
+const test_identity = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+/// An `ssh-ed25519` public key as a `.pub` file holds it: the base64 of its 51-byte blob.
+const test_host_key = b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" ++ "ravine-test-host-key-0123456789a");
+
+fn b64Of(comptime blob: []const u8) *const [std.base64.standard.Encoder.calcSize(blob.len)]u8 {
+    const encoded = comptime blk: {
+        var out: [std.base64.standard.Encoder.calcSize(blob.len)]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&out, blob);
+        break :blk out;
+    };
+    return &encoded;
+}
+
+/// Writes the base image's SSH files beside it, as `prep-base.sh` leaves them.
+fn writeSidecars(b: *Bench, pub_text: []const u8) !void {
+    try writeTestFile(b.tmp.path(), "id_ed25519", test_identity, 0o600);
+    try writeTestFile(b.tmp.path(), "ssh_host_ed25519_key.pub", pub_text, 0o600);
+}
+
+fn sshFile(buf: *sys.PathBuf, data: []const u8, id: u64, name: []const u8) ![:0]const u8 {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, data, id);
+    return sys.pathZ(buf, "{s}/ssh/{s}", .{ dir, name });
+}
+
+/// A recipe's kept disk in the bench's data directory, as a build leaves one, and what makes
+/// claims of it.
+const KeptDisk = struct {
+    key: recipes.store.CacheKey = .{ .arch = .native, .content_hash = @splat('a') },
+
+    const text = "a recipe's kept disk";
+    const base_id = "the base";
+
+    fn publish(k: *const KeptDisk, b: *Bench) !void {
+        var buf: sys.PathBuf = undefined;
+        try sys.mkdirPrivate(try b.tmp.sub(&buf, "recipes"));
+        try sys.mkdirPrivate(try b.tmp.sub(&buf, "recipes/cache"));
+        const entry = try recipes.store.cachePath(&buf, b.tmp.path(), &k.key, "");
+        try sys.mkdirPrivate(entry);
+        try writeTestFile(entry, recipes.store.disk_file, text, 0o600);
+        const meta = try recipes.store.Meta.init(k.key, recipes.Pin.pinned, base_id, text.len);
+        try recipes.store.writeMeta(&sys.real, entry, &meta);
+    }
+
+    fn refuse(_: *anyopaque, _: *const recipes.builder.BuildLaunch) recipes.builder.RunnerError!recipes.builder.BuildChild {
+        return error.RunnerFailed;
+    }
+
+    /// The claim a `ravine` lays before it asks for the setup of `name`.
+    fn claim(k: *const KeptDisk, b: *Bench, name: []const u8) !recipes.claim.Claim {
+        const cfg: recipes.builder.Config = .{
+            .data_dir = b.tmp.path(),
+            .base_disk_path = "",
+            .base_id = base_id,
+            .runner = .{ .ctx = @constCast(k), .spawn_fn = refuse },
+        };
+        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, 1, 0);
+    }
+};
+
+/// A bench of a launchd helper for computer 1, started, whose fake hands a fresh lifeline each
+/// time its gvproxy starts again.
+fn launchdStarted(b: *Bench, f: *Fake) !void {
+    try b.make(.{ .launch_mode = .launchd });
+    errdefer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "launchctl");
+    try writeTestFile(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n", 0o700);
+    b.driver.config.launchctl_path = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    f.* = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
+    try f.loop();
+    errdefer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+}
+
+/// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
+fn stoppedWithin(f: *Fake, ms: u32) bool {
+    var waited_us: u64 = 0;
+    var step_us: u64 = 250;
+    const limit_us = @as(u64, ms) * 1000;
+    while (waited_us < limit_us) {
+        if (f.asked(.stop) >= 1 and !f.isUp()) return true;
+        waited_us += backoffUs(&step_us, 2_000);
+    }
+    return false;
+}
+
+/// Lets nothing new be written in computer `id`'s folder, or everything again.
+fn lockFolder(b: *Bench, id: u64, locked: bool) !void {
+    var dir_buf: sys.PathBuf = undefined;
+    try sys.chmod(try computerDir(&dir_buf, b.tmp.path(), id), if (locked) 0o500 else 0o700);
+}
+
+/// A test-only PATH prefix with a no-op `sync` stub for LocalGuest import tests so macOS
+/// does not stall on host-wide `sync(2)`. Production SshGuest never uses this.
+fn localImportBin(b: *Bench, buf: *sys.PathBuf) ![:0]const u8 {
+    const bin = try b.tmp.sub(buf, "import-bin");
+    try sys.mkdirPrivate(bin);
+    try writeTestFile(bin, "sync", "#!/bin/sh\nexit 0\n", 0o755);
+    return bin;
 }
 
 test "on Linux: a helper is started in its computer's scope through systemd-run, with no lifeline of the engine's, and its scope is stopped once it is" {
@@ -2020,7 +1136,7 @@ test "on Linux: a helper is started in its computer's scope through systemd-run,
     // The start took the helper's own lifeline before it was done, and the helper is watched
     // as one the engine did not spawn.
     try testing.expectEqual(@as(usize, 1), f.asked(.lifeline));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
     try testing.expectEqual(@as(?u32, 1), b.driver.watching(1));
     // A narrowing the helper fails: the engine closes the lifeline, so gvproxy's guard sees its
     // end (GvKill), and the helper is neither killed nor stopped.
@@ -2054,8 +1170,7 @@ test "on Linux, where systemd gives scopes: a helper the driver starts runs in i
     const script = try b.tmp.sub(&script_buf, "ravine-helper");
     var text_buf: [4 * sys.path_max]u8 = undefined;
     const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho $$ > {s}/pid\ncat /proc/self/cgroup > {s}/cgroup\necho \"$@ \" > {s}/args\nsleep 600 &\nexec sleep 600\n", .{ b.tmp.path(), b.tmp.path(), b.tmp.path() });
-    try sys.writeFileAtomic(b.tmp.path(), "ravine-helper", text);
-    try sys.chmod(script, 0o700);
+    try writeTestFile(b.tmp.path(), "ravine-helper", text, 0o700);
     b.driver.config.helper_bin = script;
     // An id no other run of this test has: its unit's name is this run's alone.
     var rnd: [8]u8 = undefined;
@@ -2141,7 +1256,7 @@ test "on Linux: a helper in a scope that gives no lifeline is not started: the e
 test "a scope's helper started with no place to find the user's systemd in is not started" {
     if (!starts_scopes) return error.SkipZigTest;
     var b: Bench = undefined;
-    try b.make(.{ .launch_mode = .systemd_scope, .start_timeout_ms = 200 });
+    try b.make(.{ .launch_mode = .systemd_scope, .start_timeout_ms = 60 });
     defer b.deinit();
     var run_buf: sys.PathBuf = undefined;
     var ctl_buf: sys.PathBuf = undefined;
@@ -2155,797 +1270,16 @@ test "a scope's helper started with no place to find the user's systemd in is no
     try testing.expect(!exists(try b.tmp.sub(&log_buf, "ctl.log")));
 }
 
-test "a helper in a scope that outlived the engine is adopted by its lock and socket, and hands the monitor its lifeline" {
-    var b: Bench = undefined;
-    try b.make(.{ .launch_mode = .systemd_scope, .lifeline_retry_ms = 10, .runtime_dir = "/run/user/4242" });
-    defer b.deinit();
-    var run_buf: sys.PathBuf = undefined;
-    var ctl_buf: sys.PathBuf = undefined;
-    try fakeSystemd(&b, &run_buf, &ctl_buf);
-    var f: Fake = undefined;
-    // The engine starts again: it holds the computer as running, and no process or lifeline of
-    // its helper.
-    try adoptLaunchd(&b, &f);
-    defer f.stop();
-    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
-    try testing.expectEqual(@as(?u32, 1), b.driver.watching(1));
-    // The start asked again finds the helper booted: nothing is launched, and its scope is
-    // left alone.
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    var log_buf: sys.PathBuf = undefined;
-    try testing.expect(!exists(try b.tmp.sub(&log_buf, "run.log")));
-    try testing.expect(!exists(try b.tmp.sub(&log_buf, "ctl.log")));
-    try testing.expect(f.isUp());
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-    // A narrowing that fails ends gvproxy through the lifeline taken at adoption, as for a
-    // helper this engine started.
-    f.apply_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
-    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_000));
-    try testing.expect(f.isUp());
-    // Stopped by the engine that adopted it: its scope is stopped by its unit.
-    f.apply_reply = .ok;
-    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
-    const calls = try readAll(try b.tmp.sub(&log_buf, "ctl.log"));
-    defer testing.allocator.free(calls);
-    try testing.expectEqualStrings("/run/user/4242 --user stop ravine-helper-0000000000000001.scope\n", calls);
-}
-
-/// A launchd helper, running and held by the engine as running, whose lifeline the monitor
-/// takes once the engine hands the driver its view, as after a restart.
-fn adoptLaunchd(b: *Bench, f: *Fake) !void {
-    try b.setUp(1, "main", .limited);
-    try b.fake(f, 1);
-    b.computerRow(0).state = .running;
-    b.computerRow(0).helper_gen = 1;
-    b.driver.driver().setView(b.world.view());
-}
-
-test "after a narrowing ended its lifeline, the fresh line of the restarted gvproxy is taken, and the next narrowing ends it" {
-    var b: Bench = undefined;
-    try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
-    defer b.deinit();
-    var f: Fake = undefined;
-    try adoptLaunchd(&b, &f);
-    defer f.stop();
-    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
-    f.apply_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
-    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_000));
-    // gvproxy started again on a fresh line: the monitor takes it.
-    try testing.expectEqual(@as(usize, 2), f.linesGiven(2, 5_000));
-    try testing.expectEqual(@as(usize, 1), f.linesEnded(2, 50));
-    // The next narrowing that fails ends that one too, and the helper runs on.
-    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 3, .narrowing = true } }));
-    try testing.expectEqual(@as(usize, 2), f.linesEnded(2, 1_000));
-    try testing.expect(f.isUp());
-    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-}
-
-test "a narrowing that fails while the engine holds no lifeline takes the fresh one and ends it at once" {
-    var b: Bench = undefined;
-    // The monitor waits long between asks: the cut alone takes the line.
-    try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 60_000 });
-    defer b.deinit();
-    var f: Fake = undefined;
-    try b.setUp(1, "main", .limited);
-    try b.fake(&f, 1);
-    defer f.stop();
-    // Refused while gvproxy starts again: the monitor's one ask gets nothing.
-    f.mutex.lock();
-    f.refuse_lifelines = 1;
-    f.mutex.unlock();
-    b.computerRow(0).state = .running;
-    b.computerRow(0).helper_gen = 1;
-    b.driver.driver().setView(b.world.view());
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    while (f.asked(.lifeline) < 1 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expectEqual(@as(usize, 0), f.linesGiven(1, 0));
-    f.apply_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
-    // The cut took the line and ended it; the monitor may take the next fresh one since.
-    try testing.expect(f.linesGiven(1, 0) >= 1);
-    try testing.expect(f.linesEnded(1, 1_000) >= 1);
-}
-
-test "a helper adopted after a restart that refuses its lifeline while gvproxy starts again is asked again, and its line taken" {
-    var b: Bench = undefined;
-    try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
-    defer b.deinit();
-    var f: Fake = undefined;
-    try b.setUp(1, "main", .limited);
-    try b.fake(&f, 1);
-    defer f.stop();
-    f.mutex.lock();
-    f.refuse_lifelines = 2;
-    f.mutex.unlock();
-    b.computerRow(0).state = .running;
-    b.computerRow(0).helper_gen = 1;
-    b.driver.driver().setView(b.world.view());
-    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
-    try testing.expect(f.asked(.lifeline) >= 3);
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-}
-
-test "a computer's SSH: its alias, its user, and a command that names Ravine's entries until the user's settings include them first" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    // The user's settings are a file of the test, never the Mac's own `~/.ssh/config`.
-    var user_buf: sys.PathBuf = undefined;
-    const user = try b.tmp.sub(&user_buf, "user-ssh-config");
-    b.driver.config.user_ssh_config = user;
-    const d = b.driver.driver();
-    try testing.expect(d.supports_diff);
-    const info_fn = d.ssh_info_fn orelse return error.TestUnexpectedResult;
-    var entries_buf: sys.PathBuf = undefined;
-    const entries = try sys.pathZ(&entries_buf, "{s}/ssh/config", .{b.tmp.path()});
-    var want_buf: [512]u8 = undefined;
-
-    // No settings file: not installed.
-    var info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("main", info.ssh_alias.slice());
-    try testing.expectEqualStrings("ravine", info.user.slice());
-    try testing.expect(!info.config_installed);
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{entries}), info.ssh_command.slice());
-
-    // Included, but after a host: it does not apply to every host.
-    var text_buf: [1024]u8 = undefined;
-    try writeUserConfig(user, try std.fmt.bufPrint(&text_buf, "Host other\n  User x\nInclude \"{s}\"\n", .{entries}));
-    info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
-    try testing.expect(!info.config_installed);
-
-    // Included first: `ssh main` reaches it.
-    try writeUserConfig(user, try std.fmt.bufPrint(&text_buf, "# mine\nInclude \"{s}\"\nHost other\n", .{entries}));
-    info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
-    try testing.expect(info.config_installed);
-    try testing.expectEqualStrings("ssh main", info.ssh_command.slice());
-
-    // The alias alone, read from the name.
-    const alias_fn = d.ssh_alias_fn orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("main", (alias_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult).slice());
-    try testing.expect(alias_fn(d.ctx, cid(7), "has space") == null);
-    // A name ssh cannot take as a host has no entry.
-    try testing.expect(info_fn(d.ctx, cid(7), "has space") == null);
-    try testing.expect(info_fn(d.ctx, cid(7), "-oProxyCommand=x") == null);
-}
-
-test "HelperDriver.includesEntries returns true after ssh.include.installRavine and sshInfo uses ravine.conf fallback when present" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    var user_buf: sys.PathBuf = undefined;
-    const user = try b.tmp.sub(&user_buf, "user-ssh-config");
-    b.driver.config.user_ssh_config = user;
-    const d = b.driver.driver();
-    const info_fn = d.ssh_info_fn orelse return error.TestUnexpectedResult;
-
-    // Install unified ravine.conf Include line via ssh.include.installRavine.
-    try testing.expect(try ssh.include.installRavine(testing.allocator, user, b.tmp.path()));
-
-    // includesEntries / sshInfo must recognize ravine.conf as installed.
-    var info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
-    try testing.expect(info.config_installed);
-    try testing.expectEqualStrings("ssh main", info.ssh_command.slice());
-
-    // After uninstalling from user SSH config while ravine.conf remains on disk, config_installed is
-    // false and the fallback ssh -F command points at ravine.conf.
-    try testing.expect(try ssh.include.uninstallRavine(testing.allocator, user, b.tmp.path()));
-    info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
-    try testing.expect(!info.config_installed);
-    var ravine_buf: sys.PathBuf = undefined;
-    const ravine_conf = try sys.pathZ(&ravine_buf, "{s}/ssh/ravine.conf", .{b.tmp.path()});
-    var want_buf: [512]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{ravine_conf}), info.ssh_command.slice());
-}
-
-fn writeUserConfig(path: [:0]const u8, text: []const u8) !void {
-    const fd = try sys.open(path, .write_create);
-    defer sys.close(fd);
-    try sys.pwriteAll(fd, text, 0);
-}
-
-const test_identity = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
-/// An `ssh-ed25519` public key as a `.pub` file holds it: the base64 of its 51-byte blob.
-const test_host_key = b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" ++ "ravine-test-host-key-0123456789a");
-
-fn b64Of(comptime blob: []const u8) *const [std.base64.standard.Encoder.calcSize(blob.len)]u8 {
-    const encoded = comptime blk: {
-        var out: [std.base64.standard.Encoder.calcSize(blob.len)]u8 = undefined;
-        _ = std.base64.standard.Encoder.encode(&out, blob);
-        break :blk out;
-    };
-    return &encoded;
-}
-
-/// Writes the base image's SSH files beside it, as `prep-base.sh` leaves them.
-fn writeSidecars(b: *Bench, pub_text: []const u8) !void {
-    try sys.writeFileAtomic(b.tmp.path(), "id_ed25519", test_identity);
-    try sys.writeFileAtomic(b.tmp.path(), "ssh_host_ed25519_key.pub", pub_text);
-}
-
-fn sshFile(buf: *sys.PathBuf, data: []const u8, id: u64, name: []const u8) ![:0]const u8 {
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, data, id);
-    return sys.pathZ(buf, "{s}/ssh/{s}", .{ dir, name });
-}
-
-test "a setup gives the computer the base's SSH key and pins the base's host key, private to the user" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ " root@ravine-base\n");
-    try b.setUp(7, "main", .limited);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
-    var ssh_buf: sys.PathBuf = undefined;
-    try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}))).mode & 0o777);
-    var id_buf: sys.PathBuf = undefined;
-    const id_path = try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519");
-    const id = try readAll(id_path);
-    defer testing.allocator.free(id);
-    try testing.expectEqualStrings(test_identity, id);
-    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
-    var kh_buf: sys.PathBuf = undefined;
-    const kh_path = try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts");
-    const kh = try readAll(kh_path);
-    defer testing.allocator.free(kh);
-    // Named by the alias the managed entry gives as HostKeyAlias, the comment left out.
-    try testing.expectEqualStrings("ravine-7 ssh-ed25519 " ++ test_host_key ++ "\n", kh);
-    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(kh_path)).mode & 0o777);
-    // A known_hosts already there is the user's: a setup again leaves it.
-    try sys.writeFileAtomic(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}), "known_hosts", "ravine-7 ssh-ed25519 KEPT\n");
-    try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
-    const again = try readAll(kh_path);
-    defer testing.allocator.free(again);
-    try testing.expectEqualStrings("ravine-7 ssh-ed25519 KEPT\n", again);
-}
-
-test "a host key beside the base that is not one line of an ssh-ed25519 key is not pinned" {
-    const bads = [_][]const u8{
-        "ssh-ed25519\n",
-        "ssh-ed25519 " ++ test_host_key ++ "\nravine-9 ssh-ed25519 " ++ test_host_key ++ "\n",
-        "ssh-ed25519 AA\x01AA\n",
-        "",
-        // Another type, with an ed25519 blob or its own.
-        "ssh-rsa " ++ test_host_key ++ "\n",
-        "ssh-rsa " ++ b64Of("\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01") ++ "\n",
-        // Cut short, not base64, or a blob that is not an ed25519 key.
-        "ssh-ed25519 " ++ test_host_key[0..40] ++ "\n",
-        "ssh-ed25519 " ++ test_host_key[0..67] ++ "!\n",
-        "ssh-ed25519 " ++ b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x21" ++ "ravine-test-host-key-0123456789ab") ++ "\n",
-    };
-    for (bads) |bad| {
-        var b: Bench = undefined;
-        try b.make(.{});
-        defer b.deinit();
-        try writeSidecars(&b, bad);
-        try b.setUp(7, "main", .limited);
-        var kh_buf: sys.PathBuf = undefined;
-        try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
-        var id_buf: sys.PathBuf = undefined;
-        try testing.expect(exists(try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519")));
-    }
-}
-
-test "a fork gets its source's SSH key and no pinned host key: it makes its own at its first boot" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
-    try b.setUp(1, "main", .open);
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    try b.world.computer(2, "fork", .setting_up, .open, 0);
-    try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
-    var ssh_buf: sys.PathBuf = undefined;
-    try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}))).mode & 0o777);
-    var id_buf: sys.PathBuf = undefined;
-    const id_path = try sshFile(&id_buf, b.tmp.path(), 2, "id_ed25519");
-    const id = try readAll(id_path);
-    defer testing.allocator.free(id);
-    try testing.expectEqualStrings(test_identity, id);
-    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
-    var kh_buf: sys.PathBuf = undefined;
-    try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 2, "known_hosts")));
-}
-
-/// A recipe's kept disk in the bench's data directory, as a build leaves one, and what makes
-/// claims of it.
-const KeptDisk = struct {
-    key: recipes.store.CacheKey = .{ .arch = .native, .content_hash = @splat('a') },
-
-    const text = "a recipe's kept disk";
-    const base_id = "the base";
-
-    fn publish(k: *const KeptDisk, b: *Bench) !void {
-        var buf: sys.PathBuf = undefined;
-        try sys.mkdirPrivate(try b.tmp.sub(&buf, "recipes"));
-        try sys.mkdirPrivate(try b.tmp.sub(&buf, "recipes/cache"));
-        const entry = try recipes.store.cachePath(&buf, b.tmp.path(), &k.key, "");
-        try sys.mkdirPrivate(entry);
-        try sys.writeFileAtomic(entry, recipes.store.disk_file, text);
-        const meta = try recipes.store.Meta.init(k.key, recipes.Pin.pinned, base_id, text.len);
-        try recipes.store.writeMeta(&sys.real, entry, &meta);
-    }
-
-    fn refuse(_: *anyopaque, _: *const recipes.builder.BuildLaunch) recipes.builder.RunnerError!recipes.builder.BuildChild {
-        return error.RunnerFailed;
-    }
-
-    /// The claim a `ravine` lays before it asks for the setup of `name`.
-    fn claim(k: *const KeptDisk, b: *Bench, name: []const u8) !recipes.claim.Claim {
-        const cfg: recipes.builder.Config = .{
-            .data_dir = b.tmp.path(),
-            .base_disk_path = "",
-            .base_id = base_id,
-            .runner = .{ .ctx = @constCast(k), .spawn_fn = refuse },
-        };
-        return recipes.claim.Claim.make(testing.allocator, &cfg, &k.key, name, 1, 0);
-    }
-};
-
-test "a setup of a name a ravine laid a claim under gives the computer the claim's disk and token, the base's SSH key and no pinned host key" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
-    const kept: KeptDisk = .{};
-    try kept.publish(&b);
-    var claim = try kept.claim(&b, "web");
-    defer claim.release(testing.allocator);
-
-    // A computer of another name, set up while the claim waits, is the base's.
-    try b.setUp(6, "main", .limited);
-    var other_buf: sys.PathBuf = undefined;
-    const other = try computerDir(&other_buf, b.tmp.path(), 6);
-    try testing.expect(!claim.placedIn(other));
-    var kh_buf: sys.PathBuf = undefined;
-    try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 6, "known_hosts")));
-
-    try b.setUp(7, "web", .limited);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
-    // The disk is the recipe's, as large as the claim asked, and the token is the claim's own.
-    var disk_buf: sys.PathBuf = undefined;
-    const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
-    defer testing.allocator.free(disk);
-    try testing.expectEqual(@as(usize, 1024 * 1024), disk.len);
-    try testing.expectEqualStrings(KeptDisk.text, disk[0..KeptDisk.text.len]);
-    try testing.expect(claim.placedIn(dir));
-    // It signs in with the base's key, which the recipe's disk still lets in, and pins no host
-    // key: it makes its own at its first boot, and the helper pins that one.
-    var id_buf: sys.PathBuf = undefined;
-    const id = try readAll(try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519"));
-    defer testing.allocator.free(id);
-    try testing.expectEqualStrings(test_identity, id);
-    try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
-    // Its lease is a setup's, with its mode, and nothing of the claim is left to take.
-    const l = try b.leaseOf(7);
-    try testing.expectEqual(@as(u64, 7), l.computer);
-    try testing.expect(!l.run);
-    var claims_buf: sys.PathBuf = undefined;
-    try testing.expect(!exists(try b.tmp.sub(&claims_buf, "recipes/claims/web")));
-    try testing.expect(!exists(try b.tmp.sub(&claims_buf, "recipes/claims/.taken-0000000000000007")));
-
-    // The same setup again, after a restart, is the same request: the disk, the token and the
-    // absence of a pinned key stay, whether or not the maker still waits.
-    const again: core.Effect = .{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("web"), .network_mode = .limited } };
-    try testing.expectEqual(ok, try b.run(again));
-    try testing.expect(claim.placedIn(dir));
-    try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
-    const same = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
-    defer testing.allocator.free(same);
-    try testing.expectEqualSlices(u8, disk, same);
-}
-
-test "a claim whose maker is gone gives a setup nothing: the computer of that name is the base's" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
-    const kept: KeptDisk = .{};
-    try kept.publish(&b);
-    var claim = try kept.claim(&b, "web");
-    // The maker ends as a process does: its locks are let go, and what it laid stays.
-    claim.s.close(claim.held);
-    claim.turn.release();
-
-    try b.setUp(7, "web", .limited);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
-    var disk_buf: sys.PathBuf = undefined;
-    const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
-    defer testing.allocator.free(disk);
-    var base_buf: sys.PathBuf = undefined;
-    const base = try readAll(try b.tmp.sub(&base_buf, "base.raw"));
-    defer testing.allocator.free(base);
-    try testing.expectEqualSlices(u8, base, disk);
-    var token_buf: sys.PathBuf = undefined;
-    try testing.expect(!exists(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir})));
-    var kh_buf: sys.PathBuf = undefined;
-    try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
-    // The dead stamp is where it was, for the next maker to remove.
-    var claims_buf: sys.PathBuf = undefined;
-    try testing.expect(exists(try b.tmp.sub(&claims_buf, "recipes/claims/web/disk.raw")));
-}
-
-test "a setup stopped once it took a claim finishes from it when issued again, and never falls back to the base" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    const kept: KeptDisk = .{};
-    try kept.publish(&b);
-    var claim = try kept.claim(&b, "web");
-    const token = claim.stamped.token;
-    // The engine stopped right after the stamp's folder took the computer's number, and the
-    // maker, which lost its engine, is gone by the time the setup is issued again.
-    var from_buf: sys.PathBuf = undefined;
-    var to_buf: sys.PathBuf = undefined;
-    try sys.rename(try b.tmp.sub(&from_buf, "recipes/claims/web"), try b.tmp.sub(&to_buf, "recipes/claims/.taken-0000000000000007"));
-    claim.release(testing.allocator);
-
-    try b.setUp(7, "web", .limited);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
-    var disk_buf: sys.PathBuf = undefined;
-    const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
-    defer testing.allocator.free(disk);
-    try testing.expectEqualStrings(KeptDisk.text, disk[0..KeptDisk.text.len]);
-    var token_buf: sys.PathBuf = undefined;
-    const held = try readAll(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir}));
-    defer testing.allocator.free(held);
-    try testing.expectEqualStrings(&token, held);
-    try testing.expect(!exists(try b.tmp.sub(&to_buf, "recipes/claims/.taken-0000000000000007")));
-}
-
 test "B12: writeSsh checks user_ssh_config for AliasCollision before overwriting managed entries" {
     var b: Bench = undefined;
     try b.make(.{});
     defer b.deinit();
     var user_cfg_buf: sys.PathBuf = undefined;
     const user_cfg = try b.tmp.sub(&user_cfg_buf, "user_ssh_config");
-    try sys.writeFileAtomic(b.tmp.path(), "user_ssh_config", "Host main\n  HostName prod.example.com\n");
-    try sys.chmod(user_cfg, 0o600);
+    try writeTestFile(b.tmp.path(), "user_ssh_config", "Host main\n  HostName prod.example.com\n", 0o600);
     b.driver.config.user_ssh_config = user_cfg;
     try b.setUp(1, "main", .limited);
     try testing.expect(b.driver.ssh_failures.load(.acquire) > 0);
-}
-
-test "a widening and a narrowing asked after it end without the widening in the lease and the helper, in either order" {
-    for ([_]bool{ true, false }) |widening_first| {
-        var b: Bench = undefined;
-        try b.make(.{});
-        defer b.deinit();
-        try b.setUp(1, "main", .limited);
-        var f: Fake = undefined;
-        try b.fake(&f, 1);
-        defer f.stop();
-        b.computerRow(0).state = .starting;
-        try b.computerRow(0).hosts.append(try api.Host.init("crates.io"));
-        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-        // The read (2) is under way when the revoke (3) is asked: the revoke's policy is built
-        // from the hosts the computer has, without the host being read.
-        const read: core.Effect = .{ .read_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } };
-        const revoke: core.Effect = .{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("crates.io") }, .epoch = 3, .narrowing = true } };
-        b.computerRow(0).hosts.len = 0;
-        if (widening_first) {
-            try testing.expectEqual(ok, try b.run(read));
-            try testing.expectEqual(ok, try b.run(revoke));
-        } else {
-            try testing.expectEqual(ok, try b.run(revoke));
-            try testing.expectEqual(failed, try b.run(read));
-        }
-        // The core takes neither in (`ComputerMark.last_narrowing`); the lease and the helper agree.
-        const l = try b.leaseOf(1);
-        try testing.expectEqual(@as(u64, 3), l.policy.epoch);
-        try testing.expect(!l.policy.read_hosts.contains("pypi.org"));
-        try testing.expect(!l.policy.allows("crates.io"));
-        try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
-        try testing.expect(!f.policy.?.read_hosts.contains("pypi.org"));
-    }
-}
-
-test "a widening and a detach asked after it both hold in the lease and the helper, in either order, as in the row" {
-    for ([_]bool{ true, false }) |widening_first| {
-        var b: Bench = undefined;
-        try b.make(.{});
-        defer b.deinit();
-        try b.setUp(1, "main", .limited);
-        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
-        var f: Fake = undefined;
-        try b.fake(&f, 1);
-        defer f.stop();
-        b.computerRow(0).state = .starting;
-        try b.world.attach(9, 1);
-        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-        try testing.expect((try b.leaseOf(1)).attaches(9));
-        // The read (2) is under way when the detach (3) is asked, which leaves the policy as it is.
-        b.world.state.attachments.len = 0;
-        const read: core.Effect = .{ .read_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } };
-        const detach: core.Effect = .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 3, .narrowing = true } };
-        if (widening_first) {
-            try testing.expectEqual(ok, try b.run(read));
-            try testing.expectEqual(ok, try b.run(detach));
-        } else {
-            try testing.expectEqual(ok, try b.run(detach));
-            try testing.expectEqual(ok, try b.run(read));
-        }
-        // The core takes the read in: the row reads the host, as the lease and the helper do.
-        const l = try b.leaseOf(1);
-        try testing.expect(!l.attaches(9));
-        try testing.expectEqual(@as(u64, 2), l.policy.epoch);
-        try testing.expect(l.policy.read_hosts.contains("pypi.org"));
-        try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
-        try testing.expect(f.policy.?.read_hosts.contains("pypi.org"));
-        try testing.expectEqual(@as(u64, 9), f.detached.?.id);
-    }
-}
-
-/// A bench of a launchd helper for computer 1, started, whose fake hands a fresh lifeline each
-/// time its gvproxy starts again.
-fn launchdStarted(b: *Bench, f: *Fake) !void {
-    try b.make(.{ .launch_mode = .launchd });
-    errdefer b.deinit();
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "launchctl");
-    try sys.writeFileAtomic(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n");
-    try sys.chmod(script, 0o700);
-    b.driver.config.launchctl_path = script;
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .starting;
-    f.* = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
-    try f.loop();
-    errdefer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-}
-
-/// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
-fn stoppedWithin(f: *Fake, ms: u32) bool {
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    const limit_us = @as(u64, ms) * 1000;
-    while (waited_us < limit_us) {
-        if (f.asked(.stop) >= 1 and !f.isUp()) return true;
-        waited_us += backoffUs(&step_us, 2_000);
-    }
-    return false;
-}
-
-/// Lets nothing new be written in computer `id`'s folder, or everything again.
-fn lockFolder(b: *Bench, id: u64, locked: bool) !void {
-    var dir_buf: sys.PathBuf = undefined;
-    try sys.chmod(try computerDir(&dir_buf, b.tmp.path(), id), if (locked) 0o500 else 0o700);
-}
-
-test "a narrowing whose lease is not written is applied by the running helper all the same, and asked again until its lease is" {
-    if (!spawns_helpers) return error.SkipZigTest;
-    var b: Bench = undefined;
-    var f: Fake = undefined;
-    try launchdStarted(&b, &f);
-    defer b.deinit();
-    defer f.stop();
-    try lockFolder(&b, 1, true);
-    const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
-    try testing.expectEqual(failed, try b.run(unread));
-    // The helper applies the narrowing, so a gvproxy it starts again takes it, not the lease's.
-    try testing.expectEqual(@as(usize, 1), f.asked(.apply_policy));
-    try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
-    try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
-    // Nothing runs wider than asked: the helper and its gvproxy run on.
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 200));
-    try testing.expect(f.isUp());
-    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-    try testing.expect(!b.driver.leaseStale(1));
-    // Asked again once the folder takes writes: the lease holds it.
-    try lockFolder(&b, 1, false);
-    try testing.expectEqual(ok, try b.run(unread));
-    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
-}
-
-test "a narrowing that reaches neither its lease nor the running helper stops the helper, whose gvproxy runs on that lease no more" {
-    if (!spawns_helpers) return error.SkipZigTest;
-    var b: Bench = undefined;
-    var f: Fake = undefined;
-    try launchdStarted(&b, &f);
-    defer b.deinit();
-    defer f.stop();
-    try lockFolder(&b, 1, true);
-    f.apply_reply = .{ .err = .{ .code = .failed } };
-    const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
-    try testing.expectEqual(failed, try b.run(unread));
-    try testing.expect(f.linesEnded(1, 1000) >= 1);
-    try testing.expect(stoppedWithin(&f, 3000));
-    try testing.expect(b.driver.leaseStale(1));
-    // Asked again once the folder takes writes: the lease holds it, and the mark is lifted.
-    try lockFolder(&b, 1, false);
-    try testing.expectEqual(ok, try b.run(unread));
-    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
-    try testing.expect(!b.driver.leaseStale(1));
-}
-
-test "a narrowing that cannot be handed to a worker cuts gvproxy at once and stops the helper" {
-    if (!spawns_helpers) return error.SkipZigTest;
-    var b: Bench = undefined;
-    var f: Fake = undefined;
-    try launchdStarted(&b, &f);
-    defer b.deinit();
-    defer f.stop();
-    // With no view of the engine's state, the narrowing's snapshot cannot be made.
-    b.driver.driver().setView(null);
-    defer b.driver.driver().setView(b.world.view());
-    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2, .narrowing = true } }));
-    try testing.expect(f.linesEnded(1, 1000) >= 1);
-    try testing.expect(stoppedWithin(&f, 3000));
-}
-
-test "a helper adopted after a restart whose lease is behind a narrowing, or holds a secret detached, is stopped; one whose lease holds the row runs on" {
-    const Case = enum { holds_the_row, behind_a_narrowing, holds_a_secret_detached };
-    for ([_]Case{ .holds_the_row, .behind_a_narrowing, .holds_a_secret_detached }) |case| {
-        var b: Bench = undefined;
-        try b.make(.{});
-        defer b.deinit();
-        try b.setUp(1, "main", .limited);
-        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
-        var f: Fake = undefined;
-        try b.fake(&f, 1);
-        defer f.stop();
-        try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
-        switch (case) {
-            .holds_the_row => {},
-            .behind_a_narrowing => b.world.state.computer_marks.items[0].last_narrowing = (try b.leaseOf(1)).policy.epoch + 1,
-            .holds_a_secret_detached => {
-                try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
-                try testing.expect((try b.leaseOf(1)).attaches(9));
-            },
-        }
-        // The engine starts again, holding the computer as running.
-        b.driver.driver().setView(null);
-        b.computerRow(0).state = .running;
-        b.computerRow(0).helper_gen = 1;
-        b.driver.driver().setView(b.world.view());
-        switch (case) {
-            .holds_the_row => {
-                sys.sleepMs(40);
-                try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-                try testing.expect(f.isUp());
-            },
-            .behind_a_narrowing, .holds_a_secret_detached => try testing.expect(stoppedWithin(&f, 3000)),
-        }
-    }
-}
-
-test "a mark on a computer's lease is lifted by any lease written past it, and goes with the computer" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .limited);
-    try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
-    // No helper runs: what is attached and allowed reaches the lease alone.
-    try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
-    // A narrowing that cannot be handed to a worker marks the lease.
-    b.driver.driver().setView(null);
-    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 3, .narrowing = true } }));
-    b.driver.driver().setView(b.world.view());
-    try testing.expect(b.driver.leaseStale(1));
-    // A widening written past it lifts it.
-    try testing.expectEqual(ok, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("crates.io") }, .epoch = 4 } }));
-    try testing.expect(!b.driver.leaseStale(1));
-    // A detach that cannot be handed over, the driver let go, marks it; the deletion written
-    // without the secret lifts it.
-    b.driver.driver().attach(null);
-    try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 5, .narrowing = true } }));
-    b.driver.driver().attach(b.sink);
-    try testing.expect(b.driver.leaseStale(1));
-    var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
-    try holders.append(cid(1));
-    try testing.expectEqual(ok, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } }));
-    try testing.expect(!b.driver.leaseStale(1));
-    // A mark goes with its computer when it is dropped.
-    b.driver.driver().setView(null);
-    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 6, .narrowing = true } }));
-    b.driver.driver().setView(b.world.view());
-    try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
-    try testing.expect(!b.driver.leaseStale(1));
-}
-
-test "a secret attached again lifts its detach from the computer's mark, by attach and by start alike" {
-    const Way = enum { attach, start };
-    for ([_]Way{ .attach, .start }) |way| {
-        var b: Bench = undefined;
-        try b.make(.{ .start_timeout_ms = if (way == .start) @as(u32, 20) else @as(u32, 3_000) });
-        defer b.deinit();
-        try b.setUp(1, "main", .limited);
-        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
-        try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
-        // A detach that cannot be handed over, the driver let go, marks the lease.
-        b.driver.driver().attach(null);
-        try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 3, .narrowing = true } }));
-        b.driver.driver().attach(b.sink);
-        try testing.expect(b.driver.leaseStale(1));
-        // The engine attaches the secret again: a lease that holds it is what is asked, so the
-        // lease written for it lifts the mark rather than keep the computer stale for ever.
-        try b.world.attach(9, 1);
-        switch (way) {
-            .attach => try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 4 } })),
-            // A start writes the lease with every secret attached, before it launches anything:
-            // whether the launch works does not matter here.
-            .start => _ = try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }),
-        }
-        try testing.expect((try b.leaseOf(1)).attaches(9));
-        try testing.expect(!b.driver.leaseStale(1));
-    }
-}
-
-test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {
-    if (!spawns_helpers) return error.SkipZigTest;
-    var b: Bench = undefined;
-    try b.make(.{ .launch_mode = .launchd });
-    defer b.deinit();
-    var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "launchctl");
-    try sys.writeFileAtomic(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n");
-    try sys.chmod(script, 0o700);
-    b.driver.config.launchctl_path = script;
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .starting;
-    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
-    try f.loop();
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-    f.wipe_reply = .{ .err = .{ .code = .failed } };
-    var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
-    try holders.append(cid(1));
-    try testing.expectEqual(failed, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(2), .holders = holders } }));
-    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
-
-    // Also verify detach_secret failure cuts the lifeline once a fresh lifeline is handed over.
-    f.wipe_reply = .ok;
-    f.detach_reply = .{ .err = .{ .code = .failed } };
-    try testing.expectEqual(@as(usize, 2), f.linesGiven(2, 1000));
-    try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .computer = cid(1), .secret = @fromBackingInt(2) }, .epoch = 2 } }));
-    try testing.expectEqual(@as(usize, 2), f.linesEnded(2, 1000));
-}
-
-test "B2/B10/B20f: HelperDriver forwards env_var and fork_id and tracks paused_by_fault" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "main", .open);
-    b.computerRow(0).state = .starting;
-    b.sink.setLive(&.{cid(1)});
-    try b.world.secret(5, "anthropic", "sk-ant-test-value-1234", "api.anthropic.com");
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
-    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
-    var waited_ping_us: u64 = 0;
-    var ping_step_us: u64 = 250;
-    while (!f.pinged() and waited_ping_us < 5_000_000) waited_ping_us += backoffUs(&ping_step_us, 2_000);
-    try testing.expect(f.pinged());
-
-    try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{
-        .change = .{ .computer = cid(1), .secret = @fromBackingInt(5), .env_var = try api.EnvVar.init("ANTHROPIC_API_KEY") },
-        .epoch = 2,
-    } }));
-    try testing.expectEqualStrings("ANTHROPIC_API_KEY", f.secret_env_var[0..f.secret_env_var_len]);
-
-    try b.world.computer(2, "fork", .setting_up, .open, 0);
-    try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
-    try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
-    try testing.expectEqual(@as(u64, 2), f.fork_id);
-
-    try f.emit(.paused_by_fault);
-    var waited_us: u64 = 0;
-    var step_us: u64 = 250;
-    while (b.driver.fault_pauses.load(.acquire) == 0 and waited_us < 2_000_000) waited_us += backoffUs(&step_us, 2_000);
-    try testing.expectEqual(@as(usize, 1), b.driver.fault_pauses.load(.acquire));
 }
 
 test "setup with auto_prepare_base_image downloads, preps offline, clones disk, and pins SSH keys" {
@@ -2980,6 +1314,7 @@ test "setup with auto_prepare_base_image downloads, preps offline, clones disk, 
             .prepared_disk_bytes = ext4_bytes.len,
             .allow_http_loopback = true,
         },
+        .base_prep_poll_ms = 2,
         .base_prep_runner = fake_prep.runner(),
     });
     defer b.deinit();
@@ -3005,296 +1340,2149 @@ test "setup with auto_prepare_base_image downloads, preps offline, clones disk, 
     try testing.expect(std.mem.startsWith(u8, kh_text, "ravine-9 ssh-ed25519 "));
 }
 
-test "setup with auto_prepare_base_image reports offline status when unreachable" {
-    var base_tmp = try Tmp.make();
-    defer base_tmp.remove();
-    var base_disk_buf: sys.PathBuf = undefined;
-    const base_disk = try sys.pathZ(&base_disk_buf, "{s}/base/disk.raw", .{base_tmp.path()});
+test "helper driver lifecycle, policy, secret, import, and adoption scenarios run concurrently" {
+    const Cases = struct {
+        // a host key beside the base that is not one line of an ssh-ed25519 key is not pinned
+        fn case00() !void {
+            const bads = [_][]const u8{
+                "ssh-ed25519\n",
+                "ssh-ed25519 " ++ test_host_key ++ "\nravine-9 ssh-ed25519 " ++ test_host_key ++ "\n",
+                "ssh-ed25519 AA\x01AA\n",
+                "",
+                // Another type, with an ed25519 blob or its own.
+                "ssh-rsa " ++ test_host_key ++ "\n",
+                "ssh-rsa " ++ b64Of("\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01") ++ "\n",
+                // Cut short, not base64, or a blob that is not an ed25519 key.
+                "ssh-ed25519 " ++ test_host_key[0..40] ++ "\n",
+                "ssh-ed25519 " ++ test_host_key[0..67] ++ "!\n",
+                "ssh-ed25519 " ++ b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x21" ++ "ravine-test-host-key-0123456789ab") ++ "\n",
+            };
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            var cdir_buf: sys.PathBuf = undefined;
+            const cdir = try computerDir(&cdir_buf, b.tmp.path(), 7);
+            for (bads, 0..) |bad, i| {
+                if (i > 0) {
+                    b.world.state.computers.len = 0;
+                    helper.removeTree(testing.allocator, cdir, 6) catch {};
+                }
+                try writeSidecars(&b, bad);
+                try b.setUp(7, "main", .limited);
+                var kh_buf: sys.PathBuf = undefined;
+                try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+                var id_buf: sys.PathBuf = undefined;
+                try testing.expect(exists(try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519")));
+            }
+        }
 
-    var b: Bench = undefined;
-    try b.make(.{
-        .base_disk_path = base_disk,
-        .kernel_path = "/fake/Image",
-        .auto_prepare_base_image = true,
-        .base_image_spec = base_image.ImageSpec{
-            .primary_url = "http://127.0.0.1:1/ubuntu.img",
-            .mirror_url = null,
-            .expected_bytes = 943_232_000,
-            .allow_http_loopback = true,
-        },
-    });
-    defer b.deinit();
+        // on a Mac: a helper launched by the driver boots, a narrowing it fails ends gvproxy through the lifeline, and a restore launches the next generation
+        fn case01() !void {
+            if (!spawns_helpers) return;
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            // The helper program: it records its arguments, and holds the lifeline's read end until the
+            // engine closes the write end, then says so.
+            var script_buf: sys.PathBuf = undefined;
+            const script = try b.tmp.sub(&script_buf, "ravine-helper");
+            var text_buf: [1024]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\n( cat <&3 > /dev/null; echo cut >> {s}/cut ) &\necho \"$@\" > {s}/args\nexit 0\n", .{ b.tmp.path(), b.tmp.path() });
+            try writeTestFile(b.tmp.path(), "ravine-helper", text, 0o700);
+            b.driver.config.helper_bin = script;
+            try b.setUp(1, "main", .limited);
+            b.computerRow(0).state = .starting;
+            try b.world.secret(2, "gh", "ghp_launched", "api.github.com");
+            try b.world.attach(2, 1);
+            var args_buf: sys.PathBuf = undefined;
+            const args_path = try b.tmp.sub(&args_buf, "args");
+            var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = args_path, .needs_generation = true };
+            try f.loop();
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            const args = try readAll(args_path);
+            defer testing.allocator.free(args);
+            try testing.expect(std.mem.startsWith(u8, args, "run --computer 0000000000000001 --data "));
+            try testing.expect(holds(args, "--generation 1"));
+            try testing.expect(holds(args, "--lifeline 3"));
+            try testing.expectEqualStrings("ghp_launched", f.secret_value[0..f.secret_len]);
+            // The start asked again, as after a restart of the engine, finds its helper booted and keeps
+            // its lifeline: gvproxy runs on.
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            var cut_buf: sys.PathBuf = undefined;
+            const cut = try b.tmp.sub(&cut_buf, "cut");
+            sys.sleepMs(20);
+            try testing.expect(!exists(cut));
+            // A narrowing the helper fails: gvproxy's lifeline is closed.
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+            var waited_us: u64 = 0;
+            var step_us: u64 = 250;
+            while (!exists(cut) and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expect(exists(cut));
+            // A restore of the running computer: stopped, swapped, launched again under the next
+            // generation, its secrets handed over again.
+            f.apply_reply = .ok;
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .label = null, .trigger = .asked } }));
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(5), .label = null, .trigger = .before_restore } }));
+            f.mutex.lock();
+            f.secret_len = 0;
+            f.mutex.unlock();
+            b.computerRow(0).state = .restoring;
+            try b.world.operation(70, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .running, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 2 } });
+            const restore: EffectRow = .{ .id = @fromBackingInt(70), .op = @fromBackingInt(70), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 2 } } };
+            try testing.expectEqual(ok, try b.runRow(&restore));
+            const l = try b.leaseOf(1);
+            try testing.expectEqual(@as(u64, 2), l.generation);
+            try testing.expect(l.run);
+            try testing.expectEqual(@as(u64, 70), l.disk);
+            try testing.expectEqualStrings("ghp_launched", f.secret_value[0..f.secret_len]);
+            try testing.expectEqual(@as(?u32, 2), b.driver.watching(1));
+            // Stopped: the second helper's lifeline closes with it, and nothing of it outlives the test.
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            waited_us = 0;
+            step_us = 250;
+            while (waited_us < 5_000_000) {
+                const marks = try readAll(cut);
+                defer testing.allocator.free(marks);
+                if (std.mem.count(u8, marks, "cut") >= 2) break;
+                waited_us += backoffUs(&step_us, 2_000);
+            }
+            const marks = try readAll(cut);
+            defer testing.allocator.free(marks);
+            try testing.expectEqual(@as(usize, 2), std.mem.count(u8, marks, "cut"));
+        }
 
-    try b.world.computer(4, "offline", .setting_up, .open, 0);
-    try testing.expectEqual(failed, try b.run(.{ .setup_computer = .{ .computer = cid(4), .name = try api.ComputerName.init("offline"), .network_mode = .open } }));
-    try testing.expect(!exists(base_disk));
+        // pause, resume, a checkpoint by the running helper, a stop, a checkpoint of the stopped disk, a restore, a fork and a drop
+        fn case02() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .pause_computer = .{ .computer = cid(1) } }));
+            try testing.expectEqual(ok, try b.run(.{ .resume_computer = .{ .computer = cid(1) } }));
+            try testing.expectEqual(@as(usize, 1), f.asked(.pause));
+            try testing.expectEqual(@as(usize, 1), f.asked(.@"resume"));
+            // Running: the helper takes the checkpoint.
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(3), .label = null, .trigger = .asked } }));
+            try testing.expectEqual(@as(u64, 3), f.checkpointed);
+            f.checkpoint_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .label = null, .trigger = .asked } }));
+            // Stopped: its lock is free, and its lease lets no helper run.
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            try testing.expect(!f.isUp());
+            try testing.expect(!(try b.leaseOf(1)).run);
+            try testing.expect(b.driver.watching(1) == null);
+            // A paused computer's helper that is gone cannot be resumed.
+            try testing.expectEqual(failed, try b.run(.{ .resume_computer = .{ .computer = cid(1) } }));
+            // A stopped computer's checkpoint is taken of its disk here, once.
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
+            var buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&buf, b.tmp.path(), 1);
+            var idx_buf: sys.PathBuf = undefined;
+            try testing.expect(exists(try sys.pathZ(&idx_buf, "{s}/ckpt-000000000007.idx", .{dir})));
+            // The save a restore takes first, then the restore: the swap is marked by its effect.
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .label = null, .trigger = .before_restore } }));
+            try b.world.operation(50, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .before = .stopped, .save = .{ .checkpoint = @fromBackingInt(8), .taken = true }, .helper_gen = 2 } });
+            const restore: EffectRow = .{ .id = @fromBackingInt(50), .op = @fromBackingInt(50), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .save = @fromBackingInt(8), .helper_gen = 2 } } };
+            try testing.expectEqual(ok, try b.runRow(&restore));
+            try testing.expectEqual(@as(u64, 50), (try b.leaseOf(1)).disk);
+            try testing.expect(!(try b.leaseOf(1)).run);
+            var base_buf: sys.PathBuf = undefined;
+            try testing.expect(exists(try sys.pathZ(&base_buf, "{s}/base-000000000008.raw", .{dir})));
+            // Asked again, the swap is not run twice.
+            try testing.expectEqual(ok, try b.runRow(&restore));
+            // A checkpoint it never took is unknown.
+            try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(99), .save = @fromBackingInt(8), .helper_gen = 3 } }));
+            // A fork of the stopped computer from its checkpoint: its own folder, disk and lease.
+            try b.world.computer(2, "fork", .setting_up, .open, 0);
+            try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
+            var fork_buf: sys.PathBuf = undefined;
+            const fork_dir = try computerDir(&fork_buf, b.tmp.path(), 2);
+            var fork_disk: sys.PathBuf = undefined;
+            try testing.expect(exists(try sys.pathZ(&fork_disk, "{s}/disk.raw", .{fork_dir})));
+            try testing.expectEqual(@as(u64, 2), (try b.leaseOf(2)).computer);
+            try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(98), .fork = cid(3), .name = try api.ComputerName.init("other") } }));
+            var ssh_buf: sys.PathBuf = undefined;
+            const ssh_path = try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()});
+            {
+                const text = try readAll(ssh_path);
+                defer testing.allocator.free(text);
+                try testing.expect(holds(text, "\nHost fork\n"));
+            }
+            // Dropped: its folder gone, and its SSH entry.
+            try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(2) } }));
+            try testing.expect(!exists(fork_dir));
+            const text = try readAll(ssh_path);
+            defer testing.allocator.free(text);
+            try testing.expect(!holds(text, "\nHost fork\n"));
+            try testing.expect(holds(text, "\nHost main\n"));
+        }
 
-    var status_buf: sys.PathBuf = undefined;
-    const status_text = try readAll(try sys.pathZ(&status_buf, "{s}/base/status.json", .{base_tmp.path()}));
-    defer testing.allocator.free(status_text);
-    try testing.expect(holds(status_text, "\"state\":\"offline\""));
-    try testing.expect(holds(status_text, "943 MB"));
-}
+        // a widening and a detach asked after it both hold in the lease and the helper, in either order, as in the row
+        fn case03() !void {
+            for ([_]bool{ true, false }) |widening_first| {
+                var b: Bench = undefined;
+                try b.make(.{});
+                defer b.deinit();
+                try b.setUp(1, "main", .limited);
+                try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+                var f: Fake = undefined;
+                try b.fake(&f, 1);
+                defer f.stop();
+                b.computerRow(0).state = .starting;
+                try b.world.attach(9, 1);
+                try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+                try testing.expect((try b.leaseOf(1)).attaches(9));
+                // The read (2) is under way when the detach (3) is asked, which leaves the policy as it is.
+                b.world.state.attachments.len = 0;
+                const read: core.Effect = .{ .read_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } };
+                const detach: core.Effect = .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 3, .narrowing = true } };
+                if (widening_first) {
+                    try testing.expectEqual(ok, try b.run(read));
+                    try testing.expectEqual(ok, try b.run(detach));
+                } else {
+                    try testing.expectEqual(ok, try b.run(detach));
+                    try testing.expectEqual(ok, try b.run(read));
+                }
+                // The core takes the read in: the row reads the host, as the lease and the helper do.
+                const l = try b.leaseOf(1);
+                try testing.expect(!l.attaches(9));
+                try testing.expectEqual(@as(u64, 2), l.policy.epoch);
+                try testing.expect(l.policy.read_hosts.contains("pypi.org"));
+                try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
+                try testing.expect(f.policy.?.read_hosts.contains("pypi.org"));
+                try testing.expectEqual(@as(u64, 9), f.detached.?.id);
+            }
+        }
 
-test "an answer no helper is there to take is given up, never failed: its line stays answered and is sent again" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(1, "one", .open);
-    const answer: core.Effect = .{ .answer_ask = .{ .computer = cid(1), .fingerprint = @splat(1), .line = 1, .action = .deny, .version = 1 } };
-    // No helper listens: whether an earlier one wrote the answer is not known.
-    try testing.expectEqual(Outcome.gave_up, try b.run(answer));
-    var f1: Fake = undefined;
-    try b.fake(&f1, 1);
-    defer f1.stop();
-    try testing.expectEqual(ok, try b.run(answer));
-}
+        // a widening and a narrowing asked after it end without the widening in the lease and the helper, in either order
+        fn case04() !void {
+            for ([_]bool{ true, false }) |widening_first| {
+                var b: Bench = undefined;
+                try b.make(.{});
+                defer b.deinit();
+                try b.setUp(1, "main", .limited);
+                var f: Fake = undefined;
+                try b.fake(&f, 1);
+                defer f.stop();
+                b.computerRow(0).state = .starting;
+                try b.computerRow(0).hosts.append(try api.Host.init("crates.io"));
+                try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+                // The read (2) is under way when the revoke (3) is asked: the revoke's policy is built
+                // from the hosts the computer has, without the host being read.
+                const read: core.Effect = .{ .read_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } };
+                const revoke: core.Effect = .{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("crates.io") }, .epoch = 3, .narrowing = true } };
+                b.computerRow(0).hosts.len = 0;
+                if (widening_first) {
+                    try testing.expectEqual(ok, try b.run(read));
+                    try testing.expectEqual(ok, try b.run(revoke));
+                } else {
+                    try testing.expectEqual(ok, try b.run(revoke));
+                    try testing.expectEqual(failed, try b.run(read));
+                }
+                // The core takes neither in (`ComputerMark.last_narrowing`); the lease and the helper agree.
+                const l = try b.leaseOf(1);
+                try testing.expectEqual(@as(u64, 3), l.policy.epoch);
+                try testing.expect(!l.policy.read_hosts.contains("pypi.org"));
+                try testing.expect(!l.policy.allows("crates.io"));
+                try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
+                try testing.expect(!f.policy.?.read_hosts.contains("pypi.org"));
+            }
+        }
 
-test "a running v4 helper is adopted without markStale, takes compatible updates in v4, refuses v5-only capabilities without dying, and upgrades to v5 on stop and start" {
-    var b: Bench = undefined;
-    try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
-    defer b.deinit();
-    try b.setUp(1, "main", .limited);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        // a setup of a name a ravine laid a claim under gives the computer the claim's disk and token, the base's SSH key and no pinned host key
+        fn case05() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
+            const kept: KeptDisk = .{};
+            try kept.publish(&b);
+            var claim = try kept.claim(&b, "web");
+            defer claim.release(testing.allocator);
 
-    // Write a real v4 lease on disk as an older engine would have left behind for a running helper.
-    var v4: lease_mod.Lease = .{ .computer = 1, .generation = 1, .run = true, .effect = 1 };
-    v4.policy = .{ .epoch = 1, .mode = .limited };
-    try v4.policy.hosts.add("initial.example");
-    try lease_mod.writeForVersion(dir, &v4, 4);
-    try testing.expectEqual(@as(u16, 4), (try b.leaseOf(1)).lease_version);
+            // A computer of another name, set up while the claim waits, is the base's.
+            try b.setUp(6, "main", .limited);
+            var other_buf: sys.PathBuf = undefined;
+            const other = try computerDir(&other_buf, b.tmp.path(), 6);
+            try testing.expect(!claim.placedIn(other));
+            var kh_buf: sys.PathBuf = undefined;
+            try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 6, "known_hosts")));
 
-    var f: Fake = undefined;
-    try b.fake(&f, 1);
-    defer f.stop();
+            try b.setUp(7, "web", .limited);
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+            // The disk is the recipe's, as large as the claim asked, and the token is the claim's own.
+            var disk_buf: sys.PathBuf = undefined;
+            const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+            defer testing.allocator.free(disk);
+            try testing.expectEqual(@as(usize, 1024 * 1024), disk.len);
+            try testing.expectEqualStrings(KeptDisk.text, disk[0..KeptDisk.text.len]);
+            try testing.expect(claim.placedIn(dir));
+            // It signs in with the base's key, which the recipe's disk still lets in, and pins no host
+            // key: it makes its own at its first boot, and the helper pins that one.
+            var id_buf: sys.PathBuf = undefined;
+            const id = try readAll(try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519"));
+            defer testing.allocator.free(id);
+            try testing.expectEqualStrings(test_identity, id);
+            try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+            // Its lease is a setup's, with its mode, and nothing of the claim is left to take.
+            const l = try b.leaseOf(7);
+            try testing.expectEqual(@as(u64, 7), l.computer);
+            try testing.expect(!l.run);
+            var claims_buf: sys.PathBuf = undefined;
+            try testing.expect(!exists(try b.tmp.sub(&claims_buf, "recipes/claims/web")));
+            try testing.expect(!exists(try b.tmp.sub(&claims_buf, "recipes/claims/.taken-0000000000000007")));
 
-    // Engine restarts and adopts the running computer: must NOT markStale or kill the helper.
-    b.computerRow(0).state = .running;
-    b.computerRow(0).helper_gen = 1;
-    try b.computerRow(0).hosts.append(try api.Host.init("initial.example"));
-    b.driver.driver().setView(b.world.view());
+            // The same setup again, after a restart, is the same request: the disk, the token and the
+            // absence of a pinned key stay, whether or not the maker still waits.
+            const again: core.Effect = .{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("web"), .network_mode = .limited } };
+            try testing.expectEqual(ok, try b.run(again));
+            try testing.expect(claim.placedIn(dir));
+            try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+            const same = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+            defer testing.allocator.free(same);
+            try testing.expectEqualSlices(u8, disk, same);
+        }
 
-    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
-    try testing.expect(!b.driver.leaseStale(1));
-    try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(1));
-    try testing.expect(f.isUp());
-    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+        // imports of two computers run side by side: one under way never holds the other's back
+        fn case06() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .workers = 1, .import_workers = 2 });
+            defer b.deinit();
+            try b.setUp(1, "one", .open);
+            try b.setUp(2, "two", .open);
+            b.computerRow(0).state = .running;
+            b.computerRow(1).state = .running;
+            var src_buf: sys.PathBuf = undefined;
+            const src = try importSource(&b, &src_buf);
+            const one = rowOf(try importOn(1, src));
+            const two = rowOf(try importOn(2, src));
+            // An ssh whose sshd answers at once. The stage of computer 2's import, named by its effect
+            // in the command, ends at once and leaves a mark; computer 1's says it started, then waits
+            // for that mark, at most 5 s.
+            var script_buf: sys.PathBuf = undefined;
+            const script = try b.tmp.sub(&script_buf, "paired-ssh");
+            var text_buf: [1024]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf,
+                \\#!/bin/sh
+                \\for last; do :; done
+                \\[ "$last" = "exit 0" ] && exit 0
+                \\case $last in *"'{1x:0>16}'"*) : > {0s}/two-ran; cat >/dev/null; exit 255;; esac
+                \\: > {0s}/one-started
+                \\i=0
+                \\while [ ! -e {0s}/two-ran ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done
+                \\[ -e {0s}/two-ran ] && : > {0s}/one-saw-two
+                \\cat >/dev/null
+                \\exit 255
+                \\
+            , .{ b.tmp.path(), @as(u64, @backingInt(two.id)) });
+            try writeTestFile(b.tmp.path(), "paired-ssh", text, 0o700);
+            var dir_buf: sys.PathBuf = undefined;
+            b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
+            b.driver.config.import_excludes_home = .none;
 
-    // Compatible policy update (allow_host) succeeds and keeps writing v4 leases for the running v4 helper.
-    try testing.expectEqual(ok, try b.run(.{ .allow_host = .{
-        .change = .{ .computer = cid(1), .host = try api.Host.init("added.example") },
-        .epoch = 2,
-        .narrowing = false,
-    } }));
-    try b.computerRow(0).hosts.append(try api.Host.init("added.example"));
-    const updated = try b.leaseOf(1);
-    try testing.expectEqual(@as(u16, 4), updated.lease_version);
-    try testing.expect(updated.policy.allows("initial.example"));
-    try testing.expect(updated.policy.allows("added.example"));
-    try testing.expect(!b.driver.leaseStale(1));
-    try testing.expect(f.isUp());
-    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+            b.driver.driver().issue(&one, b.sink);
+            var mark_buf: sys.PathBuf = undefined;
+            const started = try b.tmp.sub(&mark_buf, "one-started");
+            var waited_us: u64 = 0;
+            var step_us: u64 = 250;
+            while (!exists(started) and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expect(exists(started));
+            // Computer 1's import is under way when computer 2's is issued.
+            b.driver.driver().issue(&two, b.sink);
+            // Both end, and computer 1's saw computer 2's run while it was itself under way.
+            var answered: [2]bool = .{ false, false };
+            waited_us = 0;
+            step_us = 250;
+            while (!(answered[0] and answered[1]) and waited_us < 20_000_000) {
+                while (b.sink.take()) |p| switch (p) {
+                    .driver => |d| {
+                        if (d.effect == one.id) answered[0] = true;
+                        if (d.effect == two.id) answered[1] = true;
+                    },
+                    .observation => {},
+                };
+                waited_us += backoffUs(&step_us, 2_000);
+            }
+            try testing.expect(answered[0] and answered[1]);
+            var saw_buf: sys.PathBuf = undefined;
+            try testing.expect(exists(try b.tmp.sub(&saw_buf, "one-saw-two")));
+        }
 
-    // Unsupported v5 capability (grant_service) is refused cleanly without markStale, lifeline cut, or stopping the helper.
-    try testing.expectEqual(failed, try b.run(.{ .grant_service = .{
-        .change = .{ .computer = cid(1), .port = 11434, .name = try api.ServiceName.init("ollama") },
-        .epoch = 3,
-        .narrowing = false,
-    } }));
-    try testing.expect(!b.driver.leaseStale(1));
-    try testing.expect(f.isUp());
-    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-    try testing.expectEqual(@as(u16, 4), (try b.leaseOf(1)).lease_version);
+        // on a Mac: a restore of a paused computer whose new helper does not pause stops it, and reports its exit before the result
+        fn case07() !void {
+            if (!spawns_helpers) return;
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            var script_buf: sys.PathBuf = undefined;
+            const script = try b.tmp.sub(&script_buf, "ravine-helper");
+            var text_buf: [512]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()});
+            try writeTestFile(b.tmp.path(), "ravine-helper", text, 0o700);
+            b.driver.config.helper_bin = script;
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .starting;
+            b.sink.setLive(&.{cid(1)});
+            var args_buf: sys.PathBuf = undefined;
+            const args_path = try b.tmp.sub(&args_buf, "args");
+            var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = args_path, .needs_generation = true };
+            try f.loop();
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .label = null, .trigger = .asked } }));
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(5), .label = null, .trigger = .before_restore } }));
+            // The computer was paused; its next helper refuses to pause.
+            f.pause_reply = .{ .err = .{ .code = .failed } };
+            b.computerRow(0).state = .restoring;
+            try b.world.operation(90, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .paused, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 2 } });
+            const restore: EffectRow = .{ .id = @fromBackingInt(90), .op = @fromBackingInt(90), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 2 } } };
+            b.seen = .{};
+            try testing.expectEqual(ok, try b.runRow(&restore));
+            // The exit of the helper the swap launched came first: the core lands the computer stopped,
+            // never paused with a helper that runs.
+            try testing.expectEqual(@as(?u32, 2), b.seen.exitOf(1));
+            try testing.expectEqual(@as(usize, 1), f.asked(.pause));
+            try testing.expect(!f.isUp());
+            const l = try b.leaseOf(1);
+            try testing.expect(!l.run);
+            try testing.expectEqual(@as(u64, 90), l.disk);
+            try testing.expect(b.driver.watching(1) == null);
+        }
 
-    // Unsupported v5 port forward / preview on the v4 helper is refused cleanly without killing the computer.
-    try testing.expectEqual(failed, try b.run(.{ .open_port = .{
-        .port = @fromBackingInt(10),
-        .computer = cid(1),
-        .kind = .forward,
-        .guest_port = 8080,
-        .host_port = 8080,
-        .helper_gen = 1,
-    } }));
-    try testing.expect(!b.driver.leaseStale(1));
-    try testing.expect(f.isUp());
+        // a narrowing whose lease is not written is applied by the running helper all the same, and asked again until its lease is
+        fn case08() !void {
+            if (!spawns_helpers) return;
+            var b: Bench = undefined;
+            var f: Fake = undefined;
+            try launchdStarted(&b, &f);
+            defer b.deinit();
+            defer f.stop();
+            try lockFolder(&b, 1, true);
+            const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
+            try testing.expectEqual(failed, try b.run(unread));
+            // The helper applies the narrowing, so a gvproxy it starts again takes it, not the lease's.
+            try testing.expectEqual(@as(usize, 1), f.asked(.apply_policy));
+            try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
+            try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
+            // Nothing runs wider than asked: the helper and its gvproxy run on.
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 60));
+            try testing.expect(f.isUp());
+            try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+            try testing.expect(!b.driver.leaseStale(1));
+            // Asked again once the folder takes writes: the lease holds it.
+            try lockFolder(&b, 1, false);
+            try testing.expectEqual(ok, try b.run(unread));
+            try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+        }
 
-    // A .bad_command reply from the adopted v4 helper on a widening policy update is also refused cleanly without cutting its lifeline or marking stale.
-    f.apply_reply = .{ .err = .{ .code = .bad_command } };
-    try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
-        .change = .{ .computer = cid(1), .host = try api.Host.init("wider.example") },
-        .epoch = 4,
-        .narrowing = false,
-    } }));
-    try testing.expect(!b.driver.leaseStale(1));
-    try testing.expect(f.isUp());
-    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+        // an import waits for sshd only up to its bound: past it the import goes on, ends failed, and the teardown ends the wait at once
+        fn case09() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .workers = 1 });
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .running;
+            var src_buf: sys.PathBuf = undefined;
+            const src = try importSource(&b, &src_buf);
+            var script_buf: sys.PathBuf = undefined;
+            const script = try refusedSsh(&b, &script_buf);
+            var dir_buf: sys.PathBuf = undefined;
+            b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
+            b.driver.config.import_excludes_home = .none;
 
-    // Once stopped and started again, the computer upgrades to the current v5 lease format.
-    f.apply_reply = .ok;
-    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
-    try testing.expectEqual(lease_mod.version, (try b.leaseOf(1)).lease_version);
-    try testing.expectEqual(lease_mod.version, b.driver.watchedLeaseVersion(1));
-}
+            // sshd never answers: the wait tries again on `import_ssh_retry_ms`, then ends by itself at its bound.
+            const bound_ms: u32 = 1_000;
+            b.driver.config.import_ssh_retry_ms = 50;
+            b.driver.config.import_ssh_wait_ms = bound_ms;
+            const row = rowOf(try importOf(src));
+            const started = try sys.tryAwakeNs();
+            b.driver.driver().issue(&row, b.sink);
+            const result = try resultOf(b.sink, &row);
+            const took_ms = (try sys.tryAwakeNs() - started) / std.time.ns_per_ms;
+            try testing.expectEqual(Outcome{ .failed = .failed }, result.outcome);
+            // It waited the bound out, and not much longer.
+            try testing.expect(took_ms >= bound_ms);
+            try testing.expect(took_ms < bound_ms + 5_000);
+            // The wait made several tries, and the import's own session met the same refusal after them.
+            try testing.expect(try countTries(&b) >= 3);
 
-test "a newer unknown lease version (v99) on disk is never silently corrupted or overwritten" {
-    var b: Bench = undefined;
-    try b.make(.{});
-    defer b.deinit();
-    try b.setUp(2, "future", .limited);
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+            // With a bound that would not end the test, letting the driver go ends the wait between two
+            // tries: no result is answered, and the engine issues the import again when it starts.
+            b.driver.config.import_ssh_wait_ms = 600_000;
+            const again = rowOf(try importOf(src));
+            b.driver.driver().issue(&again, b.sink);
+            const seen = try countTries(&b);
+            var waited_us: u64 = 0;
+            var step_us: u64 = 250;
+            while (try countTries(&b) <= seen and waited_us < 10_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expect(try countTries(&b) > seen);
+            const before = try sys.tryAwakeNs();
+            b.driver.driver().attach(null);
+            const after = try sys.tryAwakeNs();
+            try testing.expect(after - before < 5 * std.time.ns_per_s);
+            try testing.expect(b.sink.take() == null);
+            b.driver.driver().attach(b.sink);
+        }
 
-    // Craft a valid-CRC v99 lease file on disk.
-    var raw_lease: lease_mod.Lease = .{ .computer = 2, .generation = 1, .run = true, .effect = 1 };
-    raw_lease.policy = .{ .epoch = 1, .mode = .limited };
-    var enc: [lease_mod.encoded_max]u8 = undefined;
-    const raw = enc[0..lease_mod.encode(&raw_lease, &enc).len];
-    std.mem.writeInt(u16, raw[8..10], 99, .little);
-    std.mem.writeInt(u32, raw[raw.len - 4 ..][0..4], std.hash.Crc32.hash(raw[0 .. raw.len - 4]), .little);
-    try sys.writeFileAtomic(dir, lease_mod.file_name, raw);
+        // on a Mac: a launchd helper's job is written and bootstrapped through launchctl, and booted out once stopped
+        fn case10() !void {
+            if (!sys.is_darwin) return;
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = .launchd });
+            defer b.deinit();
+            // launchctl: it records each call.
+            var script_buf: sys.PathBuf = undefined;
+            const script = try b.tmp.sub(&script_buf, "launchctl");
+            var text_buf: [512]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" >> {s}/launchctl.log\nexit 0\n", .{b.tmp.path()});
+            try writeTestFile(b.tmp.path(), "launchctl", text, 0o700);
+            b.driver.config.launchctl_path = script;
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .starting;
+            var log_buf: sys.PathBuf = undefined;
+            const log_path = try b.tmp.sub(&log_buf, "launchctl.log");
+            var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = log_path };
+            try f.loop();
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            var buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&buf, b.tmp.path(), 1);
+            var plist_buf: sys.PathBuf = undefined;
+            const plist = try readAll(try sys.pathZ(&plist_buf, "{s}/helper.plist", .{dir}));
+            defer testing.allocator.free(plist);
+            try testing.expect(holds(plist, "<string>com.amontlabs.ravine.helper.0000000000000001</string>"));
+            try testing.expect(!holds(plist, "--lifeline"));
+            const log = try readAll(log_path);
+            defer testing.allocator.free(log);
+            try testing.expect(holds(log, "bootstrap gui/"));
+            // The start took the helper's lifeline before it was done.
+            try testing.expectEqual(@as(usize, 1), f.asked(.lifeline));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            // A narrowing the helper fails: the engine closes the lifeline, so gvproxy's guard sees its
+            // end (GvKill), and the helper is neither killed nor stopped.
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+            try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
+            try testing.expect(f.isUp());
+            try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+            {
+                const calls = try readAll(log_path);
+                defer testing.allocator.free(calls);
+                try testing.expect(!holds(calls, "kill"));
+            }
+            f.apply_reply = .ok;
+            // Stopped: the job is unloaded once the lock is free.
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            const after = try readAll(log_path);
+            defer testing.allocator.free(after);
+            try testing.expect(std.mem.count(u8, after, "bootout gui/") >= 2);
+        }
 
-    // Adoption does not mark stale or overwrite it.
-    b.computerRow(0).state = .running;
-    b.computerRow(0).helper_gen = 1;
-    b.driver.driver().setView(b.world.view());
-    try testing.expect(!b.driver.leaseStale(2));
+        // a helper in a scope that outlived the engine is adopted by its lock and socket, and hands the monitor its lifeline
+        fn case11() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = .systemd_scope, .lifeline_retry_ms = 10, .runtime_dir = "/run/user/4242" });
+            defer b.deinit();
+            var run_buf: sys.PathBuf = undefined;
+            var ctl_buf: sys.PathBuf = undefined;
+            try fakeSystemd(&b, &run_buf, &ctl_buf);
+            var f: Fake = undefined;
+            // The engine starts again: it holds the computer as running, and no process or lifeline of
+            // its helper.
+            try adoptLaunchd(&b, &f);
+            defer f.stop();
+            try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+            try testing.expectEqual(@as(?u32, 1), b.driver.watching(1));
+            // The start asked again finds the helper booted: nothing is launched, and its scope is
+            // left alone.
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            var log_buf: sys.PathBuf = undefined;
+            try testing.expect(!exists(try b.tmp.sub(&log_buf, "run.log")));
+            try testing.expect(!exists(try b.tmp.sub(&log_buf, "ctl.log")));
+            try testing.expect(f.isUp());
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            // A narrowing that fails ends gvproxy through the lifeline taken at adoption, as for a
+            // helper this engine started.
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+            try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_000));
+            try testing.expect(f.isUp());
+            // Stopped by the engine that adopted it: its scope is stopped by its unit.
+            f.apply_reply = .ok;
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            const calls = try readAll(try b.tmp.sub(&log_buf, "ctl.log"));
+            defer testing.allocator.free(calls);
+            try testing.expectEqualStrings("/run/user/4242 --user stop ravine-helper-0000000000000001.scope\n", calls);
+        }
 
-    // Policy updates and start fail cleanly without touching the v99 lease bytes.
-    try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
-        .change = .{ .computer = cid(2), .host = try api.Host.init("a.example") },
-        .epoch = 2,
-        .narrowing = false,
-    } }));
-    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{
-        .computer = cid(2),
-        .helper_gen = 2,
-        .policy_epoch = 2,
-    } }));
+        // a fork gets its source's SSH key and no pinned host key: it makes its own at its first boot
+        fn case12() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
+            try b.setUp(1, "main", .open);
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            try b.world.computer(2, "fork", .setting_up, .open, 0);
+            try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+            var ssh_buf: sys.PathBuf = undefined;
+            try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}))).mode & 0o777);
+            var id_buf: sys.PathBuf = undefined;
+            const id_path = try sshFile(&id_buf, b.tmp.path(), 2, "id_ed25519");
+            const id = try readAll(id_path);
+            defer testing.allocator.free(id);
+            try testing.expectEqualStrings(test_identity, id);
+            try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
+            var kh_buf: sys.PathBuf = undefined;
+            try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 2, "known_hosts")));
+        }
 
-    var path_buf: sys.PathBuf = undefined;
-    const after = try readAll(try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, lease_mod.file_name }));
-    defer testing.allocator.free(after);
-    try testing.expectEqualSlices(u8, raw, after);
-    try testing.expectError(error.VersionNewer, lease_mod.decode(after));
-}
+        // on a Mac: a launchd helper that gives no lifeline is not started: the engine could not end its gvproxy
+        fn case13() !void {
+            if (!sys.is_darwin) return;
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = .launchd });
+            defer b.deinit();
+            var script_buf: sys.PathBuf = undefined;
+            const script = try b.tmp.sub(&script_buf, "launchctl");
+            var text_buf: [512]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" >> {s}/launchctl.log\nexit 0\n", .{b.tmp.path()});
+            try writeTestFile(b.tmp.path(), "launchctl", text, 0o700);
+            b.driver.config.launchctl_path = script;
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .starting;
+            var log_buf: sys.PathBuf = undefined;
+            const log_path = try b.tmp.sub(&log_buf, "launchctl.log");
+            var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = log_path, .gives_lifeline = false };
+            try f.loop();
+            defer f.stop();
+            try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            try testing.expect(f.asked(.lifeline) >= 1);
+            try testing.expect(!f.isUp());
+            const l = try b.leaseOf(1);
+            try testing.expect(!l.run);
+            try testing.expect(l.fence_effect != 0);
+            try testing.expect(b.driver.watching(1) == null);
+        }
 
-test "adopted v4 helper refuses widening v5-only calls without markStale, and fails closed with markStale without lease rollback on narrowing" {
-    // (a) Widening v5-only calls (!narrowing) are refused cleanly without markStale, and (b1) a
-    // narrowing .bad_command reply marks stale fail-closed WITHOUT rolling back the lease to prev.
-    {
-        var b: Bench = undefined;
-        try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
-        defer b.deinit();
-        try b.setUp(1, "main", .limited);
-        var dir_buf: sys.PathBuf = undefined;
-        const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+        // a secret is attached, detached and deleted on every holder, and a holder that fails the wipe fails the delete
+        fn case14() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "one", .open);
+            try b.setUp(2, "two", .open);
+            try b.setUp(3, "three", .open);
+            try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+            var f1: Fake = undefined;
+            try b.fake(&f1, 1);
+            defer f1.stop();
+            var f2: Fake = undefined;
+            try b.fake(&f2, 2);
+            defer f2.stop();
+            // Attached to a running computer: leased and handed over at once.
+            try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+            try testing.expectEqualStrings("sk-ant-secret", f1.secret_value[0..f1.secret_len]);
+            try testing.expectEqual(@as(u64, 2), f1.secret_epoch);
+            try testing.expect((try b.leaseOf(1)).attaches(9));
+            // Attached to a stopped one: leased, for its start.
+            try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(3), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+            try testing.expect((try b.leaseOf(3)).attaches(9));
+            try testing.expectEqual(@as(usize, 0), f2.asked(.attach_secret));
+            // A secret whose value the engine does not hold is never attached.
+            try b.world.state.secrets.append(.{ .id = @fromBackingInt(10), .name = try api.SecretName.init("gone"), .hosts = .{} });
+            try testing.expectEqual(failed, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(10), .computer = cid(1), .env_var = try api.EnvVar.init("GONE") }, .epoch = 3 } }));
+            try testing.expect(!(try b.leaseOf(1)).attaches(10));
+            // Detached: out of the lease, and the helper told with its epoch.
+            try testing.expectEqual(ok, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 4 } }));
+            try testing.expect(!(try b.leaseOf(1)).attaches(9));
+            try testing.expectEqual(@as(u64, 4), f1.detached.?.epoch);
+            // Deleted from every holder: the running ones wipe it, the stopped one's lease drops it.
+            var holders: api.List(core.ids.ComputerId, core.limits.computers) = .{};
+            for ([_]u64{ 1, 2, 3 }) |h| try holders.append(cid(h));
+            try testing.expectEqual(ok, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } }));
+            try testing.expectEqual(@as(u64, 9), f1.wiped);
+            try testing.expectEqual(@as(u64, 9), f2.wiped);
+            try testing.expect(!(try b.leaseOf(3)).attaches(9));
+            // A running holder that fails the wipe has not confirmed it.
+            f2.wipe_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } }));
+        }
 
-        var v4: lease_mod.Lease = .{ .computer = 1, .generation = 1, .run = true, .effect = 1 };
-        v4.policy = .{ .epoch = 1, .mode = .limited };
-        try v4.policy.hosts.add("initial.example");
-        try v4.policy.hosts.add("revoke-me.example");
-        try lease_mod.writeForVersion(dir, &v4, 4);
+        // an import has a thread of its own: a hung one holds no worker, is the same request when issued again, and letting the driver go kills its ssh and answers nothing
+        fn case15() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .workers = 1 });
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .running;
+            var src_buf: sys.PathBuf = undefined;
+            const src = try importSource(&b, &src_buf);
+            // An ssh that never connects: it says its process and waits.
+            var script_buf: sys.PathBuf = undefined;
+            const script = try b.tmp.sub(&script_buf, "hung-ssh");
+            var text_buf: [512]u8 = undefined;
+            const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho $$ > {s}/ssh.pid\nexec /bin/sleep 30\n", .{b.tmp.path()});
+            try writeTestFile(b.tmp.path(), "hung-ssh", text, 0o700);
+            var dir_buf: sys.PathBuf = undefined;
+            b.driver.config.import_guest = .{ .ssh = .{ .ssh_path = script, .ravine = "/usr/local/bin/ravine", .dir = try computerDir(&dir_buf, b.tmp.path(), 1), .computer = 1, .user = "ravine" } };
+            b.driver.config.import_excludes_home = .none;
 
-        var f: Fake = undefined;
-        try b.fake(&f, 1);
-        defer f.stop();
+            const row = rowOf(try importOf(src));
+            b.driver.driver().issue(&row, b.sink);
+            // The same effect issued again while it runs is the same request.
+            b.driver.driver().issue(&row, b.sink);
+            var pid_buf: sys.PathBuf = undefined;
+            const pid_path = try b.tmp.sub(&pid_buf, "ssh.pid");
+            var waited_us: u64 = 0;
+            var step_us: u64 = 250;
+            var pid: c.pid_t = 0;
+            while (waited_us < 10_000_000) {
+                if (readAll(pid_path)) |pid_text| {
+                    defer testing.allocator.free(pid_text);
+                    const trimmed = std.mem.trim(u8, pid_text, " \t\r\n");
+                    if (trimmed.len > 0) {
+                        if (std.fmt.parseInt(c.pid_t, trimmed, 10)) |parsed| {
+                            pid = parsed;
+                            break;
+                        } else |_| {}
+                    }
+                } else |_| {}
+                waited_us += backoffUs(&step_us, 2_000);
+            }
+            try testing.expect(pid > 0);
+            // The only worker answers another effect meanwhile.
+            try testing.expectEqual(ok, try b.run(.{ .open_link = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init("https://example.com/login") } }));
 
-        b.computerRow(0).state = .running;
-        b.computerRow(0).helper_gen = 1;
-        try b.computerRow(0).hosts.append(try api.Host.init("initial.example"));
-        try b.computerRow(0).hosts.append(try api.Host.init("revoke-me.example"));
-        b.driver.driver().setView(b.world.view());
+            const before = try sys.tryAwakeNs();
+            b.driver.driver().attach(null);
+            const after = try sys.tryAwakeNs();
+            try testing.expect(after - before < 5 * std.time.ns_per_s);
+            // Nothing was answered, and the ssh is gone: the engine issues the import again.
+            try testing.expect(b.sink.take() == null);
+            // Signal 0 asks only whether the process is there.
+            try testing.expect(std.c.kill(pid, @fromBackingInt(@intCast(0))) != 0);
+            b.driver.driver().attach(b.sink);
+        }
 
-        try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
-        try testing.expect(!b.driver.leaseStale(1));
-        try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(1));
+        // adopted v4 helper refuses widening v5-only calls without markStale, and fails closed with markStale without lease rollback on narrowing
+        fn case16() !void {
+            // (a) Widening v5-only calls (!narrowing) are refused cleanly without markStale, and (b1) a
+            // narrowing .bad_command reply marks stale fail-closed WITHOUT rolling back the lease to prev.
+            {
+                var b: Bench = undefined;
+                try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+                defer b.deinit();
+                try b.setUp(1, "main", .limited);
+                var dir_buf: sys.PathBuf = undefined;
+                const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
 
-        // (a1) Widening v5-only capability (!supportsPolicyVersion) refused cleanly without markStale.
-        try testing.expectEqual(failed, try b.run(.{ .grant_service = .{
-            .change = .{ .computer = cid(1), .port = 11434, .name = try api.ServiceName.init("ollama") },
-            .epoch = 2,
-            .narrowing = false,
-        } }));
-        try testing.expect(!b.driver.leaseStale(1));
-        try testing.expect(f.isUp());
-        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-        try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+                var v4: lease_mod.Lease = .{ .computer = 1, .generation = 1, .run = true, .effect = 1 };
+                v4.policy = .{ .epoch = 1, .mode = .limited };
+                try v4.policy.hosts.add("initial.example");
+                try v4.policy.hosts.add("revoke-me.example");
+                try lease_mod.writeForVersion(dir, &v4, 4);
 
-        // (a2) Widening .bad_command reply on adopted v4 helper is refused cleanly without markStale.
-        f.apply_reply = .{ .err = .{ .code = .bad_command } };
-        try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
-            .change = .{ .computer = cid(1), .host = try api.Host.init("wider.example") },
-            .epoch = 3,
-            .narrowing = false,
-        } }));
-        try testing.expect(!b.driver.leaseStale(1));
-        try testing.expect(f.isUp());
-        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
-        try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-        try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
+                var f: Fake = undefined;
+                try b.fake(&f, 1);
+                defer f.stop();
 
-        // (b1) Narrowing .bad_command reply MUST markStale (cutting lifeline & stopping v4 helper)
-        // and MUST NOT roll back the narrowed lease to prev!
-        try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{
-            .change = .{ .computer = cid(1), .host = try api.Host.init("revoke-me.example") },
-            .epoch = 4,
-            .narrowing = true,
-        } }));
-        try testing.expect(b.driver.leaseStale(1));
-        try testing.expect(f.linesEnded(1, 1000) >= 1);
-        try testing.expect(stoppedWithin(&f, 3000));
-        const after_lease = try b.leaseOf(1);
-        try testing.expectEqual(@as(u64, 4), after_lease.policy.epoch);
-        try testing.expect(!after_lease.policy.allows("revoke-me.example"));
+                b.computerRow(0).state = .running;
+                b.computerRow(0).helper_gen = 1;
+                try b.computerRow(0).hosts.append(try api.Host.init("initial.example"));
+                try b.computerRow(0).hosts.append(try api.Host.init("revoke-me.example"));
+                b.driver.driver().setView(b.world.view());
+
+                try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+                try testing.expect(!b.driver.leaseStale(1));
+                try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(1));
+
+                // (a1) Widening v5-only capability (!supportsPolicyVersion) refused cleanly without markStale.
+                try testing.expectEqual(failed, try b.run(.{ .grant_service = .{
+                    .change = .{ .computer = cid(1), .port = 11434, .name = try api.ServiceName.init("ollama") },
+                    .epoch = 2,
+                    .narrowing = false,
+                } }));
+                try testing.expect(!b.driver.leaseStale(1));
+                try testing.expect(f.isUp());
+                try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+                try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+
+                // (a2) Widening .bad_command reply on adopted v4 helper is refused cleanly without markStale.
+                f.apply_reply = .{ .err = .{ .code = .bad_command } };
+                try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
+                    .change = .{ .computer = cid(1), .host = try api.Host.init("wider.example") },
+                    .epoch = 3,
+                    .narrowing = false,
+                } }));
+                try testing.expect(!b.driver.leaseStale(1));
+                try testing.expect(f.isUp());
+                try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+                try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+                try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
+
+                // (b1) Narrowing .bad_command reply MUST markStale (cutting lifeline & stopping v4 helper)
+                // and MUST NOT roll back the narrowed lease to prev!
+                try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{
+                    .change = .{ .computer = cid(1), .host = try api.Host.init("revoke-me.example") },
+                    .epoch = 4,
+                    .narrowing = true,
+                } }));
+                try testing.expect(b.driver.leaseStale(1));
+                try testing.expect(f.linesEnded(1, 1000) >= 1);
+                try testing.expect(stoppedWithin(&f, 3000));
+                const after_lease = try b.leaseOf(1);
+                try testing.expectEqual(@as(u64, 4), after_lease.policy.epoch);
+                try testing.expect(!after_lease.policy.allows("revoke-me.example"));
+            }
+
+            // (b2) Narrowing v5-only rule (!supportsPolicyVersion) on adopted v4 helper triggers markStale
+            // fail-closed so the v4 helper is cut and stopped.
+            {
+                var b: Bench = undefined;
+                try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+                defer b.deinit();
+                try b.setUp(2, "rules-v4", .limited);
+                var dir_buf: sys.PathBuf = undefined;
+                const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+
+                var v4: lease_mod.Lease = .{ .computer = 2, .generation = 1, .run = true, .effect = 1 };
+                v4.policy = .{ .epoch = 1, .mode = .limited };
+                try lease_mod.writeForVersion(dir, &v4, 4);
+
+                var f: Fake = undefined;
+                try b.fake(&f, 2);
+                defer f.stop();
+
+                b.computerRow(0).state = .running;
+                b.computerRow(0).helper_gen = 1;
+                b.driver.driver().setView(b.world.view());
+
+                try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+                try testing.expect(!b.driver.leaseStale(2));
+                try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(2));
+
+                const v5_deny: api.Rule = .{
+                    .id = try api.RuleId.init("deny-svc"),
+                    .action = .deny,
+                    .host = .{},
+                    .method = .{},
+                    .path = .{},
+                    .reason = .{},
+                    .service = 11434,
+                };
+                try testing.expectEqual(failed, try b.run(.{ .change_rules = .{
+                    .change = .{ .computer = cid(2), .edit = .{ .add = v5_deny } },
+                    .epoch = 2,
+                    .narrowing = true,
+                } }));
+                try testing.expect(b.driver.leaseStale(2));
+                try testing.expect(f.linesEnded(1, 1000) >= 1);
+                try testing.expect(stoppedWithin(&f, 3000));
+            }
+        }
+
+        // a helper adopted after a restart whose lease is behind a narrowing, or holds a secret detached, is stopped; one whose lease holds the row runs on
+        fn case17() !void {
+            const Case = enum { holds_the_row, behind_a_narrowing, holds_a_secret_detached };
+            for ([_]Case{ .holds_the_row, .behind_a_narrowing, .holds_a_secret_detached }) |case| {
+                var b: Bench = undefined;
+                try b.make(.{});
+                defer b.deinit();
+                try b.setUp(1, "main", .limited);
+                try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+                var f: Fake = undefined;
+                try b.fake(&f, 1);
+                defer f.stop();
+                try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+                switch (case) {
+                    .holds_the_row => {},
+                    .behind_a_narrowing => b.world.state.computer_marks.items[0].last_narrowing = (try b.leaseOf(1)).policy.epoch + 1,
+                    .holds_a_secret_detached => {
+                        try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+                        try testing.expect((try b.leaseOf(1)).attaches(9));
+                    },
+                }
+                // The engine starts again, holding the computer as running.
+                b.driver.driver().setView(null);
+                b.computerRow(0).state = .running;
+                b.computerRow(0).helper_gen = 1;
+                b.driver.driver().setView(b.world.view());
+                switch (case) {
+                    .holds_the_row => {
+                        sys.sleepMs(40);
+                        try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+                        try testing.expect(f.isUp());
+                    },
+                    .behind_a_narrowing, .holds_a_secret_detached => try testing.expect(stoppedWithin(&f, 3000)),
+                }
+            }
+        }
+
+        // a secret attached again lifts its detach from the computer's mark, by attach and by start alike
+        fn case18() !void {
+            const Way = enum { attach, start };
+            for ([_]Way{ .attach, .start }) |way| {
+                var b: Bench = undefined;
+                try b.make(.{ .start_timeout_ms = if (way == .start) @as(u32, 20) else @as(u32, 3_000) });
+                defer b.deinit();
+                try b.setUp(1, "main", .limited);
+                try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+                try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+                // A detach that cannot be handed over, the driver let go, marks the lease.
+                b.driver.driver().attach(null);
+                try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 3, .narrowing = true } }));
+                b.driver.driver().attach(b.sink);
+                try testing.expect(b.driver.leaseStale(1));
+                // The engine attaches the secret again: a lease that holds it is what is asked, so the
+                // lease written for it lifts the mark rather than keep the computer stale for ever.
+                try b.world.attach(9, 1);
+                switch (way) {
+                    .attach => try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 4 } })),
+                    // A start writes the lease with every secret attached, before it launches anything:
+                    // whether the launch works does not matter here.
+                    .start => _ = try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }),
+                }
+                try testing.expect((try b.leaseOf(1)).attaches(9));
+                try testing.expect(!b.driver.leaseStale(1));
+            }
+        }
+
+        // a claim whose maker is gone gives a setup nothing: the computer of that name is the base's
+        fn case19() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
+            const kept: KeptDisk = .{};
+            try kept.publish(&b);
+            var claim = try kept.claim(&b, "web");
+            // The maker ends as a process does: its locks are let go, and what it laid stays.
+            claim.s.close(claim.held);
+            claim.turn.release();
+
+            try b.setUp(7, "web", .limited);
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+            var disk_buf: sys.PathBuf = undefined;
+            const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+            defer testing.allocator.free(disk);
+            var base_buf: sys.PathBuf = undefined;
+            const base = try readAll(try b.tmp.sub(&base_buf, "base.raw"));
+            defer testing.allocator.free(base);
+            try testing.expectEqualSlices(u8, base, disk);
+            var token_buf: sys.PathBuf = undefined;
+            try testing.expect(!exists(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir})));
+            var kh_buf: sys.PathBuf = undefined;
+            try testing.expect(exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+            // The dead stamp is where it was, for the next maker to remove.
+            var claims_buf: sys.PathBuf = undefined;
+            try testing.expect(exists(try b.tmp.sub(&claims_buf, "recipes/claims/web/disk.raw")));
+        }
+
+        // a running v4 helper is adopted without markStale, takes compatible updates in v4, refuses v5-only capabilities without dying, and upgrades to v5 on stop and start
+        fn case20() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+            defer b.deinit();
+            try b.setUp(1, "main", .limited);
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+
+            // Write a real v4 lease on disk as an older engine would have left behind for a running helper.
+            var v4: lease_mod.Lease = .{ .computer = 1, .generation = 1, .run = true, .effect = 1 };
+            v4.policy = .{ .epoch = 1, .mode = .limited };
+            try v4.policy.hosts.add("initial.example");
+            try lease_mod.writeForVersion(dir, &v4, 4);
+            try testing.expectEqual(@as(u16, 4), (try b.leaseOf(1)).lease_version);
+
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+
+            // Engine restarts and adopts the running computer: must NOT markStale or kill the helper.
+            b.computerRow(0).state = .running;
+            b.computerRow(0).helper_gen = 1;
+            try b.computerRow(0).hosts.append(try api.Host.init("initial.example"));
+            b.driver.driver().setView(b.world.view());
+
+            try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+            try testing.expect(!b.driver.leaseStale(1));
+            try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(1));
+            try testing.expect(f.isUp());
+            try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+
+            // Compatible policy update (allow_host) succeeds and keeps writing v4 leases for the running v4 helper.
+            try testing.expectEqual(ok, try b.run(.{ .allow_host = .{
+                .change = .{ .computer = cid(1), .host = try api.Host.init("added.example") },
+                .epoch = 2,
+                .narrowing = false,
+            } }));
+            try b.computerRow(0).hosts.append(try api.Host.init("added.example"));
+            const updated = try b.leaseOf(1);
+            try testing.expectEqual(@as(u16, 4), updated.lease_version);
+            try testing.expect(updated.policy.allows("initial.example"));
+            try testing.expect(updated.policy.allows("added.example"));
+            try testing.expect(!b.driver.leaseStale(1));
+            try testing.expect(f.isUp());
+            try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+
+            // Unsupported v5 capability (grant_service) is refused cleanly without markStale, lifeline cut, or stopping the helper.
+            try testing.expectEqual(failed, try b.run(.{ .grant_service = .{
+                .change = .{ .computer = cid(1), .port = 11434, .name = try api.ServiceName.init("ollama") },
+                .epoch = 3,
+                .narrowing = false,
+            } }));
+            try testing.expect(!b.driver.leaseStale(1));
+            try testing.expect(f.isUp());
+            try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(u16, 4), (try b.leaseOf(1)).lease_version);
+
+            // Unsupported v5 port forward / preview on the v4 helper is refused cleanly without killing the computer.
+            try testing.expectEqual(failed, try b.run(.{ .open_port = .{
+                .port = @fromBackingInt(10),
+                .computer = cid(1),
+                .kind = .forward,
+                .guest_port = 8080,
+                .host_port = 8080,
+                .helper_gen = 1,
+            } }));
+            try testing.expect(!b.driver.leaseStale(1));
+            try testing.expect(f.isUp());
+
+            // A .bad_command reply from the adopted v4 helper on a widening policy update is also refused cleanly without cutting its lifeline or marking stale.
+            f.apply_reply = .{ .err = .{ .code = .bad_command } };
+            try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
+                .change = .{ .computer = cid(1), .host = try api.Host.init("wider.example") },
+                .epoch = 4,
+                .narrowing = false,
+            } }));
+            try testing.expect(!b.driver.leaseStale(1));
+            try testing.expect(f.isUp());
+            try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+
+            // Once stopped and started again, the computer upgrades to the current v5 lease format.
+            f.apply_reply = .ok;
+            try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+            try testing.expectEqual(lease_mod.version, (try b.leaseOf(1)).lease_version);
+            try testing.expectEqual(lease_mod.version, b.driver.watchedLeaseVersion(1));
+        }
+
+        // a policy reaches the lease and the running helper; a stopped computer's lease alone, read when it starts
+        fn case21() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .limited);
+            try b.setUp(2, "work", .limited);
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            b.computerRow(0).state = .starting;
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            // Allowed: in the lease and applied.
+            try testing.expectEqual(ok, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("example.com") }, .epoch = 3 } }));
+            try testing.expect((try b.leaseOf(1)).policy.allows("example.com"));
+            try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
+            try testing.expect(f.policy.?.allows("example.com"));
+            // The engine's row holds the host from now on.
+            try b.computerRow(0).hosts.append(try api.Host.init("example.com"));
+            // Revoked: gone from both.
+            try testing.expectEqual(ok, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("example.com") }, .epoch = 4, .narrowing = true } }));
+            try testing.expect(!(try b.leaseOf(1)).policy.allows("example.com"));
+            try testing.expect(!f.policy.?.allows("example.com"));
+            // A mode set.
+            try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 5, .narrowing = true } }));
+            try testing.expect(!(try b.leaseOf(1)).policy.allows("anything.example.com"));
+            try testing.expectEqual(@as(u64, 5), f.policy.?.epoch);
+            // A narrowing the helper does not apply fails; its lease holds it all the same.
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 6, .narrowing = true } }));
+            try testing.expectEqual(@as(u64, 6), (try b.leaseOf(1)).policy.epoch);
+            // A stopped computer: its lease alone.
+            try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(2), .mode = .open }, .epoch = 2 } }));
+            const l2 = try b.leaseOf(2);
+            try testing.expect(l2.policy.allows("anything.example.com"));
+            try testing.expectEqual(@as(u64, 2), l2.policy.epoch);
+            // An older policy never takes the place of a newer one in a lease, and a widening a newer
+            // policy passed is never told applied.
+            try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(2), .mode = .closed }, .epoch = 1 } }));
+            try testing.expect((try b.leaseOf(2)).policy.allows("anything.example.com"));
+        }
+
+        // a revoke the engine confirms while no helper runs is never undone by a start that took the policy before it
+        fn case22() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .closed);
+            const name = try api.ServiceName.init("ollama");
+            // No helper runs: the lease alone holds the grant, which the next helper reads whole.
+            try testing.expectEqual(ok, try b.run(.{ .grant_service = .{ .change = .{ .computer = cid(1), .port = 11434, .name = name }, .epoch = 2 } }));
+            try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.services.byPort(11434).?.grant);
+            // The revoke, with no helper running: in the lease at once, confirmed by the engine itself.
+            try testing.expectEqual(ok, try b.run(.{ .revoke_service = .{ .change = .{ .computer = cid(1), .port = 11434 }, .epoch = 3, .narrowing = true } }));
+            const revoked = try b.leaseOf(1);
+            try testing.expectEqual(@as(u64, 3), revoked.policy.epoch);
+            try testing.expect(revoked.policy.services.byPort(11434) == null);
+            // A start that took the row's policy before the revoke, the grant in it, runs only now: the
+            // helper it starts reads the newer policy, and the revoked grant never comes back.
+            try b.computerRow(0).services.append(.{ .port = 11434, .name = name, .grant = 2 });
+            b.computerRow(0).state = .starting;
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 2 } }));
+            const started = try b.leaseOf(1);
+            try testing.expect(started.run);
+            try testing.expectEqual(@as(u64, 3), started.policy.epoch);
+            try testing.expect(started.policy.services.byPort(11434) == null);
+        }
+
+        // a setup stopped once it took a claim finishes from it when issued again, and never falls back to the base
+        fn case23() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            const kept: KeptDisk = .{};
+            try kept.publish(&b);
+            var claim = try kept.claim(&b, "web");
+            const token = claim.stamped.token;
+            // The engine stopped right after the stamp's folder took the computer's number, and the
+            // maker, which lost its engine, is gone by the time the setup is issued again.
+            var from_buf: sys.PathBuf = undefined;
+            var to_buf: sys.PathBuf = undefined;
+            try sys.rename(try b.tmp.sub(&from_buf, "recipes/claims/web"), try b.tmp.sub(&to_buf, "recipes/claims/.taken-0000000000000007"));
+            claim.release(testing.allocator);
+
+            try b.setUp(7, "web", .limited);
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+            var disk_buf: sys.PathBuf = undefined;
+            const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+            defer testing.allocator.free(disk);
+            try testing.expectEqualStrings(KeptDisk.text, disk[0..KeptDisk.text.len]);
+            var token_buf: sys.PathBuf = undefined;
+            const held = try readAll(try sys.pathZ(&token_buf, "{s}/fork.token", .{dir}));
+            defer testing.allocator.free(held);
+            try testing.expectEqualStrings(&token, held);
+            try testing.expect(!exists(try b.tmp.sub(&to_buf, "recipes/claims/.taken-0000000000000007")));
+        }
+
+        // a mark on a computer's lease is lifted by any lease written past it, and goes with the computer
+        fn case24() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .limited);
+            try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+            // No helper runs: what is attached and allowed reaches the lease alone.
+            try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+            // A narrowing that cannot be handed to a worker marks the lease.
+            b.driver.driver().setView(null);
+            try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 3, .narrowing = true } }));
+            b.driver.driver().setView(b.world.view());
+            try testing.expect(b.driver.leaseStale(1));
+            // A widening written past it lifts it.
+            try testing.expectEqual(ok, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("crates.io") }, .epoch = 4 } }));
+            try testing.expect(!b.driver.leaseStale(1));
+            // A detach that cannot be handed over, the driver let go, marks it; the deletion written
+            // without the secret lifts it.
+            b.driver.driver().attach(null);
+            try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 5, .narrowing = true } }));
+            b.driver.driver().attach(b.sink);
+            try testing.expect(b.driver.leaseStale(1));
+            var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
+            try holders.append(cid(1));
+            try testing.expectEqual(ok, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } }));
+            try testing.expect(!b.driver.leaseStale(1));
+            // A mark goes with its computer when it is dropped.
+            b.driver.driver().setView(null);
+            try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 6, .narrowing = true } }));
+            b.driver.driver().setView(b.world.view());
+            try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
+            try testing.expect(!b.driver.leaseStale(1));
+        }
+
+        // a restore whose swap committed before the engine stopped, its lease not yet written, is the same request
+        fn case25() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
+            try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .label = null, .trigger = .before_restore } }));
+            // The swap runs and commits; the engine stops before the lease takes the restore's effect.
+            var buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&buf, b.tmp.path(), 1);
+            try helper.markRestore(dir, 80, 8);
+            {
+                var posix = try storage.io.PosixStorageIo.init(dir);
+                defer posix.deinit();
+                const s = posix.storage();
+                const chain = try storage.chain.Chain.load(s);
+                var store = try storage.Store.init(testing.allocator, s, .{}, .{ .kept = chain.deltaIds() });
+                defer store.deinit();
+                try storage.restore.run(&store, 7, 8);
+            }
+            try testing.expectEqual(@as(u64, 0), (try b.leaseOf(1)).disk);
+            // Issued again after the restart: the swap is not run twice, and the lease takes it.
+            try b.world.operation(80, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .before = .stopped, .save = .{ .checkpoint = @fromBackingInt(8), .taken = true }, .helper_gen = 2 } });
+            const restore: EffectRow = .{ .id = @fromBackingInt(80), .op = @fromBackingInt(80), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .save = @fromBackingInt(8), .helper_gen = 2 } } };
+            try testing.expectEqual(ok, try b.runRow(&restore));
+            try testing.expectEqual(@as(u64, 80), (try b.leaseOf(1)).disk);
+            var mark_buf: sys.PathBuf = undefined;
+            try testing.expect(!exists(try sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, helper.restore_mark_name })));
+            // Another restore that names the same save is not taken for this one's swap.
+            try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(99), .save = @fromBackingInt(8), .helper_gen = 3 } }));
+        }
+
+        // an import's result carries what the Mac sent: done, a commit whose session was lost given up, and a source that does not read failed with nothing sent
+        fn case26() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .running;
+            var src_buf: sys.PathBuf = undefined;
+            const src = try importSource(&b, &src_buf);
+            var home_buf: sys.PathBuf = undefined;
+            const home = try b.tmp.sub(&home_buf, "guest");
+            try sys.mkdirPrivate(home);
+            var bin_buf: sys.PathBuf = undefined;
+            const bin = try localImportBin(&b, &bin_buf);
+            b.driver.config.import_excludes_home = .none;
+
+            // A commit whose session is lost after its script ran: the copy may be in place.
+            b.driver.config.import_guest = .{ .local = .{ .home = home, .lost_after = .commit, .path_prefix = bin } };
+            const lost = rowOf(try importOf(src));
+            b.driver.driver().issue(&lost, b.sink);
+            const given_up = try resultOf(b.sink, &lost);
+            try testing.expectEqual(Outcome.gave_up, given_up.outcome);
+            try testing.expectEqual(@as(u32, 1), given_up.summary.?.files);
+            try testing.expectEqual(@as(u32, 1), given_up.summary.?.skipped_env);
+
+            // Issued again, as the engine does after a restart: the journal sends it to the commit,
+            // which finds it done.
+            b.driver.config.import_guest = .{ .local = .{ .home = home, .path_prefix = bin } };
+            b.driver.driver().issue(&lost, b.sink);
+            const done = try resultOf(b.sink, &lost);
+            try testing.expectEqual(ok, done.outcome);
+            try testing.expectEqual(@as(u32, 1), done.summary.?.files);
+            var landed_buf: sys.PathBuf = undefined;
+            try testing.expect(exists(try sys.pathZ(&landed_buf, "{s}/app/notes.txt", .{home})));
+
+            // A source that is not there: nothing was walked, nothing sent.
+            var gone_buf: sys.PathBuf = undefined;
+            const gone = rowOf(try importOf(try b.tmp.sub(&gone_buf, "nothing-here")));
+            b.driver.driver().issue(&gone, b.sink);
+            const unread = try resultOf(b.sink, &gone);
+            try testing.expectEqual(Outcome{ .failed = .source_unreadable }, unread.outcome);
+            try testing.expect(unread.summary == null);
+        }
+
+        // an import the driver cannot take or place ends given up: an earlier issue of it may have placed it
+        fn case27() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .running;
+            var src_buf: sys.PathBuf = undefined;
+            const src = try importSource(&b, &src_buf);
+            var home_buf: sys.PathBuf = undefined;
+            const home = try b.tmp.sub(&home_buf, "guest");
+            try sys.mkdirPrivate(home);
+            var bin_buf: sys.PathBuf = undefined;
+            const bin = try localImportBin(&b, &bin_buf);
+            b.driver.config.import_guest = .{ .local = .{ .home = home, .path_prefix = bin } };
+            b.driver.config.import_excludes_home = .none;
+
+            // Issued while the driver is let go: no import thread takes it.
+            b.driver.driver().attach(null);
+            const untaken = rowOf(try importOf(src));
+            b.driver.driver().issue(&untaken, b.sink);
+            try testing.expectEqual(Outcome.gave_up, (try resultOf(b.sink, &untaken)).outcome);
+            // Any other effect not taken failed: it placed nothing.
+            const link = rowOf(.{ .open_link = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init("https://example.com/login") } });
+            b.driver.driver().issue(&link, b.sink);
+            try testing.expectEqual(failed, (try resultOf(b.sink, &link)).outcome);
+
+            // A computer whose folder the driver cannot name.
+            const data_dir = b.driver.config.data_dir;
+            defer b.driver.config.data_dir = data_dir;
+            const long = try testing.allocator.alloc(u8, 2048);
+            defer testing.allocator.free(long);
+            @memset(long, 'd');
+            long[0] = '/';
+            b.driver.config.data_dir = long;
+            b.driver.driver().attach(b.sink);
+            const unnamed = rowOf(try importOf(src));
+            b.driver.driver().issue(&unnamed, b.sink);
+            try testing.expectEqual(Outcome.gave_up, (try resultOf(b.sink, &unnamed)).outcome);
+            b.driver.driver().attach(null);
+            b.driver.config.data_dir = data_dir;
+            b.driver.driver().attach(b.sink);
+            // The contrast: the same import, with its folder, runs and ends done.
+            const placed = rowOf(try importOf(src));
+            b.driver.driver().issue(&placed, b.sink);
+            try testing.expectEqual(ok, (try resultOf(b.sink, &placed)).outcome);
+        }
+
+        // B2/B10/B20f: HelperDriver forwards env_var and fork_id and tracks paused_by_fault
+        fn case28() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .starting;
+            b.sink.setLive(&.{cid(1)});
+            try b.world.secret(5, "anthropic", "sk-ant-test-value-1234", "api.anthropic.com");
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            var waited_ping_us: u64 = 0;
+            var ping_step_us: u64 = 250;
+            while (!f.pinged() and waited_ping_us < 5_000_000) waited_ping_us += backoffUs(&ping_step_us, 2_000);
+            try testing.expect(f.pinged());
+
+            try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{
+                .change = .{ .computer = cid(1), .secret = @fromBackingInt(5), .env_var = try api.EnvVar.init("ANTHROPIC_API_KEY") },
+                .epoch = 2,
+            } }));
+            try testing.expectEqualStrings("ANTHROPIC_API_KEY", f.secret_env_var[0..f.secret_env_var_len]);
+
+            try b.world.computer(2, "fork", .setting_up, .open, 0);
+            try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
+            try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
+            try testing.expectEqual(@as(u64, 2), f.fork_id);
+
+            try f.emit(.paused_by_fault);
+            var waited_us: u64 = 0;
+            var step_us: u64 = 250;
+            while (b.driver.fault_pauses.load(.acquire) == 0 and waited_us < 2_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expectEqual(@as(usize, 1), b.driver.fault_pauses.load(.acquire));
+        }
+
+        // B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline
+        fn case29() !void {
+            if (!spawns_helpers) return;
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = .launchd });
+            defer b.deinit();
+            var script_buf: sys.PathBuf = undefined;
+            const script = try b.tmp.sub(&script_buf, "launchctl");
+            try writeTestFile(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n", 0o700);
+            b.driver.config.launchctl_path = script;
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .starting;
+            var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
+            try f.loop();
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+            f.wipe_reply = .{ .err = .{ .code = .failed } };
+            var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
+            try holders.append(cid(1));
+            try testing.expectEqual(failed, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(2), .holders = holders } }));
+            try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
+
+            // Also verify detach_secret failure cuts the lifeline once a fresh lifeline is handed over.
+            f.wipe_reply = .ok;
+            f.detach_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(@as(usize, 2), f.linesGiven(2, 1000));
+            try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .computer = cid(1), .secret = @fromBackingInt(2) }, .epoch = 2 } }));
+            try testing.expectEqual(@as(usize, 2), f.linesEnded(2, 1000));
+        }
+
+        // a helper the monitor reaches again is said to listen again, of its generation, and asked again of what it holds
+        fn case30() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(4, "main", .open);
+            b.computerRow(0).state = .starting;
+            b.sink.setLive(&.{cid(4)});
+            var f: Fake = undefined;
+            try b.fake(&f, 4);
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(4), .helper_gen = 6, .policy_epoch = 1 } }));
+            const Listening = struct {
+                fn count(s: *const Seen) usize {
+                    var n: usize = 0;
+                    for (s.all()) |o| switch (o) {
+                        .helper_listening => |l| {
+                            if (@backingInt(l.computer) == 4 and l.helper_gen == 6) n += 1;
+                        },
+                        .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .listeners_seen => {},
+                    };
+                    return n;
+                }
+                fn once(s: *const Seen) bool {
+                    return count(s) >= 1;
+                }
+                fn twice(s: *const Seen) bool {
+                    return count(s) >= 2;
+                }
+            };
+            try waitSeen(b.sink, &b.seen, Listening.once);
+            try testing.expectEqual(@as(usize, 1), Listening.count(&b.seen));
+            // The driver says so once it connected; the fake serves the connection once it took it in,
+            // which it shows by being asked again of what it holds.
+            var waited_us: u64 = 0;
+            var step_us: u64 = 250;
+            while (f.asked(.ask_again) < 1 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expectEqual(@as(usize, 1), f.asked(.ask_again));
+            // The helper runs on and drops the monitor's connection: the monitor comes back, and the
+            // engine is told the helper listens again, so the answers it never confirmed go again.
+            f.hangUp();
+            try waitSeen(b.sink, &b.seen, Listening.twice);
+            waited_us = 0;
+            step_us = 250;
+            while (f.asked(.ask_again) < 2 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expectEqual(@as(usize, 2), f.asked(.ask_again));
+            try testing.expect(b.seen.exitOf(4) == null);
+        }
+
+        // a helper adopted after a restart that refuses its lifeline while gvproxy starts again is asked again, and its line taken
+        fn case31() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+            defer b.deinit();
+            var f: Fake = undefined;
+            try b.setUp(1, "main", .limited);
+            try b.fake(&f, 1);
+            defer f.stop();
+            f.mutex.lock();
+            f.refuse_lifelines = 2;
+            f.mutex.unlock();
+            b.computerRow(0).state = .running;
+            b.computerRow(0).helper_gen = 1;
+            b.driver.driver().setView(b.world.view());
+            try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+            try testing.expect(f.asked(.lifeline) >= 3);
+            try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 20));
+        }
+
+        // after a narrowing ended its lifeline, the fresh line of the restarted gvproxy is taken, and the next narrowing ends it
+        fn case32() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+            defer b.deinit();
+            var f: Fake = undefined;
+            try adoptLaunchd(&b, &f);
+            defer f.stop();
+            try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+            try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_000));
+            // gvproxy started again on a fresh line: the monitor takes it.
+            try testing.expectEqual(@as(usize, 2), f.linesGiven(2, 5_000));
+            try testing.expectEqual(@as(usize, 1), f.linesEnded(2, 20));
+            // The next narrowing that fails ends that one too, and the helper runs on.
+            try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 3, .narrowing = true } }));
+            try testing.expectEqual(@as(usize, 2), f.linesEnded(2, 1_000));
+            try testing.expect(f.isUp());
+            try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+        }
+
+        // a narrowing that reaches neither its lease nor the running helper stops the helper, whose gvproxy runs on that lease no more
+        fn case33() !void {
+            if (!spawns_helpers) return;
+            var b: Bench = undefined;
+            var f: Fake = undefined;
+            try launchdStarted(&b, &f);
+            defer b.deinit();
+            defer f.stop();
+            try lockFolder(&b, 1, true);
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
+            try testing.expectEqual(failed, try b.run(unread));
+            try testing.expect(f.linesEnded(1, 1000) >= 1);
+            try testing.expect(stoppedWithin(&f, 3000));
+            try testing.expect(b.driver.leaseStale(1));
+            // Asked again once the folder takes writes: the lease holds it, and the mark is lifted.
+            try lockFolder(&b, 1, false);
+            try testing.expectEqual(ok, try b.run(unread));
+            try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+            try testing.expect(!b.driver.leaseStale(1));
+        }
+
+        // a setup gives the computer the base's SSH key and pins the base's host key, private to the user
+        fn case34() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ " root@ravine-base\n");
+            try b.setUp(7, "main", .limited);
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+            var ssh_buf: sys.PathBuf = undefined;
+            try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}))).mode & 0o777);
+            var id_buf: sys.PathBuf = undefined;
+            const id_path = try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519");
+            const id = try readAll(id_path);
+            defer testing.allocator.free(id);
+            try testing.expectEqualStrings(test_identity, id);
+            try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
+            var kh_buf: sys.PathBuf = undefined;
+            const kh_path = try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts");
+            const kh = try readAll(kh_path);
+            defer testing.allocator.free(kh);
+            // Named by the alias the managed entry gives as HostKeyAlias, the comment left out.
+            try testing.expectEqualStrings("ravine-7 ssh-ed25519 " ++ test_host_key ++ "\n", kh);
+            try testing.expectEqual(@as(u32, 0o600), (try sys.stat(kh_path)).mode & 0o777);
+            // A known_hosts already there is the user's: a setup again leaves it.
+            try writeTestFile(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}), "known_hosts", "ravine-7 ssh-ed25519 KEPT\n", 0o600);
+            try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
+            const again = try readAll(kh_path);
+            defer testing.allocator.free(again);
+            try testing.expectEqualStrings("ravine-7 ssh-ed25519 KEPT\n", again);
+        }
+
+        // letting the driver go stops a start that waits for its helper, and answers nothing after
+        fn case35() !void {
+            if (!spawns_helpers) return;
+            var b: Bench = undefined;
+            try b.make(.{ .start_timeout_ms = 60_000, .helper_bin = "/usr/bin/true" });
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            b.computerRow(0).state = .starting;
+            const row = rowOf(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } });
+            b.driver.driver().issue(&row, b.sink);
+            // The same effect issued again while it waits is the same request.
+            b.driver.driver().issue(&row, b.sink);
+            sys.sleepMs(20);
+            const before = try sys.tryAwakeNs();
+            b.driver.driver().attach(null);
+            const after = try sys.tryAwakeNs();
+            try testing.expect(after - before < 5 * std.time.ns_per_s);
+            // Nothing was answered: the engine issues the start again when it starts.
+            try testing.expect(b.sink.take() == null);
+            // Attached again, the driver takes effects again.
+            b.driver.driver().attach(b.sink);
+        }
+
+        // a fork of a running source is made by its helper, from the checkpoint asked, in the fork's own folder
+        fn case36() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            try b.world.computer(2, "fork", .setting_up, .open, 0);
+            try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
+            var buf: sys.PathBuf = undefined;
+            const fork_dir = try computerDir(&buf, b.tmp.path(), 2);
+            try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
+            try testing.expectEqualStrings(fork_dir, f.fork_dir[0..f.fork_dir_len]);
+            try testing.expectEqual(@as(u32, 0o700), (try sys.stat(fork_dir)).mode & 0o777);
+            try testing.expectEqual(@as(u64, 2), (try b.leaseOf(2)).computer);
+            var ssh_buf: sys.PathBuf = undefined;
+            const text = try readAll(try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()}));
+            defer testing.allocator.free(text);
+            try testing.expect(holds(text, "\nHost fork\n"));
+            // A fork the helper does not make fails, and no lease is written for it.
+            f.fork_reply = .{ .err = .{ .code = .failed } };
+            try b.world.computer(3, "other", .setting_up, .open, 0);
+            try testing.expectEqual(failed, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(3), .name = try api.ComputerName.init("other") } }));
+            try testing.expectError(error.NotFound, b.leaseOf(3));
+            try testing.expectEqual(@as(usize, 2), f.asked(.fork));
+        }
+
+        // a setup makes the computer's private folder, its disk from the base, its lease and its SSH entry
+        fn case37() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(7, "main", .limited);
+            var buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&buf, b.tmp.path(), 7);
+            try testing.expectEqual(@as(u32, 0o700), (try sys.stat(dir)).mode & 0o777);
+            var h_buf: sys.PathBuf = undefined;
+            try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try b.tmp.sub(&h_buf, "h"))).mode & 0o777);
+            // The disk is the base's, byte for byte.
+            var disk_buf: sys.PathBuf = undefined;
+            const disk = try readAll(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}));
+            defer testing.allocator.free(disk);
+            var base_buf: sys.PathBuf = undefined;
+            const base = try readAll(try b.tmp.sub(&base_buf, "base.raw"));
+            defer testing.allocator.free(base);
+            try testing.expectEqualSlices(u8, base, disk);
+            // The lease names the computer, lets no helper run yet, and holds its mode.
+            const l = try b.leaseOf(7);
+            try testing.expectEqual(@as(u64, 7), l.computer);
+            try testing.expect(!l.run);
+            switch (l.policy.mode) {
+                .limited => {},
+                .closed, .open => return error.TestUnexpectedResult,
+            }
+            // The managed SSH entries hold the computer, through `ravine proxy`.
+            var ssh_buf: sys.PathBuf = undefined;
+            const text = try readAll(try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()}));
+            defer testing.allocator.free(text);
+            try testing.expect(holds(text, "\nHost main\n"));
+            try testing.expect(holds(text, "proxy 7 --data"));
+            // The same setup again, after a restart, is the same request: done, and nothing changes.
+            try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
+        }
+
+        // a service granted reaches the lease and the running helper with its grant's id, and a revoke takes it out of both
+        fn case38() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .closed);
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            b.computerRow(0).state = .starting;
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            const name = try api.ServiceName.init("ollama");
+            try testing.expectEqual(ok, try b.run(.{ .grant_service = .{ .change = .{ .computer = cid(1), .port = 11434, .name = name }, .epoch = 2 } }));
+            const granted = try b.leaseOf(1);
+            try testing.expectEqual(@as(u64, 2), granted.policy.services.byPort(11434).?.grant);
+            try testing.expectEqualStrings("ollama", granted.policy.services.byPort(11434).?.name());
+            try testing.expectEqual(@as(u64, 2), f.policy.?.services.byPort(11434).?.grant);
+            // The engine's row holds the grant from now on, under its id.
+            try b.computerRow(0).services.append(.{ .port = 11434, .name = name, .grant = 2 });
+            try testing.expectEqual(ok, try b.run(.{ .revoke_service = .{ .change = .{ .computer = cid(1), .port = 11434 }, .epoch = 3, .narrowing = true } }));
+            try testing.expect((try b.leaseOf(1)).policy.services.byPort(11434) == null);
+            try testing.expect(f.policy.?.services.byPort(11434) == null);
+            try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
+        }
+
+        // a narrowing that cannot be handed to a worker cuts gvproxy at once and stops the helper
+        fn case39() !void {
+            if (!spawns_helpers) return;
+            var b: Bench = undefined;
+            var f: Fake = undefined;
+            try launchdStarted(&b, &f);
+            defer b.deinit();
+            defer f.stop();
+            // With no view of the engine's state, the narrowing's snapshot cannot be made.
+            b.driver.driver().setView(null);
+            defer b.driver.driver().setView(b.world.view());
+            try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2, .narrowing = true } }));
+            try testing.expect(f.linesEnded(1, 1000) >= 1);
+            try testing.expect(stoppedWithin(&f, 3000));
+        }
+
+        // a widening the running helper does not apply leaves the lease as it was, and one a newer policy passed fails
+        fn case40() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .limited);
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            b.computerRow(0).state = .starting;
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            const host = try api.Host.init("api.anthropic.com");
+            // Refused by the helper: a gvproxy started again from the lease would read the host all the
+            // same, were it written first.
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .read_host = .{ .change = .{ .computer = cid(1), .host = host }, .epoch = 2 } }));
+            const kept = try b.leaseOf(1);
+            try testing.expectEqual(@as(u64, 1), kept.policy.epoch);
+            try testing.expect(!kept.policy.read_hosts.contains("api.anthropic.com"));
+            // Applied: the lease holds it once the helper does.
+            f.apply_reply = .ok;
+            try testing.expectEqual(ok, try b.run(.{ .read_host = .{ .change = .{ .computer = cid(1), .host = host }, .epoch = 3 } }));
+            const read = try b.leaseOf(1);
+            try testing.expectEqual(@as(u64, 3), read.policy.epoch);
+            try testing.expect(read.policy.read_hosts.contains("api.anthropic.com"));
+            try testing.expect(f.policy.?.read_hosts.contains("api.anthropic.com"));
+            // A widening older than the policy the lease holds: a newer one, a narrowing among them,
+            // was applied after it was asked, so it is not told applied.
+            try testing.expectEqual(failed, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } }));
+            try testing.expect(!(try b.leaseOf(1)).policy.allows("pypi.org"));
+        }
+
+        // what a running helper says unasked reaches the sink, and its exit once its lock is free
+        fn case41() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(4, "main", .open);
+            b.computerRow(0).state = .starting;
+            b.sink.setLive(&.{cid(4)});
+            var f: Fake = undefined;
+            try b.fake(&f, 4);
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(4), .helper_gen = 6, .policy_epoch = 1 } }));
+            // The monitor's connection comes, with `ping`.
+            var waited_us: u64 = 0;
+            var step_us: u64 = 250;
+            while (!f.pinged() and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expect(f.pinged());
+            try f.emit(.{ .link_requested = .{ .url = "https://auth.example.com/login?state=x" } });
+            try f.emit(.{ .port_finished = .{ .port_id = 12 } });
+            try f.emit(.{ .listeners = .{ .ports = "5173 3000/loopback" } });
+            try waitSeen(b.sink, &b.seen, struct {
+                fn both(s: *const Seen) bool {
+                    var link = false;
+                    var port = false;
+                    for (s.all()) |o| switch (o) {
+                        .link_requested => |l| link = link or (@backingInt(l.computer) == 4 and l.helper_gen == 6 and std.mem.eql(u8, l.url.slice(), "https://auth.example.com/login?state=x")),
+                        .port_finished => |p| port = port or @backingInt(p.port) == 12,
+                        .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening, .listeners_seen => {},
+                    };
+                    return link and port and s.listenersOf(4) != null;
+                }
+            }.both);
+            try testing.expect(b.seen.exitOf(4) == null);
+            // The helper ends on its own: its exit, of its generation.
+            f.goDown();
+            try waitSeen(b.sink, &b.seen, struct {
+                fn exited(s: *const Seen) bool {
+                    return s.exitOf(4) != null;
+                }
+            }.exited);
+            try testing.expectEqual(@as(?u32, 6), b.seen.exitOf(4));
+            try testing.expect(b.driver.watching(4) == null);
+        }
+
+        // a narrowing that fails while the engine holds no lifeline takes the fresh one and ends it at once
+        fn case42() !void {
+            var b: Bench = undefined;
+            // The monitor waits long between asks: the cut alone takes the line.
+            try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 60_000 });
+            defer b.deinit();
+            var f: Fake = undefined;
+            try b.setUp(1, "main", .limited);
+            try b.fake(&f, 1);
+            defer f.stop();
+            // Refused while gvproxy starts again: the monitor's one ask gets nothing.
+            f.mutex.lock();
+            f.refuse_lifelines = 1;
+            f.mutex.unlock();
+            b.computerRow(0).state = .running;
+            b.computerRow(0).helper_gen = 1;
+            b.driver.driver().setView(b.world.view());
+            var waited_us: u64 = 0;
+            var step_us: u64 = 250;
+            while (f.asked(.lifeline) < 1 and waited_us < 5_000_000) waited_us += backoffUs(&step_us, 2_000);
+            try testing.expectEqual(@as(usize, 0), f.linesGiven(1, 0));
+            f.apply_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+            // The cut took the line and ended it; the monitor may take the next fresh one since.
+            try testing.expect(f.linesGiven(1, 0) >= 1);
+            try testing.expect(f.linesEnded(1, 1_000) >= 1);
+        }
+
+        // a computer the engine holds as running whose helper ended while no engine ran is seen gone
+        fn case43() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(5, "main", .open);
+            b.computerRow(0).state = .running;
+            b.computerRow(0).helper_gen = 3;
+            b.sink.setLive(&.{cid(5)});
+            // The engine starts again and hands the driver its view: the lock is free.
+            b.driver.driver().setView(b.world.view());
+            try waitSeen(b.sink, &b.seen, struct {
+                fn exited(s: *const Seen) bool {
+                    return s.exitOf(5) != null;
+                }
+            }.exited);
+            try testing.expectEqual(@as(?u32, 3), b.seen.exitOf(5));
+        }
+
+        // a start leases the generation and its policy, finds its helper booted, and hands it every secret attached
+        fn case44() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(3, "main", .limited);
+            try b.computerRow(0).hosts.append(try api.Host.init("example.com"));
+            b.computerRow(0).state = .starting;
+            try b.world.secret(5, "gh", "ghp_value", "api.github.com");
+            try b.world.attach(5, 3);
+            var f: Fake = undefined;
+            try b.fake(&f, 3);
+            defer f.stop();
+            try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(3), .helper_gen = 4, .policy_epoch = 2 } }));
+            const l = try b.leaseOf(3);
+            try testing.expectEqual(@as(u64, 4), l.generation);
+            try testing.expect(l.run);
+            try testing.expectEqual(@as(u64, 2), l.policy.epoch);
+            try testing.expect(l.policy.allows("example.com"));
+            try testing.expect(!l.policy.allows("other.example.com"));
+            try testing.expect(l.attaches(5));
+            // The secret reached the helper with its name and placeholder, before the start was done.
+            try testing.expectEqual(@as(u64, 5), f.secret_id);
+            try testing.expectEqualStrings("ghp_value", f.secret_value[0..f.secret_len]);
+            try testing.expectEqualStrings("gh", f.secret_name[0..f.secret_name_len]);
+            try testing.expectEqualStrings("ravine-secret-0000000000000005", f.secret_placeholder[0..f.secret_placeholder_len]);
+            try testing.expectEqual(@as(?u32, 4), b.driver.watching(3));
+        }
+
+        // a start whose helper cannot be launched is given up, its lease fenced, and fails since the lock is free
+        fn case45() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .start_timeout_ms = 60, .helper_bin = "/nonexistent/ravine-helper" });
+            defer b.deinit();
+            try b.setUp(2, "main", .open);
+            try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(2), .helper_gen = 1, .policy_epoch = 1 } }));
+            const l = try b.leaseOf(2);
+            try testing.expect(!l.run);
+            try testing.expect(l.fence_effect != 0);
+            try testing.expect(b.driver.watching(2) == null);
+        }
+
+        // HelperDriver.includesEntries returns true after ssh.include.installRavine and sshInfo uses ravine.conf fallback when present
+        fn case46() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            var user_buf: sys.PathBuf = undefined;
+            const user = try b.tmp.sub(&user_buf, "user-ssh-config");
+            b.driver.config.user_ssh_config = user;
+            const d = b.driver.driver();
+            const info_fn = d.ssh_info_fn orelse return error.TestUnexpectedResult;
+
+            // Install unified ravine.conf Include line via ssh.include.installRavine.
+            try testing.expect(try ssh.include.installRavine(testing.allocator, user, b.tmp.path()));
+
+            // includesEntries / sshInfo must recognize ravine.conf as installed.
+            var info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+            try testing.expect(info.config_installed);
+            try testing.expectEqualStrings("ssh main", info.ssh_command.slice());
+
+            // After uninstalling from user SSH config while ravine.conf remains on disk, config_installed is
+            // false and the fallback ssh -F command points at ravine.conf.
+            try testing.expect(try ssh.include.uninstallRavine(testing.allocator, user, b.tmp.path()));
+            info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+            try testing.expect(!info.config_installed);
+            var ravine_buf: sys.PathBuf = undefined;
+            const ravine_conf = try sys.pathZ(&ravine_buf, "{s}/ssh/ravine.conf", .{b.tmp.path()});
+            var want_buf: [512]u8 = undefined;
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{ravine_conf}), info.ssh_command.slice());
+        }
+
+        // a newer unknown lease version (v99) on disk is never silently corrupted or overwritten
+        fn case47() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(2, "future", .limited);
+            var dir_buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+
+            // Craft a valid-CRC v99 lease file on disk.
+            var raw_lease: lease_mod.Lease = .{ .computer = 2, .generation = 1, .run = true, .effect = 1 };
+            raw_lease.policy = .{ .epoch = 1, .mode = .limited };
+            var enc: [lease_mod.encoded_max]u8 = undefined;
+            const raw = enc[0..lease_mod.encode(&raw_lease, &enc).len];
+            std.mem.writeInt(u16, raw[8..10], 99, .little);
+            std.mem.writeInt(u32, raw[raw.len - 4 ..][0..4], std.hash.Crc32.hash(raw[0 .. raw.len - 4]), .little);
+            try writeTestFile(dir, lease_mod.file_name, raw, 0o600);
+
+            // Adoption does not mark stale or overwrite it.
+            b.computerRow(0).state = .running;
+            b.computerRow(0).helper_gen = 1;
+            b.driver.driver().setView(b.world.view());
+            try testing.expect(!b.driver.leaseStale(2));
+
+            // Policy updates and start fail cleanly without touching the v99 lease bytes.
+            try testing.expectEqual(failed, try b.run(.{ .allow_host = .{
+                .change = .{ .computer = cid(2), .host = try api.Host.init("a.example") },
+                .epoch = 2,
+                .narrowing = false,
+            } }));
+            try testing.expectEqual(failed, try b.run(.{ .start_computer = .{
+                .computer = cid(2),
+                .helper_gen = 2,
+                .policy_epoch = 2,
+            } }));
+
+            var path_buf: sys.PathBuf = undefined;
+            const after = try readAll(try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, lease_mod.file_name }));
+            defer testing.allocator.free(after);
+            try testing.expectEqualSlices(u8, raw, after);
+            try testing.expectError(error.VersionNewer, lease_mod.decode(after));
+        }
+
+        // an answer no helper is there to take is given up, never failed: its line stays answered and is sent again
+        fn case48() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "one", .open);
+            const answer: core.Effect = .{ .answer_ask = .{ .computer = cid(1), .fingerprint = @splat(1), .line = 1, .action = .deny, .version = 1 } };
+            // No helper listens: whether an earlier one wrote the answer is not known.
+            try testing.expectEqual(Outcome.gave_up, try b.run(answer));
+            var f1: Fake = undefined;
+            try b.fake(&f1, 1);
+            defer f1.stop();
+            try testing.expectEqual(ok, try b.run(answer));
+        }
+
+        // a port opens with its sign-in's link, a port taken is port_busy, a port closes, and a link opens in the browser
+        fn case49() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            try b.setUp(1, "main", .open);
+            var f: Fake = undefined;
+            try b.fake(&f, 1);
+            defer f.stop();
+            const link = "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A5000%2Fcb&state=s";
+            const open_link: core.effects.OpenLink = .{ .link = @fromBackingInt(1), .computer = cid(1), .url = try api.Url.init(link) };
+            const port: core.effects.OpenPort = .{ .port = @fromBackingInt(6), .computer = cid(1), .guest_port = 5000, .host_port = 5000, .kind = .oneshot_callback, .helper_gen = 1 };
+            try b.world.operation(60, .{ .bind_callback = .{ .link = open_link, .port = port, .requested_awake_ns = 0, .port_finished = false, .helper_gen = 1 } });
+            const bind: EffectRow = .{ .id = @fromBackingInt(60), .op = @fromBackingInt(60), .effect = .{ .open_port = port } };
+            try testing.expectEqual(ok, try b.runRow(&bind));
+            try testing.expectEqual(@as(u64, 6), f.port);
+            try testing.expectEqualStrings(link, f.port_url[0..f.port_url_len]);
+            // Refused: another program holds the port.
+            f.open_port_reply = .{ .err = .{ .code = .refused } };
+            const again: EffectRow = .{ .id = @fromBackingInt(61), .op = @fromBackingInt(60), .effect = .{ .open_port = port } };
+            try testing.expectEqual(Outcome{ .failed = .port_busy }, try b.runRow(&again));
+            // A forward and a preview name the ports and the generation the engine gave; the helper's
+            // refusal is the only failure, anything else gave up.
+            f.open_port_reply = .ok;
+            try testing.expectEqual(ok, try b.run(.{ .open_port = .{ .port = @fromBackingInt(7), .computer = cid(1), .guest_port = 8080, .host_port = 49152, .kind = .forward, .helper_gen = 3 } }));
+            try testing.expectEqual(@as(u64, 7), f.port);
+            try testing.expectEqual(.{ @as(u16, 8080), @as(u16, 49152), @as(u64, 3) }, f.forward);
+            try testing.expectEqual(ok, try b.run(.{ .open_port = .{ .port = @fromBackingInt(8), .computer = cid(1), .guest_port = 0, .host_port = 49153, .kind = .preview, .helper_gen = 3 } }));
+            try testing.expectEqual(.{ @as(u16, 0), @as(u16, 49153), @as(u64, 3) }, f.forward);
+            f.open_port_reply = .{ .err = .{ .code = .failed } };
+            try testing.expectEqual(Outcome.gave_up, try b.run(.{ .open_port = .{ .port = @fromBackingInt(9), .computer = cid(1), .guest_port = 8081, .host_port = 49154, .kind = .forward, .helper_gen = 3 } }));
+            f.open_port_reply = .ok;
+            // Closed.
+            try b.world.operation(62, .{ .close_port = .{ .port = @fromBackingInt(6), .computer = cid(1), .port_finished = false, .helper_gen = 1, .must = false } });
+            const close: EffectRow = .{ .id = @fromBackingInt(62), .op = @fromBackingInt(62), .effect = .{ .close_port = .{ .port = @fromBackingInt(6) } } };
+            try testing.expectEqual(ok, try b.runRow(&close));
+            try testing.expectEqual(@as(usize, 1), f.asked(.close_port));
+            // The link opens with `open -- <link>`, the link one argument; a link not to open never does.
+            try testing.expectEqual(ok, try b.run(.{ .open_link = open_link }));
+            try testing.expectEqual(@as(usize, 1), b.opened.calls);
+            try testing.expectEqualStrings(signin.opener.open_path, b.opened.path[0..b.opened.path_len]);
+            try testing.expectEqualStrings("--", b.opened.args[0][0..b.opened.lens[0]]);
+            try testing.expectEqualStrings(link, b.opened.args[1][0..b.opened.lens[1]]);
+            try testing.expectEqual(failed, try b.run(.{ .open_link = .{ .link = @fromBackingInt(2), .computer = cid(1), .url = try api.Url.init("http://127.0.0.1/steal") } }));
+            try testing.expectEqual(@as(usize, 1), b.opened.calls);
+        }
+
+        // a setup whose base disk does not read fails, and leaves no disk
+        fn case50() !void {
+            var b: Bench = undefined;
+            try b.make(.{ .base_disk_path = "/nonexistent/base.raw" });
+            defer b.deinit();
+            try b.world.computer(1, "main", .setting_up, .open, 0);
+            try testing.expectEqual(failed, try b.run(.{ .setup_computer = .{ .computer = cid(1), .name = try api.ComputerName.init("main"), .network_mode = .open } }));
+            var buf: sys.PathBuf = undefined;
+            const dir = try computerDir(&buf, b.tmp.path(), 1);
+            var disk_buf: sys.PathBuf = undefined;
+            try testing.expect(!exists(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir})));
+        }
+
+        // with no view or no sink, an effect that needs one fails at once
+        fn case51() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            b.driver.driver().setView(null);
+            try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+            b.driver.driver().attach(null);
+            const row = rowOf(.{ .pause_computer = .{ .computer = cid(1) } });
+            b.driver.driver().issue(&row, b.sink);
+            try testing.expectEqual(failed, b.sink.take().?.driver.outcome);
+            b.driver.driver().attach(b.sink);
+        }
+
+        // a computer's SSH: its alias, its user, and a command that names Ravine's entries until the user's settings include them first
+        fn case52() !void {
+            var b: Bench = undefined;
+            try b.make(.{});
+            defer b.deinit();
+            // The user's settings are a file of the test, never the Mac's own `~/.ssh/config`.
+            var user_buf: sys.PathBuf = undefined;
+            const user = try b.tmp.sub(&user_buf, "user-ssh-config");
+            b.driver.config.user_ssh_config = user;
+            const d = b.driver.driver();
+            try testing.expect(d.supports_diff);
+            const info_fn = d.ssh_info_fn orelse return error.TestUnexpectedResult;
+            var entries_buf: sys.PathBuf = undefined;
+            const entries = try sys.pathZ(&entries_buf, "{s}/ssh/config", .{b.tmp.path()});
+            var want_buf: [512]u8 = undefined;
+
+            // No settings file: not installed.
+            var info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings("main", info.ssh_alias.slice());
+            try testing.expectEqualStrings("ravine", info.user.slice());
+            try testing.expect(!info.config_installed);
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{entries}), info.ssh_command.slice());
+
+            // Included, but after a host: it does not apply to every host.
+            var text_buf: [1024]u8 = undefined;
+            try writeUserConfig(user, try std.fmt.bufPrint(&text_buf, "Host other\n  User x\nInclude \"{s}\"\n", .{entries}));
+            info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+            try testing.expect(!info.config_installed);
+
+            // Included first: `ssh main` reaches it.
+            try writeUserConfig(user, try std.fmt.bufPrint(&text_buf, "# mine\nInclude \"{s}\"\nHost other\n", .{entries}));
+            info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+            try testing.expect(info.config_installed);
+            try testing.expectEqualStrings("ssh main", info.ssh_command.slice());
+
+            // The alias alone, read from the name.
+            const alias_fn = d.ssh_alias_fn orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings("main", (alias_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult).slice());
+            try testing.expect(alias_fn(d.ctx, cid(7), "has space") == null);
+            // A name ssh cannot take as a host has no entry.
+            try testing.expect(info_fn(d.ctx, cid(7), "has space") == null);
+            try testing.expect(info_fn(d.ctx, cid(7), "-oProxyCommand=x") == null);
+        }
+
+        // setup with auto_prepare_base_image reports offline status when unreachable
+        fn case53() !void {
+            var base_tmp = try Tmp.make();
+            defer base_tmp.remove();
+            var base_disk_buf: sys.PathBuf = undefined;
+            const base_disk = try sys.pathZ(&base_disk_buf, "{s}/base/disk.raw", .{base_tmp.path()});
+
+            var b: Bench = undefined;
+            try b.make(.{
+                .base_disk_path = base_disk,
+                .kernel_path = "/fake/Image",
+                .auto_prepare_base_image = true,
+                .base_image_spec = base_image.ImageSpec{
+                    .primary_url = "http://127.0.0.1:1/ubuntu.img",
+                    .mirror_url = null,
+                    .expected_bytes = 943_232_000,
+                    .allow_http_loopback = true,
+                },
+            });
+            defer b.deinit();
+
+            try b.world.computer(4, "offline", .setting_up, .open, 0);
+            try testing.expectEqual(failed, try b.run(.{ .setup_computer = .{ .computer = cid(4), .name = try api.ComputerName.init("offline"), .network_mode = .open } }));
+            try testing.expect(!exists(base_disk));
+
+            var status_buf: sys.PathBuf = undefined;
+            const status_text = try readAll(try sys.pathZ(&status_buf, "{s}/base/status.json", .{base_tmp.path()}));
+            defer testing.allocator.free(status_text);
+            try testing.expect(holds(status_text, "\"state\":\"offline\""));
+            try testing.expect(holds(status_text, "943 MB"));
+        }
+    };
+
+    const Case = struct {
+        name: []const u8,
+        func: *const fn () anyerror!void,
+    };
+    const cases = [_]Case{
+        .{ .name = "an import waits for sshd only up to its bound: past it the import goes on, ends failed, and the teardown ends the wait at once", .func = Cases.case09 },
+        .{ .name = "a host key beside the base that is not one line of an ssh-ed25519 key is not pinned", .func = Cases.case00 },
+        .{ .name = "on a Mac: a helper launched by the driver boots, a narrowing it fails ends gvproxy through the lifeline, and a restore launches the next generation", .func = Cases.case01 },
+        .{ .name = "pause, resume, a checkpoint by the running helper, a stop, a checkpoint of the stopped disk, a restore, a fork and a drop", .func = Cases.case02 },
+        .{ .name = "a widening and a detach asked after it both hold in the lease and the helper, in either order, as in the row", .func = Cases.case03 },
+        .{ .name = "a widening and a narrowing asked after it end without the widening in the lease and the helper, in either order", .func = Cases.case04 },
+        .{ .name = "a setup of a name a ravine laid a claim under gives the computer the claim's disk and token, the base's SSH key and no pinned host key", .func = Cases.case05 },
+        .{ .name = "imports of two computers run side by side: one under way never holds the other's back", .func = Cases.case06 },
+        .{ .name = "on a Mac: a restore of a paused computer whose new helper does not pause stops it, and reports its exit before the result", .func = Cases.case07 },
+        .{ .name = "a narrowing whose lease is not written is applied by the running helper all the same, and asked again until its lease is", .func = Cases.case08 },
+        .{ .name = "on a Mac: a launchd helper's job is written and bootstrapped through launchctl, and booted out once stopped", .func = Cases.case10 },
+        .{ .name = "a helper in a scope that outlived the engine is adopted by its lock and socket, and hands the monitor its lifeline", .func = Cases.case11 },
+        .{ .name = "a fork gets its source's SSH key and no pinned host key: it makes its own at its first boot", .func = Cases.case12 },
+        .{ .name = "on a Mac: a launchd helper that gives no lifeline is not started: the engine could not end its gvproxy", .func = Cases.case13 },
+        .{ .name = "a secret is attached, detached and deleted on every holder, and a holder that fails the wipe fails the delete", .func = Cases.case14 },
+        .{ .name = "an import has a thread of its own: a hung one holds no worker, is the same request when issued again, and letting the driver go kills its ssh and answers nothing", .func = Cases.case15 },
+        .{ .name = "adopted v4 helper refuses widening v5-only calls without markStale, and fails closed with markStale without lease rollback on narrowing", .func = Cases.case16 },
+        .{ .name = "a helper adopted after a restart whose lease is behind a narrowing, or holds a secret detached, is stopped; one whose lease holds the row runs on", .func = Cases.case17 },
+        .{ .name = "a secret attached again lifts its detach from the computer's mark, by attach and by start alike", .func = Cases.case18 },
+        .{ .name = "a claim whose maker is gone gives a setup nothing: the computer of that name is the base's", .func = Cases.case19 },
+        .{ .name = "a running v4 helper is adopted without markStale, takes compatible updates in v4, refuses v5-only capabilities without dying, and upgrades to v5 on stop and start", .func = Cases.case20 },
+        .{ .name = "a policy reaches the lease and the running helper; a stopped computer's lease alone, read when it starts", .func = Cases.case21 },
+        .{ .name = "a revoke the engine confirms while no helper runs is never undone by a start that took the policy before it", .func = Cases.case22 },
+        .{ .name = "a setup stopped once it took a claim finishes from it when issued again, and never falls back to the base", .func = Cases.case23 },
+        .{ .name = "a mark on a computer's lease is lifted by any lease written past it, and goes with the computer", .func = Cases.case24 },
+        .{ .name = "a restore whose swap committed before the engine stopped, its lease not yet written, is the same request", .func = Cases.case25 },
+        .{ .name = "an import's result carries what the Mac sent: done, a commit whose session was lost given up, and a source that does not read failed with nothing sent", .func = Cases.case26 },
+        .{ .name = "an import the driver cannot take or place ends given up: an earlier issue of it may have placed it", .func = Cases.case27 },
+        .{ .name = "B2/B10/B20f: HelperDriver forwards env_var and fork_id and tracks paused_by_fault", .func = Cases.case28 },
+        .{ .name = "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline", .func = Cases.case29 },
+        .{ .name = "a helper the monitor reaches again is said to listen again, of its generation, and asked again of what it holds", .func = Cases.case30 },
+        .{ .name = "a helper adopted after a restart that refuses its lifeline while gvproxy starts again is asked again, and its line taken", .func = Cases.case31 },
+        .{ .name = "after a narrowing ended its lifeline, the fresh line of the restarted gvproxy is taken, and the next narrowing ends it", .func = Cases.case32 },
+        .{ .name = "a narrowing that reaches neither its lease nor the running helper stops the helper, whose gvproxy runs on that lease no more", .func = Cases.case33 },
+        .{ .name = "a setup gives the computer the base's SSH key and pins the base's host key, private to the user", .func = Cases.case34 },
+        .{ .name = "letting the driver go stops a start that waits for its helper, and answers nothing after", .func = Cases.case35 },
+        .{ .name = "a fork of a running source is made by its helper, from the checkpoint asked, in the fork's own folder", .func = Cases.case36 },
+        .{ .name = "a setup makes the computer's private folder, its disk from the base, its lease and its SSH entry", .func = Cases.case37 },
+        .{ .name = "a service granted reaches the lease and the running helper with its grant's id, and a revoke takes it out of both", .func = Cases.case38 },
+        .{ .name = "a narrowing that cannot be handed to a worker cuts gvproxy at once and stops the helper", .func = Cases.case39 },
+        .{ .name = "a widening the running helper does not apply leaves the lease as it was, and one a newer policy passed fails", .func = Cases.case40 },
+        .{ .name = "what a running helper says unasked reaches the sink, and its exit once its lock is free", .func = Cases.case41 },
+        .{ .name = "a narrowing that fails while the engine holds no lifeline takes the fresh one and ends it at once", .func = Cases.case42 },
+        .{ .name = "a computer the engine holds as running whose helper ended while no engine ran is seen gone", .func = Cases.case43 },
+        .{ .name = "a start leases the generation and its policy, finds its helper booted, and hands it every secret attached", .func = Cases.case44 },
+        .{ .name = "a start whose helper cannot be launched is given up, its lease fenced, and fails since the lock is free", .func = Cases.case45 },
+        .{ .name = "HelperDriver.includesEntries returns true after ssh.include.installRavine and sshInfo uses ravine.conf fallback when present", .func = Cases.case46 },
+        .{ .name = "a newer unknown lease version (v99) on disk is never silently corrupted or overwritten", .func = Cases.case47 },
+        .{ .name = "an answer no helper is there to take is given up, never failed: its line stays answered and is sent again", .func = Cases.case48 },
+        .{ .name = "a port opens with its sign-in's link, a port taken is port_busy, a port closes, and a link opens in the browser", .func = Cases.case49 },
+        .{ .name = "a setup whose base disk does not read fails, and leaves no disk", .func = Cases.case50 },
+        .{ .name = "with no view or no sink, an effect that needs one fails at once", .func = Cases.case51 },
+        .{ .name = "a computer's SSH: its alias, its user, and a command that names Ravine's entries until the user's settings include them first", .func = Cases.case52 },
+        .{ .name = "setup with auto_prepare_base_image reports offline status when unreachable", .func = Cases.case53 },
+    };
+
+    const workers_max = 16;
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_workers: usize = @min(workers_max, @min(cases.len, @max(cpus * 2, @as(usize, 4))));
+    var next_case: std.atomic.Value(usize) = .init(0);
+    const Worker = struct {
+        next: *std.atomic.Value(usize),
+        err: ?anyerror = null,
+        failed_name: []const u8 = "",
+
+        fn run(self: *@This()) void {
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= cases.len) return;
+                cases[idx].func() catch |e| {
+                    self.err = e;
+                    self.failed_name = cases[idx].name;
+                    return;
+                };
+            }
+        }
+    };
+    var workers: [workers_max]Worker = undefined;
+    var threads: [workers_max]std.Thread = undefined;
+    for (0..n_workers) |w| {
+        workers[w] = .{ .next = &next_case };
+        threads[w] = try std.Thread.spawn(.{}, Worker.run, .{&workers[w]});
     }
-
-    // (b2) Narrowing v5-only rule (!supportsPolicyVersion) on adopted v4 helper triggers markStale
-    // fail-closed so the v4 helper is cut and stopped.
-    {
-        var b: Bench = undefined;
-        try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
-        defer b.deinit();
-        try b.setUp(2, "rules-v4", .limited);
-        var dir_buf: sys.PathBuf = undefined;
-        const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
-
-        var v4: lease_mod.Lease = .{ .computer = 2, .generation = 1, .run = true, .effect = 1 };
-        v4.policy = .{ .epoch = 1, .mode = .limited };
-        try lease_mod.writeForVersion(dir, &v4, 4);
-
-        var f: Fake = undefined;
-        try b.fake(&f, 2);
-        defer f.stop();
-
-        b.computerRow(0).state = .running;
-        b.computerRow(0).helper_gen = 1;
-        b.driver.driver().setView(b.world.view());
-
-        try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
-        try testing.expect(!b.driver.leaseStale(2));
-        try testing.expectEqual(@as(u16, 4), b.driver.watchedLeaseVersion(2));
-
-        const v5_deny: api.Rule = .{
-            .id = try api.RuleId.init("deny-svc"),
-            .action = .deny,
-            .host = .{},
-            .method = .{},
-            .path = .{},
-            .reason = .{},
-            .service = 11434,
-        };
-        try testing.expectEqual(failed, try b.run(.{ .change_rules = .{
-            .change = .{ .computer = cid(2), .edit = .{ .add = v5_deny } },
-            .epoch = 2,
-            .narrowing = true,
-        } }));
-        try testing.expect(b.driver.leaseStale(2));
-        try testing.expect(f.linesEnded(1, 1000) >= 1);
-        try testing.expect(stoppedWithin(&f, 3000));
-    }
+    for (threads[0..n_workers]) |*t| t.join();
+    for (workers[0..n_workers]) |w| if (w.err) |e| {
+        std.debug.print("helper_test parallel case failed: {s}\n", .{w.failed_name});
+        return e;
+    };
 }

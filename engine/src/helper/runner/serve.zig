@@ -74,7 +74,8 @@ pub const Conn = struct {
                 // A write to a monitor waits at most this long. macOS lets a send to a Unix
                 // socket whose peer stopped reading wait in spite of MSG_DONTWAIT: the bound is
                 // what keeps an event from holding up the server.
-                const tv: c.timeval = .{ .sec = 0, .usec = monitor_send_ms * 1000 };
+                const ms = conn.server.monitor_send_ms;
+                const tv: c.timeval = .{ .sec = @intCast(ms / 1000), .usec = @intCast((ms % 1000) * 1000) };
                 _ = c.setsockopt(conn.fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &tv, @sizeOf(c.timeval));
                 conn.monitor.store(true, .release);
             },
@@ -116,6 +117,10 @@ pub const Server = struct {
     thread: ?std.Thread = null,
     /// Connections closed at once for want of a slot or of memory.
     turned_away: u64 = 0,
+    /// How long one write to a monitor may wait before the monitor is ended.
+    monitor_send_ms: u32 = monitor_send_ms,
+    /// Extra time `push` waits for a monitor's write lock beyond `monitor_send_ms`.
+    monitor_lock_grace_ms: u32 = 100,
 
     /// Serves `listener`, which it owns from here, until `stop`.
     pub fn start(s: *Server) StartError!void {
@@ -167,7 +172,7 @@ pub const Server = struct {
             // A reply being written to the monitor is waited for, briefly: it is bounded by the
             // monitor's own send time. One that does not end in that time, or a monitor that does
             // not read, is ended rather than waited on: no event ever holds up the server.
-            if (!lockWithin(&conn.write_mutex, monitor_send_ms + 100)) {
+            if (!lockWithin(&conn.write_mutex, s.monitor_send_ms + s.monitor_lock_grace_ms)) {
                 _ = c.shutdown(conn.fd, 2);
                 continue;
             }

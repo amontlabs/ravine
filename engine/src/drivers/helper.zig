@@ -109,6 +109,8 @@ pub const Config = struct {
     base_image_spec: ?base_image.ImageSpec = null,
     /// Optional offline prep helper runner override for tests.
     base_prep_runner: ?base_image.PrepRunner = null,
+    /// How often offline base-image prep polls its helper (defaults to `base_image.Config`'s 250 ms).
+    base_prep_poll_ms: u32 = 250,
     launch_mode: LaunchMode = .direct,
     /// The program launchd jobs are asked through.
     launchctl_path: []const u8 = launchd.launchctl,
@@ -144,6 +146,8 @@ pub const Config = struct {
     poll_ms: u32 = 50,
     /// Worker threads, from 1 to `workers_max`.
     workers: u8 = 4,
+    /// Import worker threads, from 1 to `import_threads`.
+    import_workers: usize = import_threads,
     /// Where an import's scripts run in place of the computer's SSH: a test gives a local guest.
     /// Null in the engine.
     import_guest: ?import.Guest = null,
@@ -152,6 +156,8 @@ pub const Config = struct {
     /// How long an import waits for its computer to answer on SSH before it sends anything: a
     /// start is done once the helper booted, and sshd inside comes up seconds later.
     import_ssh_wait_ms: u32 = 120_000,
+    /// How long `waitSsh` waits between failed SSH tries.
+    import_ssh_retry_ms: u32 = 1_000,
 };
 
 pub const workers_max = 8;
@@ -562,7 +568,8 @@ pub const HelperDriver = struct {
         }
         // With fewer import threads, imports wait for one; with none, every import gives up at
         // once (`issue`).
-        for (&self.importers) |*t| {
+        const n_imp: usize = @min(@max(self.config.import_workers, 1), import_threads);
+        for (self.importers[0..n_imp]) |*t| {
             t.* = std.Thread.spawn(.{}, importerMain, .{self}) catch |err| switch (err) {
                 error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => break,
             };
@@ -1079,7 +1086,7 @@ pub const HelperDriver = struct {
             const now = sys.tryAwakeNs() catch return;
             if (now -| started > bound) return;
             var waited: u32 = 0;
-            while (waited < 1_000) : (waited += self.config.poll_ms) {
+            while (waited < self.config.import_ssh_retry_ms) : (waited += self.config.poll_ms) {
                 if (self.stopped()) return error.Stopping;
                 sys.sleepMs(self.config.poll_ms);
             }
@@ -1298,6 +1305,7 @@ pub const HelperDriver = struct {
                     .spec = self.config.base_image_spec orelse .{},
                     .read_env_overrides = self.config.base_image_spec == null,
                     .stopping = &self.stopping,
+                    .poll_ms = self.config.base_prep_poll_ms,
                     .prep_runner = self.config.base_prep_runner,
                 }) catch |err| switch (err) {
                     error.NoSpace => return .{ .failed = .disk_too_small },

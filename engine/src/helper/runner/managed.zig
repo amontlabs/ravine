@@ -136,6 +136,12 @@ pub const Options = struct {
     tick_ms: u32 = 250,
     /// The link of the computer's lines to the engine's recorder.
     record: record_mod.Options = .{},
+    /// What a `signin.sock` sender has to finish its frame.
+    links_frame_timeout_ms: u32 = signin_mod.frame_timeout_ms,
+    /// What a `ca.sock` reader has to take the authority PEM and close.
+    ca_send_timeout_ms: u32 = net_mod.ca_send_timeout_ms,
+    /// How long each callback port's listener pump waits before checking for close.
+    callback_pump_ms: u32 = 200,
 };
 
 pub const Claimed = enum {
@@ -297,7 +303,7 @@ pub const Runner = struct {
             .hex = undefined,
             .helper = .init(opts.computer, opts.generation),
             .attached = .{ .computer = opts.computer },
-            .net = .{ .gpa = gpa, .computer_text = undefined, .roots = opts.roots },
+            .net = .{ .gpa = gpa, .computer_text = undefined, .roots = opts.roots, .ca_send_timeout_ms = opts.ca_send_timeout_ms },
         };
         lease.hex16(&r.hex, opts.computer);
         r.net.computer_text = r.hex;
@@ -571,6 +577,7 @@ pub const Runner = struct {
             error.WriteFailed => {},
         };
         try r.ports.init(r.gpa, &r.server, r.dir());
+        r.ports.pump_ms = r.opts.callback_pump_ms;
         try r.reached.init(r.gpa, &r.server, r.dir(), r.opts.computer);
         r.reached.boundary = .{ .ctx = r, .connect_fn = previewConnect, .refuse_fn = previewRefuse };
         r.ports_ready = true;
@@ -586,7 +593,11 @@ pub const Runner = struct {
         };
         r.serving = true;
         var sb: sys.PathBuf = undefined;
-        r.links = .{ .server = &r.server, .listener = try control.Listener.open(try r.pathIn(&sb, "signin.sock")) };
+        r.links = .{
+            .server = &r.server,
+            .listener = try control.Listener.open(try r.pathIn(&sb, "signin.sock")),
+            .frame_timeout_ms = r.opts.links_frame_timeout_ms,
+        };
         r.links.start() catch |err| {
             r.links.listener.close();
             return err;

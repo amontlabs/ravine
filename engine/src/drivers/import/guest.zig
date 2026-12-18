@@ -728,6 +728,9 @@ pub const LocalGuest = struct {
     lost_before: ?Step = null,
     /// A computer that takes the whole input, then prints a byte every 50 ms and never ends.
     chatter: ?Step = null,
+    /// Optional folder prepended to `PATH` for tests (for example, a no-op `sync` stub so local
+    /// tests do not stall on host-wide `sync(2)`). Never used by `SshGuest` or `RemoteGuest`.
+    path_prefix: ?[]const u8 = null,
 
     fn start(g: *const LocalGuest, gpa: std.mem.Allocator, step: Step, args: []const []const u8) StartError!Process {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -745,8 +748,12 @@ pub const LocalGuest = struct {
             try std.fmt.allocPrint(arena, "( {s} ) >/dev/null; exit 255", .{line})
         else
             line;
+        const path_env = if (g.path_prefix) |prefix|
+            try std.fmt.allocPrint(arena, "PATH={s}:/usr/bin:/bin", .{prefix})
+        else
+            "PATH=/usr/bin:/bin";
         var env: std.ArrayList([]const u8) = .empty;
-        try env.appendSlice(arena, &.{ try std.fmt.allocPrint(arena, "HOME={s}", .{g.home}), "PATH=/usr/bin:/bin", "LANG=C" });
+        try env.appendSlice(arena, &.{ try std.fmt.allocPrint(arena, "HOME={s}", .{g.home}), path_env, "LANG=C" });
         if (g.portable) try env.append(arena, "RAVINE_IMPORT_PORTABLE=1");
         return Process.start(gpa, "/bin/sh", &.{ "sh", "-c", run }, env.items);
     }
@@ -891,10 +898,6 @@ fn stageThenCommit(b: *fixture.GuestBox) !void {
     try testing.expect(try b.exists("deep/er/app/f"));
 }
 
-test "stage then commit places the folder; a second commit says done" {
-    try fixture.eachGuest(stageThenCommit);
-}
-
 fn destinationBefore(b: *fixture.GuestBox) !void {
     try b.shOk("mkdir app && ln -s nowhere lnk");
     const archive = try smallArchive(testing.allocator, "x");
@@ -905,10 +908,6 @@ fn destinationBefore(b: *fixture.GuestBox) !void {
     // A link at the destination, even one to nowhere, is a destination that exists.
     const s2 = try b.step(.stage, &.{ "a1", "02", "lnk", "10" }, archive);
     try testing.expectEqual(@as(u8, exit_destination_exists), s2.code);
-}
-
-test "a destination there before the stage is refused with 73 and nothing is staged" {
-    try fixture.eachGuest(destinationBefore);
 }
 
 fn destinationMadeMeanwhile(b: *fixture.GuestBox) !void {
@@ -934,10 +933,6 @@ fn destinationMadeMeanwhile(b: *fixture.GuestBox) !void {
     try b.shOk("[ \"$(cat file)\" = theirs ]");
 }
 
-test "files imported: a destination made between stage and commit fails the commit with 73 and stays as it was" {
-    try fixture.eachGuest(destinationMadeMeanwhile);
-}
-
 fn diskFull(b: *fixture.GuestBox) !void {
     const archive = try smallArchive(testing.allocator, "x");
     defer testing.allocator.free(archive);
@@ -945,10 +940,6 @@ fn diskFull(b: *fixture.GuestBox) !void {
     try testing.expectEqual(@as(u8, exit_disk_full), s.code);
     try testing.expect(!try b.exists(".ravine/import/a1.01.stage"));
     try testing.expect(!try b.exists("app"));
-}
-
-test "a stage that would not fit the free space ends 75 and leaves nothing" {
-    try fixture.eachGuest(diskFull);
 }
 
 fn cutArchive(b: *fixture.GuestBox) !void {
@@ -970,10 +961,6 @@ fn cutArchive(b: *fixture.GuestBox) !void {
     try testing.expect(!try b.exists(".ravine/import/a1.02.stage"));
 }
 
-test "files imported: a cut archive leaves no stage and no destination" {
-    try fixture.eachGuest(cutArchive);
-}
-
 fn hangUpBetweenRenameAndMark(b: *fixture.GuestBox) !void {
     const archive = try smallArchive(testing.allocator, "z");
     defer testing.allocator.free(archive);
@@ -989,10 +976,6 @@ fn hangUpBetweenRenameAndMark(b: *fixture.GuestBox) !void {
     try testing.expect(try b.exists(".ravine/import/a1.01.done"));
     try testing.expect(!try b.exists(".ravine/import/a1.01.committing"));
     try testing.expect(!try b.exists(".ravine/import/a1.01.stage"));
-}
-
-test "files imported: a commit cut between rename and mark ends done on retry" {
-    try fixture.eachGuest(hangUpBetweenRenameAndMark);
 }
 
 fn markNotWritten(b: *fixture.GuestBox) !void {
@@ -1016,10 +999,6 @@ fn markNotWritten(b: *fixture.GuestBox) !void {
     try testing.expect(try b.exists(".ravine/import/a1.01.done"));
 }
 
-test "files imported: a commit that cannot write its mark says so with its own code, and ends done once it can" {
-    try fixture.eachGuest(markNotWritten);
-}
-
 fn lockNotOpened(b: *fixture.GuestBox) !void {
     // Only a computer with `flock` takes the lock: the portable run on a Mac holds none.
     const has = try b.sh("command -v flock >/dev/null 2>&1");
@@ -1037,10 +1016,6 @@ fn lockNotOpened(b: *fixture.GuestBox) !void {
     const s2 = try b.step(.stage, &.{ "a1", "01", "app", "10" }, archive);
     try testing.expectEqual(@as(u8, 0), s2.code);
     try testing.expect(try b.exists(".ravine/import/a1.01.stage/item/f"));
-}
-
-test "files imported: a lock that cannot be opened is said with the scripts' own code, and stages nothing" {
-    try fixture.eachGuest(lockNotOpened);
 }
 
 fn staleStages(b: *fixture.GuestBox) !void {
@@ -1062,10 +1037,6 @@ fn staleStages(b: *fixture.GuestBox) !void {
     try testing.expectEqual(@as(u8, exit_no_stage), c1.code);
 }
 
-test "stale stages and other imports' markers are removed by the next stage" {
-    try fixture.eachGuest(staleStages);
-}
-
 fn badArguments(b: *fixture.GuestBox) !void {
     for ([_][3][]const u8{ .{ "A1", "01", "app" }, .{ "a1", "", "app" }, .{ "a1", "01", "/etc" }, .{ "a1", "01", "-rf" } }) |args| {
         const c1 = try b.step(.commit, &args, "");
@@ -1073,123 +1044,6 @@ fn badArguments(b: *fixture.GuestBox) !void {
     }
     const s = try b.step(.stage, &.{ "a1", "01", "app", "12k" }, "");
     try testing.expectEqual(@as(u8, exit_internal), s.code);
-}
-
-test "arguments the engine never sends are refused before anything is touched" {
-    try fixture.eachGuest(badArguments);
-}
-
-test "the scripts refuse to run where they cannot hold the lock or rename without replacing" {
-    // A Mac has no `flock` and no GNU `mv`: without the portable relaxation, both scripts answer 70.
-    if (!sys.is_darwin) return;
-    var box = try fixture.GuestBox.local(.{ .portable = false });
-    defer box.deinit();
-    const archive = try smallArchive(testing.allocator, "x");
-    defer testing.allocator.free(archive);
-    const s = try box.step(.stage, &.{ "a1", "01", "app", "10" }, archive);
-    try testing.expectEqual(@as(u8, exit_internal), s.code);
-    const c1 = try box.step(.commit, &.{ "a1", "01", "app" }, "");
-    try testing.expectEqual(@as(u8, exit_internal), c1.code);
-}
-
-test "the ssh command line passes the proxy's own check, for its computer only" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const g: SshGuest = .{
-        .ravine = "/usr/local/bin/ravine",
-        .dir = "/Users/me/Library/Application Support/Ravine/computers/c-0000000000000007",
-        .computer = 7,
-        .user = "ravine",
-    };
-    const list = try g.argv(arena, "sh -c 'true' ravine-import");
-    try testing.expectEqualStrings("/usr/bin/ssh", list[0]);
-    try testing.expectEqualStrings("-F", list[1]);
-    try testing.expectEqualStrings("/dev/null", list[2]);
-    try testing.expectEqualStrings("ravine-7", list[list.len - 2]);
-    try testing.expectEqualStrings("sh -c 'true' ravine-import", list[list.len - 1]);
-    const has = struct {
-        fn f(l: []const []const u8, want: []const u8) bool {
-            for (l) |a| if (std.mem.eql(u8, a, want)) return true;
-            return false;
-        }
-    }.f;
-    for ([_][]const u8{ "ProxyCommand=\"/usr/local/bin/ravine\" proxy 7", "ProxyUseFdpass=yes", "HostKeyAlias=ravine-7", "StrictHostKeyChecking=yes", "BatchMode=yes", "ClearAllForwardings=yes", "ForwardAgent=no", "ControlMaster=no", "ControlPath=none", "ServerAliveInterval=5", "ServerAliveCountMax=6", "ConnectTimeout=15", "GlobalKnownHostsFile=/dev/null", "User=ravine", "UserKnownHostsFile=\"/Users/me/Library/Application Support/Ravine/computers/c-0000000000000007/ssh/known_hosts\"" }) |want| {
-        try testing.expect(has(list, want));
-    }
-    // ssh itself reads the command line as `ravine proxy` will: allowed, for computer 7 only.
-    var out: [65536]u8 = undefined;
-    const got = try ssh.effective.run(testing.allocator, &out, "/usr/bin/ssh", list[1..]);
-    switch (ssh.guard.judge(got, .{ .computer = 7 })) {
-        .allowed => |f| try testing.expect(f.fdpass),
-        .refused => |r| {
-            std.debug.print("refused: {s} {s}\n", .{ r.key, r.value });
-            return error.TestUnexpectedResult;
-        },
-    }
-    switch (ssh.guard.judge(got, .{ .computer = 8 })) {
-        .allowed => return error.TestUnexpectedResult,
-        .refused => |r| try testing.expectEqual(ssh.guard.Reason.other_computer, r.reason),
-    }
-    // The same command line with the data directory given to the proxy.
-    const with_data: SshGuest = .{ .ravine = g.ravine, .dir = g.dir, .computer = 7, .user = "ravine", .data_dir = "/Users/me/ravine data" };
-    const list2 = try with_data.argv(arena, "true");
-    const got2 = try ssh.effective.run(testing.allocator, &out, "/usr/bin/ssh", list2[1..]);
-    switch (ssh.guard.judge(got2, .{ .computer = 7 })) {
-        .allowed => {},
-        .refused => return error.TestUnexpectedResult,
-    }
-    // A text that would break out of the quotes of the options is refused.
-    const bad: SshGuest = .{ .ravine = "/usr/local/bin/ravine\" -oProxyCommand=x", .dir = "/x", .computer = 7, .user = "ravine" };
-    try testing.expectError(error.BadArgument, bad.argv(arena, "true"));
-}
-
-test "a session past its deadline is killed, its whole group with it" {
-    var stop: std.atomic.Value(bool) = .init(false);
-    // A child that never reads and never prints, with a grandchild in its group.
-    const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30 & sleep 30" }, &.{"PATH=/usr/bin:/bin"});
-    var s = Session.begin(proc, &stop, .{ .first_ms = 60, .stall_ms = 60 });
-    try testing.expectError(error.TimedOut, s.finish());
-    // Nothing of the group is left.
-    var left: usize = 0;
-    while (left < 50 and c.kill(-proc.pid, @fromBackingInt(@intCast(0))) == 0) : (left += 1) sys.sleepMs(1);
-    try testing.expect(c.kill(-proc.pid, @fromBackingInt(@intCast(0))) != 0);
-    // A child that reads nothing: the stream's writes end at the first deadline.
-    const proc2 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30" }, &.{"PATH=/usr/bin:/bin"});
-    var s2 = Session.begin(proc2, &stop, .{ .first_ms = 60, .stall_ms = 60 });
-    const big = try testing.allocator.alloc(u8, 4 << 20);
-    defer testing.allocator.free(big);
-    @memset(big, 0);
-    try testing.expectError(error.WriteFailed, s2.writeAll(big));
-    try testing.expectEqual(Session.Failure.timed_out, s2.failure.?);
-    s2.abort();
-    // `stopping` ends a session at once.
-    const proc3 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30" }, &.{"PATH=/usr/bin:/bin"});
-    var s3 = Session.begin(proc3, &stop, .{});
-    stop.store(true, .release);
-    try testing.expectError(error.Stopping, s3.finish());
-}
-
-test "a child that prints and never takes the stream is ended by its deadlines, whatever it prints" {
-    var stop: std.atomic.Value(bool) = .init(false);
-    var dog: Watchdog = .{ .flag = &stop, .ms = 10_000 };
-    try dog.start();
-    defer dog.stop();
-    const chatter = "while :; do printf x; sleep 0.01; done";
-    // While the stream is written: what the child prints never moves the clock on.
-    const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", chatter }, &.{"PATH=/usr/bin:/bin"});
-    var s = Session.begin(proc, &stop, .{ .first_ms = 80, .stall_ms = 80 });
-    const big = try testing.allocator.alloc(u8, 4 << 20);
-    defer testing.allocator.free(big);
-    @memset(big, 0);
-    try testing.expectError(error.WriteFailed, s.writeAll(big));
-    try testing.expectEqual(Session.Failure.timed_out, s.failure.?);
-    s.abort();
-    // Once the input is closed, waiting for its end: the same.
-    const proc2 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "cat >/dev/null; " ++ chatter }, &.{"PATH=/usr/bin:/bin"});
-    var s2 = Session.begin(proc2, &stop, .{ .first_ms = 80, .stall_ms = 80 });
-    try testing.expectError(error.TimedOut, s2.finish());
-    try testing.expect(!stop.load(.acquire));
 }
 
 test "a stage's whole bound grows with what it sends, fits 16 GiB at the floor rate, and saturates" {
@@ -1200,23 +1054,6 @@ test "a stage's whole bound grows with what it sends, fits 16 GiB at the floor r
     try testing.expect(big.total_ms < std.math.maxInt(u32));
     try testing.expectEqual(@as(u32, std.math.maxInt(u32)), d.of(std.math.maxInt(u64), std.math.maxInt(u64)).total_ms);
     try testing.expectEqual(d.stall_ms, big.stall_ms);
-}
-
-test "a child that takes the stream slowly but steadily is ended by the session's whole bound" {
-    var stop: std.atomic.Value(bool) = .init(false);
-    var dog: Watchdog = .{ .flag = &stop, .ms = 10_000 };
-    try dog.start();
-    defer dog.stop();
-    const slow = "while :; do dd bs=4096 count=1 of=/dev/null 2>/dev/null; sleep 0.01; done";
-    const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", slow }, &.{"PATH=/usr/bin:/bin"});
-    var s = Session.begin(proc, &stop, .{ .first_ms = 400, .stall_ms = 400, .total_ms = 120 });
-    const big = try testing.allocator.alloc(u8, 16 << 20);
-    defer testing.allocator.free(big);
-    @memset(big, 0);
-    try testing.expectError(error.WriteFailed, s.writeAll(big));
-    try testing.expectEqual(Session.Failure.timed_out, s.failure.?);
-    s.abort();
-    try testing.expect(!stop.load(.acquire));
 }
 
 /// A guest home and a folder of programs that go first on the scripts' PATH, for a script run
@@ -1261,66 +1098,6 @@ const Bin = struct {
     }
 };
 
-test "a disk found full is told from tar's other failures whatever the computer's language" {
-    var b = try Bin.make();
-    defer b.deinit();
-    // A tar that fails as on a full disk, in the language its environment asks for.
-    try b.program("tar",
-        \\#!/bin/sh
-        \\cat >/dev/null
-        \\if [ "${LC_ALL:-}" = C ]; then echo 'tar: item/f: Cannot write: No space left on device' >&2
-        \\else echo 'tar: item/f: Ecriture impossible: plus de place sur le disque' >&2; fi
-        \\exit 2
-        \\
-    );
-    const archive = try smallArchive(testing.allocator, "x");
-    defer testing.allocator.free(archive);
-    const french = [_][]const u8{ "LANG=fr_FR.UTF-8", "LC_ALL=fr_FR.UTF-8", "LC_MESSAGES=fr_FR.UTF-8" };
-    const r = try b.run(.stage, &.{ "a1", "01", "app", "10" }, archive, &french);
-    defer testing.allocator.free(r.out);
-    try testing.expectEqual(@as(u8, exit_disk_full), r.code);
-    try testing.expect(!try b.exists(".ravine/import/a1.01.stage"));
-}
-
-test "the stage is flushed to the computer's disk before it says staged, and the rename and its mark before the commit says done" {
-    var b = try Bin.make();
-    defer b.deinit();
-    // A sync that records what was on the disk when it ran.
-    try b.program("sync",
-        \\#!/bin/sh
-        \\{ printf sync
-        \\  [ -e "$HOME/.ravine/import/a1.01.stage/item/f" ] && printf ' staged'
-        \\  [ -e "$HOME/app/f" ] && printf ' placed'
-        \\  [ -e "$HOME/.ravine/import/a1.01.done" ] && printf ' marked'
-        \\  echo; } >> "$HOME/synced"
-        \\
-    );
-    const archive = try smallArchive(testing.allocator, "x");
-    defer testing.allocator.free(archive);
-    const s = try b.run(.stage, &.{ "a1", "01", "app", "10" }, archive, &.{});
-    defer testing.allocator.free(s.out);
-    try testing.expectEqual(@as(u8, 0), s.code);
-    try testing.expectEqualStrings("staged\n", s.out);
-    const c1 = try b.run(.commit, &.{ "a1", "01", "app" }, "", &.{});
-    defer testing.allocator.free(c1.out);
-    try testing.expectEqual(@as(u8, 0), c1.code);
-    try testing.expectEqualStrings("done\n", c1.out);
-    const synced = try b.tmp.readFile(testing.allocator, "home", "synced");
-    defer testing.allocator.free(synced);
-    try testing.expectEqualStrings("sync staged\nsync placed\nsync placed marked\n", synced);
-    // Each flush comes before the word that says it is done.
-    const before = struct {
-        fn f(text: []const u8, first: []const u8, then: []const u8) bool {
-            const a = std.mem.indexOf(u8, text, first) orelse return false;
-            const z = std.mem.indexOf(u8, text, then) orelse return false;
-            return a < z;
-        }
-    }.f;
-    try testing.expect(before(stage_script, "flush \"$stage\"", "echo staged"));
-    try testing.expect(before(commit_script, "finish() { flush", "true > \"$marked\""));
-    try testing.expect(before(commit_script, "true > \"$marked\" || exit 70; flush", "echo done; exit 0; }"));
-}
-
 fn refusedBeforeRename(b: *fixture.GuestBox) !void {
     const archive = try smallArchive(testing.allocator, "mine");
     defer testing.allocator.free(archive);
@@ -1346,6 +1123,253 @@ fn refusedBeforeRename(b: *fixture.GuestBox) !void {
     try testing.expect(try b.exists("blocked/app/f"));
 }
 
-test "files imported: a commit refused before its rename says so with its own code and leaves the stage whole" {
-    try fixture.eachGuest(refusedBeforeRename);
+test "guest stage, commit, deadline and safety checks run concurrently" {
+    const Cases = struct {
+        fn runEach(comptime f: *const fn (*fixture.GuestBox) anyerror!void) fn () anyerror!void {
+            return struct {
+                fn go() anyerror!void {
+                    try fixture.eachGuest(f);
+                }
+            }.go;
+        }
+
+        fn sessionDeadlines() !void {
+            var stop: std.atomic.Value(bool) = .init(false);
+            // A child that never reads and never prints, with a grandchild in its group.
+            const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30 & sleep 30" }, &.{"PATH=/usr/bin:/bin"});
+            var s = Session.begin(proc, &stop, .{ .first_ms = 60, .stall_ms = 60 });
+            try testing.expectError(error.TimedOut, s.finish());
+            // Nothing of the group is left.
+            var left: usize = 0;
+            while (left < 50 and c.kill(-proc.pid, @fromBackingInt(@intCast(0))) == 0) : (left += 1) sys.sleepMs(1);
+            try testing.expect(c.kill(-proc.pid, @fromBackingInt(@intCast(0))) != 0);
+            // A child that reads nothing: the stream's writes end at the first deadline.
+            const proc2 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30" }, &.{"PATH=/usr/bin:/bin"});
+            var s2 = Session.begin(proc2, &stop, .{ .first_ms = 60, .stall_ms = 60 });
+            const big = try testing.allocator.alloc(u8, 4 << 20);
+            defer testing.allocator.free(big);
+            @memset(big, 0);
+            try testing.expectError(error.WriteFailed, s2.writeAll(big));
+            try testing.expectEqual(Session.Failure.timed_out, s2.failure.?);
+            s2.abort();
+            // `stopping` ends a session at once.
+            const proc3 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "sleep 30" }, &.{"PATH=/usr/bin:/bin"});
+            var s3 = Session.begin(proc3, &stop, .{});
+            stop.store(true, .release);
+            try testing.expectError(error.Stopping, s3.finish());
+        }
+
+        fn chatterDeadlines() !void {
+            var stop: std.atomic.Value(bool) = .init(false);
+            var dog: Watchdog = .{ .flag = &stop, .ms = 10_000 };
+            try dog.start();
+            defer dog.stop();
+            const chatter = "while :; do printf x; sleep 0.01; done";
+            // While the stream is written: what the child prints never moves the clock on.
+            const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", chatter }, &.{"PATH=/usr/bin:/bin"});
+            var s = Session.begin(proc, &stop, .{ .first_ms = 80, .stall_ms = 80 });
+            const big = try testing.allocator.alloc(u8, 4 << 20);
+            defer testing.allocator.free(big);
+            @memset(big, 0);
+            try testing.expectError(error.WriteFailed, s.writeAll(big));
+            try testing.expectEqual(Session.Failure.timed_out, s.failure.?);
+            s.abort();
+            // Once the input is closed, waiting for its end: the same.
+            const proc2 = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", "cat >/dev/null; " ++ chatter }, &.{"PATH=/usr/bin:/bin"});
+            var s2 = Session.begin(proc2, &stop, .{ .first_ms = 80, .stall_ms = 80 });
+            try testing.expectError(error.TimedOut, s2.finish());
+            try testing.expect(!stop.load(.acquire));
+        }
+
+        fn slowTotalBound() !void {
+            var stop: std.atomic.Value(bool) = .init(false);
+            var dog: Watchdog = .{ .flag = &stop, .ms = 10_000 };
+            try dog.start();
+            defer dog.stop();
+            const slow = "while :; do dd bs=4096 count=1 of=/dev/null 2>/dev/null; sleep 0.01; done";
+            const proc = try Process.start(testing.allocator, "/bin/sh", &.{ "sh", "-c", slow }, &.{"PATH=/usr/bin:/bin"});
+            var s = Session.begin(proc, &stop, .{ .first_ms = 400, .stall_ms = 400, .total_ms = 120 });
+            const big = try testing.allocator.alloc(u8, 16 << 20);
+            defer testing.allocator.free(big);
+            @memset(big, 0);
+            try testing.expectError(error.WriteFailed, s.writeAll(big));
+            try testing.expectEqual(Session.Failure.timed_out, s.failure.?);
+            s.abort();
+            try testing.expect(!stop.load(.acquire));
+        }
+
+        fn sshCommandLine() !void {
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const g: SshGuest = .{
+                .ravine = "/usr/local/bin/ravine",
+                .dir = "/Users/me/Library/Application Support/Ravine/computers/c-0000000000000007",
+                .computer = 7,
+                .user = "ravine",
+            };
+            const list = try g.argv(arena, "sh -c 'true' ravine-import");
+            try testing.expectEqualStrings("/usr/bin/ssh", list[0]);
+            try testing.expectEqualStrings("-F", list[1]);
+            try testing.expectEqualStrings("/dev/null", list[2]);
+            try testing.expectEqualStrings("ravine-7", list[list.len - 2]);
+            try testing.expectEqualStrings("sh -c 'true' ravine-import", list[list.len - 1]);
+            const has = struct {
+                fn f(l: []const []const u8, want: []const u8) bool {
+                    for (l) |a| if (std.mem.eql(u8, a, want)) return true;
+                    return false;
+                }
+            }.f;
+            for ([_][]const u8{ "ProxyCommand=\"/usr/local/bin/ravine\" proxy 7", "ProxyUseFdpass=yes", "HostKeyAlias=ravine-7", "StrictHostKeyChecking=yes", "BatchMode=yes", "ClearAllForwardings=yes", "ForwardAgent=no", "ControlMaster=no", "ControlPath=none", "ServerAliveInterval=5", "ServerAliveCountMax=6", "ConnectTimeout=15", "GlobalKnownHostsFile=/dev/null", "User=ravine", "UserKnownHostsFile=\"/Users/me/Library/Application Support/Ravine/computers/c-0000000000000007/ssh/known_hosts\"" }) |want| {
+                try testing.expect(has(list, want));
+            }
+            // ssh itself reads the command line as `ravine proxy` will: allowed, for computer 7 only.
+            var out: [65536]u8 = undefined;
+            const got = try ssh.effective.run(testing.allocator, &out, "/usr/bin/ssh", list[1..]);
+            switch (ssh.guard.judge(got, .{ .computer = 7 })) {
+                .allowed => |f| try testing.expect(f.fdpass),
+                .refused => |r| {
+                    std.debug.print("refused: {s} {s}\n", .{ r.key, r.value });
+                    return error.TestUnexpectedResult;
+                },
+            }
+            switch (ssh.guard.judge(got, .{ .computer = 8 })) {
+                .allowed => return error.TestUnexpectedResult,
+                .refused => |r| try testing.expectEqual(ssh.guard.Reason.other_computer, r.reason),
+            }
+            // The same command line with the data directory given to the proxy.
+            const with_data: SshGuest = .{ .ravine = g.ravine, .dir = g.dir, .computer = 7, .user = "ravine", .data_dir = "/Users/me/ravine data" };
+            const list2 = try with_data.argv(arena, "true");
+            const got2 = try ssh.effective.run(testing.allocator, &out, "/usr/bin/ssh", list2[1..]);
+            switch (ssh.guard.judge(got2, .{ .computer = 7 })) {
+                .allowed => {},
+                .refused => return error.TestUnexpectedResult,
+            }
+            // A text that would break out of the quotes of the options is refused.
+            const bad: SshGuest = .{ .ravine = "/usr/local/bin/ravine\" -oProxyCommand=x", .dir = "/x", .computer = 7, .user = "ravine" };
+            try testing.expectError(error.BadArgument, bad.argv(arena, "true"));
+        }
+
+        fn refuseWithoutFlockOrGnuMv() !void {
+            // A Mac has no `flock` and no GNU `mv`: without the portable relaxation, both scripts answer 70.
+            if (!sys.is_darwin) return;
+            var box = try fixture.GuestBox.local(.{ .portable = false });
+            defer box.deinit();
+            const archive = try smallArchive(testing.allocator, "x");
+            defer testing.allocator.free(archive);
+            const s = try box.step(.stage, &.{ "a1", "01", "app", "10" }, archive);
+            try testing.expectEqual(@as(u8, exit_internal), s.code);
+            const c1 = try box.step(.commit, &.{ "a1", "01", "app" }, "");
+            try testing.expectEqual(@as(u8, exit_internal), c1.code);
+        }
+
+        fn diskFullLocale() !void {
+            var b = try Bin.make();
+            defer b.deinit();
+            // A tar that fails as on a full disk, in the language its environment asks for.
+            try b.program("tar",
+                \\#!/bin/sh
+                \\cat >/dev/null
+                \\if [ "${LC_ALL:-}" = C ]; then echo 'tar: item/f: Cannot write: No space left on device' >&2
+                \\else echo 'tar: item/f: Ecriture impossible: plus de place sur le disque' >&2; fi
+                \\exit 2
+                \\
+            );
+            const archive = try smallArchive(testing.allocator, "x");
+            defer testing.allocator.free(archive);
+            const french = [_][]const u8{ "LANG=fr_FR.UTF-8", "LC_ALL=fr_FR.UTF-8", "LC_MESSAGES=fr_FR.UTF-8" };
+            const r = try b.run(.stage, &.{ "a1", "01", "app", "10" }, archive, &french);
+            defer testing.allocator.free(r.out);
+            try testing.expectEqual(@as(u8, exit_disk_full), r.code);
+            try testing.expect(!try b.exists(".ravine/import/a1.01.stage"));
+        }
+
+        fn stageAndCommitFlushed() !void {
+            var b = try Bin.make();
+            defer b.deinit();
+            // A sync that records what was on the disk when it ran.
+            try b.program("sync",
+                \\#!/bin/sh
+                \\{ printf sync
+                \\  [ -e "$HOME/.ravine/import/a1.01.stage/item/f" ] && printf ' staged'
+                \\  [ -e "$HOME/app/f" ] && printf ' placed'
+                \\  [ -e "$HOME/.ravine/import/a1.01.done" ] && printf ' marked'
+                \\  echo; } >> "$HOME/synced"
+                \\
+            );
+            const archive = try smallArchive(testing.allocator, "x");
+            defer testing.allocator.free(archive);
+            const s = try b.run(.stage, &.{ "a1", "01", "app", "10" }, archive, &.{});
+            defer testing.allocator.free(s.out);
+            try testing.expectEqual(@as(u8, 0), s.code);
+            try testing.expectEqualStrings("staged\n", s.out);
+            const c1 = try b.run(.commit, &.{ "a1", "01", "app" }, "", &.{});
+            defer testing.allocator.free(c1.out);
+            try testing.expectEqual(@as(u8, 0), c1.code);
+            try testing.expectEqualStrings("done\n", c1.out);
+            const synced = try b.tmp.readFile(testing.allocator, "home", "synced");
+            defer testing.allocator.free(synced);
+            try testing.expectEqualStrings("sync staged\nsync placed\nsync placed marked\n", synced);
+            // Each flush comes before the word that says it is done.
+            const before = struct {
+                fn f(text: []const u8, first: []const u8, then: []const u8) bool {
+                    const a = std.mem.indexOf(u8, text, first) orelse return false;
+                    const z = std.mem.indexOf(u8, text, then) orelse return false;
+                    return a < z;
+                }
+            }.f;
+            try testing.expect(before(stage_script, "flush \"$stage\"", "echo staged"));
+            try testing.expect(before(commit_script, "finish() { flush", "true > \"$marked\""));
+            try testing.expect(before(commit_script, "true > \"$marked\" || exit 70; flush", "echo done; exit 0; }"));
+        }
+    };
+
+    const CaseFn = *const fn () anyerror!void;
+    const cases = [_]CaseFn{
+        Cases.chatterDeadlines,
+        Cases.sessionDeadlines,
+        Cases.slowTotalBound,
+        Cases.runEach(stageThenCommit),
+        Cases.runEach(destinationMadeMeanwhile),
+        Cases.runEach(refusedBeforeRename),
+        Cases.runEach(markNotWritten),
+        Cases.runEach(staleStages),
+        Cases.runEach(cutArchive),
+        Cases.runEach(hangUpBetweenRenameAndMark),
+        Cases.runEach(destinationBefore),
+        Cases.runEach(badArguments),
+        Cases.runEach(diskFull),
+        Cases.runEach(lockNotOpened),
+        Cases.sshCommandLine,
+        Cases.stageAndCommitFlushed,
+        Cases.diskFullLocale,
+        Cases.refuseWithoutFlockOrGnuMv,
+    };
+    const workers_max = 8;
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_workers: usize = if (fixture.linuxHost() != null) 1 else @min(workers_max, @min(cases.len, @max(cpus, @as(usize, 1))));
+    var next_case: std.atomic.Value(usize) = .init(0);
+    const Worker = struct {
+        next: *std.atomic.Value(usize),
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= cases.len) return;
+                cases[idx]() catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        }
+    };
+    var workers: [workers_max]Worker = undefined;
+    var threads: [workers_max]std.Thread = undefined;
+    for (0..n_workers) |i| {
+        workers[i] = .{ .next = &next_case };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+    }
+    for (threads[0..n_workers]) |*t| t.join();
+    for (workers[0..n_workers]) |w| if (w.err) |e| return e;
 }

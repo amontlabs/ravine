@@ -636,8 +636,16 @@ fn writeStatus(base_dir: [:0]const u8, state: StatusState, downloaded: u64, tota
         break :blk true;
     };
     if (!ok) return;
-    sys.writeFileAtomic(base_dir, "status.json", w.buffered()) catch |err| switch (err) {
-        error.NameTooLong, error.WriteFailed => {},
+    var tmp_buf: sys.PathBuf = undefined;
+    const tmp_path = sys.pathZ(&tmp_buf, "{s}/status.json.tmp", .{base_dir}) catch return;
+    var dst_buf: sys.PathBuf = undefined;
+    const dst_path = sys.pathZ(&dst_buf, "{s}/status.json", .{base_dir}) catch return;
+    const fd = sys.open(tmp_path, .write_create) catch return;
+    const wrote = sys.writeAll(fd, w.buffered());
+    sys.close(fd);
+    wrote catch return;
+    sys.rename(tmp_path, dst_path) catch |err| switch (err) {
+        error.WriteFailed => {},
     };
 }
 
@@ -978,6 +986,7 @@ const FakePrepHelper = struct {
     host_key: ssh.hostkey.Key = ssh.hostkey.key_prefix.* ++ @as([32]u8, @splat(0x7b)),
     state: std.atomic.Value(u8) = .init(0), // 0 = running, 1 = ok, 2 = failed
     stop_flag: std.atomic.Value(bool) = .init(false),
+    wake: ?sys.Wake = null,
     thread: ?std.Thread = null,
     ssh_sock_buf: sys.PathBuf = undefined,
     ssh_sock_len: usize = 0,
@@ -1006,8 +1015,30 @@ const FakePrepHelper = struct {
         self.ctl_sock_len = launch.ctl_sock.len;
         self.state.store(0, .release);
         self.stop_flag.store(false, .release);
-        self.thread = std.Thread.spawn(.{}, threadMain, .{self}) catch return error.PrepFailed;
+        if (self.wake) |*w| {
+            w.deinit();
+            self.wake = null;
+        }
+        self.wake = sys.Wake.init() catch return error.PrepFailed;
+        self.thread = std.Thread.spawn(.{}, threadMain, .{self}) catch {
+            if (self.wake) |*w| {
+                w.deinit();
+                self.wake = null;
+            }
+            return error.PrepFailed;
+        };
         return .{ .ctx = self, .poll_fn = doPoll, .kill_and_wait_fn = doKillAndWait };
+    }
+
+    fn joinAndCloseWake(self: *FakePrepHelper) void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        if (self.wake) |*w| {
+            w.deinit();
+            self.wake = null;
+        }
     }
 
     fn doPoll(ctx: *anyopaque) ChildStatus {
@@ -1015,17 +1046,11 @@ const FakePrepHelper = struct {
         return switch (self.state.load(.acquire)) {
             0 => .running,
             1 => blk: {
-                if (self.thread) |th| {
-                    th.join();
-                    self.thread = null;
-                }
+                self.joinAndCloseWake();
                 break :blk .exited_ok;
             },
             else => blk: {
-                if (self.thread) |th| {
-                    th.join();
-                    self.thread = null;
-                }
+                self.joinAndCloseWake();
                 break :blk .exited_failed;
             },
         };
@@ -1034,10 +1059,8 @@ const FakePrepHelper = struct {
     fn doKillAndWait(ctx: *anyopaque) void {
         const self: *FakePrepHelper = @ptrCast(@alignCast(ctx));
         self.stop_flag.store(true, .release);
-        if (self.thread) |th| {
-            th.join();
-            self.thread = null;
-        }
+        if (self.wake) |*w| w.signal();
+        self.joinAndCloseWake();
         self.state.store(2, .release);
     }
 
@@ -1060,14 +1083,20 @@ const FakePrepHelper = struct {
         };
         defer sys.close(ctl_l);
 
+        const wake_fd: sys.Fd = if (self.wake) |w| w.read_fd else -1;
         // Serve SSH KEX peeks on `ssh_l` and wait for `shutdown\n` on `ctl_l`.
         while (!self.stop_flag.load(.acquire)) {
             var pfds = [_]socket.PollFd{
                 .{ .fd = ssh_l, .events = socket.poll_in, .revents = 0 },
                 .{ .fd = ctl_l, .events = socket.poll_in, .revents = 0 },
+                .{ .fd = wake_fd, .events = socket.poll_in, .revents = 0 },
             };
-            const ready = socket.pollMany(&pfds, 50) catch break;
+            const ready = socket.pollMany(&pfds, 1000) catch break;
             if (ready == 0) continue;
+            if ((pfds[2].revents & socket.poll_in) != 0) {
+                if (self.wake) |*w| w.drain();
+                continue;
+            }
             if ((pfds[0].revents & socket.poll_in) != 0) {
                 const cfd = c.accept(ssh_l, null, null);
                 if (cfd >= 0) {
@@ -1270,6 +1299,7 @@ const LocalHttpFixture = struct {
     body: []const u8,
     hits: std.atomic.Value(u32) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
+    wake: sys.Wake = undefined,
     thread: ?std.Thread = null,
 
     pub fn start(body: []const u8) !*LocalHttpFixture {
@@ -1277,6 +1307,7 @@ const LocalHttpFixture = struct {
         errdefer testing.allocator.destroy(self);
         const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
         if (fd < 0) return error.TestUnexpectedResult;
+        errdefer _ = c.close(fd);
         var one: c_int = 1;
         _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
         var addr: c.sockaddr.in = .{
@@ -1290,25 +1321,34 @@ const LocalHttpFixture = struct {
         var bound: c.sockaddr.in = undefined;
         var blen: c.socklen_t = @sizeOf(c.sockaddr.in);
         if (c.getsockname(fd, @ptrCast(&bound), &blen) != 0) return error.TestUnexpectedResult;
-        self.* = .{ .listen_fd = fd, .port = std.mem.bigToNative(u16, bound.port), .body = body };
+        var wake = try sys.Wake.init();
+        errdefer wake.deinit();
+        self.* = .{ .listen_fd = fd, .port = std.mem.bigToNative(u16, bound.port), .body = body, .wake = wake };
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
     }
 
     pub fn deinit(self: *LocalHttpFixture) void {
         self.stop.store(true, .release);
+        self.wake.signal();
+        if (self.thread) |th| th.join();
         _ = c.shutdown(self.listen_fd, c.SHUT.RDWR);
         _ = c.close(self.listen_fd);
-        if (self.thread) |th| th.join();
+        self.wake.deinit();
         testing.allocator.destroy(self);
     }
 
     fn run(self: *LocalHttpFixture) void {
         while (!self.stop.load(.acquire)) {
-            var pfd = [_]socket.PollFd{.{ .fd = self.listen_fd, .events = socket.poll_in, .revents = 0 }};
-            const ready = socket.pollMany(&pfd, 50) catch break;
+            var pfd = [_]socket.PollFd{
+                .{ .fd = self.listen_fd, .events = socket.poll_in, .revents = 0 },
+                .{ .fd = self.wake.read_fd, .events = socket.poll_in, .revents = 0 },
+            };
+            const ready = socket.pollMany(&pfd, 1000) catch break;
             if (ready == 0) continue;
+            if ((pfd[1].revents & socket.poll_in) != 0) self.wake.drain();
             if (self.stop.load(.acquire)) break;
+            if ((pfd[0].revents & socket.poll_in) == 0) continue;
             const cfd = c.accept(self.listen_fd, null, null);
             if (cfd < 0) continue;
             defer _ = c.close(cfd);
@@ -1366,7 +1406,13 @@ test "ensureReady downloads, converts, preps offline, publishes keys before disk
     var stale_dir_buf: sys.PathBuf = undefined;
     const stale_dir = try sys.pathZ(&stale_dir_buf, "{s}/prep.tmp", .{dir});
     try sys.mkdirPrivate(stale_dir);
-    try sys.writeFileAtomic(stale_dir, "stale", "leftover");
+    var stale_file_buf: sys.PathBuf = undefined;
+    const stale_file = try sys.pathZ(&stale_file_buf, "{s}/stale", .{stale_dir});
+    {
+        const sfd = try sys.open(stale_file, .write_create);
+        defer sys.close(sfd);
+        try sys.writeAll(sfd, "leftover");
+    }
 
     var fake: FakePrepHelper = .{ .gpa = gpa };
     const cfg: Config = .{
@@ -1384,7 +1430,7 @@ test "ensureReady downloads, converts, preps offline, publishes keys before disk
         .read_env_overrides = false,
         .prep_timeout_ms = 10_000,
         .shutdown_timeout_ms = 5_000,
-        .poll_ms = 20,
+        .poll_ms = 2,
         .prep_runner = fake.runner(),
     };
 
@@ -1479,7 +1525,7 @@ test "helper crash aborts prep without publishing disk.raw, and retry recovers f
         .read_env_overrides = false,
         .prep_timeout_ms = 5_000,
         .shutdown_timeout_ms = 2_000,
-        .poll_ms = 20,
+        .poll_ms = 2,
         .prep_runner = crashing.runner(),
     };
     try testing.expectError(error.PrepFailed, ensureReady(gpa, cfg_crash));
@@ -1552,14 +1598,19 @@ test "an image prepared again signs in the key the machine has and the keys of t
         .read_env_overrides = false,
         .prep_timeout_ms = 10_000,
         .shutdown_timeout_ms = 5_000,
-        .poll_ms = 20,
+        .poll_ms = 2,
         .prep_runner = fake.runner(),
     };
 
     // A list of keys that does not read lets no one in by guesswork: no image is prepared.
     var list_buf: sys.PathBuf = undefined;
     const list_path = try sys.pathZ(&list_buf, "{s}/{s}", .{ dir, ssh.clients.authorized_name });
-    try writePrivateFileFlushed(list_path, "ssh-rsa AAAA laptop\n", 0o600);
+    {
+        const lfd = try sys.open(list_path, .write_create);
+        defer sys.close(lfd);
+        try sys.writeAll(lfd, "ssh-rsa AAAA laptop\n");
+    }
+    try sys.chmod(list_path, 0o600);
     try testing.expectError(error.PrepFailed, ensureReady(gpa, cfg));
     try testing.expect(!nonEmptyRegularFile(disk_path));
     try testing.expectEqual(@as(u32, 0), fake.spawns.load(.acquire));
