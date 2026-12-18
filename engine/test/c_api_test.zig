@@ -48,11 +48,11 @@ fn str(s: []const u8) ravine.RavineStr {
     return .{ .ptr = s.ptr, .len = s.len };
 }
 
-fn waitCallEntered(handle: ravine.RavineClient, settle_ms: u32) void {
+fn waitCallEntered(handle: ravine.RavineClient, settle_ms: u32) !void {
     var backoff: support.Backoff = .{};
     const t0 = sys.tryAwakeNs() catch 0;
     while (ravine.callsIn(handle) == 0) {
-        if ((sys.tryAwakeNs() catch 0) -| t0 >= 2 * std.time.ns_per_s) break;
+        if ((sys.tryAwakeNs() catch 0) -| t0 >= 5 * std.time.ns_per_s) return error.Timeout;
         backoff.wait();
     }
     if (settle_ms > 0) sys.sleepMs(settle_ms);
@@ -1523,7 +1523,7 @@ test "a close or a stop wakes a call waiting on another thread" {
     // A follow that would wait for ever, woken by a close.
     var blocked: BlockedFollow = .{ .handle = a };
     const t = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked});
-    waitCallEntered(a, 10);
+    try waitCallEntered(a, 40);
     if (blocked.done.load(.acquire)) std.debug.print("follow returned at once: {d}\n", .{blocked.status.code});
     try testing.expect(!blocked.done.load(.acquire));
     try expectOk(ravine.ravine_client_close(a));
@@ -1540,7 +1540,7 @@ test "a close or a stop wakes a call waiting on another thread" {
     gpa.free(snap2);
     var blocked2: BlockedFollow = .{ .handle = c };
     const t2 = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked2});
-    waitCallEntered(c, 10);
+    try waitCallEntered(c, 40);
     try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     t2.join();
     try testing.expect(blocked2.done.load(.acquire));
@@ -1771,7 +1771,7 @@ test "a record query after a line hands out the lines past it, whatever the wall
     // A record of several pages, read from a line in the middle, with and without a limit.
     {
         const history = @backingInt(r.engine.state().history);
-        _ = ravine.ravine_client_close(a);
+        try expectOk(ravine.ravine_client_close(a));
         a_open = false;
         stopped = true;
         try r.stop(gpa);
@@ -2088,7 +2088,7 @@ test "AUDIT-D: a close and a stop of the library end a call that waits for an en
     // The engine is gone: each read connects again, and again, for retries × retry_delay_ms.
     var on_a: RetryingRead = .{ .handle = a };
     const ta = try std.Thread.spawn(.{}, RetryingRead.run, .{&on_a});
-    waitCallEntered(a, 15);
+    try waitCallEntered(a, 50);
     var t0 = try sys.tryAwakeNs();
     try expectOk(ravine.ravine_client_close(a));
     ta.join();
@@ -2098,7 +2098,7 @@ test "AUDIT-D: a close and a stop of the library end a call that waits for an en
 
     var on_b: RetryingRead = .{ .handle = b };
     const tb = try std.Thread.spawn(.{}, RetryingRead.run, .{&on_b});
-    waitCallEntered(b, 15);
+    try waitCallEntered(b, 50);
     t0 = try sys.tryAwakeNs();
     try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     const deinit_ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
@@ -2245,12 +2245,18 @@ test "W2B-3: a snapshot never waits behind a follow that connects again to an en
     _ = ravine.ravine_buf_free(&f.events_json);
     var reconnecting: BlockedFollow = .{ .handle = a };
     const tf = try std.Thread.spawn(.{}, BlockedFollow.run, .{&reconnecting});
-    const peer_fd: ?sys.Fd = if (try io.socket.pollReadable(wedged, 1000))
-        io.socket.acceptNext(wedged) catch null
-    else
-        null;
-    defer if (peer_fd) |fd| sys.close(fd);
-    waitCallEntered(a, 5);
+    errdefer {
+        if (a_open) {
+            _ = ravine.ravine_client_close(a);
+            a_open = false;
+        }
+        tf.join();
+        _ = ravine.ravine_buf_free(&reconnecting.status.message);
+    }
+    if (!try io.socket.pollReadable(wedged, 5000)) return error.Timeout;
+    const peer_fd = (try io.socket.acceptNext(wedged)) orelse return error.Timeout;
+    defer sys.close(peer_fd);
+    try waitCallEntered(a, 20);
 
     // The state the caller holds is there to hand out: a snapshot needs no engine.
     var snap: SnapshotCall = .{ .handle = a };
@@ -2288,7 +2294,7 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
     gpa.free(snap);
     var blocked: BlockedFollow = .{ .handle = c };
     const t = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked});
-    waitCallEntered(c, 10);
+    try waitCallEntered(c, 40);
     try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     t.join();
     ravine.useAllocator(null);

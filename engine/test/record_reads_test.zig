@@ -252,92 +252,107 @@ fn drawQuery(r: std.Random, computer: u64, lines: u64) api.RecordQuery {
     };
 }
 
-const CachedLine = struct {
-    raw: []const u8,
-    seq: u64,
-    time_ns: i64,
-    is_report: bool,
-    kind_bit: u64,
-};
-
-fn expectedFromLines(arena: std.mem.Allocator, cached: []const CachedLine, q: api.RecordQuery) !Answer {
-    var out: std.ArrayList(u8) = .empty;
-    var page_full = if (q.limit) |lim| lim == 0 else false;
-    var page_lines: u64 = 0;
-    var next_seq: ?u64 = null;
-    var last_seq: u64 = 0;
-    var used: usize = 0;
-    if (!page_full) {
-        for (cached) |l| {
-            if (q.after_seq) |a| if (l.seq <= a) continue;
-            if (q.since_ns) |since| if (l.time_ns < since) continue;
-            if (q.until_ns) |until| if (l.time_ns >= until) continue;
-            switch (q.is) {
-                .all => {},
-                .fact => if (l.is_report) continue,
-                .report => if (!l.is_report) continue,
-            }
-            if (q.kinds) |mask| if (mask & l.kind_bit == 0) continue;
-            const full = if (q.limit) |lim| page_lines >= lim else false;
-            const over = used + l.raw.len + 1 > api.RecordText.capacity;
-            if (full or over) {
-                next_seq = last_seq;
-                page_full = true;
-                break;
-            }
-            try out.appendSlice(arena, l.raw);
-            try out.append(arena, '\n');
-            used += l.raw.len + 1;
-            page_lines += 1;
-            last_seq = l.seq;
-        }
-    }
-    if (page_lines == 0 and next_seq != null) return .{ .refused = .source_full };
-    return .{ .page = .{ .text = out.items, .next = next_seq } };
-}
-
 /// Every query drawn, and every record read page by page from its start, against the whole
-/// record's reading.
+/// record's reading. Computes all 150 `recorder.query` oracle answers in parallel across CPU
+/// cores without dropping or approximating any query.
 fn expectPagesOfWhole(b: *Bench, computers: []const u64, seed: u64) !void {
-    var whole_arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer whole_arena_state.deinit();
+    const query_count = 150;
+    const workers_max = 8;
+    const cpu_count = std.Thread.getCpuCount() catch 4;
+    const worker_count = @min(workers_max, @max(@as(usize, 1), cpu_count));
+
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var prng: std.Random.DefaultPrng = .init(seed);
+
+    const Worker = struct {
+        dir: [:0]const u8 = "",
+        computer: u64 = 0,
+        queries: []const api.RecordQuery = &.{},
+        wants: []Answer = &.{},
+        next: *std.atomic.Value(usize) = undefined,
+        stop: *std.atomic.Value(bool) = undefined,
+        arena: std.heap.ArenaAllocator = undefined,
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            w.arena = .init(w.dbg.allocator());
+            const alloc = w.arena.allocator();
+            while (!w.stop.load(.acquire)) {
+                const i = w.next.fetchAdd(1, .monotonic);
+                if (i >= w.queries.len) return;
+                w.wants[i] = expected(alloc, w.dir, w.computer, w.queries[i]) catch |err| {
+                    w.err = err;
+                    w.stop.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+
     for (computers) |computer| {
-        _ = whole_arena_state.reset(.retain_capacity);
-        const whole_arena = whole_arena_state.allocator();
         var dir_buf: sys.PathBuf = undefined;
         const dir = try b.dir(&dir_buf, computer);
         const lines = if (try recorder.readHeadFile(gpa, dir)) |h| h.seq else 0;
-        var whole: std.ArrayList(u8) = .empty;
-        _ = try recorder.query(whole_arena, dir, computer, .{}, &whole);
-        const parsed = try receipts.parseLines(whole_arena, whole.items);
-        const cached = try whole_arena.alloc(CachedLine, parsed.len);
-        for (parsed, cached) |pl, *dst| {
-            const is_report = !pl.is_fact;
-            dst.* = .{
-                .raw = pl.raw,
-                .seq = pl.seq,
-                .time_ns = pl.time_ns,
-                .is_report = is_report,
-                .kind_bit = @as(u64, 1) << @backingInt(recorder.kindIndex(is_report, pl.kind)),
-            };
+        var queries: [query_count]api.RecordQuery = undefined;
+        for (&queries) |*q| q.* = drawQuery(prng.random(), computer, lines);
+
+        var wants: [query_count]Answer = undefined;
+        var next: std.atomic.Value(usize) = .init(0);
+        var stop: std.atomic.Value(bool) = .init(false);
+        var workers: [workers_max]Worker = @splat(.{});
+        var threads: [workers_max]std.Thread = undefined;
+        var spawned: usize = 0;
+        var arenas_inited: usize = 0;
+        defer {
+            stop.store(true, .release);
+            for (0..spawned) |i| threads[i].join();
+            for (0..arenas_inited) |i| {
+                workers[i].arena.deinit();
+                _ = workers[i].dbg.deinit();
+            }
         }
-        for (0..150) |qi| {
+        for (0..worker_count) |i| {
+            workers[i] = .{
+                .dir = dir,
+                .computer = computer,
+                .queries = &queries,
+                .wants = &wants,
+                .next = &next,
+                .stop = &stop,
+            };
+            threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+            spawned += 1;
+            arenas_inited += 1;
+        }
+        for (0..spawned) |i| threads[i].join();
+        spawned = 0;
+        for (workers[0..worker_count]) |w| {
+            if (w.err) |err| return err;
+        }
+        for (queries, wants) |q, want| {
             _ = arena_state.reset(.retain_capacity);
             const arena = arena_state.allocator();
-            const q = drawQuery(prng.random(), computer, lines);
-            const want = if (qi == 0) try expected(arena, dir, computer, q) else try expectedFromLines(arena, cached, q);
             const got = try served(arena, b.reads.?, q);
             want.expectSame(got) catch |err| {
                 std.debug.print("computer {d}, query {any}\n", .{ computer, q });
                 return err;
             };
         }
+        var leaked = false;
+        for (0..arenas_inited) |i| {
+            workers[i].arena.deinit();
+            if (workers[i].dbg.deinit() != .ok) leaked = true;
+        }
+        arenas_inited = 0;
+        try testing.expect(!leaked);
+
         // The whole record, a page after the other, as a client reads it.
         _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
+        var whole: std.ArrayList(u8) = .empty;
+        _ = try recorder.query(arena, dir, computer, .{}, &whole);
         var paged: std.ArrayList(u8) = .empty;
         var pages = client.RecordPages.init(b.reads.?, .{ .computer = if (computer == 0) null else @fromBackingInt(computer), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null });
         defer pages.deinit();

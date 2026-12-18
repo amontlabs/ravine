@@ -3002,7 +3002,7 @@ const Pty = struct {
         stop: std.atomic.Value(bool) = .init(false),
         thread: ?std.Thread = null,
         bytes: [16 * 1024]u8 = undefined,
-        len: usize = 0,
+        len: std.atomic.Value(usize) = .init(0),
 
         fn read(self: *Output, master: sys.Fd) void {
             var buf: [1024]u8 = undefined;
@@ -3013,9 +3013,10 @@ const Pty = struct {
                 if (n == 0) return;
                 if (n < 0) continue;
                 const got = buf[0..@intCast(n)];
-                const room = @min(got.len, self.bytes.len - self.len);
-                @memcpy(self.bytes[self.len..][0..room], got[0..room]);
-                self.len += room;
+                const cur = self.len.load(.monotonic);
+                const room = @min(got.len, self.bytes.len - cur);
+                @memcpy(self.bytes[cur..][0..room], got[0..room]);
+                self.len.store(cur + room, .release);
             }
         }
     };
@@ -3044,7 +3045,19 @@ const Pty = struct {
             t.join();
             self.output.thread = null;
         }
-        return self.output.bytes[0..self.output.len];
+        return self.output.bytes[0..self.output.len.load(.acquire)];
+    }
+
+    /// Waits until `needle` has been written by the child to the terminal.
+    fn waitShown(self: *const Pty, needle: []const u8) !void {
+        const t0 = sys.tryAwakeNs() catch 0;
+        var backoff: support.Backoff = .{};
+        while (true) {
+            const cur = self.output.len.load(.acquire);
+            if (std.mem.indexOf(u8, self.output.bytes[0..cur], needle) != null) return;
+            if ((sys.tryAwakeNs() catch 0) -| t0 > 10 * std.time.ns_per_s) return error.Timeout;
+            backoff.wait();
+        }
     }
 
     fn close(self: *const Pty) void {
@@ -3332,8 +3345,19 @@ test "a signal at the prompt puts the echo back and leaves nothing typed for the
         });
         defer child.kill(testing.io);
         try pty.waitEchoOff();
+        try pty.waitShown("\x1b[?2004h");
         try sys.writeAll(pty.master, "ghp_PARTI");
-        sys.sleepMs(30);
+        {
+            const drain_t0 = sys.tryAwakeNs() catch 0;
+            var drain_backoff: support.Backoff = .{};
+            while (true) {
+                var pending: c_int = 0;
+                if (ioctl(pty.terminal, fionread, &pending) == 0 and pending == 0) break;
+                if ((sys.tryAwakeNs() catch 0) -| drain_t0 > 5 * std.time.ns_per_s) break;
+                drain_backoff.wait();
+            }
+            sys.sleepMs(10);
+        }
         try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, sig));
         const term = try child.wait(testing.io);
         try testing.expectEqual(std.process.Child.Term{ .exited = 128 + @as(u8, @intCast(@backingInt(sig))) }, term);
@@ -3518,8 +3542,34 @@ test "CLI-AUDIT-1: a signal stops engine follow while nothing reads what it prin
         if ((sys.tryAwakeNs() catch 0) -| wait_t0 > 10 * std.time.ns_per_s) return error.Timeout;
         backoff.wait();
     }
-    _ = try io.socket.pollReadable(child.stdout.?.handle, 1000);
-    sys.sleepMs(25);
+    // Wait until stdout's pipe buffer actually fills and stops growing (proving `ravine` is
+    // blocked inside `write()` rather than still emitting after the 100-byte `.start` line).
+    if (!try io.socket.pollReadable(child.stdout.?.handle, 5000)) return error.Timeout;
+    {
+        const fill_t0 = sys.tryAwakeNs() catch 0;
+        var prev_avail: c_int = -1;
+        var stable_since: u64 = 0;
+        while (true) {
+            var avail: c_int = 0;
+            if (ioctl(child.stdout.?.handle, fionread, &avail) != 0) {
+                sys.sleepMs(250);
+                break;
+            }
+            const now = sys.tryAwakeNs() catch 0;
+            if (avail >= 16 * 1024 and avail == prev_avail) {
+                if (stable_since == 0) {
+                    stable_since = now;
+                } else if (now -| stable_since >= 25 * std.time.ns_per_ms) {
+                    break;
+                }
+            } else {
+                prev_avail = avail;
+                stable_since = 0;
+            }
+            if (now -| fill_t0 > 5 * std.time.ns_per_s) return error.Timeout;
+            sys.sleepMs(5);
+        }
+    }
     // Nothing was read: the pipe is full.
     try testing.expect(try io.socket.pollReadable(child.stdout.?.handle, 0));
     try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, .TERM));
@@ -3586,7 +3636,17 @@ test "CLI-AUDIT-3: a terminal that hangs up while a value is typed gives no valu
     // Half of a value, and no Enter: then the terminal goes away, as a window closed or a
     // connection lost.
     try sys.writeAll(master, "ghp_half");
-    sys.sleepMs(30);
+    {
+        const read_t0 = sys.tryAwakeNs() catch 0;
+        var read_backoff: support.Backoff = .{};
+        while (true) {
+            var pending: c_int = 0;
+            if (ioctl(terminal, fionread, &pending) == 0 and pending == 0) break;
+            if ((sys.tryAwakeNs() catch 0) -| read_t0 > 5 * std.time.ns_per_s) break;
+            read_backoff.wait();
+        }
+        sys.sleepMs(10);
+    }
     sys.close(master);
     master_open = false;
     reader.join();
@@ -3614,7 +3674,7 @@ test "W2B-1: a signal that stops engine follow while it prints leaves no line cu
     const out = child.stdout.?.handle;
     var got: std.ArrayList(u8) = .empty;
     defer got.deinit(gpa);
-    var piece: [1024]u8 = undefined;
+    var piece: [256]u8 = undefined;
     var signalled = false;
     while (true) {
         if (!try io.socket.pollReadable(out, 5000)) return error.Timeout;
@@ -3626,7 +3686,7 @@ test "W2B-1: a signal that stops engine follow while it prints leaves no line cu
             try testing.expectEqual(@as(c_int, 0), std.c.kill(child.id.?, .TERM));
             signalled = true;
         }
-        support.sleepUs(200);
+        support.sleepUs(1000);
     }
     try testing.expect(signalled);
     const term = try child.wait(testing.io);

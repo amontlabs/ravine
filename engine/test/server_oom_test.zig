@@ -428,12 +428,15 @@ const Rig = struct {
     }
 
     fn deinit(rig: *Rig) void {
-        for (rig.findings.items) |f| tgpa.free(f.detail);
+        for (rig.findings.items) |f| {
+            tgpa.free(f.step);
+            tgpa.free(f.detail);
+        }
         rig.findings.deinit(tgpa);
         rig.tallies.deinit(tgpa);
         rig.ends.deinit(tgpa);
         rig.sim.deinit();
-        rig.tmp.remove();
+        rig.tmp.removeWith(tgpa);
     }
 
     fn options(rig: *Rig) loop.Options {
@@ -537,8 +540,13 @@ const Rig = struct {
                 return;
             }
         }
+        const step_copy = tgpa.dupe(u8, rig.step) catch return;
+        errdefer tgpa.free(step_copy);
         const detail = std.fmt.allocPrint(tgpa, fmt, args) catch return;
-        rig.findings.append(tgpa, .{ .step = rig.step, .what = what, .mode = rig.step_mode, .at = rig.step_at, .detail = detail, .times = 1 }) catch tgpa.free(detail);
+        rig.findings.append(tgpa, .{ .step = step_copy, .what = what, .mode = rig.step_mode, .at = rig.step_at, .detail = detail, .times = 1 }) catch {
+            tgpa.free(detail);
+            tgpa.free(step_copy);
+        };
     }
 
     /// A new connection that said hello, and the welcome's last event.
@@ -782,7 +790,20 @@ fn warm(rig: *Rig, step: Step) !void {
     const call: api.ReadCall = switch (step) {
         .read => |call| call,
         .half_closed => half_closed_read,
-        .hello, .full_house, .register, .call, .driver_result, .follow_all, .fan_out, .gone_before_answer, .not_reading => return,
+        .follow_all => {
+            // Ensure a non-zero `ends` anchor has at least `follow_all_events` events after it,
+            // regardless of which earlier steps were assigned to this worker.
+            var last = try rig.lastEvent();
+            if (rig.ends.items.len == 0) try rig.ends.append(tgpa, last);
+            const anchor = rig.ends.items[0];
+            while (anchor + follow_all_events > last) {
+                _ = try rig.callOk(.{ .network = .{ .set_mode = .{ .computer = Rig.spare, .mode = rig.nextMode() } } });
+                try rig.drain();
+                last = try rig.lastEvent();
+            }
+            return;
+        },
+        .hello, .full_house, .register, .call, .driver_result, .fan_out, .gone_before_answer, .not_reading => return,
     };
     var a = try reference(rig, call);
     a.deinit();
@@ -1148,6 +1169,7 @@ fn sweep(rig: *Rig, step: Step, mode: Mode) !void {
     var name_buf: [64]u8 = undefined;
     const name = try tgpa.dupe(u8, stepName(&name_buf, step));
     errdefer tgpa.free(name);
+    defer rig.step = "";
     var tally: Tally = .{ .step = name, .mode = mode };
     try warm(rig, step);
     var at: usize = 0;
@@ -1172,6 +1194,7 @@ fn sweep(rig: *Rig, step: Step, mode: Mode) !void {
             } else |err| if (err != error.OutOfMemory) rig.find("stopped", "the loop returned {t}", .{err});
             try rig.expectNothingLeft();
             try rig.start();
+            try warm(rig, step);
         } else {
             const closed_for_memory = rig.stats().load(.closed_out_of_memory) - stats_before.get(.closed_out_of_memory);
             tally.closed += out.unanswered;
@@ -1336,9 +1359,15 @@ fn stepWeight(step: Step) usize {
     };
 }
 
-fn sweepStartStrided(rig: *Rig, name: []const u8, start_at: usize, stride: usize, keep_running: bool) !usize {
+fn sweepStartStrided(rig: *Rig, name: []const u8, start_at: usize, stride: usize, keep_running: bool, fresh_sim: bool) !usize {
     var at: usize = start_at;
     while (at < 5000) : (at += stride) {
+        if (fresh_sim) {
+            rig.sim.deinit();
+            rig.sim = .init(tgpa, .{});
+            rig.ops = rig.sim.ops();
+            rig.sim.mkdirDurable(rig.tmp.path());
+        }
         rig.step = name;
         rig.step_mode = .drought;
         rig.step_at = at;
@@ -1357,6 +1386,19 @@ fn sweepStartStrided(rig: *Rig, name: []const u8, start_at: usize, stride: usize
         }
     }
     return error.TestUnexpectedResult;
+}
+
+fn waitChild(pid: std.c.pid_t) bool {
+    while (true) {
+        var st: c_int = -1;
+        const rc = std.c.waitpid(pid, &st, 0);
+        if (rc < 0) {
+            if (std.c.errno(rc) == .INTR) continue;
+            return false;
+        }
+        if (rc != pid) return false;
+        return std.c.W.IFEXITED(@bitCast(st)) and std.c.W.EXITSTATUS(@bitCast(st)) == 0;
+    }
 }
 
 fn writeFdAll(fd: sys.Fd, bytes: []const u8) !void {
@@ -1405,8 +1447,15 @@ fn writePipeReport(fd: sys.Fd, rig: *const Rig, no_data_ok: usize, data_ok: usiz
 }
 
 fn runWorker(write_fd: sys.Fd, worker_idx: usize, workers: usize, steps: []const Step, assigned: []const TaskRef) noreturn {
+    var sig_ign: std.c.Sigaction = .{
+        .handler = .{ .handler = std.c.SIG.IGN },
+        .mask = std.mem.zeroes(std.c.sigset_t),
+        .flags = 0,
+    };
+    _ = std.c.sigaction(std.c.SIG.PIPE, &sig_ign, null);
+
     var child_sa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{
-        .canary = 0xc3a701ba,
+        .canary = 0x5a7e_0017,
         .check_write_after_free = true,
     });
     tgpa = child_sa.allocator();
@@ -1425,12 +1474,16 @@ fn runWorker(write_fd: sys.Fd, worker_idx: usize, workers: usize, steps: []const
                 }
                 rig.deinit();
             }
-            no_data_ok = sweepStartStrided(rig, "start on no data", worker_idx, workers, false) catch |err| blk: {
+            no_data_ok = sweepStartStrided(rig, "start on no data", worker_idx, workers, false, true) catch |err| blk: {
                 std.debug.print("worker {d} start-no-data failed: {t}\n", .{ worker_idx, err });
                 has_err = true;
                 break :blk 5000;
             };
             if (!has_err) {
+                rig.sim.deinit();
+                rig.sim = .init(tgpa, .{});
+                rig.ops = rig.sim.ops();
+                rig.sim.mkdirDurable(rig.tmp.path());
                 rig.start() catch |err| {
                     std.debug.print("worker {d} rig.start failed: {t}\n", .{ worker_idx, err });
                     has_err = true;
@@ -1449,7 +1502,7 @@ fn runWorker(write_fd: sys.Fd, worker_idx: usize, workers: usize, steps: []const
                 };
             }
             if (!has_err) {
-                data_ok = sweepStartStrided(rig, "start on data", worker_idx, workers, assigned.len > 0) catch |err| blk: {
+                data_ok = sweepStartStrided(rig, "start on data", worker_idx, workers, assigned.len > 0, false) catch |err| blk: {
                     std.debug.print("worker {d} start-data failed: {t}\n", .{ worker_idx, err });
                     has_err = true;
                     break :blk 5000;
@@ -1551,10 +1604,7 @@ test "the server on its socket, every allocation of every step failed, alone and
     var spawned: usize = 0;
     defer for (0..spawned) |i| {
         if (pipes[i][0] >= 0) sys.close(pipes[i][0]);
-        if (pids[i] > 0) {
-            var st: c_int = 0;
-            _ = std.c.waitpid(pids[i], &st, 0);
-        }
+        if (pids[i] > 0) _ = waitChild(pids[i]);
     };
 
     for (0..workers) |w| {
@@ -1608,10 +1658,9 @@ test "the server on its socket, every allocation of every step failed, alone and
         }
         sys.close(pipes[w][0]);
         pipes[w][0] = -1;
-        var st: c_int = 0;
-        _ = std.c.waitpid(pids[w], &st, 0);
+        const pid = pids[w];
         pids[w] = -1;
-        if (!std.c.W.IFEXITED(@bitCast(st)) or std.c.W.EXITSTATUS(@bitCast(st)) != 0) worker_failed = true;
+        if (!waitChild(pid)) worker_failed = true;
     }
 
     for (findings.items) |f| {

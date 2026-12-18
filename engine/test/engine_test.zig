@@ -228,7 +228,7 @@ test "the log and the saves rebuild the state, drop a torn write, and never forg
     var crash_opts = opts;
     crash_opts.crash_after_flushes = 1;
     r = try support.Running.start(gpa, crash_opts);
-    try testing.expectError(error.EngineUnreachable, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 100 }));
+    try testing.expectError(error.EngineUnreachable, client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 }));
     try r.waitCrash(gpa);
     {
         const fd = try sys.open(log_path, .read_write_create);
@@ -989,7 +989,7 @@ test "a secret whose value the vault cannot keep stops the engine, never passes 
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 150 });
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 });
     defer cl.close();
     // The vault is full of values of other secrets, as only a fault of the engine could leave it:
     // the loop is idle, so nothing else touches it.
@@ -1045,7 +1045,7 @@ test "a broken invariant is reported, even when the loop stopped with a failure 
         const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .crash_after_flushes = 1 });
         var stopped = false;
         errdefer if (!stopped) r.kill(gpa) catch {};
-        if (client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 100 })) |cl| {
+        if (client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0, .io_timeout_ms = 2000 })) |cl| {
             cl.close();
             return error.TestUnexpectedResult;
         } else |_| {}

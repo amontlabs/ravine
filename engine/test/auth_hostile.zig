@@ -850,8 +850,8 @@ fn owedPeerKept(side: enum { shut, open }) !void {
         if ((sys.tryAwakeNs() catch 0) -| t0 > 10 * std.time.ns_per_s) return error.Timeout;
         backoff.wait();
     }
-    _ = try socket.pollReadable(script.fd, 1000);
-    sys.sleepMs(10);
+    // Give the loop one tick past the final frame so a shut peer's EOF sets `c.draining`.
+    sys.sleepMs(if (side == .shut) 100 else 10);
     var idle: [loop.conns_max - 1]Raw = undefined;
     var opened: usize = 0;
     defer for (idle[0..opened]) |*x| x.close();

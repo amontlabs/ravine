@@ -53,6 +53,10 @@ pub const TmpDir = struct {
     pub fn remove(self: *const TmpDir) void {
         removeTree(std.testing.allocator, self.path());
     }
+
+    pub fn removeWith(self: *const TmpDir, gpa: std.mem.Allocator) void {
+        removeTree(gpa, self.path());
+    }
 };
 
 pub fn removeTree(gpa: std.mem.Allocator, p: [:0]const u8) void {
