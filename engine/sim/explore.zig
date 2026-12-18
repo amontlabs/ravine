@@ -27,6 +27,7 @@ const same = @import("same.zig");
 const laws = @import("laws.zig");
 const reads = @import("reads.zig");
 const coverage = @import("coverage.zig");
+const sim_threads = @import("threads.zig");
 const Bench = @import("bench.zig").Bench;
 
 const api = engine.api;
@@ -178,7 +179,7 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
 const Canon = struct {
     state: *const State,
     hasher: std.hash.Wyhash = .init(0xca_0e),
-    buf: [64]u8 = undefined,
+    buf: [1024]u8 = undefined,
     len: usize = 0,
     /// The checkpoints the state names, lowest first.
     checkpoints: [checkpoints_max]u64 = undefined,
@@ -232,7 +233,12 @@ const Canon = struct {
 
     fn put(c: *Canon, bytes: []const u8) void {
         if (c.len + bytes.len <= c.buf.len) {
-            @memcpy(c.buf[c.len..][0..bytes.len], bytes);
+            const dst = c.buf[c.len..];
+            if (bytes.len <= 16) {
+                for (bytes, 0..) |b, i| dst[i] = b;
+            } else {
+                @memcpy(dst[0..bytes.len], bytes);
+            }
             c.len += bytes.len;
             return;
         }
@@ -1083,7 +1089,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
 
         const WorkerSlot = struct {
             owned: bool = false,
-            dbg: std.heap.DebugAllocator(.{}) = .init,
+            dbg: std.heap.DebugAllocator(.{ .thread_safe = false }) = .init,
             arena: std.heap.ArenaAllocator = undefined,
             scratch_storage: Scratch = undefined,
             scratch: ?*Scratch = null,
@@ -1189,7 +1195,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                         _ = ctx.stop_rel.fetchMin(rel, .acq_rel);
                         return;
                     };
-                    s.follower.resetTo(s.base_view);
+                    same.resetFollowerTo(s.follower, s.base_view);
                     var follower_dirty = false;
                     var base_view_checked = false;
 
@@ -1228,7 +1234,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                             w.met_again += 1;
                             continue;
                         }
-                        if (follower_dirty) s.follower.resetTo(s.base_view);
+                        if (follower_dirty) same.resetFollowerTo(s.follower, s.base_view);
                         follower_dirty = true;
                         if (laws.follow(s.follower, &t)) |detail| Scratch.setFound(&w.found, .client_follows_every_event, detail, move_depth, head, index);
                         s.follower.view().check() catch |err| Scratch.setFound(&w.found, .state_holds_its_invariants, @errorName(err), move_depth, head, index);
@@ -1336,7 +1342,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                             return;
                         };
                         if (item.is_new) {
-                            s.follower.resetTo(s.base_view);
+                            same.resetFollowerTo(s.follower, s.base_view);
                             const t: laws.Transition = .{ .before = s.before, .after = s.state, .input = body, .out = &s.out };
                             if (laws.follow(s.follower, &t)) |detail| {
                                 Scratch.setFound(&w.found, .client_follows_every_event, detail, move_depth, item.parent, item.move);
@@ -1456,7 +1462,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                 const in = try input.fromLog(body);
                 try core.applyPlanted(core_fault, e.scratch.state, &in, &e.scratch.out);
                 if (item.is_new) {
-                    e.scratch.follower.resetTo(e.scratch.base_view);
+                    same.resetFollowerTo(e.scratch.follower, e.scratch.base_view);
                     const t: laws.Transition = .{ .before = e.scratch.before, .after = e.scratch.state, .input = body, .out = &e.scratch.out };
                     if (laws.follow(e.scratch.follower, &t)) |detail| {
                         Scratch.setFound(&e.report.found, .client_follows_every_event, detail, move_depth, item.parent, item.move);
@@ -1491,13 +1497,12 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                 same.copyState(e.scratch.state, b.state);
                 if (try e.hold(no_parent, @backingInt(root), 0)) {
                     same.project(e.scratch.base_view, e.scratch.state);
-                    e.scratch.follower.resetTo(e.scratch.base_view);
+                    same.resetFollowerTo(e.scratch.follower, e.scratch.base_view);
                     try e.scratch.checkNew(&e.report.cov, &e.report.found, e.nodes.items.len - 1, null, 0);
                 }
             }
 
-            const cpus = std.Thread.getCpuCount() catch 1;
-            const worker_cap = @min(@max(cpus, 1), max_workers);
+            const worker_cap = sim_threads.workerCount(max_workers, max_workers, 1);
 
             const slots = try e.gpa.alloc(WorkerSlot, worker_cap);
             defer e.gpa.free(slots);

@@ -36,6 +36,7 @@
 
 const std = @import("std");
 const hd = @import("helper_daemon");
+const sim_threads = @import("threads.zig");
 
 const Lease = hd.lease.Lease;
 const Policy = hd.lease.Policy;
@@ -2394,8 +2395,7 @@ const SeedViolation = struct { seed: u64, violation: Violation };
 fn runSeeds(first: u64, count: u64, steps: usize, planted: Planted, tally: ?*Tally) ?SeedViolation {
     if (count == 0) return null;
     const workers_max = 16;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const n_workers = @min(workers_max, @min(@as(usize, @intCast(@min(count, workers_max))), @max(cpus, 1)));
+    const n_workers = sim_threads.workerCount(@intCast(@min(count, workers_max)), workers_max, 1);
     var next_idx: std.atomic.Value(u64) = .init(0);
     var stop_at: std.atomic.Value(u64) = .init(count);
 
@@ -2456,10 +2456,74 @@ pub const Caught = struct { seed: u64, law: Law, step: usize };
 /// Searches seeds from 1 for a history in which `planted` breaks a law; null when none did in
 /// `seeds` seeds.
 pub fn findPlanted(planted: Planted, seeds: u64, steps: usize) ?Caught {
-    if (runSeeds(1, seeds, steps, planted, null)) |fail| {
+    if (seeds == 0) return null;
+    const prefix: u64 = @min(seeds, 8);
+    {
+        const w = std.heap.page_allocator.create(World) catch @panic("out of memory");
+        defer std.heap.page_allocator.destroy(w);
+        var s: u64 = 1;
+        while (s <= prefix) : (s += 1) {
+            if (runSeedWith(w, s, steps, planted, null)) |v| {
+                return .{ .seed = s, .law = v.law, .step = v.step };
+            }
+        }
+    }
+    if (prefix >= seeds) return null;
+    if (runSeeds(1 + prefix, seeds - prefix, steps, planted, null)) |fail| {
         return .{ .seed = fail.seed, .law = fail.violation.law, .step = fail.violation.step };
     }
     return null;
+}
+
+const all_planted = blk: {
+    const vals = std.enums.values(Planted);
+    var out: [vals.len - 1]Planted = undefined;
+    var i: usize = 0;
+    for (vals) |p| {
+        if (p == .none) continue;
+        out[i] = p;
+        i += 1;
+    }
+    break :blk out;
+};
+
+/// Searches every planted fault in parallel with one reused `World` per worker, returning the
+/// earliest catching seed for each fault in `all_planted` order.
+fn findAllPlanted(seeds: u64, steps: usize) [all_planted.len]?Caught {
+    var results: [all_planted.len]?Caught = @splat(null);
+    if (seeds == 0) return results;
+    const workers_max = 16;
+    const n_workers = sim_threads.workerCount(all_planted.len, workers_max, 1);
+    var next_idx: std.atomic.Value(usize) = .init(0);
+
+    const Worker = struct {
+        fn run(out: *[all_planted.len]?Caught, seed_count: u64, step_count: usize, next: *std.atomic.Value(usize)) void {
+            const w = std.heap.page_allocator.create(World) catch @panic("out of memory");
+            defer std.heap.page_allocator.destroy(w);
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= all_planted.len) return;
+                const p = all_planted[idx];
+                var s: u64 = 1;
+                while (s <= seed_count) : (s += 1) {
+                    if (runSeedWith(w, s, step_count, p, null)) |v| {
+                        out[idx] = .{ .seed = s, .law = v.law, .step = v.step };
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &results, seeds, steps, &next_idx }) catch null;
+    }
+    Worker.run(&results, seeds, steps, &next_idx);
+    for (1..n_workers) |i| {
+        if (threads[i - 1]) |th| th.join();
+    }
+    return results;
 }
 
 fn isCaughtBy(p: Planted, law: Law) bool {
@@ -2479,6 +2543,7 @@ pub const planted_seeds: u64 = 600;
 pub const planted_steps: usize = 400;
 
 pub fn main(init: std.process.Init) !void {
+    sim_threads.configure(init.minimal.environ);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4) usage();
     const first = std.fmt.parseInt(u64, args[1], 10) catch usage();
@@ -2512,9 +2577,9 @@ pub fn main(init: std.process.Init) !void {
     }
     std.debug.print("helper-sim: {d} policy deadlines ended gvproxy for an unread\n", .{tally.unread_kills});
 
-    for (std.enums.values(Planted)) |p| {
-        if (p == .none) continue;
-        const caught = findPlanted(p, planted_seeds, planted_steps) orelse {
+    const planted_results = findAllPlanted(planted_seeds, planted_steps);
+    for (all_planted, planted_results) |p, maybe_caught| {
+        const caught = maybe_caught orelse {
             std.debug.print("helper-sim: planted fault {s} was not caught in {d} seeds\n", .{ @tagName(p), planted_seeds });
             std.process.exit(1);
         };
@@ -2551,9 +2616,9 @@ test "fixed seeds: every law holds, every action fires, and an unread's deadline
 }
 
 test "every planted fault is caught by a law it is planted for" {
-    for (std.enums.values(Planted)) |p| {
-        if (p == .none) continue;
-        const caught = findPlanted(p, planted_seeds, planted_steps) orelse {
+    const planted_results = findAllPlanted(planted_seeds, planted_steps);
+    for (all_planted, planted_results) |p, maybe_caught| {
+        const caught = maybe_caught orelse {
             std.debug.print("planted fault {s} not caught\n", .{@tagName(p)});
             return error.TestUnexpectedResult;
         };

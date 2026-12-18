@@ -91,28 +91,68 @@ pub fn eqlStateSince(a: *const State, b: *const State, since: u64) bool {
     return true;
 }
 
-/// Whether a row of `Row` holds a list, which is then copied only up to its length.
-fn rowHoldsList(comptime Row: type) bool {
-    return switch (@typeInfo(Row)) {
-        .@"struct" => |s| for (s.field_types) |F| {
-            if (meta.isList(F)) break true;
-        } else false,
-        .void, .bool, .int, .@"enum", .@"union", .optional, .array => false,
-        .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => noForm(Row),
-        .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector => noForm(Row),
-        .enum_literal, .spirv => noForm(Row),
+/// Whether `T` contains any bounded `Text` or `List` directly inside structs/lists so copying
+/// only used bytes/items avoids copying unused fixed-capacity buffers.
+fn needsSlimCopy(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .void, .bool, .int, .@"enum", .@"union", .optional => false,
+        .array => |a| a.child != u8 and needsSlimCopy(a.child),
+        .@"struct" => |s| blk: {
+            if (meta.isText(T) or meta.isList(T)) break :blk true;
+            for (s.field_types) |F| {
+                if (needsSlimCopy(F)) break :blk true;
+            }
+            break :blk false;
+        },
+        .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => noForm(T),
+        .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector => noForm(T),
+        .enum_literal, .spirv => noForm(T),
     };
 }
 
-/// Makes the table `to` equal `from`, copying only the rows in use.
-pub fn copyTable(to: anytype, from: anytype) void {
-    const Item = @TypeOf(to.*).Item;
-    if (comptime rowHoldsList(Item)) {
-        to.len = from.len;
-        for (from.constSlice(), to.items[0..from.len]) |*source, *target| meta.copyRow(Item, target, source);
-    } else {
-        meta.copyList(to, from);
+/// Makes `to` equal `from` up to each list's and text's active length, avoiding copies of unused
+/// trailing bytes past `len`.
+pub fn copyValue(comptime T: type, to: *T, from: *const T) void {
+    if (comptime !needsSlimCopy(T)) {
+        to.* = from.*;
+        return;
     }
+    switch (@typeInfo(T)) {
+        .array => |a| {
+            for (from, to) |*src, *dst| copyValue(a.child, dst, src);
+        },
+        .@"struct" => |s| {
+            if (comptime meta.isText(T)) {
+                const n = from.len;
+                to.len = n;
+                if (n <= 16) {
+                    for (0..n) |i| to.bytes[i] = from.bytes[i];
+                } else {
+                    @memcpy(to.bytes[0..n], from.bytes[0..n]);
+                }
+                return;
+            }
+            if (comptime meta.isList(T)) {
+                to.len = from.len;
+                if (comptime needsSlimCopy(T.Item)) {
+                    for (from.constSlice(), to.items[0..from.len]) |*src, *dst| copyValue(T.Item, dst, src);
+                } else {
+                    @memcpy(to.items[0..from.len], from.items[0..from.len]);
+                }
+                return;
+            }
+            inline for (s.field_names, s.field_types) |name, F| {
+                copyValue(F, &@field(to.*, name), &@field(from.*, name));
+            }
+        },
+        else => to.* = from.*,
+    }
+}
+
+/// Makes the table `to` equal `from`, copying only the rows in use and each text/list up to its length.
+pub fn copyTable(to: anytype, from: anytype) void {
+    const T = @TypeOf(to.*);
+    copyValue(T, to, from);
 }
 
 /// The slot of the event numbered `seq`.
@@ -165,6 +205,13 @@ pub fn rewindState(to: *State, from: *const State) void {
     }
 }
 
+/// Resets `f` to `whole` using `copyValue`, copying only active rows and text bytes.
+pub fn resetFollowerTo(f: *core.projection.Follower, whole: *const core.projection.Projection) void {
+    f.shown = 0;
+    copyValue(core.projection.Projection, &f.views[0], whole);
+    f.staged.len = 0;
+}
+
 /// Makes `view` what a client is sent of `state`, copying only the rows in use.
 pub fn project(view: *core.projection.Projection, state: *const State) void {
     view.history = state.history;
@@ -187,12 +234,17 @@ pub fn project(view: *core.projection.Projection, state: *const State) void {
 /// Hashes what is written, to tell two encodings apart without holding them.
 pub const Fingerprint = struct {
     hasher: std.hash.Wyhash = .init(0x51_10),
-    buf: [64]u8 = undefined,
+    buf: [1024]u8 = undefined,
     len: usize = 0,
 
     pub fn writeAll(self: *Fingerprint, bytes: []const u8) api.EncodeError!void {
         if (self.len + bytes.len <= self.buf.len) {
-            @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+            const dst = self.buf[self.len..];
+            if (bytes.len <= 16) {
+                for (bytes, 0..) |b, i| dst[i] = b;
+            } else {
+                @memcpy(dst[0..bytes.len], bytes);
+            }
             self.len += bytes.len;
             return;
         }

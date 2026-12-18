@@ -710,7 +710,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.cov.record(&t);
             w.followed(&t);
             if (w.violation != null) return .lost;
-            if (laws.tablesReadBack(w.state, w.back, w.save_b, w.before.last_event)) |detail| {
+            if (laws.tablesReadBackChanged(w.before, w.state, w.back, w.save_b)) |detail| {
                 w.fail(.saved_state_round_trips, detail);
                 return .lost;
             }
