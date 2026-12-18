@@ -4621,6 +4621,7 @@ test "the answers to every read and to an export, every allocation failed" {
         pub fn step(self: *@This(), gpa: std.mem.Allocator) !void {
             removeStaging(&self.ops, "/out");
             self.e.gpa = gpa;
+            defer self.e.gpa = self.setup_gpa;
             defer self.e.dropIndexes();
             try runReadsLifeOn(self.e, gpa);
         }
@@ -4675,6 +4676,7 @@ test "a read the engine has no memory to answer closes its connection, and the e
             self.e.projection = try setup_gpa.create(core.projection.Projection);
             errdefer setup_gpa.destroy(self.e.projection);
             self.e.chunk = try setup_gpa.create(api.StateChunk);
+            errdefer setup_gpa.destroy(self.e.chunk);
             const main = self.e.rt.state().computers.items[0].id;
             // From `main` through `fork`, dropped, to `grand`.
             const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
@@ -4723,6 +4725,7 @@ test "a read the engine has no memory to answer closes its connection, and the e
                 .body = body,
             };
             self.e.gpa = failing.allocator();
+            defer self.e.gpa = self.setup_gpa;
             defer self.e.dropIndexes();
             failing.fail_index = if (fail_at) |at| failing.alloc_index + at else std.math.maxInt(usize);
             failing.has_induced_failure = false;
@@ -4749,7 +4752,7 @@ test "a read the engine has no memory to answer closes its connection, and the e
         }
 
         pub fn checkAt(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, at: usize, is_final: bool) !void {
-            const memory = try self.runRead(item_idx, failing, if (is_final) null else at);
+            const memory = try self.runRead(item_idx, failing, at);
             if (memory != is_final) {
                 std.debug.print("{t} with allocation {d} expected memory={} got {}\n", .{ std.meta.activeTag(self.reads[item_idx]), at, is_final, memory });
                 return error.TestUnexpectedResult;
@@ -4805,6 +4808,7 @@ test "an extension's list or inspection the engine has no memory to answer close
             self.e.out_buf = try setup_gpa.create(socket.FrameBuf);
             errdefer setup_gpa.destroy(self.e.out_buf);
             self.e.read_request = try setup_gpa.create(api.Read);
+            errdefer setup_gpa.destroy(self.e.read_request);
             const main = self.e.rt.state().computers.items[0].id;
             self.reads = .{
                 .{ .extensions = .list },
@@ -4839,6 +4843,7 @@ test "an extension's list or inspection the engine has no memory to answer close
                 .body = body,
             };
             self.e.gpa = failing.allocator();
+            defer self.e.gpa = self.setup_gpa;
             defer self.e.dropIndexes();
             failing.fail_index = if (fail_at) |at| failing.alloc_index + at else std.math.maxInt(usize);
             failing.has_induced_failure = false;
@@ -4860,7 +4865,7 @@ test "an extension's list or inspection the engine has no memory to answer close
         }
 
         pub fn checkAt(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, at: usize, is_final: bool) !void {
-            const memory = try self.runRead(item_idx, failing, if (is_final) null else at);
+            const memory = try self.runRead(item_idx, failing, at);
             try std.testing.expectEqual(is_final, memory);
         }
     };
@@ -5830,6 +5835,7 @@ test "an index whose making ran out of memory part way is finished by the next r
         pub fn probeItem(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator) !usize {
             const call = &self.reads[item_idx];
             self.e.gpa = failing.allocator();
+            defer self.e.gpa = self.setup_gpa;
             defer self.e.dropIndexes();
             switch (try self.e.answer(call)) {
                 .text_chunks => |text| self.e.gpa.free(text),
@@ -5843,10 +5849,11 @@ test "an index whose making ran out of memory part way is finished by the next r
         pub fn checkAt(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, at: usize, is_final: bool) !void {
             const call = &self.reads[item_idx];
             self.e.gpa = failing.allocator();
+            defer self.e.gpa = self.setup_gpa;
             defer self.e.dropIndexes();
             // Each allocation the read makes from no index at all, failed in turn; then the same
             // engine, with whatever it kept, reads again with memory.
-            failing.fail_index = if (is_final) std.math.maxInt(usize) else failing.alloc_index + at;
+            failing.fail_index = failing.alloc_index + at;
             failing.has_induced_failure = false;
             const first = self.e.answer(call);
             failing.fail_index = std.math.maxInt(usize);

@@ -5476,11 +5476,24 @@ const MockHost = struct {
     fn start(m: *MockHost) !void {
         var pipe: [2]net.Fd = undefined;
         if (c.pipe(&pipe) != 0) return error.NoPipe;
-        errdefer for (pipe) |fd| net.close(fd);
-        const listen_fd = try net.listenTcp(net.Address.loopback(0));
-        errdefer net.close(listen_fd);
+        for (pipe) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
         m.cancel_pipe = pipe;
+        errdefer {
+            for (&m.cancel_pipe) |*fd| {
+                if (fd.* >= 0) {
+                    net.close(fd.*);
+                    fd.* = -1;
+                }
+            }
+        }
+        const listen_fd = try net.listenTcp(net.Address.loopback(0));
         m.fd = listen_fd;
+        errdefer {
+            if (m.fd >= 0) {
+                net.close(m.fd);
+                m.fd = -1;
+            }
+        }
         m.port = net.boundPort(m.fd);
         m.thread = try std.Thread.spawn(.{}, loop, .{m});
     }
@@ -5491,12 +5504,18 @@ const MockHost = struct {
             net.close(m.cancel_pipe[1]);
             m.cancel_pipe[1] = -1;
         }
-        if (m.thread) |t| t.join();
+        if (m.thread) |t| {
+            t.join();
+            m.thread = null;
+        }
         if (m.cancel_pipe[0] >= 0) {
             net.close(m.cancel_pipe[0]);
             m.cancel_pipe[0] = -1;
         }
-        net.close(m.fd);
+        if (m.fd >= 0) {
+            net.close(m.fd);
+            m.fd = -1;
+        }
     }
 
     fn loop(m: *MockHost) void {
@@ -5913,8 +5932,18 @@ test "listeners started together on one path: one wins, and no other takes its p
             // batches while each round still races 8 listeners on one exact path.
             var rnd: [4]u8 = undefined;
             net.entropy(&rnd);
+            const raw_base = if (c.getenv("ATELIER_TMP")) |d|
+                std.mem.trimEnd(u8, std.mem.span(d), "/")
+            else if (c.getenv("TMPDIR")) |d|
+                std.mem.trimEnd(u8, std.mem.span(d), "/")
+            else
+                "/tmp";
+            const base = if (raw_base.len > 0 and raw_base.len + "/ravine-race-00000000/s.sock".len < 104)
+                raw_base
+            else
+                "/tmp";
             var dir_buf: [96]u8 = undefined;
-            const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-race-{x}", .{std.mem.readInt(u32, &rnd, .little)}, 0);
+            const dir = try std.mem.printSentinel(&dir_buf, "{s}/ravine-race-{x}", .{ base, std.mem.readInt(u32, &rnd, .little) }, 0);
             if (c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
             defer _ = c.rmdir(dir.ptr);
             var path_z: [129]u8 = undefined;
@@ -5924,11 +5953,17 @@ test "listeners started together on one path: one wins, and no other takes its p
 
             for (0..b.rounds) |_| {
                 var racers: [8]Racer = undefined;
+                for (&racers) |*r| r.* = .{ .path = path };
                 var threads: [8]std.Thread = undefined;
                 var spawned: usize = 0;
-                defer for (0..spawned) |i| threads[i].join();
+                var closed = false;
+                defer {
+                    for (0..spawned) |i| threads[i].join();
+                    if (!closed) {
+                        for (racers) |r| if (r.got) |l| l.close(path);
+                    }
+                }
                 for (&racers, &threads) |*r, *t| {
-                    r.* = .{ .path = path };
                     t.* = try std.Thread.spawn(.{}, Racer.run, .{r});
                     spawned += 1;
                 }
@@ -5943,6 +5978,7 @@ test "listeners started together on one path: one wins, and no other takes its p
                     try testing.expect(l.dev == st.dev and l.ino == st.ino);
                 }
                 try testing.expectEqual(@as(usize, 1), winners);
+                closed = true;
                 for (racers) |r| if (r.got) |l| l.close(path);
                 try testing.expect(net.statOf(pz.ptr) == null);
             }

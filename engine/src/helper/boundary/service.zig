@@ -960,11 +960,24 @@ const FakeService = struct {
     fn start(f: *FakeService) !void {
         var pipe: [2]net.Fd = undefined;
         if (c.pipe(&pipe) != 0) return error.NoPipe;
-        errdefer for (pipe) |fd| net.close(fd);
-        const listen_fd = try net.listenTcp(net.Address.loopback(f.port));
-        errdefer net.close(listen_fd);
+        for (pipe) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
         f.cancel_pipe = pipe;
+        errdefer {
+            for (&f.cancel_pipe) |*fd| {
+                if (fd.* >= 0) {
+                    net.close(fd.*);
+                    fd.* = -1;
+                }
+            }
+        }
+        const listen_fd = try net.listenTcp(net.Address.loopback(f.port));
         f.fd = listen_fd;
+        errdefer {
+            if (f.fd >= 0) {
+                net.close(f.fd);
+                f.fd = -1;
+            }
+        }
         f.port = net.boundPort(f.fd);
         f.thread = try std.Thread.spawn(.{}, loop, .{f});
     }
@@ -975,13 +988,20 @@ const FakeService = struct {
             net.close(f.cancel_pipe[1]);
             f.cancel_pipe[1] = -1;
         }
-        if (f.thread) |t| t.join();
+        if (f.thread) |t| {
+            t.join();
+            f.thread = null;
+        }
         for (f.conns[0..f.conns_n]) |t| t.join();
+        f.conns_n = 0;
         if (f.cancel_pipe[0] >= 0) {
             net.close(f.cancel_pipe[0]);
             f.cancel_pipe[0] = -1;
         }
-        net.close(f.fd);
+        if (f.fd >= 0) {
+            net.close(f.fd);
+            f.fd = -1;
+        }
     }
 
     /// Everything received so far.

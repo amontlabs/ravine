@@ -14,7 +14,7 @@ pub const PoolAllocator = struct {
     const num_buckets = max_shift - min_shift + 1;
     const cap_per_bucket = 16;
     const large_shift = 20; // > 1 MiB cached with smaller per-worker cap
-    const large_cap = 4;
+    const large_cap = 2;
 
     fn capFor(b: usize) u8 {
         return if (b + min_shift > large_shift) large_cap else cap_per_bucket;

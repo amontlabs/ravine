@@ -356,6 +356,7 @@ const fake_ssh_preamble =
 const Trampoline = struct {
     var lock: sys.Mutex = .{};
     var ready: bool = false;
+    var owner_pid: c.pid_t = 0;
     var root_buf: sys.PathBuf = undefined;
     var root_len: usize = 0;
     var run_buf: sys.PathBuf = undefined;
@@ -371,13 +372,24 @@ const Trampoline = struct {
         return run_buf[0..run_len :0];
     }
 
+    fn tempBase() []const u8 {
+        const raw = if (c.getenv("ATELIER_TMP")) |d|
+            std.mem.trimEnd(u8, std.mem.span(d), "/")
+        else if (c.getenv("TMPDIR")) |d|
+            std.mem.trimEnd(u8, std.mem.span(d), "/")
+        else
+            "/tmp";
+        return if (raw.len > 0 and raw[0] == '/' and raw.len < sys.path_max / 2) raw else "/tmp";
+    }
+
     fn ensure() !void {
         lock.lock();
         defer lock.unlock();
         if (ready) return;
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);
-        const r = try sys.pathZ(&root_buf, "/tmp/ravine-sh-{d}-{x}", .{ c.getpid(), std.mem.readInt(u32, &rnd, .little) });
+        const pid = c.getpid();
+        const r = try sys.pathZ(&root_buf, "{s}/ravine-sh-{d}-{x}", .{ tempBase(), pid, std.mem.readInt(u32, &rnd, .little) });
         try sys.mkdirExclusive(r);
         errdefer _ = c.rmdir(r.ptr);
         var b_buf: sys.PathBuf = undefined;
@@ -392,7 +404,7 @@ const Trampoline = struct {
             var script_buf: [sys.path_max * 2 + 128]u8 = undefined;
             const script = std.fmt.bufPrint(
                 &script_buf,
-                "#!/bin/sh\ncase \"$0\" in\n  /private/tmp/*) . \"{0s}/b${{0#/private}}\" ;;\n  *) . \"{0s}/b$0\" ;;\nesac\n",
+                "#!/bin/sh\ncase \"$0\" in\n  /private/tmp/*|/private/var/*) . \"{0s}/b${{0#/private}}\" ;;\n  *) . \"{0s}/b$0\" ;;\nesac\n",
                 .{r},
             ) catch |err| switch (err) {
                 error.NoSpaceLeft => return error.NameTooLong,
@@ -400,6 +412,7 @@ const Trampoline = struct {
             try sys.writeAll(fd, script);
         }
         try sys.chmod(run_path, 0o700);
+        owner_pid = pid;
         root_len = r.len;
         run_len = run_path.len;
         _ = atexit(cleanupAtExit);
@@ -407,23 +420,43 @@ const Trampoline = struct {
     }
 
     fn cleanupAtExit() callconv(.c) void {
-        if (root_len == 0) return;
+        if (root_len == 0 or c.getpid() != owner_pid) return;
         removeTree(root_buf[0..root_len :0], 0);
     }
 
-    fn removeTree(path: [:0]const u8, depth: u8) void {
-        if (depth >= 16) return;
-        const dir = c.opendir(path.ptr) orelse return;
+    fn nextChildName(path: [:0]const u8, name_buf: *[256]u8) ?[]const u8 {
+        const dir = c.opendir(path.ptr) orelse return null;
         defer _ = c.closedir(dir);
         while (c.readdir(dir)) |entry| {
             const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&entry.name)), 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (name.len > name_buf.len) continue;
+            @memcpy(name_buf[0..name.len], name);
+            return name_buf[0..name.len];
+        }
+        return null;
+    }
+
+    fn removeTree(path: [:0]const u8, depth: u8) void {
+        if (depth >= 64) return;
+        while (true) {
+            var name_buf: [256]u8 = undefined;
+            const name = nextChildName(path, &name_buf) orelse break;
             var child_buf: sys.PathBuf = undefined;
-            const entry_path = sys.pathZ(&child_buf, "{s}/{s}", .{ path, name }) catch |err| switch (err) {
-                error.NameTooLong => continue,
+            const entry_path = sys.pathZ(&child_buf, "{s}/{s}", .{ path, name }) catch break;
+            const info = sys.stat(entry_path) catch |err| switch (err) {
+                error.NotFound => continue,
+                else => break,
             };
-            if (c.unlink(entry_path.ptr) != 0) {
+            if (info.kind == .directory) {
                 removeTree(entry_path, depth + 1);
+            } else {
+                _ = c.unlink(entry_path.ptr);
+            }
+            // Stop if the entry could not be removed so teardown can never loop forever.
+            if (sys.stat(entry_path)) |_| break else |err| switch (err) {
+                error.NotFound => {},
+                else => break,
             }
         }
         _ = c.rmdir(path.ptr);
@@ -444,12 +477,24 @@ const Trampoline = struct {
     }
 };
 
+fn isPlainShScript(chunks: []const []const u8) bool {
+    const prefix = "#!/bin/sh\n";
+    var matched: usize = 0;
+    for (chunks) |chunk| {
+        const take = @min(chunk.len, prefix.len - matched);
+        if (!std.mem.eql(u8, chunk[0..take], prefix[matched .. matched + take])) return false;
+        matched += take;
+        if (matched == prefix.len) return true;
+    }
+    return false;
+}
+
 fn writeTestScriptChunks(dir: [:0]const u8, name: []const u8, mode: c.mode_t, chunks: []const []const u8, buf: *sys.PathBuf) ![:0]const u8 {
     const dir_clean = std.mem.trimEnd(u8, dir, "/");
     const path = try sys.pathZ(buf, "{s}/{s}", .{ dir_clean, name });
-    if (sys.is_darwin and path.len > 0 and path[0] == '/') {
+    if (sys.is_darwin and path.len > 0 and path[0] == '/' and (mode & 0o111) != 0 and isPlainShScript(chunks)) {
         try Trampoline.ensure();
-        const norm: []const u8 = if (std.mem.startsWith(u8, path, "/private/tmp/"))
+        const norm: []const u8 = if (std.mem.startsWith(u8, path, "/private/tmp/") or std.mem.startsWith(u8, path, "/private/var/"))
             path["/private".len..]
         else
             path;

@@ -542,11 +542,13 @@ fn expectLiveParallel(cases: []const LiveCase) !void {
     const cpu_count = std.Thread.getCpuCount() catch 4;
     const worker_count = @min(cases.len, @min(workers_max, @max(@as(usize, 1), cpu_count)));
     var next: std.atomic.Value(usize) = .init(0);
+    var stop: std.atomic.Value(bool) = .init(false);
 
     const Worker = struct {
         shared_cfg: [:0]const u8,
         cases: []const LiveCase,
         next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
         gpa: std.heap.DebugAllocator(.{}) = .{},
         failed: ?struct {
             index: usize,
@@ -563,7 +565,7 @@ fn expectLiveParallel(cases: []const LiveCase) !void {
             var out_buf: [32768]u8 = undefined;
             var argv: [64][]const u8 = undefined;
             argv[0] = "-F";
-            while (true) {
+            while (!w.stop.load(.acquire)) {
                 const i = w.next.fetchAdd(1, .monotonic);
                 if (i >= w.cases.len) return;
                 const tc = &w.cases[i];
@@ -573,10 +575,12 @@ fn expectLiveParallel(cases: []const LiveCase) !void {
                 const cfg: [:0]const u8 = if (tc.after.len == 0) w.shared_cfg else blk: {
                     custom_td = testdir.make() catch |err| {
                         w.failed = .{ .index = i, .err = err };
+                        w.stop.store(true, .release);
                         return;
                     };
                     break :blk testconf.write(&custom_td.?, &custom_path_buf, 1, tc.after) catch |err| {
                         w.failed = .{ .index = i, .err = err };
+                        w.stop.store(true, .release);
                         return;
                     };
                 };
@@ -585,6 +589,7 @@ fn expectLiveParallel(cases: []const LiveCase) !void {
                 argv[2 + tc.args.len] = "main";
                 const out = effective.run(alloc, &out_buf, "/usr/bin/ssh", argv[0 .. 3 + tc.args.len]) catch |err| {
                     w.failed = .{ .index = i, .err = err };
+                    w.stop.store(true, .release);
                     return;
                 };
                 const v = judge(out, tc.policy);
@@ -597,11 +602,13 @@ fn expectLiveParallel(cases: []const LiveCase) !void {
                             fail.refused_value_len = @min(r.value.len, fail.refused_value_buf.len);
                             @memcpy(fail.refused_value_buf[0..fail.refused_value_len], r.value[0..fail.refused_value_len]);
                             w.failed = fail;
+                            w.stop.store(true, .release);
                             return;
                         }
                     },
                     .allowed => {
                         w.failed = .{ .index = i };
+                        w.stop.store(true, .release);
                         return;
                     },
                 } else switch (v) {
@@ -613,6 +620,7 @@ fn expectLiveParallel(cases: []const LiveCase) !void {
                         fail.refused_value_len = @min(r.value.len, fail.refused_value_buf.len);
                         @memcpy(fail.refused_value_buf[0..fail.refused_value_len], r.value[0..fail.refused_value_len]);
                         w.failed = fail;
+                        w.stop.store(true, .release);
                         return;
                     },
                 }
@@ -630,7 +638,7 @@ fn expectLiveParallel(cases: []const LiveCase) !void {
         }
     }
     for (0..worker_count) |i| {
-        workers[i] = .{ .shared_cfg = shared_cfg, .cases = cases, .next = &next };
+        workers[i] = .{ .shared_cfg = shared_cfg, .cases = cases, .next = &next, .stop = &stop };
         threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
         spawned += 1;
     }

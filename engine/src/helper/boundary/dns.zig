@@ -1292,25 +1292,41 @@ const MockUpstream = struct {
     fn start(m: *MockUpstream) !void {
         var pipe: [2]net.Fd = undefined;
         if (c.pipe(&pipe) != 0) return error.NoPipe;
-        errdefer for (pipe) |fd| net.close(fd);
-        const pair = try bindLoopbackPair();
+        for (pipe) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
         m.cancel_pipe = pipe;
+        errdefer {
+            for (&m.cancel_pipe) |*fd| {
+                if (fd.* >= 0) {
+                    net.close(fd.*);
+                    fd.* = -1;
+                }
+            }
+        }
+        const pair = try bindLoopbackPair();
         m.udp = pair.udp;
         m.tcp = pair.tcp;
         m.port = pair.port;
         errdefer {
-            net.close(m.udp);
-            net.close(m.tcp);
-            m.udp = -1;
-            m.tcp = -1;
+            if (m.udp >= 0) {
+                net.close(m.udp);
+                m.udp = -1;
+            }
+            if (m.tcp >= 0) {
+                net.close(m.tcp);
+                m.tcp = -1;
+            }
         }
         m.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{m});
         errdefer {
             m.stopping.store(true, .release);
-            net.close(m.cancel_pipe[1]);
-            m.cancel_pipe[1] = -1;
-            if (m.udp_thread) |t| t.join();
-            m.udp_thread = null;
+            if (m.cancel_pipe[1] >= 0) {
+                net.close(m.cancel_pipe[1]);
+                m.cancel_pipe[1] = -1;
+            }
+            if (m.udp_thread) |t| {
+                t.join();
+                m.udp_thread = null;
+            }
         }
         m.tcp_thread = try std.Thread.spawn(.{}, tcpLoop, .{m});
     }
@@ -1321,14 +1337,26 @@ const MockUpstream = struct {
             net.close(m.cancel_pipe[1]);
             m.cancel_pipe[1] = -1;
         }
-        if (m.udp_thread) |t| t.join();
-        if (m.tcp_thread) |t| t.join();
+        if (m.udp_thread) |t| {
+            t.join();
+            m.udp_thread = null;
+        }
+        if (m.tcp_thread) |t| {
+            t.join();
+            m.tcp_thread = null;
+        }
         if (m.cancel_pipe[0] >= 0) {
             net.close(m.cancel_pipe[0]);
             m.cancel_pipe[0] = -1;
         }
-        net.close(m.udp);
-        net.close(m.tcp);
+        if (m.udp >= 0) {
+            net.close(m.udp);
+            m.udp = -1;
+        }
+        if (m.tcp >= 0) {
+            net.close(m.tcp);
+            m.tcp = -1;
+        }
     }
 
     fn upstream(m: *const MockUpstream) Upstream {

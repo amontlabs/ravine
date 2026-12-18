@@ -495,12 +495,26 @@ const testdir = @import("testdir.zig");
 fn pair() ![2]Fd {
     var fds: [2]Fd = undefined;
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds) != 0) return error.TestUnexpectedResult;
+    for (fds) |fd| {
+        if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
+            sys.close(fds[0]);
+            sys.close(fds[1]);
+            return error.TestUnexpectedResult;
+        }
+    }
     return fds;
 }
 
 fn pipeFds() ![2]Fd {
     var fds: [2]Fd = undefined;
     if (c.pipe(&fds) != 0) return error.TestUnexpectedResult;
+    for (fds) |fd| {
+        if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
+            sys.close(fds[0]);
+            sys.close(fds[1]);
+            return error.TestUnexpectedResult;
+        }
+    }
     return fds;
 }
 
@@ -861,11 +875,11 @@ test "a connection to a computer of another host is checked against that host's 
                     var storage: [32][]const u8 = undefined;
                     const parent = parentFor(setup.cfg, &.{}, "main.devbox", &storage);
                     const computer = try pair();
+                    var fixed: FixedReach = .{ .fd = computer[0] };
                     defer {
-                        sys.close(computer[0]);
+                        if (fixed.asked == 0) sys.close(computer[0]);
                         sys.close(computer[1]);
                     }
-                    var fixed: FixedReach = .{ .fd = computer[0] };
                     const out = try pipeFds();
                     defer {
                         sys.close(out[0]);
@@ -1060,11 +1074,11 @@ test "a refused connection is never connected, and says why" {
             var storage: [32][]const u8 = undefined;
             const parent = parentOf(ctx.cfg, case.args, &storage);
             const computer = try pair();
+            var fixed: FixedReach = .{ .fd = computer[0] };
             defer {
-                sys.close(computer[0]);
+                if (fixed.asked == 0) sys.close(computer[0]);
                 sys.close(computer[1]);
             }
-            var fixed: FixedReach = .{ .fd = computer[0] };
             const ssh_side = try pair();
             var ssh_write_open = true;
             defer {
@@ -1192,9 +1206,9 @@ test "a jump hop, which forwards standard streams, is checked with the ssh that 
     const Runner = struct {
         fn run(idx: usize, w_gpa: std.mem.Allocator, cfg: []const u8) !void {
             const computer = try pair();
-            var computer_0_owned = true;
+            var fixed: FixedReach = .{ .fd = computer[0] };
             defer {
-                if (computer_0_owned) sys.close(computer[0]);
+                if (fixed.asked == 0) sys.close(computer[0]);
                 sys.close(computer[1]);
             }
             const ssh_side = try pair();
@@ -1202,7 +1216,6 @@ test "a jump hop, which forwards standard streams, is checked with the ssh that 
                 sys.close(ssh_side[0]);
                 sys.close(ssh_side[1]);
             }
-            var fixed: FixedReach = .{ .fd = computer[0] };
             var inner_storage: [32][]const u8 = undefined;
             var inner = parentOf(cfg, &.{ "-W", "localhost:22" }, &inner_storage);
 
@@ -1259,7 +1272,6 @@ test "a jump hop, which forwards standard streams, is checked with the ssh that 
                     const clean: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &clean_args };
                     inner.outer = &clean;
                     const res = serve(w_gpa, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{});
-                    if (fixed.asked != 0) computer_0_owned = false;
                     try testing.expect(res == null);
                     try testing.expectEqual(@as(u64, 1), fixed.asked);
                     const got = try fdpass.recv(ssh_side[0]);
@@ -1481,10 +1493,12 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
     const cpu_count = std.Thread.getCpuCount() catch 4;
     const worker_count = @min(workers_max, @max(@as(usize, 1), cpu_count));
     var next: std.atomic.Value(usize) = .init(0);
+    var stop: std.atomic.Value(bool) = .init(false);
 
     const Worker = struct {
         cases: []const ChainCase,
         next: *std.atomic.Value(usize),
+        stop: *std.atomic.Value(bool),
         gpa: std.heap.DebugAllocator(.{}) = .init,
         allowed: usize = 0,
         refused: usize = 0,
@@ -1497,7 +1511,7 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
 
         fn run(w: *@This()) void {
             const alloc = w.gpa.allocator();
-            while (true) {
+            while (!w.stop.load(.acquire)) {
                 const i = w.next.fetchAdd(1, .monotonic);
                 if (i >= w.cases.len) return;
                 const case = &w.cases[i];
@@ -1512,32 +1526,34 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
 
                 const computer = pair() catch |err| {
                     w.failed = .{ .index = i, .err = err };
+                    w.stop.store(true, .release);
                     return;
                 };
-                var computer_0_owned = true;
+                var fixed: FixedReach = .{ .fd = computer[0] };
                 defer {
-                    if (computer_0_owned) sys.close(computer[0]);
+                    if (fixed.asked == 0) sys.close(computer[0]);
                     sys.close(computer[1]);
                 }
                 const ssh_side = pair() catch |err| {
                     w.failed = .{ .index = i, .err = err };
+                    w.stop.store(true, .release);
                     return;
                 };
                 defer {
                     sys.close(ssh_side[0]);
                     sys.close(ssh_side[1]);
                 }
-                var fixed: FixedReach = .{ .fd = computer[0] };
                 const failure = serve(alloc, parents[0], 1, fixed.reach(), .{ .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{});
-                if (fixed.asked != 0) computer_0_owned = false;
                 if ((failure != null) != case.model_refused) {
                     w.failed = .{ .index = i, .failure = failure, .asked = fixed.asked };
+                    w.stop.store(true, .release);
                     return;
                 }
                 if (failure == null) {
                     w.allowed += 1;
                     const got = fdpass.recv(ssh_side[0]) catch |err| {
                         w.failed = .{ .index = i, .err = err };
+                        w.stop.store(true, .release);
                         return;
                     };
                     sys.close(got);
@@ -1545,6 +1561,7 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
                     w.refused += 1;
                     if (fixed.asked != 0) {
                         w.failed = .{ .index = i, .failure = failure, .asked = fixed.asked };
+                        w.stop.store(true, .release);
                         return;
                     }
                 }
@@ -1556,13 +1573,14 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
     var threads: [workers_max]std.Thread = undefined;
     var spawned: usize = 0;
     defer {
+        stop.store(true, .release);
         for (0..spawned) |i| threads[i].join();
         for (0..spawned) |i| {
             _ = workers[i].gpa.deinit();
         }
     }
     for (0..worker_count) |i| {
-        workers[i] = .{ .cases = &cases, .next = &next };
+        workers[i] = .{ .cases = &cases, .next = &next, .stop = &stop };
         threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
         spawned += 1;
     }
