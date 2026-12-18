@@ -641,14 +641,13 @@ zig_build() {
   (cd "$ENGINE" && "$zig" build ${1+"$@"} ${args[@]+"${args[@]}"})
 }
 
-# zig_engine_preflight ZIG: checks C header, builds default artifacts, runs check-source, and
-# runs check-bitrot (compiling non-tested harness executables that `-Droots=...` does not wire).
+# zig_engine_preflight ZIG: checks C header, then builds default artifacts (`install`), runs
+# `check-source`, and runs `check-bitrot` (compiling non-tested harness executables that
+# `-Droots=...` does not wire) in a single Zig build graph.
 zig_engine_preflight() {
   local zig=$1
   (cd "$ENGINE" && "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsyntax-only include/ravine_client.h) || return 1
-  zig_build "$zig" || return 1
-  zig_build "$zig" check-source || return 1
-  zig_build "$zig" check-bitrot || return 1
+  zig_build "$zig" install check-source check-bitrot || return 1
 }
 
 # default_sim_threads CONTENDED SIM_COUNT: prints the per-simulator worker thread cap.
