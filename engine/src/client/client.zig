@@ -692,7 +692,7 @@ pub const Client = struct {
     }
 
     /// The reply to a mutating call, borrowing an accepted payload from `self.reply` until the
-    /// next call on this client so callers on small stacks do not copy `api.Reply` by value.
+    /// next call or `close` on this client so callers on small stacks do not copy `api.Reply` by value.
     pub const CallReply = union(enum) {
         accepted: *const api.Accepted,
         refused: api.ErrorCode,
@@ -707,7 +707,7 @@ pub const Client = struct {
 
     /// Carries out a mutating call and returns its reply without copying `api.Reply` onto the
     /// stack. An `.accepted` pointer points into `self.reply` and stays valid until the next call
-    /// on this client.
+    /// or `close` on this client.
     pub fn callReply(self: *Client, c: *const api.MutationCall) Error!CallReply {
         if (self.reads.history_changed) return error.HistoryChanged;
         if (self.refusedBeforeSending(c)) |code| return .{ .refused = code };
@@ -753,15 +753,6 @@ pub const Client = struct {
         return switch (try self.callReply(c)) {
             .accepted => |a| .{ .accepted = a.* },
             .refused => |code| .{ .refused = code },
-        };
-    }
-
-    /// Whether `reply` is the engine's refusal `code`. Read through a pointer, so no reply is
-    /// copied on the stack to be compared.
-    fn refusedWith(reply: *const api.Reply, code: api.ErrorCode) bool {
-        return switch (reply.*) {
-            .accepted => false,
-            .refused => |got| std.meta.eql(got, code),
         };
     }
 
@@ -2941,7 +2932,10 @@ test "a call whose new session is evicted too is refused, and its number and ses
     try expectAccepted(c.call(&start_one));
     fake.armEach(&.{ .evict, .evict });
     const reply = try c.call(&start_one);
-    try testing.expect(Client.refusedWith(&reply, .session_evicted));
+    switch (reply) {
+        .refused => |got| try testing.expectEqual(api.ErrorCode.session_evicted, got),
+        .accepted => return error.TestUnexpectedResult,
+    }
     // Sent once in each session, carried out in neither.
     try testing.expectEqual(@as(u32, 1), c.last_sends);
     try testing.expect(c.unresolved);

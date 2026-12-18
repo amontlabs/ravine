@@ -108,23 +108,30 @@ pub const Projection = struct {
             // An import's line is a fact of the record: the state a client shows holds nothing
             // of it.
             .files_imported => {},
-            .computer_added => |*e| try append(&self.computers, .{
-                .id = e.computer,
-                .name = e.name,
-                .state = e.state,
-                .network_mode = e.network_mode,
-                .last_checkpoint = null,
-                .parent_computer = e.parent_computer,
-                .parent_checkpoint = e.parent_checkpoint,
-                .op = e.op,
-                .hosts = .{},
-                .read_hosts = .{},
-                .helper_gen = 0,
-                .policy_epoch = 0,
-                .acked_epoch = 0,
-                .ask_unlisted = false,
-                .ask_revision = 0,
-            }),
+            .computer_added => |*e| {
+                comptime if (@typeInfo(api.ComputerRow).@"struct".field_names.len != 16) {
+                    @compileError("update computer_added in-place init for ComputerRow fields");
+                };
+                if (self.computers.isFull()) return error.TableFull;
+                const row = &self.computers.items[self.computers.len];
+                row.id = e.computer;
+                row.name = e.name;
+                row.state = e.state;
+                row.network_mode = e.network_mode;
+                row.last_checkpoint = null;
+                row.parent_computer = e.parent_computer;
+                row.parent_checkpoint = e.parent_checkpoint;
+                row.op = e.op;
+                row.hosts.len = 0;
+                row.read_hosts.len = 0;
+                row.helper_gen = 0;
+                row.policy_epoch = 0;
+                row.acked_epoch = 0;
+                row.ask_unlisted = false;
+                row.ask_revision = 0;
+                row.services.len = 0;
+                self.computers.len += 1;
+            },
             .computer_state => |e| (try self.computer(e.computer)).state = e.state,
             .computer_dropped => |e| {
                 try remove(&self.computers, e.computer);
