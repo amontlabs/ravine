@@ -23,6 +23,9 @@ const Mod = struct {
     ravine_bin: bool = false,
     /// Whether it links the boundary's C: its TLS and decoders' glue, and the libraries under them.
     native: bool = false,
+    /// Whether `zig build test` builds this module in `ReleaseSafe` by default when `-Doptimize` is
+    /// omitted (for CPU-bound test suites where `.safe` wins net wall time over `.debug`).
+    test_safe: bool = false,
     /// A step of its own that runs its tests, and what the step says.
     step: ?[]const u8 = null,
     about: []const u8 = "",
@@ -30,7 +33,7 @@ const Mod = struct {
 
 const modules = [_]Mod{
     // The core and the protocol: no libc, no system.
-    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false, .step = "test-core", .about = "The core and the protocol: state machine, invariants and codec" },
+    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false, .test_safe = true, .step = "test-core", .about = "The core and the protocol: state machine, invariants and codec" },
     .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false, .step = "test-io", .about = "The reach outside the process: system calls, the socket and its frames, JSON, the hosts a client reaches and the ssh session to one" },
     // How a Mac reaches a computer over SSH: the managed entries, the include line, and the check `ravine proxy` makes.
     .{ .name = "ssh", .root = "src/ssh/ssh.zig", .imports = &.{"io"}, .tiny = false, .step = "test-ssh", .about = "SSH access: the entries file, the include line, the proxy's check of ssh -G, descriptor passing and the relay" },
@@ -40,7 +43,7 @@ const modules = [_]Mod{
     // readers of the computer's report rings and console.
     .{ .name = "helper_daemon", .root = "src/helper/daemon/daemon.zig", .imports = &.{"io"}, .tested = false, .tiny = false, .step = "test-helper-daemon", .about = "The helper: lease, lock, launchd job, gvproxy, report rings, console, sign-in ports and secrets" },
     .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .tested = false, .tiny = false, .step = "test-matcher", .about = "The report-to-fact matcher: the audit's synthetic runs and the trial MatcherRing's cases" },
-    .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .tiny = false, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
+    .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .tiny = false, .test_safe = true, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
     // Recipes (`made-from-a-recipe`): a recipe's TOML read strictly, its preflight plan, the flake,
     // lock and build script Nix builds it from, the registry of recipes, and the disk kept for
     // each: built once in a computer of its own, checked as ext4 with the storage's reader, and
@@ -48,7 +51,7 @@ const modules = [_]Mod{
     .{ .name = "recipes", .root = "src/recipes/recipes.zig", .imports = &.{ "io", "helper_daemon", "storage", "ssh" }, .tested = false, .tiny = false, .step = "test-recipes", .about = "Recipes: the TOML a recipe is written in and its fuzz target, the preflight plan and its refusals, the Nix flake, lock and build script, the registry on a simulated machine stopped at every call, and a disk built in a stand-in computer, checked, kept and copied for two computers" },
     // The drivers: the local one, the mock of the tests, and the helper driver, which carries
     // effects out with the helpers, their storage, the SSH entries and the sign-in's opener.
-    .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin", "recipes" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
+    .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin", "recipes" }, .test_safe = true, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
     .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false, .step = "test-recorder", .about = "The recorder: its lines, segments, counts, queries and the kinds a stored line names" },
     .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{ "engine", "io" }, .tested = false, .tiny = false, .step = "test-receipts", .about = "Receipts: their sections, gaps and exports" },
     // Panels: an extension's declarative views of the record, folded by the engine. No libc, no system, no other module.
@@ -69,11 +72,11 @@ const modules = [_]Mod{
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh", "recipes" }, .tested = false, .step = "test-command-unit", .about = "The ravine command's unit tests: parsing, formatting, manifest and help" },
     // The helper's network boundary: TLS, HTTP/1.1, WebSocket, the secret swap and the search of
     // replies. It links OpenSSL, zstd, brotli and zlib (`linkBoundary`).
-    .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .tiny = false, .native = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
+    .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .tiny = false, .native = true, .test_safe = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
     // The checks.
-    .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false, .tiny = false },
-    .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
-    .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .tested = false, .tiny = false, .step = "test-matcher-sim", .about = "The matcher's simulator's fixed seeds, scripted traces and planted faults" },
+    .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false, .tiny = false, .test_safe = true },
+    .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false, .test_safe = true },
+    .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .tested = false, .tiny = false, .test_safe = true, .step = "test-matcher-sim", .about = "The matcher's simulator's fixed seeds, scripted traces and planted faults" },
     // The helper's adapters: the decoders as the boundary reaches them, with the model hosts of
     // the shipped extensions that hold a reading map, the report rings and the journal's observer
     // fed to the matcher, and the write hook over the delta store. It links no C of its own: the
@@ -84,14 +87,14 @@ const modules = [_]Mod{
     .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin", "ssh" }, .tiny = false, .step = "test-helper-runner", .about = "ravine-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },
     // `ravine-helper`, the helper's program: its command line and its three ways of running.
     .{ .name = "main_helper", .root = "src/main_helper.zig", .imports = &.{ "io", "helper_daemon", "helper_runner" }, .tested = false, .tiny = false, .step = "test-main-helper", .about = "ravine-helper's command line: the guard, the prep boot and run" },
-    .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .tested = false, .tiny = false, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
-    .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "receipts", "loop" }, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
-    .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .tested = false, .tiny = false, .step = "test-helper-sim", .about = "The helper world's simulator: fixed seeds, every action fired, every planted fault caught" },
+    .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .tested = false, .tiny = false, .test_safe = true, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
+    .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "receipts", "loop" }, .test_safe = true, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
+    .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .tested = false, .tiny = false, .test_safe = true, .step = "test-helper-sim", .about = "The helper world's simulator: fixed seeds, every action fired, every planted fault caught" },
     // What the suites share; its own code is tested through them, and it holds no test.
     .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client", "recorder" }, .tested = false },
     .{ .name = "test_auth", .root = "test/auth_hostile.zig", .imports = &suite_imports, .header = true, .step = "test-auth", .about = "Every call is authenticated: hostile peers, frames and secrets" },
     .{ .name = "test_record_version", .root = "test/record_version_test.zig", .imports = &.{ "engine", "io", "recorder", "support" }, .tested = false, .step = "test-record-version", .about = "Old records stay readable" },
-    .{ .name = "test_record_reads", .root = "test/record_reads_test.zig", .imports = &suite_imports, .step = "test-record-reads", .about = "Reads of a record, its checkpoints and receipts, against a reading of the whole record" },
+    .{ .name = "test_record_reads", .root = "test/record_reads_test.zig", .imports = &suite_imports, .test_safe = true, .step = "test-record-reads", .about = "Reads of a record, its checkpoints and receipts, against a reading of the whole record" },
     .{ .name = "test_c_api", .root = "test/c_api_test.zig", .imports = &suite_imports, .header = true, .ravine_bin = true, .step = "test-c-api", .about = "The C interface: handles, buffers, leaks and clients in lockstep" },
     .{ .name = "test_engine", .root = "test/engine_test.zig", .imports = &suite_imports, .header = true, .step = "test-engine", .about = "The engine's loop: durability, replay, restart and the record" },
     .{ .name = "test_oom", .root = "test/oom_test.zig", .imports = &suite_imports, .step = "test-oom", .about = "Every allocation of every entry point that allocates, failed" },
@@ -112,11 +115,11 @@ const modules = [_]Mod{
     // Grouped fast test roots for `zig build test` (preserving every standalone `test-*` step above).
     .{ .name = "fast_tiny_client_tests", .root = "src/fast_tiny_client_test.zig", .imports = &.{ "engine", "io", "loop", "drivers" } },
     .{ .name = "fast_tiny_cli_tests", .root = "src/fast_tiny_cli_test.zig", .imports = &.{ "engine", "io", "client", "extensions", "ssh", "recipes" } },
-    .{ .name = "fast_unit_base_tests", .root = "src/fast_unit_base_test.zig", .imports = &.{}, .libc = false, .tiny = false },
-    .{ .name = "fast_unit_records_tests", .root = "src/fast_unit_records_test.zig", .imports = &.{ "engine", "io", "decoders", "panels" }, .tiny = false },
+    .{ .name = "fast_unit_base_tests", .root = "src/fast_unit_base_test.zig", .imports = &.{}, .libc = false, .tiny = false, .test_safe = true },
+    .{ .name = "fast_unit_records_tests", .root = "src/fast_unit_records_test.zig", .imports = &.{ "engine", "io", "decoders", "panels" }, .tiny = false, .test_safe = true },
     .{ .name = "fast_unit_adapters_tests", .root = "src/fast_unit_adapters_test.zig", .imports = &.{ "decoders", "extensions", "boundary", "helper_daemon", "matcher", "storage", "io" }, .tiny = false },
     .{ .name = "fast_unit_helper_tests", .root = "src/fast_unit_helper_test.zig", .imports = &.{ "io", "helper_daemon", "helper_runner", "storage", "ssh" }, .tiny = false },
-    .{ .name = "fast_sim_tests", .root = "sim/fast_sim_test.zig", .imports = &.{ "matcher", "storage", "helper_daemon" }, .tiny = false },
+    .{ .name = "fast_sim_tests", .root = "sim/fast_sim_test.zig", .imports = &.{ "matcher", "storage", "helper_daemon" }, .tiny = false, .test_safe = true },
     .{ .name = "fast_suite_tests", .root = "test/fast_suite_test.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts", "loop", "client", "command", "support", "extensions", "helper_daemon", "helper_runner", "boundary", "storage", "signin" } },
 };
 
@@ -147,7 +150,7 @@ pub fn build(b: *std.Build) void {
     // The engine ships with runtime safety checks on (`tigerstyle-by-place`).
     const opt_arg = b.option(std.builtin.Optimize, "optimize", "Optimization mode: safe (default) or debug");
     const optimize = opt_arg orelse .safe;
-    const harness_optimize = opt_arg orelse .debug;
+    const debug_optimize = opt_arg orelse .debug;
     switch (optimize) {
         .debug, .safe => {},
         // Every build of the engine keeps its runtime safety checks.
@@ -161,6 +164,27 @@ pub fn build(b: *std.Build) void {
     // every table, wraps the ring and evicts sessions.
     const limits_profile = b.option(LimitsProfile, "limits_profile", "Limits of the core's tables: prod (default) or tiny") orelse .prod;
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name holds this text") orelse &.{};
+    const roots_arg = b.option([]const u8, "roots", "Comma-separated tested module names to run in `zig build test`");
+    const sims_arg = b.option([]const u8, "sims", "Comma-separated simulator names to run in `zig build sims` (sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim)");
+    var selected_roots: [modules.len]bool = @splat(false);
+    if (roots_arg) |raw| {
+        if (raw.len == 0) std.process.fatal("empty -Droots list: pass comma-separated tested module names", .{});
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |name| {
+            if (name.len == 0) std.process.fatal("empty entry in -Droots: {s}", .{raw});
+            const idx = for (modules, 0..) |m, i| {
+                if (std.mem.eql(u8, m.name, name)) break i;
+            } else std.process.fatal("unknown module in -Droots: {s}", .{name});
+            const m = modules[idx];
+            if (!m.tested) {
+                std.process.fatal("module {s} in -Droots is not a `zig build test` root", .{name});
+            }
+            if (limits_profile == .tiny and !m.tiny) {
+                std.process.fatal("module {s} in -Droots is excluded from -Dlimits_profile=tiny", .{name});
+            }
+            selected_roots[idx] = true;
+        }
+    }
     // Strip DWARF debug info only when requested (e.g. bundled Linux server binaries pushed over SSH).
     const strip = b.option(bool, "strip", "Strip debug info from built modules") orelse false;
     // A step whose result is cached says no count: the check runs every step again, so that each
@@ -202,24 +226,25 @@ pub fn build(b: *std.Build) void {
     };
 
     const made = makeModules(b, target, optimize, limits_profile, strip, header_mod, native, shared);
-    // Test-only harness executables (`gvguard`, `ravine-e2e-engine`, `ravine-acceptance`,
-    // `ravine-acceptance-linux`, and `test`'s bitrot check of `bench`) never ship and are I/O-bound:
-    // default them to fast `Debug` while honoring explicit `-Doptimize=...` and `-Dlimits_profile=...`,
-    // and keeping all shipped binaries, simulators, `source-check`, `zig build bench`, and every
-    // `zig build test` root in `optimize`.
-    const harness_header_mod = if (harness_optimize == optimize) header_mod else b.addTranslateC(.{
+    // Test roots (unless marked `.test_safe = true`) and test-only harness executables (`gvguard`,
+    // `ravine-e2e-engine`, `ravine-acceptance`, `ravine-acceptance-linux`, and `test`'s bitrot
+    // check of `bench`) never ship: default them to fast `Debug` (keeping 100% runtime safety
+    // checks) while honoring explicit `-Doptimize=...` and `-Dlimits_profile=...`, and keeping all
+    // shipped binaries, simulators, `source-check`, `zig build bench`, and CPU-bound `.test_safe`
+    // roots in `optimize` (`ReleaseSafe`).
+    const debug_header_mod = if (debug_optimize == optimize) header_mod else b.addTranslateC(.{
         .root_source_file = b.path("include/ravine_client.h"),
         .target = target,
-        .optimize = harness_optimize,
+        .optimize = debug_optimize,
     }).createModule();
-    const harness_made = if (harness_optimize == optimize) made else makeModules(b, target, harness_optimize, limits_profile, strip, harness_header_mod, native, shared);
+    const debug_made = if (debug_optimize == optimize) made else makeModules(b, target, debug_optimize, limits_profile, strip, debug_header_mod, native, shared);
 
     // `gvguard`, gvproxy's guard as a program of its own, and its path for the helper's tests.
     // Its module is gvproxy's file alone, so that the helper's module, which the tests import
     // with the path, is not part of it. Never ships: defaults to `Debug` unless `-Doptimize` is set.
-    const guard_mod = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvproxy.zig"), .target = target, .optimize = harness_optimize, .link_libc = true });
-    guard_mod.addImport("io", moduleOf(harness_made, "io"));
-    const guard_main = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvguard_main.zig"), .target = target, .optimize = harness_optimize, .link_libc = true });
+    const guard_mod = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvproxy.zig"), .target = target, .optimize = debug_optimize, .link_libc = true });
+    guard_mod.addImport("io", moduleOf(debug_made, "io"));
+    const guard_main = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvguard_main.zig"), .target = target, .optimize = debug_optimize, .link_libc = true });
     guard_main.addImport("helper_guard", guard_mod);
     const gvguard_exe = b.addExecutable(.{ .name = "gvguard", .root_module = guard_main });
     const gvguard = b.addOptions();
@@ -232,10 +257,10 @@ pub fn build(b: *std.Build) void {
     const runner_guard = b.addOptions();
     runner_guard.addOptionPath("gvguard_path", gvguard_exe.getEmittedBin());
     moduleOf(made, "helper_runner").addOptions("runner_guard", runner_guard);
-    if (harness_optimize != optimize) {
-        moduleOf(harness_made, "helper_daemon").addOptions("gvguard", gvguard);
-        moduleOf(harness_made, "fast_unit_records_tests").addOptions("gvguard", gvguard);
-        moduleOf(harness_made, "helper_runner").addOptions("runner_guard", runner_guard);
+    if (debug_optimize != optimize) {
+        moduleOf(debug_made, "helper_daemon").addOptions("gvguard", gvguard);
+        moduleOf(debug_made, "fast_unit_records_tests").addOptions("gvguard", gvguard);
+        moduleOf(debug_made, "helper_runner").addOptions("runner_guard", runner_guard);
     }
 
     // `ravine`, the command, and its path for the suite that runs it as a program.
@@ -245,16 +270,23 @@ pub fn build(b: *std.Build) void {
     for (modules, made) |m, mod| {
         if (m.ravine_bin) mod.addOptions("ravine_bin", ravine_bin);
     }
+    if (debug_optimize != optimize) {
+        for (modules, debug_made) |m, mod| {
+            if (m.ravine_bin) mod.addOptions("ravine_bin", ravine_bin);
+        }
+    }
 
     // Tests: every module the table says runs its tests, plus every standalone `test-*` developer
     // step (whether `zig build test` runs it directly or through a grouped fast test root).
     const test_step = b.step("test", "Run every test: the engine, its checks, the simulators' fixed seeds, OOM and fuzz corpora");
-    for (modules, made) |m, mod| {
+    for (modules, 0..) |m, i| {
         if (!m.tested and m.step == null) continue;
+        const test_opt = if (m.test_safe) optimize else debug_optimize;
+        const mod = if (m.test_safe) made[i] else debug_made[i];
         // A module with the boundary's C is tested as a module of its own, which also links
         // the compressors its tests make replies with: none of them ships.
         const root = if (m.native) tested: {
-            const t_mod = b.createModule(.{ .root_source_file = b.path(m.root), .target = target, .optimize = optimize, .link_libc = m.libc });
+            const t_mod = b.createModule(.{ .root_source_file = b.path(m.root), .target = target, .optimize = test_opt, .link_libc = m.libc, .strip = strip });
             linkBoundary(b, t_mod, target, native, true);
             // The Local Model extension's manifest as Ravine ships it, so that the service
             // channel's test decides real calls with its rules.
@@ -266,7 +298,11 @@ pub fn build(b: *std.Build) void {
         const t = b.addTest(.{ .root_module = root, .filters = test_filters });
         const run = b.addRunArtifact(t);
         run.has_side_effects = rerun;
-        if (m.tested and (limits_profile == .prod or m.tiny)) {
+        const include_in_test = if (roots_arg != null)
+            selected_roots[i]
+        else
+            m.tested and (limits_profile == .prod or m.tiny);
+        if (include_in_test) {
             test_step.dependOn(&run.step);
         }
         if (m.step) |name| b.step(name, m.about).dependOn(&run.step);
@@ -346,14 +382,33 @@ pub fn build(b: *std.Build) void {
     run_helper_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{helper_seeds}), b.fmt("{d}", .{helper_steps}) });
     b.step("helper-sim", "Run the helper world's simulator: random histories, settles, probes and planted faults").dependOn(&run_helper_sim.step);
 
-    // Every simulator concurrently in one build graph.
+    // Every simulator concurrently in one build graph (or the subset selected by `-Dsims`).
+    const all_sims = [_]struct { name: []const u8, step: *std.Build.Step }{
+        .{ .name = "sim", .step = &run_sim.step },
+        .{ .name = "sim-tiny", .step = &run_sim_tiny.step },
+        .{ .name = "loop-sim", .step = &run_loop_sim.step },
+        .{ .name = "matcher-sim", .step = &run_matcher_sim.step },
+        .{ .name = "storage-sim", .step = &run_storage_sim.step },
+        .{ .name = "helper-sim", .step = &run_helper_sim.step },
+    };
     const sims_step = b.step("sims", "Run every simulator concurrently: core (prod and tiny), loop, matcher, storage and helper");
-    sims_step.dependOn(&run_sim.step);
-    sims_step.dependOn(&run_sim_tiny.step);
-    sims_step.dependOn(&run_loop_sim.step);
-    sims_step.dependOn(&run_matcher_sim.step);
-    sims_step.dependOn(&run_storage_sim.step);
-    sims_step.dependOn(&run_helper_sim.step);
+    if (sims_arg) |raw| {
+        if (raw.len == 0) std.process.fatal("empty -Dsims list: expected one or more of sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim", .{});
+        var selected_sims: [all_sims.len]bool = @splat(false);
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |name| {
+            if (name.len == 0) std.process.fatal("empty entry in -Dsims: {s}", .{raw});
+            const idx = for (all_sims, 0..) |s, i| {
+                if (std.mem.eql(u8, s.name, name)) break i;
+            } else std.process.fatal("unknown simulator in -Dsims: {s} (expected one of: sim, sim-tiny, loop-sim, matcher-sim, storage-sim, helper-sim)", .{name});
+            selected_sims[idx] = true;
+        }
+        for (all_sims, selected_sims) |s, on| {
+            if (on) sims_step.dependOn(s.step);
+        }
+    } else {
+        for (all_sims) |s| sims_step.dependOn(s.step);
+    }
 
     // `ravine-engine`, the engine's program.
     const engine_exe = b.addExecutable(.{ .name = "ravine-engine", .root_module = moduleOf(made, "main_engine") });
@@ -385,20 +440,20 @@ pub fn build(b: *std.Build) void {
     // its own step installs it: it is not a product, and `zig build` never installs it. Built in
     // `Debug` so cold builds of `e2e-engine` and `zig build test` skip redundant LLVM optimization
     // (RavineE2ETests runtime is identical: ~15.7s vs ~16.0s in ReleaseSafe).
-    const e2e_exe = b.addExecutable(.{ .name = "ravine-e2e-engine", .root_module = moduleOf(harness_made, "e2e_engine") });
+    const e2e_exe = b.addExecutable(.{ .name = "ravine-e2e-engine", .root_module = moduleOf(debug_made, "e2e_engine") });
     const install_e2e = b.addInstallArtifact(e2e_exe, .{});
-    // `test` compiles `e2e_engine`, `acceptance`, `acceptance_linux`, `bench` under `prod` so they
-    // never bitrot; `tiny` runs only tests that depend on `limits_profile` and skips re-compiling
-    // these non-tested executables.
-    if (limits_profile == .prod) {
+    // `test` compiles `e2e_engine`, `acceptance`, `acceptance_linux`, `bench` under `prod` (when
+    // `-Droots` is omitted) so they never bitrot; `tiny` runs only tests that depend on
+    // `limits_profile` and skips re-compiling these non-tested executables.
+    if (limits_profile == .prod and roots_arg == null) {
         test_step.dependOn(&e2e_exe.step);
     }
     b.step("e2e-engine", "Build the test-only E2E engine harness, the engine with a mock driver").dependOn(&install_e2e.step);
 
     // `acceptance`, the real-stack macOS VM acceptance runner. `zig build test` compiles it so it
     // never bitrots; `zig build acceptance` runs it (or `-Dacceptance_mode=list|self-check`).
-    const acceptance_exe = b.addExecutable(.{ .name = "ravine-acceptance", .root_module = moduleOf(harness_made, "acceptance") });
-    if (limits_profile == .prod) {
+    const acceptance_exe = b.addExecutable(.{ .name = "ravine-acceptance", .root_module = moduleOf(debug_made, "acceptance") });
+    if (limits_profile == .prod and roots_arg == null) {
         test_step.dependOn(&acceptance_exe.step);
     }
     const run_acceptance = b.addRunArtifact(acceptance_exe);
@@ -411,8 +466,8 @@ pub fn build(b: *std.Build) void {
     run_acceptance.has_side_effects = true;
     b.step("acceptance", "Run real-stack macOS VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance.step);
 
-    const acceptance_linux_exe = b.addExecutable(.{ .name = "ravine-acceptance-linux", .root_module = moduleOf(harness_made, "acceptance_linux") });
-    if (limits_profile == .prod) {
+    const acceptance_linux_exe = b.addExecutable(.{ .name = "ravine-acceptance-linux", .root_module = moduleOf(debug_made, "acceptance_linux") });
+    if (limits_profile == .prod and roots_arg == null) {
         test_step.dependOn(&acceptance_linux_exe.step);
     }
     const run_acceptance_linux = b.addRunArtifact(acceptance_linux_exe);
@@ -428,8 +483,8 @@ pub fn build(b: *std.Build) void {
     // compile-checks it in fast `Debug` (unless `-Doptimize` is set) so it never bitrots;
     // `zig build bench` builds and runs it with `optimize` (`ReleaseSafe`) so measurements match
     // what ships.
-    const bench_check_exe = b.addExecutable(.{ .name = "bench-check", .root_module = moduleOf(harness_made, "bench") });
-    if (limits_profile == .prod) {
+    const bench_check_exe = b.addExecutable(.{ .name = "bench-check", .root_module = moduleOf(debug_made, "bench") });
+    if (limits_profile == .prod and roots_arg == null) {
         test_step.dependOn(&bench_check_exe.step);
     }
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = moduleOf(made, "bench") });
