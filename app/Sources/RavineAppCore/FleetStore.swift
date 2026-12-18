@@ -1,6 +1,13 @@
+import Dispatch
 import Foundation
 import Observation
 import RavineClient
+
+/// Dedicated concurrent queue for blocking `FleetStore` I/O (SSH probes, server installs/uninstalls,
+/// and per-host SSH config sync/drop). Blocking C FFI / subprocess calls must never run on Swift's
+/// bounded cooperative thread pool, and this queue is separate from `CallQueue`'s `clientIO` queue
+/// so stalled remote SSH probes cannot starve live engine RPCs.
+private let fleetIO = DispatchQueue(label: "dev.ravine.fleet-io", qos: .utility, attributes: .concurrent)
 
 /// Whether a host's engine is reached, as the app shows it beside the host.
 public enum HostReachability: Equatable, Sendable {
@@ -706,7 +713,7 @@ public final class FleetStore {
         let store = remoteStores.removeValue(forKey: name)
         let transport = transports.removeValue(forKey: name)
         if let dropper = hostSshDropper {
-            _ = await Task.detached(priority: .utility) { dropper(name) }.value
+            _ = await Self.runBlockingIO { dropper(name) }
         }
         await store?.stop()
         transport?.shutDown()
@@ -719,7 +726,7 @@ public final class FleetStore {
         let uninstaller = serverUninstaller
         let target = hostEntry.sshTarget
         let dataDir = hostEntry.remoteDataDir
-        let result = try await runDetached { () throws(RavineError) -> ServerUninstallResult in
+        let result = try await Self.runBlockingIO { () throws(RavineError) -> ServerUninstallResult in
             try uninstaller(target, dataDir)
         }
         if result.outcome == .ok {
@@ -728,23 +735,27 @@ public final class FleetStore {
         return result
     }
 
-    private func runDetached<T: Sendable>(
-        _ work: @escaping @Sendable () throws(RavineError) -> T
-    ) async throws(RavineError) -> T {
-        let task = Task.detached(priority: .utility) { () -> Result<T, RavineError> in
-            do {
-                return .success(try work())
-            } catch let error as RavineError {
-                return .failure(error)
-            } catch {
-                return .failure(.failed(.protocolViolation, message: error.localizedDescription))
+    /// Runs synchronously blocking `FleetStore` I/O on `fleetIO` off Swift's cooperative thread
+    /// pool and off `CallQueue`'s `clientIO` queue, resuming directly on the main actor.
+    private static func runBlockingIO<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            fleetIO.async {
+                continuation.resume(returning: work())
             }
         }
-        let outcome = await task.value
-        switch outcome {
-        case .success(let value): return value
-        case .failure(let error): throw error
+    }
+
+    private static func runBlockingIO<T: Sendable>(
+        _ work: @escaping @Sendable () throws(RavineError) -> T
+    ) async throws(RavineError) -> T {
+        let outcome: Result<T, RavineError> = await withCheckedContinuation { continuation in
+            fleetIO.async {
+                continuation.resume(returning: Result { () throws(RavineError) -> T in try work() })
+            }
         }
+        return try outcome.get()
     }
 
     private func attach(_ entry: HostEntry) {
@@ -839,10 +850,12 @@ public final class FleetStore {
             return
         }
         syncTasks[hostName] = Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .utility) { syncer(hostName) }.value
+            guard !Task.isCancelled else { return }
+            let result = await Self.runBlockingIO { syncer(hostName) }
             guard let self else { return }
+            guard !Task.isCancelled else { return }
             self.syncTasks.removeValue(forKey: hostName)
-            guard !Task.isCancelled, self.remoteStores[hostName] != nil else {
+            guard self.remoteStores[hostName] != nil else {
                 self.syncDirty.remove(hostName)
                 return
             }
@@ -981,7 +994,7 @@ public final class FleetStore {
         let version = localVersion
         let result: ServerCheckResult
         do {
-            result = try await runDetached { () throws(RavineError) -> ServerCheckResult in
+            result = try await Self.runBlockingIO { () throws(RavineError) -> ServerCheckResult in
                 try checker(candidate.sshTarget, candidate.remoteDataDir, version)
             }
         } catch {
@@ -1121,7 +1134,7 @@ public final class FleetStore {
         }
         let result: ServerInstallResult
         do {
-            result = try await runDetached { () throws(RavineError) -> ServerInstallResult in
+            result = try await Self.runBlockingIO { () throws(RavineError) -> ServerInstallResult in
                 try installer(trimmedTarget, resolvedDir, version, bundlePath, reportProgress)
             }
         } catch {
@@ -1247,10 +1260,15 @@ public final class FleetStore {
         let checker = serverChecker
         let version = localVersion
         versionProbeTasks[hostName] = Task { @MainActor [weak self] in
-            defer { self?.versionProbeTasks.removeValue(forKey: hostName) }
-            let check = await Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled {
+                    self?.versionProbeTasks.removeValue(forKey: hostName)
+                }
+            }
+            let check = await Self.runBlockingIO {
                 try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version)
-            }.value
+            }
             guard !Task.isCancelled, let self, self.remoteStores[hostName] != nil else { return }
             guard case .newer = self.serverUpdateState[host] else { return }
             if let check, check.outcome == .newerInstalled,
@@ -1273,10 +1291,15 @@ public final class FleetStore {
 
         let checker = serverChecker
         updateTasks[hostName] = Task { @MainActor [weak self] in
-            defer { self?.updateTasks.removeValue(forKey: hostName) }
-            let check = await Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled {
+                    self?.updateTasks.removeValue(forKey: hostName)
+                }
+            }
+            let check = await Self.runBlockingIO {
                 try? checker(hostEntry.sshTarget, hostEntry.remoteDataDir, version)
-            }.value
+            }
             guard !Task.isCancelled, let self, let check, self.remoteStores[hostName] != nil else { return }
             if let installed = check.installedVersion {
                 self.remoteVersions[host] = installed
@@ -1307,10 +1330,13 @@ public final class FleetStore {
         }
         updateTasks[name] = task
         await task.value
-        updateTasks.removeValue(forKey: name)
+        if !task.isCancelled {
+            updateTasks.removeValue(forKey: name)
+        }
     }
 
     private func performInPlaceUpdate(hostName: String, entry hostEntry: HostEntry, fromVersion: String?) async {
+        guard !Task.isCancelled else { return }
         let bundleURL = bundleDirectoryProvider()
         guard bundleURL != nil || hasCustomServerInstaller else { return }
 
@@ -1320,9 +1346,9 @@ public final class FleetStore {
 
         let installer = serverInstaller
         let bundlePath = bundleURL?.path ?? ""
-        let result = await Task.detached(priority: .utility) {
+        let result = await Self.runBlockingIO {
             try? installer(hostEntry.sshTarget, hostEntry.remoteDataDir, targetVersion, bundlePath) { _ in }
-        }.value
+        }
 
         guard !Task.isCancelled, remoteStores[hostName] != nil else { return }
         if result?.outcome == .ok {
