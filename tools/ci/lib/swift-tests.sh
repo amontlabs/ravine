@@ -13,13 +13,13 @@ SWIFT_TESTING_MARK='(◇|✔|✘|━|➜|↳)'
 # own lines are looked for.
 swift_tests_verdict() {
   local log=$1 summary count bad
-  bad=$(grep -E "^✘ |^➜ |^$SWIFT_TESTING_MARK (Test|Suite) .* with [1-9][0-9]* known issues?\.\$|^Test Case '.*' skipped \(|with [1-9][0-9]* tests? skipped|^XCTExpectFailure: |:[0-9]+: Expected failure in -\[" "$log" | head -n 20)
+  bad=$(grep -E "^✘ |^➜ |^$SWIFT_TESTING_MARK (Test|Suite) .* with [1-9][0-9]* known issues?\.\$|^Test Case '.*' (failed|skipped) \(|^[[:space:]]*Executed [0-9]+ tests?, with [1-9][0-9]* tests? skipped|^[[:space:]]*Executed [0-9]+ tests?, with ([0-9]+ tests? skipped and )?[1-9][0-9]* failures?|^XCTExpectFailure: |:[0-9]+: Expected failure in -\[" "$log" | head -n 20 || true)
   if [ -n "$bad" ]; then
     echo "a test failed, was skipped, was cancelled or has a known issue:" >&2
     printf '%s\n' "$bad" >&2
     return 1
   fi
-  summary=$(grep -E '^✔ Test run with [0-9]+ tests? in [0-9]+ suites? passed after [0-9.]+ seconds\.$' "$log" | tail -n 1)
+  summary=$(grep -E '^✔ Test run with [0-9]+ tests? in [0-9]+ suites? passed after [0-9.]+ seconds\.$' "$log" | tail -n 1 || true)
   if [ -z "$summary" ]; then
     echo "no passing Swift Testing summary" >&2
     return 1
@@ -37,13 +37,13 @@ swift_tests_verdict() {
 # summary line on stdout.
 swift_xctest_verdict() {
   local log=$1 summary bad
-  bad=$(grep -E "^Test Case '.*' (failed|skipped) \(|with [1-9][0-9]* tests? skipped|with [1-9][0-9]* failures?|^XCTExpectFailure: |:[0-9]+: Expected failure in -\[" "$log" | head -n 20)
+  bad=$(grep -E "^Test Case '.*' (failed|skipped) \(|^[[:space:]]*Executed [0-9]+ tests?, with [1-9][0-9]* tests? skipped|^[[:space:]]*Executed [0-9]+ tests?, with ([0-9]+ tests? skipped and )?[1-9][0-9]* failures?|^XCTExpectFailure: |:[0-9]+: Expected failure in -\[" "$log" | head -n 20 || true)
   if [ -n "$bad" ]; then
     echo "an XCTest failed, was skipped, or has an expected failure:" >&2
     printf '%s\n' "$bad" >&2
     return 1
   fi
-  summary=$(grep -E '^[[:space:]]*Executed [1-9][0-9]* tests?, with 0 failures \(0 unexpected\) in [0-9.]+ \([0-9.]+\) seconds$' "$log" | tail -n 1)
+  summary=$(grep -E '^[[:space:]]*Executed [1-9][0-9]* tests?, with 0 failures \(0 unexpected\) in [0-9.]+ \([0-9.]+\) seconds$' "$log" | tail -n 1 || true)
   if [ -z "$summary" ]; then
     echo "no passing XCTest summary with at least one executed test" >&2
     return 1
@@ -281,9 +281,9 @@ swift_partition_unified_ids() {
 }
 
 # swift_run_xctest_bundle XCTEST_HELPER BUNDLE XC_JSON [COUNT_FILE]: discovers XCTest cases in
-# BUNDLE via XCTEST_HELPER, validates the discovery JSON schema, optionally writes the discovered
-# count to COUNT_FILE, and runs `xcrun xctest` (or `$RAVINE_SWIFT_XCTEST_BIN` for selfcheck) if any
-# XCTest cases exist.
+# BUNDLE via XCTEST_HELPER, validates the discovery JSON schema and recursively counts leaf XCTest
+# cases, optionally writes the discovered count to COUNT_FILE, and runs `xcrun xctest` (or
+# `$RAVINE_SWIFT_XCTEST_BIN` for selfcheck) if any XCTest cases exist.
 swift_run_xctest_bundle() {
   local xctest_helper=$1 bundle=$2 xc_json=$3 count_file=${4:-} xc_count
   SWIFT_TESTING_ENABLED=0 "$xctest_helper" "$bundle" "$xc_json" || return $?
@@ -293,7 +293,27 @@ swift_run_xctest_bundle() {
     if (!d || typeof d !== "object" || !Array.isArray(d.tests)) {
       throw new Error("invalid xctest discovery JSON: missing tests array");
     }
-    process.stdout.write(String(d.tests.length));
+    function countLeaves(node) {
+      if (!node || typeof node !== "object" || typeof node.name !== "string") {
+        throw new Error("invalid xctest discovery JSON: malformed test node");
+      }
+      if (node.tests === undefined || node.tests === null) {
+        return 1;
+      }
+      if (!Array.isArray(node.tests)) {
+        throw new Error("invalid xctest discovery JSON: non-array tests field");
+      }
+      let n = 0;
+      for (const child of node.tests) {
+        n += countLeaves(child);
+      }
+      return n;
+    }
+    let total = 0;
+    for (const child of d.tests) {
+      total += countLeaves(child);
+    }
+    process.stdout.write(String(total));
   ' "$xc_json") || return $?
   if [ -n "$count_file" ]; then
     printf '%s\n' "$xc_count" >"$count_file" || return $?
@@ -321,27 +341,79 @@ swift_tests() {
   (
     local app=$1 verdict_file=${2:-} bin_dir swift_bin tc_usr helper xctest_helper dev_dir plat cpus targets_raw
     local targets=() bundle tgt exe logs=() names=() expected_counts=() job_kinds=() job_is_e2e_shard=()
-    local i status=0 total=0 swift_testing_ran_total=0 combined="" summary n exp kind is_e2e
+    local job_xc_count_files=() job_xc_logs=() job_pids=()
+    local i status=0 total=0 swift_testing_ran_total=0 combined="" summary n exp kind is_e2e wait_rc
     local e2e_shards e2e_ids e2e_spec shard_exps=() shard_pats=() s_exp s_pat shard_n s run_xc
     local e2e_sharded=0 e2e_expected_total=0 e2e_ran_total=0
     local present_targets=0 missing_target_exe="" layout="" pkg_name="" unified_name="" unified_bundle="" unified_exe=""
     local list_err all_ids part_out p_tgt p_cnt discovered_total=0 escaped_tgt tgt_cnt
-    local xc_count_file="" xc_count="" xc_summary="" xc_ran=""
+    local xc_count_file="" xc_cf="" xc_log="" xc_count="" xc_summary="" xc_ran=""
     swift_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
     swift_test_pids=()
+    swift_test_use_pgid=1
+    if [ "${RAVINE_IN_BG_WORKER:-0}" = "1" ]; then swift_test_use_pgid=0; fi
     cleanup_swift_tests() {
-      local p d kill_list=()
+      local p d all_pids=() alive=() next_alive=() tries=0 any_alive
       if [ "${#swift_test_pids[@]}" -gt 0 ]; then
         for p in "${swift_test_pids[@]}"; do
-          kill_list+=("$p")
+          [ -n "$p" ] || continue
+          all_pids+=("$p")
           while IFS= read -r d; do
-            if [ -n "$d" ]; then kill_list+=("$d"); fi
+            if [ -n "$d" ]; then all_pids+=("$d"); fi
+          done < <(descendants_of "$p")
+          if [ "${swift_test_use_pgid:-0}" -eq 1 ]; then
+            kill -TERM -- "-$p" 2>/dev/null || true
+          fi
+        done
+        if [ "${#all_pids[@]}" -gt 0 ]; then
+          kill -TERM "${all_pids[@]}" 2>/dev/null || true
+          alive=("${all_pids[@]}")
+        fi
+        while [ "$tries" -lt 20 ]; do
+          any_alive=0
+          next_alive=()
+          if [ "${#alive[@]}" -gt 0 ]; then
+            for p in "${alive[@]}"; do
+              if kill -0 "$p" 2>/dev/null; then
+                next_alive+=("$p")
+                any_alive=1
+              fi
+            done
+          fi
+          if [ "${#next_alive[@]}" -gt 0 ]; then
+            alive=("${next_alive[@]}")
+          else
+            alive=()
+          fi
+          if [ "${swift_test_use_pgid:-0}" -eq 1 ]; then
+            for p in "${swift_test_pids[@]}"; do
+              [ -n "$p" ] || continue
+              if kill -0 -- "-$p" 2>/dev/null; then
+                any_alive=1
+                if ! kill -0 "$p" 2>/dev/null; then
+                  kill -TERM -- "-$p" 2>/dev/null || true
+                fi
+              fi
+            done
+          fi
+          if [ "$any_alive" -eq 0 ]; then break; fi
+          sleep 0.1
+          tries=$((tries + 1))
+        done
+        for p in "${swift_test_pids[@]}"; do
+          [ -n "$p" ] || continue
+          if [ "${swift_test_use_pgid:-0}" -eq 1 ] && kill -0 -- "-$p" 2>/dev/null; then
+            kill -KILL -- "-$p" 2>/dev/null || true
+          fi
+          while IFS= read -r d; do
+            if [ -n "$d" ] && kill -0 "$d" 2>/dev/null; then alive+=("$d"); fi
           done < <(descendants_of "$p")
         done
-        if [ "${#kill_list[@]}" -gt 0 ]; then
-          kill -TERM "${kill_list[@]}" 2>/dev/null || true
+        if [ "${#alive[@]}" -gt 0 ]; then
+          kill -KILL "${alive[@]}" 2>/dev/null || true
         fi
         for p in "${swift_test_pids[@]}"; do
+          [ -n "$p" ] || continue
           wait "$p" 2>/dev/null || true
         done
         swift_test_pids=()
@@ -463,15 +535,30 @@ swift_tests() {
                   job_kinds+=("swift-testing")
                   job_is_e2e_shard+=(1)
                   run_xc=0
-                  if [ "$s" -eq $((shard_n - 1)) ]; then run_xc=1; fi
+                  if [ "$s" -eq $((shard_n - 1)) ]; then
+                    run_xc=1
+                    job_xc_count_files+=("$swift_test_dir/$i.xc.count")
+                    job_xc_logs+=("$swift_test_dir/$i.xc.log")
+                  else
+                    job_xc_count_files+=("")
+                    job_xc_logs+=("")
+                  fi
+                  if [ "$swift_test_use_pgid" -eq 1 ]; then set -m; fi
                   (
+                    trap - EXIT INT TERM
                     cd "$app" || exit 1
                     if [ "$run_xc" -eq 1 ]; then
-                      swift_run_xctest_bundle "$xctest_helper" "$bundle" "$swift_test_dir/$i.xc.json" || exit $?
+                      xc_rc=0
+                      swift_run_xctest_bundle "$xctest_helper" "$bundle" "$swift_test_dir/$i.xc.json" "$swift_test_dir/$i.xc.count" >"$swift_test_dir/$i.xc.log" 2>&1 || xc_rc=$?
+                      if [ "$xc_rc" -ne 0 ]; then
+                        cat "$swift_test_dir/$i.xc.log"
+                        exit "$xc_rc"
+                      fi
                     fi
                     "$helper" --test-bundle-path "$exe" "$exe" --testing-library swift-testing --filter "$s_pat"
                   ) </dev/null >"$swift_test_dir/$i.log" 2>&1 &
                   swift_test_pids+=("$!")
+                  if [ "$swift_test_use_pgid" -eq 1 ]; then set +m; fi
                   i=$((i + 1))
                   s=$((s + 1))
                 done
@@ -486,12 +573,22 @@ swift_tests() {
           expected_counts+=("")
           job_kinds+=("swift-testing")
           job_is_e2e_shard+=(0)
+          job_xc_count_files+=("$swift_test_dir/$i.xc.count")
+          job_xc_logs+=("$swift_test_dir/$i.xc.log")
+          if [ "$swift_test_use_pgid" -eq 1 ]; then set -m; fi
           (
+            trap - EXIT INT TERM
             cd "$app" || exit 1
-            swift_run_xctest_bundle "$xctest_helper" "$bundle" "$swift_test_dir/$i.xc.json" || exit $?
+            xc_rc=0
+            swift_run_xctest_bundle "$xctest_helper" "$bundle" "$swift_test_dir/$i.xc.json" "$swift_test_dir/$i.xc.count" >"$swift_test_dir/$i.xc.log" 2>&1 || xc_rc=$?
+            if [ "$xc_rc" -ne 0 ]; then
+              cat "$swift_test_dir/$i.xc.log"
+              exit "$xc_rc"
+            fi
             "$helper" --test-bundle-path "$exe" "$exe" --testing-library swift-testing
           ) </dev/null >"$swift_test_dir/$i.log" 2>&1 &
           swift_test_pids+=("$!")
+          if [ "$swift_test_use_pgid" -eq 1 ]; then set +m; fi
           i=$((i + 1))
         done
       else
@@ -521,11 +618,16 @@ swift_tests() {
         expected_counts+=("")
         job_kinds+=("xctest")
         job_is_e2e_shard+=(0)
+        job_xc_count_files+=("$xc_count_file")
+        job_xc_logs+=("$swift_test_dir/$i.log")
+        if [ "$swift_test_use_pgid" -eq 1 ]; then set -m; fi
         (
+          trap - EXIT INT TERM
           cd "$app" || exit 1
           swift_run_xctest_bundle "$xctest_helper" "$unified_bundle" "$swift_test_dir/xctest.json" "$xc_count_file"
         ) </dev/null >"$swift_test_dir/$i.log" 2>&1 &
         swift_test_pids+=("$!")
+        if [ "$swift_test_use_pgid" -eq 1 ]; then set +m; fi
         i=$((i + 1))
 
         for tgt in "${targets[@]}"; do
@@ -559,11 +661,16 @@ swift_tests() {
                   expected_counts+=("$s_exp")
                   job_kinds+=("swift-testing")
                   job_is_e2e_shard+=(1)
+                  job_xc_count_files+=("")
+                  job_xc_logs+=("")
+                  if [ "$swift_test_use_pgid" -eq 1 ]; then set -m; fi
                   (
+                    trap - EXIT INT TERM
                     cd "$app" || exit 1
                     "$helper" --test-bundle-path "$unified_exe" "$unified_exe" --testing-library swift-testing --filter "$s_pat"
                   ) </dev/null >"$swift_test_dir/$i.log" 2>&1 &
                   swift_test_pids+=("$!")
+                  if [ "$swift_test_use_pgid" -eq 1 ]; then set +m; fi
                   i=$((i + 1))
                   s=$((s + 1))
                 done
@@ -579,67 +686,94 @@ swift_tests() {
           expected_counts+=("$tgt_cnt")
           job_kinds+=("swift-testing")
           job_is_e2e_shard+=(0)
+          job_xc_count_files+=("")
+          job_xc_logs+=("")
+          if [ "$swift_test_use_pgid" -eq 1 ]; then set -m; fi
           (
+            trap - EXIT INT TERM
             cd "$app" || exit 1
             "$helper" --test-bundle-path "$unified_exe" "$unified_exe" --testing-library swift-testing --filter "^${escaped_tgt}\."
           ) </dev/null >"$swift_test_dir/$i.log" 2>&1 &
           swift_test_pids+=("$!")
+          if [ "$swift_test_use_pgid" -eq 1 ]; then set +m; fi
           i=$((i + 1))
         done
       fi
 
+      job_pids=("${swift_test_pids[@]}")
       i=0
-      for pid in "${swift_test_pids[@]}"; do
+      while [ "$i" -lt "${#job_pids[@]}" ]; do
+        pid=${job_pids[$i]}
         tgt=${names[$i]}
         exp=${expected_counts[$i]}
         kind=${job_kinds[$i]}
         is_e2e=${job_is_e2e_shard[$i]}
-        if ! wait "$pid"; then
+        xc_cf=${job_xc_count_files[$i]}
+        xc_log=${job_xc_logs[$i]}
+        wait_rc=0
+        wait "$pid" || wait_rc=$?
+        swift_test_pids[$i]=""
+        if [ "$wait_rc" -ne 0 ]; then
           echo "swift test failed ($tgt); what failed:" >&2
           swift_tests_failures "${logs[$i]}" >&2
           echo "the end of the run ($tgt):" >&2
           tail -n 60 "${logs[$i]}" >&2
           status=1
-        elif [ "$kind" = "xctest" ]; then
-          xc_count=""
-          if [ -f "$xc_count_file" ]; then xc_count=$(cat "$xc_count_file" 2>/dev/null || true); fi
-          case "$xc_count" in
-            '' | *[!0-9]*)
-              echo "swift test xctest discovery failed ($tgt): missing or invalid count '$xc_count'" >&2
+        else
+          if [ "$kind" = "swift-testing" ]; then
+            if ! summary=$(swift_tests_verdict "${logs[$i]}"); then
+              echo "swift test verdict failed ($tgt):" >&2
               tail -n 60 "${logs[$i]}" >&2
               status=1
-              ;;
-            0)
-              ;;
-            *)
-              if ! xc_summary=$(swift_xctest_verdict "${logs[$i]}"); then
-                echo "swift test verdict failed ($tgt):" >&2
+            else
+              n=$(printf '%s\n' "$summary" | sed -E 's/^Test run with ([0-9]+) tests?.*/\1/')
+              if [ -n "$exp" ] && [ "$n" -ne "$exp" ]; then
+                echo "swift test count mismatch ($tgt): ran $n tests, expected $exp" >&2
                 tail -n 60 "${logs[$i]}" >&2
                 status=1
               else
-                xc_ran=$(printf '%s\n' "$xc_summary" | sed -E 's/^Executed ([0-9]+) tests?.*/\1/')
-                total=$((total + xc_ran))
-                combined="${combined:+$combined; }$tgt: $xc_summary"
+                if [ "$is_e2e" -eq 1 ]; then
+                  e2e_ran_total=$((e2e_ran_total + n))
+                fi
+                swift_testing_ran_total=$((swift_testing_ran_total + n))
+                total=$((total + n))
+                combined="${combined:+$combined; }$tgt: $summary"
               fi
-              ;;
-          esac
-        elif ! summary=$(swift_tests_verdict "${logs[$i]}"); then
-          echo "swift test verdict failed ($tgt):" >&2
-          tail -n 60 "${logs[$i]}" >&2
-          status=1
-        else
-          n=$(printf '%s\n' "$summary" | sed -E 's/^Test run with ([0-9]+) tests?.*/\1/')
-          if [ -n "$exp" ] && [ "$n" -ne "$exp" ]; then
-            echo "swift test count mismatch ($tgt): ran $n tests, expected $exp" >&2
-            tail -n 60 "${logs[$i]}" >&2
-            status=1
-          else
-            if [ "$is_e2e" -eq 1 ]; then
-              e2e_ran_total=$((e2e_ran_total + n))
             fi
-            swift_testing_ran_total=$((swift_testing_ran_total + n))
-            total=$((total + n))
-            combined="${combined:+$combined; }$tgt: $summary"
+          fi
+          if [ -n "$xc_cf" ]; then
+            xc_count=""
+            if [ -f "$xc_cf" ]; then xc_count=$(cat "$xc_cf" 2>/dev/null || true); fi
+            case "$xc_count" in
+              '' | *[!0-9]*)
+                echo "swift test xctest discovery failed ($tgt): missing or invalid count '$xc_count'" >&2
+                tail -n 60 "$xc_log" >&2
+                status=1
+                ;;
+              0)
+                ;;
+              *)
+                if ! xc_summary=$(swift_xctest_verdict "$xc_log"); then
+                  echo "swift test xctest verdict failed ($tgt):" >&2
+                  tail -n 60 "$xc_log" >&2
+                  status=1
+                else
+                  xc_ran=$(printf '%s\n' "$xc_summary" | sed -E 's/^Executed ([0-9]+) tests?.*/\1/')
+                  if [ "$xc_ran" -lt "$xc_count" ]; then
+                    echo "swift test xctest count mismatch ($tgt): ran $xc_ran tests, discovered $xc_count" >&2
+                    tail -n 60 "$xc_log" >&2
+                    status=1
+                  else
+                    total=$((total + xc_ran))
+                    if [ "$kind" = "xctest" ]; then
+                      combined="${combined:+$combined; }$tgt: $xc_summary"
+                    else
+                      combined="${combined:+$combined; }$tgt(XCTest): $xc_summary"
+                    fi
+                  fi
+                fi
+                ;;
+            esac
           fi
         fi
         i=$((i + 1))
@@ -660,12 +794,11 @@ swift_tests() {
       fi
     else
       local log="$swift_test_dir/serial.log"
+      status=0
       if [ -n "${CI:-}" ]; then
-        (cd "$app" && swift test --skip-build) 2>&1 | tee "$log"
-        status=${PIPESTATUS[0]}
+        (cd "$app" && swift test --skip-build) 2>&1 | tee "$log" || status=${PIPESTATUS[0]}
       else
-        (cd "$app" && swift test --skip-build) >"$log" 2>&1
-        status=$?
+        (cd "$app" && swift test --skip-build) >"$log" 2>&1 || status=$?
       fi
       if [ "$status" -ne 0 ]; then
         echo "swift test failed; what failed:" >&2
@@ -711,6 +844,7 @@ swift_tests_selfcheck() {
       swift_tests_verdict "$log" >/dev/null 2>&1
     }
     taken '◇ Test "restore is skipped: the head holds" started.' 'engine: Test connection skipped.' \
+      'engine: retried with 2 failures before succeeding' 'engine: summary with 1 test skipped in simulation' \
       '✔ Test "restore is skipped: the head holds" passed after 0.001 seconds.' '✔ Test a() passed after 0.001 seconds.' \
       '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' ||
       { echo "swift-tests.sh: a run whose every test passed was refused" >&2; status=1; }
@@ -731,6 +865,10 @@ swift_tests_selfcheck() {
       '	 Executed 1 test, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.001) seconds' \
       '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
       { echo "swift-tests.sh: a run with an XCTest test skipped was taken" >&2; status=1; }
+    taken "Test Case '-[T.X testFail]' failed (0.001 seconds)." \
+      '	 Executed 1 test, with 1 failure (0 unexpected) in 0.001 (0.001) seconds' \
+      '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
+      { echo "swift-tests.sh: a run with a failed XCTest was taken" >&2; status=1; }
     taken 'XCTExpectFailure: matcher accepted Assertion Failure at T.swift:4: XCTAssertEqual failed: ("1") is not equal to ("2")' \
       "T.swift:4: Expected failure in -[T.X testKnown]: XCTAssertEqual failed: (\"1\") is not equal to (\"2\")Reason: (known bug)" \
       "Test Case '-[T.X testKnown]' passed (0.001 seconds)." \
@@ -742,13 +880,19 @@ swift_tests_selfcheck() {
     taken '✔ Test a() passed after 0.001 seconds.' 'engine: ✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
       { echo "swift-tests.sh: a run whose only summary a test printed was taken" >&2; status=1; }
 
-    # XCTest standalone verdict selfchecks (used for Layout B unified bundle XCTest job).
-    printf '\t Executed 2 tests, with 0 failures (0 unexpected) in 0.003 (0.004) seconds\n' >"$log"
+    # XCTest standalone verdict selfchecks (used for both Layout A and Layout B XCTest verification).
+    printf 'app: mock report with 1 test skipped and with 2 failures in test fixture\n\t Executed 2 tests, with 0 failures (0 unexpected) in 0.003 (0.004) seconds\n' >"$log"
     swift_xctest_verdict "$log" >/dev/null 2>&1 ||
-      { echo "swift-tests.sh: swift_xctest_verdict refused a passing XCTest summary" >&2; status=1; }
+      { echo "swift-tests.sh: swift_xctest_verdict refused a passing XCTest summary with benign stdout" >&2; status=1; }
     printf '\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds\n' >"$log"
     swift_xctest_verdict "$log" >/dev/null 2>&1 &&
       { echo "swift-tests.sh: swift_xctest_verdict accepted 0 executed XCTests" >&2; status=1; }
+    printf '\t Executed 2 tests, with 1 failure (0 unexpected) in 0.003 (0.004) seconds\n' >"$log"
+    swift_xctest_verdict "$log" >/dev/null 2>&1 &&
+      { echo "swift-tests.sh: swift_xctest_verdict accepted a failing XCTest summary" >&2; status=1; }
+    printf '\t Executed 2 tests, with 1 test skipped and 1 failure (0 unexpected) in 0.003 (0.004) seconds\n' >"$log"
+    swift_xctest_verdict "$log" >/dev/null 2>&1 &&
+      { echo "swift-tests.sh: swift_xctest_verdict accepted a skipped+failing XCTest summary" >&2; status=1; }
     printf "Test Case '-[T.X testSkip]' skipped (0.001 seconds).\n\t Executed 1 test, with 1 test skipped and 0 failures (0 unexpected) in 0.001 (0.001) seconds\n" >"$log"
     swift_xctest_verdict "$log" >/dev/null 2>&1 &&
       { echo "swift-tests.sh: swift_xctest_verdict accepted a skipped XCTest" >&2; status=1; }
@@ -950,7 +1094,9 @@ if [ -n "${MOCK_CALLS_LOG:-}" ]; then
 fi
 case "${MOCK_XC_MODE:-empty}" in
   empty) printf '{"name":"All Tests","tests":[]}\n' >"$out_json" ;;
+  empty_suite) printf '{"name":"All Tests","tests":[{"name":"EmptySuite","tests":[]}]}\n' >"$out_json" ;;
   one) printf '{"name":"All Tests","tests":[{"name":"LegacySuite","tests":[{"name":"testOne"}]}]}\n' >"$out_json" ;;
+  nested_two) printf '{"name":"All Tests","tests":[{"name":"Bundle.xctest","tests":[{"name":"SuiteA","tests":[{"name":"testOne"},{"name":"testTwo"}]}]}]}\n' >"$out_json" ;;
   badjson) printf '{"name":"All Tests"}\n' >"$out_json" ;;
   fail) echo "mock xctest discovery failed" >&2; exit 1 ;;
 esac
@@ -968,6 +1114,14 @@ case "${MOCK_XCTEST_RUN:-pass}" in
   pass)
     printf "Test Case '-[LegacySuite testOne]' passed (0.001 seconds).\n"
     printf '\t Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds\n'
+    ;;
+  two)
+    printf "Test Case '-[SuiteA testOne]' passed (0.001 seconds).\n"
+    printf "Test Case '-[SuiteA testTwo]' passed (0.001 seconds).\n"
+    printf '\t Executed 2 tests, with 0 failures (0 unexpected) in 0.002 (0.002) seconds\n'
+    ;;
+  zero)
+    printf '\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds\n'
     ;;
   skip)
     printf "Test Case '-[LegacySuite testOne]' skipped (0.001 seconds).\n"
@@ -1018,6 +1172,54 @@ EOF
         echo "swift-tests.sh: Layout A reported total '$v_cnt', expected '10'" >&2
         status=1
       fi
+    fi
+
+    # Layout A with empty XCTest suite (0 leaf tests) must NOT run xctest and keeps total = 10.
+    rm -f "$calls_file" "$verdict_file"
+    if ! MOCK_XC_MODE=empty_suite run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A failed on empty XCTest suite" >&2
+      status=1
+    else
+      if grep -q $'^xctest\t' "$calls_file"; then
+        echo "swift-tests.sh: Layout A invoked xctest when discovery had only an empty suite" >&2
+        status=1
+      fi
+    fi
+
+    # Layout A with nested leaf XCTests (2 leaf tests per bundle * 3 bundles = 6 XCTests) passes with total = 16.
+    rm -f "$calls_file" "$verdict_file"
+    if ! MOCK_XC_MODE=nested_two MOCK_XCTEST_RUN=two run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A refused valid nested leaf XCTests" >&2
+      status=1
+    else
+      v_line=$(cat "$verdict_file" 2>/dev/null || true)
+      v_cnt=${v_line%%$'\t'*}
+      if [ "$v_cnt" != "16" ]; then
+        echo "swift-tests.sh: Layout A with 6 leaf XCTests reported total '$v_cnt', expected '16'" >&2
+        status=1
+      fi
+    fi
+
+    # Layout A XCTest enforcement: 0 executed, under-executed, skipped, failing, or bad JSON MUST fail closed!
+    if MOCK_XC_MODE=one MOCK_XCTEST_RUN=zero run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A accepted xc_count > 0 that executed 0 XCTests" >&2
+      status=1
+    fi
+    if MOCK_XC_MODE=nested_two MOCK_XCTEST_RUN=pass run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A accepted 1 executed XCTest when 2 leaf XCTests were discovered" >&2
+      status=1
+    fi
+    if MOCK_XC_MODE=one MOCK_XCTEST_RUN=skip run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A accepted a skipped XCTest" >&2
+      status=1
+    fi
+    if MOCK_XC_MODE=one MOCK_XCTEST_RUN=fail run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A accepted a failing XCTest" >&2
+      status=1
+    fi
+    if MOCK_XC_MODE=badjson run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout A accepted invalid xctest discovery JSON" >&2
+      status=1
     fi
 
     # Partial Layout A (missing RavineAppTests.xctest) MUST fail closed even if a stale unified bundle exists!
@@ -1110,6 +1312,18 @@ EOF
       status=1
     fi
 
+    # Layout B with empty XCTest suite -> 0 leaf tests, xctest not called, total = 10.
+    rm -f "$calls_file" "$verdict_file"
+    if ! MOCK_XC_MODE=empty_suite run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout B failed on empty XCTest suite" >&2
+      status=1
+    else
+      if grep -q $'^xctest\t' "$calls_file"; then
+        echo "swift-tests.sh: Layout B invoked xctest when discovery had only an empty suite" >&2
+        status=1
+      fi
+    fi
+
     # Layout B with 1 passing XCTest -> passes with total = 11 (10 Swift Testing + 1 XCTest).
     rm -f "$calls_file" "$verdict_file"
     if ! MOCK_XC_MODE=one MOCK_XCTEST_RUN=pass run_mock_swift_tests >/dev/null 2>&1; then
@@ -1122,6 +1336,28 @@ EOF
         echo "swift-tests.sh: Layout B with 1 XCTest reported total '$v_cnt', expected '11'" >&2
         status=1
       fi
+    fi
+
+    # Layout B with 2 nested leaf XCTests -> passes with total = 12, fails if 0 or only 1 executed.
+    rm -f "$calls_file" "$verdict_file"
+    if ! MOCK_XC_MODE=nested_two MOCK_XCTEST_RUN=two run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout B refused a valid unified bundle with 2 nested leaf XCTests" >&2
+      status=1
+    else
+      v_line=$(cat "$verdict_file" 2>/dev/null || true)
+      v_cnt=${v_line%%$'\t'*}
+      if [ "$v_cnt" != "12" ]; then
+        echo "swift-tests.sh: Layout B with 2 leaf XCTests reported total '$v_cnt', expected '12'" >&2
+        status=1
+      fi
+    fi
+    if MOCK_XC_MODE=nested_two MOCK_XCTEST_RUN=zero run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout B accepted xc_count > 0 that executed 0 XCTests" >&2
+      status=1
+    fi
+    if MOCK_XC_MODE=nested_two MOCK_XCTEST_RUN=pass run_mock_swift_tests >/dev/null 2>&1; then
+      echo "swift-tests.sh: Layout B accepted 1 executed XCTest when 2 leaf XCTests were discovered" >&2
+      status=1
     fi
 
     # Layout B with skipped XCTest, failing XCTest, or failing/invalid xctest discovery MUST fail closed!
@@ -1143,6 +1379,30 @@ EOF
     fi
     if MOCK_LIST_FAIL=1 run_mock_swift_tests >/dev/null 2>&1; then
       echo "swift-tests.sh: Layout B accepted failing --list-tests" >&2
+      status=1
+    fi
+
+    # Bash 3.2 `set -eu -o pipefail` exit-trap check: sourcing common.sh + swift-tests.sh and
+    # running swift_tests must exit cleanly with zero unbound-variable stderr messages.
+    local trap_err="$dir/trap.err"
+    rm -f "$calls_file" "$verdict_file" "$trap_err"
+    if ! RAVINE_SWIFT_TEST_CPUS=6 \
+      RAVINE_SWIFT_TESTING_HELPER="$mock_helper" \
+      RAVINE_SWIFT_XCTEST_HELPER="$mock_xc_helper" \
+      RAVINE_SWIFT_XCTEST_BIN="$mock_xctest" \
+      RAVINE_SWIFT_PLATFORM_DIR="$mock_plat" \
+      RAVINE_SWIFT_BIN_DIR="$mock_bin" \
+      /bin/bash -eu -o pipefail -c '
+        RAVINE_NO_TRAPS=1 source "$1/tools/ci/common.sh"
+        source "$1/tools/ci/lib/swift-tests.sh"
+        swift_tests "$2" "$3" >/dev/null
+      ' _ "$repo_root" "$mock_app" "$verdict_file" 2>"$trap_err"; then
+      echo "swift-tests.sh: /bin/bash -eu -o pipefail swift_tests trap check failed:" >&2
+      cat "$trap_err" >&2
+      status=1
+    elif grep -q 'unbound variable' "$trap_err"; then
+      echo "swift-tests.sh: /bin/bash -eu -o pipefail exit trap hit unbound variable:" >&2
+      cat "$trap_err" >&2
       status=1
     fi
 

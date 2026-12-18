@@ -54,69 +54,169 @@ sys.exit(0 if rc == 0 else 1)
   cp -Rc "$src" "$dst" 2>/dev/null
 }
 
+# npm_hidden_lock_matches LOCK_FILE HIDDEN_LOCK_FILE: returns 0 iff HIDDEN_LOCK_FILE
+# (`node_modules/.package-lock.json`) matches LOCK_FILE (`package-lock.json`). Checks byte equality
+# first, then validates npm's v3 hidden lockfile semantics (matching root metadata, no extra or
+# drifted installed packages, and every non-optional locked package present with identical version,
+# resolved URL, integrity, and link flag).
+npm_hidden_lock_matches() {
+  local lock_file=$1 hidden_file=$2
+  [ -s "$lock_file" ] && [ -s "$hidden_file" ] || return 1
+  cmp -s "$lock_file" "$hidden_file" && return 0
+  command -v node >/dev/null 2>&1 || return 1
+  node -e '
+    const fs = require("node:fs");
+    const lock = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const hidden = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    if (!lock || typeof lock !== "object" || !hidden || typeof hidden !== "object") process.exit(1);
+    if (!lock.packages || typeof lock.packages !== "object" || !hidden.packages || typeof hidden.packages !== "object") process.exit(1);
+    if (lock.name !== hidden.name || lock.version !== hidden.version || lock.lockfileVersion !== hidden.lockfileVersion) process.exit(1);
+    const samePkg = (a, b) =>
+      a && b &&
+      a.version === b.version &&
+      a.resolved === b.resolved &&
+      a.integrity === b.integrity &&
+      Boolean(a.link) === Boolean(b.link);
+    for (const [k, v] of Object.entries(hidden.packages)) {
+      if (k === "") continue;
+      if (!Object.prototype.hasOwnProperty.call(lock.packages, k)) process.exit(1);
+      if (!samePkg(lock.packages[k], v)) process.exit(1);
+    }
+    for (const [k, v] of Object.entries(lock.packages)) {
+      if (k === "" || v.optional) continue;
+      if (!Object.prototype.hasOwnProperty.call(hidden.packages, k)) process.exit(1);
+      if (!samePkg(v, hidden.packages[k])) process.exit(1);
+    }
+  ' "$lock_file" "$hidden_file" 2>/dev/null
+}
+
 # npm_deps DIR: installs DIR's npm dependencies when they are missing or older
-# than its package-lock.json. On macOS linked worktrees whose package-lock.json is
-# byte-identical to the main checkout's up-to-date install, APFS copy-on-write clones
-# node_modules into a temp dir and atomically swaps it in (<0.5s), falling back
-# seamlessly to `npm ci` on any mismatch or error.
+# than its package-lock.json. Serializes concurrent installs per DIR via a mkdir lock so
+# node_modules can never be nested or corrupted. On macOS linked worktrees whose package.json and
+# package-lock.json match the main checkout's verified up-to-date install, APFS copy-on-write
+# clones node_modules into a temp dir and swaps it in (<0.5s), falling back seamlessly to `npm ci`
+# on any mismatch or error.
 npm_deps() {
   local dir=$1
-  if [ ! -f "$dir/node_modules/.package-lock.json" ] || [ "$dir/package-lock.json" -nt "$dir/node_modules/.package-lock.json" ]; then
-    if [ "$(uname -s)" = "Darwin" ] && [ -f "$dir/package-lock.json" ]; then
-      local dir_abs worktree_top common_dir main_top rel main_dir tmp_nm
-      dir_abs=$(cd "$dir" 2>/dev/null && pwd -P) || dir_abs=""
-      worktree_top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)
-      common_dir=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-      if [ -n "$dir_abs" ] && [ -n "$worktree_top" ] && [ -n "$common_dir" ]; then
-        worktree_top=$(cd "$worktree_top" 2>/dev/null && pwd -P) || worktree_top=""
-        main_top=$(dirname "$common_dir")
-        main_top=$(cd "$main_top" 2>/dev/null && pwd -P) || main_top=""
-        if [ -n "$worktree_top" ] && [ -n "$main_top" ] && [ "$worktree_top" != "$main_top" ]; then
-          main_dir=""
-          if [ "$dir_abs" = "$worktree_top" ]; then
-            main_dir="$main_top"
-          else
-            case "$dir_abs" in
-              "$worktree_top"/*)
-                rel=${dir_abs#"$worktree_top"/}
-                main_dir="$main_top/$rel"
-                ;;
-            esac
-          fi
-          if [ -n "$main_dir" ] \
-            && [ -d "$main_dir/node_modules" ] \
-            && [ -f "$main_dir/node_modules/.package-lock.json" ] \
-            && [ -f "$main_dir/package-lock.json" ] \
-            && [ ! "$main_dir/package-lock.json" -nt "$main_dir/node_modules/.package-lock.json" ] \
-            && cmp -s "$dir/package-lock.json" "$main_dir/package-lock.json"; then
-            tmp_nm=$(mktemp -d "$dir/.node_modules.clone.XXXXXX" 2>/dev/null || true)
-            if [ -n "$tmp_nm" ]; then
-              RAVINE_TEMP_DIRS+=("$tmp_nm")
-              if apfs_clone_dir "$main_dir/node_modules" "$tmp_nm/node_modules" \
-                && [ -f "$tmp_nm/node_modules/.package-lock.json" ]; then
-                touch "$tmp_nm/node_modules/.package-lock.json" 2>/dev/null || true
-                if [ -e "$dir/node_modules" ] || [ -L "$dir/node_modules" ]; then
-                  if mv "$dir/node_modules" "$tmp_nm/old_node_modules" 2>/dev/null; then
-                    if mv "$tmp_nm/node_modules" "$dir/node_modules" 2>/dev/null; then
-                      rm -rf "$tmp_nm" 2>/dev/null || true
-                      return 0
+  if [ -d "$dir/.npm_deps.lock" ] \
+    || [ ! -s "$dir/node_modules/.package-lock.json" ] \
+    || [ "$dir/package-lock.json" -nt "$dir/node_modules/.package-lock.json" ]; then
+    [ -d "$dir" ] || return 1
+    (
+      trap - EXIT INT TERM
+      local lock_dir="$dir/.npm_deps.lock" lock_dir_q tmp_nm="" tmp_nm_q=""
+      local self_pid holder_pid stale_dir waited=0
+      self_pid=$(sh -c 'echo $PPID')
+      while ! mkdir "$lock_dir" 2>/dev/null; do
+        holder_pid=""
+        if [ -f "$lock_dir/pid" ]; then
+          holder_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
+        fi
+        case "$holder_pid" in
+          '' | *[!0-9]*)
+            if perl -e 'my @st = lstat(shift); exit((@st && -d _ && (time - $st[9]) > 600) ? 0 : 1)' "$lock_dir" 2>/dev/null; then
+              stale_dir="$lock_dir.stale.$$.$RANDOM"
+              if [ ! -e "$stale_dir" ] && mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+                rm -rf "$stale_dir" 2>/dev/null || true
+                continue
+              fi
+            fi
+            ;;
+          *)
+            if ! ps -p "$holder_pid" >/dev/null 2>&1 \
+              && perl -e 'my @st = lstat(shift); exit((@st && -d _ && (time - $st[9]) >= 2) ? 0 : 1)' "$lock_dir" 2>/dev/null; then
+              stale_dir="$lock_dir.stale.$$.$RANDOM"
+              if [ ! -e "$stale_dir" ] && mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+                rm -rf "$stale_dir" 2>/dev/null || true
+                continue
+              fi
+            fi
+            ;;
+        esac
+        sleep 0.1
+        waited=$((waited + 1))
+        if [ "$waited" -ge 6000 ]; then
+          echo "npm_deps: timed out waiting for lock $lock_dir" >&2
+          exit 1
+        fi
+      done
+      printf '%s\n' "$self_pid" >"$lock_dir/pid" 2>/dev/null || true
+      lock_dir_q=$(printf '%q' "$lock_dir")
+      trap "rm -rf $lock_dir_q 2>/dev/null || true" EXIT
+      trap "rm -rf $lock_dir_q 2>/dev/null || true; exit 130" INT
+      trap "rm -rf $lock_dir_q 2>/dev/null || true; exit 143" TERM
+
+      # Re-check freshness under the lock: a concurrent caller may have just completed install.
+      if [ -s "$dir/node_modules/.package-lock.json" ] \
+        && [ ! "$dir/package-lock.json" -nt "$dir/node_modules/.package-lock.json" ]; then
+        exit 0
+      fi
+
+      if [ "$(uname -s)" = "Darwin" ] \
+        && [ -s "$dir/package-lock.json" ] \
+        && [ -s "$dir/package.json" ]; then
+        local dir_abs worktree_top common_dir main_top rel main_dir
+        dir_abs=$(cd "$dir" 2>/dev/null && pwd -P) || dir_abs=""
+        worktree_top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)
+        common_dir=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+        if [ -n "$dir_abs" ] && [ -n "$worktree_top" ] && [ -n "$common_dir" ] \
+          && [ "$(basename "$common_dir")" = ".git" ]; then
+          worktree_top=$(cd "$worktree_top" 2>/dev/null && pwd -P) || worktree_top=""
+          main_top=$(dirname "$common_dir")
+          main_top=$(cd "$main_top" 2>/dev/null && pwd -P) || main_top=""
+          if [ -n "$worktree_top" ] && [ -n "$main_top" ] && [ "$worktree_top" != "$main_top" ]; then
+            main_dir=""
+            if [ "$dir_abs" = "$worktree_top" ]; then
+              main_dir="$main_top"
+            else
+              case "$dir_abs" in
+                "$worktree_top"/*)
+                  rel=${dir_abs#"$worktree_top"/}
+                  main_dir="$main_top/$rel"
+                  ;;
+              esac
+            fi
+            if [ -n "$main_dir" ] \
+              && [ ! -L "$main_dir/node_modules" ] \
+              && [ -d "$main_dir/node_modules" ] \
+              && [ -s "$main_dir/node_modules/.package-lock.json" ] \
+              && [ -s "$main_dir/package-lock.json" ] \
+              && [ -s "$main_dir/package.json" ] \
+              && [ ! "$main_dir/package-lock.json" -nt "$main_dir/node_modules/.package-lock.json" ] \
+              && cmp -s "$dir/package.json" "$main_dir/package.json" \
+              && cmp -s "$dir/package-lock.json" "$main_dir/package-lock.json" \
+              && npm_hidden_lock_matches "$dir/package-lock.json" "$main_dir/node_modules/.package-lock.json"; then
+              tmp_nm=$(mktemp -d "$dir/.node_modules.clone.XXXXXX" 2>/dev/null || true)
+              if [ -n "$tmp_nm" ]; then
+                tmp_nm_q=$(printf '%q' "$tmp_nm")
+                trap "rm -rf $tmp_nm_q $lock_dir_q 2>/dev/null || true" EXIT
+                trap "rm -rf $tmp_nm_q $lock_dir_q 2>/dev/null || true; exit 130" INT
+                trap "rm -rf $tmp_nm_q $lock_dir_q 2>/dev/null || true; exit 143" TERM
+                if apfs_clone_dir "$main_dir/node_modules" "$tmp_nm/node_modules" \
+                  && [ -s "$tmp_nm/node_modules/.package-lock.json" ]; then
+                  touch "$tmp_nm/node_modules/.package-lock.json" 2>/dev/null || true
+                  if [ -e "$dir/node_modules" ] || [ -L "$dir/node_modules" ]; then
+                    if ! mv "$dir/node_modules" "$tmp_nm/old_node_modules" 2>/dev/null; then
+                      rm -rf "$dir/node_modules" 2>/dev/null || true
                     fi
+                  fi
+                  if [ ! -e "$dir/node_modules" ] && [ ! -L "$dir/node_modules" ] \
+                    && mv "$tmp_nm/node_modules" "$dir/node_modules" 2>/dev/null; then
+                    rm -rf "$tmp_nm" 2>/dev/null || true
+                    exit 0
+                  fi
+                  if [ -e "$tmp_nm/old_node_modules" ] && [ ! -e "$dir/node_modules" ] && [ ! -L "$dir/node_modules" ]; then
                     mv "$tmp_nm/old_node_modules" "$dir/node_modules" 2>/dev/null || true
                   fi
-                else
-                  if mv "$tmp_nm/node_modules" "$dir/node_modules" 2>/dev/null; then
-                    rmdir "$tmp_nm" 2>/dev/null || true
-                    return 0
-                  fi
                 fi
+                rm -rf "$tmp_nm" 2>/dev/null || true
               fi
-              rm -rf "$tmp_nm" 2>/dev/null || true
             fi
           fi
         fi
       fi
-    fi
-    (cd "$dir" && npm ci)
+      (cd "$dir" && npm ci)
+    )
   fi
 }
 
@@ -429,7 +529,15 @@ zig_cache_dir() {
     return 0
   fi
   [ -n "$repo_hash" ] || return 0
-  cache_base="${XDG_CACHE_HOME:-$HOME/.cache}"
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    cache_base="$XDG_CACHE_HOME"
+  elif [ -n "${HOME:-}" ]; then
+    cache_base="$HOME/.cache"
+  else
+    cache_base="${TMPDIR:-/tmp}"
+  fi
+  cache_base="${cache_base%/}"
+  [ -n "$cache_base" ] || cache_base="/tmp"
   cache_dir="$cache_base/ravine/zig-local-cache/$repo_hash"
   mkdir -p "$cache_dir" 2>/dev/null && [ -w "$cache_dir" ] || return 0
   export RAVINE_ZIG_CACHE_DIR="$cache_dir"
@@ -447,13 +555,32 @@ zig_cache_flags() {
   printf '%s %s\n' "--cache-dir" "$cache_dir"
 }
 
+# zig_process_running: returns 0 if any live zig compiler process is currently running.
+zig_process_running() {
+  command -v pgrep >/dev/null 2>&1 || return 1
+  if pgrep -x zig >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -n "${ZIG:-}" ]; then
+    local zig_name
+    zig_name=$(basename "$ZIG")
+    if [ -n "$zig_name" ] && [ "$zig_name" != "zig" ] && pgrep -x "$zig_name" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 # prune_zig_cache [CACHE_DIR]: when the local shared Zig cache is active (CI unset and
-# RAVINE_ISOLATED_ZIG_CACHE != 1), safely prunes oldest entries under o/, z/, h/, tmp/ when total
-# size exceeds RAVINE_ZIG_CACHE_MAX_MB (default 6144 = 6 GiB) or entries have been untouched for
-# more than 7 days. Uses a non-blocking lock and never deletes entries modified in the last 60 min.
+# RAVINE_ISOLATED_ZIG_CACHE != 1) and no live zig compiler process is running, safely prunes oldest
+# entries under o/, z/, h/, c/, tmp/ when total size exceeds RAVINE_ZIG_CACHE_MAX_MB (default 6144
+# = 6 GiB) or entries have been untouched for more than 7 days. Uses a non-blocking lock, skips
+# symlinked subdir roots, and re-checks lstat/mtime before deleting so recently touched entries are
+# never removed.
 prune_zig_cache() {
   [ -z "${CI:-}" ] || return 0
   [ "${RAVINE_ISOLATED_ZIG_CACHE:-0}" != "1" ] || return 0
+  zig_process_running && return 0
   local cache_dir=${1:-${RAVINE_ZIG_CACHE_DIR:-}}
   if [ -z "$cache_dir" ]; then
     cache_dir=$(zig_cache_dir "$ROOT" 2>/dev/null || true)
@@ -467,19 +594,23 @@ prune_zig_cache() {
   case "$max_age_days" in
     '' | *[!0-9]*) max_age_days=7 ;;
   esac
-  local lock_dir="$cache_dir/.prune.lock"
+  local lock_dir="$cache_dir/.prune.lock" stale_dir="$cache_dir/.prune.lock.stale.$$" lock_dir_q
   if ! mkdir "$lock_dir" 2>/dev/null; then
-    if perl -e 'my @st = stat(shift); exit((@st && (time - $st[9]) > 600) ? 0 : 1)' "$lock_dir" 2>/dev/null; then
-      rmdir "$lock_dir" 2>/dev/null || true
+    if perl -e 'my @st = lstat(shift); exit((@st && -d _ && (time - $st[9]) > 600) ? 0 : 1)' "$lock_dir" 2>/dev/null \
+      && [ ! -e "$stale_dir" ] \
+      && mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+      rmdir "$stale_dir" 2>/dev/null || true
       mkdir "$lock_dir" 2>/dev/null || return 0
     else
       return 0
     fi
   fi
+  lock_dir_q=$(printf '%q' "$lock_dir")
   (
-    trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
-    trap 'rmdir "$lock_dir" 2>/dev/null || true; exit 130' INT
-    trap 'rmdir "$lock_dir" 2>/dev/null || true; exit 143' TERM
+    trap "rmdir $lock_dir_q 2>/dev/null || true" EXIT
+    trap "rmdir $lock_dir_q 2>/dev/null || true; exit 130" INT
+    trap "rmdir $lock_dir_q 2>/dev/null || true; exit 143" TERM
+    zig_process_running && exit 0
     perl -MFile::Find -MFile::Path=remove_tree -e '
       use strict;
       use warnings;
@@ -491,9 +622,9 @@ prune_zig_cache() {
       my @entries;
       my $total_bytes = 0;
 
-      for my $sub (qw(o z h tmp)) {
+      for my $sub (qw(o z h c tmp)) {
         my $d = "$root/$sub";
-        next unless -d $d;
+        next if -l $d || !-d $d;
         opendir(my $dh, $d) or next;
         while (defined(my $name = readdir($dh))) {
           next if $name eq "." || $name eq "..";
@@ -528,20 +659,43 @@ prune_zig_cache() {
       }
 
       my $delete_entry = sub {
-        my ($e) = @_;
-        if ($e->{is_dir}) {
+        my ($e, $require_old) = @_;
+        my $cur_now = time();
+        my $cur_protect = $cur_now - 3600;
+        my $cur_age = $cur_now - ($max_age_days * 86400);
+        my @st = lstat($e->{path});
+        return 0 unless @st;
+        my $cur_is_dir = (-d _) ? 1 : 0;
+        return 0 if $cur_is_dir != $e->{is_dir};
+        my $cur_newest = $st[9];
+        if ($cur_is_dir) {
+          return 0 if $cur_newest > $cur_protect || $cur_newest > $e->{mtime};
+          find({
+            no_chdir => 1,
+            wanted => sub {
+              my @s = lstat($File::Find::name);
+              return unless @s;
+              $cur_newest = $s[9] if $s[9] > $cur_newest;
+            },
+          }, $e->{path});
+        }
+        return 0 if $cur_newest > $cur_protect || $cur_newest > $e->{mtime};
+        return 0 if $require_old && $cur_newest >= $cur_age;
+        if ($cur_is_dir) {
           my $err;
           remove_tree($e->{path}, { error => \$err });
+          return 0 if ($err && @$err) || lstat($e->{path});
         } else {
-          unlink($e->{path});
+          return 0 unless unlink($e->{path});
         }
         $total_bytes -= $e->{size};
+        return 1;
       };
 
       my @kept;
       for my $e (@entries) {
         if ($e->{mtime} < $age_cutoff && $e->{mtime} <= $protect_cutoff) {
-          $delete_entry->($e);
+          push @kept, $e unless $delete_entry->($e, 1);
         } else {
           push @kept, $e;
         }
@@ -552,7 +706,7 @@ prune_zig_cache() {
           grep { $_->{mtime} <= $protect_cutoff } @kept;
         for my $e (@eligible) {
           last if $total_bytes <= $max_bytes;
-          $delete_entry->($e);
+          $delete_entry->($e, 0);
         }
       }
     ' "$cache_dir" "$max_mb" "$max_age_days" 2>/dev/null || true
@@ -578,14 +732,53 @@ setup_ramdisk() {
   [ "$(uname -s)" = "Darwin" ] || return 0
   [ "${RAVINE_NO_RAMDISK:-0}" != "1" ] || return 0
   [ -z "${RAVINE_RAMDISK_MNT:-}" ] || return 0
-  case "${TMPDIR:-}" in
-    /tmp/sr-* | /private/tmp/sr-*)
-      if [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ]; then
-        [ -n "${ATELIER_TMP:-}" ] || export ATELIER_TMP="$TMPDIR"
-        return 0
-      fi
-      ;;
-  esac
+  if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ] && command -v diskutil >/dev/null 2>&1; then
+    local canon_tmp fs_dev vol_info vol_name vol_mnt vol_mounted canon_mnt owner_pid short_tmp
+    canon_tmp=$(cd -P -- "$TMPDIR" 2>/dev/null && pwd -P) || canon_tmp=""
+    case "$canon_tmp" in
+      /tmp/sr-* | /private/tmp/sr-*)
+        fs_dev=$(df -P -- "$canon_tmp" 2>/dev/null | awk 'NR == 2 { print $1 }')
+        case "$fs_dev" in
+          /dev/disk*)
+            vol_info=$(diskutil info "$fs_dev" 2>/dev/null || true)
+            vol_name=$(printf '%s\n' "$vol_info" | awk '/^[[:space:]]*Volume Name:/ { sub(/^[[:space:]]*Volume Name:[[:space:]]*/, ""); print; exit }')
+            vol_mnt=$(printf '%s\n' "$vol_info" | awk '/^[[:space:]]*Mount Point:/ { sub(/^[[:space:]]*Mount Point:[[:space:]]*/, ""); print; exit }')
+            vol_mounted=$(printf '%s\n' "$vol_info" | awk '/^[[:space:]]*Mounted:/ { sub(/^[[:space:]]*Mounted:[[:space:]]*/, ""); print; exit }')
+            canon_mnt=""
+            if [ -n "$vol_mnt" ] && [ -d "$vol_mnt" ]; then
+              canon_mnt=$(cd -P -- "$vol_mnt" 2>/dev/null && pwd -P) || canon_mnt=""
+            fi
+            owner_pid=""
+            case "$vol_name" in
+              RavineRam-[0-9]*)
+                owner_pid=${vol_name#RavineRam-}
+                case "$owner_pid" in
+                  *[!0-9]*) owner_pid="" ;;
+                esac
+                ;;
+            esac
+            if [ "$vol_mounted" = "Yes" ] \
+              && [ -n "$owner_pid" ] \
+              && ps -p "$owner_pid" >/dev/null 2>&1 \
+              && [ -n "$canon_mnt" ] \
+              && { [ "$canon_tmp" = "$canon_mnt" ] || case "$canon_tmp" in "$canon_mnt"/*) true ;; *) false ;; esac; }; then
+              short_tmp="$canon_tmp"
+              case "$canon_tmp" in
+                /private/tmp/sr-*)
+                  if [ -d "/tmp/${canon_tmp#/private/tmp/}" ]; then
+                    short_tmp="/tmp/${canon_tmp#/private/tmp/}"
+                  fi
+                  ;;
+              esac
+              export TMPDIR="$short_tmp"
+              export ATELIER_TMP="$short_tmp"
+              return 0
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  fi
   command -v hdiutil >/dev/null 2>&1 && command -v diskutil >/dev/null 2>&1 || return 0
   reclaim_stale_ramdisks
   local dev cdev_name cdev vol_name vdev_name vdev mnt

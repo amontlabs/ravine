@@ -59,10 +59,6 @@ if [[ -f "$archive" ]]; then before="$(shasum -a 256 "$archive")"; fi
 
 (cd "$engine" && "$zig" build "$target_flag" ${cache_flags[@]+"${cache_flags[@]}"} -Doptimize="$optimize" --prefix "$out")
 
-if [[ ${#cache_flags[@]} -gt 0 ]]; then
-  prune_zig_cache "$RAVINE_ZIG_CACHE_DIR"
-fi
-
 for made in lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin/ravine-helper bin/ravine; do
   if [[ ! -f "$out/$made" ]]; then
     echo "build-engine-lib.sh: zig build made no app/.zig-out/$made" >&2
