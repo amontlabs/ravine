@@ -193,6 +193,9 @@ const Batch = struct {
     tid: Tid,
     from: usize,
     len: usize,
+    /// Additional `commit == 0` events absorbed by merging into `in_place` entries of this commit,
+    /// so `next_line` stays aligned with the lines emitted to `.disk_tap`.
+    merged: u64 = 0,
     /// The observer said the commit was applied: no more facts of it come.
     closed: bool = false,
 };
@@ -236,6 +239,7 @@ pub const Bridge = struct {
     batch_len: usize = 0,
     in_place: [in_place_held]FileFact = undefined,
     in_place_len: usize = 0,
+    in_place_merged: u64 = 0,
     /// A fact of data written in place was not kept: the next commit has a hole.
     in_place_lost: bool = false,
     /// The last commit the observer said was applied in this count.
@@ -286,12 +290,17 @@ pub const Bridge = struct {
 
     fn recordOf(ctx: *anyopaque, r: *const ring_drain.Record) void {
         const self: *Bridge = @ptrCast(@alignCast(ctx));
-        self.onRecord(r);
+        self.takeRecord(r);
     }
 
     // --- Reports.
 
     pub fn onRecord(self: *Bridge, r: *const ring_drain.Record) void {
+        self.takeRecord(r);
+        self.settle();
+    }
+
+    fn takeRecord(self: *Bridge, r: *const ring_drain.Record) void {
         if (self.tap) |t| t.record(t.ctx, r);
         self.stats.records += 1;
         const ring = matcherRing(r.ring);
@@ -302,7 +311,6 @@ pub const Bridge = struct {
                 self.stats.stale_lost += lost;
                 self.lose(ring, lost);
             }
-            self.settle();
             return;
         }
         self.stats.dropped += r.gap_before;
@@ -321,7 +329,6 @@ pub const Bridge = struct {
             .none => {},
             .lost => self.loseAt(ring, n, 1),
         }
-        self.settle();
     }
 
     /// Numbers lost just before a record: what the kernel dropped, at least one more when its
@@ -541,6 +548,7 @@ pub const Bridge = struct {
                 self.stats.disk_facts += 1;
                 if (f.checksum_unchecked) self.stats.disk_unchecked += 1;
                 if (f.commit == 0) {
+                    if (self.mergeInPlace(f.fact)) return;
                     if (self.in_place_len == in_place_held) {
                         // Its commit is not known yet: the next one has a hole.
                         self.stats.disk_dropped += 1;
@@ -626,6 +634,35 @@ pub const Bridge = struct {
         b.len += 1;
     }
 
+    /// Merges an in-place file write into an existing `in_place` entry for the same file when at
+    /// least one range is adjacent or overlapping and the compacted ranges fit in one `FileFact`.
+    fn mergeInPlace(self: *Bridge, fact: FileFact) bool {
+        const fk = inPlaceFile(&fact) orelse return false;
+        var k = self.in_place_len;
+        while (k > 0) {
+            k -= 1;
+            const dfk = inPlaceFile(&self.in_place[k]) orelse continue;
+            if (!dfk.eql(fk) or !mergeFactRanges(&self.in_place[k], &fact)) continue;
+            self.in_place_merged += 1;
+            var idx = k;
+            var j: usize = 0;
+            while (j < self.in_place_len) {
+                if (j != idx) if (inPlaceFile(&self.in_place[j])) |ofk| {
+                    if (fk.eql(ofk) and mergeFactRanges(&self.in_place[idx], &self.in_place[j])) {
+                        std.mem.copyForwards(FileFact, self.in_place[j .. self.in_place_len - 1], self.in_place[j + 1 .. self.in_place_len]);
+                        self.in_place_len -= 1;
+                        self.in_place_merged += 1;
+                        if (j < idx) idx -= 1;
+                        continue;
+                    }
+                };
+                j += 1;
+            }
+            return true;
+        }
+        return false;
+    }
+
     /// Commit `tid` was applied, with or without facts: the data written in place before it is
     /// on the disk by it, and joins it.
     fn close(self: *Bridge, tid: Tid) void {
@@ -634,6 +671,7 @@ pub const Bridge = struct {
         const b = self.batchFor(tid) orelse {
             self.stats.disk_dropped += self.in_place_len;
             self.in_place_len = 0;
+            self.in_place_merged = 0;
             self.in_place_lost = false;
             return self.lostCommit(tid, true);
         };
@@ -644,8 +682,10 @@ pub const Bridge = struct {
             @memcpy(self.facts[self.fact_len..][0..self.in_place_len], self.in_place[0..self.in_place_len]);
             self.fact_len += self.in_place_len;
             b.len += self.in_place_len;
+            b.merged += self.in_place_merged;
         }
         self.in_place_len = 0;
+        self.in_place_merged = 0;
         b.closed = true;
         if (self.in_place_lost) {
             self.in_place_lost = false;
@@ -664,7 +704,7 @@ pub const Bridge = struct {
             const b = self.batches[done];
             const facts = self.facts[b.from..][0..b.len];
             if (self.m.commit(self.count, b.tid, self.next, self.next_line, facts)) |_| {
-                self.next_line += facts.len;
+                self.next_line += facts.len + b.merged;
                 self.stats.disk_commits += 1;
             } else |err| switch (err) {
                 error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
@@ -736,6 +776,7 @@ pub const Bridge = struct {
         if (self.in_place_len > 0 or self.in_place_lost) {
             self.stats.disk_orphans += self.in_place_len;
             self.in_place_len = 0;
+            self.in_place_merged = 0;
             self.in_place_lost = false;
             self.lostCommit(self.nextCommit(), false);
         }
@@ -769,6 +810,51 @@ pub const Bridge = struct {
         return @max(now, through);
     }
 };
+
+fn inPlaceFile(f: *const FileFact) ?types.FileKey {
+    if (f.metadata or f.range_count == 0) return null;
+    return switch (f.op) {
+        .write => f.file,
+        .create, .change, .unowned, .link, .unlink, .rename => null,
+    };
+}
+
+fn mergeFactRanges(dst: *FileFact, add: *const FileFact) bool {
+    const cap = types.limits.ranges_per_fact;
+    var tmp: [cap * 2]types.Blocks = undefined;
+    const n_dst: usize = dst.range_count;
+    const n_add: usize = add.range_count;
+    const total = n_dst + n_add;
+    if (total == 0) return false;
+    @memcpy(tmp[0..n_dst], dst.ranges[0..n_dst]);
+    @memcpy(tmp[n_dst..total], add.ranges[0..n_add]);
+    var i: usize = 1;
+    while (i < total) : (i += 1) {
+        const cur = tmp[i];
+        var p = i;
+        while (p > 0 and cur.start < tmp[p - 1].start) : (p -= 1) {
+            tmp[p] = tmp[p - 1];
+        }
+        tmp[p] = cur;
+    }
+    var out_len: usize = 1;
+    for (tmp[1..total]) |r| {
+        const prev = &tmp[out_len - 1];
+        const prev_end = prev.start +| prev.len;
+        if (r.start <= prev_end) {
+            const r_end = r.start +| r.len;
+            prev.len = @max(prev_end, r_end) - prev.start;
+        } else {
+            tmp[out_len] = r;
+            out_len += 1;
+        }
+    }
+    if (out_len >= total or out_len > cap) return false;
+    dst.ranges = @splat(.{ .start = 0, .len = 0 });
+    @memcpy(dst.ranges[0..out_len], tmp[0..out_len]);
+    dst.range_count = @intCast(out_len);
+    return true;
+}
 
 fn isEmpty(stop: ring_drain.Stop) bool {
     return switch (stop) {

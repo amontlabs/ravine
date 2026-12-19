@@ -26,9 +26,8 @@ const download = @import("download.zig");
 
 const c = std.c;
 const sys = io.sys;
+const proc = io.proc;
 const socket = io.socket;
-const lock_mod = helper_daemon.lock;
-const spawn_mod = helper_daemon.spawn;
 
 pub const Error = error{
     /// No internet connection or mirrors unreachable; `status.json` states what must be downloaded
@@ -223,7 +222,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
 
     var lock_buf: sys.PathBuf = undefined;
     const lock_path = sys.pathZ(&lock_buf, "{s}/{s}", .{ base_dir, ssh.clients.lock_name }) catch return error.IoFailed;
-    var prep_lock = acquirePrepLock(lock_path) catch return error.IoFailed;
+    var prep_lock = sys.FileLock.acquire(lock_path, true) catch return error.IoFailed;
     defer prep_lock.release();
 
     // TLA+ `AlreadyReady`: re-check under lock (another thread/process may have published it).
@@ -240,7 +239,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     // TLA+ `BeginAcquire`: always wipe stale prep.tmp from an earlier crashed prep boot.
     var prep_tmp_buf: sys.PathBuf = undefined;
     const prep_tmp = sys.pathZ(&prep_tmp_buf, "{s}/prep.tmp", .{base_dir}) catch return error.IoFailed;
-    removeTreeQuiet(gpa, prep_tmp, 4);
+    sys.removeTreeQuiet(gpa, prep_tmp, 4);
 
     var rootfs_buf: sys.PathBuf = undefined;
     const rootfs_path = sys.pathZ(&rootfs_buf, "{s}/rootfs.raw", .{base_dir}) catch return error.IoFailed;
@@ -347,7 +346,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     writeStatus(base_dir, .preparing, 0, 3, spec.display_name, "Starting offline Linux setup.");
 
     sys.mkdirPrivate(prep_tmp) catch return error.IoFailed;
-    errdefer removeTreeQuiet(gpa, prep_tmp, 4);
+    errdefer sys.removeTreeQuiet(gpa, prep_tmp, 4);
 
     // The machine's own Ed25519 SSH keypair, staged inside `prep.tmp/`: the one it has, which
     // other machines may have let in, or a new one for a machine that has none.
@@ -427,7 +426,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     var sock_dir_buf: sys.PathBuf = undefined;
     const sock_dir = sys.pathZ(&sock_dir_buf, "/tmp/ravine-prep-{s}", .{inst_hex}) catch return error.IoFailed;
     sys.mkdirExclusive(sock_dir) catch return error.IoFailed;
-    defer removeTreeQuiet(gpa, sock_dir, 2);
+    defer sys.removeTreeQuiet(gpa, sock_dir, 2);
 
     var ssh_sock_buf: sys.PathBuf = undefined;
     const ssh_sock = sys.pathZ(&ssh_sock_buf, "{s}/ssh.sock", .{sock_dir}) catch return error.IoFailed;
@@ -453,9 +452,9 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
 
     // Poll `ssh.sock` until guest `runcmd` finishes `guest-setup.sh` + layout check and starts sshd.
     var host_key: ssh.hostkey.Key = undefined;
-    const boot_deadline = deadlineIn(cfg.prep_timeout_ms);
+    const boot_deadline = socket.Deadline.afterMs(cfg.prep_timeout_ms) catch null;
     var got_key = false;
-    while (!passed(boot_deadline)) {
+    while (!deadlinePassed(boot_deadline)) {
         if (isStopped(cfg.stopping)) return error.Cancelled;
         switch (child.poll()) {
             .running => {},
@@ -483,9 +482,9 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     try sendShutdownLine(ctl_sock);
 
     // Wait for `ravine-helper` to exit 0 after guest cleanly unmounts ext4 (`HelperCleanExit`).
-    const stop_deadline = deadlineIn(cfg.shutdown_timeout_ms);
+    const stop_deadline = socket.Deadline.afterMs(cfg.shutdown_timeout_ms) catch null;
     var stopped_ok = false;
-    while (!passed(stop_deadline)) {
+    while (!deadlinePassed(stop_deadline)) {
         switch (child.poll()) {
             .running => sys.sleepMs(cfg.poll_ms),
             .exited_ok => {
@@ -519,7 +518,6 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
             const has_marker = storage.diskprep.hasRegularFile(gpa, check_fd, "/etc/cloud/cloud-init.disabled") catch return error.ImageRefused;
             if (!has_marker) return error.ImageRefused;
         }
-        sys.flush(check_fd) catch return error.IoFailed;
     }
 
     // Write pinned `ssh_host_ed25519_key.pub` into `prep.tmp/` and flush.
@@ -667,31 +665,6 @@ fn writeStatus(base_dir: [:0]const u8, state: StatusState, downloaded: u64, tota
 // Locking, file helpers, and real POSIX prep helper runner
 // ---------------------------------------------------------------------------------------------
 
-const PrepLock = struct {
-    fd: sys.Fd,
-
-    fn release(self: *PrepLock) void {
-        if (self.fd >= 0) {
-            _ = c.flock(self.fd, c.LOCK.UN);
-            sys.close(self.fd);
-            self.fd = -1;
-        }
-    }
-};
-
-fn acquirePrepLock(path: [:0]const u8) error{Failed}!PrepLock {
-    const fd = sys.open(path, .read_write_create) catch return error.Failed;
-    errdefer sys.close(fd);
-    while (true) {
-        const rc = c.flock(fd, c.LOCK.EX);
-        if (rc == 0) return .{ .fd = fd };
-        switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return error.Failed,
-        }
-    }
-}
-
 fn nonEmptyRegularFile(path: [:0]const u8) bool {
     const info = sys.stat(path) catch return false;
     return switch (info.kind) {
@@ -708,49 +681,13 @@ fn writePrivateFileFlushed(path: [:0]const u8, bytes: []const u8, mode: c.mode_t
     sys.chmod(path, mode) catch return error.IoFailed;
 }
 
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
-
 fn cloneOrCopyFile(from: [:0]const u8, to: [:0]const u8) Error!void {
     unlinkQuiet(to);
-    if (sys.is_darwin) {
-        if (clonefile(from.ptr, to.ptr, 0) == 0) {
-            sys.chmod(to, 0o600) catch return error.IoFailed;
-            return;
-        }
-        switch (c.errno(@as(c_int, -1))) {
-            .NOSPC => return error.NoSpace,
-            .XDEV, .OPNOTSUPP => {},
-            else => return error.IoFailed,
-        }
-    } else if (storage.io.sharePath(from.ptr, to.ptr)) |_| {
-        return;
-    } else |err| switch (err) {
-        error.NoSpace => return error.NoSpace,
-        // Two volumes, or one that shares no blocks: copied byte by byte.
-        error.Unsupported => {},
-        error.NotFound, error.AlreadyExists, error.Failed => return error.IoFailed,
-    }
-    const src = sys.open(from, .read) catch return error.IoFailed;
-    defer sys.close(src);
-    const dst = sys.open(to, .create_exclusive) catch return error.IoFailed;
-    defer sys.close(dst);
-    var buf: [64 * 1024]u8 = undefined;
-    while (true) {
-        const n = sys.readSome(src, &buf) catch return error.IoFailed;
-        if (n == 0) break;
-        var done: usize = 0;
-        while (done < n) {
-            const rc = c.write(dst, buf[done..n].ptr, n - done);
-            if (rc < 0) switch (c.errno(rc)) {
-                .INTR => continue,
-                .NOSPC => return error.NoSpace,
-                else => return error.IoFailed,
-            };
-            if (rc == 0) return error.IoFailed;
-            done += @intCast(rc);
-        }
-    }
-    sys.flush(dst) catch return error.NoSpace;
+    sys.cloneOrCopy(&sys.real, from, to, 0o600) catch |err| return switch (err) {
+        error.NoSpace => error.NoSpace,
+        error.OutOfMemory => error.OutOfMemory,
+        error.AlreadyExists, error.IoFailed => error.IoFailed,
+    };
 }
 
 fn growSparseIfSmaller(path: [:0]const u8, target_bytes: u64) Error!void {
@@ -785,7 +722,7 @@ fn sendShutdownLine(ctl_sock: [:0]const u8) Error!void {
 
 fn cleanupTransientFiles(gpa: std.mem.Allocator, base_dir: [:0]const u8) void {
     var prep_buf: sys.PathBuf = undefined;
-    if (sys.pathZ(&prep_buf, "{s}/prep.tmp", .{base_dir})) |p| removeTreeQuiet(gpa, p, 4) else |err| switch (err) {
+    if (sys.pathZ(&prep_buf, "{s}/prep.tmp", .{base_dir})) |p| sys.removeTreeQuiet(gpa, p, 4) else |err| switch (err) {
         error.NameTooLong => {},
     }
     for ([_][]const u8{ "rootfs.raw", "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part", "prep.log", "status.json.tmp" }) |name| {
@@ -798,24 +735,6 @@ fn cleanupTransientFiles(gpa: std.mem.Allocator, base_dir: [:0]const u8) void {
 
 fn unlinkQuiet(path: [:0]const u8) void {
     sys.unlink(path) catch |err| switch (err) {
-        error.WriteFailed => {},
-    };
-}
-
-fn removeTreeQuiet(gpa: std.mem.Allocator, path: [:0]const u8, depth: u8) void {
-    const names = sys.listDir(gpa, path) catch return;
-    defer sys.freeNames(gpa, names);
-    for (names) |name| {
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        var buf: sys.PathBuf = undefined;
-        const child = sys.pathZ(&buf, "{s}/{s}", .{ path, name }) catch continue;
-        const info = sys.stat(child) catch continue;
-        switch (info.kind) {
-            .directory => if (depth > 0) removeTreeQuiet(gpa, child, depth - 1),
-            .file, .socket, .symlink, .other => unlinkQuiet(child),
-        }
-    }
-    sys.rmdir(path) catch |err| switch (err) {
         error.WriteFailed => {},
     };
 }
@@ -834,20 +753,14 @@ fn isStopped(stopping: ?*const std.atomic.Value(bool)) bool {
     return flag.load(.acquire);
 }
 
-fn deadlineIn(ms: u32) ?u64 {
-    const now = sys.tryAwakeNs() catch return null;
-    return now + @as(u64, ms) * std.time.ns_per_ms;
+fn deadlinePassed(d: ?socket.Deadline) bool {
+    const dl = d orelse return true;
+    return dl.expired();
 }
 
-fn passed(deadline: ?u64) bool {
-    const d = deadline orelse return true;
-    const now = sys.tryAwakeNs() catch return true;
-    return now >= d;
-}
-
-/// Real `ravine-helper` prep-mode spawner using `helper_daemon.spawn`.
+/// Real `ravine-helper` prep-mode spawner using `io.proc`.
 const PosixPrepRunner = struct {
-    pid: c.pid_t = -1,
+    pid: proc.Pid = -1,
     reaped: bool = false,
     last_status: ChildStatus = .running,
 
@@ -857,10 +770,7 @@ const PosixPrepRunner = struct {
 
     fn doSpawn(ctx: *anyopaque, launch: PrepLaunch) Error!PrepChild {
         const self: *PosixPrepRunner = @ptrCast(@alignCast(ctx));
-        var argv_buf: [20]?[*:0]const u8 = @splat(null);
-        var storage_buf: [8 * 1024]u8 = undefined;
-        var used: usize = 0;
-        var n: usize = 0;
+        var argv: proc.Argv(20, 8 * 1024) = .{};
 
         var cpus_buf: [12]u8 = undefined;
         const cpus_str = std.fmt.bufPrint(&cpus_buf, "{d}", .{launch.cpus}) catch return error.PrepFailed;
@@ -886,27 +796,13 @@ const PosixPrepRunner = struct {
             "--mem",
             mem_str,
         };
-        for (base_args) |arg| {
-            if (used + arg.len + 1 > storage_buf.len or n >= 18) return error.PrepFailed;
-            @memcpy(storage_buf[used..][0..arg.len], arg);
-            storage_buf[used + arg.len] = 0;
-            argv_buf[n] = storage_buf[used .. used + arg.len :0].ptr;
-            used += arg.len + 1;
-            n += 1;
-        }
+        for (base_args) |arg| argv.push(arg) catch return error.PrepFailed;
         if (launch.libkrun_path.len > 0) {
-            for ([_][]const u8{ "--libkrun", launch.libkrun_path }) |arg| {
-                if (used + arg.len + 1 > storage_buf.len or n >= 20) return error.PrepFailed;
-                @memcpy(storage_buf[used..][0..arg.len], arg);
-                storage_buf[used + arg.len] = 0;
-                argv_buf[n] = storage_buf[used .. used + arg.len :0].ptr;
-                used += arg.len + 1;
-                n += 1;
-            }
+            argv.push("--libkrun") catch return error.PrepFailed;
+            argv.push(launch.libkrun_path) catch return error.PrepFailed;
         }
-        argv_buf[n] = null;
-        const prog: [*:0]const u8 = argv_buf[0] orelse return error.PrepFailed;
-        const argv_ptr: [*:null]const ?[*:0]const u8 = argv_buf[0..n :null].ptr;
+        var helper_path_buf: sys.PathBuf = undefined;
+        const helper_path = sys.pathZ(&helper_path_buf, "{s}", .{launch.helper_bin}) catch return error.PrepFailed;
 
         var log_fd: ?sys.Fd = null;
         if (launch.log_path.len > 0) {
@@ -917,20 +813,15 @@ const PosixPrepRunner = struct {
             }
         }
         defer if (log_fd) |fd| sys.close(fd);
-        var keep_buf: [2]spawn_mod.Keep = undefined;
-        const keep: []const spawn_mod.Keep = if (log_fd) |fd| blk: {
-            keep_buf = .{
-                .{ .from = fd, .to = c.STDOUT_FILENO },
-                .{ .from = fd, .to = c.STDERR_FILENO },
-            };
-            break :blk &keep_buf;
-        } else &.{};
+        const out_stdio: proc.Stdio = if (log_fd) |fd| .{ .fd = fd } else .dev_null;
 
-        const pid = spawn_mod.spawn(.{
-            .path = prog,
-            .argv = argv_ptr,
-            .env = &spawn_mod.clean_env,
-            .keep = keep,
+        const pid = proc.spawn(.{
+            .path = helper_path,
+            .argv = argv.ptr(),
+            .env = &proc.clean_env,
+            .stdin = .dev_null,
+            .stdout = out_stdio,
+            .stderr = out_stdio,
         }) catch return error.PrepFailed;
         self.pid = pid;
         self.reaped = false;
@@ -941,16 +832,12 @@ const PosixPrepRunner = struct {
     fn doPoll(ctx: *anyopaque) ChildStatus {
         const self: *PosixPrepRunner = @ptrCast(@alignCast(ctx));
         if (self.reaped) return self.last_status;
-        var status: c_int = 0;
-        const rc = c.waitpid(self.pid, &status, c.W.NOHANG);
-        if (rc == 0) return .running;
+        const ended = proc.tryWait(self.pid) orelse return .running;
         self.reaped = true;
-        if (rc == self.pid) {
-            const st: u32 = @bitCast(status);
-            self.last_status = if (c.W.IFEXITED(st) and c.W.EXITSTATUS(st) == 0) .exited_ok else .exited_failed;
-        } else {
-            self.last_status = .exited_failed;
-        }
+        self.last_status = switch (ended) {
+            .exited => |code| if (code == 0) .exited_ok else .exited_failed,
+            .signalled, .gone => .exited_failed,
+        };
         return self.last_status;
     }
 
@@ -958,15 +845,7 @@ const PosixPrepRunner = struct {
         const self: *PosixPrepRunner = @ptrCast(@alignCast(ctx));
         if (self.reaped or self.pid <= 0) return;
         _ = c.kill(self.pid, c.SIG.KILL);
-        var status: c_int = 0;
-        while (true) {
-            const rc = c.waitpid(self.pid, &status, 0);
-            if (rc < 0) switch (c.errno(rc)) {
-                .INTR => continue,
-                else => break,
-            };
-            break;
-        }
+        _ = proc.wait(self.pid);
         self.reaped = true;
         self.last_status = .exited_failed;
     }
@@ -1165,8 +1044,8 @@ fn serveFakeSshKex(gpa: std.mem.Allocator, fd: sys.Fd, host_key: *const ssh.host
 
     // Drain client banner/KEXINIT/ECDH_INIT until client closes after reading host key, so macOS
     // does not emit ECONNRESET on close while unread client bytes sit in the receive buffer.
-    const deadline = deadlineIn(1000);
-    while (!passed(deadline)) {
+    const deadline = socket.Deadline.afterMs(1000) catch null;
+    while (!deadlinePassed(deadline)) {
         var pfd = [_]socket.PollFd{.{ .fd = fd, .events = socket.poll_in, .revents = 0 }};
         const ready = socket.pollMany(&pfd, 100) catch return;
         if (ready == 0) continue;
@@ -1411,7 +1290,7 @@ test "ensureReady downloads, converts, preps offline, publishes keys before disk
     var dir_buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-bi-{x}", .{std.mem.readInt(u64, &rnd, .little)});
     try sys.mkdirExclusive(dir);
-    defer removeTreeQuiet(gpa, dir, 5);
+    defer sys.removeTreeQuiet(gpa, dir, 5);
 
     var disk_buf: sys.PathBuf = undefined;
     const disk_path = try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir});
@@ -1516,7 +1395,7 @@ test "helper crash aborts prep without publishing disk.raw, and retry recovers f
     var dir_buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-bi-crash-{x}", .{std.mem.readInt(u64, &rnd, .little)});
     try sys.mkdirExclusive(dir);
-    defer removeTreeQuiet(gpa, dir, 5);
+    defer sys.removeTreeQuiet(gpa, dir, 5);
 
     var disk_buf: sys.PathBuf = undefined;
     const disk_path = try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir});
@@ -1573,7 +1452,7 @@ test "an image prepared again signs in the key the machine has and the keys of t
     var dir_buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-bi-keys-{x}", .{std.mem.readInt(u64, &rnd, .little)});
     try sys.mkdirExclusive(dir);
-    defer removeTreeQuiet(gpa, dir, 5);
+    defer sys.removeTreeQuiet(gpa, dir, 5);
     var disk_buf: sys.PathBuf = undefined;
     const disk_path = try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir});
 
@@ -1659,7 +1538,7 @@ test "offline failure reports image name and size in status.json and never publi
     var dir_buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-bi-off-{x}", .{std.mem.readInt(u64, &rnd, .little)});
     try sys.mkdirExclusive(dir);
-    defer removeTreeQuiet(gpa, dir, 5);
+    defer sys.removeTreeQuiet(gpa, dir, 5);
 
     var disk_buf: sys.PathBuf = undefined;
     const disk_path = try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir});

@@ -27,14 +27,15 @@ const isObject = (value) => value !== null && typeof value === 'object' && !Arra
 const isText = (value) => typeof value === 'string' && value.trim() !== '';
 const each = (fn) => (list) => (Array.isArray(list) ? list.map(fn) : list);
 const at = (field, key) => (field ? `${field}.${key}` : key);
-/** A value as a message shows it: a text as it is, anything else as JSON, so a malformed field never throws. */
 const shown = (value) => (typeof value === 'string' ? value : JSON.stringify(value) ?? String(typeof value));
+/** @template K, V @param {Map<K, V[]>} map @param {K} key @param {V} val */
+const pushMap = (map, key, val) => {
+  const list = map.get(key);
+  if (list) list.push(val);
+  else map.set(key, [val]);
+};
 
-/**
- * Why a path of an `at` is not a repository path, or null: it must be relative, stay inside the
- * repository and name a file, so no empty, `.` or `..` part, no backslash and no drive letter.
- * @param {string} path
- */
+/** Why a path of an `at` is not a relative repository file path, or null. @param {string} path */
 function badPath(path) {
   if (path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.includes('\\')) return 'is not relative to the top of the repository';
   if (path.split('/').some((part) => part === '' || part === '.' || part === '..')) return 'has an empty, "." or ".." part';
@@ -58,41 +59,24 @@ export const PROTOCOL_MODEL_QUARANTINE = new Set(['engine-program-and-clients'])
 /** Files of a TLA+ model: they live under `research/`, never under `engine/` (protocol-model-before-code-v2). */
 const PROTOCOL_MODEL_FILE = /\.(?:tla|cfg)$/;
 
-/**
- * protocol-model-before-code-v2: a TLA+ model's `.tla` and `.cfg` files are dated evidence under
- * `research/`, never kept beside the engine's code.
- * @param {string[]} paths the files under `engine/`, by path from the top of the repository
- * @returns {Problem[]}
- */
+/** protocol-model-before-code-v2: no `.tla` or `.cfg` model file under `engine/`. @param {string[]} paths @returns {Problem[]} */
 export function checkEngineFiles(paths) {
-  return paths.filter((path) => PROTOCOL_MODEL_FILE.test(path)).sort().map((path) => ({
-    file: path,
-    field: '-',
-    message: 'a TLA+ model file under engine/',
+  return paths.filter((path) => PROTOCOL_MODEL_FILE.test(path)).sort().map((file) => ({
+    file, field: '-', message: 'a TLA+ model file under engine/',
     fix: 'move the passing .tla and .cfg into a new dated folder under research/ and delete it from engine/',
   }));
 }
 
-/**
- * protocol-model-before-code-v2: every id of PROTOCOL_MODEL_QUARANTINE names a feature of the plan
- * whose build started or ended. A row whose feature was renamed, deleted or never started holds
- * nothing back, so it fails until it is removed and the set only shrinks. It reads the repository's
- * own plan, which holds the quarantined features; a plan made for a test holds none of them.
- * @param {Map<string, string>} files the files of `plan/`, by path relative to it
- * @param {Set<string>} [quarantine] the quarantined ids
- * @returns {Problem[]}
- */
+/** @param {Map<string, string>} files @param {Set<string>} [quarantine] @returns {Problem[]} */
 export function checkProtocolQuarantine(files, quarantine = PROTOCOL_MODEL_QUARANTINE) {
   const entries = entriesOf(files);
   /** @type {Problem[]} */
   const problems = [];
   for (const id of [...quarantine].sort()) {
     const entry = entries.get(id);
-    const isFeature = entry !== undefined && /(?:^|\/)features\//.test(entry.file);
-    if (isFeature && (Object.hasOwn(entry.value, 'started') || Object.hasOwn(entry.value, 'built'))) continue;
+    if (entry && /(?:^|\/)features\//.test(entry.file) && (Object.hasOwn(entry.value, 'started') || Object.hasOwn(entry.value, 'built'))) continue;
     problems.push({
-      file: 'tools/plan/check/index.js',
-      field: 'PROTOCOL_MODEL_QUARANTINE',
+      file: 'tools/plan/check/index.js', field: 'PROTOCOL_MODEL_QUARANTINE',
       message: `"${id}" is quarantined and is no feature whose build started or ended`,
       fix: `remove "${id}" from PROTOCOL_MODEL_QUARANTINE`,
     });
@@ -120,12 +104,7 @@ const isEmpty = (value) => value === null || (typeof value === 'string' && value
 const statementId = (kind, statement) => (kind === 'word' ? (typeof statement.word === 'string' ? wordId(statement.word) : null) : statement.id);
 const idField = (kind) => (kind === 'word' ? 'word' : 'id');
 
-/**
- * Rules 1 to 10 on a tree of files.
- * @param {Map<string, string>} files the files of `plan/`, by path relative to it
- * @param {{ exists?: (path: string) => boolean, strictContracts?: boolean }} [options] `exists` says whether a repository path exists (rule 9's file test); `strictContracts` enforces built-feature scenarios and kept-property proof regardless of whether `feature-contracts-and-scenarios` is taken
- * @returns {{ errors: Problem[], notes: Problem[] }}
- */
+/** Rules 1 to 10 on a tree of files. @param {Map<string, string>} files @param {{ exists?: (path: string) => boolean, strictContracts?: boolean }} [options] @returns {{ errors: Problem[], notes: Problem[] }} */
 export function checkFiles(files, { exists, strictContracts: forceStrictContracts = false } = {}) {
   /** @type {Problem[]} */
   const errors = [];
@@ -178,9 +157,26 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
       continue;
     }
     json.set(name, value);
-    if (text !== canonicalText(canonicalOf(name)(structuredClone(value)))) {
+    if (text !== canonicalText(canonicalOf(name)(value))) {
       add(`plan/${name}`, '-', 'not in canonical form', 'write it as JSON.stringify(value, null, 2) with a final newline, keys in the order of plan/README.md');
     }
+  }
+
+  /** Validates a `{ id, title, line, ... }` row (`parts.json` and `order.json` stages). */
+  function checkTitledRow(file, field, item, label, keys, shape, seenIds, reserved) {
+    if (!isObject(item)) {
+      add(file, field, 'not an object', `write ${shape}`);
+      return false;
+    }
+    unknownKeys(file, field, item, keys);
+    for (const key of PART_KEYS) if (!isText(item[key])) add(file, at(field, key), 'missing or empty', `write the ${label}'s ${key}`);
+    if (typeof item.id === 'string') {
+      if (!ID_PATTERN.test(item.id)) add(file, at(field, 'id'), `"${item.id}" is not an id`, 'use lowercase letters, digits and dashes');
+      else if (reserved?.has(item.id)) add(file, at(field, 'id'), `"${item.id}" is not allowed as a ${label} id`, 'choose another id');
+      if (seenIds.has(item.id)) add(file, at(field, 'id'), `"${item.id}" appears twice`, `give each ${label} its own id`);
+      seenIds.add(item.id);
+    }
+    return true;
   }
 
   // parts.json first: the folder layout depends on it.
@@ -194,15 +190,8 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
     if (!Array.isArray(parts)) add(partsFile, '-', 'not an array', 'write an array of { id, title, line }');
     else parts.forEach((part, index) => {
       const field = `[${index}]`;
-      if (!isObject(part)) return add(partsFile, field, 'not an object', 'write { id, title, line }');
-      unknownKeys(partsFile, field, part, PART_KEYS);
-      for (const key of PART_KEYS) if (!isText(part[key])) add(partsFile, at(field, key), 'missing or empty', `write the part's ${key}`);
-      if (typeof part.id !== 'string') return;
-      if (!ID_PATTERN.test(part.id)) add(partsFile, at(field, 'id'), `"${part.id}" is not an id`, 'use lowercase letters, digits and dashes');
-      else if (RESERVED_PARTS.has(part.id)) add(partsFile, at(field, 'id'), `"${part.id}" is not allowed as a part id`, 'choose another id');
-      if (partIds.has(part.id)) add(partsFile, at(field, 'id'), `"${part.id}" appears twice`, 'give each part its own id');
-      partIds.add(part.id);
-      if (!partFields.has(part.id)) partFields.set(part.id, at(field, 'id'));
+      if (!checkTitledRow(partsFile, field, part, 'part', PART_KEYS, '{ id, title, line }', partIds, RESERVED_PARTS)) return;
+      if (typeof part.id === 'string' && !partFields.has(part.id)) partFields.set(part.id, at(field, 'id'));
     });
   }
 
@@ -404,7 +393,7 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
     entry.adds.forEach((id, index) => {
       if (typeof id !== 'string') return;
       if (!statementById.has(id)) add(entry.file, `adds[${index}]`, `"${id}" is not a statement`, 'add only the ids of words, principles and properties in their lists');
-      addedBy.set(id, [...(addedBy.get(id) ?? []), entry.id]);
+      pushMap(addedBy, id, entry.id);
     });
   }
   for (const statement of statements) {
@@ -482,7 +471,7 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
       const by = replacedBy.get(id);
       // Only a taken decision replaces: with no verdict, or dropped, its replaces says nothing of the decisions it names.
       if (entry.verdict === 'take') {
-        replacedOf.set(entry.id, [...(replacedOf.get(entry.id) ?? []), id]);
+        pushMap(replacedOf, entry.id, id);
         if (by === undefined) add(entry.file, field, `"${id}" has no replaced_by that names this decision`, `write "replaced_by": "${entry.id}" in "${id}", as plan take does`);
         else if (by !== entry.id) add(entry.file, field, `"${id}" is replaced by ${by}, not by this decision`, `a decision is replaced by one decision only: replace "${by}" instead, or remove "${id}" from replaces`);
       } else if (entry.verdict === undefined && by !== undefined) {
@@ -551,14 +540,7 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
         let count = 0;
         order.stages.forEach((stage, index) => {
           const field = `stages[${index}]`;
-          if (!isObject(stage)) return add(orderFile, field, 'not an object', 'write { id, title, line, entries }');
-          unknownKeys(orderFile, field, stage, STAGE_KEYS);
-          for (const key of ['id', 'title', 'line']) if (!isText(stage[key])) add(orderFile, at(field, key), 'missing or empty', `write the stage's ${key}`);
-          if (typeof stage.id === 'string') {
-            if (!ID_PATTERN.test(stage.id)) add(orderFile, at(field, 'id'), `"${stage.id}" is not an id`, 'use lowercase letters, digits and dashes');
-            if (stageIds.has(stage.id)) add(orderFile, at(field, 'id'), `"${stage.id}" appears twice`, 'give each stage its own id');
-            stageIds.add(stage.id);
-          }
+          if (!checkTitledRow(orderFile, field, stage, 'stage', STAGE_KEYS, '{ id, title, line, entries }', stageIds)) return;
           if (!Array.isArray(stage.entries)) return add(orderFile, at(field, 'entries'), 'not a list', 'write the ids of its entries, [] for none');
           stage.entries.forEach((id, i) => {
             count += 1;
@@ -661,19 +643,25 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
   const contractTaken = contractDecision?.kind === 'decision' && contractDecision.verdict === 'take' && !replacedBy.has('feature-contracts-and-scenarios');
   const strictContracts = Boolean(forceStrictContracts || contractTaken);
   const contractProposed = Boolean(contractDecision && !contractTaken && contractDecision.verdict !== 'drop');
+  const contractProblem = (file, field, message, fix) => {
+    if (strictContracts) add(file, field, message, fix);
+    else if (contractProposed) notes.push({ file, field, message, fix });
+  };
+  const checkBuildPhase = (entry, phase) => {
+    if (entry.verdict !== 'take') add(entry.file, phase, `${phase} without the verdict take`, `take the feature first, or remove ${phase}`);
+    const waiting = (Array.isArray(entry.needs) ? entry.needs : []).filter((id) => !isDone(entries.get(id)));
+    if (waiting.length) add(entry.file, phase, `${phase} while ${waiting.map(shown).join(', ')} ${waiting.length > 1 ? 'are' : 'is'} not done`, `finish what it needs first, or remove ${phase}`);
+  };
 
   for (const entry of entries.values()) {
-    if (entry.kind !== 'feature' || !Object.hasOwn(entry, 'started')) continue;
-    if (entry.verdict !== 'take') add(entry.file, 'started', 'started without the verdict take', 'take the feature first, or remove started');
-    const waiting = (Array.isArray(entry.needs) ? entry.needs : []).filter((id) => !isDone(entries.get(id)));
-    if (waiting.length) add(entry.file, 'started', `started while ${waiting.map(shown).join(', ')} ${waiting.length > 1 ? 'are' : 'is'} not done`, 'finish what it needs first, or remove started');
-    if (isDate(entry.started) && isDate(entry.built) && entry.started > entry.built) add(entry.file, 'started', `started on ${entry.started}, after it was built on ${entry.built}`, 'write the day its build started, on or before built');
-  }
-  for (const entry of entries.values()) {
+    if (entry.kind === 'feature' && Object.hasOwn(entry, 'started')) {
+      checkBuildPhase(entry, 'started');
+      if (isDate(entry.started) && isDate(entry.built) && entry.started > entry.built) {
+        add(entry.file, 'started', `started on ${entry.started}, after it was built on ${entry.built}`, 'write the day its build started, on or before built');
+      }
+    }
     if (!Object.hasOwn(entry, 'built')) continue;
-    if (entry.verdict !== 'take') add(entry.file, 'built', 'built without the verdict take', 'take the feature first, or remove built');
-    const waiting = (Array.isArray(entry.needs) ? entry.needs : []).filter((id) => !isDone(entries.get(id)));
-    if (waiting.length) add(entry.file, 'built', `built while ${waiting.map(shown).join(', ')} ${waiting.length > 1 ? 'are' : 'is'} not done`, 'finish what it needs first, or remove built');
+    checkBuildPhase(entry, 'built');
     if (Array.isArray(entry.adds)) for (const id of entry.adds) {
       const statement = statementById.get(id);
       if (statement?.kind === 'property' && !Object.hasOwn(statement.value, 'at')) add(statement.file, at(statement.field, 'at'), `the property "${id}" of the built feature "${entry.id}" has no at`, 'name the files of its checks in at');
@@ -681,14 +669,7 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
     if (Array.isArray(entry.keeps)) for (const id of entry.keeps) {
       const statement = statementById.get(id);
       if (statement?.kind === 'property' && !Object.hasOwn(statement.value, 'at')) {
-        const problem = {
-          file: statement.file,
-          field: at(statement.field, 'at'),
-          message: `the kept property "${id}" of the built feature "${entry.id}" has no at`,
-          fix: 'name the files or tests proving it in at',
-        };
-        if (strictContracts) errors.push(problem);
-        else if (contractProposed) notes.push(problem);
+        contractProblem(statement.file, at(statement.field, 'at'), `the kept property "${id}" of the built feature "${entry.id}" has no at`, 'name the files or tests proving it in at');
       }
     }
     if (Array.isArray(entry.scenarios)) {
@@ -701,14 +682,7 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
         }
       });
     } else if (!Object.hasOwn(entry, 'scenarios')) {
-      const problem = {
-        file: entry.file,
-        field: 'scenarios',
-        message: `built feature "${entry.id}" has no scenarios`,
-        fix: 'add scenarios (at least one use and one failure with contrast and at) covering this feature end-to-end',
-      };
-      if (strictContracts) errors.push(problem);
-      else if (contractProposed) notes.push(problem);
+      contractProblem(entry.file, 'scenarios', `built feature "${entry.id}" has no scenarios`, 'add scenarios (at least one use and one failure with contrast and at) covering this feature end-to-end');
     }
   }
   // protocol-model-before-code-v2: a feature whose build started or ended has a `## Protocol model`
@@ -880,30 +854,10 @@ function entriesOf(files) {
 }
 
 /**
- * Rule 11, against the merged plan:
- * - an entry with a verdict whose asks, answer, name, what, replaces, sets or removes changed while
- *   the verdict stayed. An entry with no verdict may change freely; one that gains or loses a
- *   verdict too.
- * - an entry whose verdict is take or drop and is not the one the merged plan holds for it (another
- *   verdict, none, or no such entry): only the owner's command writes a verdict. A merged plan that
- *   holds no entry is no base for this: nothing is compared against it.
- * `ruledByOwner(id, file, verdict)` says whether the entry's file holds what the owner last ruled on
- * since the base (its verdict and those keys, as of the owner's latest take or drop commit): the
- * owner ruled on this text, and the rule does not apply. With a `verdict`, the owner's take or drop
- * of that kind.
- * A verdict by the agents on an entry the owner ever ruled on is refused too: `ownerRuledBefore(id)`
- * says whether any commit of the merged history wrote the entry a verdict with no `by`. Null, a
- * history that is not whole (a shallow or partial clone), refuses the verdict: it cannot be checked.
- * - an entry whose file is gone while it is decided: it has a verdict in the merged plan, in an
- *   owner's take since the base (`ownerTakes`), or in any commit since the base (`decidedIds`),
- *   the owner's or the agents'. A decided entry stays; its file may move to another part.
- * - a statement of the lists that is not as the owner's takes left it: the merged plan's statement,
- *   unless an owner's take since the base (`ownerTakes`, parents first, each the plan before and
- *   after it) added, changed, moved, gave to another entry or removed it, in which case as the
- *   latest such take left it. What the owner's yes covers is compared: a word's `word` and
- *   `means`, a principle's `says` and `asks`, a property's `says`, its list, and the entry whose
- *   `adds` holds it.
- * @param {Map<string, string>} files the plan as it is @param {Map<string, string>} baseFiles the merged plan
+ * Rule 11, against the merged plan (`baseFiles`): refuses edits under an unchanged verdict, verdicts
+ * not written by `plan take`/`drop`, agents' verdicts on owner-ruled entries or partial history,
+ * deleted decided entries, and hand-edited list statements.
+ * @param {Map<string, string>} files @param {Map<string, string>} baseFiles
  * @param {{ ruledByOwner?: (id: string, file: string, verdict?: string) => boolean, ownerRuledBefore?: (id: string) => boolean | null,
  *   decidedIds?: Set<string> | null, ownerTakes?: { before: Map<string, string>, after: Map<string, string> }[] }} [options]
  * @returns {{ errors: Problem[] }}
@@ -917,28 +871,13 @@ export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, 
     const agentsVerdict = value.by === 'agents' && VERDICTS.includes(value.verdict);
     const ownerRuledIt = agentsVerdict && ownerRuledBefore?.(id);
     if (agentsVerdict && ownerRuledBefore?.(id) === null) {
-      errors.push({
-        file,
-        field: 'by',
-        message: `"${id}" has a verdict by the agents, which cannot be checked against the history: it is not whole`,
-        fix: 'fetch the full history (git fetch --unshallow; in CI, fetch-depth: 0 on the checkout) and check again',
-      });
+      errors.push({ file, field: 'by', message: `"${id}" has a verdict by the agents, which cannot be checked against the history: it is not whole`, fix: 'fetch the full history (git fetch --unshallow; in CI, fetch-depth: 0 on the checkout) and check again' });
     }
     if (ownerRuledIt) {
-      errors.push({
-        file,
-        field: 'by',
-        message: `"${id}" has a verdict by the agents, and the owner ruled on it before`,
-        fix: `undo the change; agents never write a verdict on an entry the owner ruled on: the way is a new decision that names ${id} in its replaces`,
-      });
+      errors.push({ file, field: 'by', message: `"${id}" has a verdict by the agents, and the owner ruled on it before`, fix: `undo the change; agents never write a verdict on an entry the owner ruled on: the way is a new decision that names ${id} in its replaces` });
     }
     if (base.size && VERDICTS.includes(value.verdict) && before?.verdict !== value.verdict && !ruledByOwner?.(id, file, value.verdict)) {
-      errors.push({
-        file,
-        field: 'verdict',
-        message: `"${id}" has the verdict ${value.verdict}, which ${value.by === 'agents' ? "the agents' command" : "the owner's command"} did not write`,
-        fix: `undo that change; the ${value.by === 'agents' ? "agents' " : "owner's "}${value.verdict === 'take' ? 'yes' : 'no'} is the command plan ${value.verdict} ${id}${value.by === 'agents' ? ' --by agents' : ''}`,
-      });
+      errors.push({ file, field: 'verdict', message: `"${id}" has the verdict ${value.verdict}, which ${value.by === 'agents' ? "the agents' command" : "the owner's command"} did not write`, fix: `undo that change; the ${value.by === 'agents' ? "agents' " : "owner's "}${value.verdict === 'take' ? 'yes' : 'no'} is the command plan ${value.verdict} ${id}${value.by === 'agents' ? ' --by agents' : ''}` });
     }
     if (!before || before.verdict === undefined || before.verdict !== value.verdict) continue;
     // Who wrote the verdict is part of it: adding or removing `by` by hand moves a verdict from the owner to the agents or back.

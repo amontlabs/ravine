@@ -80,6 +80,17 @@ fn request(format: Format, bytes: []const u8, out: *std.ArrayList(u8)) (decoders
     return whole.body.request();
 }
 
+fn replyWhole(format: Format, framing: decoders.Framing, bytes: []const u8, out: *std.ArrayList(u8)) !decoders.ReplyRead {
+    var r: Read = undefined;
+    try r.init(format, .reply, framing);
+    defer r.deinit();
+    r.body.plain(bytes);
+    r.body.finish();
+    out.clearRetainingCapacity();
+    try out.appendSlice(gpa, r.out.items);
+    return r.body.reply();
+}
+
 test "the format follows the path" {
     const expectFormat = struct {
         fn f(want: Format, path: []const u8) !void {
@@ -159,12 +170,8 @@ test "a request and a reply read whole" {
     try testing.expectEqual(@as(u64, 1), read.documents);
     try testing.expect(!read.toolsPastBoundary());
 
-    var r: Read = undefined;
-    try r.init(.gemini, .reply, .json);
-    defer r.deinit();
-    r.body.plain(gemini.sample_reply);
-    r.body.finish();
-    try testing.expectEqualStrings(gemini.sample_reply_facts, r.out.items);
+    _ = try replyWhole(.gemini, .json, gemini.sample_reply, &out);
+    try testing.expectEqualStrings(gemini.sample_reply_facts, out.items);
 }
 
 test "a request that cannot be read cleanly is refused, by why, in every format" {
@@ -224,13 +231,9 @@ test "a UTF-16 half alone in a request is read as U+FFFD, counted, and the rest 
     try testing.expectEqual(@as(u32, 1), in_key.lone_halves);
     try testing.expectEqualStrings("model_asked=n\nprogram.messages=0\ntools=0\n", out.items);
     // A reply counts its halves too.
-    var r: Read = undefined;
-    try r.init(.openai_chat, .reply, .events);
-    defer r.deinit();
-    r.body.plain("data: {\"model\":\"\\ud800m\"}\n\ndata: {\"id\":\"\\udfff\"}\n\n");
-    r.body.finish();
-    try testing.expectEqual(@as(u32, 2), r.body.reply().lone_halves);
-    try testing.expectEqualStrings("model_answered=\u{FFFD}m\nreply_id=\u{FFFD}\n", r.out.items);
+    const rep = try replyWhole(.openai_chat, .events, "data: {\"model\":\"\\ud800m\"}\n\ndata: {\"id\":\"\\udfff\"}\n\n", &out);
+    try testing.expectEqual(@as(u32, 2), rep.lone_halves);
+    try testing.expectEqualStrings("model_answered=\u{FFFD}m\nreply_id=\u{FFFD}\n", out.items);
 }
 
 /// A request in `format` that turns on the tools `list` writes, the way the format writes them.
@@ -389,12 +392,8 @@ test "each format's kinds of tool and of call, and a kind that only looks like t
     };
     for (calls, 0..) |c, i| {
         errdefer std.debug.print("call case {d}\n", .{i});
-        var r: Read = undefined;
-        try r.init(c[0], .reply, .json);
-        defer r.deinit();
-        r.feed(c[1], null);
-        r.body.finish();
-        try testing.expect(std.mem.find(u8, r.out.items, c[2]) != null);
+        _ = try replyWhole(c[0], .json, c[1], &buf);
+        try testing.expect(std.mem.find(u8, buf.items, c[2]) != null);
     }
 }
 
@@ -602,22 +601,14 @@ test "a text cut to fit is never given as whole" {
     _ = try request(.anthropic_messages, "{\"model\":\"m\",\"metadata\":{\"user_id\":\"u\"}}", &out);
     try testing.expect(std.mem.find(u8, out.items, "cut=") == null);
     const reply = try std.fmt.bufPrint(&buf, "{{\"id\":\"{s}\",\"model\":\"{s}\",\"stop_reason\":\"{s}\"}}", .{ long, long, long });
+    _ = try replyWhole(.anthropic_messages, .json, reply, &out);
     for ([_][]const u8{ "cut=reply_id\n", "cut=model_answered\n", "cut=stop\n" }) |want| {
-        var r: Read = undefined;
-        try r.init(.anthropic_messages, .reply, .json);
-        defer r.deinit();
-        r.body.plain(reply);
-        r.body.finish();
-        try testing.expect(std.mem.find(u8, r.out.items, want) != null);
+        try testing.expect(std.mem.find(u8, out.items, want) != null);
     }
     // A tool call whose id or name was cut says so on the call.
-    var r: Read = undefined;
-    try r.init(.openai_chat, .reply, .json);
-    defer r.deinit();
     const call = try std.fmt.bufPrint(&buf, "{{\"choices\":[{{\"message\":{{\"tool_calls\":[{{\"id\":\"{s}\",\"function\":{{\"name\":\"f\",\"arguments\":\"{{}}\"}}}}]}}}}]}}", .{long});
-    r.body.plain(call);
-    r.body.finish();
-    try testing.expect(std.mem.find(u8, r.out.items, " cut=true\n") != null);
+    _ = try replyWhole(.openai_chat, .json, call, &out);
+    try testing.expect(std.mem.find(u8, out.items, " cut=true\n") != null);
 }
 
 test "Chat Completions custom tool calls are read as custom, and an unknown kind is not the program's" {
@@ -695,15 +686,11 @@ test "an Anthropic request through a gateway for a search model or with plugins 
 test "a Google call or result whose id or name was cut says so" {
     const long: [200]u8 = @splat('f');
     var buf: [1024]u8 = undefined;
-    var r: Read = undefined;
-    try r.init(.gemini, .reply, .json);
-    defer r.deinit();
-    r.body.plain(try std.fmt.bufPrint(&buf, "{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"{s}\",\"args\":{{}}}}}}]}}}}]}}", .{long}));
-    r.body.finish();
-    try testing.expect(std.mem.find(u8, r.out.items, "tool_call index=0 runs=program kind=functionCall") != null);
-    try testing.expect(std.mem.find(u8, r.out.items, " cut=true\n") != null);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
+    _ = try replyWhole(.gemini, .json, try std.fmt.bufPrint(&buf, "{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"{s}\",\"args\":{{}}}}}}]}}}}]}}", .{long}), &out);
+    try testing.expect(std.mem.find(u8, out.items, "tool_call index=0 runs=program kind=functionCall") != null);
+    try testing.expect(std.mem.find(u8, out.items, " cut=true\n") != null);
     _ = try request(.gemini, try std.fmt.bufPrint(&buf, "{{\"contents\":[{{\"parts\":[{{\"functionResponse\":{{\"name\":\"{s}\",\"response\":{{}}}}}}]}}]}}", .{long}), &out);
     try testing.expect(std.mem.find(u8, out.items, "program.tool_result id=") != null);
     try testing.expect(std.mem.find(u8, out.items, " cut=true\n") != null);
@@ -713,13 +700,11 @@ test "a Google call or result whose id or name was cut says so" {
 
 test "a shell call of a Responses reply is not told as the program's" {
     const doc = "{\"output\":[{\"type\":\"shell_call\",\"call_id\":\"c1\",\"action\":{}},{\"type\":\"local_shell_call\",\"call_id\":\"c2\"}]}";
-    var r: Read = undefined;
-    try r.init(.openai_responses, .reply, .json);
-    defer r.deinit();
-    r.body.plain(doc);
-    r.body.finish();
-    try testing.expect(std.mem.find(u8, r.out.items, "runs=unknown kind=shell_call") != null);
-    try testing.expect(std.mem.find(u8, r.out.items, "runs=program kind=local_shell_call") != null);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    _ = try replyWhole(.openai_responses, .json, doc, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=unknown kind=shell_call") != null);
+    try testing.expect(std.mem.find(u8, out.items, "runs=program kind=local_shell_call") != null);
 }
 
 // ---------------------------------------------------------------------------------------------

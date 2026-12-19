@@ -33,10 +33,15 @@ const char *stls_settings(void);
 // A context for the side that faces the computer (server = 1) or the host (server = 0).
 // `roots_pem` is the one file of authorities the client side trusts; nothing else is loaded.
 stls_ctx *stls_ctx_new(int server, const char *roots_pem, int min_tls13, char *err, size_t err_len);
+// Caches the parsed CA chain certificate and leaf private key on a server context so each accepted
+// connection only parses the per-host leaf certificate. Returns 1 on success, 0 on failure.
+int stls_ctx_set_server_creds(stls_ctx *ctx, const uint8_t *chain, size_t chain_len,
+                              const uint8_t *key, size_t key_len);
 void stls_ctx_free(stls_ctx *ctx);
 
 // Towards the computer: presents `leaf` (DER) with `key` (DER), and `chain` (the authority, DER)
-// after it. Selects `alpn` if the program offers it; with NULL, no protocol is selected.
+// after it. `chain` or `key` may be NULL when cached on `ctx` via `stls_ctx_set_server_creds`.
+// Selects `alpn` if the program offers it; with NULL, no protocol is selected.
 stls_conn *stls_server_new(stls_ctx *ctx, int fd, const uint8_t *leaf, size_t leaf_len,
                            const uint8_t *chain, size_t chain_len, const uint8_t *key, size_t key_len,
                            const char *alpn);

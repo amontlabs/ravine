@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const sys = @import("io").sys;
 const lease = @import("lease.zig");
 const spawn = @import("spawn.zig");
 
@@ -232,20 +233,10 @@ pub const ArgvError = error{
     DnsUpstreamMissing,
 };
 
-/// `v` in decimal: a u32 has at most 10 digits, which the buffer always holds.
 fn decimal(buf: *[10:0]u8, v: u32) [*:0]const u8 {
-    var digits: [10]u8 = undefined;
-    var n: usize = 0;
-    var rest = v;
-    while (true) {
-        digits[n] = '0' + @as(u8, @intCast(rest % 10));
-        n += 1;
-        rest /= 10;
-        if (rest == 0) break;
-    }
-    for (0..n) |i| buf[i] = digits[n - 1 - i];
-    buf[n] = 0;
-    return buf[0..n :0].ptr;
+    const s = std.fmt.bufPrint(buf[0..10], "{d}", .{v}) catch buf[0..0];
+    buf[s.len] = 0;
+    return buf.ptr;
 }
 
 /// The arguments gvproxy runs with for `policy`: `-closed` for a closed computer, `-sealed`
@@ -315,32 +306,121 @@ pub fn adoptForStart(applied: *Policy, conns: anytype, leased: *const Policy) Po
 
 pub const GuardError = spawn.WaitError || error{ PollFailed, KillFailed };
 
+var sigchld_write_fd: std.atomic.Value(c.fd_t) = .init(-1);
+
+fn onSigchld(_: c.SIG) callconv(.c) void {
+    const fd = sigchld_write_fd.load(.acquire);
+    if (fd >= 0) _ = c.write(fd, "c", 1);
+}
+
+fn killAndReapOnPollFailure(child: c.pid_t) GuardError!?spawn.Exit {
+    try spawn.killChild(child);
+    _ = try spawn.wait(child);
+    return error.PollFailed;
+}
+
 /// gvproxy's guard: its parent, which watches its lines (the engine's lifeline, the helper's own
-/// line). It returns how gvproxy ended: by itself, or killed and reaped by the guard once a line
-/// was closed or broken. `polls` bounds how many waits of `poll_ms` it makes; null when gvproxy
-/// still runs after them.
+/// line) and child exit without idle polling (`kqueue` `EVFILT_PROC` + `EVFILT_READ` on macOS,
+/// `SIGCHLD` self-pipe + `poll` on Linux). `polls` bounds how many waits of `poll_ms` it makes
+/// (`poll_ms < 0` blocks indefinitely); null when gvproxy still runs after them.
 pub fn guard(lines: []const c.fd_t, child: c.pid_t, polls: u32, poll_ms: i32) GuardError!?spawn.Exit {
-    var fds: [2]c.pollfd = undefined;
-    const n_lines = @min(lines.len, fds.len);
-    for (lines[0..n_lines], 0..) |fd, k| fds[k] = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
+    if (is_darwin) return guardDarwin(lines, child, polls, poll_ms);
+    return guardPosix(lines, child, polls, poll_ms);
+}
+
+fn guardDarwin(lines: []const c.fd_t, child: c.pid_t, polls: u32, poll_ms: i32) GuardError!?spawn.Exit {
+    const kq = c.kqueue();
+    if (kq < 0) return killAndReapOnPollFailure(child);
+    defer _ = c.close(kq);
+
+    var changes: [3]c.Kevent = undefined;
+    changes[0] = .{
+        .ident = @intCast(child),
+        .filter = c.EVFILT.PROC,
+        .flags = c.EV.ADD | c.EV.ONESHOT,
+        .fflags = c.NOTE.EXIT,
+        .data = 0,
+        .udata = 0,
+    };
+    const n_lines = @min(lines.len, 2);
+    for (lines[0..n_lines], 0..) |fd, k| {
+        changes[1 + k] = .{
+            .ident = @intCast(fd),
+            .filter = c.EVFILT.READ,
+            .flags = c.EV.ADD,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        };
+    }
+    if (c.kevent(kq, &changes, @intCast(1 + n_lines), &.{}, 0, null) < 0) {
+        if (try spawn.reap(child)) |exit| return exit;
+        return killAndReapOnPollFailure(child);
+    }
+    if (try spawn.reap(child)) |exit| return exit;
+
+    var ts: c.timespec = undefined;
+    const timeout: ?*const c.timespec = if (poll_ms < 0) null else blk: {
+        ts = .{
+            .sec = @intCast(@divTrunc(poll_ms, 1000)),
+            .nsec = @intCast(@mod(poll_ms, 1000) * std.time.ns_per_ms),
+        };
+        break :blk &ts;
+    };
+    var out: [3]c.Kevent = undefined;
     var i: u32 = 0;
     while (i < polls) : (i += 1) {
-        if (try spawn.reap(child)) |exit| return exit;
-        const n = c.poll(&fds, @intCast(n_lines), poll_ms);
+        const n = c.kevent(kq, &.{}, 0, &out, out.len, timeout);
         if (n < 0) switch (c.errno(n)) {
             .INTR => continue,
-            else => {
-                // A guard that cannot watch its lines ends gvproxy rather than leave it running
-                // unguarded.
-                try spawn.killChild(child);
-                _ = try spawn.wait(child);
-                return error.PollFailed;
-            },
+            else => return killAndReapOnPollFailure(child),
         };
         if (n == 0) continue;
-        // Readable or hung up: a line ended. Any byte on it means the same.
+        if (try spawn.reap(child)) |exit| return exit;
         try spawn.killChild(child);
         return try spawn.wait(child);
+    }
+    return null;
+}
+
+fn guardPosix(lines: []const c.fd_t, child: c.pid_t, polls: u32, poll_ms: i32) GuardError!?spawn.Exit {
+    var wake = sys.Wake.init() catch return killAndReapOnPollFailure(child);
+    defer {
+        sigchld_write_fd.store(-1, .release);
+        wake.deinit();
+    }
+    sigchld_write_fd.store(wake.write_fd, .release);
+    var prev_act: std.posix.Sigaction = undefined;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onSigchld },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART | std.posix.SA.NOCLDSTOP,
+    };
+    std.posix.sigaction(.CHLD, &act, &prev_act);
+    defer std.posix.sigaction(.CHLD, &prev_act, null);
+
+    if (try spawn.reap(child)) |exit| return exit;
+
+    var fds: [3]c.pollfd = undefined;
+    const n_lines = @min(lines.len, 2);
+    for (lines[0..n_lines], 0..) |fd, k| fds[k] = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
+    fds[n_lines] = .{ .fd = wake.read_fd, .events = c.POLL.IN, .revents = 0 };
+    var i: u32 = 0;
+    while (i < polls) : (i += 1) {
+        const n = c.poll(&fds, @intCast(n_lines + 1), poll_ms);
+        if (n < 0) switch (c.errno(n)) {
+            .INTR => continue,
+            else => return killAndReapOnPollFailure(child),
+        };
+        if (n == 0) continue;
+        if (fds[n_lines].revents != 0) wake.drain();
+        if (try spawn.reap(child)) |exit| return exit;
+        for (fds[0..n_lines]) |pfd| {
+            if (pfd.revents != 0) {
+                try spawn.killChild(child);
+                return try spawn.wait(child);
+            }
+        }
     }
     return null;
 }
@@ -390,32 +470,15 @@ fn writeReport(fd: c.fd_t, tag: Report, pid: c.pid_t) bool {
     var buf: [5]u8 = undefined;
     buf[0] = @backingInt(tag);
     std.mem.writeInt(i32, buf[1..5], pid, .little);
-    var done: usize = 0;
-    while (done < buf.len) {
-        const n = c.write(fd, buf[done..].ptr, buf.len - done);
-        if (n < 0) switch (c.errno(n)) {
-            .INTR => continue,
-            else => return false,
-        };
-        if (n == 0) return false;
-        done += @intCast(n);
-    }
+    sys.writeAll(fd, &buf) catch return false;
     return true;
 }
 
-/// Reads the guard's report: its 5 bytes, or fewer when the guard ended first.
-fn readReport(fd: c.fd_t, buf: *[5]u8) usize {
-    var got: usize = 0;
-    while (got < buf.len) {
-        const n = c.read(fd, buf[got..].ptr, buf.len - got);
-        if (n < 0) switch (c.errno(n)) {
-            .INTR => continue,
-            else => break,
-        };
-        if (n == 0) break;
-        got += @intCast(n);
-    }
-    return got;
+/// Reads the guard's report: its tag and gvproxy's pid, or `null` when the guard ended first.
+fn readReport(fd: c.fd_t, buf: *[5]u8) ?Report {
+    const got = sys.readFull(fd, buf) catch return null;
+    if (got != buf.len) return null;
+    return std.enums.fromInt(Report, buf[0]);
 }
 
 /// The guard program's whole work, from its arguments after any flag: gvproxy's path, then its
@@ -443,7 +506,7 @@ pub fn runGuardArgs(args: []const [:0]const u8) noreturn {
     // A report that cannot be written changes nothing: the helper's line says the rest.
     _ = writeReport(guard_report, .started, gv);
     _ = c.close(guard_report);
-    const exit = guard(&.{ guard_engine_line, guard_helper_line }, gv, std.math.maxInt(u32), 1000) catch c._exit(125);
+    const exit = guard(&.{ guard_engine_line, guard_helper_line }, gv, std.math.maxInt(u32), -1) catch c._exit(125);
     const e = exit orelse c._exit(124);
     c._exit(switch (e) {
         .code => |code| code,
@@ -566,8 +629,7 @@ pub fn Supervisor(comptime conns_cap: usize) type {
             };
             _ = c.close(rp[1]);
             var buf: [5]u8 = undefined;
-            const got = readReport(rp[0], &buf);
-            const tag: ?Report = if (got == buf.len) std.enums.fromInt(Report, buf[0]) else null;
+            const tag = readReport(rp[0], &buf);
             const started = if (tag) |t| switch (t) {
                 .started => true,
                 .not_found, .failed => false,

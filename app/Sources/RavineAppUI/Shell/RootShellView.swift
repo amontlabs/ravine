@@ -55,8 +55,7 @@ extension RavineStore {
 
 // MARK: - Root
 
-/// The window: a 40pt titlebar over three collapsible strips (confirmation, health, waiting asks)
-/// and the stage. The computer switcher, floating panels and notices float above everything.
+/// The window: a 40pt titlebar over three collapsible strips (confirmation, health, waiting asks) and the stage.
 struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     let store: RavineStore
     let shell: ShellState
@@ -251,8 +250,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     }
 }
 
-/// Keeps every computer's aperture decaying across both Overview and Workspace, isolated from
-/// `RootShellView.body` so decay ticks never rebuild the shell.
+/// Keeps every computer's aperture decaying across both Overview and Workspace, isolated from `RootShellView.body` so decay ticks never rebuild the shell.
 private struct FleetApertureClockObserver: View {
     let store: RavineStore
 
@@ -297,31 +295,13 @@ private enum FleetFollow {
     }
 }
 
-/// Window-level Escape & `⌘↩` monitor so Escape always closes overlays or cancels confirmation
-/// strips even while a text field holds focus, `⌘↩` confirms an open confirmation strip, and
-/// Escape unwinds open docks or Receipt scope when the window holds first responder.
-struct ShellEscapeMonitor: NSViewRepresentable {
+/// Window-level Escape & `⌘↩` monitor so Escape always closes overlays or cancels confirmation strips even while a text field holds focus, `⌘↩` confirms an open confirmation strip, and Escape unwinds open docks or Receipt scope when the window holds first responder.
+struct ShellEscapeMonitor: View {
     let store: RavineStore
     let shell: ShellState
 
-    func makeNSView(context: Context) -> Host {
-        let host = Host(frame: .zero)
-        update(host)
-        return host
-    }
-
-    func updateNSView(_ host: Host, context: Context) {
-        update(host)
-    }
-
-    static func dismantleNSView(_ host: Host, coordinator: ()) {
-        host.removeMonitor()
-    }
-
-    private func update(_ host: Host) {
-        let store = store
-        let shell = shell
-        host.handle = { event, window in
+    var body: some View {
+        WindowKeyEventMonitor { event, window in
             Self.handle(event: event, in: window, store: store, shell: shell)
         }
     }
@@ -367,40 +347,7 @@ struct ShellEscapeMonitor: NSViewRepresentable {
 
     @MainActor
     static func hasVisiblePopoverOrSheet(on window: NSWindow) -> Bool {
-        if window.attachedSheet != nil { return true }
-        return window.childWindows?.contains { child in
-            child.isVisible && (child is NSPanel || NSStringFromClass(type(of: child)).contains("Popover"))
-        } == true
-    }
-
-    final class Host: NSView {
-        fileprivate var handle: ((NSEvent, NSWindow) -> Bool)?
-        nonisolated(unsafe) private var monitor: Any?
-
-        deinit {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            removeMonitor()
-            guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.window, window.isKeyWindow, event.window === window,
-                      self.handle?(event, window) == true
-                else { return event }
-                return nil
-            }
-        }
-
-        fileprivate func removeMonitor() {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
-            }
-        }
+        WindowKeyEventMonitor.hasVisiblePopoverOrSheet(on: window)
     }
 }
 
@@ -409,8 +356,7 @@ private struct ShellEscapeKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// Escape that nothing inside the stage claimed: closes the top overlay or current dock,
-    /// then returns a receipt to Live.
+    /// Escape that nothing inside the stage claimed: closes the top overlay or current dock, then returns a receipt to Live.
     var shellEscape: @MainActor @Sendable () -> Void {
         get { self[ShellEscapeKey.self] }
         set { self[ShellEscapeKey.self] = newValue }
@@ -486,11 +432,7 @@ private struct TopBar: View {
                 await store.loadSshInfo(computer: activeId)
             }
         }
-        .task(id: sshCopyToken) {
-            guard sshCopied else { return }
-            do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
-            sshCopied = false
-        }
+        .resetCopyFlash($sshCopied, token: sshCopyToken, after: .milliseconds(1200))
     }
 
     private struct SshRead: Equatable {
@@ -691,13 +633,7 @@ private struct TopBarSshPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(verbatim: "\(DesignCopy.Onboarding.sshTitle) · \(computerName)")
-                .font(RavineFonts.font(size: 10, weight: .medium))
-                .textCase(.uppercase)
-                .tracking(0.9)
-                .foregroundStyle(palette.ink3)
-                .accessibilityAddTraits(.isHeader)
-
+            WorkbenchSectionTitle("\(DesignCopy.Onboarding.sshTitle) · \(computerName)")
             SshEnableSection(
                 fleet: fleet,
                 enabledCommand: shortCommand,
@@ -748,8 +684,7 @@ private struct FleetWaitingPill: View {
 
 // MARK: - Confirmation strip
 
-/// 40pt inline confirmation strip directly under the titlebar for Stop, Drop or Restore,
-/// smoothly collapsing via `CollapsibleStrip` with zero mid-fold blanking.
+/// 40pt inline confirmation strip directly under the titlebar for Stop, Drop or Restore, smoothly collapsing via `CollapsibleStrip` with zero mid-fold blanking.
 private struct ShellConfirmationStrip: View {
     let store: RavineStore
     let shell: ShellState
@@ -926,8 +861,7 @@ private struct ConfirmationActionButton: View {
 
 // MARK: - Health strip
 
-/// 28pt status rows under the confirmation strip: disconnected, recorder stopped, outcome
-/// unknown, and failed record verification on the active computer.
+/// 28pt status rows under the confirmation strip: disconnected, recorder stopped, outcome unknown, and failed record verification on the active computer.
 private struct ShellHealthStrip: View {
     let store: RavineStore
     let shell: ShellState
@@ -1107,9 +1041,7 @@ private struct HealthStripRow<Leading: View, Message: View, Trailing: View>: Vie
 
 // MARK: - Waiting asks strip
 
-/// What waits for the owner: requests a limited computer held for an answer, then browser
-/// sign-in links. Global on Overview and scoped to the active computer in Workspace. Capped at
-/// 3 visible rows with an expand row for the rest.
+/// What waits for the owner: requests a limited computer held for an answer, then browser sign-in links.
 private struct ShellWaitingAsksStrip: View {
     let store: RavineStore
     let narrow: Bool
@@ -1186,9 +1118,7 @@ private struct ShellWaitingAsksStrip: View {
     }
 }
 
-/// A request a limited computer held for your answer: its host, what was held, how many copies
-/// a burst grouped on its line, where it stands, and the four answers. An answer is given on the
-/// ask as it is shown: one the computer's ask moved past since is refused, and the row says so.
+/// A request a limited computer held for your answer: its host, what was held, how many copies a burst grouped on its line, where it stands, and the four answers.
 private struct HeldRequestRow: View {
     let store: RavineStore
     let row: AskLineRow
@@ -1355,8 +1285,7 @@ private struct HeldRequestRow: View {
         .help(row.isServiceCall ? DesignCopy.Asks.serviceOnceOnly : "")
     }
 
-    /// Why the last answer on this line was not taken. The engine refuses with `expired` an
-    /// answer given on an ask that changed since it was shown, and says so in the ask's words.
+    /// Why the last answer on this line was not taken.
     @MainActor
     static func problem(_ store: RavineStore, _ key: ActionKey) -> String? {
         guard store.actions[key] == nil, let end = store.actions.lastEnd(key)?.end else { return nil }
@@ -1366,11 +1295,7 @@ private struct HeldRequestRow: View {
 
 }
 
-/// The answers a held line offers, in the order the row shows them, the narrowest first. A line a
-/// rule holds offers no Allow & add: the engine refuses it there, since a hold beats an allow. On
-/// a line a tool rule holds, Always deny refuses that tool on the host, not every request to it;
-/// when the tool's kind is masked or one no rule can name, it refuses every tool on the host, and
-/// says so (`AskDenyScope`).
+/// The answers a held line offers, in the order the row shows them, the narrowest first.
 enum AskAnswers {
     static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {
         // A held call to a service is answered once: Allow once or Deny, never a rule.
@@ -1404,6 +1329,7 @@ private struct WaitingAskRow: View {
 
     @State private var hovering = false
     @Environment(\.palette) private var palette
+    @Environment(\.fleetHost) private var fleetHost
 
     private var computerName: String {
         store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
@@ -1415,7 +1341,7 @@ private struct WaitingAskRow: View {
         let query = LinkHost.querySummary(of: link.url)
         let answer = LinkAnswer(store: store, link: link.id)
         let pinnedHistory = store.projection?.history
-        let askedText = Self.askedClockText(for: link, in: store)
+        let askedText = Self.askedClockText(for: link, in: store, isLocalHost: fleetHost.host == .local)
 
         HStack(alignment: .center, spacing: 12) {
             Text(verbatim: computerName)
@@ -1557,19 +1483,28 @@ private struct WaitingAskRow: View {
         .accessibilityLabel("Link from \(computerName)")
     }
 
-    @MainActor
-    private static var askedClockCache: [UInt64: (logVersion: UInt64, text: String?)] = [:]
+    private struct AskedClockKey: Hashable {
+        let storeId: ObjectIdentifier
+        let history: String
+        let linkId: UInt64
+    }
 
-    /// Formats `asked HH:MM:SS` from the record line or monotonic awake delta when valid,
-    /// cached per `(link.id, feed.logVersion)` so hover state never rescans the log.
     @MainActor
-    static func askedClockText(for link: LinkRow, in store: RavineStore) -> String? {
+    private static var askedClockCache: [AskedClockKey: (logVersion: UInt64, text: String?)] = [:]
+
+    /// Formats `asked HH:MM:SS` from the record line or (for `.local` only) monotonic awake delta, cached per `(ObjectIdentifier(store), history, link.id, feed.logVersion)` so remote servers never collide on link ID or compare a remote server's monotonic clock against this Mac's.
+    @MainActor
+    static func askedClockText(for link: LinkRow, in store: RavineStore, isLocalHost: Bool = true) -> String? {
         if link.requestedAwakeNs >= 1_500_000_000_000_000_000 {
             return "asked \(WorkbenchFormat.clock(ns: Int64(bitPattern: link.requestedAwakeNs)))"
         }
         let feed = store.feed(link.computer)
         let version = feed.logVersion
-        if let hit = askedClockCache[link.id], hit.logVersion == version {
+        let key = AskedClockKey(
+            storeId: ObjectIdentifier(store),
+            history: store.projection?.history ?? "",
+            linkId: link.id)
+        if let hit = askedClockCache[key], hit.logVersion == version {
             return hit.text
         }
         if askedClockCache.count > 128 { askedClockCache.removeAll(keepingCapacity: true) }
@@ -1585,7 +1520,7 @@ private struct WaitingAskRow: View {
             resolved = "asked \(WorkbenchFormat.clock(ns: line.timeNs))"
             break
         }
-        if resolved == nil {
+        if resolved == nil, isLocalHost {
             let nowAwake = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             if link.requestedAwakeNs > 1_000_000_000, nowAwake >= link.requestedAwakeNs {
                 let delta = nowAwake - link.requestedAwakeNs
@@ -1595,7 +1530,7 @@ private struct WaitingAskRow: View {
                 }
             }
         }
-        askedClockCache[link.id] = (version, resolved)
+        askedClockCache[key] = (version, resolved)
         return resolved
     }
 }
@@ -1656,77 +1591,7 @@ private struct WaitingAsksMoreRow: View {
     }
 }
 
-// MARK: - Connection details & engine wait
-
-/// Connection diagnostics view retained for programmatic and test inspection.
-struct ConnectionDetails: View {
-    let store: RavineStore
-
-    @Environment(\.palette) private var palette
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                ConnectionDot(connection: store.connectionMark)
-                Text(store.connectionMark.title)
-                    .font(.ravine(.body, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                Spacer(minLength: 0)
-                if case .syncing = store.connectionState { BusySpinner(size: 10, color: palette.ink2) }
-                if case .resyncing = store.connectionState { BusySpinner(size: 10, color: palette.ink2) }
-            }
-            Text(store.connectionState.userMessage)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink2)
-                .fixedSize(horizontal: false, vertical: true)
-            if store.connectionState.isLive, let status = store.engineStatus.value {
-                Hairline()
-                VStack(alignment: .leading, spacing: 4) {
-                    detailRow("Event", "#\(status.eventSeq)")
-                    detailRow("Recorder", "\(status.recorderState.title) · #\(status.recorderAckedSeq)")
-                    detailRow("Computers", "\(status.computersCount)")
-                }
-            }
-            if case .disconnected = store.connectionState {
-                HStack {
-                    Spacer(minLength: 0)
-                    ActionButton(title: "Reconnect now", symbol: "arrow.clockwise", size: .compact) {
-                        store.reconnectNow()
-                    }
-                }
-            }
-        }
-        .padding(12)
-        .frame(width: 280, alignment: .leading)
-        .machinedPopover()
-        .presentationBackground(palette.e3)
-        .task(id: store.epoch) {
-            if store.connectionState.isLive { await store.loadEngineStatus() }
-        }
-    }
-
-    private func detailRow(_ title: String, _ value: String) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink3)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(.ravineMono(.small))
-                .foregroundStyle(palette.ink)
-                .monospacedDigit()
-        }
-    }
-}
-
-extension RecorderState {
-    var title: String {
-        switch self {
-        case .running: "Recording"
-        case .behind: "Behind"
-        case .stopped: "Stopped"
-        }
-    }
-}
+// MARK: - Engine wait
 
 /// The stage before the engine's first state arrives.
 private struct WaitingForEngineView: View {

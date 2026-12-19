@@ -19,6 +19,7 @@ pub const Taken = struct {
     parent: ?u64,
     restored_at: u64,
     at: recorder.Located,
+    has_cutoffs: bool = false,
 };
 
 /// The most hosts kept seen, and denied: those past them are not kept.
@@ -101,6 +102,19 @@ const Reader = struct {
     fn take(r: *Reader, line: *const recorder.Line) recorder.QueryError!bool {
         const index = r.index;
         std.debug.assert(line.at.seq == index.upto + 1);
+        // A stored line holds no newline and must declare `"is":"fact"` or `"is":"report"`.
+        if (!line.is_valid_class or std.mem.indexOfScalar(u8, line.bytes, '\n') != null) {
+            index.unreadable = true;
+            return false;
+        }
+        const interesting = std.mem.eql(u8, line.kind_name, "computer_checkpoint") or
+            (!line.is_report and std.mem.eql(u8, line.kind_name, "host_reached")) or
+            (index.added == null and !line.is_report and std.mem.eql(u8, line.kind_name, "computer_added"));
+        if (!interesting) {
+            if (index.first_time_ns == null) index.first_time_ns = line.time_ns;
+            index.upto = line.at.seq;
+            return true;
+        }
         _ = r.arena.reset(.retain_capacity);
         // Room for the line's checkpoint first: a line read is noted whole, or not at all.
         try index.taken.ensureUnusedCapacity(r.gpa, 1);
@@ -111,7 +125,6 @@ const Reader = struct {
                 return false;
             },
         };
-        // A stored line holds no newline: one that did would read as two lines, or none.
         if (lines.len != 1) {
             index.unreadable = true;
             return false;
@@ -139,6 +152,7 @@ const Reader = struct {
                     .at = line.at,
                     .parent = parent,
                     .restored_at = if (parent != null and parent == index.restored_to) index.restored_at else 0,
+                    .has_cutoffs = receipts.Cutoffs.of(l).len > 0,
                 });
             } else {
                 index.restored_at = line.at.seq;

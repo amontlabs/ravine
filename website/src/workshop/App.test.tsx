@@ -181,10 +181,14 @@ describe('Workshop App', () => {
     expect(loadNotes).toHaveBeenCalledTimes(1);
   });
 
-  it('trims decisions and principles from the data the browser gets', () => {
+  it('trims decisions, principles, properties and needs from the data the browser gets', () => {
     const trimmed = clientBuildData(REAL_DATA);
-    expect(trimmed.entries.every((e) => e.kind === 'feature')).toBe(true);
+    expect(trimmed.entries.every((e) => e.kind === 'feature' && e.needs === undefined && e.status !== undefined)).toBe(true);
     expect(trimmed.principles).toHaveLength(0);
-    expect(trimmed.properties.length).toBe(REAL_DATA.properties.length);
+    expect(trimmed.properties).toHaveLength(0);
+    expect(trimmed.propertyCounts).toMatchObject({
+      total: REAL_DATA.properties.length,
+      validated: REAL_DATA.properties.filter((p) => p.at.length > 0).length,
+    });
   });
 });

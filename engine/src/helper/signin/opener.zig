@@ -28,8 +28,9 @@ const url = @import("url.zig");
 const listener = @import("listener.zig");
 const c = std.c;
 
-const is_darwin = switch (builtin.os.tag) {
-    .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => true,
+const is_darwin = builtin.os.tag.isDarwin();
+const is_linux = switch (builtin.os.tag) {
+    .linux => true,
     else => false,
 };
 
@@ -71,9 +72,12 @@ pub fn openLink(link: []const u8, bound: *const listener.Listener, runner: Runne
     };
 }
 
-extern "c" fn fork() c_int;
+const reset_signals = [_]std.posix.SIG{ .PIPE, .TERM, .INT, .HUP, .CHLD };
+extern "c" fn posix_spawnattr_setsigdefault(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
+extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
 
-/// The real runner: the program started with no shell.
+/// The real runner: the program started with no shell, signals reset and unmasked, `/dev/null` on
+/// standard streams, and every other descriptor closed (`daemon/spawn.zig` invariants).
 pub const Exec = struct {
     /// How long the program may take before it is killed.
     timeout_ms: u32 = 10_000,
@@ -88,16 +92,13 @@ pub const Exec = struct {
     fn run(ctx: *anyopaque, path: []const u8, args: []const []const u8) RunError!void {
         const self: *Exec = @ptrCast(@alignCast(ctx));
         if (args.len + 1 > argv_max) return error.Failed;
-        // Every string is copied with its end before anything starts: the child of a `fork` only
-        // calls what is safe to call there.
         var storage: [storage_len]u8 = undefined;
-        var argv: [argv_max + 1]?[*:0]const u8 = @splat(null);
+        defer std.crypto.secureZero(u8, &storage);
+        var argv: [argv_max:null]?[*:0]const u8 = @splat(null);
         var used: usize = 0;
-        const all_len = args.len + 1;
-        for (0..all_len) |i| {
+        for (0..args.len + 1) |i| {
             const text = if (i == 0) path else args[i - 1];
-            if (std.mem.indexOfScalar(u8, text, 0) != null) return error.Failed;
-            if (used + text.len + 1 > storage.len) return error.Failed;
+            if (std.mem.indexOfScalar(u8, text, 0) != null or used + text.len + 1 > storage.len) return error.Failed;
             @memcpy(storage[used..][0..text.len], text);
             storage[used + text.len] = 0;
             argv[i] = @ptrCast(&storage[used]);
@@ -105,104 +106,156 @@ pub const Exec = struct {
         }
         const path_z: [*:0]const u8 = @ptrCast(&storage[0]);
         const envp = [_:null]?[*:0]const u8{};
-
-        const null_fd = c.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
-        if (null_fd < 0) return error.Failed;
-        defer _ = c.close(null_fd);
-        const pid = if (is_darwin) try spawnDarwin(path_z, &argv, &envp, null_fd) else try forkExec(path_z, &argv, &envp, null_fd);
+        const pid = if (is_darwin)
+            try spawnDarwin(path_z, &argv, &envp)
+        else if (is_linux)
+            try spawnLinux(path_z, &argv, &envp)
+        else
+            return error.Failed;
         return self.wait(pid);
     }
 
-    /// `posix_spawn` with every descriptor close-on-exec by default: only the three that the file
-    /// actions make from `/dev/null` are the program's.
-    fn spawnDarwin(path_z: [*:0]const u8, argv: *const [argv_max + 1]?[*:0]const u8, envp: *const [0:null]?[*:0]const u8, null_fd: c.fd_t) RunError!c.pid_t {
+    fn spawnDarwin(path_z: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) RunError!c.pid_t {
         var attr: c.posix_spawnattr_t = undefined;
         if (c.posix_spawnattr_init(&attr) != 0) return error.Failed;
         defer _ = c.posix_spawnattr_destroy(&attr);
-        if (c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true }) != 0) return error.Failed;
         var actions: c.posix_spawn_file_actions_t = undefined;
         if (c.posix_spawn_file_actions_init(&actions) != 0) return error.Failed;
         defer _ = c.posix_spawn_file_actions_destroy(&actions);
-        for ([_]c.fd_t{ 0, 1, 2 }) |std_fd| {
-            if (c.posix_spawn_file_actions_adddup2(&actions, null_fd, std_fd) != 0) return error.Failed;
+        if (c.posix_spawnattr_setflags(&attr, .{ .CLOEXEC_DEFAULT = true, .SETSIGDEF = true, .SETSIGMASK = true }) != 0) return error.Failed;
+        var defaults = std.posix.sigemptyset();
+        for (reset_signals) |s| std.posix.sigaddset(&defaults, s);
+        if (posix_spawnattr_setsigdefault(&attr, &defaults) != 0) return error.Failed;
+        const none = std.posix.sigemptyset();
+        if (posix_spawnattr_setsigmask(&attr, &none) != 0) return error.Failed;
+        for (0..3) |fd| {
+            const mode: c_int = if (fd == 0) @bitCast(c.O{ .ACCMODE = .RDONLY }) else @bitCast(c.O{ .ACCMODE = .WRONLY });
+            if (c.posix_spawn_file_actions_addopen(&actions, @intCast(fd), "/dev/null", mode, 0) != 0) return error.Failed;
         }
         var pid: c.pid_t = 0;
-        if (c.posix_spawn(&pid, path_z, &actions, &attr, @ptrCast(argv), @ptrCast(envp)) != 0) return error.Failed;
+        if (c.posix_spawn(&pid, path_z, &actions, &attr, argv, envp) != 0) return error.Failed;
         return pid;
     }
 
-    /// `fork`, then in the child the streams on `/dev/null`, every descriptor from 3 up closed in
-    /// one call of the kernel (`close_range`, or one by one up to the limit on a kernel that has
-    /// none), then `execve`.
-    fn forkExec(path_z: [*:0]const u8, argv: *const [argv_max + 1]?[*:0]const u8, envp: *const [0:null]?[*:0]const u8, null_fd: c.fd_t) RunError!c.pid_t {
-        var limit: c.rlimit = undefined;
-        if (c.getrlimit(.NOFILE, &limit) != 0) return error.Failed;
-        const fd_end: c_int = @intCast(@min(limit.cur, 1 << 20));
-        const pid = fork();
-        if (pid < 0) return error.Failed;
+    fn linuxOk(rc: usize) bool {
+        return switch (std.os.linux.errno(rc)) {
+            .SUCCESS => true,
+            else => false,
+        };
+    }
+
+    fn spawnLinux(path_z: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) RunError!c.pid_t {
+        const linux = std.os.linux;
+        var pipe: [2]c.fd_t = undefined;
+        if (c.pipe2(&pipe, .{ .CLOEXEC = true }) != 0) return error.Failed;
+        defer _ = c.close(pipe[0]);
+        const report = c.fcntl(pipe[1], c.F.DUPFD_CLOEXEC, @as(c_int, 3));
+        _ = c.close(pipe[1]);
+        if (report < 0) return error.Failed;
+
+        const all = std.posix.sigfillset();
+        var before: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, &all, &before);
+        const pid: c.pid_t = @intCast(@as(isize, @bitCast(linux.fork())));
         if (pid == 0) {
-            _ = c.dup2(null_fd, 0);
-            _ = c.dup2(null_fd, 1);
-            _ = c.dup2(null_fd, 2);
-            const closed = std.os.linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = false });
-            switch (std.os.linux.errno(closed)) {
-                .SUCCESS => {},
-                else => {
-                    var fd: c_int = 3;
-                    while (fd < fd_end) : (fd += 1) _ = c.close(fd);
-                },
+            const default: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+            for (reset_signals) |s| _ = linux.sigaction(s, &default, null);
+            if (!linuxOk(linux.close_range(3, std.math.maxInt(c.fd_t), .{ .UNSHARE = false, .CLOEXEC = true }))) childFail(report);
+            for (0..3) |n| {
+                const fd: c.fd_t = @intCast(n);
+                const opened = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = if (n == 0) .RDONLY else .WRONLY }, 0);
+                if (!linuxOk(opened)) childFail(report);
+                const got: c.fd_t = @intCast(opened);
+                if (got != fd) {
+                    if (!linuxOk(linux.dup2(got, fd))) childFail(report);
+                    _ = linux.close(got);
+                }
             }
-            _ = c.execve(path_z, @ptrCast(argv), @ptrCast(envp));
-            c._exit(127);
+            const none = linux.sigemptyset();
+            if (!linuxOk(linux.sigprocmask(linux.SIG.SETMASK, &none, null))) childFail(report);
+            _ = linux.execve(path_z, argv, envp);
+            childFail(report);
         }
-        return pid;
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, &before, null);
+        _ = c.close(report);
+        if (pid < 0) return error.Failed;
+        var b: [1]u8 = undefined;
+        const rc = while (true) {
+            const n = c.read(pipe[0], &b, 1);
+            if (n < 0) switch (c.errno(n)) {
+                .INTR => continue,
+                else => {},
+            };
+            break n;
+        };
+        if (rc == 0) return pid;
+        killAndWait(pid);
+        return error.Failed;
+    }
+
+    fn childFail(report: c.fd_t) noreturn {
+        const b = [1]u8{1};
+        _ = std.os.linux.write(report, &b, 1);
+        std.os.linux.exit_group(127);
     }
 
     fn wait(self: *const Exec, pid: c.pid_t) RunError!void {
-        const deadline = (nowNs() catch return self.reap(pid)) + @as(u64, self.timeout_ms) * std.time.ns_per_ms;
+        const deadline = (listener.nowNs() catch return reapTimedOut(pid)) + @as(u64, self.timeout_ms) * std.time.ns_per_ms;
+        const kq: c.fd_t = if (is_darwin) blk: {
+            const fd = c.kqueue();
+            if (fd >= 0) {
+                var ev: c.Kevent = .{ .ident = @intCast(pid), .filter = c.EVFILT.PROC, .flags = c.EV.ADD | c.EV.ONESHOT, .fflags = c.NOTE.EXIT, .data = 0, .udata = 0 };
+                if (c.kevent(fd, @ptrCast(&ev), 1, &.{}, 0, null) < 0) {
+                    _ = c.close(fd);
+                    break :blk -1;
+                }
+            }
+            break :blk fd;
+        } else -1;
+        defer if (is_darwin and kq >= 0) {
+            _ = c.close(kq);
+        };
         while (true) {
             var status: c_int = 0;
-            const rc = c.waitpid(pid, &status, 1);
+            const rc = c.waitpid(pid, &status, c.W.NOHANG);
             if (rc == pid) {
-                // Exited normally, with code 0.
-                if (status == 0) return;
-                return error.Failed;
+                const s: u32 = @bitCast(status);
+                return if (c.W.IFEXITED(s) and c.W.EXITSTATUS(s) == 0) {} else error.Failed;
             }
             if (rc < 0) switch (c.errno(rc)) {
                 .INTR => continue,
                 else => return error.Failed,
             };
-            const now = nowNs() catch return self.reap(pid);
-            if (now >= deadline) return self.reap(pid);
-            const ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-            _ = c.nanosleep(&ts, null);
+            const now = listener.nowNs() catch return reapTimedOut(pid);
+            if (now >= deadline) return reapTimedOut(pid);
+            const left_ns = deadline - now;
+            if (is_darwin and kq >= 0) {
+                var out: [1]c.Kevent = undefined;
+                const ts: c.timespec = .{ .sec = @intCast(left_ns / std.time.ns_per_s), .nsec = @intCast(left_ns % std.time.ns_per_s) };
+                _ = c.kevent(kq, &.{}, 0, &out, 1, &ts);
+            } else {
+                const ts: c.timespec = .{ .sec = 0, .nsec = @intCast(@min(left_ns, 5 * std.time.ns_per_ms)) };
+                _ = c.nanosleep(&ts, null);
+            }
         }
     }
 
-    /// Kills the program and waits until it is gone, so that it leaves no zombie.
-    fn reap(self: *const Exec, pid: c.pid_t) RunError!void {
-        _ = self;
+    fn reapTimedOut(pid: c.pid_t) RunError!void {
+        killAndWait(pid);
+        return error.TimedOut;
+    }
+
+    fn killAndWait(pid: c.pid_t) void {
         _ = c.kill(pid, .KILL);
-        while (true) {
-            var ignored: c_int = 0;
-            const rc = c.waitpid(pid, &ignored, 0);
-            if (rc >= 0) break;
-            switch (c.errno(rc)) {
+        var ignored: c_int = 0;
+        while (c.waitpid(pid, &ignored, 0) < 0) {
+            switch (c.errno(@as(c_int, -1))) {
                 .INTR => continue,
                 else => break,
             }
         }
-        return error.TimedOut;
     }
 };
-
-fn nowNs() error{ClockFailed}!u64 {
-    var ts: c.timespec = undefined;
-    if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return error.ClockFailed;
-    const sec = std.math.cast(u64, ts.sec) orelse return error.ClockFailed;
-    const nsec = std.math.cast(u64, ts.nsec) orelse return error.ClockFailed;
-    return sec * std.time.ns_per_s + nsec;
-}
 
 test {
     _ = @import("opener_test.zig");

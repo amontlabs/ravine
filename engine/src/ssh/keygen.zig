@@ -5,9 +5,11 @@
 
 const std = @import("std");
 const io = @import("io");
+const wire = @import("wire.zig");
 
 const sys = io.sys;
 const Ed25519 = std.crypto.sign.Ed25519;
+const putSshString = wire.putString;
 
 pub const Error = error{
     EntropyFailed,
@@ -165,57 +167,12 @@ pub fn generateFromSeed(gpa: std.mem.Allocator, seed: [Ed25519.KeyPair.seed_leng
     };
 }
 
-fn putSshString(dst: []u8, offset: usize, bytes: []const u8) usize {
-    std.mem.writeInt(u32, dst[offset..][0..4], @intCast(bytes.len), .big);
-    @memcpy(dst[offset + 4 ..][0..bytes.len], bytes);
-    return offset + 4 + bytes.len;
-}
-
-const Reader = struct {
-    bytes: []const u8,
-    pos: usize = 0,
-
-    fn readU32(self: *Reader) error{InvalidKey}!u32 {
-        if (self.bytes.len - self.pos < 4) return error.InvalidKey;
-        const v = std.mem.readInt(u32, self.bytes[self.pos..][0..4], .big);
-        self.pos += 4;
-        return v;
-    }
-
-    fn readString(self: *Reader) error{InvalidKey}![]const u8 {
-        const n = try self.readU32();
-        if (n > self.bytes.len - self.pos) return error.InvalidKey;
-        const s = self.bytes[self.pos..][0..n];
-        self.pos += n;
-        return s;
-    }
-
-    fn remaining(self: *const Reader) []const u8 {
-        return self.bytes[self.pos..];
-    }
-};
-
 /// Parses one OpenSSH `ssh-ed25519 <base64> [comment]` public key line into its 32-byte Ed25519
 /// public key. Rejects control characters, multi-line input, non-Ed25519 keys, and non-canonical
 /// encodings.
 pub fn parsePublicKey(text: []const u8) error{InvalidKey}!Ed25519.PublicKey {
-    const line = std.mem.trimEnd(u8, text, "\r\n");
-    if (line.len == 0 or line.len > 4096) return error.InvalidKey;
-    for (line) |ch| {
-        if (ch < 0x20 or ch > 0x7e) return error.InvalidKey;
-    }
-    var parts = std.mem.splitScalar(u8, line, ' ');
-    const kind = parts.next() orelse return error.InvalidKey;
-    const b64 = parts.next() orelse return error.InvalidKey;
-    if (!std.mem.eql(u8, kind, key_type)) return error.InvalidKey;
-    if (b64.len == 0) return error.InvalidKey;
-    const dec = std.base64.standard.Decoder;
-    const decoded_len = dec.calcSizeForSlice(b64) catch return error.InvalidKey;
-    if (decoded_len != pub_blob_len) return error.InvalidKey;
-    var blob: [pub_blob_len]u8 = undefined;
-    dec.decode(&blob, b64) catch return error.InvalidKey;
-    if (!std.mem.eql(u8, blob[0..pub_blob_prefix.len], pub_blob_prefix)) return error.InvalidKey;
-    return Ed25519.PublicKey.fromBytes(blob[pub_blob_prefix.len..][0..Ed25519.PublicKey.encoded_length].*) catch return error.InvalidKey;
+    const parsed = wire.parseEd25519Line(text) orelse return error.InvalidKey;
+    return Ed25519.PublicKey.fromBytes(parsed.blob[pub_blob_prefix.len..][0..Ed25519.PublicKey.encoded_length].*) catch return error.InvalidKey;
 }
 
 /// Parses an unencrypted `openssh-key-v1` Ed25519 private key PEM (the exact format written by
@@ -261,38 +218,38 @@ pub fn parsePrivateKey(gpa: std.mem.Allocator, pem: []const u8) ParseError!Ed255
     dec.decode(outer, b64_clean[0..b64_len]) catch return error.InvalidKey;
 
     if (!std.mem.startsWith(u8, outer, openssh_magic)) return error.InvalidKey;
-    var r: Reader = .{ .bytes = outer[openssh_magic.len..] };
-    const ciphername = try r.readString();
-    const kdfname = try r.readString();
-    const kdfoptions = try r.readString();
-    const num_keys = try r.readU32();
+    var r: wire.Reader = .{ .bytes = outer[openssh_magic.len..] };
+    const ciphername = r.readString() catch return error.InvalidKey;
+    const kdfname = r.readString() catch return error.InvalidKey;
+    const kdfoptions = r.readString() catch return error.InvalidKey;
+    const num_keys = r.readU32() catch return error.InvalidKey;
     if (!std.mem.eql(u8, ciphername, "none")) return error.InvalidKey;
     if (!std.mem.eql(u8, kdfname, "none")) return error.InvalidKey;
     if (kdfoptions.len != 0) return error.InvalidKey;
     if (num_keys != 1) return error.InvalidKey;
 
-    const pub_blob = try r.readString();
+    const pub_blob = r.readString() catch return error.InvalidKey;
     if (pub_blob.len != pub_blob_len) return error.InvalidKey;
     if (!std.mem.eql(u8, pub_blob[0..pub_blob_prefix.len], pub_blob_prefix)) return error.InvalidKey;
     const outer_pk = pub_blob[pub_blob_prefix.len..][0..Ed25519.PublicKey.encoded_length];
 
-    const priv_section = try r.readString();
+    const priv_section = r.readString() catch return error.InvalidKey;
     if (r.remaining().len != 0) return error.InvalidKey;
     if (priv_section.len == 0 or priv_section.len % 8 != 0) return error.InvalidKey;
 
-    var pr: Reader = .{ .bytes = priv_section };
-    const check1 = try pr.readU32();
-    const check2 = try pr.readU32();
+    var pr: wire.Reader = .{ .bytes = priv_section };
+    const check1 = pr.readU32() catch return error.InvalidKey;
+    const check2 = pr.readU32() catch return error.InvalidKey;
     if (check1 != check2) return error.InvalidKey;
-    const priv_type = try pr.readString();
+    const priv_type = pr.readString() catch return error.InvalidKey;
     if (!std.mem.eql(u8, priv_type, key_type)) return error.InvalidKey;
-    const priv_pk = try pr.readString();
+    const priv_pk = pr.readString() catch return error.InvalidKey;
     if (priv_pk.len != Ed25519.PublicKey.encoded_length) return error.InvalidKey;
     if (!std.mem.eql(u8, priv_pk, outer_pk)) return error.InvalidKey;
-    const priv_sk = try pr.readString();
+    const priv_sk = pr.readString() catch return error.InvalidKey;
     if (priv_sk.len != Ed25519.SecretKey.encoded_length) return error.InvalidKey;
     if (!std.mem.eql(u8, priv_sk[Ed25519.KeyPair.seed_length..], outer_pk)) return error.InvalidKey;
-    _ = try pr.readString(); // comment
+    _ = pr.readString() catch return error.InvalidKey; // comment
 
     const pad = pr.remaining();
     if (pad.len >= 8) return error.InvalidKey;

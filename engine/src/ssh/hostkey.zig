@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const io = @import("io");
+const wire = @import("wire.zig");
 
 const sys = io.sys;
 const Fd = sys.Fd;
@@ -28,9 +29,9 @@ const msg_kex_ecdh_reply = 31;
 const client_version = "SSH-2.0-RavinePin";
 
 /// An `ssh-ed25519` public key blob: its type and its 32 bytes, each as an SSH string.
-pub const key_prefix = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20";
-pub const key_len = key_prefix.len + 32;
-pub const Key = [key_len]u8;
+pub const key_prefix = wire.ed25519_key_prefix;
+pub const key_len = wire.ed25519_key_len;
+pub const Key = wire.Ed25519Blob;
 
 pub const Error = error{
     /// The server could not be reached, or the connection failed or closed.
@@ -61,19 +62,11 @@ pub fn knownHostsLine(out: []u8, computer: u64, key: *const Key) ?[]const u8 {
 /// the key's blob in base64 and maybe a comment, on one line) for `ravine-<computer>`; null when
 /// `text` is not one such line or its blob is not one `ssh-ed25519` key.
 pub fn knownHostsLineOfPublicKey(out: []u8, computer: u64, text: []const u8) ?[]const u8 {
+    // Reject trailing `\r` or extra blank lines: match only an optional single `\n`.
     const line = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
-    for (line) |ch| if (ch < 0x20 or ch > 0x7e) return null;
-    var parts = std.mem.splitScalar(u8, line, ' ');
-    const kind = parts.next() orelse return null;
-    const blob = parts.next() orelse return null;
-    if (!std.mem.eql(u8, kind, "ssh-ed25519")) return null;
-    const dec = std.base64.standard.Decoder;
-    const n = dec.calcSizeForSlice(blob) catch return null;
-    if (n != key_len) return null;
-    var key: Key = undefined;
-    dec.decode(&key, blob) catch return null;
-    if (!std.mem.eql(u8, key[0..key_prefix.len], key_prefix)) return null;
-    return std.fmt.bufPrint(out, "ravine-{d} ssh-ed25519 {s}\n", .{ computer, blob }) catch null;
+    if (std.mem.endsWith(u8, line, "\r") or std.mem.endsWith(u8, line, "\n")) return null;
+    const parsed = wire.parseEd25519Line(line) orelse return null;
+    return std.fmt.bufPrint(out, "ravine-{d} ssh-ed25519 {s}\n", .{ computer, parsed.b64 }) catch null;
 }
 
 /// `ssh-ed25519 <base64 of key>\n` (matching OpenSSH `ssh_host_ed25519_key.pub`); null if short.

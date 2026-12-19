@@ -65,7 +65,10 @@ pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line 
         // Only the engine's own checkpoint line is a checkpoint: one from another source is
         // shown as a report, whatever it holds (`never-shown-as-a-fact`).
         const engine_checkpoint = is_fact and json.isEngineSource(obj) and std.mem.eql(u8, kind, "computer_checkpoint");
-        if (engine_checkpoint and intField(obj, "checkpoint") == null) return error.Damaged;
+        if (engine_checkpoint) {
+            const cp = intField(obj, "checkpoint") orelse return error.Damaged;
+            if (cp == 0) return error.Damaged;
+        }
         try out.append(arena, .{
             .raw = raw,
             .seq = seq,
@@ -390,13 +393,28 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
 
 /// Where a line goes in a receipt: one section of its facts, or its reports. `boundary` holds
 /// what the boundary saw and did on the computer's traffic; `engine` the changes Ravine made.
-const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, boundary, engine, reports };
+pub const Section = enum(u3) {
+    model_calls = 0,
+    tool_calls = 1,
+    file_diffs = 2,
+    hosts = 3,
+    gaps = 4,
+    boundary = 5,
+    engine = 6,
+    reports = 7,
+};
+
+pub const all_sections: u8 = 0xff;
+
+pub fn sectionBit(s: Section) u8 {
+    return @as(u8, 1) << @backingInt(s);
+}
 
 /// The section of `l`, as `api.StoredKind.shown` sorts it, as the command and the app show the
 /// same line. A line shown as a report goes with the reports whatever it says it is: a fact of a
 /// kind no reader knows, or of an engine event's name from a source that is not the engine, is
 /// never a fact of the receipt, nor a change made by Ravine (`never-shown-as-a-fact`).
-fn sectionOf(l: *const Line) Section {
+pub fn sectionOf(l: *const Line) Section {
     const k = api.StoredKind.of(l.kind);
     return switch (k.shown(!l.is_fact, fromEngine(l))) {
         .report => .reports,
@@ -418,32 +436,159 @@ fn sectionOf(l: *const Line) Section {
     };
 }
 
-const HostTotal = struct { host: []const u8, bytes_out: u64, bytes_in: u64 };
+pub const HostTotal = struct { host: []const u8, bytes_out: u64, bytes_in: u64 };
+
+/// Precomputed receipt summary built during a single scan (e.g. the mandatory leak-check pass),
+/// allowing export writers to skip empty sections in 0 ns and omit the separate `hostTotals` pass.
+pub const Summary = struct {
+    sections_present: u8 = all_sections,
+    hosts: []const HostTotal = &.{},
+};
+
+/// Accumulates per-host byte totals in first-seen order using one `StringArrayHashMapUnmanaged`.
+pub const HostAcc = struct {
+    const Totals = struct { out: u64, in: u64 };
+    map: std.StringArrayHashMapUnmanaged(Totals) = .empty,
+
+    pub fn deinit(self: *HostAcc, gpa: std.mem.Allocator) void {
+        self.map.deinit(gpa);
+    }
+
+    pub fn add(self: *HostAcc, arena: std.mem.Allocator, host: []const u8, bo: u64, bi: u64) error{OutOfMemory}!void {
+        const gop = try self.map.getOrPut(arena, host);
+        if (gop.found_existing) {
+            gop.value_ptr.out +|= bo;
+            gop.value_ptr.in +|= bi;
+        } else {
+            gop.key_ptr.* = try arena.dupe(u8, host);
+            gop.value_ptr.* = .{ .out = bo, .in = bi };
+        }
+    }
+
+    pub fn addLine(self: *HostAcc, arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}!void {
+        const host = strField(l.object, "host") orelse return;
+        const bo = intField(l.object, "bytes_out") orelse 0;
+        const bi = intField(l.object, "bytes_in") orelse 0;
+        try self.add(arena, host, bo, bi);
+    }
+
+    pub fn toSlice(self: *const HostAcc, arena: std.mem.Allocator) error{OutOfMemory}![]HostTotal {
+        const keys = self.map.keys();
+        const vals = self.map.values();
+        const out = try arena.alloc(HostTotal, keys.len);
+        for (keys, vals, out) |k, v, *dst| {
+            dst.* = .{ .host = k, .bytes_out = v.out, .bytes_in = v.in };
+        }
+        return out;
+    }
+};
+
+/// 1-pass section buckets over an in-memory `[]const Line` slice, avoiding 8-10 repeated scans.
+const BucketSource = struct {
+    lines: []const Line,
+    arena: std.mem.Allocator,
+    buckets: [8]std.ArrayList(usize) = @splat(.empty),
+    sum: Summary = .{ .sections_present = 0, .hosts = &.{} },
+    mode: Mode = .all,
+    at: usize = 0,
+
+    const Mode = union(enum) { all, section: Section };
+
+    fn build(arena: std.mem.Allocator, lines: []const Line) error{OutOfMemory}!BucketSource {
+        var bs: BucketSource = .{ .lines = lines, .arena = arena };
+        var host_acc: HostAcc = .{};
+        for (lines, 0..) |*l, i| {
+            const sec = sectionOf(l);
+            bs.sum.sections_present |= sectionBit(sec);
+            if (sec == .hosts) {
+                try host_acc.addLine(arena, l);
+            } else {
+                try bs.buckets[@backingInt(sec)].append(arena, i);
+            }
+        }
+        bs.sum.hosts = try host_acc.toSlice(arena);
+        return bs;
+    }
+
+    pub fn summary(self: *const BucketSource) ?Summary {
+        return self.sum;
+    }
+
+    pub fn rewind(self: *BucketSource) void {
+        self.mode = .all;
+        self.at = 0;
+    }
+
+    pub fn rewindSection(self: *BucketSource, mask: u8) void {
+        self.at = 0;
+        if (mask == all_sections) {
+            self.mode = .all;
+            return;
+        }
+        inline for (std.enums.values(Section)) |s| {
+            if (mask == sectionBit(s)) {
+                self.mode = .{ .section = s };
+                return;
+            }
+        }
+        self.mode = .all;
+    }
+
+    pub fn next(self: *BucketSource) error{}!?*const Line {
+        switch (self.mode) {
+            .all => {
+                if (self.at >= self.lines.len) return null;
+                const l = &self.lines[self.at];
+                self.at += 1;
+                return l;
+            },
+            .section => |sec| {
+                const idxs = self.buckets[@backingInt(sec)].items;
+                if (self.at >= idxs.len) return null;
+                const l = &self.lines[idxs[self.at]];
+                self.at += 1;
+                return l;
+            },
+        }
+    }
+
+    pub fn nextRaw(self: *BucketSource) error{}!?[]const u8 {
+        const l = (try self.next()) orelse return null;
+        return l.raw;
+    }
+
+    pub fn scratch(self: *BucketSource) std.mem.Allocator {
+        return self.arena;
+    }
+};
+
+fn sourceSummary(src: anytype) ?Summary {
+    const T = @typeInfo(@TypeOf(src)).pointer.child;
+    return if (comptime @hasDecl(T, "summary")) src.summary() else null;
+}
+
+fn rewindFor(src: anytype, mask: u8) void {
+    const T = @typeInfo(@TypeOf(src)).pointer.child;
+    if (comptime @hasDecl(T, "rewindSection")) {
+        src.rewindSection(mask);
+    } else {
+        src.rewind();
+    }
+}
 
 /// The bytes each host was sent and sent back, in the order the hosts were first reached. Each
 /// host is found by its name in a map: a receipt of many hosts costs its lines, never its lines
 /// times its hosts.
 /// A host's name is kept from `arena`: the line it came on may not outlive the next.
-fn hostTotals(arena: std.mem.Allocator, src: anytype) ![]HostTotal {
-    var out: std.ArrayList(HostTotal) = .empty;
-    var at: std.StringHashMapUnmanaged(usize) = .empty;
-    src.rewind();
+fn hostTotals(arena: std.mem.Allocator, src: anytype) ![]const HostTotal {
+    if (sourceSummary(src)) |sum| return sum.hosts;
+    var acc: HostAcc = .{};
+    rewindFor(src, sectionBit(.hosts));
     while (try src.next()) |l| {
         if (sectionOf(l) != .hosts) continue;
-        const host = strField(l.object, "host") orelse continue;
-        const bo = intField(l.object, "bytes_out") orelse 0;
-        const bi = intField(l.object, "bytes_in") orelse 0;
-        if (at.get(host)) |i| {
-            const t = &out.items[i];
-            t.bytes_out +|= bo;
-            t.bytes_in +|= bi;
-        } else {
-            const kept = try arena.dupe(u8, host);
-            try at.put(arena, kept, out.items.len);
-            try out.append(arena, .{ .host = kept, .bytes_out = bo, .bytes_in = bi });
-        }
+        try acc.addLine(arena, l);
     }
-    return out.toOwnedSlice(arena);
+    return acc.toSlice(arena);
 }
 
 /// Writes a line of the record as it is stored, but for what must not reach a terminal.
@@ -472,16 +617,27 @@ fn writeValueJson(w: *std.Io.Writer, arena: std.mem.Allocator, v: Value) (std.Io
 
 fn writeSection(jw: *json.Stringify, src: anytype, section: Section) !void {
     try jw.beginArray();
-    src.rewind();
-    while (try src.next()) |l| {
-        if (sectionOf(l) == section) try writeRawLine(jw, l.raw);
+    if (sourceSummary(src)) |sum| {
+        if ((sum.sections_present & sectionBit(section)) == 0) return jw.endArray();
+    }
+    const T = @typeInfo(@TypeOf(src)).pointer.child;
+    if (comptime @hasDecl(T, "rewindSection") and @hasDecl(T, "nextRaw")) {
+        src.rewindSection(sectionBit(section));
+        while (try src.nextRaw()) |raw| {
+            try writeRawLine(jw, raw);
+        }
+    } else {
+        rewindFor(src, sectionBit(section));
+        while (try src.next()) |l| {
+            if (sectionOf(l) == section) try writeRawLine(jw, l.raw);
+        }
     }
     try jw.endArray();
 }
 
 /// The receipt as one JSON object.
 pub fn writeReceiptJson(arena: std.mem.Allocator, jw: *json.Stringify, r: *const Receipt) (json.Error || error{OutOfMemory})!void {
-    var src: SliceSource = .{ .lines = r.lines, .arena = arena };
+    var src = try BucketSource.build(arena, r.lines);
     return writeReceiptJsonFrom(arena, jw, r, &src);
 }
 
@@ -525,12 +681,7 @@ pub fn writeReceiptJsonFrom(arena: std.mem.Allocator, jw: *json.Stringify, r: *c
     try jw.endArray();
     try jw.endObject();
     try jw.objectField("reports");
-    try jw.beginArray();
-    src.rewind();
-    while (try src.next()) |l| {
-        if (sectionOf(l) == .reports) try writeRawLine(jw, l.raw);
-    }
-    try jw.endArray();
+    try writeSection(jw, src, .reports);
     try jw.endObject();
 }
 
@@ -566,31 +717,166 @@ pub fn writeList(jw: *json.Stringify, computer: []const u8, all: []const Mark, s
 
 /// A fact's own fields, without those every line carries, as one JSON object.
 pub fn factText(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    const v: Value = .{ .object = try ownFields(arena, l) };
-    writeValueJson(&aw.writer, arena, v) catch |err| switch (err) {
-        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-    };
-    return aw.written();
+    var raw: std.Io.Writer.Allocating = .init(arena);
+    writeOwnFieldsRaw(&raw.writer, l) catch return error.OutOfMemory;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    printable.writeSafeJson(&out.writer, raw.written()) catch return error.OutOfMemory;
+    return out.written();
 }
 
-fn ownFields(arena: std.mem.Allocator, l: *const Line) error{OutOfMemory}!std.json.ObjectMap {
-    var rest: std.json.ObjectMap = .empty;
+/// Writes `l`'s non-envelope fields directly as a JSON object into `w`, without allocating an
+/// intermediate `ObjectMap`.
+fn writeOwnFieldsRaw(w: *std.Io.Writer, l: *const Line) std.Io.Writer.Error!void {
+    var jw: std.json.Stringify = .{ .writer = w };
+    try jw.beginObject();
     var it = l.object.iterator();
     while (it.next()) |e| {
         const k = e.key_ptr.*;
-        const common = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
-        for (common) |c| {
-            if (std.mem.eql(u8, k, c)) break;
-        } else try rest.put(arena, k, e.value_ptr.*);
+        if (isEnvelope(k)) continue;
+        try jw.objectField(k);
+        try jw.write(e.value_ptr.*);
     }
-    return rest;
+    try jw.endObject();
+}
+
+fn scanSimpleJsonStr(s: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    const Vec = @Vector(16, u8);
+    const v_lo: Vec = @splat(0x20);
+    const v_hi: Vec = @splat(0x80);
+    const v_quote: Vec = @splat('"');
+    const v_bs: Vec = @splat('\\');
+    while (i + 16 <= s.len) {
+        const chunk: Vec = s[i..][0..16].*;
+        const bad = (chunk < v_lo) | (chunk >= v_hi) | (chunk == v_quote) | (chunk == v_bs);
+        if (@reduce(.Or, bad)) break;
+        i += 16;
+    }
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '"') return s[0..i];
+        if (c < 0x20 or c >= 0x80 or c == '\\') return null;
+    }
+    return null;
+}
+
+fn scanSimpleUintLen(s: []const u8) ?usize {
+    if (s.len == 0) return null;
+    if (s[0] == '0') {
+        if (s.len > 1 and ((s[1] >= '0' and s[1] <= '9') or s[1] == '.' or s[1] == 'e' or s[1] == 'E')) return null;
+        return 1;
+    }
+    if (s[0] < '1' or s[0] > '9') return null;
+    var i: usize = 0;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+        if (i >= 18) return null;
+    }
+    if (i < s.len and (s[i] == '.' or s[i] == 'e' or s[i] == 'E')) return null;
+    return i;
+}
+
+fn consumeLit(s: []const u8, pos: *usize, lit: []const u8) bool {
+    if (s.len - pos.* < lit.len) return false;
+    if (!std.mem.eql(u8, s[pos.*..][0..lit.len], lit)) return false;
+    pos.* += lit.len;
+    return true;
+}
+
+/// Zero-DOM fast path for `writeFactMd` on canonical flat recorder lines (`{"v":1|2,"seq":...}`
+/// with unique non-envelope tail fields, no escapes/whitespace, and `kind != "computer_checkpoint"`).
+/// Returns false on any non-canonical line so callers fall back to `parseLines` + `writeFactMd`.
+fn writeFactMdRaw(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, raw: []const u8) (std.Io.Writer.Error || error{OutOfMemory})!bool {
+    var pos: usize = 0;
+    if (!consumeLit(raw, &pos, "{\"v\":1,\"seq\":") and !consumeLit(raw, &pos, "{\"v\":2,\"seq\":")) return false;
+    pos += scanSimpleUintLen(raw[pos..]) orelse return false;
+    if (!consumeLit(raw, &pos, ",\"prev\":\"")) return false;
+    pos += (scanSimpleJsonStr(raw[pos..]) orelse return false).len + 1;
+    if (!consumeLit(raw, &pos, ",\"time\":\"")) return false;
+    const time_slice = scanSimpleJsonStr(raw[pos..]) orelse return false;
+    pos += time_slice.len + 1;
+    if (!consumeLit(raw, &pos, ",\"computer\":\"")) return false;
+    pos += (scanSimpleJsonStr(raw[pos..]) orelse return false).len + 1;
+    if (!consumeLit(raw, &pos, ",\"source\":{")) return false;
+    if (consumeLit(raw, &pos, "\"engine_event\":")) {
+        pos += scanSimpleUintLen(raw[pos..]) orelse return false;
+        if (consumeLit(raw, &pos, ",\"history\":\"")) {
+            pos += (scanSimpleJsonStr(raw[pos..]) orelse return false).len + 1;
+        }
+        if (!consumeLit(raw, &pos, "}")) return false;
+    } else if (consumeLit(raw, &pos, "\"outside\":\"") or consumeLit(raw, &pos, "\"inside\":\"")) {
+        pos += (scanSimpleJsonStr(raw[pos..]) orelse return false).len + 1;
+        if (!consumeLit(raw, &pos, "}")) return false;
+    } else {
+        return false;
+    }
+    if (!consumeLit(raw, &pos, ",\"is\":\"")) return false;
+    if (!consumeLit(raw, &pos, "fact\"") and !consumeLit(raw, &pos, "report\"")) return false;
+    if (!consumeLit(raw, &pos, ",\"kind\":\"")) return false;
+    const kind_slice = scanSimpleJsonStr(raw[pos..]) orelse return false;
+    pos += kind_slice.len + 1;
+    if (std.mem.eql(u8, kind_slice, "computer_checkpoint")) return false;
+
+    const tail_start = pos;
+    if (tail_start >= raw.len) return false;
+    if (raw[tail_start] == '}') {
+        if (tail_start + 1 != raw.len) return false;
+    } else if (raw[tail_start] == ',') {
+        while (pos < raw.len and raw[pos] == ',') {
+            pos += 1;
+            if (pos >= raw.len or raw[pos] != '"') return false;
+            pos += 1;
+            const k = scanSimpleJsonStr(raw[pos..]) orelse return false;
+            pos += k.len + 1;
+            if (pos >= raw.len or raw[pos] != ':') return false;
+            pos += 1;
+            if (isEnvelope(k)) return false;
+            if (pos >= raw.len) return false;
+            switch (raw[pos]) {
+                '"' => {
+                    pos += 1;
+                    pos += (scanSimpleJsonStr(raw[pos..]) orelse return false).len + 1;
+                },
+                '0'...'9' => {
+                    pos += scanSimpleUintLen(raw[pos..]) orelse return false;
+                },
+                '-' => {
+                    pos += 1;
+                    if (pos >= raw.len or raw[pos] < '1' or raw[pos] > '9') return false;
+                    pos += scanSimpleUintLen(raw[pos..]) orelse return false;
+                },
+                't' => if (!consumeLit(raw, &pos, "true")) return false,
+                'f' => if (!consumeLit(raw, &pos, "false")) return false,
+                'n' => if (!consumeLit(raw, &pos, "null")) return false,
+                else => return false,
+            }
+        }
+        if (pos + 1 != raw.len or raw[pos] != '}') return false;
+    } else {
+        return false;
+    }
+
+    try w.writeAll("- ");
+    try writeProse(w, time_slice);
+    try w.writeAll(" ");
+    try writeCode(w, kind_slice, .inline_text);
+    try w.writeAll(" ");
+    if (raw[tail_start] == '}') {
+        try writeCode(w, "{}", .inline_text);
+    } else {
+        scratch_buf.clearRetainingCapacity();
+        scratch_buf.writer.writeByte('{') catch return error.OutOfMemory;
+        scratch_buf.writer.writeAll(raw[tail_start + 1 ..]) catch return error.OutOfMemory;
+        try writeCode(w, scratch_buf.written(), .inline_text);
+    }
+    try w.writeAll("\n");
+    return true;
 }
 
 /// A fact or a report as one item of a list: its time, then its kind and its own fields, each
 /// as code. They hold text from outside the engine (a URL, a host, a kind a program chose), and
 /// none of it is read as Markdown or HTML.
-fn writeFactMd(w: *std.Io.Writer, arena: std.mem.Allocator, l: *const Line) (std.Io.Writer.Error || error{OutOfMemory})!void {
+fn writeFactMd(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, l: *const Line) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    if (try writeFactMdRaw(w, scratch_buf, l.raw)) return;
     try w.writeAll("- ");
     try writeProse(w, l.time);
     try w.writeAll(" ");
@@ -609,7 +895,9 @@ fn writeFactMd(w: *std.Io.Writer, arena: std.mem.Allocator, l: *const Line) (std
     }
     try writeCode(w, l.kind, .inline_text);
     try w.writeAll(" ");
-    try writeCode(w, try factText(arena, l), .inline_text);
+    scratch_buf.clearRetainingCapacity();
+    writeOwnFieldsRaw(&scratch_buf.writer, l) catch return error.OutOfMemory;
+    try writeCode(w, scratch_buf.written(), .inline_text);
     try w.writeAll("\n");
 }
 
@@ -617,39 +905,44 @@ fn writeFactMd(w: *std.Io.Writer, arena: std.mem.Allocator, l: *const Line) (std
 /// reads `|` as the end of the cell even inside code.
 const CodePlace = enum { inline_text, cell };
 
-/// Writes `text` as one code span of Markdown: nothing in it is read as HTML, a link, emphasis or
-/// the start of a block. Its fence is one backtick longer than the longest run of backticks in
-/// it, so that no run of them ends the span. A space goes inside each end of the fence when the
-/// text is empty, when it starts or ends with a backtick, which would join the fence, or when it
-/// starts and ends with a space and is not all spaces: Markdown takes one space off each end of
-/// such a span, and so takes off the added ones.
-///
-/// Every character `printable` does not show as it is (a control, DEL, a C1 control, U+0085,
-/// U+2028, U+2029 or another invisible character) is written as its JSON escape, and a byte that
-/// is not UTF-8 as that of U+FFFD: the span never ends its line, nothing in it reaches a terminal
-/// as it is, and a fact's JSON stays JSON. So is `<`, which no reader then takes for HTML even
-/// where it would not see the span. In a cell, `|` is written as its JSON escape too: with no `|`
-/// left in the span, no reader ends the cell inside it, whether or not it counts the backslashes
-/// before a `\|`.
 fn writeCode(w: *std.Io.Writer, text: []const u8, place: CodePlace) std.Io.Writer.Error!void {
     var longest: usize = 0;
-    var run: usize = 0;
-    for (text) |c| {
-        run = if (c == '`') run + 1 else 0;
-        longest = @max(longest, run);
+    if (std.mem.indexOfScalar(u8, text, '`') != null) {
+        var run: usize = 0;
+        for (text) |c| {
+            run = if (c == '`') run + 1 else 0;
+            longest = @max(longest, run);
+        }
     }
-    const ticked = text.len > 0 and (text[0] == '`' or text[text.len - 1] == '`');
+    const ticked = longest > 0 and (text[0] == '`' or text[text.len - 1] == '`');
     const spaced = text.len > 0 and text[0] == ' ' and text[text.len - 1] == ' ' and std.mem.trim(u8, text, " ").len > 0;
     const pad = text.len == 0 or ticked or spaced;
     try w.splatByteAll('`', longest + 1);
     if (pad) try w.writeByte(' ');
     var it: printable.Iterator = .{ .bytes = text };
-    while (it.next()) |item| switch (item) {
-        .byte => try w.writeAll("\\ufffd"),
-        .char => |ch| if (!printable.isShown(ch.cp) or ch.cp == '<' or (place == .cell and ch.cp == '|')) {
-            try printable.writeJsonEscape(w, ch.cp);
-        } else try w.writeAll(ch.bytes),
-    };
+    while (it.at < text.len) {
+        const ascii_len = printable.asciiSafeSpan(text[it.at..], .{});
+        if (ascii_len > 0) {
+            const span = text[it.at .. it.at + ascii_len];
+            const bad = switch (place) {
+                .inline_text => std.mem.indexOfScalar(u8, span, '<'),
+                .cell => std.mem.indexOfAny(u8, span, "<|"),
+            };
+            const safe = bad orelse ascii_len;
+            if (safe > 0) {
+                try w.writeAll(span[0..safe]);
+                it.at += safe;
+            }
+            if (bad == null) continue;
+        }
+        const item = it.next() orelse break;
+        switch (item) {
+            .byte => try w.writeAll("\\ufffd"),
+            .char => |ch| if (!printable.isShown(ch.cp) or ch.cp == '<' or (place == .cell and ch.cp == '|')) {
+                try printable.writeJsonEscape(w, ch.cp);
+            } else try w.writeAll(ch.bytes),
+        }
+    }
     if (pad) try w.writeByte(' ');
     try w.splatByteAll('`', longest + 1);
 }
@@ -695,36 +988,70 @@ fn writeProse(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
 /// U+FFFD.
 fn writeFencedJson(w: *std.Io.Writer, line: []const u8) std.Io.Writer.Error!void {
     var it: printable.Iterator = .{ .bytes = line };
-    while (it.next()) |item| switch (item) {
-        .byte => try w.writeAll("\\ufffd"),
-        .char => |ch| if (ch.cp < 0x20) {
-            try w.writeByte(' ');
-        } else if (!printable.isShown(ch.cp) or ch.cp == '<' or ch.cp == '`') {
-            try printable.writeJsonEscape(w, ch.cp);
-        } else try w.writeAll(ch.bytes),
-    };
+    while (it.at < line.len) {
+        const ascii_len = printable.asciiSafeSpan(line[it.at..], .{});
+        if (ascii_len > 0) {
+            const span = line[it.at .. it.at + ascii_len];
+            const bad = std.mem.indexOfAny(u8, span, "<`");
+            const safe = bad orelse ascii_len;
+            if (safe > 0) {
+                try w.writeAll(span[0..safe]);
+                it.at += safe;
+            }
+            if (bad == null) continue;
+        }
+        const item = it.next() orelse break;
+        switch (item) {
+            .byte => try w.writeAll("\\ufffd"),
+            .char => |ch| if (ch.cp < 0x20) {
+                try w.writeByte(' ');
+            } else if (!printable.isShown(ch.cp) or ch.cp == '<' or ch.cp == '`') {
+                try printable.writeJsonEscape(w, ch.cp);
+            } else try w.writeAll(ch.bytes),
+        }
+    }
 }
 
-fn writeMdSection(w: *std.Io.Writer, src: anytype, title: []const u8, section: Section) !void {
+fn writeMdSection(w: *std.Io.Writer, scratch_buf: *std.Io.Writer.Allocating, src: anytype, title: []const u8, section: Section) !void {
     try w.print("\n### {s}\n\n", .{title});
+    if (sourceSummary(src)) |sum| {
+        if ((sum.sections_present & sectionBit(section)) == 0) {
+            try w.writeAll("None.\n");
+            return;
+        }
+    }
     var any = false;
-    src.rewind();
-    while (try src.next()) |l| {
-        if (sectionOf(l) != section) continue;
-        try writeFactMd(w, src.scratch(), l);
-        any = true;
+    const T = @typeInfo(@TypeOf(src)).pointer.child;
+    if (comptime @hasDecl(T, "rewindSection") and @hasDecl(T, "nextRaw") and @hasDecl(T, "parseRaw")) {
+        src.rewindSection(sectionBit(section));
+        while (try src.nextRaw()) |raw| {
+            if (!try writeFactMdRaw(w, scratch_buf, raw)) {
+                try writeFactMd(w, scratch_buf, try src.parseRaw(raw));
+            }
+            any = true;
+        }
+    } else {
+        rewindFor(src, sectionBit(section));
+        while (try src.next()) |l| {
+            if (sectionOf(l) != section) continue;
+            try writeFactMd(w, scratch_buf, l);
+            any = true;
+        }
     }
     if (!any) try w.writeAll("None.\n");
 }
 
 /// The receipt as Markdown.
 pub fn writeMarkdown(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
-    var src: SliceSource = .{ .lines = r.lines, .arena = arena };
+    var src = try BucketSource.build(arena, r.lines);
     return writeMarkdownFrom(w, arena, r, &src, include_record, include_diffs);
 }
 
-/// The receipt as Markdown, its lines from `src`, read once for each part of it.
+/// The receipt as Markdown, its lines from `src`, read once for each non-empty part of it.
 pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, src: anytype, include_record: bool, include_diffs: bool) !void {
+    var scratch_buf: std.Io.Writer.Allocating = .init(arena);
+    defer scratch_buf.deinit();
+
     try w.print("# Receipt {d}\n\n", .{r.id});
     try w.print("- Format: v{d}\n", .{format_version});
     // A computer's name is chosen by whoever named it: code, so no `[`, `#`, `*` or `<` of it is
@@ -744,9 +1071,9 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
     try w.writeAll("\n");
 
     try w.writeAll("\n## Facts\n\nSeen by Ravine from outside the computer.\n");
-    try writeMdSection(w, src, "Model calls", .model_calls);
-    try writeMdSection(w, src, "Tool calls", .tool_calls);
-    try writeMdSection(w, src, "File changes", .file_diffs);
+    try writeMdSection(w, &scratch_buf, src, "Model calls", .model_calls);
+    try writeMdSection(w, &scratch_buf, src, "Tool calls", .tool_calls);
+    try writeMdSection(w, &scratch_buf, src, "File changes", .file_diffs);
     try w.writeAll("\n### Hosts\n\n");
     const totals = try hostTotals(arena, src);
     if (totals.len == 0) {
@@ -759,39 +1086,73 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
             try w.print(" | {d} | {d} |\n", .{ t.bytes_out, t.bytes_in });
         }
     }
-    try writeMdSection(w, src, "Gaps in the record", .gaps);
-    try writeMdSection(w, src, "Boundary", .boundary);
-    try writeMdSection(w, src, "Changes made by Ravine", .engine);
+    try writeMdSection(w, &scratch_buf, src, "Gaps in the record", .gaps);
+    try writeMdSection(w, &scratch_buf, src, "Boundary", .boundary);
+    try writeMdSection(w, &scratch_buf, src, "Changes made by Ravine", .engine);
 
     try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Ravine has not checked them.\n\n");
+    const T = @typeInfo(@TypeOf(src)).pointer.child;
+    const has_reports = if (sourceSummary(src)) |sum| (sum.sections_present & sectionBit(.reports)) != 0 else true;
     var any = false;
-    src.rewind();
-    while (try src.next()) |l| {
-        if (sectionOf(l) != .reports) continue;
-        try writeFactMd(w, src.scratch(), l);
-        any = true;
+    if (has_reports) {
+        if (comptime @hasDecl(T, "rewindSection") and @hasDecl(T, "nextRaw") and @hasDecl(T, "parseRaw")) {
+            src.rewindSection(sectionBit(.reports));
+            while (try src.nextRaw()) |raw| {
+                if (!try writeFactMdRaw(w, &scratch_buf, raw)) {
+                    try writeFactMd(w, &scratch_buf, try src.parseRaw(raw));
+                }
+                any = true;
+            }
+        } else {
+            rewindFor(src, sectionBit(.reports));
+            while (try src.next()) |l| {
+                if (sectionOf(l) != .reports) continue;
+                try writeFactMd(w, &scratch_buf, l);
+                any = true;
+            }
+        }
     }
     if (!any) try w.writeAll("None.\n");
 
     if (include_diffs) {
         // The file changes' lines, as one JSON array.
         try w.writeAll("\n## Diffs\n\n```json\n[");
-        var first = true;
-        src.rewind();
-        while (try src.next()) |l| {
-            if (sectionOf(l) != .file_diffs) continue;
-            if (!first) try w.writeByte(',');
-            first = false;
-            try writeFencedJson(w, l.raw);
+        const has_diffs = if (sourceSummary(src)) |sum| (sum.sections_present & sectionBit(.file_diffs)) != 0 else true;
+        if (has_diffs) {
+            var first = true;
+            if (comptime @hasDecl(T, "rewindSection") and @hasDecl(T, "nextRaw")) {
+                src.rewindSection(sectionBit(.file_diffs));
+                while (try src.nextRaw()) |raw| {
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try writeFencedJson(w, raw);
+                }
+            } else {
+                rewindFor(src, sectionBit(.file_diffs));
+                while (try src.next()) |l| {
+                    if (sectionOf(l) != .file_diffs) continue;
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try writeFencedJson(w, l.raw);
+                }
+            }
         }
         try w.writeAll("]\n```\n");
     }
     if (include_record) {
         try w.writeAll("\n## Record\n\n```jsonl\n");
-        src.rewind();
-        while (try src.next()) |l| {
-            try writeFencedJson(w, l.raw);
-            try w.writeByte('\n');
+        if (comptime @hasDecl(T, "nextRaw")) {
+            rewindFor(src, all_sections);
+            while (try src.nextRaw()) |raw| {
+                try writeFencedJson(w, raw);
+                try w.writeByte('\n');
+            }
+        } else {
+            rewindFor(src, all_sections);
+            while (try src.next()) |l| {
+                try writeFencedJson(w, l.raw);
+                try w.writeByte('\n');
+            }
         }
         try w.writeAll("```\n");
     }
@@ -800,7 +1161,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
 /// The receipt as JSON lines: the receipt, then with `include_record` each line of its record,
 /// then with `include_diffs` its file changes.
 pub fn writeJsonl(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Receipt, include_record: bool, include_diffs: bool) (std.Io.Writer.Error || error{OutOfMemory})!void {
-    var src: SliceSource = .{ .lines = r.lines, .arena = arena };
+    var src = try BucketSource.build(arena, r.lines);
     return writeJsonlFrom(w, arena, r, &src, include_record, include_diffs);
 }
 
@@ -826,10 +1187,18 @@ pub fn writeJsonlFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const Rec
 
 /// A bundle's `record.jsonl`: each line of the receipt's record.
 pub fn writeRecordFrom(w: *std.Io.Writer, src: anytype) !void {
-    src.rewind();
-    while (try src.next()) |l| {
-        try printable.writeSafeJson(w, l.raw);
-        try w.writeAll("\n");
+    const T = @typeInfo(@TypeOf(src)).pointer.child;
+    rewindFor(src, all_sections);
+    if (comptime @hasDecl(T, "nextRaw")) {
+        while (try src.nextRaw()) |raw| {
+            try printable.writeSafeJson(w, raw);
+            try w.writeAll("\n");
+        }
+    } else {
+        while (try src.next()) |l| {
+            try printable.writeSafeJson(w, l.raw);
+            try w.writeAll("\n");
+        }
     }
 }
 
@@ -1808,6 +2177,17 @@ test "a checkpoint's or a computer's line from outside the engine takes no check
         \\
     );
     var aw: std.Io.Writer.Allocating = .init(arena);
-    try writeFactMd(&aw.writer, arena, &back[0]);
+    var scratch_buf: std.Io.Writer.Allocating = .init(arena);
+    try writeFactMd(&aw.writer, &scratch_buf, &back[0]);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "went back to `#1` from `#3`") != null);
+}
+
+test "B5: parseLines rejects engine computer_checkpoint with checkpoint 0" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const zero_cp =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","checkpoint":0,"taken":true}
+        \\
+    ;
+    try std.testing.expectError(error.Damaged, parseLines(arena_state.allocator(), zero_cp));
 }

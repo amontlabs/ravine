@@ -485,10 +485,13 @@ private struct Table: NSViewRepresentable {
                 guard shown.entries.indices.contains(row), let configuration else { return }
                 let entry = shown.entries[row]
                 if let rowView = rowView as? RecorderRowView {
+                    let changed = rowView.palette != configuration.palette
+                        || rowView.isSegment != entry.isSegment
+                        || rowView.isGap
                     rowView.palette = configuration.palette
                     rowView.isSegment = entry.isSegment
                     rowView.isGap = false
-                    rowView.needsDisplay = true
+                    if changed { rowView.needsDisplay = true }
                 }
                 if let cell = rowView.view(atColumn: 0) as? FlightRecorderRowView {
                     configure(cell, at: row, with: configuration)

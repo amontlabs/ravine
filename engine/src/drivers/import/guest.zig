@@ -38,6 +38,7 @@ const ssh = @import("ssh");
 
 const c = std.c;
 const sys = io.sys;
+const proc_io = io.proc;
 const socket = io.socket;
 const Writer = std.Io.Writer;
 
@@ -200,16 +201,13 @@ pub const send_flags: u32 = switch (builtin.os.tag) {
     else => 0,
 };
 
-extern "c" fn posix_spawnattr_setsigdefault(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
-extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
-
 /// A program the engine started in a process group of its own, so that killing the group ends
 /// it and whatever it started (ssh's proxy command). Its standard input is a socket the engine
 /// writes, so that a write after it left is an error, never SIGPIPE; its standard output is a
 /// pipe the engine reads; its standard error is `/dev/null`. It holds no other descriptor of the
 /// engine's, and its environment is the one given, nothing else.
 pub const Process = struct {
-    pid: c.pid_t,
+    pid: proc_io.Pid,
     input: ?Fd,
     output: ?Fd,
     reaped: bool = false,
@@ -242,9 +240,7 @@ pub const Process = struct {
         }
         for (all) |fd| {
             // No program another thread starts meanwhile keeps a copy of an end: a copy of the
-            // write end of the output would keep its read from ending. And every end sits above
-            // the standard three, which the child's are copied onto.
-            if (fd < 3) return error.SpawnFailed;
+            // write end of the output would keep its read from ending.
             if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.SpawnFailed;
         }
         if (sys.is_darwin) {
@@ -253,10 +249,16 @@ pub const Process = struct {
         }
         socket.setNonBlocking(pair[0]) catch return error.SpawnFailed;
         socket.setNonBlocking(pipe_fds[0]) catch return error.SpawnFailed;
-        const pid = if (sys.is_darwin)
-            try spawnDarwin(path, cargv, cenv, pair[1], pipe_fds[1])
-        else
-            try forkExec(path, cargv, cenv, pair[1], pipe_fds[1]);
+        const pid = proc_io.spawn(.{
+            .path = path,
+            .argv = cargv,
+            .env = cenv,
+            .stdin = .{ .fd = pair[1] },
+            .stdout = .{ .fd = pipe_fds[1] },
+            .stderr = .dev_null,
+            .new_pgroup = true,
+        }) catch return error.SpawnFailed;
+        if (comptime !sys.is_darwin) _ = c.setpgid(pid, pid);
         keep_mine = true;
         return .{ .pid = pid, .input = pair[0], .output = pipe_fds[0] };
     }
@@ -270,43 +272,26 @@ pub const Process = struct {
     /// Kills the child's whole process group.
     pub fn kill(p: *Process) void {
         if (p.reaped) return;
-        _ = c.kill(-p.pid, .KILL);
-        _ = c.kill(p.pid, .KILL);
+        proc_io.killGroup(p.pid, .KILL);
     }
 
     /// Whether the child ended, without waiting; reaps it when it did.
     pub fn reap(p: *Process) error{WaitFailed}!?Exit {
         if (p.reaped) return error.WaitFailed;
-        var status: c_int = 0;
-        while (true) {
-            const rc = c.waitpid(p.pid, &status, c.W.NOHANG);
-            if (rc == 0) return null;
-            if (rc == p.pid) break;
-            switch (c.errno(rc)) {
-                .INTR => continue,
-                else => return error.WaitFailed,
-            }
-        }
+        const ended = proc_io.tryWait(p.pid) orelse return null;
+        const exit = mapEnded(ended) catch return error.WaitFailed;
         p.reaped = true;
         p.closeAll();
-        return exitOf(status);
+        return exit;
     }
 
     /// Waits for the child and closes what is left open.
     pub fn wait(p: *Process) error{WaitFailed}!Exit {
         p.closeAll();
         if (p.reaped) return error.WaitFailed;
-        var status: c_int = 0;
-        while (true) {
-            const rc = c.waitpid(p.pid, &status, 0);
-            if (rc == p.pid) break;
-            switch (c.errno(rc)) {
-                .INTR => continue,
-                else => return error.WaitFailed,
-            }
-        }
+        const exit = mapEnded(proc_io.wait(p.pid)) catch return error.WaitFailed;
         p.reaped = true;
-        return exitOf(status);
+        return exit;
     }
 
     fn closeAll(p: *Process) void {
@@ -316,10 +301,12 @@ pub const Process = struct {
     }
 };
 
-fn exitOf(status: c_int) Exit {
-    const s: u32 = @bitCast(status);
-    if (c.W.IFEXITED(s)) return .{ .code = c.W.EXITSTATUS(s) };
-    return .{ .signal = @backingInt(c.W.TERMSIG(s)) };
+fn mapEnded(ended: proc_io.Ended) error{WaitFailed}!Exit {
+    return switch (ended) {
+        .exited => |code| .{ .code = code },
+        .signalled => .{ .signal = 0 },
+        .gone => error.WaitFailed,
+    };
 }
 
 fn zList(arena: std.mem.Allocator, items: []const []const u8) StartError![*:null]const ?[*:0]const u8 {
@@ -330,58 +317,6 @@ fn zList(arena: std.mem.Allocator, items: []const []const u8) StartError![*:null
     }
     list[items.len] = null;
     return list[0..items.len :null].ptr;
-}
-
-/// `posix_spawn` with no descriptor but the three given (`POSIX_SPAWN_CLOEXEC_DEFAULT`), in a new
-/// process group, with every signal at its default and none blocked.
-fn spawnDarwin(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8, env: [*:null]const ?[*:0]const u8, in_fd: c.fd_t, out_fd: c.fd_t) StartError!c.pid_t {
-    var attr: c.posix_spawnattr_t = undefined;
-    if (c.posix_spawnattr_init(&attr) != 0) return error.SpawnFailed;
-    defer _ = c.posix_spawnattr_destroy(&attr);
-    var actions: c.posix_spawn_file_actions_t = undefined;
-    if (c.posix_spawn_file_actions_init(&actions) != 0) return error.SpawnFailed;
-    defer _ = c.posix_spawn_file_actions_destroy(&actions);
-    const flags: c.POSIX_SPAWN = .{ .CLOEXEC_DEFAULT = true, .SETPGROUP = true, .SETSIGDEF = true, .SETSIGMASK = true };
-    if (c.posix_spawnattr_setflags(&attr, flags) != 0) return error.SpawnFailed;
-    if (c.posix_spawnattr_setpgroup(&attr, 0) != 0) return error.SpawnFailed;
-    var defaults = std.posix.sigemptyset();
-    for ([_]std.posix.SIG{ .PIPE, .TERM, .INT, .HUP, .CHLD }) |s| std.posix.sigaddset(&defaults, s);
-    if (posix_spawnattr_setsigdefault(&attr, &defaults) != 0) return error.SpawnFailed;
-    const none = std.posix.sigemptyset();
-    if (posix_spawnattr_setsigmask(&attr, &none) != 0) return error.SpawnFailed;
-    if (c.posix_spawn_file_actions_adddup2(&actions, in_fd, 0) != 0) return error.SpawnFailed;
-    if (c.posix_spawn_file_actions_adddup2(&actions, out_fd, 1) != 0) return error.SpawnFailed;
-    const wronly: c_int = @bitCast(c.O{ .ACCMODE = .WRONLY });
-    if (c.posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", wronly, 0) != 0) return error.SpawnFailed;
-    var pid: c.pid_t = 0;
-    if (c.posix_spawn(&pid, path, &actions, &attr, argv, env) != 0) return error.SpawnFailed;
-    return pid;
-}
-
-/// Starts a child off a Mac: `fork`, then in the child only calls that are safe between `fork`
-/// and `exec`.
-fn forkExec(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8, env: [*:null]const ?[*:0]const u8, in_fd: c.fd_t, out_fd: c.fd_t) StartError!c.pid_t {
-    const pid = io.remote.forkChild();
-    if (pid < 0) return error.SpawnFailed;
-    if (pid == 0) {
-        _ = c.setpgid(0, 0);
-        const null_err = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-        if (null_err < 0) c._exit(126);
-        if (c.dup2(in_fd, 0) < 0 or c.dup2(out_fd, 1) < 0 or c.dup2(null_err, 2) < 0) c._exit(126);
-        var fd: c.fd_t = 3;
-        while (fd < 1024) : (fd += 1) _ = c.close(fd);
-        // A signal the engine ignores stays ignored across `exec`; the child starts with all at
-        // their defaults and none blocked, as a program expects.
-        var act: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
-        for ([_]std.posix.SIG{ .PIPE, .TERM, .INT, .HUP, .CHLD }) |s| std.posix.sigaction(s, &act, null);
-        var none = std.posix.sigemptyset();
-        _ = c.sigprocmask(c.SIG.SETMASK, &none, null);
-        _ = c.execve(path.ptr, argv, env);
-        c._exit(127);
-    }
-    // In the parent too, so the group exists before any kill of it.
-    _ = c.setpgid(pid, pid);
-    return pid;
 }
 
 /// The engine's own clock on a session: each wait ends. Only what the engine sees the child

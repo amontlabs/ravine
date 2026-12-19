@@ -141,43 +141,6 @@ extension NetworkMode {
     }
 }
 
-/// The network mode of a computer: a symbol and its name in a small bordered badge. The mode is
-/// told by symbol and word, never by color. The badge is neutral on purpose: amber is for what
-/// waits for the owner, for a gap and for a host seen for the first time.
-struct NetworkModeBadge: View {
-    let mode: NetworkMode
-    var compact: Bool = false
-    /// How many ports of your Mac the computer is granted.
-    var services: Int = 0
-
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-
-        HStack(spacing: 4) {
-            Image(systemName: mode.symbol)
-                .font(.system(size: compact ? 9 : 10, weight: .medium))
-                .frame(width: 12)
-                .accessibilityHidden(true)
-            Text(mode.title)
-                .font(.ravine(compact ? .caption : .small, weight: .medium))
-        }
-        .foregroundStyle(palette.ink)
-        .lineLimit(1)
-        .fixedSize()
-        .padding(.horizontal, 5)
-        .frame(minHeight: compact ? 16 : 18)
-        .background(shape.fill(palette.hover))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
-        .help(mode.summary(services: services))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Network \(mode.title.lowercased())")
-        .accessibilityValue(mode.summary(services: services))
-    }
-}
-
 // MARK: - Engine connection
 
 /// Whether the app is talking to Ravine's engine.

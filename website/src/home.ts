@@ -6,7 +6,7 @@ import { mountChrome } from './chrome';
 import { installNavigation, type RouteController } from './nav';
 import { PlaybackClock } from './trilogy/clock';
 import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
-import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
+import { FILM_ORDER, FILMS, getFilmModule, loadFilmModule, type FilmCatalogEntry } from './trilogy/registry';
 import type { FilmId, FilmModule } from './trilogy/types';
 
 export type VideoId = FilmId;
@@ -111,7 +111,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const engine = new TrilogyEngine(canvasHost);
   let current: FilmId = videoFromQuery(window.location.search);
-  let activeModule: FilmModule = FILM_MODULES[current];
+  let activeModule: FilmModule = getFilmModule(current);
   let initialized = false;
   let state: 'idle' | 'playing' | 'paused' | 'ended' = 'idle';
 
@@ -124,11 +124,50 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   let rafId = 0;
   let seekFlushRaf = 0;
+  let prefetchHandle = 0;
+  let prefetchIsIdle = false;
   let pendingAudioSeek: number | null = null;
   let deferredAudioSeek: number | null = null;
   let destroyed = false;
   let suspended = false;
   let inView = true;
+
+  let scrubRect: DOMRect | null = null;
+  let stageRootRect: DOMRect | null = null;
+  let lastScrubTipText = '';
+  let cachedScrubTipWidth = 0;
+
+  const invalidateRects = () => {
+    scrubRect = null;
+    stageRootRect = null;
+    cachedScrubTipWidth = 0;
+  };
+  const getScrubRect = (): DOMRect | null => {
+    if (!scrubEl) return null;
+    if (!scrubRect) scrubRect = scrubEl.getBoundingClientRect();
+    return scrubRect;
+  };
+  const activeSceneAt = (t: number) => {
+    const scenes = activeModule.timeline.scenes;
+    for (let i = scenes.length - 1; i >= 0; i--) {
+      if (t >= scenes[i].start) return scenes[i];
+    }
+    return scenes[0] ?? null;
+  };
+  const cancelPrefetch = () => {
+    if (!prefetchHandle) return;
+    if (prefetchIsIdle && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(prefetchHandle);
+    } else {
+      window.clearTimeout(prefetchHandle);
+    }
+    prefetchHandle = 0;
+    prefetchIsIdle = false;
+  };
+  const prefetchFilm = (id: FilmId) => {
+    if (id === 'overview' || destroyed) return;
+    void loadFilmModule(id).catch(() => {});
+  };
 
   // Audio playback resilience state
   let buffering = false;
@@ -249,6 +288,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 
   const updateScale = () => {
+    invalidateRects();
     const width = viewport.clientWidth;
     if (width > 0) engine.setScale(width / 1920);
   };
@@ -406,7 +446,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       scrubThumb.style.left = `${(ratio * 100).toFixed(3)}%`;
     }
 
-    const scene = engine.sceneAt(displayT);
+    const scene = activeSceneAt(displayT);
     const chapter = scene?.title ?? '';
     const chapterIdx = scene?.index ?? 0;
 
@@ -455,14 +495,21 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const positionScrubTip = (ratio: number, t: number) => {
     if (!scrubEl || !scrubTip) return;
-    const rect = scrubEl.getBoundingClientRect();
-    const scene = engine.sceneAt(t);
-    scrubTip.textContent = scene ? `${formatClock(t)} · ${scene.title}` : formatClock(t);
-    if (rect.width <= 0) {
+    const rect = getScrubRect();
+    const scene = activeSceneAt(t);
+    const nextText = scene ? `${formatClock(t)} · ${scene.title}` : formatClock(t);
+    if (nextText !== lastScrubTipText) {
+      lastScrubTipText = nextText;
+      scrubTip.textContent = nextText;
+      cachedScrubTipWidth = scrubTip.offsetWidth;
+    } else if (!cachedScrubTipWidth) {
+      cachedScrubTipWidth = scrubTip.offsetWidth;
+    }
+    if (!rect || rect.width <= 0) {
       scrubTip.style.left = `${(ratio * 100).toFixed(2)}%`;
       return;
     }
-    const half = (scrubTip.offsetWidth || 120) / 2;
+    const half = (cachedScrubTipWidth || 120) / 2;
     const pad = 8;
     const rawX = ratio * rect.width;
     const minX = Math.min(rect.width / 2, half + pad);
@@ -881,7 +928,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (initialized && id === current && !autoplay) return;
 
     const entry = FILMS[id];
-    const mod = FILM_MODULES[id];
+    const mod = getFilmModule(id);
     const changed = !initialized || current !== id || audio.getAttribute('src') !== entry.audioSrc;
     current = id;
     activeModule = mod;
@@ -949,12 +996,33 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (!engine.hasCanvasStage()) triggerCrossfade();
     const showPoster = !autoplay && Boolean(mod.poster || mod.createStage);
     const loadMotionT = showPoster ? idleClock(performance.now()) : 0;
-    engine.load(mod, autoplay ? 0 : mod.previewTime, {
-      showPoster,
-      motionT: loadMotionT,
-      transitionDur: initialized ? (autoplay ? 0.42 : 0.62) : 0,
-    });
-    updateScale();
+    const transitionDur = initialized ? (autoplay ? 0.42 : 0.62) : 0;
+    if (mod.createStage || !engine.hasCanvasStage()) {
+      engine.load(mod, autoplay ? 0 : mod.previewTime, {
+        showPoster,
+        motionT: loadMotionT,
+        transitionDur,
+      });
+      updateScale();
+    }
+    if (!mod.createStage) {
+      void loadFilmModule(id)
+        .then((fullMod) => {
+          if (destroyed || current !== id || activeModule === fullMod) return;
+          activeModule = fullMod;
+          if (suspended) return;
+          const isIdle = state === 'idle';
+          const t = isIdle ? fullMod.previewTime : visualTime;
+          engine.load(fullMod, t, {
+            showPoster: isIdle,
+            motionT: isIdle ? idleClock(performance.now()) : liveMotionT(visualTime),
+            transitionDur: engine.hasCanvasStage() ? (isIdle ? 0.62 : 0.42) : 0,
+          });
+          updateScale();
+          ensureLoop();
+        })
+        .catch(() => {});
+    }
     initialized = true;
 
     if (autoplay) {
@@ -992,9 +1060,14 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     toggleFullscreen();
   });
 
+  viewport.addEventListener('pointerenter', () => {
+    if (state !== 'idle' || reducedMotion) return;
+    stageRootRect = engine.root.getBoundingClientRect();
+  });
+
   viewport.addEventListener('pointermove', (event) => {
     if (state !== 'idle' || reducedMotion || event.pointerType === 'touch') return;
-    const rect = engine.root.getBoundingClientRect();
+    const rect = stageRootRect ?? (stageRootRect = engine.root.getBoundingClientRect());
     if (rect.width <= 0 || rect.height <= 0) return;
     engine.setIdlePointer({
       x: ((event.clientX - rect.left) / rect.width) * 1920,
@@ -1003,10 +1076,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   });
 
   viewport.addEventListener('pointerleave', () => {
+    stageRootRect = null;
     engine.setIdlePointer(null);
   });
 
   viewport.addEventListener('pointercancel', () => {
+    stageRootRect = null;
     engine.setIdlePointer(null);
   });
 
@@ -1225,9 +1300,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   // Interactive chapter scrubber with snap, hover preview fill, thumb & pixel-clamped tooltip
   const timeFromPointer = (clientX: number, snapToChapter = false) => {
-    if (!scrubEl) return { ratio: 0, time: 0 };
-    const rect = scrubEl.getBoundingClientRect();
-    if (rect.width <= 0) return { ratio: 0, time: 0 };
+    const rect = getScrubRect();
+    if (!rect || rect.width <= 0) return { ratio: 0, time: 0 };
     let ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const total = duration();
     if (snapToChapter && total > 0) {
@@ -1246,7 +1320,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const jumpChapter = (delta: -1 | 1) => {
     const scenes = activeModule.timeline.scenes;
     const t = state === 'idle' ? 0 : visualTime;
-    const currentScene = engine.sceneAt(t);
+    const currentScene = activeSceneAt(t);
     const idx = currentScene?.index ?? 0;
     let targetTime = 0;
     if (delta > 0) {
@@ -1267,6 +1341,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   if (scrubEl) {
     scrubEl.addEventListener('pointerenter', () => {
+      scrubRect = scrubEl.getBoundingClientRect();
       scrubHovered = true;
       syncScrubActive();
     });
@@ -1275,6 +1350,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       syncScrubActive();
     });
     scrubEl.addEventListener('focus', () => {
+      scrubRect = scrubEl.getBoundingClientRect();
       scrubFocused = true;
       syncScrubActive();
       const t = state === 'idle' ? 0 : visualTime;
@@ -1286,6 +1362,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       syncScrubActive();
     });
     scrubEl.addEventListener('pointerdown', (event) => {
+      scrubRect = scrubEl.getBoundingClientRect();
       scrubbing = true;
       scrubDragged = false;
       scrubDownX = event.clientX;
@@ -1415,6 +1492,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   document.addEventListener('keydown', onDocKeyDown);
 
   for (const tab of tabs) {
+    const tabId = tab.dataset.videoTab as FilmId;
+    if (tabId === 'architecture') {
+      tab.addEventListener('pointerenter', () => prefetchFilm(tabId));
+      tab.addEventListener('focus', () => prefetchFilm(tabId));
+    }
     tab.addEventListener('click', () => {
       const id = tab.dataset.videoTab as FilmId;
       if (id in FILMS && id !== current) select(id, { autoplay: false });
@@ -1438,6 +1520,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => updateScale()) : null;
   resizeObserver?.observe(viewport);
   window.addEventListener('resize', updateScale);
+  window.addEventListener('scroll', invalidateRects, { passive: true });
 
   const intersectionObserver =
     typeof IntersectionObserver !== 'undefined'
@@ -1490,6 +1573,20 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   syncSpeedUi();
   syncMuteUi();
   select(current, { autoplay: false, syncUrl: false });
+  if (current === 'overview') {
+    const runPrefetch = () => {
+      prefetchHandle = 0;
+      prefetchIsIdle = false;
+      prefetchFilm('architecture');
+    };
+    if (typeof requestIdleCallback === 'function') {
+      prefetchIsIdle = true;
+      prefetchHandle = requestIdleCallback(runPrefetch, { timeout: 2500 });
+    } else {
+      prefetchIsIdle = false;
+      prefetchHandle = window.setTimeout(runPrefetch, 1500);
+    }
+  }
 
   return {
     select,
@@ -1501,6 +1598,19 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       if (suspended || destroyed) return;
       suspended = true;
       if (state === 'playing') pause();
+      if (seekFlushRaf) {
+        cancelAnimationFrame(seekFlushRaf);
+        seekFlushRaf = 0;
+      }
+      pendingAudioSeek = null;
+      clearFsQuiet();
+      if (scrubbing) {
+        scrubbing = false;
+        scrubDragged = false;
+        lastScrubPerf = Number.NaN;
+        scrubEl?.classList.remove('is-scrubbing');
+        syncScrubActive();
+      }
       closeChapterMenu();
       stopLoop();
       engine.setIdlePointer(null);
@@ -1510,6 +1620,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       if (destroyed) return;
       suspended = false;
       inView = true;
+      invalidateRects();
       engine.setTheme(activeTheme());
       updateScale();
       if (nextFilm && nextFilm !== current) {
@@ -1518,16 +1629,30 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         return;
       }
       engine.resume();
-      if (state === 'idle') engine.renderIdle(idleClock(performance.now()));
-      else engine.renderAt(visualTime, liveMotionT(visualTime));
+      if (engine.currentFilm() !== activeModule && activeModule.createStage) {
+        const isIdle = state === 'idle';
+        engine.load(activeModule, isIdle ? activeModule.previewTime : visualTime, {
+          showPoster: isIdle,
+          motionT: isIdle ? idleClock(performance.now()) : liveMotionT(visualTime),
+          transitionDur: 0,
+        });
+        updateScale();
+      } else if (state === 'idle') {
+        engine.renderIdle(idleClock(performance.now()));
+      } else {
+        engine.renderAt(visualTime, liveMotionT(visualTime));
+      }
       if (state === 'paused') lastAmbientPerf = performance.now();
       ensureLoop();
     },
     destroy() {
       destroyed = true;
       suspended = true;
+      cancelPrefetch();
       stopLoop();
       clearFsQuiet();
+      audio.pause?.();
+      pendingAudioSeek = null;
       engine.destroy();
       if (seekFlushRaf) {
         cancelAnimationFrame(seekFlushRaf);
@@ -1538,6 +1663,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       themeObserver?.disconnect();
       motionQuery?.removeEventListener?.('change', onMotionChange);
       window.removeEventListener('resize', updateScale);
+      window.removeEventListener('scroll', invalidateRects);
       document.removeEventListener('fullscreenchange', syncFullscreen);
       document.removeEventListener('webkitfullscreenchange', syncFullscreen);
       document.removeEventListener('pointerdown', onDocPointerDown);

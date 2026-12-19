@@ -10,6 +10,7 @@
 //! `Session.begin` is the owner's yes made into action: read the link, bind its port, open the
 //! browser, in that order, and undo the bind when a later step fails.
 
+const std = @import("std");
 pub const url = @import("url.zig");
 pub const listener = @import("listener.zig");
 pub const opener = @import("opener.zig");
@@ -32,10 +33,12 @@ pub const Session = struct {
     ) BeginError!void {
         // The link of the sign-in that runs is replaced only once the new one is open: a begin that
         // is refused changes nothing of it.
-        const link = try url.parse(link_text);
+        var link = try url.parse(link_text);
+        errdefer std.crypto.secureZero(u8, std.mem.asBytes(&link));
         try self.port.open(listener.Config.of(&link, port_id), hooks);
         errdefer self.port.close();
         try opener.openLink(link_text, &self.port, runner);
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.link));
         self.link = link;
     }
 
@@ -47,6 +50,7 @@ pub const Session = struct {
     /// Ends the sign-in: the time limit, the computer's stop or its restore.
     pub fn end(self: *Session) void {
         self.port.close();
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.link));
     }
 };
 

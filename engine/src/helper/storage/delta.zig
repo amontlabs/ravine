@@ -105,13 +105,17 @@ const Open = struct {
     data_off: u64,
     idx_off: u64,
     copied: std.DynamicBitSetUnmanaged,
-    /// Copied into the batch, not yet flushed.
-    unflushed: std.DynamicBitSetUnmanaged,
+    /// Blocks copied into the batch, not yet flushed (`0..batch_blocks`).
+    unflushed_blocks: [batch_max]u64 = @splat(0),
     batch_blocks: u32 = 0,
     /// Where the batch's data and entries begin: a batch that fails is written over by the
     /// next, so failures never grow the delta.
     batch_data_off: u64 = 0,
     batch_idx_off: u64 = 0,
+
+    pub fn isUnflushed(self: *const Open, b: u64) bool {
+        return std.mem.indexOfScalar(u64, self.unflushed_blocks[0..self.batch_blocks], b) != null;
+    }
 };
 
 pub const Store = struct {
@@ -230,8 +234,6 @@ pub const Store = struct {
         errdefer self.s.close(idx);
         var copied = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
         errdefer copied.deinit(self.gpa);
-        var unflushed = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
-        errdefer unflushed.deinit(self.gpa);
         _ = try chain_mod.applyOne(self.s, idx, data, self.disk_blocks, &copied, .none, self.planted.skip_crc, null);
         const data_len = try self.s.size(data);
         const idx_len = try self.s.size(idx);
@@ -242,7 +244,6 @@ pub const Store = struct {
             .data_off = std.mem.alignForward(u64, data_len, block_size),
             .idx_off = std.mem.alignForward(u64, idx_len, index.entry_size),
             .copied = copied,
-            .unflushed = unflushed,
         };
         if (self.open) |*o| {
             o.batch_data_off = o.data_off;
@@ -274,7 +275,6 @@ pub const Store = struct {
             self.s.close(o.data);
             self.s.close(o.idx);
             o.copied.deinit(self.gpa);
-            o.unflushed.deinit(self.gpa);
         }
         self.open = null;
     }
@@ -338,7 +338,7 @@ pub const Store = struct {
         while (b <= last) {
             const o = if (self.open) |*open| open else return needs;
             if (o.copied.isSet(@intCast(b))) {
-                if (o.unflushed.isSet(@intCast(b)) and !self.planted.no_batch_wait) needs = self.batch;
+                if (o.isUnflushed(b) and !self.planted.no_batch_wait) needs = self.batch;
                 b += 1;
                 continue;
             }
@@ -356,30 +356,38 @@ pub const Store = struct {
     }
 
     /// Copies blocks `first..=last`, none yet copied, into the batch: data, then entries, then
-    /// marks.
+    /// marks. Coalesces contiguous disk reads and non-zero data writes into single calls.
     fn copyRun(self: *Store, first: u64, last: u64) Error!void {
         const o = if (self.open) |*open| open else return;
-        var block: [block_size]u8 = undefined;
-        var entries: [batch_max * index.entry_size]u8 = undefined;
         const n: usize = @intCast(last - first + 1);
-        if (n > batch_max) return error.OutOfRange;
-        var data_off = o.data_off;
+        if (n > batch_max - o.batch_blocks) return error.OutOfRange;
+        var raw: [batch_max * block_size]u8 = undefined;
+        var entries: [batch_max * index.entry_size]u8 = undefined;
+        const total_bytes = n * block_size;
+        const got = try self.s.pread(self.disk, raw[0..total_bytes], first * block_size);
+        @memset(raw[got..total_bytes], 0);
+        var write_blocks: usize = 0;
         for (0..n) |i| {
-            const got = try self.s.pread(self.disk, &block, (first + i) * block_size);
-            @memset(block[got..], 0);
-            const off = if (index.isZero(&block)) index.zero else blk: {
-                try self.s.pwrite(o.data, &block, data_off);
-                data_off += block_size;
-                break :blk data_off - block_size;
-            };
-            const e: index.Entry = .{ .batch = @truncate(self.batch), .block = first + i, .off = off, .data_crc = crc.of(&block) };
+            const blk = raw[i * block_size ..][0..block_size];
+            var off: u64 = index.zero;
+            var dcrc: u32 = index.zero_crc;
+            if (!index.isZero(blk)) {
+                off = o.data_off + write_blocks * block_size;
+                dcrc = crc.of(blk);
+                if (write_blocks != i) {
+                    @memcpy(raw[write_blocks * block_size ..][0..block_size], blk);
+                }
+                write_blocks += 1;
+            }
+            const e: index.Entry = .{ .batch = @truncate(self.batch), .block = first + i, .off = off, .data_crc = dcrc };
             entries[i * index.entry_size ..][0..index.entry_size].* = e.encode();
         }
+        if (write_blocks > 0) try self.s.pwrite(o.data, raw[0 .. write_blocks * block_size], o.data_off);
         try self.s.pwrite(o.idx, entries[0 .. n * index.entry_size], o.idx_off);
-        o.data_off = data_off;
+        o.data_off += write_blocks * block_size;
         o.idx_off += n * index.entry_size;
         o.copied.setRangeValue(.{ .start = @intCast(first), .end = @intCast(last + 1) }, true);
-        o.unflushed.setRangeValue(.{ .start = @intCast(first), .end = @intCast(last + 1) }, true);
+        for (0..n) |i| o.unflushed_blocks[o.batch_blocks + i] = first + i;
         o.batch_blocks += @intCast(n);
         self.copies += n;
     }
@@ -399,7 +407,6 @@ pub const Store = struct {
                 return err;
             };
         }
-        o.unflushed.unsetAll();
         o.batch_blocks = 0;
         o.batch_data_off = o.data_off;
         o.batch_idx_off = o.idx_off;
@@ -429,9 +436,7 @@ pub const Store = struct {
     /// the computer pauses.
     fn failBatch(self: *Store) void {
         if (self.open) |*o| {
-            var it = o.unflushed.iterator(.{});
-            while (it.next()) |b| o.copied.unset(b);
-            o.unflushed.unsetAll();
+            for (o.unflushed_blocks[0..o.batch_blocks]) |b| o.copied.unset(@intCast(b));
             o.batch_blocks = 0;
             // An entry of the failed batch that reaches the drive later names data the next
             // batch writes over: its CRC no longer matches, and a read skips it.
@@ -521,9 +526,8 @@ pub const Store = struct {
         try self.s.syncDir();
         var copied = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
         errdefer copied.deinit(self.gpa);
-        const unflushed = try std.DynamicBitSetUnmanaged.initEmpty(self.gpa, @intCast(self.disk_blocks));
         self.closeOpen();
-        self.open = .{ .id = id, .data = data, .idx = idx, .data_off = 0, .idx_off = 0, .copied = copied, .unflushed = unflushed };
+        self.open = .{ .id = id, .data = data, .idx = idx, .data_off = 0, .idx_off = 0, .copied = copied };
         self.newest = id;
         self.moments[self.moment_count] = id;
         self.moment_count += 1;

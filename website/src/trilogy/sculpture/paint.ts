@@ -51,6 +51,8 @@ export class Painter {
   sink: OpticSink | null = null;
   /** Share of each agent and of the pointer glow still drawn on this canvas: 1 alone, 0 once the chamber carries them. */
   dots2D = 1;
+  /** Share of the 2D outside dot field still drawn on this canvas: 1 alone, 0 once the chamber carries it. */
+  fieldAlpha = 1;
   /** How close the pointer is to the outside control, for the chamber's field glow. */
   pointerFocus = 0;
   private readonly hasLetterSpacing: boolean;

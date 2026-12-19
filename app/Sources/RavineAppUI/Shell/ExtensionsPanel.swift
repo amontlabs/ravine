@@ -789,29 +789,7 @@ struct ExtensionActionsBar: View {
 
 // MARK: - Parts
 
-private struct ExtensionSectionTitle: View {
-    let title: String
-    let detail: String?
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(RavineFonts.font(size: 10.5, weight: .medium))
-                .textCase(.uppercase)
-                .tracking(0.95)
-                .foregroundStyle(palette.ink3)
-                .accessibilityAddTraits(.isHeader)
-            if let detail {
-                Text(verbatim: detail)
-                    .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
-                    .foregroundStyle(palette.ink3)
-                    .lineLimit(1)
-            }
-        }
-    }
-}
+private typealias ExtensionSectionTitle = WorkbenchSectionTitle
 
 /// A value read before, kept in place while reading it again failed: why, and a way to read it
 /// again.

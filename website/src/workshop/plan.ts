@@ -19,7 +19,9 @@ export interface Entry {
   name: string;
   /** A feature's `what`, a decision's `answer` (null while it has none). */
   what: string | null;
-  needs: string[];
+  needs?: string[];
+  /** Pre-resolved status (set by clientBuildData so `needs` can be stripped from the client bundle). */
+  status?: Status;
   verdict: Verdict | null;
   by: 'agents' | null;
   replaces: string[];
@@ -66,6 +68,12 @@ export interface BuildData {
   stages: Stage[];
   entries: Entry[];
   properties: Guarantee[];
+  /** Minimal property counts when `properties` is stripped from the browser bundle. */
+  propertyCounts?: {
+    total: number;
+    validated: number;
+    byPart?: Record<string, readonly [number, number]>;
+  };
   principles: Principle[];
   /** True when the plan holds all 13 parts of the Ravine architecture map. */
   hasMap: boolean;
@@ -135,8 +143,9 @@ export interface Plan {
   builtFeatures: Row[];
   /** Seven product capability areas mapped 1-to-1 to the interactive sculpture. */
   pillars: PillarGroup[];
-  /** Guarantees (plan properties), validated first. */
+  /** Guarantees (plan properties), validated first. Empty on trimmed client data. */
   guarantees: Guarantee[];
+  guaranteeCount: number;
   validatedCount: number;
   principles: Principle[];
   hasMap: boolean;
@@ -339,7 +348,7 @@ function modelEntry(entry: Entry): ModelEntry {
     ...(entry.started ? { started: entry.started } : {}),
     ...(entry.built ? { built: entry.built } : {}),
     ...(entry.kind === 'decision' && entry.replacedBy !== null ? { replaced_by: entry.replacedBy } : {}),
-    needs: entry.needs,
+    needs: entry.needs ?? [],
   };
 }
 
@@ -378,21 +387,38 @@ export function formatCheckMethod(checks: readonly string[]): string {
   }).join(' + ');
 }
 
-/** Trims build data for the single-view browser bundle (features + properties; decisions live in plan/ on GitHub). */
+/** Trims build data for the single-view browser bundle (features + property counts; full properties stay in NoScript & plan/). */
 export function clientBuildData(data: BuildData): BuildData {
+  const statuses = entryStatuses(data.entries);
+  const byPart: Record<string, [number, number]> = {};
+  let validated = 0;
+  for (const prop of data.properties) {
+    const isVal = prop.at.length > 0 ? 1 : 0;
+    validated += isVal;
+    if (prop.part) {
+      const slot = (byPart[prop.part] ??= [0, 0]);
+      slot[0] += 1;
+      slot[1] += isVal;
+    }
+  }
   return {
     ...data,
-    entries: data.entries.filter((entry) => entry.kind === 'feature'),
+    entries: data.entries
+      .filter((entry) => entry.kind === 'feature')
+      .map(({ needs: _needs, ...rest }) => ({ ...rest, status: statuses.get(rest.id) })),
+    properties: [],
+    propertyCounts: { total: data.properties.length, validated, byPart },
     principles: [],
   };
 }
 
 export function buildPlan(data: BuildData): Plan {
-  const statuses = entryStatuses(data.entries);
+  const needsStatuses = data.entries.some((entry) => entry.status === undefined);
+  const statuses = needsStatuses ? entryStatuses(data.entries) : null;
 
   const entryRows: Row[] = [];
   for (const entry of data.entries) {
-    const status = statuses.get(entry.id) as Status;
+    const status = (entry.status ?? statuses?.get(entry.id)) as Status;
     const isDecision = entry.kind === 'decision';
     const row: Row = {
       key: `entry-${entry.id}`,
@@ -423,12 +449,15 @@ export function buildPlan(data: BuildData): Plan {
   const builtFeatures = activeFeatures.filter((row) => row.status === 'built');
 
   const guarantees = [...data.properties].sort((a, b) => Number(b.at.length > 0) - Number(a.at.length > 0));
-  const validatedCount = guarantees.filter((g) => g.at.length > 0).length;
+  const guaranteeCount = data.propertyCounts?.total ?? guarantees.length;
+  const validatedCount = data.propertyCounts?.validated ?? guarantees.filter((g) => g.at.length > 0).length;
 
+  const byPartCounts = data.propertyCounts?.byPart;
   const parts: PartSummary[] = data.parts.map((part) => {
     const partFeats = activeFeatures.filter((f) => f.part === part.id);
     const partDecs = decisions.filter((d) => d.part === part.id && d.status !== 'dropped' && d.status !== 'replaced');
     const partProps = guarantees.filter((g) => g.part === part.id);
+    const counts = byPartCounts?.[part.id];
     return {
       part,
       features: partFeats,
@@ -436,8 +465,8 @@ export function buildPlan(data: BuildData): Plan {
       built: partFeats.filter((f) => f.status === 'built').length,
       building: partFeats.filter((f) => f.status === 'building').length,
       total: partFeats.length,
-      guarantees: partProps.length,
-      validatedGuarantees: partProps.filter((g) => g.at.length > 0).length,
+      guarantees: counts ? counts[0] : partProps.length,
+      validatedGuarantees: counts ? counts[1] : partProps.filter((g) => g.at.length > 0).length,
     };
   });
   const partById = new Map(parts.map((p) => [p.part.id, p]));
@@ -493,6 +522,7 @@ export function buildPlan(data: BuildData): Plan {
     builtFeatures,
     pillars,
     guarantees,
+    guaranteeCount,
     validatedCount,
     principles: data.principles,
     hasMap: data.hasMap,

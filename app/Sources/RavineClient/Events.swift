@@ -172,70 +172,34 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
 
     public var kind: RavineEventKind {
         switch self {
-        case .sessionRegistered: .sessionRegistered
-        case .sessionEvicted: .sessionEvicted
-        case .callRefused: .callRefused
-        case .computerAdded: .computerAdded
-        case .computerState: .computerState
-        case .computerDropped: .computerDropped
-        case .computerCheckpoint: .computerCheckpoint
-        case .networkMode: .networkMode
-        case .hostAllowed: .hostAllowed
-        case .hostRevoked: .hostRevoked
-        case .hostRead: .hostRead
-        case .hostUnread: .hostUnread
-        case .secretAdded: .secretAdded
-        case .secretHost: .secretHost
-        case .secretAttached: .secretAttached
-        case .secretDetached: .secretDetached
-        case .secretDeleted: .secretDeleted
-        case .linkRequested: .linkRequested
-        case .linkResolved: .linkResolved
-        case .portOpening: .portOpening
-        case .portState: .portState
-        case .portClosed: .portClosed
-        case .operationStarted: .operationStarted
-        case .operationFinished: .operationFinished
-        case .computerEpochs: .computerEpochs
-        case .ruleAdded: .ruleAdded
-        case .ruleRemoved: .ruleRemoved
-        case .askUnlisted: .askUnlisted
-        case .askLine: .askLine
-        case .askLineClosed: .askLineClosed
-        case .extensionRow: .extensionRow
-        case .extensionRowRemoved: .extensionRowRemoved
-        case .filesImported: .filesImported
-        case .serviceGranted: .serviceGranted
-        case .serviceRevoked: .serviceRevoked
-        case .listenersChanged: .listenersChanged
-        case .portGranted: .portGranted
-        case .portRevoked: .portRevoked
+        case .sessionRegistered: .sessionRegistered; case .sessionEvicted: .sessionEvicted
+        case .callRefused: .callRefused; case .computerAdded: .computerAdded
+        case .computerState: .computerState; case .computerDropped: .computerDropped
+        case .computerCheckpoint: .computerCheckpoint; case .networkMode: .networkMode
+        case .hostAllowed: .hostAllowed; case .hostRevoked: .hostRevoked
+        case .hostRead: .hostRead; case .hostUnread: .hostUnread
+        case .secretAdded: .secretAdded; case .secretHost: .secretHost
+        case .secretAttached: .secretAttached; case .secretDetached: .secretDetached
+        case .secretDeleted: .secretDeleted; case .linkRequested: .linkRequested
+        case .linkResolved: .linkResolved; case .portOpening: .portOpening
+        case .portState: .portState; case .portClosed: .portClosed
+        case .operationStarted: .operationStarted; case .operationFinished: .operationFinished
+        case .computerEpochs: .computerEpochs; case .ruleAdded: .ruleAdded
+        case .ruleRemoved: .ruleRemoved; case .askUnlisted: .askUnlisted
+        case .askLine: .askLine; case .askLineClosed: .askLineClosed
+        case .extensionRow: .extensionRow; case .extensionRowRemoved: .extensionRowRemoved
+        case .filesImported: .filesImported; case .serviceGranted: .serviceGranted
+        case .serviceRevoked: .serviceRevoked; case .listenersChanged: .listenersChanged
+        case .portGranted: .portGranted; case .portRevoked: .portRevoked
         }
     }
 
     private enum Keys: String, CodingKey { case kind, data }
-
-    private struct SessionRef: Decodable { let session: UInt64 }
-    private struct ComputerRef: Decodable { let computer: UInt64 }
-    private struct ComputerStateChanged: Decodable { let computer: UInt64; let state: ComputerState }
-    private struct SetMode: Decodable { let computer: UInt64; let mode: NetworkMode }
-    private struct HostChange: Decodable { let computer: UInt64; let host: String }
-    private struct SecretAdded: Decodable { let secret: UInt64; let name: String }
-    private struct SecretHost: Decodable { let secret: UInt64; let host: String }
-    private struct Detach: Decodable { let secret: UInt64; let computer: UInt64 }
-    private struct SecretRef: Decodable { let secret: UInt64 }
-    private struct LinkResolved: Decodable { let link: UInt64; let outcome: LinkOutcome; let computer: UInt64 }
-    private struct PortStateChanged: Decodable { let port: UInt64; let state: PortState; let computer: UInt64 }
-    private struct PortClosed: Decodable { let port: UInt64; let computer: UInt64 }
-    private struct OperationFinished: Decodable { let op: UInt64; let outcome: OperationOutcome; let computer: UInt64? }
-    private struct ComputerEpochs: Decodable { let computer: UInt64; let helperGen: UInt32; let policyEpoch: UInt64; let ackedEpoch: UInt64 }
-    private struct RuleRef: Decodable { let computer: UInt64; let id: String }
-    private struct AskUnlisted: Decodable { let computer: UInt64; let on: Bool }
-    private struct ExtensionRowRef: Decodable { let computer: UInt64; let id: String }
-    private struct ServiceGranted: Decodable { let computer: UInt64; let grant: ServiceGrant }
-    private struct ServiceRef: Decodable { let computer: UInt64; let port: UInt16 }
-    private struct Listener: Decodable { let port: UInt16; let loopbackOnly: Bool; let passed: Bool }
-    private struct ListenersChanged: Decodable { let computer: UInt64; let rows: [Listener] }
+    private enum DataKeys: String, CodingKey {
+        case session, computer, state, mode, host, secret, name, link, outcome, port, op
+        case helperGen, policyEpoch, ackedEpoch, id, on, grant, rows
+    }
+    private struct ListenerPayload: Decodable { let port: UInt16; let loopbackOnly: Bool; let passed: Bool }
 
     /// `{"kind":"<case>","data":{...}}`.
     public init(from decoder: any Decoder) throws {
@@ -244,88 +208,57 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         guard let kind = RavineEventKind(rawValue: name) else {
             throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "unknown event")
         }
-        func data<T: Decodable>(_ type: T.Type) throws -> T {
-            try c.decode(T.self, forKey: .data)
+        func data<T: Decodable>(_ type: T.Type) throws -> T { try c.decode(T.self, forKey: .data) }
+        func f<T: Decodable>(_ d: KeyedDecodingContainer<DataKeys>, _ k: DataKeys) throws -> T {
+            try d.decode(T.self, forKey: k)
+        }
+        func withFields(_ build: (KeyedDecodingContainer<DataKeys>) throws -> RavineEvent) throws -> RavineEvent {
+            try build(c.nestedContainer(keyedBy: DataKeys.self, forKey: .data))
         }
         switch kind {
-        case .sessionRegistered: self = .sessionRegistered(session: try data(SessionRef.self).session)
-        case .sessionEvicted: self = .sessionEvicted(session: try data(SessionRef.self).session)
+        case .sessionRegistered: self = try withFields { .sessionRegistered(session: try f($0, .session)) }
+        case .sessionEvicted: self = try withFields { .sessionEvicted(session: try f($0, .session)) }
         case .callRefused: self = .callRefused(try data(CallRefused.self))
         case .computerAdded: self = .computerAdded(try data(ComputerAdded.self))
-        case .computerState:
-            let d = try data(ComputerStateChanged.self)
-            self = .computerState(computer: d.computer, state: d.state)
-        case .computerDropped: self = .computerDropped(computer: try data(ComputerRef.self).computer)
+        case .computerState: self = try withFields { .computerState(computer: try f($0, .computer), state: try f($0, .state)) }
+        case .computerDropped: self = try withFields { .computerDropped(computer: try f($0, .computer)) }
         case .computerCheckpoint: self = .computerCheckpoint(try data(ComputerCheckpoint.self))
-        case .networkMode:
-            let d = try data(SetMode.self)
-            self = .networkMode(computer: d.computer, mode: d.mode)
-        case .hostAllowed:
-            let d = try data(HostChange.self)
-            self = .hostAllowed(computer: d.computer, host: d.host)
-        case .hostRevoked:
-            let d = try data(HostChange.self)
-            self = .hostRevoked(computer: d.computer, host: d.host)
-        case .hostRead:
-            let d = try data(HostChange.self)
-            self = .hostRead(computer: d.computer, host: d.host)
-        case .hostUnread:
-            let d = try data(HostChange.self)
-            self = .hostUnread(computer: d.computer, host: d.host)
-        case .secretAdded:
-            let d = try data(SecretAdded.self)
-            self = .secretAdded(secret: d.secret, name: d.name)
-        case .secretHost:
-            let d = try data(SecretHost.self)
-            self = .secretHost(secret: d.secret, host: d.host)
+        case .networkMode: self = try withFields { .networkMode(computer: try f($0, .computer), mode: try f($0, .mode)) }
+        case .hostAllowed: self = try withFields { .hostAllowed(computer: try f($0, .computer), host: try f($0, .host)) }
+        case .hostRevoked: self = try withFields { .hostRevoked(computer: try f($0, .computer), host: try f($0, .host)) }
+        case .hostRead: self = try withFields { .hostRead(computer: try f($0, .computer), host: try f($0, .host)) }
+        case .hostUnread: self = try withFields { .hostUnread(computer: try f($0, .computer), host: try f($0, .host)) }
+        case .secretAdded: self = try withFields { .secretAdded(secret: try f($0, .secret), name: try f($0, .name)) }
+        case .secretHost: self = try withFields { .secretHost(secret: try f($0, .secret), host: try f($0, .host)) }
         case .secretAttached: self = .secretAttached(try data(AttachmentRow.self))
-        case .secretDetached:
-            let d = try data(Detach.self)
-            self = .secretDetached(secret: d.secret, computer: d.computer)
-        case .secretDeleted: self = .secretDeleted(secret: try data(SecretRef.self).secret)
+        case .secretDetached: self = try withFields { .secretDetached(secret: try f($0, .secret), computer: try f($0, .computer)) }
+        case .secretDeleted: self = try withFields { .secretDeleted(secret: try f($0, .secret)) }
         case .linkRequested: self = .linkRequested(try data(LinkRow.self))
-        case .linkResolved:
-            let d = try data(LinkResolved.self)
-            self = .linkResolved(link: d.link, outcome: d.outcome, computer: d.computer)
+        case .linkResolved: self = try withFields { .linkResolved(link: try f($0, .link), outcome: try f($0, .outcome), computer: try f($0, .computer)) }
         case .portOpening: self = .portOpening(try data(PortRow.self))
-        case .portState:
-            let d = try data(PortStateChanged.self)
-            self = .portState(port: d.port, state: d.state, computer: d.computer)
-        case .portClosed:
-            let d = try data(PortClosed.self)
-            self = .portClosed(port: d.port, computer: d.computer)
+        case .portState: self = try withFields { .portState(port: try f($0, .port), state: try f($0, .state), computer: try f($0, .computer)) }
+        case .portClosed: self = try withFields { .portClosed(port: try f($0, .port), computer: try f($0, .computer)) }
         case .operationStarted: self = .operationStarted(try data(OperationStarted.self))
-        case .operationFinished:
-            let d = try data(OperationFinished.self)
-            self = .operationFinished(op: d.op, outcome: d.outcome, computer: d.computer)
-        case .computerEpochs:
-            let d = try data(ComputerEpochs.self)
-            self = .computerEpochs(computer: d.computer, helperGen: d.helperGen, policyEpoch: d.policyEpoch, ackedEpoch: d.ackedEpoch)
+        case .operationFinished: self = try withFields { .operationFinished(op: try f($0, .op), outcome: try f($0, .outcome), computer: try $0.decodeIfPresent(UInt64.self, forKey: .computer)) }
+        case .computerEpochs: self = try withFields { .computerEpochs(computer: try f($0, .computer), helperGen: try f($0, .helperGen), policyEpoch: try f($0, .policyEpoch), ackedEpoch: try f($0, .ackedEpoch)) }
         case .ruleAdded: self = .ruleAdded(try data(RuleRow.self))
-        case .ruleRemoved:
-            let d = try data(RuleRef.self)
-            self = .ruleRemoved(computer: d.computer, id: d.id)
-        case .askUnlisted:
-            let d = try data(AskUnlisted.self)
-            self = .askUnlisted(computer: d.computer, on: d.on)
+        case .ruleRemoved: self = try withFields { .ruleRemoved(computer: try f($0, .computer), id: try f($0, .id)) }
+        case .askUnlisted: self = try withFields { .askUnlisted(computer: try f($0, .computer), on: try f($0, .on)) }
         case .askLine: self = .askLine(try data(AskLineRow.self))
         case .askLineClosed: self = .askLineClosed(try data(AskLineRef.self))
         case .extensionRow: self = .extensionRow(try data(ExtensionRow.self))
-        case .extensionRowRemoved:
-            let d = try data(ExtensionRowRef.self)
-            self = .extensionRowRemoved(computer: d.computer, id: d.id)
+        case .extensionRowRemoved: self = try withFields { .extensionRowRemoved(computer: try f($0, .computer), id: try f($0, .id)) }
         case .filesImported: self = .filesImported(try data(FilesImported.self))
-        case .serviceGranted:
-            let d = try data(ServiceGranted.self)
-            self = .serviceGranted(computer: d.computer, grant: d.grant)
-        case .serviceRevoked:
-            let d = try data(ServiceRef.self)
-            self = .serviceRevoked(computer: d.computer, port: d.port)
+        case .serviceGranted: self = try withFields { .serviceGranted(computer: try f($0, .computer), grant: try f($0, .grant)) }
+        case .serviceRevoked: self = try withFields { .serviceRevoked(computer: try f($0, .computer), port: try f($0, .port)) }
         case .listenersChanged:
-            let d = try data(ListenersChanged.self)
-            self = .listenersChanged(
-                computer: d.computer,
-                rows: d.rows.map { ListenerRow(computer: d.computer, port: $0.port, loopbackOnly: $0.loopbackOnly, passed: $0.passed) })
+            self = try withFields { d in
+                let computer: UInt64 = try f(d, .computer)
+                let rows: [ListenerPayload] = try f(d, .rows)
+                return .listenersChanged(computer: computer, rows: rows.map {
+                    ListenerRow(computer: computer, port: $0.port, loopbackOnly: $0.loopbackOnly, passed: $0.passed)
+                })
+            }
         case .portGranted: self = .portGranted(try data(PortRange.self))
         case .portRevoked: self = .portRevoked(try data(PortRange.self))
         }

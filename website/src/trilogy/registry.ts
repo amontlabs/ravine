@@ -1,4 +1,3 @@
-import { announcementFilm } from './films/announcement';
 import { architectureFilm } from './films/architecture';
 import { overviewFilm } from './films/overview';
 import type { ExportFilmId, FilmId, FilmModule } from './types';
@@ -37,13 +36,41 @@ export const FILMS: Record<FilmId, FilmCatalogEntry> = {
 
 export const FILM_ORDER: readonly FilmId[] = ['overview', 'architecture'];
 
-export const FILM_MODULES: Record<FilmId, FilmModule> = {
-  overview: overviewFilm,
-  architecture: architectureFilm,
-};
+let archLoaded: FilmModule | null = null;
+let archPromise: Promise<FilmModule> | null = null;
 
-export const EXPORT_FILM_MODULES: Record<ExportFilmId, FilmModule> = {
-  overview: overviewFilm,
-  architecture: architectureFilm,
-  announcement: announcementFilm,
-};
+/** Synchronous film module (overview is ready immediately; architecture upgrades once its sculpture chunk loads). */
+export function getFilmModule(id: FilmId): FilmModule {
+  if (id === 'overview') return overviewFilm;
+  return archLoaded ?? architectureFilm;
+}
+
+/** Lazily loads the Technical overview sculpture chunk on tab hover, idle prefetch, or selection. */
+export function loadFilmModule(id: FilmId): Promise<FilmModule> {
+  if (id === 'overview') return Promise.resolve(overviewFilm);
+  if (archLoaded) return Promise.resolve(archLoaded);
+  if (!archPromise) {
+    archPromise = import('./sculpture/architecture')
+      .then(({ createArchitectureSculpture, createArchitectureStage }) => {
+        archLoaded = {
+          ...architectureFilm,
+          createStage: createArchitectureStage,
+          createSculpture: createArchitectureSculpture,
+        };
+        return archLoaded;
+      })
+      .catch((err) => {
+        archPromise = null;
+        throw err;
+      });
+  }
+  return archPromise;
+}
+
+/** Loads any export film, keeping the announcement renderer out of the home page bundle. */
+export async function loadExportFilm(id: ExportFilmId): Promise<FilmModule> {
+  if (id === 'overview') return overviewFilm;
+  if (id === 'architecture') return loadFilmModule('architecture');
+  const { announcementFilm } = await import('./films/announcement');
+  return announcementFilm;
+}

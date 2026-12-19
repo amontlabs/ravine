@@ -51,9 +51,7 @@ const ListedItem = struct {
 /// Carries out `ravine ssh-entries`, and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8) u8 {
     var data_buf: sys.PathBuf = undefined;
-    const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
-        error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
-    }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
+    const data = calls.resolveDataDir(world, data_arg, &data_buf, "ravine ssh-entries") orelse return @backingInt(Exit.failed);
     // Written whole once every computer is read: a listing cut short is never taken for one.
     var listing: Writer.Allocating = .init(world.gpa);
     defer listing.deinit();
@@ -80,8 +78,7 @@ const ListError = client_mod.Error || Writer.Error || error{Refused};
 fn list(world: *const World, data: []const u8, w: *Writer) ListError!void {
     const rc = try client_mod.ReadClient.openAt(world.gpa, .{ .local = data }, calls.optionsFor(world, false));
     defer rc.close();
-    const reply = try rc.readReply(&.{ .computers = .list });
-    defer world.gpa.destroy(reply);
+    const reply = try rc.readActionReplyBorrowed(.computers, .list, &{});
     const rows = switch (client_mod.replyAs(.computers_list, reply)) {
         .answer => |v| v.rows.constSlice(),
         .refused => return error.Refused,
@@ -101,8 +98,8 @@ fn list(world: *const World, data: []const u8, w: *Writer) ListError!void {
     try w.writeAll(fleet.form_line ++ "\n");
     for (items[0..rows.len]) |item| {
         const id = item.id;
-        const info_reply = try rc.readReply(&.{ .computers = .{ .ssh_info = .{ .computer = @fromBackingInt(@intCast(id)) } } });
-        defer world.gpa.destroy(info_reply);
+        const ssh_arg: api.ReadActionPayload(.computers, .ssh_info) = .{ .computer = @fromBackingInt(@intCast(id)) };
+        const info_reply = try rc.readActionReplyBorrowed(.computers, .ssh_info, &ssh_arg);
         const info = switch (client_mod.replyAs(.computers_ssh_info, info_reply)) {
             .answer => |v| v,
             // A computer ssh does not reach, or one dropped since it was listed, has no line.
@@ -158,11 +155,7 @@ fn pinnedKey(buf: *[known_hosts_max]u8, data: []const u8, id: u64) ?[]const u8 {
 /// Says `message` on standard error, which ssh shows on the machine that asked, and gives the
 /// exit code.
 fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
-    say: {
-        world.err.print("ravine ssh-entries: {s}\n", .{message}) catch break :say;
-        world.err.flush() catch break :say;
-    }
-    return @backingInt(exit);
+    return calls.failMsg(world, "ravine ssh-entries", message, exit);
 }
 
 const testing = std.testing;

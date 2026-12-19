@@ -208,6 +208,7 @@ pub fn rewindState(to: *State, from: *const State) void {
 /// Resets `f` to `whole` using `copyValue`, copying only active rows and text bytes.
 pub fn resetFollowerTo(f: *core.projection.Follower, whole: *const core.projection.Projection) void {
     f.shown = 0;
+    f.synced = false;
     copyValue(core.projection.Projection, &f.views[0], whole);
     f.staged.len = 0;
 }

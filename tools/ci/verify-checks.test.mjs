@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,10 +10,13 @@ import {
   GUEST_QUARANTINE,
   extractCheckRefs,
   hasTestDeclaration,
+  parseManifest,
   stripComments,
   verifyChecks as verifyChecksWith,
   verifyScenarioBindings,
 } from './verify-checks.mjs';
+
+const VERIFY_CLI = fileURLToPath(new URL('./verify-checks.mjs', import.meta.url));
 
 // The sample plans hold none of the quarantined scenarios of the real plan, so their runs hold an
 // empty quarantine; the tests of the quarantine pass their own.
@@ -128,9 +132,20 @@ test('verifyChecks passes when all Zig, Swift, and JS test references and manife
 });
 
 test('planted fault: commented-out test declaration is rejected', () => {
-  const commentedZig = '// test "secret stays out" {}\n/* test "secret stays out" {} */\n';
+  const commentedZig = '// test "secret stays out" {}\n';
   assert.equal(hasTestDeclaration('a.zig', commentedZig, 'secret stays out', 'a.zig::secret stays out'), false);
+  const commentedSwift = '// @Test func modeToggleWorks() {}\n/* @Test func modeToggleWorks() {} */\n';
+  assert.equal(hasTestDeclaration('a.swift', commentedSwift, 'modeToggleWorks', 'a.swift::modeToggleWorks'), false);
   assert.equal(stripComments('const x = "// not comment"; // real comment\n').includes('// not comment'), true);
+
+  // Zig-specific lexical rules: multiline `\\` strings with unbalanced quotes/backticks/`/*` do not corrupt following `//` comments or real tests.
+  const zigMultiline = [
+    'const s = \\\\unbalanced " and \' and ` and /* inside zig multiline',
+    '// test "commented after multiline" {}',
+    'test "active after multiline" {}',
+  ].join('\n');
+  assert.equal(hasTestDeclaration('a.zig', zigMultiline, 'commented after multiline', 'a.zig::commented after multiline'), false);
+  assert.equal(hasTestDeclaration('a.zig', zigMultiline, 'active after multiline', 'a.zig::active after multiline'), true);
 
   withTempRepo((root) => {
     writeValidFiles(root);
@@ -139,6 +154,18 @@ test('planted fault: commented-out test declaration is rejected', () => {
     assert.equal(res.ok, false);
     assert.match(res.errors[0].message, /no uncommented test named "secret stays out"/);
   });
+});
+
+test('CLI flag bounds check exits 2 on missing flag value and parseManifest conservatively merges duplicate at records', () => {
+  for (const flag of ['--root', '--manifest', '--manifest-scope']) {
+    const r = spawnSync(process.execPath, [VERIFY_CLI, flag], { encoding: 'utf8' });
+    assert.equal(r.status, 2, `expected exit 2 for dangling ${flag}`);
+  }
+  const dupFailThenPass = [
+    JSON.stringify({ at: 'a.zig::t', passed: false, contrast_checked: true, clauses: ['c1'] }),
+    JSON.stringify({ at: 'a.zig::t', passed: true, contrast_checked: true, clauses: ['c1'] }),
+  ].join('\n');
+  assert.equal(parseManifest(dupFailThenPass).entries.get('a.zig::t')?.passed, false);
 });
 
 test('planted fault: missing target file or missing test name fails static verification', () => {

@@ -150,15 +150,23 @@ public struct StratumProfile: Equatable, Sendable {
             if active, let time { latestActivity = max(latestActivity ?? time, time) }
             if kind == .gap, inWindow || newer < 40 { recentGap = true }
             newer += 1
-            guard let kind else { continue }
-            let index = Int(kind.rawValue)
-            if inWindow { counts[index] += 1 }
-            if kind.isReserved {
-                if inWindow, counts[index] <= (kind == .denied ? 2 : 1) {
-                    reserved.append(Self.particle(entry, kind: kind, computerId: computerId))
+            if let kind {
+                let index = Int(kind.rawValue)
+                if inWindow { counts[index] += 1 }
+                if kind.isReserved {
+                    if inWindow, counts[index] <= (kind == .denied ? 2 : 1) {
+                        reserved.append(Self.particle(entry, kind: kind, computerId: computerId))
+                    }
+                } else if ordinary.count < Self.slotCount {
+                    ordinary.append((Self.particle(entry, kind: kind, computerId: computerId), inWindow))
                 }
-            } else if ordinary.count < Self.slotCount {
-                ordinary.append((Self.particle(entry, kind: kind, computerId: computerId), inWindow))
+            }
+            // When timestamps are monotonic, once past the activity window (which is wider than
+            // idleWindowNs) with all ordinary slots filled and gap recency settled, no earlier
+            // entry can change counts, reserved particles, ordinary particles, recentGap, or isIdle.
+            if log.timestampsMonotonic, time != nil, !inWindow,
+               ordinary.count >= Self.slotCount, recentGap || newer >= 40 {
+                break
             }
         }
 

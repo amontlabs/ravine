@@ -294,6 +294,33 @@ svg.go {
 .page-shell:after {
   right: -25px;
 }
+/* Open shell shared by Home and Workshop: inherits .page-shell's 1136px measure, responsive margins,
+   and 1px border width so the header never shifts between pages at any width. */
+.home-shell,
+.workshop-shell {
+  border-left-color: transparent;
+  border-right-color: transparent;
+}
+.home-shell:before,
+.home-shell:after,
+.workshop-shell:before,
+.workshop-shell:after {
+  display: none;
+}
+.home-shell > .site-header,
+.workshop-shell > .site-header {
+  margin: 0 var(--gutter);
+  padding: 0;
+  border-bottom-width: 1px;
+  border-bottom-style: solid;
+  box-shadow: none;
+}
+.home-shell > .site-footer,
+.workshop-shell > .site-footer {
+  margin: 0 var(--gutter);
+  padding: 16px 0 28px;
+  border-top: 1px solid var(--line);
+}
 /* A row of the frame: a line under it, with a small ring where that line meets each side (a hollow
    diamond would read as an opinion). */
 .joint {

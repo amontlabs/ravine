@@ -11,14 +11,8 @@ public struct HostSshSyncResult: Equatable, Sendable, Decodable {
     public let message: String?
     public let certSigned: Bool
 
-    enum CodingKeys: String, CodingKey {
-        case ok
-        case computers
-        case pinned
-        case entries
-        case error
-        case message
-        case certSigned = "cert_signed"
+    private enum CodingKeys: String, CodingKey {
+        case ok, computers, pinned, entries, error, message, certSigned
     }
 
     public init(from decoder: any Decoder) throws {
@@ -93,99 +87,30 @@ public struct HostPlatformProbeResult: Equatable, Sendable, Decodable {
     }
 }
 
-/// Syncs one registered host's SSH entries through the shared Zig implementation
-/// (`ravine_host_sync_ssh`): authorizes this Mac's public key on the host, reads `ssh-entries`,
-/// stores pinned host keys and rewrites `{dataDirectory}/ssh/remote.conf`. Needs no started library.
-public func syncHostSsh(
-    dataDirectory: String,
-    hostName: String,
-    ravinePath: String,
-    userSshConfig: String? = nil
-) throws(RavineError) -> HostSshSyncResult {
-    var out = emptyBuf
-    let status: RavineStatus = withRavineStr(dataDirectory) { dataStr in
-        withRavineStr(hostName) { hostStr in
-            withRavineStr(ravinePath) { ravineStr in
-                if let userSshConfig {
-                    return withRavineStr(userSshConfig) { cfgStr in
-                        ravine_host_sync_ssh(dataStr, hostStr, ravineStr, cfgStr, &out)
-                    }
-                }
-                return ravine_host_sync_ssh(dataStr, hostStr, ravineStr, RavineStr(ptr: nil, len: 0), &out)
-            }
-        }
-    }
-    let answer = consumeBuffer(&out)
-    var message = status.message
-    let text = consumeBuffer(&message)
-    if status.code != Int32(RAVINE_OK.rawValue) {
-        throw RavineError.failed(RavineErrorCode(rawCode: status.code), message: String(decoding: text, as: UTF8.self))
-    }
-    do {
-        return try JSONDecoder().decode(HostSshSyncResult.self, from: answer)
-    } catch {
-        throw RavineError.failed(.protocolViolation, message: "unreadable host ssh sync answer")
-    }
+/// Syncs one registered host's SSH entries (`ravine_host_sync_ssh`). Needs no started library.
+public func syncHostSsh(dataDirectory: String, hostName: String, ravinePath: String, userSshConfig: String? = nil) throws(RavineError) -> HostSshSyncResult {
+    try callHostSshOp(HostSshSyncResult.self, { ravine_host_sync_ssh($0, $1, $2, $3, $4) }, dataDirectory, hostName, ravinePath, userSshConfig, "unreadable host ssh sync answer")
 }
 
-/// Removes kept SSH entries for `hostName` and rewrites `{dataDirectory}/ssh/remote.conf` for the
-/// remaining hosts (`ravine_host_drop_ssh`). Needs no started library.
-public func dropHostSsh(
-    dataDirectory: String,
-    hostName: String,
-    ravinePath: String,
-    userSshConfig: String? = nil
-) throws(RavineError) -> HostSshDropResult {
+/// Removes kept SSH entries for `hostName` and rewrites `remote.conf` (`ravine_host_drop_ssh`).
+public func dropHostSsh(dataDirectory: String, hostName: String, ravinePath: String, userSshConfig: String? = nil) throws(RavineError) -> HostSshDropResult {
+    try callHostSshOp(HostSshDropResult.self, { ravine_host_drop_ssh($0, $1, $2, $3, $4) }, dataDirectory, hostName, ravinePath, userSshConfig, "unreadable host ssh drop answer")
+}
+
+private func callHostSshOp<T: Decodable>(
+    _ type: T.Type, _ op: (RavineStr, RavineStr, RavineStr, RavineStr, UnsafeMutablePointer<RavineBuf>) -> RavineStatus,
+    _ dataDirectory: String, _ hostName: String, _ ravinePath: String, _ userSshConfig: String?, _ failureMessage: String
+) throws(RavineError) -> T {
     var out = emptyBuf
-    let status: RavineStatus = withRavineStr(dataDirectory) { dataStr in
-        withRavineStr(hostName) { hostStr in
-            withRavineStr(ravinePath) { ravineStr in
-                if let userSshConfig {
-                    return withRavineStr(userSshConfig) { cfgStr in
-                        ravine_host_drop_ssh(dataStr, hostStr, ravineStr, cfgStr, &out)
-                    }
-                }
-                return ravine_host_drop_ssh(dataStr, hostStr, ravineStr, RavineStr(ptr: nil, len: 0), &out)
-            }
-        }
+    let status = withRavineStrs([dataDirectory, hostName, ravinePath]) { s in
+        withOptionalRavineStr(userSshConfig) { op(s[0], s[1], s[2], $0, &out) }
     }
-    let answer = consumeBuffer(&out)
-    var message = status.message
-    let text = consumeBuffer(&message)
-    if status.code != Int32(RAVINE_OK.rawValue) {
-        throw RavineError.failed(RavineErrorCode(rawCode: status.code), message: String(decoding: text, as: UTF8.self))
-    }
-    do {
-        return try JSONDecoder().decode(HostSshDropResult.self, from: answer)
-    } catch {
-        throw RavineError.failed(.protocolViolation, message: "unreadable host ssh drop answer")
-    }
+    return try decodeLooseJSON(type, status: status, out: &out, failureMessage: failureMessage)
 }
 
 /// Reads the remote host's OS and architecture over SSH (`ravine_host_platform`).
-/// Needs no started library.
-public func probeHostPlatform(
-    sshTarget: String,
-    sshPath: String? = nil
-) throws(RavineError) -> HostPlatformProbeResult {
+public func probeHostPlatform(sshTarget: String, sshPath: String? = nil) throws(RavineError) -> HostPlatformProbeResult {
     var out = emptyBuf
-    let status: RavineStatus = withRavineStr(sshTarget) { targetStr in
-        if let sshPath {
-            return withRavineStr(sshPath) { pathStr in
-                ravine_host_platform(targetStr, pathStr, &out)
-            }
-        }
-        return ravine_host_platform(targetStr, RavineStr(ptr: nil, len: 0), &out)
-    }
-    let answer = consumeBuffer(&out)
-    var message = status.message
-    let text = consumeBuffer(&message)
-    if status.code != Int32(RAVINE_OK.rawValue) {
-        throw RavineError.failed(RavineErrorCode(rawCode: status.code), message: String(decoding: text, as: UTF8.self))
-    }
-    do {
-        return try JSONDecoder().decode(HostPlatformProbeResult.self, from: answer)
-    } catch {
-        throw RavineError.failed(.protocolViolation, message: "unreadable host platform answer")
-    }
+    let status = withRavineStr(sshTarget) { t in withOptionalRavineStr(sshPath) { ravine_host_platform(t, $0, &out) } }
+    return try decodeLooseJSON(HostPlatformProbeResult.self, status: status, out: &out, failureMessage: "unreadable host platform answer")
 }

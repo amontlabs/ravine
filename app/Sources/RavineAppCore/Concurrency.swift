@@ -11,7 +11,7 @@ import Synchronization
 /// Long-blocking session work (`clientFactory`, `follow`, and session `snapshot`) runs on a
 /// `SessionThread` instead, never on `clientIO`, so blocking followers or slow connects cannot
 /// exhaust libdispatch's bounded worker pool and starve `CallQueue`.
-private let clientIO = DispatchQueue(label: "dev.ravine.client-io", qos: .userInitiated, attributes: .concurrent)
+let clientIO = DispatchQueue(label: "dev.ravine.client-io", qos: .userInitiated, attributes: .concurrent)
 
 /// The calls of one connection, one at a time, in a fixed order: every action asked before any
 /// read still waiting, and within each kind first come first served.
@@ -33,34 +33,40 @@ public final class CallQueue: Sendable {
     private struct Waiting: ~Copyable {
         /// A thread is carrying out the calls.
         var busy = false
-        var actions: [Job] = []
-        var reads: [Job] = []
+        var actions: [Job?] = []
+        var reads: [Job?] = []
         /// The next action and read in `actions` and `reads`; those before were taken.
         var nextAction = 0
         var nextRead = 0
 
         mutating func take() -> Job? {
             if nextAction < actions.count {
-                defer { nextAction += 1; trim() }
-                return actions[nextAction]
+                let job = actions[nextAction]
+                actions[nextAction] = nil
+                nextAction += 1
+                Self.compact(&actions, &nextAction)
+                return job
             }
             if nextRead < reads.count {
-                defer { nextRead += 1; trim() }
-                return reads[nextRead]
+                let job = reads[nextRead]
+                reads[nextRead] = nil
+                nextRead += 1
+                Self.compact(&reads, &nextRead)
+                return job
             }
             busy = false
             return nil
         }
 
-        /// Drops the jobs taken once the queue is empty, so it never grows with the calls made.
-        private mutating func trim() {
-            if nextAction == actions.count {
-                actions.removeAll(keepingCapacity: true)
-                nextAction = 0
-            }
-            if nextRead == reads.count {
-                reads.removeAll(keepingCapacity: true)
-                nextRead = 0
+        /// Releases consumed slots once empty or half-consumed past 32 entries, so sustained
+        /// queues never grow without bound or retain completed closures.
+        private static func compact(_ queue: inout [Job?], _ next: inout Int) {
+            if next == queue.count {
+                queue.removeAll(keepingCapacity: true)
+                next = 0
+            } else if next >= 32, next * 2 >= queue.count {
+                queue.removeFirst(next)
+                next = 0
             }
         }
     }
@@ -235,6 +241,9 @@ final class SessionThread: Sendable {
             nextJob += 1
             if nextJob == jobs.count {
                 jobs.removeAll(keepingCapacity: true)
+                nextJob = 0
+            } else if nextJob >= 32, nextJob * 2 >= jobs.count {
+                jobs.removeFirst(nextJob)
                 nextJob = 0
             }
             return job

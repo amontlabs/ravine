@@ -12,7 +12,6 @@
 
 const std = @import("std");
 const io = @import("io");
-const storage = @import("storage");
 const catalog = @import("catalog.zig");
 const toml = @import("toml.zig");
 const nix = @import("nix.zig");
@@ -20,7 +19,6 @@ const builder = @import("builder.zig");
 
 const sys = io.sys;
 const Sys = sys.Sys;
-const ext4 = storage.ext4;
 const Writer = std.Io.Writer;
 const Recipe = toml.Recipe;
 const Arch = catalog.Arch;
@@ -121,139 +119,16 @@ pub const Resolver = struct {
 // Reading `/var/lib/ravine/recipe/resolved.json` from an ext4 disk image
 // ---------------------------------------------------------------------------------------------
 
-pub const Ext4ReadError = error{
-    NotFound,
-    TooLarge,
-    Refused,
-    IoFailed,
-    OutOfMemory,
-};
-
-const FdBlockReader = struct {
-    fd: sys.Fd,
-    size: u64,
-
-    fn reader(self: *FdBlockReader) ext4.Reader {
-        return .{ .ctx = self, .read = readBlock };
-    }
-
-    fn readBlock(ctx: *anyopaque, block: u64, out: *ext4.Block) ext4.Error!void {
-        const self: *FdBlockReader = @ptrCast(@alignCast(ctx));
-        const off = std.math.mul(u64, block, ext4.block_size) catch return error.Unreadable;
-        const end = std.math.add(u64, off, ext4.block_size) catch return error.Unreadable;
-        if (end > self.size) return error.Unreadable;
-        const n = sys.preadFull(self.fd, out, off) catch return error.Unreadable;
-        if (n != out.len) return error.Unreadable;
-    }
-};
+pub const Ext4ReadError = builder.Ext4Error;
 
 /// Reads the regular file at `path` inside the whole-disk ext4 image `disk_path`, bounded by
-/// `max_bytes`. Verifies clean ext4 superblock first (`storage.diskprep.checkWholeDiskExt4`).
+/// `max_bytes`. Verifies clean ext4 superblock and parses `ext4.Geo` once.
 pub fn readExt4RegularFile(gpa: std.mem.Allocator, disk_path: [:0]const u8, path: []const u8, max_bytes: usize) Ext4ReadError![]u8 {
     const fd = sys.open(disk_path, .read) catch return error.IoFailed;
     defer sys.close(fd);
-    _ = storage.diskprep.checkWholeDiskExt4(gpa, fd) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Refused => return error.Refused,
-        error.IoFailed => return error.IoFailed,
-    };
-    const info = sys.fstat(fd) catch return error.IoFailed;
-    if (info.size < 2048) return error.Refused;
-    var sb: [1024]u8 = undefined;
-    if ((sys.preadFull(fd, &sb, 1024) catch return error.IoFailed) != sb.len) return error.IoFailed;
-    var br: FdBlockReader = .{ .fd = fd, .size = info.size };
-    const r = br.reader();
-    var geo = ext4.Geo.parse(gpa, &sb, r) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Unreadable => return error.IoFailed,
-        else => return error.Refused,
-    };
-    defer geo.deinit(gpa);
-
-    const ino_num = (try lookupExt4Path(&geo, r, path)) orelse return error.NotFound;
-    const node = try loadExt4Inode(&geo, r, ino_num);
-    switch (node.kind()) {
-        .file => {},
-        .dir, .link, .other => return error.Refused,
-    }
-    if (node.size > max_bytes) return error.TooLarge;
-    const size: usize = @intCast(node.size);
-    if (size == 0) return gpa.alloc(u8, 0);
-
-    var ext_buf: [ext4.extents_max]ext4.Extent = undefined;
-    var tree_buf: [ext4.extents_max]u64 = undefined;
-    const walked = ext4.extents(&geo, &node, r, &ext_buf, &tree_buf) catch |err| switch (err) {
-        error.Unreadable => return error.IoFailed,
-        else => return error.Refused,
-    };
-
-    const data = try gpa.alloc(u8, size);
-    errdefer gpa.free(data);
-    var want: u64 = 0;
-    for (ext_buf[0..walked.extents]) |ex| {
-        const expected_off = std.math.mul(u64, ex.lblk, ext4.block_size) catch return error.Refused;
-        if (expected_off != want) return error.Refused;
-        const max_chunk = std.math.mul(u64, ex.len, ext4.block_size) catch return error.Refused;
-        const rem = size - @as(usize, @intCast(want));
-        if (rem == 0) break;
-        const n: usize = @intCast(@min(max_chunk, rem));
-        const disk_off = std.math.mul(u64, ex.pblk, ext4.block_size) catch return error.Refused;
-        const got = sys.preadFull(fd, data[@intCast(want)..][0..n], disk_off) catch return error.IoFailed;
-        if (got != n) return error.IoFailed;
-        want += n;
-    }
-    if (want != size) return error.Refused;
-    return data;
-}
-
-fn loadExt4Inode(geo: *const ext4.Geo, r: ext4.Reader, ino: u32) Ext4ReadError!ext4.Inode {
-    const loc = geo.inodeLoc(ino) catch return error.Refused;
-    var blk: ext4.Block = undefined;
-    r.get(loc.block, &blk) catch |err| switch (err) {
-        error.Unreadable => return error.IoFailed,
-        else => return error.Refused,
-    };
-    return ext4.Inode.parse(blk[loc.off .. loc.off + geo.inode_size]) catch return error.Refused;
-}
-
-fn lookupExt4Path(geo: *const ext4.Geo, r: ext4.Reader, path: []const u8) Ext4ReadError!?u32 {
-    if (path.len == 0 or path[0] != '/') return error.Refused;
-    var cur: u32 = 2; // ext4 root inode
-    var it = std.mem.splitScalar(u8, path[1..], '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0) continue;
-        const dir = try loadExt4Inode(geo, r, cur);
-        switch (dir.kind()) {
-            .dir => {},
-            .file, .link, .other => return null,
-        }
-        var ext_buf: [ext4.extents_max]ext4.Extent = undefined;
-        var tree_buf: [ext4.extents_max]u64 = undefined;
-        const walked = ext4.extents(geo, &dir, r, &ext_buf, &tree_buf) catch |err| switch (err) {
-            error.Unreadable => return error.IoFailed,
-            else => return error.Refused,
-        };
-        var found: ?u32 = null;
-        ext_loop: for (ext_buf[0..walked.extents]) |ex| {
-            var b: u32 = 0;
-            while (b < ex.len) : (b += 1) {
-                var blk: ext4.Block = undefined;
-                r.get(ex.pblk + b, &blk) catch |err| switch (err) {
-                    error.Unreadable => return error.IoFailed,
-                    else => return error.Refused,
-                };
-                var dirents: ext4.Dirents = .{ .block = &blk };
-                while (dirents.next() catch return error.Refused) |de| {
-                    if (std.mem.eql(u8, de.name, seg)) {
-                        found = de.ino;
-                        break :ext_loop;
-                    }
-                }
-            }
-        }
-        cur = found orelse return null;
-    }
-    return cur;
+    var disk = try builder.Ext4Disk.openClean(gpa, fd);
+    defer disk.deinit(gpa);
+    return disk.readRegularFile(gpa, path, max_bytes);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -292,6 +167,7 @@ const PkgRaw = struct {
     detail: []const u8 = "",
     version: []const u8 = "",
     unfree: bool = false,
+    unfree_names: []const []const u8 = &.{},
     rev: []const u8 = "",
     arm64: ?ArchRaw = null,
     x86_64: ?ArchRaw = null,
@@ -520,12 +396,17 @@ pub fn parseAndMerge(
                 else
                     head_commit;
                 const cidx = try internCommit(&commits_buf, &commits_len, chosen_commit);
+                if (raw.unfree_names.len > nix.pkg_unfree_names_max) return error.ResolveFailed;
+                for (raw.unfree_names) |un| {
+                    if (!nix.validUnfreeName(un)) return error.ResolveFailed;
+                }
                 dst.* = .{
                     .name = try a.dupe(u8, rp.name),
                     .version = try a.dupe(u8, raw.version),
                     .kind = .{ .nixpkgs = .{
                         .nixpkgs_index = cidx,
                         .unfree = raw.unfree,
+                        .unfree_names = if (raw.unfree) try nix.OwnedResolved.cloneStringSlice(a, raw.unfree_names) else &.{},
                         .arm64 = if (raw.arm64) |ar| try dupNixpkgsArch(a, ar) else null,
                         .x86_64 = if (raw.x86_64) |ar| try dupNixpkgsArch(a, ar) else null,
                     } },
@@ -555,37 +436,7 @@ pub fn parseAndMerge(
         }
     }
 
-    // Compact commits: keep only commits referenced by nixpkgs packages (or at least primary).
-    var used: [nix.nixpkgs_max]bool = @splat(false);
-    var any_nixpkgs = false;
-    for (pkgs) |*p| {
-        switch (p.kind) {
-            .nixpkgs => |n| {
-                used[n.nixpkgs_index] = true;
-                any_nixpkgs = true;
-            },
-            .direct => {},
-        }
-    }
-    if (!any_nixpkgs) used[0] = true;
-
-    var remap: [nix.nixpkgs_max]u8 = @splat(0);
-    var final_commits: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
-    var final_len: usize = 0;
-    for (0..commits_len) |i| {
-        if (!used[i]) continue;
-        remap[i] = @intCast(final_len);
-        final_commits[final_len] = commits_buf[i];
-        final_len += 1;
-    }
-    for (pkgs) |*p| {
-        switch (p.kind) {
-            .nixpkgs => |*n| n.nixpkgs_index = remap[n.nixpkgs_index],
-            .direct => {},
-        }
-    }
-
-    const commits_slice = try a.dupe(nix.NixpkgsCommit, final_commits[0..final_len]);
+    const commits_slice = try compactCommits(a, pkgs, commits_buf[0..commits_len]);
     const nix_ver = try a.dupe(u8, nix.default_nix_version);
     const resolved: nix.Resolved = .{
         .nix_version = nix_ver,
@@ -644,28 +495,17 @@ fn copyPreviousPackage(
             break :blk .{ .nixpkgs = .{
                 .nixpkgs_index = cidx,
                 .unfree = n.unfree,
-                .arm64 = if (n.arm64) |na| try dupNixpkgsArchSlice(a, na) else null,
-                .x86_64 = if (n.x86_64) |na| try dupNixpkgsArchSlice(a, na) else null,
+                .unfree_names = try nix.OwnedResolved.cloneStringSlice(a, n.unfree_names),
+                .arm64 = if (n.arm64) |na| try nix.OwnedResolved.cloneNixpkgsArch(a, na) else null,
+                .x86_64 = if (n.x86_64) |na| try nix.OwnedResolved.cloneNixpkgsArch(a, na) else null,
             } };
         },
         .direct => |d| .{ .direct = .{
-            .arm64 = if (d.arm64) |da| try dupDirectArchSlice(a, da) else null,
-            .x86_64 = if (d.x86_64) |da| try dupDirectArchSlice(a, da) else null,
+            .arm64 = if (d.arm64) |da| try nix.OwnedResolved.cloneDirectArch(a, da) else null,
+            .x86_64 = if (d.x86_64) |da| try nix.OwnedResolved.cloneDirectArch(a, da) else null,
         } },
     };
     return .{ .name = name, .version = version, .kind = kind };
-}
-
-fn dupNixpkgsArchSlice(a: std.mem.Allocator, src: nix.NixpkgsArch) error{OutOfMemory}!nix.NixpkgsArch {
-    const dls = try a.alloc([]const u8, src.downloads.len);
-    for (src.downloads, dls) |u, *dst| dst.* = try a.dupe(u8, u);
-    return .{ .prebuilt = src.prebuilt, .downloads = dls };
-}
-
-fn dupDirectArchSlice(a: std.mem.Allocator, src: nix.DirectArch) error{OutOfMemory}!nix.DirectArch {
-    const hs = try a.alloc([]const u8, src.hosts.len);
-    for (src.hosts, hs) |h, *dst| dst.* = try a.dupe(u8, h);
-    return .{ .url = try a.dupe(u8, src.url), .sha256 = src.sha256, .hosts = hs };
 }
 
 fn dupNixpkgsArch(a: std.mem.Allocator, ar: ArchRaw) Error!nix.NixpkgsArch {
@@ -886,17 +726,24 @@ pub fn writeResolveScript(
         \\    expr = (
         \\        'let pkgs = import (builtins.getFlake ' + json.dumps(ref) + ') '
         \\        '{ system = ' + json.dumps(nix_sys) + '; config.allowUnfree = true; }; '
+        \\        'isPkgUnfree = p: let meta = p.meta or {}; lic = meta.license or {}; in '
+        \\        '  (meta.unfree or false) || (if builtins.isList lic then builtins.any (x: !(x.free or true)) lic else if builtins.isAttrs lic then !(lic.free or true) else false); '
+        \\        'collectUnfree = depth: p: if depth <= 0 || !(builtins.isAttrs p) then [] else '
+        \\        '  let self = if isPkgUnfree p then [ (pkgs.lib.getName p) ] else []; '
+        \\        '      inputs = (p.buildInputs or []) ++ (p.propagatedBuildInputs or []) ++ (p.nativeBuildInputs or []) ++ (p.depsTargetTarget or []); '
+        \\        '      sub = builtins.concatMap (x: if builtins.isAttrs x && (x ? drvPath) then collectUnfree (depth - 1) x else []) inputs; '
+        \\        '  in self ++ sub; '
         \\        'evalOne = attr: let '
         \\        '  parts = builtins.filter builtins.isString (builtins.split "\\\\." attr); '
         \\        '  val = builtins.foldl\' (acc: k: if acc != null && builtins.isAttrs acc && builtins.hasAttr k acc then acc.${k} else null) pkgs parts; '
         \\        'in if val == null then { found = false; } else '
         \\        'let res = builtins.tryEval ( '
-        \\        '  let meta = val.meta or {}; lic = meta.license or {}; '
-        \\        '      isUnfree = (meta.unfree or false) || (if builtins.isList lic then builtins.any (x: !(x.free or true)) lic else if builtins.isAttrs lic then !(lic.free or true) else false); '
+        \\        '  let unfree_names = pkgs.lib.unique (collectUnfree 4 val); '
+        \\        '      isUnfree = (builtins.length unfree_names) > 0; '
         \\        '      drv = builtins.unsafeDiscardStringContext val.drvPath; '
         \\        '      out = builtins.unsafeDiscardStringContext val.outPath; '
         \\        '      ver = val.version or (builtins.parseDrvName (val.name or "")).version; '
-        \\        '  in builtins.seq drv (builtins.seq out { found = true; version = ver; unfree = isUnfree; inherit drv out; }) '
+        \\        '  in builtins.seq drv (builtins.seq out { found = true; version = ver; unfree = isUnfree; inherit unfree_names drv out; }) '
         \\        '); in if res.success then res.value else { found = false; }; '
         \\        'in builtins.listToAttrs (map (a: { name = a; value = evalOne a; }) ' + nix_attrs + ')'
         \\    )
@@ -908,9 +755,21 @@ pub fn writeResolveScript(
         \\        return {a: {"found": False, "err": err} for a in attrs}
         \\    return json.loads(p.stdout)
         \\
-        \\def is_cached(out_path):
-        \\    p = run([NIX, *NIX_FLAGS, "path-info", "--store", "https://cache.nixos.org", out_path], check=False)
-        \\    return p.returncode == 0
+        \\def batch_cached(out_paths):
+        \\    if not out_paths:
+        \\        return set()
+        \\    p = run([NIX, *NIX_FLAGS, "path-info", "--store", "https://cache.nixos.org", "--json", *out_paths], check=False)
+        \\    if not p.stdout.strip():
+        \\        return set()
+        \\    try:
+        \\        data = json.loads(p.stdout)
+        \\    except Exception:
+        \\        return set()
+        \\    if isinstance(data, dict):
+        \\        return {k for k, v in data.items() if v is not None}
+        \\    if isinstance(data, list):
+        \\        return {x["path"] for x in data if isinstance(x, dict) and x.get("path")}
+        \\    return set()
         \\
         \\def inspect_uncached(drv_path):
         \\    p = run([NIX, *NIX_FLAGS, "build", "--dry-run", "--option", "extra-platforms", "aarch64-linux x86_64-linux", f"{drv_path}^*"], check=False)
@@ -979,14 +838,21 @@ pub fn writeResolveScript(
         \\def download_and_hash(url):
         \\    with tempfile.TemporaryDirectory() as td:
         \\        hdr = os.path.join(td, "headers.txt")
-        \\        out = os.path.join(td, "file.bin")
-        \\        p = run(["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-D", hdr, "-o", out, url], check=False)
-        \\        if p.returncode != 0:
-        \\            return None, [], p.stderr.strip()[-300:]
+        \\        proc = subprocess.Popen(
+        \\            ["curl", "--proto", "=https", "--tlsv1.2", "-fsSL", "-D", hdr, url],
+        \\            stdout=subprocess.PIPE,
+        \\            stderr=subprocess.PIPE,
+        \\        )
         \\        h = hashlib.sha256()
-        \\        with open(out, "rb") as f:
-        \\            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-        \\                h.update(chunk)
+        \\        assert proc.stdout is not None
+        \\        for chunk in iter(lambda: proc.stdout.read(256 * 1024), b""):
+        \\            h.update(chunk)
+        \\        proc.stdout.close()
+        \\        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        \\        if proc.stderr is not None:
+        \\            proc.stderr.close()
+        \\        if proc.wait() != 0:
+        \\            return None, [], stderr_bytes.decode("utf-8", errors="replace").strip()[-300:]
         \\        hosts = []
         \\        u_host = urllib.parse.urlparse(url).hostname
         \\        if u_host:
@@ -1109,6 +975,16 @@ pub fn writeResolveScript(
         \\        for arch, nix_sys in (("arm64", "aarch64-linux"), ("x86_64", "x86_64-linux")):
         \\            eval_cache[(rev, arch)] = eval_nixpkgs_batch(rev, nar_hash, attrs, nix_sys)
         \\
+        \\cached_outs = set()
+        \\if eval_cache:
+        \\    all_outs = list(dict.fromkeys(
+        \\        info["out"]
+        \\        for per_pkg in eval_cache.values()
+        \\        for info in per_pkg.values()
+        \\        if info.get("found") and info.get("out")
+        \\    ))
+        \\    cached_outs = batch_cached(all_outs)
+        \\
         \\pkg_out = []
         \\for pkg in ([] if branch_rejected else req["packages"]):
         \\    origin = pkg["origin"]
@@ -1117,7 +993,8 @@ pub fn writeResolveScript(
         \\            rev, nar_hash, _ = explicit_map[pkg["rev"]]
         \\        else:
         \\            rev, nar_hash = head_rev, head_hash
-        \\        entry = {"name": pkg["name"], "status": "ok", "rev": rev, "unfree": False}
+        \\        entry = {"name": pkg["name"], "status": "ok", "rev": rev, "unfree": False, "unfree_names": []}
+        \\        unfree_seen = set()
         \\        found_any = False
         \\        failed = None
         \\        for arch, nix_sys in (("arm64", "aarch64-linux"), ("x86_64", "x86_64-linux")):
@@ -1128,7 +1005,11 @@ pub fn writeResolveScript(
         \\            entry["version"] = info["version"]
         \\            if info.get("unfree"):
         \\                entry["unfree"] = True
-        \\            if is_cached(info["out"]):
+        \\                for un in info.get("unfree_names", []):
+        \\                    if isinstance(un, str) and un and un not in unfree_seen:
+        \\                        unfree_seen.add(un)
+        \\                        entry["unfree_names"].append(un)
+        \\            if info["out"] in cached_outs:
         \\                entry[arch] = {"prebuilt": True, "downloads": []}
         \\            else:
         \\                ok_dl, dls, reason = inspect_uncached(info["drv"])
@@ -1215,6 +1096,83 @@ pub const VmResolver = struct {
     }
 };
 
+fn compactCommits(
+    a: std.mem.Allocator,
+    pkgs: []nix.ResolvedPackage,
+    commits: []const nix.NixpkgsCommit,
+) error{OutOfMemory}![]const nix.NixpkgsCommit {
+    var used: [nix.nixpkgs_max]bool = @splat(false);
+    var any_nixpkgs = false;
+    for (pkgs) |*p| switch (p.kind) {
+        .nixpkgs => |n| {
+            used[n.nixpkgs_index] = true;
+            any_nixpkgs = true;
+        },
+        .direct => {},
+    };
+    if (!any_nixpkgs) used[0] = true;
+
+    var remap: [nix.nixpkgs_max]u8 = @splat(0);
+    var final_commits: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
+    var final_len: usize = 0;
+    for (commits, 0..) |c, i| {
+        if (!used[i]) continue;
+        remap[i] = @intCast(final_len);
+        final_commits[final_len] = c;
+        final_len += 1;
+    }
+    for (pkgs) |*p| switch (p.kind) {
+        .nixpkgs => |*n| n.nixpkgs_index = remap[n.nixpkgs_index],
+        .direct => {},
+    };
+    return a.dupe(nix.NixpkgsCommit, final_commits[0..final_len]);
+}
+
+/// Zero-VM fast path: when `previous` already satisfies every package in `recipe` per
+/// `shouldKeepPrevious`, reconstructs and validates `nix.OwnedResolved` directly without spawning
+/// a resolve VM. Returns `null` when any package still requires live resolution.
+fn tryInstantResolve(
+    gpa: std.mem.Allocator,
+    recipe: *const Recipe,
+    previous: ?*const nix.Resolved,
+    mode: Mode,
+    scope: Scope,
+) Error!?nix.OwnedResolved {
+    const prev = previous orelse return null;
+    if (prev.nixpkgs.len == 0) return null;
+    for (recipe.packages()) |*rp| {
+        if (shouldKeepPrevious(rp, prev, mode, scope) == null) return null;
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var commits_buf: [nix.nixpkgs_max]nix.NixpkgsCommit = undefined;
+    commits_buf[0] = prev.nixpkgs[0];
+    var commits_len: usize = 1;
+
+    const pkgs = try a.alloc(nix.ResolvedPackage, recipe.packages().len);
+    for (recipe.packages(), pkgs) |*rp, *dst| {
+        const prev_pkg = shouldKeepPrevious(rp, prev, mode, scope) orelse return null;
+        dst.* = try copyPreviousPackage(a, prev_pkg, prev, &commits_buf, &commits_len);
+    }
+
+    const resolved: nix.Resolved = .{
+        .nix_version = try a.dupe(u8, prev.nix_version),
+        .nixpkgs = try compactCommits(a, pkgs, commits_buf[0..commits_len]),
+        .packages = pkgs,
+    };
+    for (std.enums.values(Arch)) |arch| {
+        _ = nix.buildHosts(recipe, &resolved, arch) catch return error.TooManyBuildHosts;
+    }
+    if (!nix.validateResolved(recipe, &resolved)) {
+        arena_state.deinit();
+        return null;
+    }
+    return .{ .arena = arena_state, .value = resolved };
+}
+
 /// Runs the isolated resolve VM using `cfg`, reads `/var/lib/ravine/recipe/resolved.json` from
 /// its ext4 disk, validates & merges with `previous`, and removes the temporary resolve disk.
 pub fn resolveInVm(
@@ -1227,6 +1185,7 @@ pub fn resolveInVm(
     report: *Report,
 ) Error!nix.OwnedResolved {
     report.* = .{};
+    if (try tryInstantResolve(gpa, recipe, previous, mode, scope)) |instant| return instant;
     const s = cfg.s;
     const hosts = nix.resolveHosts(recipe) catch return error.TooManyBuildHosts;
 
@@ -1340,29 +1299,12 @@ fn readGuestLogTail(gpa: std.mem.Allocator, s: *const Sys, disk_path: [:0]const 
 }
 
 const store = @import("store.zig");
-const c = std.c;
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
 fn copyBaseDisk(s: *const Sys, from: [:0]const u8, to: [:0]const u8) Error!void {
-    if (sys.is_darwin) {
-        if (clonefile(from.ptr, to.ptr, 0) == 0) return;
-    }
-    const src = s.open(from, .read) catch return error.IoFailed;
-    defer s.close(src);
-    const dst = s.open(to, .create_exclusive) catch return error.IoFailed;
-    defer s.close(dst);
-    errdefer s.unlink(to) catch |err| switch (err) {
-        error.WriteFailed => {},
+    sys.cloneOrCopy(s, from, to, null) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSpace, error.AlreadyExists, error.IoFailed => error.IoFailed,
     };
-    const buf = std.heap.page_allocator.alloc(u8, 1024 * 1024) catch return error.OutOfMemory;
-    defer std.heap.page_allocator.free(buf);
-    while (true) {
-        const n = s.readFull(src, buf) catch return error.IoFailed;
-        if (n == 0) break;
-        s.writeAll(dst, buf[0..n]) catch return error.IoFailed;
-        if (n < buf.len) break;
-    }
-    s.flush(dst) catch return error.IoFailed;
 }
 
 fn readLogTail(s: *const Sys, log_path: [:0]const u8, report: *Report) void {

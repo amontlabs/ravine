@@ -65,7 +65,9 @@ struct FleetWindowContent: View {
         .environment(
             \.fleetHost,
             FleetHostContext(host: host, secretsReadableByRoot: fleet.secretsReadableByHostRoot(host)))
-        .onChange(of: host) { _, _ in
+        .onChange(of: host, initial: true) { oldHost, newHost in
+            AppKitTracerBridge.shared.setActiveStore(store)
+            guard oldHost != newHost else { return }
             // Docks and confirmations name computers by number, which another host gives to others.
             shell.retainComputerDocks(in: [])
             shell.cancelConfirmation()

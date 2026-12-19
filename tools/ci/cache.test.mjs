@@ -2002,3 +2002,68 @@ test('planted fault: 1-byte mutations to check-bitrot files, anonymousImports, a
     assert.notEqual(afterBoundaryC, baseline, 'boundaryCPaths mutation must invalidate engine-preflight');
   });
 });
+
+test('CLI flag bounds check, batch-get --materialize-dir/--engine-plan-out, unresolved addAnonymousImport, and hashStagedDir containment', () => {
+  for (const args of [
+    ['get', 'design', '--root'],
+    ['get', 'design', '--cache-dir'],
+    ['put', 'design', '--verdict'],
+    ['put', 'design', '--verdict', 'ok', '--count'],
+    ['put', 'design', '--verdict', 'ok', '--count', '1', '--expected-key'],
+    ['batch-put', '--input'],
+    ['batch-get', 'design', '--materialize-dir'],
+    ['batch-get', 'design', '--engine-plan-out'],
+    ['batch-get', 'design', '--engine-plan-group'],
+  ]) {
+    const r = spawnSync(process.execPath, [CACHE_CLI, ...args], { encoding: 'utf8' });
+    assert.equal(r.status, 2, `expected exit 2 for [${args.join(' ')}], got ${r.status}`);
+  }
+
+  makeGranularEngineRepo(({ base, repo, cacheDir }) => {
+    const env = cleanEnv();
+    // Materialize + engine-plan-out in one batch-get call.
+    putCachedVerdict({
+      root: repo,
+      scope: 'design',
+      verdict: 'design sync: ok; node: 4 tests, 4 passed, 0 skipped or todo',
+      testCount: 4,
+      cacheDir,
+    });
+    const matDir = join(base, 'materialized');
+    const epOut = join(base, 'ep.json');
+    const bg = spawnSync(
+      process.execPath,
+      [CACHE_CLI, 'batch-get', 'design', 'workshop-tests', '--root', repo, '--cache-dir', cacheDir, '--materialize-dir', matDir, '--engine-plan-out', epOut, '--engine-plan-group', 'sims'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(bg.status, 0, bg.stderr);
+    assert.match(readFileSync(join(matDir, 'design.hit'), 'utf8'), /^cached \(design [0-9a-f]{12}\): design sync: ok/);
+    assert.match(readFileSync(join(matDir, 'workshop-tests.miss'), 'utf8'), /^[0-9a-f]{64}\n$/);
+    const ep = JSON.parse(readFileSync(epOut, 'utf8'));
+    assert.equal(ep.group, 'sims');
+    assert.equal(ep.graphOk, true);
+    assert.equal(ep.total, 6);
+
+    // Unresolved literal-named addAnonymousImport fails closed in parseEngineBuildZig.
+    const origBuild = readFileSync(join(repo, 'engine/build.zig'), 'utf8');
+    const badAnon = origBuild.replace(
+      'mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });',
+      'mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = gen_step.getOutput() });',
+    );
+    writeFileSync(join(repo, 'engine/build.zig'), badAnon);
+    const badGraph = parseEngineBuildZig(repo, repo);
+    assert.equal(badGraph.ok, false);
+    if (!badGraph.ok) assert.match(badGraph.reason, /unresolved literal addAnonymousImport\("guest_setup_sh"\)/);
+    writeFileSync(join(repo, 'engine/build.zig'), origBuild);
+
+    // hashStagedDir fails closed when parent symlink escapes repo root.
+    const outsideApp = join(base, 'outside-app');
+    mkdirSync(join(outsideApp, '.vm-out'), { recursive: true });
+    writeFileSync(join(outsideApp, '.vm-out/Image'), 'kernel');
+    rmSync(join(repo, 'app'), { recursive: true, force: true });
+    symlinkSync(outsideApp, join(repo, 'app'));
+    const escapedApp = getCachedVerdict({ root: repo, scope: 'app', cacheDir, env, toolchain: { platform: 'Linux x86_64', perl: '5', python3: '3' } });
+    assert.equal(escapedApp.cacheable, false);
+    assert.match(escapedApp.reason ?? '', /staged directory escapes repository root/);
+  });
+});

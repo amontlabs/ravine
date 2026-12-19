@@ -83,8 +83,37 @@ public final class LiveRavineClient: RavineClientProtocol {
         return RavineAcceptedResult()
     }
 
-    private func optI64(_ v: Int64?) -> RavineOptI64 {
-        RavineOptI64(present: v != nil, value: v ?? 0)
+    private func mutate(
+        _ str: String, _ call: (UInt64, RavineStr, UnsafeMutablePointer<RavineAccepted>) -> RavineStatus
+    ) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withRavineStr(str) { call(h, $0, out) } }
+    }
+
+    private func mutate(
+        _ strs: [String], _ call: (UInt64, UnsafeBufferPointer<RavineStr>, UnsafeMutablePointer<RavineAccepted>) -> RavineStatus
+    ) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withRavineStrs(strs) { call(h, $0, out) } }
+    }
+
+    private func optI64(_ v: Int64?) -> RavineOptI64 { RavineOptI64(present: v != nil, value: v ?? 0) }
+    private func readDecoded<T: Decodable>(_ type: T.Type, _ call: (UInt64, UnsafeMutablePointer<RavineBuf>) -> RavineStatus) throws(RavineError) -> T {
+        try RavineJSON.decode(type, from: read(call))
+    }
+    private func readRows<Row: Decodable>(_ type: Row.Type, _ call: (UInt64, UnsafeMutablePointer<RavineBuf>) -> RavineStatus) throws(RavineError) -> [Row] {
+        try RavineJSON.rows(type, from: read(call))
+    }
+    private func readText<T: Decodable>(_ type: T.Type, _ call: (UInt64, UnsafeMutablePointer<RavineBuf>) -> RavineStatus) throws(RavineError) -> T {
+        try RavineJSON.decodeText(type, from: read(call))
+    }
+
+    private func recordQueryParams(_ q: RecordQuery) -> (
+        computer: UInt64, since: RavineOptI64, until: RavineOptI64,
+        kinds: RavineOptU64, filter: Int32, limit: RavineOptU32, afterSeq: RavineOptU64
+    ) {
+        (q.computer ?? 0, optI64(q.sinceNs), optI64(q.untilNs),
+         RavineOptU64(present: q.kindBits != nil, value: q.kindBits ?? 0), q.filter.rawCode,
+         RavineOptU32(present: q.limit != nil, value: q.limit ?? 0),
+         RavineOptU64(present: q.afterSeq != nil, value: q.afterSeq ?? 0))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -92,16 +121,11 @@ public final class LiveRavineClient: RavineClientProtocol {
     // -----------------------------------------------------------------------------------------
 
     public func engineStatus() throws(RavineError) -> EngineStatus {
-        try RavineJSON.decode(EngineStatus.self, from: read { ravine_engine_status($0, $1) })
+        try readDecoded(EngineStatus.self) { ravine_engine_status($0, $1) }
     }
 
     public func engineStop(force: Bool = false, appManagedOnly: Bool = false) throws(RavineError) {
-        let raw = try handle.openRaw()
-        try RavineLibrary.withActiveCall { () throws(RavineError) in
-            let status = ravine_engine_stop(raw, force, appManagedOnly)
-            RavineLibrary.afterCall()
-            try checkStatus(status)
-        }
+        _ = try status { ravine_engine_stop($0, force, appManagedOnly) }
     }
 
     /// The whole state. Handed out whole, it clears a `resync` this client owed before it
@@ -180,176 +204,75 @@ public final class LiveRavineClient: RavineClientProtocol {
         }
     }
 
-    // -----------------------------------------------------------------------------------------
     // computers
-    // -----------------------------------------------------------------------------------------
-
     public func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(name) { ravine_computers_setup(h, $0, networkMode.rawCode, out) } }
+        try mutate(name) { ravine_computers_setup($0, $1, networkMode.rawCode, $2) }
     }
-
     public func computersSetup(name: String, networkMode: NetworkMode, copyIn: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in
-            withRavineStr(name) { n in
-                withImportSpec(copyIn) { ravine_computers_setup_with_copy_in(h, n, networkMode.rawCode, $0, out) }
-            }
-        }
+        try mutate(name) { h, n, out in withImportSpec(copyIn) { ravine_computers_setup_with_copy_in(h, n, networkMode.rawCode, $0, out) } }
     }
-
     public func computersImport(computer: UInt64, spec: ImportSpec) throws(RavineError) -> RavineAcceptedResult {
         try mutate { h, out in withImportSpec(spec) { ravine_computers_import(h, computer, $0, out) } }
     }
+    public func computersList() throws(RavineError) -> [ComputerSummary] { try readRows(ComputerSummary.self) { ravine_computers_list($0, $1) } }
+    public func computersGet(computer: UInt64) throws(RavineError) -> ComputerSummary { try readDecoded(ComputerSummary.self) { ravine_computers_get($0, computer, $1) } }
+    public func computersStart(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_computers_start($0, computer, $1) } }
+    public func computersStop(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_computers_stop($0, computer, $1) } }
+    public func computersPause(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_computers_pause($0, computer, $1) } }
+    public func computersResume(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_computers_resume($0, computer, $1) } }
+    public func computersDrop(computer: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_computers_drop($0, computer, $1) } }
+    public func computersSshInfo(computer: UInt64) throws(RavineError) -> SshInfo { try readDecoded(SshInfo.self) { ravine_computers_ssh_info($0, computer, $1) } }
 
-    public func computersList() throws(RavineError) -> [ComputerSummary] {
-        try RavineJSON.rows(ComputerSummary.self, from: read { ravine_computers_list($0, $1) })
-    }
-
-    public func computersGet(computer: UInt64) throws(RavineError) -> ComputerSummary {
-        try RavineJSON.decode(ComputerSummary.self, from: read { ravine_computers_get($0, computer, $1) })
-    }
-
-    public func computersStart(computer: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_computers_start($0, computer, $1) }
-    }
-
-    public func computersStop(computer: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_computers_stop($0, computer, $1) }
-    }
-
-    public func computersPause(computer: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_computers_pause($0, computer, $1) }
-    }
-
-    public func computersResume(computer: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_computers_resume($0, computer, $1) }
-    }
-
-    public func computersDrop(computer: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_computers_drop($0, computer, $1) }
-    }
-
-    public func computersSshInfo(computer: UInt64) throws(RavineError) -> SshInfo {
-        try RavineJSON.decode(SshInfo.self, from: read { ravine_computers_ssh_info($0, computer, $1) })
-    }
-
-    // -----------------------------------------------------------------------------------------
     // network
-    // -----------------------------------------------------------------------------------------
-
-    public func networkSetMode(computer: UInt64, mode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_network_set_mode($0, computer, mode.rawCode, $1) }
-    }
-
-    public func networkAllowHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(host) { ravine_network_allow_host(h, computer, $0, out) } }
-    }
-
-    public func networkRevokeHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(host) { ravine_network_revoke_host(h, computer, $0, out) } }
-    }
-
-    public func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(host) { ravine_network_read_host(h, computer, $0, out) } }
-    }
-
-    public func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(host) { ravine_network_unread_host(h, computer, $0, out) } }
-    }
-
-    public func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists {
-        try RavineJSON.decode(HostLists.self, from: read { ravine_network_list_hosts($0, computer, $1) })
-    }
+    public func networkSetMode(computer: UInt64, mode: NetworkMode) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_network_set_mode($0, computer, mode.rawCode, $1) } }
+    public func networkAllowHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { try mutate(host) { ravine_network_allow_host($0, computer, $1, $2) } }
+    public func networkRevokeHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { try mutate(host) { ravine_network_revoke_host($0, computer, $1, $2) } }
+    public func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { try mutate(host) { ravine_network_read_host($0, computer, $1, $2) } }
+    public func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { try mutate(host) { ravine_network_unread_host($0, computer, $1, $2) } }
+    public func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists { try readDecoded(HostLists.self) { ravine_network_list_hosts($0, computer, $1) } }
 
     public func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult {
         if rule.isServiceRule {
-            // A rule of a service names no host and no tool: one that does is not sent with them lost.
-            guard rule.host.isEmpty, !rule.isToolRule else {
-                throw .failed(.invalidArgument, message: "a service rule names no host or tool")
-            }
+            guard rule.host.isEmpty, !rule.isToolRule else { throw .failed(.invalidArgument, message: "a service rule names no host or tool") }
             return try networkAddServiceRule(computer: computer, rule: rule)
         }
-        guard rule.field == nil else {
-            throw .failed(.invalidArgument, message: "only a service rule names a field")
-        }
+        guard rule.field == nil else { throw .failed(.invalidArgument, message: "only a service rule names a field") }
         if rule.isToolRule {
-            // A tool rule names no method and no path: one that does is not sent with them lost.
-            guard rule.method.isEmpty, rule.path.isEmpty else {
-                throw .failed(.invalidArgument, message: "a tool rule names no method or path")
-            }
-            return try networkAddToolRule(
-                computer: computer, id: rule.id, action: rule.action, host: rule.host, tool: rule.tool, reason: rule.reason)
+            guard rule.method.isEmpty, rule.path.isEmpty else { throw .failed(.invalidArgument, message: "a tool rule names no method or path") }
+            return try networkAddToolRule(computer: computer, id: rule.id, action: rule.action, host: rule.host, tool: rule.tool, reason: rule.reason)
         }
-        return try mutate { h, out in
-            withRavineStrs([rule.id, rule.host, rule.method, rule.path, rule.reason]) { s in
-                ravine_network_add_rule(h, computer, s[0], rule.action.rawCode, s[1], s[2], s[3], s[4], out)
-            }
+        return try mutate([rule.id, rule.host, rule.method, rule.path, rule.reason]) { h, s, out in
+            ravine_network_add_rule(h, computer, s[0], rule.action.rawCode, s[1], s[2], s[3], s[4], out)
         }
     }
 
     private func networkAddServiceRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult {
-        let values = rule.field?.values ?? []
-        return try mutate { h, out in
-            withRavineStrs([rule.id, rule.method, rule.path, rule.reason, rule.field?.key ?? ""] + values) { s in
-                let rest = s.count > 5 ? UnsafeBufferPointer(rebasing: s[5...]) : UnsafeBufferPointer<RavineStr>(start: nil, count: 0)
-                return ravine_network_add_service_rule(
-                    h, computer, s[0], rule.action.rawCode, rule.service, s[1], s[2], s[4],
-                    rule.field?.op.rawCode ?? 0, rest.baseAddress, rest.count, s[3], out)
-            }
+        try mutate([rule.id, rule.method, rule.path, rule.reason, rule.field?.key ?? ""] + (rule.field?.values ?? [])) { h, s, out in
+            let rest = s.count > 5 ? UnsafeBufferPointer(rebasing: s[5...]) : UnsafeBufferPointer<RavineStr>(start: nil, count: 0)
+            return ravine_network_add_service_rule(
+                h, computer, s[0], rule.action.rawCode, rule.service, s[1], s[2], s[4],
+                rule.field?.op.rawCode ?? 0, rest.baseAddress, rest.count, s[3], out)
         }
     }
 
-    public func networkGrantService(computer: UInt64, port: UInt16, name: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(name) { ravine_network_grant_service(h, computer, port, $0, out) } }
+    public func networkGrantService(computer: UInt64, port: UInt16, name: String) throws(RavineError) -> RavineAcceptedResult { try mutate(name) { ravine_network_grant_service($0, computer, port, $1, $2) } }
+    public func networkRevokeService(computer: UInt64, port: UInt16) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_network_revoke_service($0, computer, port, $1) } }
+    public func networkAddToolRule(computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate([id, host, tool.kind, reason]) { h, s, out in ravine_network_add_tool_rule(h, computer, s[0], action.rawCode, s[1], tool.rawCode, s[2], s[3], out) }
     }
-
-    public func networkRevokeService(computer: UInt64, port: UInt16) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_network_revoke_service($0, computer, port, $1) }
-    }
-
-    public func networkAddToolRule(
-        computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String
-    ) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in
-            withRavineStrs([id, host, tool.kind, reason]) { s in
-                ravine_network_add_tool_rule(h, computer, s[0], action.rawCode, s[1], tool.rawCode, s[2], s[3], out)
-            }
-        }
-    }
-
-    public func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(id) { ravine_network_remove_rule(h, computer, $0, out) } }
-    }
-
-    public func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_network_ask_unlisted($0, computer, on, $1) }
-    }
-
+    public func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult { try mutate(id) { ravine_network_remove_rule($0, computer, $1, $2) } }
+    public func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_network_ask_unlisted($0, computer, on, $1) } }
     public func networkAnswerAsk(computer: UInt64, fingerprint: String, line: UInt32, action: AskAction, revision: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in
-            withRavineStr(fingerprint) { ravine_network_answer_ask(h, computer, $0, line, action.rawCode, revision, out) }
-        }
+        try mutate(fingerprint) { ravine_network_answer_ask($0, computer, $1, line, action.rawCode, revision, $2) }
     }
-
     public func networkDismissAsk(computer: UInt64, fingerprint: String, line: UInt32) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in
-            withRavineStr(fingerprint) { ravine_network_dismiss_ask(h, computer, $0, line, out) }
-        }
+        try mutate(fingerprint) { ravine_network_dismiss_ask($0, computer, $1, line, $2) }
     }
 
-    // -----------------------------------------------------------------------------------------
     // secrets
-    // -----------------------------------------------------------------------------------------
-
     public func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(RavineError) -> RavineAcceptedResult {
-        // The bytes are wiped on every way out: here when the handle is closed, else inside
-        // `consumeAndWipe`, under its lock, whatever the call does.
         let raw: UInt64
-        do {
-            raw = try handle.openRaw()
-        } catch {
-            value.wipe()
-            throw error
-        }
+        do { raw = try handle.openRaw() } catch { value.wipe(); throw error }
         return try value.consumeAndWipe { (bytes) throws(RavineError) -> RavineAcceptedResult in
             try mutate(raw: raw) { h, out in
                 withRavineStr(name) { nameStr in
@@ -362,208 +285,93 @@ public final class LiveRavineClient: RavineClientProtocol {
             }
         }
     }
+    public func secretsList() throws(RavineError) -> [SecretSummary] { try readRows(SecretSummary.self) { ravine_secrets_list($0, $1) } }
+    public func secretsAttach(secret: UInt64, computer: UInt64, envVar: String) throws(RavineError) -> RavineAcceptedResult { try mutate(envVar) { ravine_secrets_attach($0, secret, computer, $1, $2) } }
+    public func secretsDetach(secret: UInt64, computer: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_secrets_detach($0, secret, computer, $1) } }
+    public func secretsDelete(secret: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_secrets_delete($0, secret, $1) } }
 
-    public func secretsList() throws(RavineError) -> [SecretSummary] {
-        try RavineJSON.rows(SecretSummary.self, from: read { ravine_secrets_list($0, $1) })
-    }
-
-    public func secretsAttach(secret: UInt64, computer: UInt64, envVar: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(envVar) { ravine_secrets_attach(h, secret, computer, $0, out) } }
-    }
-
-    public func secretsDetach(secret: UInt64, computer: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_secrets_detach($0, secret, computer, $1) }
-    }
-
-    public func secretsDelete(secret: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_secrets_delete($0, secret, $1) }
-    }
-
-    // -----------------------------------------------------------------------------------------
     // checkpoints
-    // -----------------------------------------------------------------------------------------
-
     public func checkpointsCreate(computer: UInt64, label: String?) throws(RavineError) -> RavineAcceptedResult {
-        guard let label else {
-            // `{NULL, 0}` is no label; an empty text is a label of no bytes.
-            return try mutate { ravine_checkpoints_create($0, computer, RavineStr(ptr: nil, len: 0), $1) }
-        }
-        return try mutate { h, out in withRavineStr(label) { ravine_checkpoints_create(h, computer, $0, out) } }
+        try mutate { h, out in withOptionalRavineStr(label) { ravine_checkpoints_create(h, computer, $0, out) } }
     }
+    public func checkpointsList(computer: UInt64) throws(RavineError) -> [CheckpointRow] { try readRows(CheckpointRow.self) { ravine_checkpoints_list($0, computer, $1) } }
+    public func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_checkpoints_restore($0, computer, checkpoint, $1) } }
+    public func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult { try mutate(name) { ravine_checkpoints_fork($0, computer, checkpoint, $1, $2) } }
+    public func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] { try readRows(DiffRow.self) { ravine_checkpoints_diff($0, computer, from, to, $1) } }
 
-    public func checkpointsList(computer: UInt64) throws(RavineError) -> [CheckpointRow] {
-        try RavineJSON.rows(CheckpointRow.self, from: read { ravine_checkpoints_list($0, computer, $1) })
-    }
+    // links & ports
+    public func linksListPending() throws(RavineError) -> [LinkRow] { try readRows(LinkRow.self) { ravine_links_list_pending($0, $1) } }
+    public func linksApprove(link: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_links_approve($0, link, $1) } }
+    public func linksDeny(link: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_links_deny($0, link, $1) } }
+    public func portsList(computer: UInt64?) throws(RavineError) -> PortList { try readDecoded(PortList.self) { ravine_ports_list($0, computer ?? 0, $1) } }
+    public func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_ports_open($0, computer, guestPort, kind.rawCode, $1) } }
+    public func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult { try mutate { ravine_ports_close($0, port, $1) } }
+    public func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { try status { ravine_ports_grant($0, computer, first, last) } }
+    public func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult { try status { ravine_ports_revoke($0, computer, first, last) } }
 
-    public func checkpointsRestore(computer: UInt64, checkpoint: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_checkpoints_restore($0, computer, checkpoint, $1) }
-    }
-
-    public func checkpointsFork(computer: UInt64, checkpoint: UInt64, name: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(name) { ravine_checkpoints_fork(h, computer, checkpoint, $0, out) } }
-    }
-
-    public func checkpointsDiff(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> [DiffRow] {
-        try RavineJSON.rows(DiffRow.self, from: read { ravine_checkpoints_diff($0, computer, from, to, $1) })
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // links
-    // -----------------------------------------------------------------------------------------
-
-    public func linksListPending() throws(RavineError) -> [LinkRow] {
-        try RavineJSON.rows(LinkRow.self, from: read { ravine_links_list_pending($0, $1) })
-    }
-
-    public func linksApprove(link: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_links_approve($0, link, $1) }
-    }
-
-    public func linksDeny(link: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_links_deny($0, link, $1) }
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // ports
-    // -----------------------------------------------------------------------------------------
-
-    public func portsList(computer: UInt64?) throws(RavineError) -> PortList {
-        try RavineJSON.decode(PortList.self, from: read { ravine_ports_list($0, computer ?? 0, $1) })
-    }
-
-    public func portsOpen(computer: UInt64, guestPort: UInt16, kind: PortKind) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_ports_open($0, computer, guestPort, kind.rawCode, $1) }
-    }
-
-    public func portsClose(port: UInt64) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { ravine_ports_close($0, port, $1) }
-    }
-
-    public func portsGrant(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
-        try status { ravine_ports_grant($0, computer, first, last) }
-    }
-
-    public func portsRevoke(computer: UInt64, first: UInt16, last: UInt16) throws(RavineError) -> RavineAcceptedResult {
-        try status { ravine_ports_revoke($0, computer, first, last) }
-    }
-
-    // -----------------------------------------------------------------------------------------
     // record
-    // -----------------------------------------------------------------------------------------
-
     public func recordEntries(_ query: RecordQuery) throws(RavineError) -> [RecordEntry] {
-        let kinds = RavineOptU64(present: query.kindBits != nil, value: query.kindBits ?? 0)
-        let limit = RavineOptU32(present: query.limit != nil, value: query.limit ?? 0)
-        let afterSeq = RavineOptU64(present: query.afterSeq != nil, value: query.afterSeq ?? 0)
-        let data = try read {
-            ravine_record_query(
-                $0, query.computer ?? 0, optI64(query.sinceNs), optI64(query.untilNs), kinds,
-                query.filter.rawCode, limit, afterSeq, $1)
-        }
-        return RecordLine.decodeEntries(data, after: query.afterSeq)
+        let p = recordQueryParams(query)
+        return RecordLine.decodeEntries(try read { ravine_record_query($0, p.computer, p.since, p.until, p.kinds, p.filter, p.limit, p.afterSeq, $1) }, after: query.afterSeq)
     }
 
     public func recordEntries(_ query: RecordQuery, onPage: ([RecordEntry]) -> Void) throws(RavineError) {
         let raw = try handle.openRaw()
-        let kinds = RavineOptU64(present: query.kindBits != nil, value: query.kindBits ?? 0)
-        let limit = RavineOptU32(present: query.limit != nil, value: query.limit ?? 0)
-        let afterSeq = RavineOptU64(present: query.afterSeq != nil, value: query.afterSeq ?? 0)
-        let since = optI64(query.sinceNs)
-        let until = optI64(query.untilNs)
-        let status = withoutActuallyEscaping(onPage) { onPage -> Result<RavineStatus, RavineError> in
+        let p = recordQueryParams(query)
+        let result = withoutActuallyEscaping(onPage) { onPage -> Result<Void, RavineError> in
             let sink = RecordPageSink(after: query.afterSeq, onPage: onPage)
             let context = Unmanaged.passUnretained(sink).toOpaque()
-            return Result { () throws(RavineError) -> RavineStatus in
-                try RavineLibrary.withActiveCall { () throws(RavineError) -> RavineStatus in
+            return Result { () throws(RavineError) in
+                try RavineLibrary.withActiveCall { () throws(RavineError) in
                     let status = withExtendedLifetime(sink) {
                         ravine_record_query_pages(
-                            raw, query.computer ?? 0, since, until, kinds, query.filter.rawCode, limit, afterSeq,
+                            raw, p.computer, p.since, p.until, p.kinds, p.filter, p.limit, p.afterSeq,
                             { lines, len, ctx in
                                 guard let ctx else { return }
                                 Unmanaged<RecordPageSink>.fromOpaque(ctx).takeUnretainedValue().take(lines, len)
                             }, context)
                     }
                     RavineLibrary.afterCall()
-                    return status
+                    try checkStatus(status)
                 }
             }
         }
-        try checkStatus(try status.get())
+        try result.get()
     }
 
-    public func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead {
-        try RavineJSON.decode(RecordHead.self, from: read { ravine_record_head($0, computer ?? 0, $1) })
-    }
-
-    public func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify {
-        try RavineJSON.decode(RecordVerify.self, from: read { ravine_record_verify($0, computer ?? 0, $1) })
-    }
-
+    public func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { try readDecoded(RecordHead.self) { ravine_record_head($0, computer ?? 0, $1) } }
+    public func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { try readDecoded(RecordVerify.self) { ravine_record_verify($0, computer ?? 0, $1) } }
     public func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
-        let lim = RavineOptU32(present: limit != nil, value: limit ?? 0)
-        let after = RavineOptU64(present: afterLine != nil, value: afterLine ?? 0)
-        let data = try read { ravine_record_opinions($0, computer, lim, after, $1) }
-        return MatcherOpinion.decodeLines(data)
+        MatcherOpinion.decodeLines(try read {
+            ravine_record_opinions($0, computer, RavineOptU32(present: limit != nil, value: limit ?? 0), RavineOptU64(present: afterLine != nil, value: afterLine ?? 0), $1)
+        })
     }
 
-    // -----------------------------------------------------------------------------------------
     // receipts
-    // -----------------------------------------------------------------------------------------
-
     public func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary] {
-        try RavineJSON.rows(ReceiptSummary.self, from: read {
-            ravine_receipts_list($0, computer, optI64(sinceNs), optI64(untilNs), $1)
-        })
+        try readRows(ReceiptSummary.self) { ravine_receipts_list($0, computer, optI64(sinceNs), optI64(untilNs), $1) }
+    }
+    public func receiptsGet(receipt: UInt64) throws(RavineError) -> ReceiptDetail { try readDecoded(ReceiptDetail.self) { ravine_receipts_get($0, receipt, $1) } }
+    public func receiptsGetBetween(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> ReceiptDetail { try readDecoded(ReceiptDetail.self) { ravine_receipts_get_between($0, computer, from, to, $1) } }
+    public func receiptsExport(receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?) throws(RavineError) -> ExportOutput {
+        try export(destPath) { ravine_receipts_export($0, receipt, format.rawCode, includeRecord, includeDiffs, $1, $2) }
+    }
+    public func receiptsExportBetween(computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?) throws(RavineError) -> ExportOutput {
+        try export(destPath) { ravine_receipts_export_between($0, computer, from, to, format.rawCode, includeRecord, includeDiffs, $1, $2) }
     }
 
-    public func receiptsGet(receipt: UInt64) throws(RavineError) -> ReceiptDetail {
-        try RavineJSON.decode(ReceiptDetail.self, from: read { ravine_receipts_get($0, receipt, $1) })
-    }
-
-    public func receiptsGetBetween(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> ReceiptDetail {
-        try RavineJSON.decode(ReceiptDetail.self, from: read { ravine_receipts_get_between($0, computer, from, to, $1) })
-    }
-
-    public func receiptsExport(
-        receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?
-    ) throws(RavineError) -> ExportOutput {
-        try export(destPath) { h, dest, out in
-            ravine_receipts_export(h, receipt, format.rawCode, includeRecord, includeDiffs, dest, out)
-        }
-    }
-
-    public func receiptsExportBetween(
-        computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
-        destPath: String?
-    ) throws(RavineError) -> ExportOutput {
-        try export(destPath) { h, dest, out in
-            ravine_receipts_export_between(h, computer, from, to, format.rawCode, includeRecord, includeDiffs, dest, out)
-        }
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // extensions
-    // -----------------------------------------------------------------------------------------
-
-    public func extensionsList() throws(RavineError) -> ExtensionList {
-        try RavineJSON.decodeText(ExtensionList.self, from: read { ravine_extensions_list($0, $1) })
-    }
-
+    // extensions & panels
+    public func extensionsList() throws(RavineError) -> ExtensionList { try readText(ExtensionList.self) { ravine_extensions_list($0, $1) } }
     public func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect {
-        try ExtensionInspect.decode(read { h, out in
-            withRavineStr(id) { ravine_extensions_inspect(h, $0, computer ?? 0, out) }
-        })
+        try ExtensionInspect.decode(read { h, out in withRavineStr(id) { ravine_extensions_inspect(h, $0, computer ?? 0, out) } })
     }
-
     public func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult {
         let data: Data
         do {
             data = try read { h, out in
                 manifest.withUnsafeBytes { raw in
-                    // Never NULL, even for no bytes, which the engine refuses as text that is not JSON.
                     withUnsafePointer(to: CChar(0)) { none in
-                        let ptr = raw.baseAddress?.assumingMemoryBound(to: CChar.self) ?? none
-                        return ravine_extensions_import(h, RavineStr(ptr: ptr, len: raw.count), out)
+                        ravine_extensions_import(h, RavineStr(ptr: raw.baseAddress?.assumingMemoryBound(to: CChar.self) ?? none, len: raw.count), out)
                     }
                 }
             }
@@ -574,39 +382,13 @@ public final class LiveRavineClient: RavineClientProtocol {
         let imported = try RavineJSON.decode(ExtensionImported.self, from: data)
         return .imported(id: imported.id, digest: imported.digest)
     }
-
-    public func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in
-            withRavineStrs([id, shownDigest]) { s in ravine_extensions_install(h, computer, s[0], s[1], out) }
-        }
-    }
-
-    public func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in
-            withRavineStrs([id, shownDigest]) { s in ravine_extensions_enable(h, computer, s[0], s[1], out) }
-        }
-    }
-
-    public func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(id) { ravine_extensions_disable(h, computer, $0, out) } }
-    }
-
-    public func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in withRavineStr(id) { ravine_extensions_remove(h, $0, out) } }
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // panels
-    // -----------------------------------------------------------------------------------------
-
-    public func panelsList(where screen: PanelWhere?) throws(RavineError) -> PanelList {
-        try RavineJSON.decodeText(PanelList.self, from: read { ravine_panels_list($0, screen?.rawCode ?? 0, $1) })
-    }
-
+    public func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { try mutate([id, shownDigest]) { ravine_extensions_install($0, computer, $1[0], $1[1], $2) } }
+    public func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { try mutate([id, shownDigest]) { ravine_extensions_enable($0, computer, $1[0], $1[1], $2) } }
+    public func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult { try mutate(id) { ravine_extensions_disable($0, computer, $1, $2) } }
+    public func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult { try mutate(id) { ravine_extensions_remove($0, $1, $2) } }
+    public func panelsList(where screen: PanelWhere?) throws(RavineError) -> PanelList { try readText(PanelList.self) { ravine_panels_list($0, screen?.rawCode ?? 0, $1) } }
     public func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView {
-        try RavineJSON.decodeText(PanelView.self, from: read { h, out in
-            withRavineStrs([`extension`, panel]) { s in ravine_panels_show(h, computer, s[0], s[1], out) }
-        })
+        try readText(PanelView.self) { h, out in withRavineStrs([`extension`, panel]) { ravine_panels_show(h, computer, $0[0], $0[1], out) } }
     }
 
     /// An export, to `destPath` or, when it is nil, back as text. The library reads a path of no

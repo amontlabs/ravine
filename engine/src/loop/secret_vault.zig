@@ -45,6 +45,166 @@ pub const Entry = struct {
 /// The secret an orphan's placeholder names: none, as no secret is numbered 0.
 const orphan_id: api.SecretId = @fromBackingInt(0);
 
+/// Fixed-size zero-heap-allocation Wu-Manber 2-byte shift prefilter over active deduplicated
+/// forms (`len >= 4`), plus a 256-bit first-byte bitmap for short forms (`1 <= len < 4`).
+/// Wiped with `std.crypto.secureZero` on every vault mutation and `deinit`.
+const Prefilter = struct {
+    const hash_size: usize = 4096;
+    const hash_mask: u16 = hash_size - 1;
+    const max_long: usize = 1024;
+    const max_short: usize = 128;
+    const none: u16 = std.math.maxInt(u16);
+
+    shift: [hash_size]u8 = @splat(0),
+    bucket_head: [hash_size]u16 = @splat(none),
+    form_entry: [max_long]u16 = @splat(0),
+    form_slot: [max_long]u8 = @splat(0),
+    form_next: [max_long]u16 = @splat(none),
+    short_first: [4]u64 = @splat(0),
+    short_entry: [max_short]u16 = @splat(0),
+    short_slot: [max_short]u8 = @splat(0),
+    long_len: u16 = 0,
+    short_len: u16 = 0,
+    min_len: u8 = 0,
+    indexed_entries: usize = 0,
+    overflow: bool = false,
+
+    inline fn hash2(b0: u8, b1: u8) u16 {
+        return (((@as(u16, b0) << 5) ^ @as(u16, b1)) ^ (@as(u16, b0) >> 3)) & hash_mask;
+    }
+
+    fn wipe(pf: *Prefilter) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(pf));
+    }
+
+    fn rebuild(pf: *Prefilter, entries: []const *Entry) void {
+        pf.wipe();
+        @memset(&pf.bucket_head, none);
+        @memset(&pf.form_next, none);
+
+        var min_len: usize = 255;
+        var used_count: usize = 0;
+
+        for (entries, 0..) |e, ei| {
+            if (!e.used) continue;
+            if (e.len == 0) {
+                e.forms.indexed = true;
+                continue;
+            }
+            if (ei > std.math.maxInt(u16)) {
+                pf.overflow = true;
+                continue;
+            }
+            used_count += 1;
+            const entry_idx: u16 = @intCast(ei);
+            const non_redundant = e.forms.searchSlots();
+            for (non_redundant.slots[0..non_redundant.len]) |slot| {
+                const form = e.forms.sliceAt(slot);
+                if (form.len == 0) continue;
+                if (form.len < 4) {
+                    if (pf.hasShort(entries, form)) continue;
+                    if (pf.short_len >= max_short) {
+                        pf.overflow = true;
+                        continue;
+                    }
+                    const idx = pf.short_len;
+                    pf.short_entry[idx] = entry_idx;
+                    pf.short_slot[idx] = slot;
+                    pf.short_len += 1;
+                    const fb = form[0];
+                    pf.short_first[fb >> 6] |= @as(u64, 1) << @intCast(fb & 63);
+                } else {
+                    if (pf.hasLong(entries, form)) continue;
+                    if (pf.long_len >= max_long) {
+                        pf.overflow = true;
+                        continue;
+                    }
+                    const idx = pf.long_len;
+                    pf.form_entry[idx] = entry_idx;
+                    pf.form_slot[idx] = slot;
+                    pf.long_len += 1;
+                    if (form.len < min_len) min_len = form.len;
+                }
+            }
+            e.forms.indexed = true;
+        }
+
+        pf.indexed_entries = used_count;
+        if (pf.overflow or pf.long_len == 0) return;
+
+        const m: usize = min_len;
+        pf.min_len = @intCast(m);
+        @memset(&pf.shift, @intCast(m - 1));
+
+        for (0..pf.long_len) |fi| {
+            const form = entries[pf.form_entry[fi]].forms.sliceAt(pf.form_slot[fi]);
+            const prefix = form[0..m];
+            var j: usize = 0;
+            while (j + 1 < m) : (j += 1) {
+                const h = hash2(prefix[j], prefix[j + 1]);
+                const dist: u8 = @intCast((m - 2) - j);
+                if (dist < pf.shift[h]) pf.shift[h] = dist;
+            }
+            const bh = hash2(prefix[m - 2], prefix[m - 1]);
+            pf.form_next[fi] = pf.bucket_head[bh];
+            pf.bucket_head[bh] = @intCast(fi);
+        }
+    }
+
+    fn hasLong(pf: *const Prefilter, entries: []const *Entry, form: []const u8) bool {
+        for (0..pf.long_len) |i| {
+            const existing = entries[pf.form_entry[i]].forms.sliceAt(pf.form_slot[i]);
+            if (std.mem.eql(u8, existing, form)) return true;
+        }
+        return false;
+    }
+
+    fn hasShort(pf: *const Prefilter, entries: []const *Entry, form: []const u8) bool {
+        for (0..pf.short_len) |i| {
+            const existing = entries[pf.short_entry[i]].forms.sliceAt(pf.short_slot[i]);
+            if (std.mem.eql(u8, existing, form)) return true;
+        }
+        return false;
+    }
+
+    fn appearsIn(pf: *const Prefilter, entries: []const *Entry, text: []const u8) bool {
+        if (pf.long_len > 0 and text.len >= pf.min_len) {
+            const m: usize = pf.min_len;
+            var pos: usize = m - 1;
+            while (pos < text.len) {
+                const h = hash2(text[pos - 1], text[pos]);
+                const sh = pf.shift[h];
+                if (sh > 0) {
+                    pos += sh;
+                    continue;
+                }
+                const start = pos + 1 - m;
+                var cur = pf.bucket_head[h];
+                while (cur != none) {
+                    const form = entries[pf.form_entry[cur]].forms.sliceAt(pf.form_slot[cur]);
+                    if (start + form.len <= text.len and std.mem.eql(u8, text[start..][0..form.len], form)) {
+                        return true;
+                    }
+                    cur = pf.form_next[cur];
+                }
+                pos += 1;
+            }
+        }
+        if (pf.short_len > 0) {
+            for (text, 0..) |b, i| {
+                if ((pf.short_first[b >> 6] & (@as(u64, 1) << @intCast(b & 63))) == 0) continue;
+                for (0..pf.short_len) |si| {
+                    const form = entries[pf.short_entry[si]].forms.sliceAt(pf.short_slot[si]);
+                    if (i + form.len <= text.len and std.mem.eql(u8, text[i..][0..form.len], form)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+};
+
 pub const Vault = struct {
     gpa: std.mem.Allocator,
     /// Fixed backing slab for the vault's first `limits.secrets` entries, allocated once so
@@ -55,6 +215,8 @@ pub const Vault = struct {
     /// Every entry, each allocated once and never moved: `value` hands out slices into them.
     /// `entries.items[0..base.len]` point into `base`; any beyond were added by `reserve`.
     entries: std.ArrayList(*Entry),
+    /// Fixed-size zero-alloc Wu-Manber prefilter over active forms; wiped with `secureZero`.
+    pf: Prefilter = .{},
 
     /// Allocates and zeroes a reusable base slab of `limits.secrets` entries.
     pub fn allocBase(gpa: std.mem.Allocator) error{OutOfMemory}![]Entry {
@@ -101,6 +263,7 @@ pub const Vault = struct {
     }
 
     pub fn deinit(self: *Vault) void {
+        self.pf.wipe();
         for (self.entries.items, 0..) |e, i| {
             if (e.used) wipe(e);
             if (i >= self.base.len) self.gpa.destroy(e);
@@ -119,6 +282,21 @@ pub const Vault = struct {
         e.used = false;
     }
 
+    fn rebuildIndex(self: *Vault) void {
+        self.pf.rebuild(self.entries.items);
+    }
+
+    fn indexFresh(self: *const Vault) bool {
+        if (self.pf.overflow) return false;
+        var used: usize = 0;
+        for (self.entries.items) |e| {
+            if (!e.used or e.len == 0) continue;
+            if (!e.forms.indexed) return false;
+            used += 1;
+        }
+        return used == self.pf.indexed_entries;
+    }
+
     /// Makes sure one more value can be kept without allocating: called before an input that
     /// may add a secret is applied, so that once it is durable its value always has a place.
     pub fn reserve(self: *Vault) error{OutOfMemory}!void {
@@ -129,6 +307,7 @@ pub const Vault = struct {
     /// Frees the entries past the vault's first `limits.secrets` that hold no value: a room
     /// `reserve` made for an add that did not happen. It allocates nothing.
     pub fn trim(self: *Vault) void {
+        var trimmed = false;
         var i = self.entries.items.len;
         while (i > self.base.len) {
             i -= 1;
@@ -136,7 +315,9 @@ pub const Vault = struct {
             if (e.used) continue;
             _ = self.entries.swapRemove(i);
             self.gpa.destroy(e);
+            trimmed = true;
         }
+        if (trimmed) self.rebuildIndex();
     }
 
     fn free(self: *Vault) ?*Entry {
@@ -168,6 +349,7 @@ pub const Vault = struct {
         @memcpy(e.bytes[0..bytes.len], bytes);
         e.len = @intCast(bytes.len);
         e.forms.fill(e.bytes[0..bytes.len]);
+        self.rebuildIndex();
     }
 
     /// Keeps `value` as the live value of `id`. A value already kept for `id` stays: a repeated
@@ -205,34 +387,46 @@ pub const Vault = struct {
             if (other == e or !other.used) continue;
             if (std.mem.eql(u8, other.bytes[0..other.len], e.bytes[0..e.len])) {
                 wipe(e);
+                self.rebuildIndex();
                 return null;
             }
         }
         e.kind = .tombstone;
+        self.rebuildIndex();
         return e.bytes[0..e.len];
     }
 
     /// Wipes every value kept for `id`, live or a tombstone.
     pub fn remove(self: *Vault, id: api.SecretId) void {
+        var changed = false;
         for (self.entries.items) |e| {
             if (!e.used or e.id != id) continue;
             switch (e.kind) {
-                .live, .tombstone => wipe(e),
+                .live, .tombstone => {
+                    wipe(e);
+                    changed = true;
+                },
                 .orphan => {},
             }
         }
+        if (changed) self.rebuildIndex();
     }
 
     /// Wipes the tombstone of `id`: you said its secret is revoked, so the value is no longer
     /// searched for. A live value is never erased this way.
     pub fn erase(self: *Vault, id: api.SecretId) void {
+        var changed = false;
         for (self.entries.items) |e| {
             if (!e.used or e.id != id) continue;
             switch (e.kind) {
-                .tombstone => wipe(e),
+                .tombstone => {
+                    wipe(e);
+                    changed = true;
+                },
                 .live, .orphan => {},
             }
         }
+        if (changed) self.rebuildIndex();
     }
 
     /// The live value kept for `id`, for the driver that hands it to a computer's boundary.
@@ -262,6 +456,11 @@ pub const Vault = struct {
         return n;
     }
 
+    /// Whether no live, tombstone, or orphan values are currently searched for.
+    pub fn isEmpty(self: *const Vault) bool {
+        return self.searched() == 0;
+    }
+
     /// Whether every secret of `secrets` has its live value here (`VaultGate`). While one has
     /// none, the engine cannot tell what to take out of text from a computer.
     pub fn completeFor(self: *const Vault, secrets: []const api.SecretRow) bool {
@@ -272,6 +471,11 @@ pub const Vault = struct {
     /// Whether any value searched for appears in `text`: as it is, as JSON writes it inside a
     /// string, or in base64, standard or URL-safe, padded or not.
     pub fn appearsIn(self: *const Vault, text: []const u8) bool {
+        if (text.len == 0) return false;
+        if (self.indexFresh()) {
+            if (self.pf.indexed_entries == 0) return false;
+            return self.pf.appearsIn(self.entries.items, text);
+        }
         for (self.entries.items) |e| {
             if (!e.used or e.len == 0) continue;
             if (e.forms.foundIn(text)) return true;
@@ -285,60 +489,197 @@ pub const Vault = struct {
     /// only touch stay two. So no byte of a value is ever left, even of one that starts inside
     /// another's match, and a placeholder already written is never searched again.
     pub fn redact(self: *const Vault, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
-        // Only the forms found in `text` are kept, each a copy wiped before it is freed.
-        var present: std.ArrayList(Present) = .empty;
+        if (text.len == 0 or !self.appearsIn(text)) return gpa.dupe(u8, text);
+
+        // Borrow matching deduplicated forms directly from `self.entries` (zero secret dupes).
+        var present: std.ArrayList(BorrowedForm) = .empty;
+        defer present.deinit(gpa);
+        var intervals: std.ArrayList(Interval) = .empty;
+        defer intervals.deinit(gpa);
+        var pi_heap: std.ArrayList(u16) = .empty;
         defer {
-            for (present.items) |p| {
-                std.crypto.secureZero(u8, p.form);
-                gpa.free(p.form);
-            }
-            present.deinit(gpa);
+            if (pi_heap.items.len > 0) std.crypto.secureZero(u8, std.mem.sliceAsBytes(pi_heap.items));
+            pi_heap.deinit(gpa);
         }
+        var pi_stack: [512]u16 = undefined;
+        defer std.crypto.secureZero(u8, std.mem.sliceAsBytes(&pi_stack));
+
+        var ord: usize = 0;
         for (self.entries.items) |e| {
             if (!e.used or e.len == 0) continue;
             for (e.forms.slices()) |form| {
-                if (form.len == 0 or std.mem.indexOf(u8, text, form) == null) continue;
-                const copy = try gpa.dupe(u8, form);
-                present.append(gpa, .{ .form = copy, .id = e.id }) catch |err| {
-                    std.crypto.secureZero(u8, copy);
-                    gpa.free(copy);
-                    return err;
-                };
+                const my_ord = ord;
+                ord += 1;
+                if (form.len == 0 or form.len > text.len) continue;
+                const first_pos = std.mem.indexOf(u8, text, form) orelse continue;
+                const dup = for (present.items) |p| {
+                    if (std.mem.eql(u8, p.form, form)) break true;
+                } else false;
+                if (dup) continue;
+                try present.append(gpa, .{ .form = form, .id = e.id, .ord = my_ord });
+                try collectMatchesKmp(gpa, text, first_pos, form, e.id, my_ord, &pi_stack, &pi_heap, &intervals);
             }
         }
-        // The size of the copy first, then the copy: a buffer that may hold a value is never
-        // grown, which would leave the old one freed and not wiped.
-        var size: usize = 0;
-        var i: usize = 0;
-        while (i < text.len) {
-            if (runAt(present.items, text, i)) |run| {
-                size += api.placeholder(run.id).slice().len;
-                i = run.end;
+
+        if (intervals.items.len == 0) return gpa.dupe(u8, text);
+
+        std.mem.sort(Interval, intervals.items, {}, Interval.lessThan);
+
+        // Coalesce strictly overlapping intervals (`next.start < cur.end`); touching ones stay two.
+        var merged_len: usize = 0;
+        for (intervals.items) |iv| {
+            if (merged_len > 0 and iv.start < intervals.items[merged_len - 1].end) {
+                const cur = &intervals.items[merged_len - 1];
+                if (iv.end > cur.end) cur.end = iv.end;
+                if (iv.beats(cur)) {
+                    cur.best_len = iv.best_len;
+                    cur.best_start = iv.best_start;
+                    cur.best_ord = iv.best_ord;
+                    cur.best_id = iv.best_id;
+                }
             } else {
-                size += 1;
-                i += 1;
+                intervals.items[merged_len] = iv;
+                merged_len += 1;
             }
+        }
+        const merged = intervals.items[0..merged_len];
+
+        // Compute final length once, then allocate and copy in one pass (no reallocation).
+        var size: usize = text.len;
+        for (merged) |iv| {
+            size = size - (iv.end - iv.start) + api.placeholder(iv.best_id).slice().len;
         }
         const out = try gpa.alloc(u8, size);
         var o: usize = 0;
-        i = 0;
-        while (i < text.len) {
-            if (runAt(present.items, text, i)) |run| {
-                const ph = api.placeholder(run.id);
-                const bytes = ph.slice();
-                @memcpy(out[o..][0..bytes.len], bytes);
-                o += bytes.len;
-                i = run.end;
-            } else {
-                out[o] = text[i];
-                o += 1;
-                i += 1;
+        var pos: usize = 0;
+        for (merged) |iv| {
+            const plain_len = iv.start - pos;
+            if (plain_len > 0) {
+                @memcpy(out[o..][0..plain_len], text[pos..iv.start]);
+                o += plain_len;
             }
+            const ph = api.placeholder(iv.best_id);
+            const bytes = ph.slice();
+            @memcpy(out[o..][0..bytes.len], bytes);
+            o += bytes.len;
+            pos = iv.end;
+        }
+        const tail_len = text.len - pos;
+        if (tail_len > 0) {
+            @memcpy(out[o..][0..tail_len], text[pos..]);
+            o += tail_len;
         }
         std.debug.assert(o == size);
         return out;
     }
 };
+
+const BorrowedForm = struct { form: []const u8, id: api.SecretId, ord: usize };
+
+const Interval = struct {
+    start: usize,
+    end: usize,
+    best_len: usize,
+    best_start: usize,
+    best_ord: usize,
+    best_id: api.SecretId,
+
+    fn lessThan(_: void, a: Interval, b: Interval) bool {
+        if (a.start != b.start) return a.start < b.start;
+        if (a.end != b.end) return a.end < b.end;
+        return a.best_ord < b.best_ord;
+    }
+
+    fn beats(a: Interval, b: *const Interval) bool {
+        if (a.best_len != b.best_len) return a.best_len > b.best_len;
+        if (a.best_start != b.best_start) return a.best_start < b.best_start;
+        return a.best_ord < b.best_ord;
+    }
+};
+
+/// Finds every occurrence of `pattern` in `text[first_pos..]` in linear O(|text| + |pattern|)
+/// time via KMP, merging strictly overlapping occurrences of this pattern on the fly so even
+/// degenerate inputs (64 KiB of one repeated byte) emit a single interval.
+fn collectMatchesKmp(
+    gpa: std.mem.Allocator,
+    text: []const u8,
+    first_pos: usize,
+    pattern: []const u8,
+    id: api.SecretId,
+    ord: usize,
+    pi_stack: *[512]u16,
+    pi_heap: *std.ArrayList(u16),
+    out: *std.ArrayList(Interval),
+) error{OutOfMemory}!void {
+    const m = pattern.len;
+    if (m == 1) {
+        const needle = pattern[0];
+        var i = first_pos;
+        while (std.mem.indexOfScalarPos(u8, text, i, needle)) |at| {
+            try out.append(gpa, .{
+                .start = at,
+                .end = at + 1,
+                .best_len = 1,
+                .best_start = at,
+                .best_ord = ord,
+                .best_id = id,
+            });
+            i = at + 1;
+        }
+        return;
+    }
+
+    const pi: []u16 = if (m <= pi_stack.len) pi_stack[0..m] else blk: {
+        try pi_heap.resize(gpa, m);
+        break :blk pi_heap.items[0..m];
+    };
+    pi[0] = 0;
+    var k: usize = 0;
+    for (1..m) |i| {
+        while (k > 0 and pattern[k] != pattern[i]) k = pi[k - 1];
+        if (pattern[k] == pattern[i]) k += 1;
+        pi[i] = @intCast(k);
+    }
+
+    var cur: ?Interval = null;
+    var q: usize = 0;
+    var i: usize = first_pos;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        while (q > 0 and pattern[q] != c) q = pi[q - 1];
+        if (pattern[q] == c) q += 1;
+        if (q == m) {
+            const start = i + 1 - m;
+            const end = i + 1;
+            if (cur) |*c_iv| {
+                if (start < c_iv.end) {
+                    c_iv.end = end;
+                } else {
+                    try out.append(gpa, c_iv.*);
+                    c_iv.* = .{
+                        .start = start,
+                        .end = end,
+                        .best_len = m,
+                        .best_start = start,
+                        .best_ord = ord,
+                        .best_id = id,
+                    };
+                }
+            } else {
+                cur = .{
+                    .start = start,
+                    .end = end,
+                    .best_len = m,
+                    .best_start = start,
+                    .best_ord = ord,
+                    .best_id = id,
+                };
+            }
+            q = pi[q - 1];
+        }
+    }
+    if (cur) |c_iv| try out.append(gpa, c_iv);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Keychain items
@@ -431,50 +772,19 @@ pub fn parseAccount(text: []const u8) ?Account {
     return .{ .history = history, .id = @fromBackingInt(id) };
 }
 
-/// A form of a value found in a text, and the secret whose value it is.
-const Present = struct { form: []u8, id: api.SecretId };
-
-/// The longest form that starts at `at`, if any.
-fn longestAt(present: []const Present, text: []const u8, at: usize) ?Present {
-    var best: ?Present = null;
-    for (present) |p| {
-        if (!std.mem.startsWith(u8, text[at..], p.form)) continue;
-        if (best) |b| if (b.form.len >= p.form.len) continue;
-        best = p;
-    }
-    return best;
-}
-
-const Run = struct { end: usize, id: api.SecretId };
-
-/// The run of matches that starts at `at`, when a form starts there: it reaches as far as any
-/// match that starts inside it, and is named by its longest match.
-fn runAt(present: []const Present, text: []const u8, at: usize) ?Run {
-    const first = longestAt(present, text, at) orelse return null;
-    var end = at + first.form.len;
-    var best = first;
-    var j = at + 1;
-    while (j < end) : (j += 1) {
-        const p = longestAt(present, text, j) orelse continue;
-        end = @max(end, j + p.form.len);
-        if (p.form.len > best.form.len) best = p;
-    }
-    return .{ .end = end, .id = best.id };
-}
-
-/// The forms of one value that are looked for.
 /// Every form of one value the vault looks for: as it is, as JSON writes it inside a string, and in
-/// base64. Wiped after use.
+/// base64 (standard and URL-safe; unpadded variants are slices of the padded buffers). Wiped after use.
 pub const Forms = struct {
     raw: []const u8,
     json_buf: [api.SecretValue.capacity * 6]u8,
     json_len: usize,
-    /// In base64, standard and URL-safe, padded and not: a URL or a token carries a value in
-    /// any of them.
-    b64_bufs: [b64_codecs.len][std.base64.standard.Encoder.calcSize(api.SecretValue.capacity)]u8,
-    b64_lens: [b64_codecs.len]usize,
-
-    const b64_codecs = .{ std.base64.standard, std.base64.standard_no_pad, std.base64.url_safe, std.base64.url_safe_no_pad };
+    /// Standard (index 0) and URL-safe (index 1) padded base64; unpadded forms are slices
+    /// `b64_bufs[i][0..b64_unpadded_len]`, halving buffer storage.
+    b64_bufs: [2][std.base64.standard.Encoder.calcSize(api.SecretValue.capacity)]u8,
+    b64_lens: [2]usize,
+    b64_unpadded_len: usize,
+    /// True once `Vault.rebuildIndex` has indexed this entry into `Vault.pf`.
+    indexed: bool,
 
     pub fn fill(f: *Forms, v: []const u8) void {
         f.raw = v;
@@ -484,30 +794,78 @@ pub const Forms = struct {
             error.WriteFailed => @panic("a value's JSON form is longer than six bytes for each of its own"),
         };
         f.json_len = w.end;
-        inline for (b64_codecs, 0..) |codec, i| f.b64_lens[i] = codec.Encoder.encode(&f.b64_bufs[i], v).len;
+        f.b64_lens[0] = std.base64.standard.Encoder.encode(&f.b64_bufs[0], v).len;
+        f.b64_lens[1] = std.base64.url_safe.Encoder.encode(&f.b64_bufs[1], v).len;
+        f.b64_unpadded_len = std.base64.standard_no_pad.Encoder.calcSize(v.len);
+        f.indexed = false;
     }
 
-    pub fn slices(f: *const Forms) [2 + b64_codecs.len][]const u8 {
-        var out: [2 + b64_codecs.len][]const u8 = undefined;
-        out[0] = f.raw;
-        out[1] = f.json_buf[0..f.json_len];
-        for (&f.b64_bufs, f.b64_lens, out[2..]) |*buf, len, *o| o.* = buf[0..len];
-        return out;
+    pub fn sliceAt(f: *const Forms, slot: u8) []const u8 {
+        return switch (slot) {
+            0 => f.raw,
+            1 => f.json_buf[0..f.json_len],
+            2 => f.b64_bufs[0][0..f.b64_lens[0]],
+            3 => f.b64_bufs[0][0..f.b64_unpadded_len],
+            4 => f.b64_bufs[1][0..f.b64_lens[1]],
+            5 => f.b64_bufs[1][0..f.b64_unpadded_len],
+            else => "",
+        };
+    }
+
+    pub fn slices(f: *const Forms) [6][]const u8 {
+        return .{
+            f.raw,
+            f.json_buf[0..f.json_len],
+            f.b64_bufs[0][0..f.b64_lens[0]],
+            f.b64_bufs[0][0..f.b64_unpadded_len],
+            f.b64_bufs[1][0..f.b64_lens[1]],
+            f.b64_bufs[1][0..f.b64_unpadded_len],
+        };
+    }
+
+    /// Minimal non-redundant form slots for boolean presence search (`appearsIn`/`foundIn`):
+    /// padded base64 always begins with its unpadded prefix, so checking unpadded is exact.
+    fn searchSlots(f: *const Forms) struct { slots: [4]u8, len: usize } {
+        var slots: [4]u8 = undefined;
+        var n: usize = 0;
+        if (f.raw.len > 0) {
+            slots[n] = 0;
+            n += 1;
+        }
+        const j = f.json_buf[0..f.json_len];
+        if (j.len > 0 and !std.mem.eql(u8, j, f.raw)) {
+            slots[n] = 1;
+            n += 1;
+        }
+        const b0 = f.b64_bufs[0][0..f.b64_unpadded_len];
+        if (b0.len > 0 and !std.mem.eql(u8, b0, f.raw) and !std.mem.eql(u8, b0, j)) {
+            slots[n] = 3;
+            n += 1;
+        }
+        const b1 = f.b64_bufs[1][0..f.b64_unpadded_len];
+        if (b1.len > 0 and !std.mem.eql(u8, b1, b0) and !std.mem.eql(u8, b1, f.raw) and !std.mem.eql(u8, b1, j)) {
+            slots[n] = 5;
+            n += 1;
+        }
+        return .{ .slots = slots, .len = n };
     }
 
     /// Whether any form is in `text`. An empty value is in none.
     pub fn foundIn(f: *const Forms, text: []const u8) bool {
-        for (f.slices()) |form| {
+        const s = f.searchSlots();
+        for (s.slots[0..s.len]) |slot| {
+            const form = f.sliceAt(slot);
             if (form.len > 0 and std.mem.indexOf(u8, text, form) != null) return true;
         }
         return false;
     }
 
     /// Wipes what `fill` wrote, and only that: the rest of each buffer never held a byte of a
-    /// value, and wiping all 46 KiB of it would cost far more than the search it served.
+    /// value, and wiping all buffers whole would cost far more than the search it served.
     pub fn wipe(f: *Forms) void {
         std.crypto.secureZero(u8, f.json_buf[0..f.json_len]);
         for (&f.b64_bufs, f.b64_lens) |*buf, len| std.crypto.secureZero(u8, buf[0..len]);
+        f.indexed = false;
     }
 };
 

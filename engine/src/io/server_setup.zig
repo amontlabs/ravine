@@ -20,6 +20,9 @@ const builtin = @import("builtin");
 const sys = @import("sys.zig");
 const hosts = @import("hosts.zig");
 const remote = @import("remote.zig");
+const proc = @import("proc.zig");
+const socket = @import("socket.zig");
+const tar = @import("tar.zig");
 
 const c = std.c;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -31,7 +34,7 @@ const output_max = 64 * 1024;
 /// Maximum bytes allowed for a single bundled payload file (512 MiB, well under ustar's 8 GiB limit).
 const payload_file_max: u64 = 512 * 1024 * 1024;
 /// POSIX ustar block size.
-const tar_block = 512;
+const tar_block = tar.block;
 
 /// Whether `v` is a valid Ravine version word: 1 to 64 bytes of `[0-9A-Za-z._-]`, no `..`, no `/`,
 /// and not starting with `-` or `.` so no remote tool reads it as a flag or hidden path.
@@ -764,10 +767,13 @@ pub fn checkServer(gpa: std.mem.Allocator, opts: CheckOptions) CheckError!CheckR
     const cmd_plain = [_][]const u8{ "sh", "-s" };
     const command: []const []const u8 = if (opts.remote_data_dir != null) &cmd_with_data else &cmd_plain;
 
-    const ran = try runScriptSession(gpa, ssh_z, opts.ssh_target, command, opts.connect_timeout_s, check_script);
-    defer gpa.free(ran.stdout);
+    const ran = (try remote.runBounded(gpa, ssh_z, opts.ssh_target, command, .{
+        .connect_timeout_s = opts.connect_timeout_s,
+        .input = check_script,
+        .stdout_max = output_max,
+    })) orelse return makeUnreachableCheck(gpa, opts.local_version);
+    defer ran.deinit(gpa);
 
-    if (!ran.spawned) return makeUnreachableCheck(gpa, opts.local_version);
     switch (ran.ended) {
         .exited => |code| if (code != 0) return makeUnreachableCheck(gpa, opts.local_version),
         .signalled, .gone => return makeUnreachableCheck(gpa, opts.local_version),
@@ -1108,9 +1114,16 @@ fn buildRootCommand(
 // ---------------------------------------------------------------------------------------------
 
 const StagedMeta = struct {
+    fd: sys.Fd,
     size: u64,
     sha256_hex: [64]u8,
 };
+
+fn replaceDupe(gpa: std.mem.Allocator, slot: *?[]u8, text: []const u8) error{OutOfMemory}!void {
+    const copy = try gpa.dupe(u8, text);
+    if (slot.*) |old| gpa.free(old);
+    slot.* = copy;
+}
 
 /// Pushes all six bundled payload files from `opts.bundle_dir` over a single SSH invocation,
 /// verifies every SHA-256 on the server before any `chmod +x`, atomically installs into the
@@ -1123,8 +1136,12 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
     if (!validVersion(opts.version)) return error.InvalidVersion;
     if (opts.bundle_dir.len == 0) return error.InvalidBundle;
 
-    // Step 1: Inspect and SHA-256 hash all six local payload files before spawning SSH.
+    // Step 1: Open, inspect, and SHA-256 hash all six local payload files before spawning SSH,
+    // keeping their file descriptors open through streaming to avoid re-reading and TOCTOU.
     var metas: [payload_files.len]StagedMeta = undefined;
+    var opened_count: usize = 0;
+    defer for (0..opened_count) |idx| sys.close(metas[idx].fd);
+
     var programs_total: u64 = 0;
     var runtime_total: u64 = 0;
     const bundle_clean = std.mem.trimEnd(u8, opts.bundle_dir, "/");
@@ -1132,7 +1149,8 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
     for (payload_files, 0..) |pf, i| {
         var path_buf: sys.PathBuf = undefined;
         const full_path = try sys.pathZ(&path_buf, "{s}/{s}", .{ bundle_clean, pf.name });
-        metas[i] = try hashLocalFile(full_path);
+        metas[i] = try openAndHashLocalFile(full_path);
+        opened_count = i + 1;
         switch (pf.phase) {
             .programs => programs_total += metas[i].size,
             .runtime => runtime_total += metas[i].size,
@@ -1164,8 +1182,8 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
     errdefer if (err_detail) |s| gpa.free(s);
 
     // Step 2: Send compile-time constant POSIX script and wait for RAVINE_READY.
-    sendAll(session.fd, install_script) catch |err| switch (err) {
-        error.WriteFailed => send_failed = true,
+    socket.sendAll(session.fd, install_script) catch |err| switch (err) {
+        error.SendFailed => send_failed = true,
     };
 
     var got_ready = false;
@@ -1175,8 +1193,7 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
                 got_ready = true;
                 break;
             } else if (std.mem.startsWith(u8, line, "RAVINE_ERR ")) {
-                if (err_detail) |old| gpa.free(old);
-                err_detail = try gpa.dupe(u8, line["RAVINE_ERR ".len..]);
+                try replaceDupe(gpa, &err_detail, line["RAVINE_ERR ".len..]);
                 break;
             }
         }
@@ -1190,16 +1207,16 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
             const line = std.fmt.bufPrint(&manifest_line, "{s} {s}\n", .{ pf.name, metas[i].sha256_hex }) catch |err| switch (err) {
                 error.NoSpaceLeft => return error.InvalidBundle,
             };
-            sendAll(session.fd, line) catch |err| switch (err) {
-                error.WriteFailed => {
+            socket.sendAll(session.fd, line) catch |err| switch (err) {
+                error.SendFailed => {
                     send_failed = true;
                     break;
                 },
             };
         }
         if (!send_failed) {
-            sendAll(session.fd, "END\n") catch |err| switch (err) {
-                error.WriteFailed => send_failed = true,
+            socket.sendAll(session.fd, "END\n") catch |err| switch (err) {
+                error.SendFailed => send_failed = true,
             };
         }
         if (!send_failed) {
@@ -1228,12 +1245,10 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
                 started_runtime = true;
                 reportProgress(opts.progress_fn, opts.progress_ctx, .runtime, 0, runtime_total);
             }
-            var path_buf: sys.PathBuf = undefined;
-            const full_path = try sys.pathZ(&path_buf, "{s}/{s}", .{ bundle_clean, pf.name });
 
-            const header = buildTarHeader(pf.name, metas[i].size);
-            sendAll(session.fd, &header) catch |err| switch (err) {
-                error.WriteFailed => {
+            const header = tar.buildFileHeader(pf.name, 0o600, metas[i].size, 0);
+            socket.sendAll(session.fd, &header) catch |err| switch (err) {
+                error.SendFailed => {
                     send_failed = true;
                     break;
                 },
@@ -1250,8 +1265,8 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
                 .service => 1,
             };
 
-            const stream_ok = try streamFileToSocket(
-                full_path,
+            const stream_ok = try streamFdToSocket(
+                metas[i].fd,
                 metas[i].size,
                 session.fd,
                 pf.phase,
@@ -1265,11 +1280,10 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
                 break;
             }
 
-            const rem: usize = @intCast(metas[i].size % tar_block);
-            if (rem != 0) {
-                const pad: [tar_block]u8 = @splat(0);
-                sendAll(session.fd, pad[0 .. tar_block - rem]) catch |err| switch (err) {
-                    error.WriteFailed => {
+            const pad_len = tar.padLen(metas[i].size);
+            if (pad_len != 0) {
+                socket.sendAll(session.fd, tar.pad_zeros[0..pad_len]) catch |err| switch (err) {
+                    error.SendFailed => {
                         send_failed = true;
                         break;
                     },
@@ -1279,8 +1293,8 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
 
         if (!send_failed) {
             const eof_blocks: [tar_block * 2]u8 = @splat(0);
-            sendAll(session.fd, &eof_blocks) catch |err| switch (err) {
-                error.WriteFailed => send_failed = true,
+            socket.sendAll(session.fd, &eof_blocks) catch |err| switch (err) {
+                error.SendFailed => send_failed = true,
             };
         }
         _ = c.shutdown(session.fd, c.SHUT.WR);
@@ -1302,22 +1316,17 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
         if (std.mem.eql(u8, line, "RAVINE_PHASE service")) {
             reportProgress(opts.progress_fn, opts.progress_ctx, .service, 0, 1);
         } else if (std.mem.startsWith(u8, line, "RAVINE_HASH_MISMATCH ")) {
-            const name = std.mem.trim(u8, line["RAVINE_HASH_MISMATCH ".len..], " \t");
-            if (mismatch_file) |old| gpa.free(old);
-            mismatch_file = try gpa.dupe(u8, name);
+            try replaceDupe(gpa, &mismatch_file, std.mem.trim(u8, line["RAVINE_HASH_MISMATCH ".len..], " \t"));
         } else if (std.mem.eql(u8, line, "RAVINE_SERVICE_FAILED")) {
             saw_service_failed = true;
         } else if (std.mem.eql(u8, line, "RAVINE_OK")) {
             saw_ok = true;
         } else if (std.mem.startsWith(u8, line, "HOME=")) {
-            if (home_val) |old| gpa.free(old);
-            home_val = try gpa.dupe(u8, line["HOME=".len..]);
+            try replaceDupe(gpa, &home_val, line["HOME=".len..]);
         } else if (std.mem.startsWith(u8, line, "DATA=")) {
-            if (data_val) |old| gpa.free(old);
-            data_val = try gpa.dupe(u8, line["DATA=".len..]);
+            try replaceDupe(gpa, &data_val, line["DATA=".len..]);
         } else if (std.mem.startsWith(u8, line, "RAVINE_ERR ")) {
-            if (err_detail) |old| gpa.free(old);
-            err_detail = try gpa.dupe(u8, line["RAVINE_ERR ".len..]);
+            try replaceDupe(gpa, &err_detail, line["RAVINE_ERR ".len..]);
         }
     }
 
@@ -1378,13 +1387,13 @@ pub fn installServer(gpa: std.mem.Allocator, opts: InstallOptions) InstallError!
     };
 }
 
-fn hashLocalFile(path: [:0]const u8) InstallError!StagedMeta {
+fn openAndHashLocalFile(path: [:0]const u8) InstallError!StagedMeta {
     const fd = sys.open(path, .read) catch |err| switch (err) {
         error.NotFound => return error.MissingBundleFile,
         error.NameTooLong => return error.NameTooLong,
         error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.BundleReadFailed,
     };
-    defer sys.close(fd);
+    errdefer sys.close(fd);
     const info = sys.fstat(fd) catch |err| switch (err) {
         error.ReadFailed => return error.BundleReadFailed,
     };
@@ -1406,60 +1415,14 @@ fn hashLocalFile(path: [:0]const u8) InstallError!StagedMeta {
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     return .{
+        .fd = fd,
         .size = info.size,
-        .sha256_hex = formatHexLower(digest),
+        .sha256_hex = std.fmt.bytesToHex(digest, .lower),
     };
 }
 
-fn formatHexLower(digest: [32]u8) [64]u8 {
-    const alphabet = "0123456789abcdef";
-    var out: [64]u8 = undefined;
-    for (digest, 0..) |b, i| {
-        out[i * 2] = alphabet[b >> 4];
-        out[i * 2 + 1] = alphabet[b & 0x0f];
-    }
-    return out;
-}
-
-fn buildTarHeader(name: []const u8, size: u64) [tar_block]u8 {
-    std.debug.assert(name.len > 0);
-    std.debug.assert(name.len <= 100);
-    var h: [tar_block]u8 = @splat(0);
-    @memcpy(h[0..name.len], name);
-    // Private non-executable 0600 during staging; chmod +x happens ONLY after SHA-256 passes.
-    writeOctal(h[100..108], 0o600);
-    writeOctal(h[108..116], 0);
-    writeOctal(h[116..124], 0);
-    writeOctal(h[124..136], size);
-    writeOctal(h[136..148], 0);
-    @memset(h[148..156], ' ');
-    h[156] = '0';
-    @memcpy(h[257..263], "ustar\x00");
-    @memcpy(h[263..265], "00");
-    writeOctal(h[329..337], 0);
-    writeOctal(h[337..345], 0);
-
-    var sum: u32 = 0;
-    for (h) |b| sum += b;
-    writeOctal(h[148..155], sum);
-    h[155] = ' ';
-    return h;
-}
-
-fn writeOctal(dst: []u8, value: u64) void {
-    std.debug.assert(dst.len >= 2);
-    var v = value;
-    dst[dst.len - 1] = 0;
-    var i: usize = dst.len - 1;
-    while (i > 0) {
-        i -= 1;
-        dst[i] = '0' + @as(u8, @intCast(v & 7));
-        v >>= 3;
-    }
-}
-
-fn streamFileToSocket(
-    path: [:0]const u8,
+fn streamFdToSocket(
+    fd: sys.Fd,
     expected_size: u64,
     sock_fd: sys.Fd,
     phase: InstallPhase,
@@ -1468,25 +1431,18 @@ fn streamFileToSocket(
     progress_fn: ?ProgressFn,
     progress_ctx: ?*anyopaque,
 ) InstallError!bool {
-    const fd = sys.open(path, .read) catch |err| switch (err) {
-        error.NotFound => return error.MissingBundleFile,
-        error.NameTooLong => return error.NameTooLong,
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.BundleReadFailed,
-    };
-    defer sys.close(fd);
-
     var buf: [64 * 1024]u8 = undefined;
-    var remaining: u64 = expected_size;
-    while (remaining > 0) {
-        const want: usize = @intCast(@min(remaining, buf.len));
-        const n = sys.readSome(fd, buf[0..want]) catch |err| switch (err) {
+    var offset: u64 = 0;
+    while (offset < expected_size) {
+        const want: usize = @intCast(@min(expected_size - offset, buf.len));
+        const n = sys.preadFull(fd, buf[0..want], offset) catch |err| switch (err) {
             error.ReadFailed => return error.BundleReadFailed,
         };
         if (n == 0) return error.BundleReadFailed;
-        sendAll(sock_fd, buf[0..n]) catch |err| switch (err) {
-            error.WriteFailed => return false,
+        socket.sendAll(sock_fd, buf[0..n]) catch |err| switch (err) {
+            error.SendFailed => return false,
         };
-        remaining -= n;
+        offset += n;
         sent_counter.* += n;
         reportProgress(progress_fn, progress_ctx, phase, sent_counter.*, phase_total);
     }
@@ -1516,10 +1472,12 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
     const cmd_plain = [_][]const u8{ "sh", "-s" };
     const command: []const []const u8 = if (opts.remote_data_dir != null) &cmd_with_data else &cmd_plain;
 
-    const ran = try runScriptSession(gpa, ssh_z, opts.ssh_target, command, opts.connect_timeout_s, uninstall_script);
-    defer gpa.free(ran.stdout);
-
-    if (!ran.spawned) return .{ .outcome = .unreachable_host };
+    const ran = (try remote.runBounded(gpa, ssh_z, opts.ssh_target, command, .{
+        .connect_timeout_s = opts.connect_timeout_s,
+        .input = uninstall_script,
+        .stdout_max = output_max,
+    })) orelse return .{ .outcome = .unreachable_host };
+    defer ran.deinit(gpa);
 
     var saw_done = false;
     var data_dir: ?[]u8 = null;
@@ -1534,8 +1492,7 @@ pub fn uninstallServer(gpa: std.mem.Allocator, opts: UninstallOptions) Uninstall
         if (std.mem.eql(u8, line, "RAVINE_UNINSTALLED")) {
             saw_done = true;
         } else if (std.mem.startsWith(u8, line, "DATA=")) {
-            if (data_dir) |old| gpa.free(old);
-            data_dir = try gpa.dupe(u8, line["DATA=".len..]);
+            try replaceDupe(gpa, &data_dir, line["DATA=".len..]);
         } else if (std.mem.startsWith(u8, line, "REMOVED_SERVICE=")) {
             removed_service = std.mem.eql(u8, line["REMOVED_SERVICE=".len..], "1");
         } else if (std.mem.startsWith(u8, line, "REMOVED_BIN=")) {
@@ -1640,7 +1597,7 @@ pub fn uninstallLocal(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
     };
     if (lib_info) |info| {
         if (info.kind == .directory) {
-            try removeDirRecursive(gpa, lib_z);
+            try sys.removeTree(gpa, lib_z, 32);
             removed_lib = true;
         }
     }
@@ -1658,82 +1615,27 @@ pub fn uninstallLocal(gpa: std.mem.Allocator, home_dir: []const u8, remote_data_
 // Internal helpers
 // ---------------------------------------------------------------------------------------------
 
-const ScriptRun = struct {
-    spawned: bool,
-    sent: bool,
-    stdout: []u8,
-    ended: remote.Ended,
-};
-
-fn runScriptSession(
-    gpa: std.mem.Allocator,
-    ssh_z: [:0]const u8,
-    target: []const u8,
-    command: []const []const u8,
-    connect_timeout_s: u16,
-    script: []const u8,
-) error{OutOfMemory}!ScriptRun {
-    const session = remote.spawn(ssh_z, target, command, connect_timeout_s) catch |err| switch (err) {
-        error.BadWord, error.SpawnFailed => {
-            return .{ .spawned = false, .sent = false, .stdout = try gpa.dupe(u8, ""), .ended = .gone };
-        },
-    };
-    var fd_open = true;
-    var reaped = false;
-    errdefer {
-        if (fd_open) sys.close(session.fd);
-        if (!reaped) remote.reap(session.pid);
-    }
-
-    var sent = true;
-    sendAll(session.fd, script) catch |err| switch (err) {
-        error.WriteFailed => sent = false,
-    };
-    _ = c.shutdown(session.fd, c.SHUT.WR);
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = sys.readSome(session.fd, &buf) catch |err| switch (err) {
-            error.ReadFailed => break,
-        };
-        if (n == 0) break;
-        const room = output_max - out.items.len;
-        if (room > 0) {
-            try out.appendSlice(gpa, buf[0..@min(n, room)]);
-        }
-    }
-    sys.close(session.fd);
-    fd_open = false;
-    const ended = remote.wait(session.pid);
-    reaped = true;
-    return .{ .spawned = true, .sent = sent, .stdout = try out.toOwnedSlice(gpa), .ended = ended };
-}
-
-fn sendAll(fd: sys.Fd, bytes: []const u8) sys.WriteError!void {
-    if (sys.is_darwin) return sys.writeAll(fd, bytes);
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const rc = c.send(fd, bytes[done..].ptr, bytes.len - done, c.MSG.NOSIGNAL);
-        if (rc < 0) switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return error.WriteFailed,
-        };
-        if (rc == 0) return error.WriteFailed;
-        done += @intCast(rc);
-    }
-}
-
 /// Stateful buffered line reader over a socket descriptor so handshake markers and trailing lines
-/// arriving in the same packet are never lost.
+/// arriving in the same packet are never lost. Overlong lines (> 4 KiB) drain until `\n` before
+/// returning so trailing bytes can never spoof a marker on the next call.
 const LineReader = struct {
     buf: [4096]u8 = undefined,
     pos: usize = 0,
     len: usize = 0,
+    carry: [512]u8 = undefined,
+    carry_pos: usize = 0,
+    carry_len: usize = 0,
     eof: bool = false,
 
     fn nextLine(self: *LineReader, fd: sys.Fd) ?[]const u8 {
+        if (self.pos == self.len and self.carry_pos < self.carry_len) {
+            const n = self.carry_len - self.carry_pos;
+            @memcpy(self.buf[0..n], self.carry[self.carry_pos..self.carry_len]);
+            self.pos = 0;
+            self.len = n;
+            self.carry_pos = 0;
+            self.carry_len = 0;
+        }
         while (true) {
             if (std.mem.indexOfScalar(u8, self.buf[self.pos..self.len], '\n')) |rel| {
                 const start = self.pos;
@@ -1757,11 +1659,28 @@ const LineReader = struct {
                 self.pos = 0;
             }
             if (self.len == self.buf.len) {
-                // Single line exceeded buffer: discard until newline to stay bounded.
-                const start = self.pos;
+                // Single line exceeded buffer: drain remainder until `\n` before returning so
+                // trailing bytes cannot be misinterpreted as a fresh marker line.
+                while (true) {
+                    const got = sys.readSome(fd, &self.carry) catch |err| switch (err) {
+                        error.ReadFailed => {
+                            self.eof = true;
+                            break;
+                        },
+                    };
+                    if (got == 0) {
+                        self.eof = true;
+                        break;
+                    }
+                    if (std.mem.indexOfScalar(u8, self.carry[0..got], '\n')) |nl| {
+                        self.carry_pos = nl + 1;
+                        self.carry_len = got;
+                        break;
+                    }
+                }
                 self.pos = 0;
                 self.len = 0;
-                return std.mem.trimEnd(u8, self.buf[start..self.buf.len], "\r");
+                return std.mem.trimEnd(u8, self.buf[0..self.buf.len], "\r");
             }
             const got = sys.readSome(fd, self.buf[self.len..]) catch |err| switch (err) {
                 error.ReadFailed => {
@@ -1786,31 +1705,6 @@ fn containsDotDot(path: []const u8) bool {
     return false;
 }
 
-fn removeDirRecursive(gpa: std.mem.Allocator, dir: [:0]const u8) (error{ WriteFailed, NameTooLong, OutOfMemory })!void {
-    const names = sys.listDir(gpa, dir) catch |err| switch (err) {
-        error.NotFound => return,
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NameTooLong => return error.NameTooLong,
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-    };
-    defer sys.freeNames(gpa, names);
-    for (names) |name| {
-        var child_buf: sys.PathBuf = undefined;
-        const child = try sys.pathZ(&child_buf, "{s}/{s}", .{ dir, name });
-        const info = sys.stat(child) catch |err| switch (err) {
-            error.NotFound => continue,
-            error.NameTooLong => return error.NameTooLong,
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
-        };
-        if (info.kind == .directory) {
-            try removeDirRecursive(gpa, child);
-        } else {
-            try sys.unlink(child);
-        }
-    }
-    try sys.rmdir(dir);
-}
-
 fn runUserSystemctlQuiet(args: []const [:0]const u8) void {
     const paths = [_][:0]const u8{ "/usr/bin/systemctl", "/bin/systemctl" };
     const bin = for (paths) |p| {
@@ -1819,20 +1713,14 @@ fn runUserSystemctlQuiet(args: []const [:0]const u8) void {
     var argv: [8]?[*:0]const u8 = @splat(null);
     if (args.len >= argv.len) return;
     for (args, 0..) |a, i| argv[i] = a.ptr;
-    const pid = remote.forkChild();
-    if (pid < 0) return;
-    if (pid == 0) {
-        const null_fd = c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));
-        if (null_fd >= 0) {
-            _ = c.dup2(null_fd, c.STDIN_FILENO);
-            _ = c.dup2(null_fd, c.STDOUT_FILENO);
-            _ = c.dup2(null_fd, c.STDERR_FILENO);
-            if (null_fd > 2) sys.close(null_fd);
-        }
-        _ = c.execve(bin.ptr, @ptrCast(&argv), c.environ);
-        c._exit(127);
-    }
-    _ = remote.wait(pid);
+    const pid = proc.spawn(.{
+        .path = bin,
+        .argv = @ptrCast(&argv),
+        .stdin = .dev_null,
+        .stdout = .dev_null,
+        .stderr = .dev_null,
+    }) catch return;
+    _ = proc.wait(pid);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1850,7 +1738,7 @@ fn makeTempDir(buf: *sys.PathBuf, prefix: []const u8) ![:0]const u8 {
 }
 
 fn cleanupTree(gpa: std.mem.Allocator, dir: [:0]const u8) void {
-    removeDirRecursive(gpa, dir) catch return;
+    sys.removeTreeQuiet(gpa, dir, 32);
 }
 
 fn writeExecutable(dir: [:0]const u8, name: []const u8, body: []const u8, buf: *sys.PathBuf) ![:0]const u8 {
@@ -2952,4 +2840,26 @@ test "installServer preserves RAVINE_ERR detail received while awaiting RAVINE_R
         }
     };
     try runCasesParallel(2, Ctx{ .root = root, .bundle = bundle }, Runner.run);
+}
+
+test "LineReader drains overlong line until newline so trailing text cannot spoof next marker" {
+    var pipe_fds: [2]sys.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&pipe_fds));
+    defer sys.close(pipe_fds[0]);
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(fd: sys.Fd) void {
+            defer sys.close(fd);
+            const pad: [5000]u8 = @splat('x');
+            sys.writeAll(fd, &pad) catch return;
+            sys.writeAll(fd, "RAVINE_OK\nREAL_NEXT\n") catch return;
+        }
+    }.run, .{pipe_fds[1]});
+    defer writer.join();
+    var reader: LineReader = .{};
+    const first = reader.nextLine(pipe_fds[0]).?;
+    try testing.expectEqual(@as(usize, 4096), first.len);
+    // The trailing "RAVINE_OK" was part of the overlong line and must have been drained, not returned.
+    const second = reader.nextLine(pipe_fds[0]).?;
+    try testing.expectEqualStrings("REAL_NEXT", second);
+    try testing.expect(reader.nextLine(pipe_fds[0]) == null);
 }

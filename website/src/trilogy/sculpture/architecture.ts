@@ -4,21 +4,42 @@ import { Flex } from './membrane';
 import { DEG, TAU, bump, clamp, click, eIO, eO, hash01, lerp, remapTime, seat, seg, smooth, win, type Pt } from './math';
 import { Painter, type TextOptions } from './paint';
 import {
+  MemBuf,
+  SwarmBuf,
+  collar,
+  createLiveMotion,
+  curve,
+  lerpGeo,
+  paintCloseWordmark,
+  paintField,
+  paintMembranes,
+  paintOutsidePull,
+  paintSwarms,
+  polar,
+  ripple,
+  snapMem,
+  snapSwarm,
+  spine,
+  stepLiveMotion,
+  track,
+  type Geo,
+  type GeoKey,
+  type Moat,
+} from './primitives';
+import {
   createSculptureStage,
   type CollarSnap,
   type DrawPassOptions,
   type EngineSnap,
   type LaunchTarget,
-  type MemSnap,
   type PosterChromeState,
   type PosterMeta,
   type SculptureFilm,
   type SculpturePose,
-  type SwarmSnap,
 } from './stage';
 import { NP, SwarmClock, evalSwarm, makeSeeds, type SwarmFrame, type SwarmSeeds } from './swarm';
 import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, paintMark, traceMarkCore } from './mark';
-import { css, mix, type RGB } from './tokens';
+import { mix, type RGB } from './tokens';
 
 // =====================================================================================
 // Technical overview: one continuous sculpture. Every element is a closed-form function of the
@@ -26,41 +47,6 @@ import { css, mix, type RGB } from './tokens';
 // export all show exactly the same picture. Each beat is keyed to the narration's timestamps.
 // The register is an engineering instrument: hairlines, vernier ticks, detents and exact keys.
 // =====================================================================================
-
-interface Geo {
-  x: number;
-  y: number;
-  R: number;
-}
-type GeoKey = readonly [t0: number, t1: number, to: Geo];
-
-const lerpGeo = (a: Geo, b: Geo, u: number): Geo => ({ x: lerp(a.x, b.x, u), y: lerp(a.y, b.y, u), R: lerp(a.R, b.R, u) });
-
-/** Eases from one resting layout to the next inside each key's window and holds in between. */
-function track(init: Geo, keys: readonly GeoKey[], t: number): Geo {
-  let cur = init;
-  for (const [t0, t1, g] of keys) {
-    if (t <= t0) return cur;
-    if (t < t1) return lerpGeo(cur, g, eIO(seg(t, t0, t1)));
-    cur = g;
-  }
-  return cur;
-}
-
-/** Piecewise-linear value through [t, v] keys. */
-function curve(keys: readonly (readonly [number, number])[], t: number) {
-  if (t <= keys[0][0]) return keys[0][1];
-  for (let i = 1; i < keys.length; i++) {
-    const [t1, v1] = keys[i];
-    if (t < t1) {
-      const [t0, v0] = keys[i - 1];
-      return lerp(v0, v1, (t - t0) / (t1 - t0));
-    }
-  }
-  return keys[keys.length - 1][1];
-}
-
-const polar = (g: Pt, a: number, d: number): Pt => ({ x: g.x + Math.cos(a) * d, y: g.y + Math.sin(a) * d });
 
 const CY = 470;
 const SMALL = 20;
@@ -322,60 +308,6 @@ const P_SPINE = 1640;
 
 const fmtCount = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
-class SwarmBuf {
-  readonly x = new Float32Array(NP);
-  readonly y = new Float32Array(NP);
-  readonly size = new Float32Array(NP);
-  readonly col = new Uint8Array(NP); // 0 base, 1 bad, 2 accent, 3 ok
-  on = false;
-  alpha = 1;
-  base: RGB | null = null;
-  seeds!: SwarmSeeds;
-  frame!: SwarmFrame;
-}
-
-class MemBuf {
-  on = false;
-  x = 0;
-  y = 0;
-  R = 0;
-  alpha = 1;
-  start = 0;
-  sweep = TAU;
-  readonly flex = new Flex();
-  offK = 1;
-  color: RGB | null = null;
-  lw = 0;
-  round = false;
-  /** 0 a circle, 1 the octagonal hull of the mark. */
-  hull = 0;
-  set(g: Geo) {
-    this.x = g.x;
-    this.y = g.y;
-    this.R = g.R;
-    return this;
-  }
-  reset(t: number) {
-    this.on = false;
-    this.flex.reset(t);
-    this.alpha = 1;
-    this.start = 0;
-    this.sweep = TAU;
-    this.offK = 1;
-    this.color = null;
-    this.lw = 0;
-    this.round = false;
-    this.hull = 0;
-  }
-}
-
-interface Moat {
-  x: number;
-  y: number;
-  r: number;
-  a: number;
-}
-
 export interface ArchitectureOptions {
   exportMode: boolean;
 }
@@ -394,10 +326,7 @@ export class ArchitectureSculpture implements SculptureFilm {
   private readonly srcScatter: Pt[];
   private calm = 1;
   private launchedFromPoster = false;
-  private liveT = 0;
-  private livePhiOffset = 0;
-  private livePrimaryPhiOffset = 0;
-  private lastAmbientDelta = 0;
+  private readonly live = createLiveMotion();
   private lastMode: 'poster' | 'film' = 'poster';
   private lastT = 0;
   private lastMotionT = 0;
@@ -433,24 +362,7 @@ export class ArchitectureSculpture implements SculptureFilm {
   }
 
   private stepLiveMotion(rawT: number, t: number, motionT?: number) {
-    const amb = motionT !== undefined ? Math.max(0, motionT - rawT) : 0;
-    this.liveT = t + amb;
-    if (this.options.exportMode) {
-      this.livePhiOffset = 0;
-      this.livePrimaryPhiOffset = 0;
-      this.lastAmbientDelta = 0;
-      return;
-    }
-    if (amb + 1e-6 < this.lastAmbientDelta) {
-      this.livePhiOffset = 0;
-      this.livePrimaryPhiOffset = 0;
-    } else if (amb > this.lastAmbientDelta) {
-      const dAmb = Math.min(0.1, amb - this.lastAmbientDelta);
-      const step = dAmb * energy(t) * this.calm;
-      this.livePhiOffset += step;
-      if (!this.isPrimaryFrozen(t)) this.livePrimaryPhiOffset += step;
-    }
-    this.lastAmbientDelta = amb;
+    stepLiveMotion(this.live, rawT, t, motionT, this.options.exportMode, energy(t) * this.calm, this.isPrimaryFrozen(t) ? 0 : 1);
   }
 
   // ---------- clocks and layouts ----------
@@ -550,7 +462,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       cx: gV.x,
       cy: gV.y,
       R: gV.R,
-      phi: this.phi(t) + this.livePrimaryPhiOffset,
+      phi: this.phi(t) + this.live.primaryPhiOffset,
       phase: 0,
       flow: this.flow(t),
       lim: 0.965,
@@ -603,7 +515,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         cx: g.x,
         cy: g.y,
         R: g.R * lerp(0.35, 1, eO(seg(t, t0 + 0.1, t0 + 1.0))),
-        phi: this.clock.at(t) * this.calm + this.livePhiOffset + phOff,
+        phi: this.clock.at(t) * this.calm + this.live.phiOffset + phOff,
         phase: 1.3 + phOff,
         flow: this.flow(t),
         lim: 0.94,
@@ -782,9 +694,9 @@ export class ArchitectureSculpture implements SculptureFilm {
     this.stepLiveMotion(rawT, t, motionT);
     this.compose(t, P.pal);
     if (!opts?.skipHero) {
-      this.paintField(P, fieldImg, (this.launchedFromPoster ? 1 : seg(t, 0, 0.8)) * (1 - seg(t, GLIDE0 + 0.15, GLIDE1)));
-      this.paintSwarms(P);
-      this.paintMembranes(P);
+      paintField(P, fieldImg, (this.launchedFromPoster ? 1 : seg(t, 0, 0.8)) * (1 - seg(t, GLIDE0 + 0.15, GLIDE1)), this.moats);
+      paintSwarms(P, this.sw, 0, true);
+      paintMembranes(P, this.mem);
       this.paintHelper(P, t);
       if (this.markAlpha > 0.003) paintMark(P, MC.x, MC.y, MARK_R, P.pal.ink, P.pal.accent, this.markAlpha);
       this.paintEngine(P, t);
@@ -797,131 +709,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     this.frontSpine(P, t);
     this.frontWorkflow(P, t);
     this.frontVerify(P, t);
-    this.frontClose(P, t);
-  }
-
-  private paintField(P: Painter, img: HTMLCanvasElement | null, alpha: number) {
-    if (!img || alpha <= 0.003) return;
-    const c = P.ctx;
-    c.save();
-    c.setTransform(1, 0, 0, 1, 0, 0);
-    c.globalAlpha = alpha;
-    c.drawImage(img, 0, 0);
-    c.restore();
-    // A moat of paper keeps the outside field off every boundary.
-    c.save();
-    c.globalCompositeOperation = 'destination-out';
-    c.fillStyle = css(P.pal.ink);
-    for (const m of this.moats) {
-      if (m.a <= 0.003) continue;
-      c.globalAlpha = clamp(m.a);
-      c.beginPath();
-      c.arc(m.x, m.y, m.r, 0, TAU);
-      c.fill();
-    }
-    c.restore();
-  }
-
-  private paintSwarms(P: Painter) {
-    const c = P.ctx;
-    const pal = P.pal;
-    const sink = P.sink;
-    const draw2D = P.dots2D > 0.003;
-    for (const s of this.sw) {
-      if (!s.on || s.alpha <= 0.003) continue;
-      const cols: RGB[] = [s.base ?? pal.ink, pal.bad, pal.accent, pal.ok];
-      const sn = s.seeds.sn;
-      for (let g = 0; g < 4; g++) {
-        c.beginPath();
-        let any = false;
-        const a = s.alpha * (g === 0 ? pal.swarm : 1);
-        for (let i = 0; i < NP; i++) {
-          if (s.col[i] !== g) continue;
-          const r = P.PR * sn[i] * s.size[i];
-          if (r < 0.15) continue;
-          if (sink) sink.dot(i, s.x[i], s.y[i], r, cols[g], a);
-          if (!draw2D) continue;
-          c.moveTo(s.x[i] + r, s.y[i]);
-          c.arc(s.x[i], s.y[i], r, 0, TAU);
-          any = true;
-        }
-        if (any) {
-          c.globalAlpha = a * P.dots2D;
-          c.fillStyle = css(cols[g]);
-          c.fill();
-        }
-      }
-    }
-    c.globalAlpha = 1;
-  }
-
-  private paintMembranes(P: Painter) {
-    const c = P.ctx;
-    for (const m of this.mem) {
-      if (!m.on || m.alpha <= 0.003 || m.sweep <= 1e-3) continue;
-      P.stroke(m.color ?? P.pal.ink, m.alpha, m.lw > P.BW ? m.lw : P.BW);
-      c.lineCap = m.round ? 'round' : 'butt';
-      P.ring(m.x, m.y, m.R, m.start, m.sweep, m.flex, m.offK, m.hull);
-      c.stroke();
-    }
-    c.lineCap = 'butt';
-    c.globalAlpha = 1;
-  }
-
-  /**
-   * A helper: a rigid hairline collar around its VM, with a vernier of ticks every 5 degrees.
-   * fracture breaks it into twelve pieces that spring apart in red, then rejoin.
-   */
-  private collar(
-    P: Painter,
-    g: Geo,
-    alpha: number,
-    o: { start?: number; sweep?: number; ticks?: number; fracture?: number; lw?: number; color?: RGB; round?: boolean } = {},
-  ) {
-    if (alpha <= 0.003) return;
-    const c = P.ctx;
-    const pal = P.pal;
-    const start = o.start ?? 0;
-    const sweep = o.sweep ?? TAU;
-    const f = o.fracture ?? 0;
-    const color = o.color ?? mix(pal.ink, pal.bad, clamp(f * 1.4));
-    if (f > 0.002) {
-      P.stroke(color, alpha, P.HW * 1.15);
-      for (let j = 0; j < 12; j++) {
-        const a0 = start + (sweep * j) / 12 + 0.06 * f;
-        const a1 = start + (sweep * (j + 1)) / 12 - 0.06 * f;
-        const push = f * (5 + 8 * hash01(j + 31));
-        const mid = (a0 + a1) / 2;
-        const ox = Math.cos(mid) * push;
-        const oy = Math.sin(mid) * push;
-        c.beginPath();
-        c.arc(g.x + ox, g.y + oy, g.R, a0, a1);
-        c.stroke();
-      }
-    } else {
-      P.stroke(color, alpha, o.lw ?? P.HW);
-      c.lineCap = o.round ? 'round' : 'butt';
-      c.beginPath();
-      c.arc(g.x, g.y, g.R, start, start + sweep);
-      c.stroke();
-      c.lineCap = 'butt';
-    }
-    const ta = (o.ticks ?? 0) * alpha * (1 - f);
-    if (ta > 0.004) {
-      P.stroke(pal.ink, ta, P.HW * 0.85);
-      c.beginPath();
-      const n = 72;
-      for (let k = 0; k < n; k++) {
-        const a = (k * TAU) / n;
-        let rel = (a - start) % TAU;
-        if (rel < 0) rel += TAU;
-        if (rel > sweep) continue;
-        const len = k % 6 === 0 ? 10 : 5;
-        c.moveTo(g.x + Math.cos(a) * (g.R + 4), g.y + Math.sin(a) * (g.R + 4));
-        c.lineTo(g.x + Math.cos(a) * (g.R + 4 + len), g.y + Math.sin(a) * (g.R + 4 + len));
-      }
-      c.stroke();
-    }
+    paintCloseWordmark(P, t, MC, MARK_R, this.options.exportMode, 258.46, 258.56, 259.26, 258.96, 259.66, 259.36, 260.06);
   }
 
   private paintHelper(P: Painter, t: number) {
@@ -944,7 +732,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       ticks = 0;
       if (alpha <= 0.003) return;
     }
-    this.collar(P, g, alpha, { start, sweep, ticks, fracture, lw, round });
+    collar(P, g, alpha, { start, sweep, ticks, fracture, lw, round });
     if (gap > 1e-3 && t < GLIDE0) {
       // a clean end stop where the arc opens above the caption band
       const p0 = polar(g, start + sweep, g.R - 7);
@@ -992,7 +780,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.stroke();
       // the single thread turns round at an even pace, always just inside the second hairline,
       // and fades with the square of the double, so it leaves ahead of the hairline (stays alive while paused)
-      const ang = -Math.PI / 2 + this.liveT * 52 * DEG * this.calm;
+      const ang = -Math.PI / 2 + this.live.liveT * 52 * DEG * this.calm;
       const sa = st.alpha * dbl * dbl * seg(t, 139.62, 140.25) * (t > GLIDE0 ? 1 - seg(t, GLIDE0, GLIDE0 + FOLD) : 1);
       P.stroke(pal.ink, 0.8 * sa, P.BW);
       const r1 = g.R - 8 * dbl - 9;
@@ -1014,14 +802,6 @@ export class ArchitectureSculpture implements SculptureFilm {
     const d = r + (Math.abs(Math.cos(ang)) * w) / 2 + Math.abs(Math.sin(ang)) * size * 0.6;
     const p = polar(g, ang, d);
     this.lbl(P, s, p.x, p.y, a, { ...o, align: 'center' });
-  }
-
-  /** Expanding ring: a touch, a click or a flash at one moment. */
-  private ripple(P: Painter, x: number, y: number, t: number, t0: number, dur: number, r0: number, r1: number, color: RGB, alpha: number) {
-    const u = seg(t, t0, t0 + dur);
-    if (u <= 0 || u >= 1 || alpha <= 0.003) return;
-    P.stroke(color, (1 - u) * alpha, color === P.pal.accent ? P.BW : P.HW);
-    P.circle(x, y, lerp(r0, r1, eO(u)));
   }
 
   /** A bar across a lane: a refusal (or a hard stop) at one point. */
@@ -1166,7 +946,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       const stop = polar(g, ang, STOP_R);
       const sa = a * seg(t, t0 + 0.46, t0 + 0.52);
       this.bar(P, stop.x, stop.y, ang, 13, pal.bad, sa);
-      this.ripple(P, stop.x, stop.y, t, t0 + 0.5, 0.6, 6, 26, pal.bad, a);
+      ripple(P, stop.x, stop.y, t, t0 + 0.5, 0.6, 6, 26, pal.bad, a);
       const host = polar(g, ang, HOST_R);
       const ha = a * seg(t, t0 - 0.05, t0 + 0.3);
       c.setLineDash([2.5, 6]);
@@ -1197,7 +977,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       const bu = eIO(seg(t, 13.47, 14.28));
       const b = polar(g, ang, lerp(46, HOLD_R, bu) + seat(t, 14.28, 4));
       this.bead(P, b.x, b.y, 4.4, pal.ink, a3 * seg(t, 13.42, 13.58));
-      this.ripple(P, HOLD_P.x, HOLD_P.y, t, 14.28, 0.7, 15, 34, pal.warn, a3);
+      ripple(P, HOLD_P.x, HOLD_P.y, t, 14.28, 0.7, 15, 34, pal.warn, a3);
       // the hold keeps counting while the computer runs on
       const hu = seg(t, 14.33, 16.17);
       if (hu > 0) {
@@ -1215,8 +995,8 @@ export class ArchitectureSculpture implements SculptureFilm {
       const lc =
         t < 17.35 ? pal.muted : t < 18.92 ? mix(pal.bad, pal.muted, seg(t, 18.24, 18.71)) : mix(pal.ok, pal.muted, seg(t, 19.67, 20.09));
       this.lbl(P, 'src/', SRC_C.x, SRC_C.y - 44, a4 * seg(t, 16.7, 17.1), { align: 'center', color: lc });
-      this.ripple(P, SRC_C.x, SRC_C.y, t, 17.35, 0.6, 20, 70, pal.bad, a4);
-      this.ripple(P, SRC_C.x, SRC_C.y, t, 18.96, 0.6, 20, 60, pal.ok, a4);
+      ripple(P, SRC_C.x, SRC_C.y, t, 17.35, 0.6, 20, 70, pal.bad, a4);
+      ripple(P, SRC_C.x, SRC_C.y, t, 18.96, 0.6, 20, 60, pal.ok, a4);
       const H = H0;
       for (let j = 0; j < 2; j++) {
         const ang = CK_A[j];
@@ -1296,7 +1076,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       const p = polar(gH, nd.a, gH.R);
       const crashed = win(t, CRASH, CRASH + 0.15, 43.8, 44.3);
       const col = mix(pal.ink, pal.bad, crashed);
-      this.ripple(P, p.x, p.y, t, nd.t0, 0.7, 9, 30, pal.ink, 0.8);
+      ripple(P, p.x, p.y, t, nd.t0, 0.7, 9, 30, pal.ink, 0.8);
       if (j === 3) {
         P.fill(pal.paper, na);
         c.fillRect(p.x - 10, p.y - 10, 20, 20);
@@ -1339,9 +1119,9 @@ export class ArchitectureSculpture implements SculptureFilm {
     // a helper crash stops only its VM: a second computer and helper beside it run on
     const pa = win(t, 41.0, 41.56, 44.4, 45.27);
     if (pa > 0) {
-      this.collar(P, { x: PAIR.x, y: PAIR.y, R: PAIR_H }, 0.62 * pa, { sweep: TAU * eIO(seg(t, 41.09, 41.84)), start: -Math.PI / 2 });
+      collar(P, { x: PAIR.x, y: PAIR.y, R: PAIR_H }, 0.62 * pa, { sweep: TAU * eIO(seg(t, 41.09, 41.84)), start: -Math.PI / 2 });
     }
-    this.ripple(P, gH.x, gH.y, t, CRASH, 0.8, gH.R, gH.R + 40, pal.bad, 0.8);
+    ripple(P, gH.x, gH.y, t, CRASH, 0.8, gH.R, gH.R + 40, pal.bad, 0.8);
 
     // the engine pushes a policy epoch; the helper seats it and keeps it through an engine restart
     const ea = win(t, 45.1, 45.97, 53.3, 53.9);
@@ -1358,9 +1138,9 @@ export class ArchitectureSculpture implements SculptureFilm {
       this.detent(P, xr, CY, 0, 13, 0.9 * ea);
       const pu = seg(t, 46.66, EPOCH_SEAT);
       if (pu > 0 && pu < 1) this.bead(P, lerp(xe - 6, xr, eIO(pu)), CY, 4.4, pal.accent, ea);
-      this.ripple(P, gE.x, gE.y, t, 46.4, 0.8, gE.R, gE.R + 30, pal.accent, 0.8 * ea);
-      this.ripple(P, gE.x, gE.y, t, 52.45, 0.8, gE.R, gE.R + 30, pal.ink, 0.6 * ea);
-      this.ripple(P, xr, CY, t, EPOCH_SEAT, 0.7, AMBER_R, 30, pal.accent, ea);
+      ripple(P, gE.x, gE.y, t, 46.4, 0.8, gE.R, gE.R + 30, pal.accent, 0.8 * ea);
+      ripple(P, gE.x, gE.y, t, 52.45, 0.8, gE.R, gE.R + 30, pal.ink, 0.6 * ea);
+      ripple(P, xr, CY, t, EPOCH_SEAT, 0.7, AMBER_R, 30, pal.accent, ea);
       this.bead(P, xr + seat(t, EPOCH_SEAT, 3), CY, AMBER_R * click(seg(t, 45.27, 45.88)), pal.accent, ea);
       const lx = xr + 22;
       const ly = CY - 26;
@@ -1424,7 +1204,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         }
         const la = ba * seg(t, hit - 0.1, hit + 0.15);
         this.bar(P, GATE_X, b.y, 0, 12, pal.bad, la);
-        this.ripple(P, GATE_X, b.y, t, hit, 0.6, 6, 24, pal.bad, ba);
+        ripple(P, GATE_X, b.y, t, hit, 0.6, 6, 24, pal.bad, ba);
         this.node(P, 1180, b.y, 5, pal.muted, la);
         this.lbl(P, b.host, 1194, b.y, la);
       }
@@ -1631,7 +1411,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       const bx = ou < 1 ? lerp(xm - 30, SWAP_X, eIO(ou)) : lerp(SWAP_X, PRISM.x - 45, eIO(seg(t, 91.26, 92.48)));
       const ba2 = sa * (1 - seg(t, 92.39, 92.56));
       this.bead(P, bx, y, 4.4, seg(t, 89.84, 90.21) > 0 ? pal.accent : pal.ink, ba2);
-      this.ripple(P, SWAP_X, y, t, 89.84, 0.6, 6, 26, pal.accent, sa);
+      ripple(P, SWAP_X, y, t, 89.84, 0.6, 6, 26, pal.accent, sa);
       const tx = SWAP_X + 26;
       const ta = sa * seg(t, 89.39, 89.79);
       P.flipText('ravine_ref_9f2a', 'sk-ant-•••94a', tx, y - 28, 89.9, t, { alpha: ta, size: SMALL, from: pal.ink, to: pal.accentInk });
@@ -1652,7 +1432,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         const x = lerp(LANE_END, xm - 40, eIO(ru));
         this.bead(P, x, y, 3.8, pal.ink, sa);
         for (let k = 0; k < 3; k++) {
-          const ang = this.liveT * 5 + (k * TAU) / 3;
+          const ang = this.live.liveT * 5 + (k * TAU) / 3;
           const caught = x < COMB_X + 10;
           const sx = caught ? COMB_X + 12 + k * 3 : x + Math.cos(ang) * 9;
           const sy = caught ? y - 6 + k * 6 : y + Math.sin(ang) * 9;
@@ -1740,7 +1520,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         const back = eIO(seg(t, hit + 0.05, hit + 0.5));
         if (u > 0) this.bead(P, lerp(x0, VDA_X - 8, eIO(u)) - 50 * back, RAW_Y, 3.6, pal.ink, va * (1 - seg(t, hit + 0.3, hit + 0.6)));
         this.bar(P, VDA_X, RAW_Y, 0, 14, pal.bad, va * seg(t, hit - 0.1, hit));
-        this.ripple(P, VDA_X, RAW_Y, t, hit, 0.6, 6, 26, pal.bad, va);
+        ripple(P, VDA_X, RAW_Y, t, hit, 0.6, 6, 26, pal.bad, va);
         this.lbl(P, '/dev/vda', VDA_X + 16, RAW_Y, va, { color: pal.ink });
       }
     }
@@ -1765,7 +1545,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.stroke();
       this.lbl(P, 'gap', NOTCH_X, TRACK_Y + 34, ka * seg(t, 124.17, 124.51), { align: 'center', color: pal.warnInk });
       // a report bead orbits the ring before it is sent
-      const orbit = this.liveT * 2.2;
+      const orbit = this.live.liveT * 2.2;
       this.bead(P, KRING.x + Math.cos(orbit) * KRING.R, KRING.y + Math.sin(orbit) * KRING.R, 2.6, pal.ink, ka * seg(t, 113.81, 114.32));
       const speed = 300;
       for (let k = 0; k < 22; k++) {
@@ -1792,7 +1572,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         if (su <= 0) continue;
         P.stroke(pal.ok, 0.9 * ka, P.HW);
         P.line(sn.x, W_Y + 12, sn.x, lerp(W_Y + 12, TRACK_Y - 6, su));
-        this.ripple(P, sn.x, TRACK_Y, t, sn.t0 + 0.4, 0.6, 5, 22, pal.ok, ka);
+        ripple(P, sn.x, TRACK_Y, t, sn.t0 + 0.4, 0.6, 5, 22, pal.ok, ka);
         this.lbl(P, sn.key, sn.x + 14, (W_Y + TRACK_Y) / 2, ka * seg(t, sn.t0 + 0.3, sn.t0 + 0.6), { color: pal.ok });
       }
       // a flood: the ring sends far more than the track carries; the overflow drops into the gap
@@ -1839,7 +1619,7 @@ export class ArchitectureSculpture implements SculptureFilm {
           P.fill(pal.ink, 0.9 * ca * newA);
           c.fillRect(x - 6, RIB_Y - 6, 12, 12);
         }
-        if (back > 0 && back < 1) this.ripple(P, x, RIB_Y, t, 135.35, 0.6, 10, 26, pal.ok, ca);
+        if (back > 0 && back < 1) ripple(P, x, RIB_Y, t, 135.35, 0.6, 10, 26, pal.ok, ca);
       }
       for (const w of writes) {
         // a write arrives; just before it lands, the old block lifts into its checkpoint
@@ -1882,7 +1662,7 @@ export class ArchitectureSculpture implements SculptureFilm {
           P.stroke(pal.ink, 0.45 * ga2, P.HW);
           P.line(groups[gi - 1].x + 34, CK_Y, gp.x - 34, CK_Y);
         }
-        this.ripple(P, gp.x, CK_Y + 18, t, gp.seal, 0.7, 10, 30, pal.accent, ca);
+        ripple(P, gp.x, CK_Y + 18, t, gp.seal, 0.7, 10, 30, pal.accent, ca);
       }
       const crcA = ca * Math.max(win(t, 128.53, 128.65, 129.1, 129.43), win(t, 130.0, 130.19, 130.78, 131.21), win(t, 134.0, 134.19, 134.8, 135.3));
       const crcX = t < 129.67 ? CK_GROUPS[0].x : t < 133.6 ? CK_GROUPS[1].x : CK3_X;
@@ -1979,7 +1759,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         head = k;
         const y = SPINE_Y0 + k * SPINE_PITCH;
         const len = (12 + 14 * hash01(k + 400)) * cu;
-        const breathe = 0.75 + 0.25 * Math.sin(this.liveT * 1.1 - k * 0.75);
+        const breathe = 0.75 + 0.25 * Math.sin(this.live.liveT * 1.1 - k * 0.75);
         P.stroke(pal.ink, 0.6 * sa * breathe, P.HW);
         P.line(SPINE_X, y, SPINE_X + len, y);
         if (k > 0) {
@@ -2040,7 +1820,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         }
         this.node(P, H4.x + H4.R, CY, 5.5, pal.accent, bndFocus);
         this.lbl(P, 'boundary', 539, CY - 46, bndFocus, { align: 'center', color: pal.accentInk, size: 14 });
-        this.ripple(P, H4.x + H4.R, CY, t, 151.55, 0.7, 6, 22, pal.accent, bndFocus);
+        ripple(P, H4.x + H4.R, CY, t, 151.55, 0.7, 6, 22, pal.accent, bndFocus);
         const fb1 = seg(t, 151.6, 152.2);
         if (fb1 > 0 && fb1 < 1) this.bead(P, lerp(H4.x + H4.R + 4, z.x - z.R - 6, eIO(fb1)), CY, 3.6, pal.accent, bndFocus);
         const fb2 = seg(t, 152.1, 152.65);
@@ -2094,14 +1874,14 @@ export class ArchitectureSculpture implements SculptureFilm {
         this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(r1)), lerp(RULE_N.y, RULE_OUT[0].y, eIO(r1)), 3.4, pal.bad, ra);
         this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(r1)), lerp(RULE_N.y, RULE_OUT[1].y, eIO(r1)), 3.0, pal.ink, ra * 0.7);
       }
-      this.ripple(P, OUT_X - 10, RULE_OUT[0].y, t, 154.45, 0.6, 4, 13, pal.bad, ra);
+      ripple(P, OUT_X - 10, RULE_OUT[0].y, t, 154.45, 0.6, 4, 13, pal.bad, ra);
       // Race 2 ("hold beats allow"): hold & allow beads race, hold wins in amber
       const r2 = seg(t, 155.35, 155.95);
       if (r2 > 0 && r2 < 1) {
         this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(r2)), lerp(RULE_N.y, RULE_OUT[1].y, eIO(r2)), 3.4, pal.warn, ra);
         this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(r2)), lerp(RULE_N.y, RULE_OUT[2].y, eIO(r2)), 3.0, pal.ink, ra * 0.7);
       }
-      this.ripple(P, OUT_X - 10, RULE_OUT[1].y, t, 155.95, 0.6, 4, 13, pal.warn, ra);
+      ripple(P, OUT_X - 10, RULE_OUT[1].y, t, 155.95, 0.6, 4, 13, pal.warn, ra);
 
       // Beat 2: reports & derived opinions originate INSIDE the untrusted VM (visibly tamperable)
       const pa = ta * tdim * seg(t, 156.85, 157.35);
@@ -2122,7 +1902,7 @@ export class ArchitectureSculpture implements SculptureFilm {
           // Hollow dashed badge inside V4 where hostile agents briefly touch & tamper with the payload
           const tamper = win(t, 156.9, 157.25, 158.25, 158.95);
           const origCol = mix(pal.warn, pal.bad, tamper);
-          const origPulse = 12 + 1.5 * Math.sin(this.liveT * 3.2);
+          const origPulse = 12 + 1.5 * Math.sin(this.live.liveT * 3.2);
           P.fill(pal.paper, 0.88 * originFade);
           P.disc(VM_REPORT_PT.x, VM_REPORT_PT.y, origPulse);
           c.setLineDash([3, 3]);
@@ -2130,8 +1910,8 @@ export class ArchitectureSculpture implements SculptureFilm {
           P.circle(VM_REPORT_PT.x, VM_REPORT_PT.y, origPulse);
           c.setLineDash([]);
           this.bead(P, VM_REPORT_PT.x, VM_REPORT_PT.y, 3.6, origCol, originFade);
-          this.ripple(P, VM_REPORT_PT.x, VM_REPORT_PT.y, t, 157.0, 0.65, 12, 36, pal.bad, originFade * 0.92);
-          this.ripple(P, VM_REPORT_PT.x, VM_REPORT_PT.y, t, 157.55, 0.65, 12, 28, pal.warn, originFade * 0.78);
+          ripple(P, VM_REPORT_PT.x, VM_REPORT_PT.y, t, 157.0, 0.65, 12, 36, pal.bad, originFade * 0.92);
+          ripple(P, VM_REPORT_PT.x, VM_REPORT_PT.y, t, 157.55, 0.65, 12, 28, pal.warn, originFade * 0.78);
 
           // Route the dotted untrusted path progressively along tracePts (zero overlap with Z4 or record spine)
           let totalLen = 0;
@@ -2270,7 +2050,7 @@ export class ArchitectureSculpture implements SculptureFilm {
           if (bu > 0 && bu < 1) {
             this.bead(P, lerp(PREC_N.x + 8, OUT_X - 10, eIO(bu)), lerp(PREC_N.y, o.y, eIO(bu)), 3.4, pal.warn, oa);
           }
-          this.ripple(P, OUT_X - 10, o.y, t, o.t0 + 0.65, 0.55, 4, 11, pal.warn, oa * 0.85);
+          ripple(P, OUT_X - 10, o.y, t, o.t0 + 0.65, 0.55, 4, 11, pal.warn, oa * 0.85);
         }
 
         // Beat 4: "They have no path to grant access or destroy state." — two upward probes strike the wall and rebound
@@ -2294,7 +2074,7 @@ export class ArchitectureSculpture implements SculptureFilm {
             c.setLineDash([]);
             this.bead(P, probeX, y, 3.6, pal.bad, pAlpha);
           }
-          this.ripple(P, probeX, WALL_Y, t, tHit, 0.65, 5, 24, pal.bad, pa);
+          ripple(P, probeX, WALL_Y, t, tHit, 0.65, 5, 24, pal.bad, pa);
           const xFlash = pa * win(t, tHit, tHit + 0.08, tHit + 0.42, tHit + 0.72);
           if (xFlash > 0.004) {
             P.stroke(pal.bad, xFlash, P.BW);
@@ -2439,7 +2219,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         const x = v > 0 ? lerp(g1.x, GH5.x - 10, eIO(v)) : lerp(g0.x, g1.x, eIO(u));
         const y = v > 0 ? lerp(g1.y, GH5.y, eIO(v)) : lerp(g0.y, g1.y, eIO(u));
         this.bead(P, x, y, 4, t > 202.3 ? pal.accent : pal.ink, ga * (1 - seg(t, 203.69, 204.0)));
-        this.ripple(P, g1.x, g1.y, t, 202.3, 0.6, 6, 26, pal.accent, ga);
+        ripple(P, g1.x, g1.y, t, 202.3, 0.6, 6, 26, pal.accent, ga);
         P.flipText('ravine_ref_9f2a', 'ghp_••••••94a', 1150, 612, 202.35, t, { alpha: ga, size: SMALL, from: pal.ink, to: pal.accentInk });
       }
     }
@@ -2462,7 +2242,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.setLineDash([]);
       this.lbl(P, 'recipe.toml', bx0, by0 - 26, ra);
       for (let j = 0; j < 4; j++) {
-        P.typeText(STANZA[j], STANZA_X, STANZA_Y[j], STANZA_T[j], 60, t, { size: 17, color: pal.ink, alpha: ra * 0.9, blinkT: this.liveT });
+        P.typeText(STANZA[j], STANZA_X, STANZA_Y[j], STANZA_T[j], 60, t, { size: 17, color: pal.ink, alpha: ra * 0.9, blinkT: this.live.liveT });
       }
       const su = seg(t, 212.2, 213.9);
       if (su > 0 && su < 1) {
@@ -2489,7 +2269,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         c.arc(gE.x, cy, r, -Math.PI / 2 - sw / 2, -Math.PI / 2 + sw / 2);
         c.stroke();
         c.lineCap = 'butt';
-        this.ripple(P, gE.x, gE.y, t, 215.7, 0.8, gE.R, gE.R + 30, pal.accent, ra);
+        ripple(P, gE.x, gE.y, t, 215.7, 0.8, gE.R, gE.R + 30, pal.accent, ra);
       }
     }
   }
@@ -2603,9 +2383,9 @@ export class ArchitectureSculpture implements SculptureFilm {
         const back = eIO(seg(t, t0 + 0.5, t0 + 0.85));
         const x = lerp(1070, GX0 - 6, eIO(u)) - 40 * back;
         this.bead(P, x, y, 3.2, pal.bad, ga * (1 - seg(t, t0 + 0.6, t0 + 0.9)));
-        this.ripple(P, GX0, y, t, t0 + 0.45, 0.5, 6, 22, pal.bad, ga);
+        ripple(P, GX0, y, t, t0 + 0.45, 0.5, 6, 22, pal.bad, ga);
       }
-      this.ripple(P, GX0, y, t, 243.98 + j * 0.15, 0.7, 8, 34, pal.ink, ga);
+      ripple(P, GX0, y, t, 243.98 + j * 0.15, 0.7, 8, 34, pal.ink, ga);
     }
     for (const at of ATTACKS) {
       this.lbl(P, at.name, 1455, 228, gA * win(t, at.t0, at.t0 + 0.3, at.t1 - 0.3, at.t1), { align: 'center', color: pal.bad });
@@ -2614,7 +2394,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     // (1) a broken helper stops only its VM; the computer beside it runs on
     const ha = gA * win(t, 246.48, 246.88, 249.58, 250.08);
     const adjA = gA * seg(t, 236.45, 236.97);
-    this.collar(P, { x: ADJ.x, y: ADJ.y, R: ADJ_H }, 0.62 * adjA, { start: -Math.PI / 2, sweep: TAU * eIO(seg(t, 236.45, 237.06)) });
+    collar(P, { x: ADJ.x, y: ADJ.y, R: ADJ_H }, 0.62 * adjA, { start: -Math.PI / 2, sweep: TAU * eIO(seg(t, 236.45, 237.06)) });
     this.lbl(P, 'helper', V6.x, V6.y + H6.R + 22, ha, { align: 'center', color: mix(pal.muted, pal.bad, win(t, 246.48, 246.68, 248.68, 249.28)) });
 
     // (2) a certificate error cuts the traffic
@@ -2678,50 +2458,10 @@ export class ArchitectureSculpture implements SculptureFilm {
     }
   }
 
-  // ---------- 7 · close ----------
-  private frontClose(P: Painter, t: number) {
-    if (t < 258.46) return;
-    const pal = P.pal;
-    const base = MC.y + MARK_R + 10;
-    P.text('Ravine', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 258.56, 259.26)), halo: false });
-    P.text('Open source · Apache-2.0', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 258.96, 259.66)), halo: false });
-    if (this.options.exportMode) {
-      P.text('ravine.sh', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 259.36, 260.06)), halo: false });
-    }
-  }
-
   // =====================================================================================
   // Morph & launch hooks: shared pose capture, parametric poster chrome, and live targets.
   // =====================================================================================
   capturePose(): SculpturePose {
-    const snapMem = (m: MemBuf): MemSnap | null =>
-      m.on && m.alpha > 0.003 && m.sweep > 1e-3
-        ? {
-            x: m.x,
-            y: m.y,
-            R: m.R,
-            alpha: m.alpha,
-            sweep: m.sweep,
-            start: m.start,
-            lw: m.lw,
-            round: m.round,
-            color: m.color,
-            hull: m.hull,
-          }
-        : null;
-    const snapSwarm = (s: SwarmBuf): SwarmSnap | null =>
-      s.on && s.alpha > 0.003
-        ? {
-            x: s.x,
-            y: s.y,
-            size: s.size,
-            alpha: s.alpha,
-            uniform: 0,
-            sn: s.seeds.sn,
-            baseColor: s.base,
-          }
-        : null;
-
     const isPoster = this.lastMode === 'poster';
     const t = this.lastT;
     const sway = 1.6 * Math.sin(this.lastMotionT * 0.8) * this.calm;
@@ -2754,7 +2494,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       if (st.alpha > 0.003 && st.sweep > 1e-3) {
         const gE = this.engineGeo(t);
         const dbl = this.engineDouble(t);
-        const handAngle = -Math.PI / 2 + this.liveT * 52 * DEG * this.calm;
+        const handAngle = -Math.PI / 2 + this.live.liveT * 52 * DEG * this.calm;
         if (t >= GLIDE0 + FOLD) {
           engine = {
             x: gE.x,
@@ -2860,7 +2600,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         cx: gV.x,
         cy: gV.y,
         R: gV.R,
-        phi: this.phi(t) + this.livePrimaryPhiOffset,
+        phi: this.phi(t) + this.live.primaryPhiOffset,
         phase: 0,
         flow: this.flow(t),
         lim: 0.965,
@@ -2896,7 +2636,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     // the helper: rigid, with its vernier, whatever the swarm does
     if (!st.skipCollar) {
       const sw = TAU * eIO(seg(p, 0, 0.86));
-      this.collar(P, { x: geo.x, y: geo.y, R: collarR }, 0.62 * p, {
+      collar(P, { x: geo.x, y: geo.y, R: collarR }, 0.62 * p, {
         start: -Math.PI / 2 - sw / 2,
         sweep: sw,
         ticks: p,
@@ -3036,15 +2776,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     }
     const top = 340;
     const bot = 600;
-    const gr = c.createLinearGradient(0, top, 0, bot);
-    gr.addColorStop(0, css(pal.ink, 0));
-    gr.addColorStop(0.15, css(pal.ink, 0.45 * p));
-    gr.addColorStop(0.85, css(pal.ink, 0.45 * p));
-    gr.addColorStop(1, css(pal.ink, 0));
-    c.globalAlpha = 1;
-    c.strokeStyle = gr;
-    c.lineWidth = P.HW;
-    P.line(spineX, top, spineX, bot);
+    spine(P, spineX, top, bot, p, 0.45, 0.15);
     for (let k = 0; k < 10; k++) {
       const y = 362 + k * 24;
       const breathe = 0.72 + 0.28 * Math.sin(m * 1.1 - k * 0.75);
@@ -3075,7 +2807,6 @@ export class ArchitectureSculpture implements SculptureFilm {
     this.launchedFromPoster = false;
     this.lastMotionT = motionT;
     const pal = P.pal;
-    const c = P.ctx;
     const m = motionT;
 
     for (const mb of this.mem) mb.reset(m);
@@ -3102,7 +2833,7 @@ export class ArchitectureSculpture implements SculptureFilm {
 
     this.moats.push({ x: PV.x, y: PV.y, r: PH + 18, a: 1 });
     this.moats.push({ x: PZ.x, y: PZ.y, r: PZ.R + 20, a: 1 });
-    this.paintField(P, fieldImg, 1);
+    paintField(P, fieldImg, 1, this.moats);
     paintPointerField(
       P,
       pointer,
@@ -3123,15 +2854,9 @@ export class ArchitectureSculpture implements SculptureFilm {
     });
 
     // the living swarm and its flexing membrane
-    this.paintSwarms(P);
-    this.paintMembranes(P);
-    if (rxn.outsidePull > 0.04) {
-      c.lineCap = 'round';
-      P.stroke(pal.accent, rxn.outsidePull * 0.6, P.BW * 1.3);
-      P.ring(PV.x, PV.y, PV.R, rxn.contactAngle - 0.24, 0.48, mem.flex, 1);
-      c.stroke();
-      c.lineCap = 'butt';
-    }
+    paintSwarms(P, this.sw, 0, true);
+    paintMembranes(P, this.mem);
+    paintOutsidePull(P, PV.x, PV.y, PV.R, mem.flex, rxn, 0.6, 1.3);
     this.lbl(P, 'web-app', PV.x, PV.y - PV.R + 40, 1, { align: 'center', size: 22 });
     this.bead(P, PZ.x + sway, PZ.y, AMBER_R + focus * 1.2, pal.accent, 1);
   }

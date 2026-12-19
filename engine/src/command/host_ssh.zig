@@ -321,11 +321,7 @@ pub fn dropHost(world: *const World, data: []const u8, registry: *const hosts.Re
 
 /// Says `message` on standard error, and gives the exit code.
 fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
-    say: {
-        world.err.print("ravine host: {s}\n", .{message}) catch break :say;
-        world.err.flush() catch break :say;
-    }
-    return @backingInt(exit);
+    return calls.failMsg(world, "ravine host", message, exit);
 }
 
 const testing = std.testing;
@@ -373,20 +369,8 @@ fn tmpRoot(buf: *sys.PathBuf) ![:0]const u8 {
     return p;
 }
 
-fn removeTree(dir: [:0]const u8, depth: u8) void {
-    if (depth > 6) return;
-    const found = sys.listDir(testing.allocator, dir) catch return;
-    defer sys.freeNames(testing.allocator, found);
-    for (found) |name| {
-        var buf: sys.PathBuf = undefined;
-        const child = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch continue;
-        const info = sys.stat(child) catch continue;
-        switch (info.kind) {
-            .directory => removeTree(child, depth + 1),
-            .file, .socket, .symlink, .other => sys.unlink(child) catch continue,
-        }
-    }
-    sys.rmdir(dir) catch return;
+fn removeTree(dir: [:0]const u8, _: u8) void {
+    sys.removeTreeQuiet(testing.allocator, dir, 8);
 }
 
 fn subDir(buf: *sys.PathBuf, root: []const u8, name: []const u8) ![:0]const u8 {

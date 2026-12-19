@@ -453,13 +453,58 @@ pub const End = enum {
     failed,
 };
 
+/// Newline-framed reader shared by `Session` and `Client`, wiping only the consumed bytes.
+const PipeSplitter = struct {
+    const Step = union(enum) { line: usize, full, closed, failed };
+
+    fn nextLine(buf: *[frame_max]u8, len: *usize, fd: Fd) Step {
+        while (true) {
+            if (std.mem.indexOfScalar(u8, buf[0..len.*], '\n')) |nl| return .{ .line = nl };
+            if (len.* == buf.len) return .full;
+            const n = socket.recvSome(fd, buf[len.*..]) catch return .failed;
+            const got = n orelse return .failed;
+            if (got == 0) return .closed;
+            len.* += got;
+        }
+    }
+
+    fn consume(buf: *[frame_max]u8, len: *usize, n: usize) void {
+        const rest = len.* - n;
+        std.mem.copyForwards(u8, buf[0..rest], buf[n..len.*]);
+        std.crypto.secureZero(u8, buf[rest..len.*]);
+        len.* = rest;
+    }
+
+    fn wipe(buf: *[frame_max]u8, len: *usize) void {
+        const n = @min(len.*, buf.len);
+        std.crypto.secureZero(u8, buf[0..n]);
+        len.* = 0;
+    }
+};
+
+/// Serialized line/descriptor writer shared by `Session` and `Client`.
+const PipeWriter = struct {
+    fn writeLocked(lock: ?*sys.Mutex, fd: Fd, bytes: []const u8) error{SendFailed}!void {
+        if (lock) |m| m.lock();
+        defer if (lock) |m| m.unlock();
+        return socket.sendAll(fd, bytes);
+    }
+
+    fn writeJsonWiped(out: *[frame_max]u8, fd: Fd, v: anytype) error{ SendFailed, TooLong, BadText }!void {
+        const line = try json.writeLine(out, v);
+        defer std.crypto.secureZero(u8, out[0..line.len]);
+        socket.sendAll(fd, line) catch return error.SendFailed;
+    }
+};
+
 /// The buffers of one connection a helper serves. Large: the caller keeps it, not the stack of
 /// a small thread.
 pub const Session = struct {
-    buf: [frame_max]u8 = undefined,
+    buf: [frame_max]u8 = @splat(0),
     len: usize = 0,
-    scratch: Scratch align(json.scratch_align) = undefined,
-    out: [frame_max]u8 = undefined,
+    scratch: Scratch align(json.scratch_align) = @splat(0),
+    used: json.Used = .{},
+    out: [frame_max]u8 = @splat(0),
     /// Held across each write to the connection, when another thread writes to it too, as a
     /// helper's events do: no line of one is ever cut by a line of the other.
     write_lock: ?*sys.Mutex = null,
@@ -473,28 +518,28 @@ pub const Session = struct {
         if (!blocking(fd)) return .failed;
         socket.setTimeouts(fd, timeout_ms);
         s.len = 0;
+        s.used = .{};
         defer s.wipe();
         while (true) {
-            if (std.mem.indexOfScalar(u8, s.buf[0..s.len], '\n')) |nl| {
-                const end = s.handle(fd, s.buf[0..nl], h);
-                s.consume(nl + 1);
-                if (end) |e| return e;
-                continue;
+            switch (PipeSplitter.nextLine(&s.buf, &s.len, fd)) {
+                .line => |nl| {
+                    const end = s.handle(fd, s.buf[0..nl], h);
+                    PipeSplitter.consume(&s.buf, &s.len, nl + 1);
+                    if (end) |e| return e;
+                },
+                .full => {
+                    s.reply(fd, .{ .err = .{ .code = .frame_too_long } }) catch return .failed;
+                    return .frame_too_long;
+                },
+                .closed => return .closed,
+                .failed => return .failed,
             }
-            if (s.len == s.buf.len) {
-                s.reply(fd, .{ .err = .{ .code = .frame_too_long } }) catch return .failed;
-                return .frame_too_long;
-            }
-            const n = socket.recvSome(fd, s.buf[s.len..]) catch return .failed;
-            const got = n orelse return .failed;
-            if (got == 0) return .closed;
-            s.len += got;
         }
     }
 
     /// One frame: null to go on, or how the connection ends.
     fn handle(s: *Session, fd: Fd, line: []const u8, h: Handler) ?End {
-        defer std.crypto.secureZero(u8, &s.scratch);
+        defer s.used.wipe(&s.scratch);
         if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r"), "shutdown")) {
             const stop: Command = .stop;
             const r = h.command_fn(h.ctx, &stop);
@@ -505,7 +550,7 @@ pub const Session = struct {
             s.send(fd, text) catch return .failed;
             return .stop;
         }
-        const cmd = json.parse(Command, line, &s.scratch) catch {
+        const cmd = json.parseTracked(Command, line, &s.scratch, &s.used) catch {
             s.reply(fd, .{ .err = .{ .code = .bad_command } }) catch return .failed;
             return null;
         };
@@ -514,27 +559,8 @@ pub const Session = struct {
             return null;
         }
         switch (cmd) {
-            .connect => |k| {
-                if (h.connect_fn(h.ctx, k.port)) |conn| {
-                    defer sys.close(conn);
-                    s.sendDescriptor(fd, conn) catch return .failed;
-                    io.fdpass.waitPeerClose(fd, io.fdpass.peer_close_wait_ms);
-                } else {
-                    s.send(fd, "x") catch return .failed;
-                }
-                return .connected;
-            },
-            .lifeline => {
-                const given = if (h.lifeline_fn) |f| f(h.ctx) else null;
-                if (given) |write_end| {
-                    defer sys.close(write_end);
-                    s.sendDescriptor(fd, write_end) catch return .failed;
-                    io.fdpass.waitPeerClose(fd, io.fdpass.peer_close_wait_ms);
-                } else {
-                    s.send(fd, "x") catch return .failed;
-                }
-                return .connected;
-            },
+            .connect => |k| return s.answerDescriptor(fd, h.connect_fn(h.ctx, k.port)),
+            .lifeline => return s.answerDescriptor(fd, if (h.lifeline_fn) |f| f(h.ctx) else null),
             else => {},
         }
         const r = h.command_fn(h.ctx, &cmd);
@@ -545,9 +571,21 @@ pub const Session = struct {
         };
     }
 
+    fn answerDescriptor(s: *Session, fd: Fd, given: ?Fd) End {
+        if (given) |d| {
+            defer sys.close(d);
+            s.sendDescriptor(fd, d) catch return .failed;
+            io.fdpass.waitPeerClose(fd, io.fdpass.peer_close_wait_ms);
+        } else {
+            s.send(fd, "x") catch return .failed;
+        }
+        return .connected;
+    }
+
     /// Sends `r` as one line: a reply, or an event the helper sends unasked.
     pub fn reply(s: *Session, fd: Fd, r: Reply) error{ SendFailed, TooLong }!void {
         const line = json.writeLine(&s.out, r) catch return error.TooLong;
+        defer std.crypto.secureZero(u8, s.out[0..line.len]);
         try s.send(fd, line);
     }
 
@@ -558,6 +596,7 @@ pub const Session = struct {
     /// or partial reply.
     fn replyCommand(s: *Session, fd: Fd, r: Reply, h: Handler, cmd: *const Command) error{ SendFailed, TooLong }!void {
         const line = json.writeLine(&s.out, r) catch return error.TooLong;
+        defer std.crypto.secureZero(u8, s.out[0..line.len]);
         if (s.write_lock) |m| m.lock();
         defer if (s.write_lock) |m| m.unlock();
         if (h.replied_fn) |f| f(h.ctx, cmd);
@@ -569,9 +608,7 @@ pub const Session = struct {
 
     /// Writes `bytes` whole, under the session's write lock when it has one.
     fn send(s: *Session, fd: Fd, bytes: []const u8) error{SendFailed}!void {
-        if (s.write_lock) |m| m.lock();
-        defer if (s.write_lock) |m| m.unlock();
-        return socket.sendAll(fd, bytes);
+        return PipeWriter.writeLocked(s.write_lock, fd, bytes);
     }
 
     fn sendDescriptor(s: *Session, fd: Fd, given: Fd) error{SendFailed}!void {
@@ -580,18 +617,9 @@ pub const Session = struct {
         return sendFd(fd, given);
     }
 
-    /// Drops the frame of `n` bytes at the start of the buffer, and wipes what it held.
-    fn consume(s: *Session, n: usize) void {
-        const rest = s.len - n;
-        std.mem.copyForwards(u8, s.buf[0..rest], s.buf[n..s.len]);
-        std.crypto.secureZero(u8, s.buf[rest..s.len]);
-        s.len = rest;
-    }
-
     fn wipe(s: *Session) void {
-        std.crypto.secureZero(u8, &s.buf);
-        std.crypto.secureZero(u8, &s.scratch);
-        s.len = 0;
+        PipeSplitter.wipe(&s.buf, &s.len);
+        s.used.wipe(&s.scratch);
     }
 };
 
@@ -608,10 +636,11 @@ pub fn blocking(fd: Fd) bool {
 /// The engine's end of a helper's control socket.
 pub const Client = struct {
     fd: Fd,
-    buf: [frame_max]u8 = undefined,
+    buf: [frame_max]u8 = @splat(0),
     len: usize = 0,
-    scratch: Scratch align(json.scratch_align) = undefined,
-    out: [frame_max]u8 = undefined,
+    scratch: Scratch align(json.scratch_align) = @splat(0),
+    used: json.Used = .{},
+    out: [frame_max]u8 = @splat(0),
 
     pub const Error = error{ Unreachable, WrongPeer, SendFailed, TooLong, BadText, Closed, RecvFailed, BadReply };
 
@@ -624,46 +653,36 @@ pub const Client = struct {
             return error.WrongPeer;
         }
         socket.setTimeouts(fd, timeout_ms);
-        cl.* = .{ .fd = fd };
+        cl.len = 0;
+        cl.used = .{};
+        cl.fd = fd;
     }
 
     /// Sends one command. The bytes that held it, a secret's value among them, are wiped.
     pub fn send(cl: *Client, cmd: Command) Error!void {
-        defer std.crypto.secureZero(u8, &cl.out);
-        const line = try json.writeLine(&cl.out, cmd);
-        socket.sendAll(cl.fd, line) catch return error.SendFailed;
+        try PipeWriter.writeJsonWiped(&cl.out, cl.fd, cmd);
     }
 
     /// The next reply or event. Its slices lie in the scratch and hold until the next call.
     /// On any error, everything the client had read is wiped.
     pub fn next(cl: *Client) Error!Reply {
-        std.crypto.secureZero(u8, &cl.scratch);
+        cl.used.wipe(&cl.scratch);
         errdefer cl.wipe();
-        while (true) {
-            if (std.mem.indexOfScalar(u8, cl.buf[0..cl.len], '\n')) |nl| {
-                const r = json.parse(Reply, cl.buf[0..nl], &cl.scratch) catch return error.BadReply;
-                cl.drop(nl + 1);
-                return r;
-            }
-            if (cl.len == cl.buf.len) return error.TooLong;
-            const n = socket.recvSome(cl.fd, cl.buf[cl.len..]) catch return error.RecvFailed;
-            const got = n orelse return error.RecvFailed;
-            if (got == 0) return error.Closed;
-            cl.len += got;
-        }
+        return switch (PipeSplitter.nextLine(&cl.buf, &cl.len, cl.fd)) {
+            .line => |nl| blk: {
+                const r = json.parseTracked(Reply, cl.buf[0..nl], &cl.scratch, &cl.used) catch return error.BadReply;
+                PipeSplitter.consume(&cl.buf, &cl.len, nl + 1);
+                break :blk r;
+            },
+            .full => error.TooLong,
+            .closed => error.Closed,
+            .failed => error.RecvFailed,
+        };
     }
 
     fn wipe(cl: *Client) void {
-        std.crypto.secureZero(u8, &cl.buf);
-        std.crypto.secureZero(u8, &cl.scratch);
-        cl.len = 0;
-    }
-
-    fn drop(cl: *Client, n: usize) void {
-        const rest = cl.len - n;
-        std.mem.copyForwards(u8, cl.buf[0..rest], cl.buf[n..cl.len]);
-        std.crypto.secureZero(u8, cl.buf[rest..cl.len]);
-        cl.len = rest;
+        PipeSplitter.wipe(&cl.buf, &cl.len);
+        cl.used.wipe(&cl.scratch);
     }
 
     pub fn close(cl: *Client) void {
@@ -842,26 +861,25 @@ pub fn recvFd(sock: Fd) error{ RecvFailed, Refused }!Fd {
 /// The request the engine sends for a helper's lifeline.
 pub const take_lifeline = "{\"lifeline\":{}}\n";
 
-/// Takes the write end of the engine's lifeline from the helper at `path`: the caller's to hold,
-/// and to close to end gvproxy. `Refused` when the helper gives none.
-pub fn takeLifeline(path: []const u8, uid: sys.Uid, timeout_ms: u32) error{ Unreachable, WrongPeer, RecvFailed, Refused }!Fd {
+fn askDescriptor(path: []const u8, uid: sys.Uid, timeout_ms: u32, req: []const u8) error{ Unreachable, WrongPeer, RecvFailed, Refused }!Fd {
     const fd = socket.connect(path) catch return error.Unreachable;
     defer sys.close(fd);
     if (!socket.peerIs(fd, uid)) return error.WrongPeer;
     socket.setTimeouts(fd, timeout_ms);
-    socket.sendAll(fd, take_lifeline) catch return error.Unreachable;
+    socket.sendAll(fd, req) catch return error.Unreachable;
     return recvFd(fd);
+}
+
+/// Takes the write end of the engine's lifeline from the helper at `path`: the caller's to hold,
+/// and to close to end gvproxy. `Refused` when the helper gives none.
+pub fn takeLifeline(path: []const u8, uid: sys.Uid, timeout_ms: u32) error{ Unreachable, WrongPeer, RecvFailed, Refused }!Fd {
+    return askDescriptor(path, uid, timeout_ms, take_lifeline);
 }
 
 /// Asks the helper at `path` for a connection to the computer's SSH server, as `ravine proxy`
 /// does: the descriptor, or `Refused` when the helper gives none.
 pub fn connectSsh(path: []const u8, uid: sys.Uid, timeout_ms: u32) error{ Unreachable, WrongPeer, RecvFailed, Refused }!Fd {
-    const fd = socket.connect(path) catch return error.Unreachable;
-    defer sys.close(fd);
-    if (!socket.peerIs(fd, uid)) return error.WrongPeer;
-    socket.setTimeouts(fd, timeout_ms);
-    socket.sendAll(fd, connect_ssh) catch return error.Unreachable;
-    return recvFd(fd);
+    return askDescriptor(path, uid, timeout_ms, connect_ssh);
 }
 
 const testing = std.testing;
@@ -981,7 +999,8 @@ var test_session: Session = .{};
 var test_client: Client = .{ .fd = -1 };
 
 fn clientOn(fd: Fd) *Client {
-    test_client = .{ .fd = fd };
+    test_client.wipe();
+    test_client.fd = fd;
     socket.setTimeouts(fd, 5000);
     return &test_client;
 }

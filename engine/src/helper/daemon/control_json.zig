@@ -19,19 +19,45 @@
 //! Nothing may follow the value but blanks.
 
 const std = @import("std");
+const io = @import("io");
 
 pub const Error = error{Invalid};
 
 /// The scratch's alignment: the lists of strings are kept there.
 pub const scratch_align = @alignOf([]const u8);
 
+/// Tracks the two regions of `scratch` a `parseTracked` call touched, so only those bytes need
+/// wiping instead of the full 512 KiB buffer.
+pub const Used = struct {
+    low: usize = 0,
+    high: usize = 0,
+    active: bool = false,
+
+    pub fn wipe(u: *Used, scratch: []u8) void {
+        if (!u.active) return;
+        std.crypto.secureZero(u8, scratch[0..u.low]);
+        if (u.high <= scratch.len) std.crypto.secureZero(u8, scratch[u.high..]);
+        u.* = .{};
+    }
+};
+
 /// Reads `input` as one `T`. Every string and list it returns lies in `scratch`.
 pub fn parse(comptime T: type, input: []const u8, scratch: []align(scratch_align) u8) Error!T {
+    var unused: Used = .{};
+    return parseTracked(T, input, scratch, &unused);
+}
+
+/// Reads `input` as one `T`, recording the touched `scratch` spans in `used` (and wiping any
+/// partial writes immediately on parse failure).
+pub fn parseTracked(comptime T: type, input: []const u8, scratch: []align(scratch_align) u8, used: *Used) Error!T {
+    used.wipe(scratch);
     var p: Parser = .{ .in = input, .scratch = scratch, .high = scratch.len };
+    errdefer p.wipeUsed();
     p.blanks();
     const v = try p.value(T);
     p.blanks();
     if (p.i != p.in.len) return error.Invalid;
+    used.* = .{ .low = p.low_max, .high = p.high, .active = p.low_max > 0 or p.high < scratch.len };
     return v;
 }
 
@@ -41,8 +67,17 @@ const Parser = struct {
     scratch: []align(scratch_align) u8,
     /// The strings' bytes grow up from the start of the scratch.
     low: usize = 0,
+    low_max: usize = 0,
     /// The lists' slices grow down from its end.
     high: usize,
+
+    fn wipeUsed(p: *Parser) void {
+        std.crypto.secureZero(u8, p.scratch[0..p.low_max]);
+        std.crypto.secureZero(u8, p.scratch[p.high..]);
+        p.low = 0;
+        p.low_max = 0;
+        p.high = p.scratch.len;
+    }
 
     fn blanks(p: *Parser) void {
         while (p.i < p.in.len and (p.in[p.i] == ' ' or p.in[p.i] == '\t' or p.in[p.i] == '\r')) p.i += 1;
@@ -122,6 +157,7 @@ const Parser = struct {
         if (p.low >= p.high) return error.Invalid;
         p.scratch[p.low] = b;
         p.low += 1;
+        if (p.low > p.low_max) p.low_max = p.low;
     }
 
     fn hex4(p: *Parser) Error!u16 {
@@ -195,21 +231,10 @@ const Parser = struct {
 
     /// Writes `cp` as UTF-8 straight into the scratch.
     fn utf8(p: *Parser, cp: u21) Error!void {
-        if (cp < 0x80) {
-            try p.put(@intCast(cp));
-        } else if (cp < 0x800) {
-            try p.put(@intCast(0xc0 | (cp >> 6)));
-            try p.put(@intCast(0x80 | (cp & 0x3f)));
-        } else if (cp < 0x10000) {
-            try p.put(@intCast(0xe0 | (cp >> 12)));
-            try p.put(@intCast(0x80 | ((cp >> 6) & 0x3f)));
-            try p.put(@intCast(0x80 | (cp & 0x3f)));
-        } else {
-            try p.put(@intCast(0xf0 | (cp >> 18)));
-            try p.put(@intCast(0x80 | ((cp >> 12) & 0x3f)));
-            try p.put(@intCast(0x80 | ((cp >> 6) & 0x3f)));
-            try p.put(@intCast(0x80 | (cp & 0x3f)));
-        }
+        var buf: [4]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const n = std.unicode.utf8Encode(cp, &buf) catch return error.Invalid;
+        for (buf[0..n]) |b| try p.put(b);
     }
 
     /// An array of strings. Its slices are kept from the end of the scratch down, one below the
@@ -304,126 +329,80 @@ const Parser = struct {
 
 pub const WriteError = error{ TooLong, BadText };
 
-/// Writes `v` as one JSON line into `out`: the line, there.
+/// Writes `v` as one JSON line into `out`: the line, there. Wipes any partial prefix written to
+/// `out` if encoding fails.
 pub fn writeLine(out: []u8, v: anytype) WriteError![]const u8 {
-    var w: Writer = .{ .out = out };
-    try w.value(@TypeOf(v), v);
-    try w.byte('\n');
-    return out[0..w.len];
+    var w: std.Io.Writer = .fixed(out);
+    errdefer std.crypto.secureZero(u8, out[0..w.end]);
+    try writeValue(&w, @TypeOf(v), v);
+    w.writeByte('\n') catch return error.TooLong;
+    return w.buffered();
 }
 
-const Writer = struct {
-    out: []u8,
-    len: usize = 0,
-
-    fn byte(w: *Writer, b: u8) WriteError!void {
-        if (w.len >= w.out.len) return error.TooLong;
-        w.out[w.len] = b;
-        w.len += 1;
-    }
-
-    fn raw(w: *Writer, s: []const u8) WriteError!void {
-        for (s) |b| try w.byte(b);
-    }
-
-    fn value(w: *Writer, comptime T: type, v: T) WriteError!void {
-        switch (@typeInfo(T)) {
-            .int => try w.int(v),
-            .bool => try w.raw(if (v) "true" else "false"),
-            .void => try w.raw("{}"),
-            .@"enum" => try w.string(@tagName(v)),
-            .pointer => |ptr| {
-                if (ptr.child == u8) return w.string(v);
-                if (ptr.child == []const u8) {
-                    try w.byte('[');
-                    for (v, 0..) |s, i| {
-                        if (i > 0) try w.byte(',');
-                        try w.string(s);
-                    }
-                    return w.byte(']');
+fn writeValue(w: *std.Io.Writer, comptime T: type, v: T) WriteError!void {
+    switch (@typeInfo(T)) {
+        .int => w.print("{d}", .{v}) catch return error.TooLong,
+        .bool => w.writeAll(if (v) "true" else "false") catch return error.TooLong,
+        .void => w.writeAll("{}") catch return error.TooLong,
+        .@"enum" => try writeStr(w, @tagName(v)),
+        .pointer => |ptr| {
+            if (ptr.child == u8) return writeStr(w, v);
+            if (ptr.child == []const u8) {
+                w.writeByte('[') catch return error.TooLong;
+                for (v, 0..) |s, i| {
+                    if (i > 0) w.writeByte(',') catch return error.TooLong;
+                    try writeStr(w, s);
                 }
-                @compileError("no JSON form for " ++ @typeName(T));
-            },
-            .@"struct" => |info| {
-                try w.byte('{');
-                var first = true;
-                inline for (info.field_names, info.field_types, info.field_attrs) |name, FT, attrs| {
-                    // A field that holds its default is left out, so a frame that uses none of
-                    // the optional fields is the one an older reader takes.
-                    if (!isDefault(FT, @field(v, name), attrs.defaultValue(FT))) {
-                        if (!first) try w.byte(',');
-                        first = false;
-                        try w.string(name);
-                        try w.byte(':');
-                        try w.value(FT, @field(v, name));
-                    }
+                return w.writeByte(']') catch return error.TooLong;
+            }
+            @compileError("no JSON form for " ++ @typeName(T));
+        },
+        .@"struct" => |info| {
+            w.writeByte('{') catch return error.TooLong;
+            var first = true;
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, FT, attrs| {
+                // A field that holds its default is left out, so a frame that uses none of
+                // the optional fields is the one an older reader takes.
+                if (!isDefault(FT, @field(v, name), attrs.defaultValue(FT))) {
+                    if (!first) w.writeByte(',') catch return error.TooLong;
+                    first = false;
+                    try writeStr(w, name);
+                    w.writeByte(':') catch return error.TooLong;
+                    try writeValue(w, FT, @field(v, name));
                 }
-                try w.byte('}');
-            },
-            .@"union" => |info| {
-                const Tag = info.tag_type orelse @compileError("no JSON form for an untagged union");
-                try w.byte('{');
-                inline for (info.field_names, info.field_types) |name, FT| {
-                    if (v == @field(Tag, name)) {
-                        try w.string(name);
-                        try w.byte(':');
-                        try w.value(FT, @field(v, name));
-                    }
-                }
-                try w.byte('}');
-            },
-            else => @compileError("no JSON form for " ++ @typeName(T)),
-        }
+            }
+            w.writeByte('}') catch return error.TooLong;
+        },
+        .@"union" => {
+            w.writeByte('{') catch return error.TooLong;
+            switch (v) {
+                inline else => |payload, tag| {
+                    try writeStr(w, @tagName(tag));
+                    w.writeByte(':') catch return error.TooLong;
+                    try writeValue(w, @TypeOf(payload), payload);
+                },
+            }
+            w.writeByte('}') catch return error.TooLong;
+        },
+        else => @compileError("no JSON form for " ++ @typeName(T)),
     }
+}
 
-    /// Whether `v` is the field's default: an integer or a bool equal to it, or a text or list
-    /// that is empty as it is.
-    fn isDefault(comptime FT: type, v: FT, default: ?FT) bool {
-        const d = default orelse return false;
-        return switch (@typeInfo(FT)) {
-            .int, .bool => v == d,
-            .pointer => |ptr| if (ptr.child == u8) std.mem.eql(u8, v, d) else v.len == 0 and d.len == 0,
-            else => false,
-        };
-    }
+/// Whether `v` is the field's default: an integer or a bool equal to it, or a text or list
+/// that is empty as it is.
+fn isDefault(comptime FT: type, v: FT, default: ?FT) bool {
+    const d = default orelse return false;
+    return switch (@typeInfo(FT)) {
+        .int, .bool => v == d,
+        .pointer => |ptr| if (ptr.child == u8) std.mem.eql(u8, v, d) else v.len == 0 and d.len == 0,
+        else => false,
+    };
+}
 
-    fn int(w: *Writer, v: anytype) WriteError!void {
-        var digits: [20]u8 = undefined;
-        var n: usize = 0;
-        var rest: u64 = v;
-        while (true) {
-            digits[n] = '0' + @as(u8, @intCast(rest % 10));
-            n += 1;
-            rest /= 10;
-            if (rest == 0) break;
-        }
-        while (n > 0) {
-            n -= 1;
-            try w.byte(digits[n]);
-        }
-    }
-
-    /// A string, each byte written straight to `out`: escaped when JSON needs it. Text that is
-    /// not UTF-8 has no JSON form.
-    fn string(w: *Writer, s: []const u8) WriteError!void {
-        if (!std.unicode.utf8ValidateSlice(s)) return error.BadText;
-        try w.byte('"');
-        for (s) |b| switch (b) {
-            '"' => try w.raw("\\\""),
-            '\\' => try w.raw("\\\\"),
-            '\n' => try w.raw("\\n"),
-            '\r' => try w.raw("\\r"),
-            '\t' => try w.raw("\\t"),
-            0...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
-                try w.raw("\\u00");
-                try w.byte("0123456789abcdef"[b >> 4]);
-                try w.byte("0123456789abcdef"[b & 0xf]);
-            },
-            else => try w.byte(b),
-        };
-        try w.byte('"');
-    }
-};
+fn writeStr(w: *std.Io.Writer, s: []const u8) WriteError!void {
+    if (!std.unicode.utf8ValidateSlice(s)) return error.BadText;
+    io.json.writeStringLiteral(w, s) catch return error.TooLong;
+}
 
 const testing = std.testing;
 

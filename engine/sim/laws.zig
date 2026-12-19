@@ -1248,9 +1248,9 @@ fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
     const wait = was.waitingUntil() orelse return null;
     if (wait > t.after.awake_ns) return null;
     return switch (was.work) {
-        .bind_callback => |*w| if (stillWanted(t.after, w)) null else was,
-        // A close whose helper is gone, stopped or replaced by a swap.
-        .close_port => |w| if (rowOf(&t.after.computers, w.computer)) |c| (if (c.helper_gen == w.helper_gen and mayRun(c.state)) null else was) else was,
+        .bind_callback => |*w| if (!w.port_finished and stillWanted(t.after, w)) null else was,
+        // A close whose port already forwarded or whose helper is gone, stopped or replaced by a swap.
+        .close_port => |w| if (w.port_finished) was else if (rowOf(&t.after.computers, w.computer)) |c| (if (c.helper_gen == w.helper_gen and mayRun(c.state)) null else was) else was,
         else => null,
     };
 }
@@ -2200,6 +2200,18 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                         continue;
                     },
                     .denied, .cancelled => return "a bind ended its link otherwise than approved or expired",
+                };
+                // A waiting bind whose callback port already forwarded ends on the tick and expires its link.
+                const by_bind_tick = blk: {
+                    for (t.before.operations.constSlice()) |*op| switch (op.work) {
+                        .bind_callback => |*w| if (w.link.link == e.link and w.port_finished and endedOnTick(t, op.id) != null and rowOf(&t.after.operations, op.id) == null) break :blk true,
+                        else => {},
+                    };
+                    break :blk false;
+                };
+                if (by_bind_tick and !due(t.after.awake_ns, was)) switch (e.outcome) {
+                    .expired => continue,
+                    .approved, .denied, .cancelled => return "a bind ended its link otherwise than approved or expired",
                 };
                 switch (e.outcome) {
                     .approved => {

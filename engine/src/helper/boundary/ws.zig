@@ -92,32 +92,101 @@ pub const Opcode = enum(u4) {
     _,
 };
 
-pub const Reader = struct {
-    state: State = .header,
-    header: [14]u8 = undefined,
-    header_len: u8 = 0,
+/// Shared RFC 6455 frame-header accumulator and message state used by `Reader` and `Splitter`.
+const FrameHeader = struct {
+    buf: [14]u8 = undefined,
+    len: u8 = 0,
     remaining: u64 = 0,
     control: bool = false,
     fin: bool = false,
     masked: bool = false,
     mask: [4]u8 = undefined,
-    mask_at: u2 = 0,
-    /// The message under way: whether one is, whether it is text, and whether its first frame
-    /// marked it as compressed (`permessage-deflate`).
     in_message: bool = false,
     text: bool = false,
     compressed: bool = false,
-    failed: ?Error = null,
 
-    const State = enum { header, payload };
-
-    /// How many bytes the header takes, once its first two are known.
-    fn headerLen(b1: u8) u8 {
+    fn fullLen(b1: u8) u8 {
         const len7 = b1 & 0x7f;
         const ext: u8 = if (len7 == 126) 2 else if (len7 == 127) 8 else 0;
-        const mask: u8 = if (b1 & 0x80 != 0) 4 else 0;
-        return 2 + ext + mask;
+        return 2 + ext + (if (b1 & 0x80 != 0) @as(u8, 4) else 0);
     }
+
+    fn complete(h: *const FrameHeader) bool {
+        return h.len >= 2 and h.len == fullLen(h.buf[1]);
+    }
+
+    fn bytes(h: *const FrameHeader) []const u8 {
+        return h.buf[0..h.len];
+    }
+
+    fn feed(h: *FrameHeader, in: []const u8) struct { taken: usize, ready: bool } {
+        const need: usize = if (h.len < 2) 2 else fullLen(h.buf[1]);
+        const take = @min(in.len, need - h.len);
+        @memcpy(h.buf[h.len..][0..take], in[0..take]);
+        h.len += @intCast(take);
+        return .{ .taken = take, .ready = h.complete() };
+    }
+
+    fn apply(h: *FrameHeader, allow_deflate: bool, forbid_mask: bool) Splitter.SplitError!void {
+        const b0 = h.buf[0];
+        const b1 = h.buf[1];
+        const masked = b1 & 0x80 != 0;
+        const rsv1 = b0 & 0x40 != 0;
+        if (forbid_mask and masked) return error.MaskedByHost;
+        if (rsv1 and !allow_deflate) return error.CompressedNotRead;
+        if (b0 & 0x30 != 0) return error.BadFrame;
+        const len7 = b1 & 0x7f;
+        var at: usize = 2;
+        h.remaining = switch (len7) {
+            126 => blk: {
+                at = 4;
+                break :blk std.mem.readInt(u16, h.buf[2..4], .big);
+            },
+            127 => blk: {
+                at = 10;
+                const n = std.mem.readInt(u64, h.buf[2..10], .big);
+                if (n >> 63 != 0) return error.BadFrame;
+                break :blk n;
+            },
+            else => len7,
+        };
+        h.masked = masked;
+        if (masked) @memcpy(&h.mask, h.buf[at..][0..4]);
+        const fin = b0 & 0x80 != 0;
+        const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(b0))));
+        switch (opcode) {
+            .close, .ping, .pong => {
+                if (!fin or len7 > 125 or rsv1) return error.BadControlFrame;
+                h.control = true;
+                h.fin = fin;
+            },
+            .text, .binary => {
+                if (h.in_message) return error.BadSequence;
+                h.control = false;
+                h.fin = fin;
+                h.in_message = true;
+                h.text = switch (opcode) {
+                    .text => true,
+                    else => false,
+                };
+                h.compressed = rsv1;
+            },
+            .continuation => {
+                if (!h.in_message) return error.BadSequence;
+                if (rsv1) return if (forbid_mask) error.BadFrame else error.BadSequence;
+                h.control = false;
+                h.fin = fin;
+            },
+            _ => return error.BadFrame,
+        }
+    }
+};
+
+pub const Reader = struct {
+    state: enum { header, payload } = .header,
+    hdr: FrameHeader = .{},
+    mask_at: u2 = 0,
+    failed: ?Error = null,
 
     /// Takes the next bytes of one direction of the connection. Calls, for text and binary
     /// messages:
@@ -134,106 +203,63 @@ pub const Reader = struct {
 
     pub const Info = struct { text: bool, compressed: bool };
 
+    fn unmaskChunk(src: []const u8, dst: []u8, mask: [4]u8, mask_at: *u2) void {
+        const V = @Vector(16, u8);
+        var rot: [16]u8 = undefined;
+        const base: usize = mask_at.*;
+        for (0..16) |k| rot[k] = mask[(base + k) & 3];
+        const mv: V = rot;
+        var j: usize = 0;
+        while (j + 16 <= src.len) : (j += 16) dst[j..][0..16].* = @as(V, src[j..][0..16].*) ^ mv;
+        while (j < src.len) : (j += 1) dst[j] = src[j] ^ rot[j & 3];
+        mask_at.* = @truncate((base + src.len) & 3);
+    }
+
     fn run(r: *Reader, bytes: []const u8, sink: anytype) Error!void {
         var i: usize = 0;
         while (i < bytes.len) {
             switch (r.state) {
                 .header => {
-                    const need: usize = if (r.header_len < 2) 2 else headerLen(r.header[1]);
-                    const take = @min(bytes.len - i, need - r.header_len);
-                    @memcpy(r.header[r.header_len..][0..take], bytes[i..][0..take]);
-                    r.header_len += @intCast(take);
-                    i += take;
-                    if (r.header_len < 2 or r.header_len < headerLen(r.header[1])) continue;
-                    try r.startFrame(sink);
+                    const got = r.hdr.feed(bytes[i..]);
+                    i += got.taken;
+                    if (!got.ready) continue;
+                    r.hdr.apply(true, false) catch |err| switch (err) {
+                        error.BadFrame, error.BadControlFrame, error.BadSequence => |e| return e,
+                        error.MaskedByHost, error.CompressedNotRead => return error.BadFrame,
+                    };
+                    r.hdr.len = 0;
+                    if (r.hdr.masked) r.mask_at = 0;
+                    r.state = .payload;
+                    if (r.hdr.remaining == 0) r.endFrame(sink);
                 },
                 .payload => {
-                    const n: usize = @intCast(@min(bytes.len - i, r.remaining));
-                    if (!r.control) {
-                        const info: Info = .{ .text = r.text, .compressed = r.compressed };
-                        if (r.masked) {
+                    const n: usize = @intCast(@min(bytes.len - i, r.hdr.remaining));
+                    if (!r.hdr.control) {
+                        const info: Info = .{ .text = r.hdr.text, .compressed = r.hdr.compressed };
+                        if (r.hdr.masked) {
                             var buf: [4096]u8 = undefined;
                             var done: usize = 0;
                             while (done < n) {
                                 const m = @min(buf.len, n - done);
-                                for (bytes[i + done ..][0..m], buf[0..m]) |b, *o| {
-                                    o.* = b ^ r.mask[r.mask_at];
-                                    r.mask_at +%= 1;
-                                }
+                                unmaskChunk(bytes[i + done ..][0..m], buf[0..m], r.hdr.mask, &r.mask_at);
                                 sink.message(buf[0..m], info);
                                 done += m;
                             }
-                        } else {
-                            sink.message(bytes[i..][0..n], info);
-                        }
+                        } else sink.message(bytes[i..][0..n], info);
                     }
                     i += n;
-                    r.remaining -= n;
-                    if (r.remaining == 0) r.endFrame(sink);
+                    r.hdr.remaining -= n;
+                    if (r.hdr.remaining == 0) r.endFrame(sink);
                 },
             }
         }
     }
 
-    fn startFrame(r: *Reader, sink: anytype) Error!void {
-        const b0 = r.header[0];
-        const b1 = r.header[1];
-        r.header_len = 0;
-        const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(b0))));
-        r.fin = b0 & 0x80 != 0;
-        const rsv1 = b0 & 0x40 != 0;
-        if (b0 & 0x30 != 0) return error.BadFrame;
-        r.masked = b1 & 0x80 != 0;
-        const len7 = b1 & 0x7f;
-        var at: usize = 2;
-        r.remaining = switch (len7) {
-            126 => blk: {
-                at = 4;
-                break :blk std.mem.readInt(u16, r.header[2..4], .big);
-            },
-            127 => blk: {
-                at = 10;
-                const n = std.mem.readInt(u64, r.header[2..10], .big);
-                if (n >> 63 != 0) return error.BadFrame;
-                break :blk n;
-            },
-            else => len7,
-        };
-        if (r.masked) {
-            @memcpy(&r.mask, r.header[at..][0..4]);
-            r.mask_at = 0;
-        }
-        switch (opcode) {
-            .close, .ping, .pong => {
-                if (!r.fin or len7 > 125 or rsv1) return error.BadControlFrame;
-                r.control = true;
-            },
-            .text, .binary => {
-                if (r.in_message) return error.BadSequence;
-                r.control = false;
-                r.in_message = true;
-                r.text = switch (opcode) {
-                    .text => true,
-                    else => false,
-                };
-                r.compressed = rsv1;
-            },
-            .continuation => {
-                if (!r.in_message or rsv1) return error.BadSequence;
-                r.control = false;
-            },
-            _ => return error.BadFrame,
-        }
-        r.state = .payload;
-        if (r.remaining == 0) r.endFrame(sink);
-    }
-
     fn endFrame(r: *Reader, sink: anytype) void {
         r.state = .header;
-        if (r.control) return;
-        if (r.fin) {
-            r.in_message = false;
-            sink.messageEnd(Info{ .text = r.text, .compressed = r.compressed });
+        if (!r.hdr.control and r.hdr.fin) {
+            r.hdr.in_message = false;
+            sink.messageEnd(Info{ .text = r.hdr.text, .compressed = r.hdr.compressed });
         }
     }
 };
@@ -250,14 +276,9 @@ pub const Reader = struct {
 /// the caller holds and decodes it before forwarding (`ending-the-encrypted-connection-v2`).
 pub const Splitter = struct {
     state: enum { header, payload } = .header,
-    header: [14]u8 = undefined,
-    header_len: u8 = 0,
-    remaining: u64 = 0,
+    hdr: FrameHeader = .{},
     control: bool = false,
-    in_message: bool = false,
     allow_deflate: bool = false,
-    compressed: bool = false,
-    fin: bool = false,
 
     pub const SplitError = Error || error{
         /// A frame from the host with a mask, or an unnegotiated RSV1 bit.
@@ -268,7 +289,7 @@ pub const Splitter = struct {
     pub const Kind = enum {
         /// Header bytes taken, the header not whole yet: nothing to hand on.
         partial,
-        /// The header is whole: `s.header[0..s.header_len]`, before the next call.
+        /// The header is whole: `s.headerBytes()`, before the next call.
         header,
         /// Bytes of the payload of a text or binary message.
         data,
@@ -286,83 +307,46 @@ pub const Splitter = struct {
         message_end: bool = false,
     };
 
+    pub fn headerBytes(s: *const Splitter) []const u8 {
+        return s.hdr.bytes();
+    }
+
+    fn finishSeg(s: *Splitter, kind: Kind, len: usize, end: bool) Seg {
+        const msg_comp = !s.hdr.control and s.hdr.compressed;
+        const msg_end = !s.hdr.control and s.hdr.fin and end;
+        if (msg_end) {
+            s.hdr.compressed = false;
+            s.hdr.in_message = false;
+        }
+        return .{ .kind = kind, .len = len, .end = end, .compressed = msg_comp, .message_end = msg_end };
+    }
+
     /// The next segment at the start of `in`, which is not empty.
     pub fn next(s: *Splitter, in: []const u8) SplitError!Seg {
         switch (s.state) {
             .header => {
-                if (s.header_len >= 2 and s.header_len == Reader.headerLen(s.header[1])) s.header_len = 0;
-                const need: usize = if (s.header_len < 2) 2 else Reader.headerLen(s.header[1]);
-                const take = @min(in.len, need - s.header_len);
-                @memcpy(s.header[s.header_len..][0..take], in[0..take]);
-                s.header_len += @intCast(take);
+                if (s.hdr.complete()) s.hdr.len = 0;
+                const got = s.hdr.feed(in);
                 // Refused as soon as the first two bytes say so.
-                if (s.header_len >= 2) {
-                    if (s.header[1] & 0x80 != 0) return error.MaskedByHost;
-                    if (s.header[0] & 0x40 != 0 and !s.allow_deflate) return error.CompressedNotRead;
-                    if (s.header[0] & 0x30 != 0) return error.BadFrame;
+                if (s.hdr.len >= 2) {
+                    if (s.hdr.buf[1] & 0x80 != 0) return error.MaskedByHost;
+                    if (s.hdr.buf[0] & 0x40 != 0 and !s.allow_deflate) return error.CompressedNotRead;
+                    if (s.hdr.buf[0] & 0x30 != 0) return error.BadFrame;
                 }
-                if (s.header_len < 2 or s.header_len < Reader.headerLen(s.header[1])) return .{ .kind = .partial, .len = take };
-                try s.start();
-                const end = s.remaining == 0;
-                const msg_comp = !s.control and s.compressed;
-                const msg_end = !s.control and s.fin and end;
-                if (msg_end) s.compressed = false;
-                return .{ .kind = .header, .len = take, .end = end, .compressed = msg_comp, .message_end = msg_end };
+                if (!got.ready) return .{ .kind = .partial, .len = got.taken };
+                try s.hdr.apply(s.allow_deflate, true);
+                s.control = s.hdr.control;
+                s.state = if (s.hdr.remaining == 0) .header else .payload;
+                return s.finishSeg(.header, got.taken, s.hdr.remaining == 0);
             },
             .payload => {
-                const n: usize = @intCast(@min(in.len, s.remaining));
-                s.remaining -= n;
-                const end = s.remaining == 0;
+                const n: usize = @intCast(@min(in.len, s.hdr.remaining));
+                s.hdr.remaining -= n;
+                const end = s.hdr.remaining == 0;
                 if (end) s.state = .header;
-                const msg_comp = !s.control and s.compressed;
-                const msg_end = !s.control and s.fin and end;
-                if (msg_end) s.compressed = false;
-                return .{ .kind = if (s.control) .control else .data, .len = n, .end = end, .compressed = msg_comp, .message_end = msg_end };
+                return s.finishSeg(if (s.hdr.control) .control else .data, n, end);
             },
         }
-    }
-
-    fn start(s: *Splitter) SplitError!void {
-        const b0 = s.header[0];
-        const b1 = s.header[1];
-        if (b1 & 0x80 != 0) return error.MaskedByHost;
-        const rsv1 = b0 & 0x40 != 0;
-        if (rsv1 and !s.allow_deflate) return error.CompressedNotRead;
-        if (b0 & 0x30 != 0) return error.BadFrame;
-        const fin = b0 & 0x80 != 0;
-        const len7 = b1 & 0x7f;
-        s.remaining = switch (len7) {
-            126 => std.mem.readInt(u16, s.header[2..4], .big),
-            127 => blk: {
-                const n = std.mem.readInt(u64, s.header[2..10], .big);
-                if (n >> 63 != 0) return error.BadFrame;
-                break :blk n;
-            },
-            else => len7,
-        };
-        const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(b0))));
-        switch (opcode) {
-            .close, .ping, .pong => {
-                if (!fin or len7 > 125 or rsv1) return error.BadControlFrame;
-                s.control = true;
-            },
-            .text, .binary => {
-                if (s.in_message) return error.BadSequence;
-                s.control = false;
-                s.fin = fin;
-                s.compressed = rsv1;
-                s.in_message = !fin;
-            },
-            .continuation => {
-                if (!s.in_message) return error.BadSequence;
-                if (rsv1) return error.BadFrame;
-                s.control = false;
-                s.fin = fin;
-                s.in_message = !fin;
-            },
-            _ => return error.BadFrame,
-        }
-        s.state = if (s.remaining == 0) .header else .payload;
     }
 };
 

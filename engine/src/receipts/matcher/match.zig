@@ -172,7 +172,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
             comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 20);
             comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 8);
             comptime std.debug.assert(@typeInfo(Procs).@"struct".field_names.len == 9);
-            comptime std.debug.assert(@typeInfo(Names).@"struct".field_names.len == 4);
+            comptime std.debug.assert(@typeInfo(Names).@"struct".field_names.len == 12);
             comptime std.debug.assert(@typeInfo(Opinions).@"struct".field_names.len == 3);
             self.root_dev = root_dev;
             self.partition_offset = partition_offset;
@@ -185,8 +185,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
             self.procs.launch_len = 0;
             self.procs.touch_len = 0;
             self.procs.forged = 0;
-            self.names.known_len = 0;
-            self.names.step_len = 0;
+            self.names.reset();
             self.report_len = 0;
             self.fact_len = 0;
             self.commit_len = 0;
@@ -498,7 +497,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                         if (!nm.file.eql(key)) continue;
                         if (nm.tid == c and is_name) {
                             if (try folds.get(self, f.count, key, nm.tid, f.mark) == .matched) self.account(sum, j);
-                        } else if (creates(nm.op) and data and nm.tid <= c and c <= nm.tid + create_window) {
+                        } else if (creates(nm.op) and data and nm.tid <= c and c - nm.tid <= create_window) {
                             if (try self.landed(i, key, nm.tid) and try folds.get(self, f.count, key, nm.tid, f.mark) == .matched) self.account(sum, j);
                         }
                     },
@@ -527,7 +526,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                         const near = switch (ff.op) {
                             .change => !ff.isTruncate() and
                                 ((c == w.tid and (ff.what.size or ff.what.mtime or ff.what.blocks)) or
-                                    (c + 1 == w.tid and !ff.what.blocks and (ff.what.size or ff.what.mtime))),
+                                    (c < w.tid and w.tid - c == 1 and !ff.what.blocks and (ff.what.size or ff.what.mtime))),
                             .write => c == w.tid,
                             .create, .unowned, .link, .unlink, .rename => false,
                         };
@@ -603,7 +602,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 .file => |x| x.commit,
                 .connection => return false,
             };
-            if (c + 1 < tid) return false;
+            if (tid > c and tid - c > 1) return false;
             // Every commit before `c` is delivered, though a commit the comparer gave back may
             // come after `i` in the record.
             for (self.facts[0..self.fact_len], 0..) |*g, gi| {
@@ -618,7 +617,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                 if (gf.fact.isTruncate()) return false;
                 switch (gf.fact.op) {
                     // A hard link's name removed leaves the file, and the write, in place.
-                    .unlink => if ((try self.names.at(&self.counts, f.count, key, gf.commit)).len == 0) return false,
+                    .unlink => if ((try self.names.atInterned(&self.counts, f.count, key, gf.commit)).len == 0) return false,
                     .create, .change, .write, .unowned, .link, .rename => {},
                 }
                 if (gf.fact.landsData() and !self.rawOnlyOf(@intCast(gi))) return false;
@@ -645,8 +644,8 @@ pub fn MatcherOf(comptime planted: Planted) type {
             if (ff.range_count == 0) return false;
             const c = f.body.file.commit;
             for (ff.blocks()) |b| {
-                var pos = self.partition_offset + b.start * types.block_size;
-                const end = self.partition_offset + (b.start + b.len) * types.block_size;
+                var pos = self.partition_offset +| (b.start *| types.block_size);
+                const end = self.partition_offset +| ((b.start +| b.len) *| types.block_size);
                 var steps: u32 = 0;
                 while (pos < end) : (steps += 1) {
                     if (steps > self.report_len) return false;
@@ -670,8 +669,8 @@ pub fn MatcherOf(comptime planted: Planted) type {
 
         fn touchesBlocks(self: *const Self, ff: *const FileFact, offset: u64, len: u64) bool {
             for (ff.blocks()) |b| {
-                const lo = self.partition_offset + b.start * types.block_size;
-                const hi = self.partition_offset + (b.start + b.len) * types.block_size;
+                const lo = self.partition_offset +| (b.start *| types.block_size);
+                const hi = self.partition_offset +| ((b.start +| b.len) *| types.block_size);
                 if (offset < hi and lo < offset +| len) return true;
             }
             return false;
@@ -950,7 +949,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
                     .connection => continue,
                 };
                 const gk = gf.fact.file orelse continue;
-                if (!gk.eql(key) or gf.commit + 1 < first or gf.commit > next_tid) continue;
+                if (!gk.eql(key) or (first > gf.commit and first - gf.commit > 1) or gf.commit > next_tid) continue;
                 if (gf.fact.isContent() and !self.raw_only[gi]) shown = true;
             }
             const verdict: ReportOpinion = if (shown) .matched else .mismatch;
@@ -969,26 +968,26 @@ pub fn MatcherOf(comptime planted: Planted) type {
         /// Whether sync `r` is the first sync of `key` after a write a fact accounts for,
         /// reported below `head`.
         fn syncCoversAccounted(self: *const Self, r: *const Report, key: FileKey, head: Number) bool {
-            for (self.reports[0..self.report_len], 0..) |*w, ww| {
-                if (w.count != r.count or w.n >= head or !self.accounted[ww]) continue;
-                switch (w.body) {
-                    .write => |x| if (!x.file.eql(key)) continue,
-                    else => continue,
+            var max_earlier_head: ?Number = null;
+            var max_accounted_write: ?Number = null;
+            for (self.reports[0..self.report_len], 0..) |*rep, idx| {
+                if (rep.count != r.count) continue;
+                switch (rep.body) {
+                    .sync => |y| if (rep.n < r.n and y.file.eql(key)) {
+                        if (max_earlier_head == null or y.head > max_earlier_head.?) {
+                            max_earlier_head = y.head;
+                        }
+                    },
+                    .write => |x| if (rep.n < head and self.accounted[idx] and x.file.eql(key)) {
+                        if (max_accounted_write == null or rep.n > max_accounted_write.?) {
+                            max_accounted_write = rep.n;
+                        }
+                    },
+                    else => {},
                 }
-                var earlier = false;
-                for (self.reports[0..self.report_len]) |*s| {
-                    if (s.count != r.count or s.n >= r.n) continue;
-                    switch (s.body) {
-                        .sync => |y| if (y.file.eql(key) and y.head > w.n) {
-                            earlier = true;
-                            break;
-                        },
-                        else => {},
-                    }
-                }
-                if (!earlier) return true;
             }
-            return false;
+            const write_n = max_accounted_write orelse return false;
+            return if (max_earlier_head) |h| write_n >= h else true;
         }
 
         /// The device's report of a packet: matched when the boundary saw it; a mismatch when the

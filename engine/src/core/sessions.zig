@@ -19,7 +19,7 @@ pub const Check = union(enum) {
     /// A new request: carry it out. Holds the position of its session.
     fresh: usize,
     /// A repeat of the last request: answer with its reply and do nothing.
-    repeat: api.Reply,
+    repeat: *const api.Reply,
     /// Refuse, and change nothing.
     refuse: api.ErrorCode,
 };
@@ -29,7 +29,7 @@ pub fn check(comptime planted: Planted, state: *const State, request: *const inp
     const index = state_mod.indexOf(&state.sessions, request.session) orelse
         return .{ .refuse = .session_evicted };
     // A session's first request carries the number 1.
-    const last = state.sessions.items[index].last orelse {
+    const last = if (state.sessions.items[index].last) |*l| l else {
         if (request.number == 1) return .{ .fresh = index };
         return .{ .refuse = .invalid_input };
     };
@@ -45,18 +45,18 @@ pub fn check(comptime planted: Planted, state: *const State, request: *const inp
     const same = std.mem.eql(u8, &last.content_hash, &request.content_hash);
     return switch (planted) {
         .repeat_runs_again => .{ .fresh = index },
-        .content_differs_ignored => .{ .repeat = last.reply },
+        .content_differs_ignored => .{ .repeat = &last.reply },
         .none, .realise_uncovered, .ring_skips_seq_check, .history_not_checked, .replay_drops_last_slot => if (same)
-            .{ .repeat = last.reply }
+            .{ .repeat = &last.reply }
         else
             .{ .refuse = .content_differs },
     };
 }
 
 /// Keeps the reply of a request that was carried out.
-pub fn record(state: *State, index: usize, request: *const input.Request, reply: api.Reply, input_seq: u64) void {
+pub fn record(state: *State, index: usize, request: *const input.Request, reply: *const api.Reply, input_seq: u64) void {
     const session = &state.sessions.items[index];
-    session.last = .{ .number = request.number, .content_hash = request.content_hash, .reply = reply };
+    session.last = .{ .number = request.number, .content_hash = request.content_hash, .reply = reply.* };
     session.last_input = input_seq;
 }
 

@@ -6,7 +6,7 @@
 // variables Vercel needs go to ~/.local/state/ravine-workshop/vercel.env (0600).
 // https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { credentialsFile, stateDir } from './credentials.js';
@@ -256,6 +256,15 @@ export function store({ replace, deps }) {
 /** Replaces a file in one step, so an interrupted run never leaves half a file. */
 function writeText(path, text, mode) {
   const temp = `${path}.workshop-${process.pid}.tmp`;
-  writeFileSync(temp, text, mode === undefined ? undefined : { mode });
-  renameSync(temp, path);
+  try {
+    writeFileSync(temp, text, mode === undefined ? undefined : { mode });
+    renameSync(temp, path);
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Ignore missing temp file.
+    }
+    throw error;
+  }
 }

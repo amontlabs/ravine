@@ -14,32 +14,11 @@ pub const TestDir = struct {
         return self.buf[0..self.len :0];
     }
 
-    /// Removes the directory and every file and directory of it, one level deep after the other.
+    /// Removes the directory and every file and directory of it, up to 5 levels deep.
     pub fn remove(self: *TestDir) void {
-        removeTree(self.path(), 0);
+        sys.removeTreeQuiet(std.testing.allocator, self.path(), 5);
     }
 };
-
-fn removeTree(dir: [:0]const u8, depth: u8) void {
-    if (depth > 4) return;
-    const gpa = std.testing.allocator;
-    const found = sys.listDir(gpa, dir) catch return;
-    defer sys.freeNames(gpa, found);
-    for (found) |name| {
-        var child_buf: sys.PathBuf = undefined;
-        const child = sys.pathZ(&child_buf, "{s}/{s}", .{ dir, name }) catch continue;
-        const info = sys.stat(child) catch continue;
-        switch (info.kind) {
-            .directory => removeTree(child, depth + 1),
-            .file, .socket, .symlink, .other => sys.unlink(child) catch |err| switch (err) {
-                error.WriteFailed => continue,
-            },
-        }
-    }
-    sys.rmdir(dir) catch |err| switch (err) {
-        error.WriteFailed => return,
-    };
-}
 
 /// Makes the directory.
 pub fn make() error{TestUnexpectedResult}!TestDir {
@@ -50,4 +29,53 @@ pub fn make() error{TestUnexpectedResult}!TestDir {
     out.len = p.len;
     sys.mkdirExclusive(p) catch return error.TestUnexpectedResult;
     return out;
+}
+
+/// Runs `count` indexed test cases in parallel threads, each with its own leak-checked allocator.
+pub fn runCasesParallel(
+    comptime count: usize,
+    ctx: anytype,
+    comptime func: fn (usize, std.mem.Allocator, @TypeOf(ctx)) anyerror!void,
+) !void {
+    const Worker = struct {
+        idx: usize = 0,
+        ctx: @TypeOf(ctx) = undefined,
+        gpa: std.heap.DebugAllocator(.{}) = .init,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            func(w.idx, w.gpa.allocator(), w.ctx) catch |err| {
+                w.err = err;
+            };
+        }
+    };
+    var workers: [count]Worker = @splat(.{});
+    var threads: [count]std.Thread = undefined;
+    var spawned: usize = 0;
+    var deinited = false;
+    defer {
+        for (0..spawned) |i| threads[i].join();
+        if (!deinited) {
+            for (0..count) |i| _ = workers[i].gpa.deinit();
+        }
+    }
+    for (0..count) |i| {
+        workers[i] = .{ .idx = i, .ctx = ctx };
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
+        spawned += 1;
+    }
+    for (0..spawned) |i| threads[i].join();
+    spawned = 0;
+    deinited = true;
+    var leaked = false;
+    for (0..count) |i| {
+        switch (workers[i].gpa.deinit()) {
+            .leak => leaked = true,
+            .ok => {},
+        }
+    }
+    for (workers) |w| {
+        if (w.err) |err| return err;
+    }
+    try std.testing.expect(!leaked);
 }

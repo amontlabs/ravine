@@ -14,7 +14,6 @@ struct OverviewContainerView: View {
     let store: RavineStore
     let onOpenNewComputer: () -> Void
 
-    @State private var gaps = OverviewGapIndex()
     @State private var selectedEntryId: HistoryEntry.ID?
     @State private var confirmingEntryId: HistoryEntry.ID?
     @State private var crosshairOverride: (ns: Int64, computer: UInt64)?
@@ -23,8 +22,6 @@ struct OverviewContainerView: View {
     @State private var chipOrder: [HistoryFilterChip] = []
     @State private var searchQuery = ""
     @State private var searchSuggestionsOpen = false
-    @State private var dragStartHeight: Double?
-    @State private var liveDragHeight: Double?
     @FocusState private var searchFieldFocused: Bool
 
     @AppStorage("ravine.overview.historyHeight") private var historyHeight: Double = OverviewSplit.defaultHeight
@@ -37,14 +34,13 @@ struct OverviewContainerView: View {
 
     var body: some View {
         let computers = store.projection?.computers ?? []
-        let flags = OverviewFlags(store: store, gaps: gaps)
         @Bindable var bindableStore = store
 
         Group {
             if computers.isEmpty {
                 emptyState
             } else {
-                populatedOverview(flags: flags, categories: $bindableStore.historyCategories, computers: $bindableStore.historyComputers)
+                populatedOverview(categories: $bindableStore.historyCategories, computers: $bindableStore.historyComputers)
             }
         }
         .background(palette.e1, ignoresSafeAreaEdges: [])
@@ -79,7 +75,6 @@ struct OverviewContainerView: View {
     }
 
     private func populatedOverview(
-        flags: OverviewFlags,
         categories: Binding<Set<HistoryCategory>>,
         computers: Binding<Set<UInt64>>
     ) -> some View {
@@ -105,126 +100,113 @@ struct OverviewContainerView: View {
             }
         }.count
 
-        return GeometryReader { geometry in
-            let wantedHeight = liveDragHeight ?? (historyAuto
-                ? OverviewSplit.autoHeight(laneCount: laneCount, total: geometry.size.height)
-                : historyHeight)
-            let shownHeight = OverviewSplit.height(wantedHeight, total: geometry.size.height)
-            let paneHeight = historyCollapsed ? OverviewSplit.barHeight : (CGFloat(shownHeight) + OverviewSplit.barHeight)
+        let timelinePane = OverviewTimelineView(
+            store: store,
+            onOpenNewComputer: onOpenNewComputer,
+            crosshairNs: crossNs,
+            crosshairComputer: crossComp,
+            onClearCrosshair: {
+                selectedEntryId = nil
+                confirmingEntryId = nil
+                crosshairOverride = nil
+                checkpointStepIndex = -1
+            }
+        )
 
-            VStack(spacing: 0) {
-                OverviewTimelineView(
+        let historyPane = VStack(spacing: 0) {
+            OverviewHistoryHeaderBar(
+                store: store,
+                totalCount: allEntries.count,
+                shownCount: shownEntries.count,
+                latestEntry: allEntries.first,
+                collapsed: $historyCollapsed,
+                chips: activeChips(categories: categories.wrappedValue, computers: computers.wrappedValue),
+                searchQuery: $searchQuery,
+                searchFocused: $searchFieldFocused,
+                onRemoveChip: removeChip(_:),
+                onBackspaceEmpty: removeLastChip,
+                onSubmitSearch: {
+                    if let first = suggestions.first {
+                        applySuggestion(first)
+                    }
+                },
+                onEscapeSearch: {
+                    searchSuggestionsOpen = false
+                    searchFieldFocused = false
+                },
+                computerName: computerName(_:)
+            )
+
+            if !historyCollapsed {
+                OverviewHistoryView(
                     store: store,
-                    flags: flags,
-                    gaps: gaps,
-                    onOpenNewComputer: onOpenNewComputer,
-                    crosshairNs: crossNs,
-                    crosshairComputer: crossComp,
-                    onClearCrosshair: {
-                        selectedEntryId = nil
-                        confirmingEntryId = nil
-                        crosshairOverride = nil
-                        checkpointStepIndex = -1
-                    }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-
-                OverviewSplitDivider(collapsed: historyCollapsed) { translation in
-                    let start = dragStartHeight ?? (historyCollapsed ? OverviewSplit.minHeight : shownHeight)
-                    if dragStartHeight == nil { dragStartHeight = start }
-                    let next = OverviewSplit.height(start - Double(translation), total: geometry.size.height)
-                    if historyCollapsed, translation < -OverviewSplit.unfoldDistance { historyCollapsed = false }
-                    if !historyCollapsed {
-                        liveDragHeight = next
-                    }
-                } onEnd: {
-                    if let committed = liveDragHeight {
-                        historyAuto = false
-                        historyHeight = committed
-                    }
-                    liveDragHeight = nil
-                    dragStartHeight = nil
-                } onToggle: {
-                    historyCollapsed.toggle()
-                }
-
-                VStack(spacing: 0) {
-                    OverviewHistoryHeaderBar(
-                        store: store,
-                        totalCount: allEntries.count,
-                        shownCount: shownEntries.count,
-                        latestEntry: allEntries.first,
-                        collapsed: $historyCollapsed,
-                        chips: activeChips(categories: categories.wrappedValue, computers: computers.wrappedValue),
-                        searchQuery: $searchQuery,
-                        searchFocused: $searchFieldFocused,
-                        onRemoveChip: removeChip(_:),
-                        onBackspaceEmpty: removeLastChip,
-                        onSubmitSearch: {
-                            if let first = suggestions.first {
-                                applySuggestion(first)
-                            }
-                        },
-                        onEscapeSearch: {
-                            searchSuggestionsOpen = false
-                            searchFieldFocused = false
-                        },
-                        computerName: computerName(_:)
-                    )
-
-                    if !historyCollapsed {
-                        OverviewHistoryView(
-                            store: store,
-                            categories: categories.wrappedValue,
-                            computers: computers.wrappedValue,
-                            displayKinds: displayKinds,
-                            searchQuery: searchQuery,
-                            selectedEntryId: Binding(
-                                get: { selectedEntryId },
-                                set: { next in
-                                    selectedEntryId = next
-                                    if next != nil { crosshairOverride = nil }
-                                }
-                            ),
-                            confirmingEntryId: $confirmingEntryId
-                        )
-                        .frame(maxHeight: .infinity)
-                    }
-                }
-                .frame(height: paneHeight, alignment: .top)
-                .clipped()
-                .background(palette.e1, ignoresSafeAreaEdges: [])
-                .ravineAnimation(Motion.dock, value: historyCollapsed)
-                .overlay(alignment: .topTrailing) {
-                    if showsSuggestions {
-                        let estimatedHeight = CGFloat(suggestions.count) * DesignTokens.Layout.rowHeight + 10
-                        let openUpward = CGFloat(shownHeight) < estimatedHeight + 12
-                        HistoryTagSuggestionsOverlay(suggestions: suggestions) { item in
-                            applySuggestion(item)
+                    categories: categories.wrappedValue,
+                    computers: computers.wrappedValue,
+                    displayKinds: displayKinds,
+                    searchQuery: searchQuery,
+                    entries: shownEntries,
+                    selectedEntryId: Binding(
+                        get: { selectedEntryId },
+                        set: { next in
+                            selectedEntryId = next
+                            if next != nil { crosshairOverride = nil }
                         }
-                        .padding(.trailing, 10)
-                        .offset(y: openUpward ? -(estimatedHeight + 4) : (OverviewSplit.barHeight + 2))
-                        .transition(PanelFade())
-                        .zIndex(10)
-                    }
-                }
+                    ),
+                    confirmingEntryId: $confirmingEntryId
+                )
+                .frame(maxHeight: .infinity)
             }
         }
+
+        let monitorEnabled = (shell.map { $0.overlay == .none } ?? true) && shell?.pendingConfirmation == nil
+        let canHandleEscape = searchSuggestionsOpen || confirmingEntryId != nil || selectedEntryId != nil || crosshairOverride != nil
+        let canConfirmRestore = confirmingEntryId != nil
+
+        return OverviewSplitStage(
+            laneCount: laneCount,
+            historyHeight: $historyHeight,
+            historyAuto: $historyAuto,
+            historyCollapsed: $historyCollapsed,
+            suggestions: showsSuggestions ? suggestions : [],
+            onApplySuggestion: applySuggestion(_:),
+            top: timelinePane,
+            bottom: historyPane
+        )
         .background(
-            OverviewKeyboardMonitor(
-                isEnabled: (shell.map { $0.overlay == .none } ?? true) && shell?.pendingConfirmation == nil,
-                canHandleEscape: searchSuggestionsOpen || confirmingEntryId != nil || selectedEntryId != nil || crosshairOverride != nil,
-                canConfirmRestore: confirmingEntryId != nil,
-                onMoveHistory: { delta in moveHistory(delta: delta, shown: shownEntries) },
-                onStepCheckpoints: { delta in stepCheckpoints(delta: delta, allHistory: allEntries) },
-                onOpenSelected: {
-                    if let selected { HistoryRowOpen.open(selected, in: store, shell: shell) }
-                },
-                onConfirmRestore: {
+            WindowKeyEventMonitor(isEnabled: monitorEnabled) { event, window in
+                guard !WindowKeyEventMonitor.hasVisiblePopoverOrSheet(on: window) else { return false }
+                let mods = event.modifierFlags.intersection([.command, .option, .control])
+                if event.keyCode == UInt16(kVK_Return), mods == .command, canConfirmRestore {
                     confirmInlineRestore(in: allEntries)
-                },
-                onEscape: { handleOverviewEscape() }
-            )
+                    return true
+                }
+                guard !WindowKeyEventMonitor.isTypingInField(window), mods.isEmpty else { return false }
+                switch event.keyCode {
+                case UInt16(kVK_Escape):
+                    guard canHandleEscape else { return false }
+                    handleOverviewEscape(); return true
+                case UInt16(kVK_DownArrow):
+                    moveHistory(delta: 1, shown: shownEntries); return true
+                case UInt16(kVK_UpArrow):
+                    moveHistory(delta: -1, shown: shownEntries); return true
+                case UInt16(kVK_RightArrow):
+                    stepCheckpoints(delta: 1, allHistory: allEntries); return true
+                case UInt16(kVK_LeftArrow):
+                    stepCheckpoints(delta: -1, allHistory: allEntries); return true
+                case UInt16(kVK_Return):
+                    if let selected { HistoryRowOpen.open(selected, in: store, shell: shell) }
+                    return true
+                default:
+                    break
+                }
+                switch event.charactersIgnoringModifiers?.lowercased() {
+                case "j": moveHistory(delta: 1, shown: shownEntries); return true
+                case "k": moveHistory(delta: -1, shown: shownEntries); return true
+                case "l": stepCheckpoints(delta: 1, allHistory: allEntries); return true
+                case "h": stepCheckpoints(delta: -1, allHistory: allEntries); return true
+                default: return false
+                }
+            }
         )
         .onChange(of: searchFieldFocused) { _, focused in
             searchSuggestionsOpen = focused
@@ -594,55 +576,20 @@ private struct HistorySearchBox: View {
     let onSubmit: @MainActor () -> Void
     let onEscape: @MainActor () -> Void
 
-    @Environment(\.palette) private var palette
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(palette.ink3)
-                .accessibilityHidden(true)
-            ZStack(alignment: .leading) {
-                if query.isEmpty {
-                    Text("Filter by kind, computer or text")
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.ink3)
-                        .lineLimit(1)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                TextField("", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink)
-                    .tint(palette.ink)
-                    .focused(focused)
-                    .onSubmit { onSubmit() }
-                    .onKeyPress(.delete) {
-                        guard query.isEmpty else { return .ignored }
-                        onBackspaceEmpty()
-                        return .handled
-                    }
-                    .onKeyPress(.escape) {
-                        onEscape()
-                        return .handled
-                    }
-                    .accessibilityLabel("Filter by kind, computer or text")
-            }
-        }
-        .padding(.horizontal, 8)
-        .frame(width: 220, height: 24)
-        .background {
-            MachinedBackground(fill: palette.e0, layers: palette.shadow(.recess), radius: Metrics.Radius.control)
-        }
-        .overlay {
-            if focused.wrappedValue {
-                shape.strokeBorder(palette.clay, lineWidth: 1.5)
-            }
-        }
-        .contentShape(shape)
-        .onTapGesture { focused.wrappedValue = true }
+        RavineTextField(
+            placeholder: "Filter by kind, computer or text",
+            text: $query,
+            compact: true,
+            height: 24,
+            symbol: "magnifyingglass",
+            showsClearButton: true,
+            externalFocus: focused,
+            onDeleteWhenEmpty: onBackspaceEmpty,
+            onEscape: { onEscape(); return true },
+            onSubmit: onSubmit
+        )
+        .frame(width: 220)
     }
 }
 
@@ -682,125 +629,77 @@ private struct HistoryTagSuggestionsOverlay: View {
 // MARK: - Overview Keyboard Monitor
 
 /// Window-local keyboard navigation for Overview when no text field or overlay holds focus:
-/// `↑/↓` & `j/k` step History + Clay crosshair, `←/→` & `h/l` step checkpoints, `↩` opens
-/// selected History entry, `Esc` clears crosshair/selection.
-private struct OverviewKeyboardMonitor: NSViewRepresentable {
-    let isEnabled: Bool
-    let canHandleEscape: Bool
-    let canConfirmRestore: Bool
-    let onMoveHistory: @MainActor (Int) -> Void
-    let onStepCheckpoints: @MainActor (Int) -> Void
-    let onOpenSelected: @MainActor () -> Void
-    let onConfirmRestore: @MainActor () -> Void
-    let onEscape: @MainActor () -> Void
+// MARK: - Split & Divider
 
-    func makeNSView(context: Context) -> MonitorView {
-        let view = MonitorView()
-        update(view)
-        return view
-    }
+/// Isolates 120fps divider drag state from `OverviewContainerView` so dragging never re-runs
+/// `HistoryQueryFilter.filter` or rebuilds `OverviewTimelineView` / `OverviewHistoryView`.
+private struct OverviewSplitStage<Top: View, Bottom: View>: View {
+    let laneCount: Int
+    @Binding var historyHeight: Double
+    @Binding var historyAuto: Bool
+    @Binding var historyCollapsed: Bool
+    let suggestions: [HistoryTagSuggestion]
+    let onApplySuggestion: @MainActor (HistoryTagSuggestion) -> Void
+    let top: Top
+    let bottom: Bottom
 
-    func updateNSView(_ view: MonitorView, context: Context) {
-        update(view)
-    }
+    @State private var dragStartHeight: Double?
+    @State private var liveDragHeight: Double?
+    @Environment(\.palette) private var palette
 
-    static func dismantleNSView(_ view: MonitorView, coordinator: ()) {
-        view.removeMonitor()
-    }
+    var body: some View {
+        GeometryReader { geometry in
+            let wantedHeight = liveDragHeight ?? (historyAuto
+                ? OverviewSplit.autoHeight(laneCount: laneCount, total: geometry.size.height)
+                : historyHeight)
+            let shownHeight = OverviewSplit.height(wantedHeight, total: geometry.size.height)
+            let paneHeight = historyCollapsed ? OverviewSplit.barHeight : (CGFloat(shownHeight) + OverviewSplit.barHeight)
 
-    private func update(_ view: MonitorView) {
-        view.isActive = isEnabled
-        view.canHandleEscape = canHandleEscape
-        view.canConfirmRestore = canConfirmRestore
-        view.onMoveHistory = onMoveHistory
-        view.onStepCheckpoints = onStepCheckpoints
-        view.onOpenSelected = onOpenSelected
-        view.onConfirmRestore = onConfirmRestore
-        view.onEscape = onEscape
-    }
+            VStack(spacing: 0) {
+                top
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-    final class MonitorView: NSView {
-        var isActive = true
-        var canHandleEscape = false
-        var canConfirmRestore = false
-        var onMoveHistory: (@MainActor (Int) -> Void)?
-        var onStepCheckpoints: (@MainActor (Int) -> Void)?
-        var onOpenSelected: (@MainActor () -> Void)?
-        var onConfirmRestore: (@MainActor () -> Void)?
-        var onEscape: (@MainActor () -> Void)?
-        nonisolated(unsafe) private var monitor: Any?
-
-        deinit {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            removeMonitor()
-            guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, self.isActive, let window = self.window, window.isKeyWindow, event.window === window,
-                      !ShellEscapeMonitor.hasVisiblePopoverOrSheet(on: window)
-                else { return event }
-
-                let mods = event.modifierFlags.intersection([.command, .option, .control])
-                if event.keyCode == UInt16(kVK_Return), mods == .command, self.canConfirmRestore {
-                    self.onConfirmRestore?()
-                    return nil
+                OverviewSplitDivider(collapsed: historyCollapsed) { translation in
+                    let start = dragStartHeight ?? (historyCollapsed ? OverviewSplit.minHeight : shownHeight)
+                    if dragStartHeight == nil { dragStartHeight = start }
+                    let next = OverviewSplit.height(start - Double(translation), total: geometry.size.height)
+                    if historyCollapsed, translation < -OverviewSplit.unfoldDistance { historyCollapsed = false }
+                    if !historyCollapsed {
+                        liveDragHeight = next
+                    }
+                } onEnd: {
+                    if let committed = liveDragHeight {
+                        historyAuto = false
+                        historyHeight = committed
+                    }
+                    liveDragHeight = nil
+                    dragStartHeight = nil
+                } onToggle: {
+                    historyCollapsed.toggle()
                 }
 
-                guard !Self.isTypingInField(window), mods.isEmpty else { return event }
-
-                switch event.keyCode {
-                case UInt16(kVK_Escape):
-                    guard self.canHandleEscape else { return event }
-                    self.onEscape?(); return nil
-                case UInt16(kVK_DownArrow):
-                    self.onMoveHistory?(1); return nil
-                case UInt16(kVK_UpArrow):
-                    self.onMoveHistory?(-1); return nil
-                case UInt16(kVK_RightArrow):
-                    self.onStepCheckpoints?(1); return nil
-                case UInt16(kVK_LeftArrow):
-                    self.onStepCheckpoints?(-1); return nil
-                case UInt16(kVK_Return):
-                    self.onOpenSelected?(); return nil
-                default:
-                    break
-                }
-
-                switch event.charactersIgnoringModifiers?.lowercased() {
-                case "j":
-                    self.onMoveHistory?(1); return nil
-                case "k":
-                    self.onMoveHistory?(-1); return nil
-                case "l":
-                    self.onStepCheckpoints?(1); return nil
-                case "h":
-                    self.onStepCheckpoints?(-1); return nil
-                default:
-                    return event
-                }
-            }
-        }
-
-        private static func isTypingInField(_ window: NSWindow) -> Bool {
-            let responder = window.firstResponder
-            return responder is NSTextView || responder is NSTextField
-        }
-
-        fileprivate func removeMonitor() {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
+                bottom
+                    .frame(height: paneHeight, alignment: .top)
+                    .clipped()
+                    .background(palette.e1, ignoresSafeAreaEdges: [])
+                    .ravineAnimation(Motion.dock, value: historyCollapsed)
+                    .overlay(alignment: .topTrailing) {
+                        if !suggestions.isEmpty {
+                            let estimatedHeight = CGFloat(suggestions.count) * DesignTokens.Layout.rowHeight + 10
+                            let openUpward = CGFloat(shownHeight) < estimatedHeight + 12
+                            HistoryTagSuggestionsOverlay(suggestions: suggestions) { item in
+                                onApplySuggestion(item)
+                            }
+                            .padding(.trailing, 10)
+                            .offset(y: openUpward ? -(estimatedHeight + 4) : (OverviewSplit.barHeight + 2))
+                            .transition(PanelFade())
+                            .zIndex(10)
+                        }
+                    }
             }
         }
     }
 }
-
-// MARK: - Split & Divider
 
 /// How tall History is below the timeline: as the owner left it, held so the timeline keeps
 /// room for lanes and History for several rows.
@@ -857,6 +756,12 @@ private struct OverviewSplitDivider: View {
             hovering = inside
             if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
         }
+        .onDisappear {
+            if hovering {
+                hovering = false
+                NSCursor.arrow.set()
+            }
+        }
         .gesture(
             DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { onDrag($0.translation.height) }
@@ -871,31 +776,16 @@ private struct OverviewSplitDivider: View {
     }
 }
 
-// MARK: - Layout, Gaps, Flags & Shared Types
-
-enum OverviewLayout {
-    static let barHeight: CGFloat = 36
-    static let gutter: CGFloat = 14
-    static let askRowHeight: CGFloat = 40
-    static let visibleAsks = 3
-}
+// MARK: - Gaps, Flags & Shared Types
 
 @MainActor
 final class OverviewGapIndex {
-    private struct Key: Equatable {
-        let feed: ObjectIdentifier
-        let version: UInt64
-    }
-
-    private var cache: [UInt64: (key: Key, times: [Int64])] = [:]
-
     func gaps(_ computer: UInt64, in store: RavineStore) -> [Int64] {
         let feed = store.feed(computer)
-        let key = Key(feed: ObjectIdentifier(feed), version: feed.logVersion)
-        if let hit = cache[computer], hit.key == key { return hit.times }
-        let times = feed.log.lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.map(\.timeNs)
-        cache[computer] = (key, times)
-        return times
+        if !feed.grain.gapTimes.isEmpty || feed.grainVersion > 0 || feed.log.lines.isEmpty {
+            return feed.grain.gapTimes
+        }
+        return feed.log.lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.map(\.timeNs)
     }
 }
 
@@ -964,83 +854,5 @@ extension RavineStore {
                 id: id, name: observedComputerNames[id] ?? historyComputerNames[id] ?? "Computer #\(id)", state: nil)
         }
         return list
-    }
-}
-
-struct OverviewRowButtonStyle: ButtonStyle {
-    var selected = false
-    var radius: CGFloat = 0
-    var concentric = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        OverviewRowButtonBody(configuration: configuration, selected: selected, radius: radius, concentric: concentric)
-    }
-}
-
-private struct OverviewRowButtonBody: View {
-    let configuration: ButtonStyleConfiguration
-    let selected: Bool
-    let radius: CGFloat
-    let concentric: Bool
-
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        if concentric {
-            if #available(macOS 26, *) {
-                let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(radius)), isUniform: true)
-                row(shape) {
-                    shape
-                        .stroke(palette.focusRing, lineWidth: Metrics.focusRingWidth)
-                        .padding(Metrics.focusRingWidth / 2)
-                }
-            } else {
-                rounded
-            }
-        } else {
-            rounded
-        }
-    }
-
-    private var rounded: some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return row(shape) {
-            shape.strokeBorder(palette.focusRing, lineWidth: Metrics.focusRingWidth)
-        }
-    }
-
-    private func row<S: Shape, Ring: View>(_ shape: S, @ViewBuilder ring: () -> Ring) -> some View {
-        configuration.label
-            .background(shape.fill(fill))
-            .overlay {
-                ring()
-                    .opacity(isEnabled && isFocused && KeyboardFocusTracker.shared.isKeyboardNavigating ? 1 : 0)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(shape)
-            .onHover { hovering = $0 }
-            .ravineAnimation(Motion.hover, value: hovering)
-    }
-
-    private var fill: Color {
-        if configuration.isPressed || selected { return palette.activeFill }
-        return isEnabled && hovering ? palette.hover : .clear
-    }
-}
-
-struct OverviewPopoverSurface: ViewModifier {
-    @Environment(\.palette) private var palette
-
-    func body(content: Content) -> some View {
-        content.background(palette.e3.padding(-40))
-    }
-}
-
-extension View {
-    func overviewPopoverSurface() -> some View {
-        modifier(OverviewPopoverSurface())
     }
 }

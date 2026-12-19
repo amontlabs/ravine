@@ -157,7 +157,10 @@ struct BoundaryPortsSection: View {
             }
         }
         .onChange(of: range) { refusal = nil }
+        .onChange(of: computer.id) { previews.removeAll() }
+        .onChange(of: ObjectIdentifier(store)) { previews.removeAll() }
         .onChange(of: PreviewWatch(store: store, ids: Array(previews.keys))) { showReadyPreviews() }
+        .resetCopyFlash($copied)
     }
 
     // MARK: Rows
@@ -212,8 +215,8 @@ struct BoundaryPortsSection: View {
                     if port.kind == .forward {
                         IconButton(symbol: copied == port.id ? "checkmark" : "doc.on.doc",
                                    title: "\(DesignCopy.Ports.copy) \(port.guestPort)", compact: true) {
-                            WorkspacePasteboard.copy(port.address)
-                            flashCopied(port.id)
+                            Clipboard.copy(port.address)
+                            copied = port.id
                         }
                         IconButton(symbol: "arrow.up.right.square",
                                    title: paused ? DesignCopy.Ports.paused : "\(DesignCopy.Ports.browser) \(port.guestPort)",
@@ -343,14 +346,6 @@ struct BoundaryPortsSection: View {
         }
     }
 
-    private func flashCopied(_ id: UInt64) {
-        copied = id
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1200))
-            if copied == id { copied = nil }
-        }
-    }
-
     // MARK: Text
 
     /// The forwards first by port, the preview proxy next, the sign-in callbacks last.
@@ -385,12 +380,14 @@ private struct ReportRail: Shape {
     }
 }
 
-/// What a preview waits on: the sequences asked for and the state shown.
+/// What a preview waits on: the store, the sequences asked for and the state shown.
 private struct PreviewWatch: Equatable {
+    let storeId: ObjectIdentifier
     let phases: [ActionSequence.Phase?]
     let seq: UInt64?
 
     @MainActor init(store: RavineStore, ids: [SequenceID]) {
+        storeId = ObjectIdentifier(store)
         phases = ids.sorted().map { store.sequences[$0]?.phase }
         seq = store.projection?.seq
     }

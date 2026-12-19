@@ -180,7 +180,6 @@ pub fn crc32c(bytes: []const u8) u32 {
 }
 
 pub fn encodeHeader(header: Header, out: *[header_size]u8) void {
-    @memset(out, 0);
     out[0..4].* = magic;
     std.mem.writeInt(u16, out[4..6], header.version, .little);
     std.mem.writeInt(u16, out[6..8], @backingInt(header.kind), .little);
@@ -377,9 +376,10 @@ pub fn Text(comptime max: u16, comptime kind: TextKind) type {
 
         pub fn init(s: []const u8) error{TooLong}!Self {
             if (s.len > max) return error.TooLong;
-            var out: Self = .{};
-            @memcpy(out.bytes[0..s.len], s);
+            var out: Self = undefined;
             out.len = @intCast(s.len);
+            @memcpy(out.bytes[0..s.len], s);
+            @memset(out.bytes[s.len..], 0);
             return out;
         }
 
@@ -405,8 +405,9 @@ pub fn Text(comptime max: u16, comptime kind: TextKind) type {
         pub fn decodeWire(out: *Self, r: *Reader) DecodeError!void {
             const len = try r.int(u16);
             if (len > max) return error.TooLong;
-            out.* = .{};
-            @memcpy(out.bytes[0..len], try r.take(len));
+            const bytes = try r.take(len);
+            @memcpy(out.bytes[0..len], bytes);
+            @memset(out.bytes[len..], 0);
             out.len = len;
         }
     };
@@ -457,10 +458,7 @@ pub fn List(comptime T: type, comptime max: u16) type {
         /// Removes the item at `index`, keeping the order of the others.
         pub fn orderedRemove(self: *Self, index: usize) void {
             std.debug.assert(index < self.len);
-            var i = index;
-            while (i + 1 < self.len) : (i += 1) {
-                self.items[i] = self.items[i + 1];
-            }
+            std.mem.copyForwards(T, self.items[index .. self.len - 1], self.items[index + 1 .. self.len]);
             self.len -= 1;
         }
 
@@ -1398,6 +1396,29 @@ pub const Sealed = struct {
     secret_value: ?[]const u8,
 };
 
+comptime {
+    const req_fields = @typeInfo(SealedRequest).@"struct".field_names;
+    if (req_fields.len != 2 or !std.mem.eql(u8, req_fields[0], "history") or !std.mem.eql(u8, req_fields[1], "call")) {
+        @compileError("SealedRequest layout mismatch");
+    }
+    const add_fields = @typeInfo(SealedSecretAdd).@"struct".field_names;
+    if (add_fields.len != 3 or !std.mem.eql(u8, add_fields[0], "name") or !std.mem.eql(u8, add_fields[1], "allowed_hosts") or !std.mem.eql(u8, add_fields[2], "value_digest")) {
+        @compileError("SealedSecretAdd layout mismatch");
+    }
+    for (.{ "computers", "network", "checkpoints", "links", "ports" }) |g| {
+        if (@backingInt(@field(std.meta.Tag(MutationCall), g)) != @backingInt(@field(std.meta.Tag(SealedCall), g))) @compileError("tag mismatch: " ++ g);
+        if (@FieldType(MutationCall, g) != @FieldType(SealedCall, g)) @compileError("type mismatch: " ++ g);
+    }
+    for (.{ "attach", "detach", "delete" }) |a| {
+        if (@backingInt(@field(std.meta.Tag(SecretsMutation), a)) != @backingInt(@field(std.meta.Tag(SealedSecretsMutation), a))) @compileError("secret tag mismatch: " ++ a);
+        if (@FieldType(SecretsMutation, a) != @FieldType(SealedSecretsMutation, a)) @compileError("secret type mismatch: " ++ a);
+    }
+    for (.{ "disable", "remove" }) |a| {
+        if (@backingInt(@field(std.meta.Tag(ExtensionsMutation), a)) != @backingInt(@field(std.meta.Tag(SealedExtensionsMutation), a))) @compileError("ext tag mismatch: " ++ a);
+        if (@FieldType(ExtensionsMutation, a) != @FieldType(SealedExtensionsMutation, a)) @compileError("ext type mismatch: " ++ a);
+    }
+}
+
 /// Turns a request as it arrived into the body the core reads. The frame is checked; for
 /// `secrets.add` the value is replaced by `secretValueDigest(key, value)`, and handed back apart
 /// in `Sealed.secret_value`, pointing into `body_in`. This runs in the transport, outside the
@@ -1409,35 +1430,51 @@ pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, 
     try checkFrame(header, body_in);
     try decodeAll(Request, body_in, scratch);
     var value: ?[]const u8 = null;
-    const call: SealedCall = switch (scratch.call) {
-        .computers => |c| .{ .computers = c },
-        .network => |c| .{ .network = c },
-        .secrets => |*c| .{
-            .secrets = switch (c.*) {
-                .add => |*a| blk: {
+    var w: BufferWriter = .{ .buf = out };
+    try encode(&w, HistoryId, &scratch.history);
+    const SCTag = std.meta.Tag(SealedCall);
+    const SSMTag = std.meta.Tag(SealedSecretsMutation);
+    const SEMTag = std.meta.Tag(SealedExtensionsMutation);
+    switch (tagOf(MutationCall, &scratch.call)) {
+        .computers, .network, .checkpoints, .links, .ports => try encode(&w, MutationCall, &scratch.call),
+        .secrets => {
+            try writeInt(&w, u8, @backingInt(SCTag.secrets));
+            const s = constCaseOf(MutationCall, "secrets", &scratch.call);
+            switch (tagOf(SecretsMutation, s)) {
+                .add => {
+                    const a = constCaseOf(SecretsMutation, "add", s);
                     // The value is the last field of the request, so its bytes end the body.
                     value = body_in[body_in.len - a.value.len ..];
-                    break :blk .{ .add = .{ .name = a.name, .allowed_hosts = a.allowed_hosts, .value_digest = secretValueDigest(key, a.value.slice()) } };
+                    const value_digest = secretValueDigest(key, a.value.slice());
+                    try writeInt(&w, u8, @backingInt(SSMTag.add));
+                    try encode(&w, SecretName, &a.name);
+                    try encode(&w, SecretHosts, &a.allowed_hosts);
+                    try encode(&w, [32]u8, &value_digest);
                 },
-                .attach => |q| .{ .attach = q },
-                .detach => |q| .{ .detach = q },
-                .delete => |q| .{ .delete = q },
-            },
+                .attach, .detach, .delete => try encode(&w, SecretsMutation, s),
+            }
         },
-        .checkpoints => |c| .{ .checkpoints = c },
-        .links => |c| .{ .links = c },
-        .ports => |c| .{ .ports = c },
-        .extensions => |*c| .{
-            .extensions = switch (c.*) {
-                .install => |*i| .{ .install = .{ .computer = i.computer, .id = i.id, .digest = i.shown_digest, .total = staged } },
-                .disable => |d| .{ .disable = d },
-                .enable => |*i| .{ .enable = .{ .computer = i.computer, .id = i.id, .digest = i.shown_digest, .total = staged } },
-                .remove => |r| .{ .remove = r },
-            },
+        .extensions => {
+            try writeInt(&w, u8, @backingInt(SCTag.extensions));
+            const e = constCaseOf(MutationCall, "extensions", &scratch.call);
+            switch (tagOf(ExtensionsMutation, e)) {
+                .install => {
+                    const i = constCaseOf(ExtensionsMutation, "install", e);
+                    const sealed_ext: SealedExtensionChange = .{ .computer = i.computer, .id = i.id, .digest = i.shown_digest, .total = staged };
+                    try writeInt(&w, u8, @backingInt(SEMTag.install));
+                    try encode(&w, SealedExtensionChange, &sealed_ext);
+                },
+                .enable => {
+                    const i = constCaseOf(ExtensionsMutation, "enable", e);
+                    const sealed_ext: SealedExtensionChange = .{ .computer = i.computer, .id = i.id, .digest = i.shown_digest, .total = staged };
+                    try writeInt(&w, u8, @backingInt(SEMTag.enable));
+                    try encode(&w, SealedExtensionChange, &sealed_ext);
+                },
+                .disable, .remove => try encode(&w, ExtensionsMutation, e),
+            }
         },
-    };
-    const sealed: SealedRequest = .{ .history = scratch.history, .call = call };
-    return .{ .body = try encodeToBuffer(SealedRequest, &sealed, out), .secret_value = value };
+    }
+    return .{ .body = w.written(), .secret_value = value };
 }
 
 pub const CallRefused = struct { session: SessionId, number: u64, code: ErrorCode };
@@ -1868,7 +1905,10 @@ pub fn encode(w: anytype, comptime T: type, value: *const T) EncodeError!void {
             const tag = tagOf(T, value);
             try writeInt(w, @typeInfo(Tag).@"enum".tag_type, @backingInt(tag));
             inline for (u.field_names, u.field_types) |name, F| {
-                if (tag == @field(Tag, name)) try encode(w, F, constCaseOf(T, name, value));
+                if (tag == @field(Tag, name)) {
+                    try encode(w, F, constCaseOf(T, name, value));
+                    return;
+                }
             }
         },
         .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => unsupported(T),
@@ -1915,14 +1955,7 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
                 return error.InvalidTag;
             // Part of a value that failed to decode can be part of a secret's value.
             errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
-            inline for (u.field_names, u.field_types) |name, F| {
-                if (tag == @field(Tag, name)) {
-                    // Decoded in place, never through a copy: a copy of each case would take
-                    // its size of the caller's stack, all of them at once in a debug build.
-                    out.* = @unionInit(T, name, undefined);
-                    try decodeInto(F, r, caseOf(T, name, out));
-                }
-            }
+            try decodeUnionPayload(T, tag, r, out);
         },
         .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => unsupported(T),
         .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector => unsupported(T),
@@ -1935,6 +1968,21 @@ pub fn decodeInto(comptime T: type, r: *Reader, out: *T) DecodeError!void {
 // Done in a function of its own, never inlined, that copy is gone once the function returns,
 // so copies never add up along a chain of calls or across the cases of one function, and a
 // call fits the stack of a thread an app starts (512 KiB on macOS).
+
+/// Decodes the payload of tagged union `T` for an already-read `tag`, writing in place.
+pub fn decodeUnionPayload(comptime T: type, tag: std.meta.Tag(T), r: *Reader, out: *T) DecodeError!void {
+    const u = @typeInfo(T).@"union";
+    const Tag = u.tag_type.?;
+    inline for (u.field_names, u.field_types) |name, F| {
+        if (tag == @field(Tag, name)) {
+            // Decoded in place, never through a copy: a copy of each case would take
+            // its size of the caller's stack, all of them at once in a debug build.
+            out.* = @unionInit(T, name, undefined);
+            try decodeInto(F, r, caseOf(T, name, out));
+            return;
+        }
+    }
+}
 
 /// The case `u` holds. Uses `@as` directly rather than `std.meta.activeTag(u.*)` so a debug
 /// build on x86_64 does not pass `u.*` by value across a second call frame (tripling the stack
@@ -2057,56 +2105,73 @@ pub fn decodePortListV8(r: *Reader, out: *PortList) DecodeError!void {
     out.grants.len = 0;
 }
 
-/// Whether `ev` existed in protocol v8 / state v11.
+fn outcomeIsV8(outcome: OperationOutcome) bool {
+    return switch (outcome) {
+        .done => true,
+        .failed => |code| errorCodeIsV8(code),
+    };
+}
+
+const EventV8Kind = enum { port_opening, v9_only, call_refused, operation_finished, files_imported, common };
+
+fn eventV8Kind(tag: std.meta.Tag(Event)) EventV8Kind {
+    return switch (tag) {
+        .port_opening => .port_opening,
+        .listeners_changed, .port_granted, .port_revoked => .v9_only,
+        .call_refused => .call_refused,
+        .operation_finished => .operation_finished,
+        .files_imported => .files_imported,
+        .session_registered, .session_evicted, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => .common,
+    };
+}
+
+fn readReplyIsPortsList(tag: std.meta.Tag(ReadReply)) bool {
+    return switch (tag) {
+        .ports_list => true,
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => false,
+    };
+}
+
+/// Whether `ev` existed in protocol v8 / state v11 (including its embedded error codes and port kind).
 pub fn eventIsV8(ev: *const Event) bool {
-    return switch (ev.*) {
-        .port_opening => |*p| portKindIsV8(p.kind),
-        .listeners_changed, .port_granted, .port_revoked => false,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => true,
+    return switch (eventV8Kind(tagOf(Event, ev))) {
+        .port_opening => portKindIsV8(constCaseOf(Event, "port_opening", ev).kind),
+        .call_refused => errorCodeIsV8(constCaseOf(Event, "call_refused", ev).code),
+        .operation_finished => outcomeIsV8(constCaseOf(Event, "operation_finished", ev).outcome),
+        .files_imported => outcomeIsV8(constCaseOf(Event, "files_imported", ev).outcome),
+        .v9_only => false,
+        .common => true,
     };
 }
 
 /// Encodes `ev` in protocol v8 / state v11 layout. Caller must check `eventIsV8(ev)`.
 pub fn encodeEventV8(w: anytype, ev: *const Event) EncodeError!void {
     const Tag = std.meta.Tag(Event);
-    const tag = tagOf(Event, ev);
-    const is_port_opening = switch (tag) {
-        .port_opening => true,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked, .listeners_changed, .port_granted, .port_revoked => false,
-    };
-    if (is_port_opening) {
-        try writeInt(w, u8, @backingInt(Tag.port_opening));
-        try encodePortRowV8(w, constCaseOf(Event, "port_opening", ev));
-        return;
+    switch (eventV8Kind(tagOf(Event, ev))) {
+        .port_opening => {
+            try writeInt(w, u8, @backingInt(Tag.port_opening));
+            try encodePortRowV8(w, constCaseOf(Event, "port_opening", ev));
+        },
+        .v9_only, .call_refused, .operation_finished, .files_imported, .common => try encode(w, Event, ev),
     }
-    try encode(w, Event, ev);
 }
 
-/// Decodes a protocol v8 / state v11 `Event`, refusing v9-only tags and `.preview` ports.
+/// Decodes a protocol v8 / state v11 `Event`, refusing v9-only tags, `.preview` ports, and v9 error codes.
 pub fn decodeEventV8(r: *Reader, out: *Event) DecodeError!void {
     const Tag = std.meta.Tag(Event);
     const tag = std.enums.fromInt(Tag, try r.int(u8)) orelse return error.InvalidTag;
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
-    const kind: enum { port_opening, v9_only, common } = switch (tag) {
-        .port_opening => .port_opening,
-        .listeners_changed, .port_granted, .port_revoked => .v9_only,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .host_read, .host_unread, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported, .service_granted, .service_revoked => .common,
-    };
-    switch (kind) {
+    switch (eventV8Kind(tag)) {
         .v9_only => return error.InvalidTag,
         .port_opening => {
             out.* = .{ .port_opening = undefined };
             try decodePortRowV8(r, caseOf(Event, "port_opening", out));
             return;
         },
-        .common => {},
-    }
-    const u = @typeInfo(Event).@"union";
-    inline for (u.field_names, u.field_types) |name, F| {
-        if (tag == @field(Tag, name)) {
-            out.* = @unionInit(Event, name, undefined);
-            try decodeInto(F, r, caseOf(Event, name, out));
-        }
+        .call_refused, .operation_finished, .files_imported, .common => {
+            try decodeUnionPayload(Event, tag, r, out);
+            if (!eventIsV8(out)) return error.InvalidTag;
+        },
     }
 }
 
@@ -2145,15 +2210,10 @@ pub fn encodeReplyBodyV8(body: *const ReplyBody, buf: []u8) EncodeError![]u8 {
     var w: BufferWriter = .{ .buf = buf };
     const Tag = std.meta.Tag(ReplyBody);
     switch (tagOf(ReplyBody, body)) {
-        .call => try encode(&w, ReplyBody, body),
-        .stop_engine => try encode(&w, ReplyBody, body),
+        .call, .stop_engine => try encode(&w, ReplyBody, body),
         .read => {
             const read_reply = constCaseOf(ReplyBody, "read", body);
-            const is_ports = switch (tagOf(ReadReply, read_reply)) {
-                .ports_list => true,
-                .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => false,
-            };
-            if (is_ports) {
+            if (readReplyIsPortsList(tagOf(ReadReply, read_reply))) {
                 try writeInt(&w, u8, @backingInt(Tag.read));
                 try writeInt(&w, u8, @backingInt(std.meta.Tag(ReadReply).ports_list));
                 try encodePortListV8(&w, constCaseOf(ReadReply, "ports_list", read_reply));
@@ -2173,31 +2233,36 @@ pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeErro
     switch (tag) {
         .call => {
             out.* = .{ .call = undefined };
-            try decodeInto(Reply, &r, caseOf(ReplyBody, "call", out));
+            const call_reply = caseOf(ReplyBody, "call", out);
+            try decodeInto(Reply, &r, call_reply);
+            if (!replyIsV8(call_reply)) return error.InvalidTag;
         },
         .stop_engine => {
             out.* = .{ .stop_engine = undefined };
-            try decodeInto(EngineStopReply, &r, caseOf(ReplyBody, "stop_engine", out));
+            const stop = caseOf(ReplyBody, "stop_engine", out);
+            try decodeInto(EngineStopReply, &r, stop);
+            switch (stop.*) {
+                .stopping => {},
+                .refused => |code| if (!errorCodeIsV8(code)) return error.InvalidTag,
+            }
         },
         .read => {
             out.* = .{ .read = undefined };
             const rr = caseOf(ReplyBody, "read", out);
             const RTag = std.meta.Tag(ReadReply);
             const rtag = std.enums.fromInt(RTag, try r.int(u8)) orelse return error.InvalidTag;
-            const is_ports = switch (rtag) {
-                .ports_list => true,
-                .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .refused, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => false,
-            };
-            if (is_ports) {
+            if (readReplyIsPortsList(rtag)) {
                 rr.* = .{ .ports_list = undefined };
                 try decodePortListV8(&r, caseOf(ReadReply, "ports_list", rr));
             } else {
-                const u = @typeInfo(ReadReply).@"union";
-                inline for (u.field_names, u.field_types) |name, F| {
-                    if (rtag == @field(RTag, name)) {
-                        rr.* = @unionInit(ReadReply, name, undefined);
-                        try decodeInto(F, &r, caseOf(ReadReply, name, rr));
-                    }
+                try decodeUnionPayload(ReadReply, rtag, &r, rr);
+                switch (rtag) {
+                    .refused => if (!errorCodeIsV8(constCaseOf(ReadReply, "refused", rr).*)) return error.InvalidTag,
+                    .extensions_import => switch (constCaseOf(ReadReply, "extensions_import", rr).*) {
+                        .imported => {},
+                        .refused => |*ref| if (!errorCodeIsV8(ref.code)) return error.InvalidTag,
+                    },
+                    .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export, .record_opinions, .network_list_rules, .network_list_asks, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {},
                 }
             }
         },
@@ -2205,16 +2270,61 @@ pub noinline fn decodeReplyBodyV8(bytes: []const u8, out: *ReplyBody) DecodeErro
     try r.finish();
 }
 
+comptime {
+    const read_fields = @typeInfo(Read).@"struct".field_names;
+    if (read_fields.len != 2 or !std.mem.eql(u8, read_fields[0], "history") or !std.mem.eql(u8, read_fields[1], "call")) {
+        @compileError("a read is its history, then its call");
+    }
+    const imp_fields = @typeInfo(ExtensionImport).@"struct".field_names;
+    if (imp_fields.len != 1 or !std.mem.eql(u8, imp_fields[0], "manifest")) {
+        @compileError("ExtensionImport must hold only manifest");
+    }
+}
+
+/// The payload type of `group.action` inside `ReadCall`.
+pub fn ReadActionPayload(
+    comptime group: std.meta.Tag(ReadCall),
+    comptime action: std.meta.Tag(@FieldType(ReadCall, @tagName(group))),
+) type {
+    return @FieldType(@FieldType(ReadCall, @tagName(group)), @tagName(action));
+}
+
+/// Encodes a `Read` for `history` and `group.action` directly into `out`, producing the exact
+/// wire bytes of `encodeRead` without materializing a 64 KiB `ReadCall` union.
+pub fn encodeReadAction(
+    history: HistoryId,
+    comptime group: std.meta.Tag(ReadCall),
+    comptime action: std.meta.Tag(@FieldType(ReadCall, @tagName(group))),
+    payload: *const ReadActionPayload(group, action),
+    out: []u8,
+) EncodeError![]u8 {
+    const GroupUnion = @FieldType(ReadCall, @tagName(group));
+    const Payload = @FieldType(GroupUnion, @tagName(action));
+    var w: BufferWriter = .{ .buf = out };
+    try encode(&w, HistoryId, &history);
+    try writeInt(&w, @typeInfo(std.meta.Tag(ReadCall)).@"enum".tag_type, @backingInt(group));
+    try writeInt(&w, @typeInfo(std.meta.Tag(GroupUnion)).@"enum".tag_type, @backingInt(action));
+    try encode(&w, Payload, payload);
+    return w.written();
+}
+
+/// Encodes an `extensions.import` read directly from raw `manifest` bytes into `out`, without
+/// materializing a 64 KiB `ManifestBytes` or `ReadCall`.
+pub fn encodeReadExtensionImport(history: HistoryId, manifest: []const u8, out: []u8) (EncodeError || error{TooLong})![]u8 {
+    if (manifest.len > ManifestBytes.capacity) return error.TooLong;
+    var w: BufferWriter = .{ .buf = out };
+    try encode(&w, HistoryId, &history);
+    try writeInt(&w, @typeInfo(std.meta.Tag(ReadCall)).@"enum".tag_type, @backingInt(std.meta.Tag(ReadCall).extensions));
+    try writeInt(&w, @typeInfo(std.meta.Tag(ExtensionsRead)).@"enum".tag_type, @backingInt(std.meta.Tag(ExtensionsRead).import));
+    try writeInt(&w, u16, @intCast(manifest.len));
+    try w.writeAll(manifest);
+    return w.written();
+}
+
 /// Encodes the `Read` of `history` and `c` into `buf`, as `encodeToBuffer(Read, ...)` does, from
 /// the call where it is: a `Read` built to encode would copy the call, the size of its largest
 /// case (an extension's manifest), onto the stack of the caller.
 pub fn encodeRead(history: HistoryId, c: *const ReadCall, buf: []u8) EncodeError![]u8 {
-    comptime {
-        const fields = @typeInfo(Read).@"struct".field_names;
-        if (fields.len != 2 or !std.mem.eql(u8, fields[0], "history") or !std.mem.eql(u8, fields[1], "call")) {
-            @compileError("a read is its history, then its call");
-        }
-    }
     var w: BufferWriter = .{ .buf = buf };
     try encode(&w, HistoryId, &history);
     try encode(&w, ReadCall, c);
@@ -2446,10 +2556,16 @@ test "a read encoded from where its call is reads as the same bytes as a whole R
     defer gpa.free(b);
 
     read.* = .{ .history = history, .call = .{ .computers = .list } };
-    try testing.expectEqualSlices(u8, try encodeToBuffer(Read, read, a), try encodeRead(history, &read.call, b));
+    const list_whole = try encodeToBuffer(Read, read, a);
+    try testing.expectEqualSlices(u8, list_whole, try encodeRead(history, &read.call, b));
+    const empty: void = {};
+    try testing.expectEqualSlices(u8, list_whole, try encodeReadAction(history, .computers, .list, &empty, b));
 
-    read.* = .{ .history = history, .call = .{ .receipts = .{ .list = .{ .computer = ids.make(ComputerId, 9), .since_ns = -5, .until_ns = null, .after = ids.make(ReceiptId, 4) } } } };
-    try testing.expectEqualSlices(u8, try encodeToBuffer(Read, read, a), try encodeRead(history, &read.call, b));
+    const rlist: ReceiptsList = .{ .computer = ids.make(ComputerId, 9), .since_ns = -5, .until_ns = null, .after = ids.make(ReceiptId, 4) };
+    read.* = .{ .history = history, .call = .{ .receipts = .{ .list = rlist } } };
+    const rlist_whole = try encodeToBuffer(Read, read, a);
+    try testing.expectEqualSlices(u8, rlist_whole, try encodeRead(history, &read.call, b));
+    try testing.expectEqualSlices(u8, rlist_whole, try encodeReadAction(history, .receipts, .list, &rlist, b));
 
     // The largest read: a manifest as long as one can be.
     read.* = .{ .history = history, .call = .{ .extensions = .{ .import = .{ .manifest = .{} } } } };
@@ -2458,9 +2574,34 @@ test "a read encoded from where its call is reads as the same bytes as a whole R
     m.len = ManifestBytes.capacity;
     const whole = try encodeToBuffer(Read, read, a);
     try testing.expectEqualSlices(u8, whole, try encodeRead(history, &read.call, b));
+    try testing.expectEqualSlices(u8, whole, try encodeReadExtensionImport(history, m.slice(), b));
+    try testing.expectError(error.TooLong, encodeReadExtensionImport(history, a[0 .. @as(usize, ManifestBytes.capacity) + 1], b));
 
     // A buffer one byte short is refused, as it is for the whole Read.
     try testing.expectError(error.NoSpace, encodeRead(history, &read.call, b[0 .. whole.len - 1]));
+    try testing.expectError(error.NoSpace, encodeReadExtensionImport(history, m.slice(), b[0 .. whole.len - 1]));
+}
+
+test "v8 codecs reject v9 error codes and v9 accepted reply tags" {
+    var buf: [512]u8 = undefined;
+    const v9_refused: Event = .{ .call_refused = .{ .session = ids.make(SessionId, 1), .number = 1, .code = .port_grant_overlaps } };
+    try testing.expect(!eventIsV8(&v9_refused));
+    const ev_bytes = try encodeToBuffer(Event, &v9_refused, &buf);
+    var ev_out: Event = undefined;
+    var r: Reader = .{ .bytes = ev_bytes };
+    try testing.expectError(error.InvalidTag, decodeEventV8(&r, &ev_out));
+
+    const v9_op_fail: Event = .{ .operation_finished = .{ .op = ids.make(OperationId, 1), .outcome = .{ .failed = .unknown_port_grant }, .computer = null } };
+    try testing.expect(!eventIsV8(&v9_op_fail));
+
+    const reply_out = try testing.allocator.create(ReplyBody);
+    defer testing.allocator.destroy(reply_out);
+    const v9_call: ReplyBody = .{ .call = .{ .accepted = .{ .ports_granted = .{ .computer = ids.make(ComputerId, 1), .first = 3000, .last = 3001 } } } };
+    try testing.expectError(error.InvalidTag, decodeReplyBodyV8(try encodeToBuffer(ReplyBody, &v9_call, &buf), reply_out));
+    const v9_err_call: ReplyBody = .{ .call = .{ .refused = .unknown_port_grant } };
+    try testing.expectError(error.InvalidTag, decodeReplyBodyV8(try encodeToBuffer(ReplyBody, &v9_err_call, &buf), reply_out));
+    const v9_read_refused: ReplyBody = .{ .read = .{ .refused = .port_grant_overlaps } };
+    try testing.expectError(error.InvalidTag, decodeReplyBodyV8(try encodeToBuffer(ReplyBody, &v9_read_refused, &buf), reply_out));
 }
 
 test "an accepted reply holds what its call names and nothing else" {

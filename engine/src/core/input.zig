@@ -10,13 +10,7 @@ const limits = @import("limits.zig");
 
 /// What `secrets.add` brings into the core: everything but the secret's value, which stays with
 /// the transport and the secret store and is never part of an input, the state or an event.
-pub const SecretMeta = struct {
-    name: api.SecretName,
-    allowed_hosts: api.SecretHosts,
-    /// `api.secretValueDigest` of the value, made by the transport with a key the engine's
-    /// files never hold. It tells a repeat with another value apart, and reveals nothing.
-    value_digest: [32]u8,
-};
+pub const SecretMeta = api.SealedSecretAdd;
 
 /// A mutating call, by group and action.
 pub const Call = union(enum(u8)) {
@@ -238,43 +232,49 @@ pub fn refusal(err: ValidationError) api.ErrorCode {
 }
 
 pub fn validate(raw: *const Raw) ValidationError!Input {
-    const body: Body = switch (raw.*) {
-        .frame => |*frame| try fromFrame(frame),
-        .driver => |d| .{ .driver = d },
-        .observation => |*o| .{ .observation = try observed(o) },
-        .clock => |c| .{ .clock = c },
-        .extension_part => |*p| .{ .extension_part = p.* },
-    };
-    try check(&body);
-    return .{ .seal = .validated, .body = body };
+    var out: Input = .{ .seal = .validated, .body = undefined };
+    switch (raw.*) {
+        .frame => |*frame| try fromFrameInto(frame, &out.body),
+        .driver => |d| out.body = .{ .driver = d },
+        .observation => |*o| try observedInto(o, &out.body),
+        .clock => |c| out.body = .{ .clock = c },
+        .extension_part => |*p| out.body = .{ .extension_part = p.* },
+    }
+    try check(&out.body, false);
+    return out;
 }
 
-fn observed(o: *const RawObservation) ValidationError!Observation {
-    return switch (o.*) {
-        .link_requested => |*l| .{ .link_requested = .{
-            .computer = l.computer,
-            .helper_gen = l.helper_gen,
-            .url = l.url,
-            .callback_port = try callbackPort(try text(&l.url)),
-        } },
-        .port_finished => |p| .{ .port_finished = p },
-        .computer_exited => |e| .{ .computer_exited = e },
-        .held => |h| .{ .held = h },
-        .yes_spent => |y| .{ .yes_spent = y },
-        .hold_ended => |e| .{ .hold_ended = e },
-        .helper_listening => |l| .{ .helper_listening = l },
-        .listeners_seen => |*l| .{ .listeners_seen = l.* },
-    };
+fn observedInto(o: *const RawObservation, out: *Body) ValidationError!void {
+    out.* = .{ .observation = undefined };
+    const dst = api.caseOf(Body, "observation", out);
+    switch (o.*) {
+        .link_requested => |*l| {
+            const cb = try callbackPort(try text(&l.url));
+            dst.* = .{ .link_requested = undefined };
+            const lr = api.caseOf(Observation, "link_requested", dst);
+            lr.computer = l.computer;
+            lr.helper_gen = l.helper_gen;
+            lr.url = l.url;
+            lr.callback_port = cb;
+        },
+        .port_finished => |p| dst.* = .{ .port_finished = p },
+        .computer_exited => |e| dst.* = .{ .computer_exited = e },
+        .held => |*h| dst.* = .{ .held = h.* },
+        .yes_spent => |y| dst.* = .{ .yes_spent = y },
+        .hold_ended => |e| dst.* = .{ .hold_ended = e },
+        .helper_listening => |l| dst.* = .{ .helper_listening = l },
+        .listeners_seen => |*l| dst.* = .{ .listeners_seen = l.* },
+    }
 }
 
 /// Builds the input a slot of the engine's log holds. The slot passed `validate` when it was
 /// written; it passes the same checks again.
 pub fn fromLog(body: *const Body) ValidationError!Input {
-    try check(body);
+    try check(body, true);
     return .{ .seal = .validated, .body = body.* };
 }
 
-fn fromFrame(frame: *const Frame) ValidationError!Body {
+fn fromFrameInto(frame: *const Frame, out: *Body) ValidationError!void {
     if (std.mem.indexOfScalar(u16, &api.versions_read, frame.header.version) == null) {
         return error.VersionUnsupported;
     }
@@ -282,7 +282,7 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
         .register => {
             if (frame.header.session != 0 or frame.header.number != 0) return error.InvalidInput;
             if (frame.header.body_size != 0 or frame.sealed.len != 0) return error.InvalidInput;
-            return .{ .register = .{ .origin = frame.origin } };
+            out.* = .{ .register = .{ .origin = frame.origin } };
         },
         .request => {
             if (frame.header.session == 0 or frame.header.number == 0) return error.InvalidInput;
@@ -290,101 +290,64 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
             api.decodeAll(api.SealedRequest, frame.sealed, &wire) catch |err| switch (err) {
                 error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.InvalidInput,
             };
-            const call = mutation(&wire.call);
-            const asked = asCalled(&call);
-            return .{ .request = .{
-                .origin = frame.origin,
-                .history = wire.history,
-                .session = ids.make(ids.SessionId, frame.header.session),
-                .number = frame.header.number,
-                .content_hash = api.digest(Call, &asked),
-                .call = call,
-            } };
+            out.* = .{ .request = undefined };
+            const req = api.caseOf(Body, "request", out);
+            req.origin = frame.origin;
+            req.history = wire.history;
+            req.session = ids.make(ids.SessionId, frame.header.session);
+            req.number = frame.header.number;
+            mutationInto(&wire.call, &req.call);
+            req.content_hash = callDigest(&req.call);
         },
         .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.InvalidInput,
     }
 }
 
-/// The call as its caller sent it: without the count of parts the engine staged for an
+/// SHA-256 of the call as its caller sent it: without the count of parts the engine staged for an
 /// extension's change, which it counts again for a repeat, from a state that may have changed
 /// since. A repeat is told apart by what its caller asked, never by what the engine staged.
-fn asCalled(call: *const Call) Call {
-    var out = call.*;
-    switch (out) {
-        .extensions_install, .extensions_enable => |*c| c.total = 0,
-        .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => {},
-        .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => {},
-        .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
-        .network_grant_service, .network_revoke_service => {},
-        .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => {},
-        .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close => {},
-        .ports_grant, .ports_revoke, .extensions_disable, .extensions_remove => {},
+fn callDigest(call: *Call) [32]u8 {
+    switch (call.*) {
+        .extensions_install, .extensions_enable => |*c| {
+            const saved = c.total;
+            c.total = 0;
+            const digest = api.digest(Call, call);
+            c.total = saved;
+            return digest;
+        },
+        .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .computers_import => return api.digest(Call, call),
+        .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => return api.digest(Call, call),
+        .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return api.digest(Call, call),
+        .network_grant_service, .network_revoke_service => return api.digest(Call, call),
+        .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => return api.digest(Call, call),
+        .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close => return api.digest(Call, call),
+        .ports_grant, .ports_revoke, .extensions_disable, .extensions_remove => return api.digest(Call, call),
     }
-    return out;
 }
 
-/// The core's form of a mutating call. A request holds nothing else: a read does not decode as
-/// one (`api.MutationCall`).
-fn mutation(wire: *const api.SealedCall) Call {
-    return switch (wire.*) {
-        .computers => |c| switch (c) {
-            .setup => |a| .{ .computers_setup = a },
-            .start => |a| .{ .computers_start = a },
-            .stop => |a| .{ .computers_stop = a },
-            .pause => |a| .{ .computers_pause = a },
-            .@"resume" => |a| .{ .computers_resume = a },
-            .drop => |a| .{ .computers_drop = a },
-            .import => |a| .{ .computers_import = a },
-        },
-        .network => |c| switch (c) {
-            .set_mode => |a| .{ .network_set_mode = a },
-            .allow_host => |a| .{ .network_allow_host = a },
-            .revoke_host => |a| .{ .network_revoke_host = a },
-            .read_host => |a| .{ .network_read_host = a },
-            .unread_host => |a| .{ .network_unread_host = a },
-            .add_rule => |a| .{ .network_add_rule = a },
-            .remove_rule => |a| .{ .network_remove_rule = a },
-            .ask_unlisted => |a| .{ .network_ask_unlisted = a },
-            .answer_ask => |a| .{ .network_answer_ask = a },
-            .dismiss_ask => |a| .{ .network_dismiss_ask = a },
-            .grant_service => |a| .{ .network_grant_service = a },
-            .revoke_service => |a| .{ .network_revoke_service = a },
-        },
-        .secrets => |c| switch (c) {
-            .add => |*a| .{ .secrets_add = .{
-                .name = a.name,
-                .allowed_hosts = a.allowed_hosts,
-                .value_digest = a.value_digest,
-            } },
-            .attach => |a| .{ .secrets_attach = a },
-            .detach => |a| .{ .secrets_detach = a },
-            .delete => |a| .{ .secrets_delete = a },
-        },
-        .checkpoints => |c| switch (c) {
-            .create => |a| .{ .checkpoints_create = a },
-            .restore => |a| .{ .checkpoints_restore = a },
-            .fork => |a| .{ .checkpoints_fork = a },
-        },
-        .links => |c| switch (c) {
-            .approve => |a| .{ .links_approve = a },
-            .deny => |a| .{ .links_deny = a },
-        },
-        .ports => |c| switch (c) {
-            .open => |a| .{ .ports_open = a },
-            .close => |a| .{ .ports_close = a },
-            .grant => |a| .{ .ports_grant = a },
-            .revoke => |a| .{ .ports_revoke = a },
-        },
-        .extensions => |c| switch (c) {
-            .install => |a| .{ .extensions_install = a },
-            .disable => |a| .{ .extensions_disable = a },
-            .enable => |a| .{ .extensions_enable = a },
-            .remove => |a| .{ .extensions_remove = a },
-        },
-    };
+/// Writes the core's form of a mutating call directly into `out`. A request holds nothing else:
+/// a read does not decode as one (`api.MutationCall`).
+fn mutationInto(wire: *const api.SealedCall, out: *Call) void {
+    const GTag = std.meta.Tag(api.SealedCall);
+    const gtag = api.tagOf(api.SealedCall, wire);
+    inline for (@typeInfo(api.SealedCall).@"union".field_names, @typeInfo(api.SealedCall).@"union".field_types) |gname, G| {
+        if (gtag == @field(GTag, gname)) {
+            const g = api.constCaseOf(api.SealedCall, gname, wire);
+            const ATag = std.meta.Tag(G);
+            const atag = api.tagOf(G, g);
+            inline for (@typeInfo(G).@"union".field_names) |aname| {
+                if (atag == @field(ATag, aname)) {
+                    const cname = gname ++ "_" ++ aname;
+                    out.* = @unionInit(Call, cname, undefined);
+                    api.caseOf(Call, cname, out).* = api.constCaseOf(G, aname, g).*;
+                    return;
+                }
+            }
+        }
+    }
 }
 
-fn check(body: *const Body) ValidationError!void {
+fn check(body: *const Body, comptime verify_callback_port: bool) ValidationError!void {
     switch (body.*) {
         .register => {},
         .request => |*r| {
@@ -398,8 +361,11 @@ fn check(body: *const Body) ValidationError!void {
             .link_requested => |*l| {
                 const url = try text(&l.url);
                 if (!validUrl(url)) return error.InvalidInput;
-                // The port is the URL's, never one a computer names apart from it.
-                if (try callbackPort(url) != l.callback_port) return error.InvalidInput;
+                // The port is the URL's, never one a computer names apart from it. `validate`
+                // just derived `callback_port` via `callbackPort`; `fromLog` re-verifies it.
+                if (comptime verify_callback_port) {
+                    if (try callbackPort(url) != l.callback_port) return error.InvalidInput;
+                }
             },
             .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
             .listeners_seen => |*l| {
@@ -607,19 +573,22 @@ pub fn checkToolMatch(r: *const api.Rule) ValidationError!void {
 
 /// A tool's kind as a rule names it: 1 to 64 bytes, each visible ASCII other than `"` and `\`.
 pub fn validToolKind(kind: []const u8) bool {
-    if (kind.len == 0 or kind.len > api.ToolKind.capacity) return false;
-    for (kind) |c| if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
-    return true;
+    comptime std.debug.assert(api.ToolKind.capacity == api.FieldKey.capacity);
+    return validFieldText(kind);
 }
 
 /// The start of the id of a rule an answer to an ask adds: `ask-<line>`.
 pub const ask_rule_prefix = "ask-";
 
+fn validIdent(s: []const u8, max: usize) bool {
+    if (s.len == 0 or s.len > max) return false;
+    for (s) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.')) return false;
+    return true;
+}
+
 /// A rule's id: 1 to 64 bytes of letters, digits, `-`, `_` and `.`.
 pub fn validRuleId(id: []const u8) bool {
-    if (id.len == 0 or id.len > api.RuleId.capacity) return false;
-    for (id) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.')) return false;
-    return true;
+    return validIdent(id, api.RuleId.capacity);
 }
 
 /// A method: capital letters; empty when `may_be_empty`, for a rule that names none.
@@ -735,21 +704,13 @@ fn checkName(name: []const u8) ValidationError!void {
 
 /// A computer's name: 1 to 32 bytes of lowercase letters, digits and `-`, starting with a letter.
 pub fn validComputerName(name: []const u8) bool {
-    if (name.len == 0 or name.len > api.ComputerName.capacity) return false;
-    if (!std.ascii.isLower(name[0])) return false;
-    for (name) |c| {
-        if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return false;
-    }
-    return true;
+    comptime std.debug.assert(api.ComputerName.capacity == api.ServiceName.capacity);
+    return validServiceName(name);
 }
 
 /// A secret's name: 1 to 63 bytes of letters, digits, `_`, `-` and `.`.
 pub fn validSecretName(name: []const u8) bool {
-    if (name.len == 0 or name.len > api.SecretName.capacity) return false;
-    for (name) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
-    }
-    return true;
+    return validIdent(name, api.SecretName.capacity);
 }
 
 /// An environment variable: an uppercase letter or `_`, then uppercase letters, digits and `_`.
@@ -762,8 +723,9 @@ pub fn validEnvVar(name: []const u8) bool {
     return true;
 }
 
-/// A label: printable ASCII.
+/// A label: printable ASCII, up to `api.Label.capacity` bytes.
 pub fn validLabel(label: []const u8) bool {
+    if (label.len > api.Label.capacity) return false;
     for (label) |c| {
         if (c < 0x20 or c > 0x7e) return false;
     }
@@ -816,14 +778,22 @@ pub fn callbackPort(url: []const u8) ValidationError!?u16 {
     var params = std.mem.splitScalar(u8, before_fragment[query_start..], '&');
     var found: ?u16 = null;
     var seen = false;
+    var name_buf: [api.Url.capacity]u8 = undefined;
+    var buf: [api.Url.capacity]u8 = undefined;
     while (params.next()) |param| {
         const eq = std.mem.indexOfScalar(u8, param, '=') orelse param.len;
         // Every parameter's name and value decode and hold no control byte, whatever its name:
         // what a browser and the engine read of the query is then the same text.
-        var name_buf: [api.Url.capacity]u8 = undefined;
-        const name = percentDecode(param[0..eq], &name_buf) orelse return error.InvalidInput;
-        var buf: [api.Url.capacity]u8 = undefined;
-        const value = if (eq == param.len) "" else percentDecode(param[eq + 1 ..], &buf) orelse return error.InvalidInput;
+        const raw_name = param[0..eq];
+        const name = if (raw_name.len < name_buf.len and std.mem.indexOfScalar(u8, raw_name, '%') == null)
+            raw_name
+        else
+            percentDecode(raw_name, &name_buf) orelse return error.InvalidInput;
+        const raw_val = if (eq == param.len) "" else param[eq + 1 ..];
+        const value = if (raw_val.len < buf.len and std.mem.indexOfScalar(u8, raw_val, '%') == null)
+            raw_val
+        else
+            percentDecode(raw_val, &buf) orelse return error.InvalidInput;
         if (holdsControl(name) or holdsControl(value)) return error.InvalidInput;
         if (!std.mem.eql(u8, name, "redirect_uri")) continue;
         // Two `redirect_uri` would let the browser and the engine read different ones.
@@ -877,6 +847,9 @@ fn loopbackPort(uri: []const u8) ValidationError!?u16 {
     }
     // Any other host is a public one, or one that names this Mac or a machine near it in another
     // spelling: refused, never taken for another machine's.
+    if (port_text) |pt| {
+        _ = parsePort(pt) orelse return error.InvalidInput;
+    }
     if (!validUrlHost(host)) return error.InvalidInput;
     return null;
 }
@@ -1089,6 +1062,12 @@ test "a link's callback port is read from its loopback redirect_uri, never below
     try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http%3A%2F%2Flocalhost%3A99999"));
     try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http%3A%2F%2Flocalhost%3A8085&redirect_uri=http%3A%2F%2Flocalhost%3A9000"));
     try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=%zz"));
+    try std.testing.expectEqual(@as(?u16, null), try callbackPort("https://auth.example.com/a?redirect_uri=http://app.example.com:8080/cb"));
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http://app.example.com:99999/cb"));
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http://app.example.com:abc/cb"));
+    const over_label: [api.Label.capacity + 1]u8 = @splat('a');
+    try std.testing.expect(validLabel(over_label[0..api.Label.capacity]));
+    try std.testing.expect(!validLabel(&over_label));
 }
 
 test "a link opens only https to a public host" {

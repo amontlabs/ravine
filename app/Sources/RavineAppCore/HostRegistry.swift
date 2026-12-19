@@ -274,8 +274,9 @@ public struct HostRegistry: Sendable {
             var stamped = entry
             if stamped.addedAtNs == nil { stamped.addedAtNs = nowNs }
             hosts.append(stamped)
+            hosts.sort { $0.name < $1.name }
             try save(hosts)
-            return try load()
+            return hosts
         }
     }
 

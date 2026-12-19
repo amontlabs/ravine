@@ -37,6 +37,19 @@ public struct TraceCategory: OptionSet, Sendable, Hashable {
         Self.named.filter { contains($0.0) }.map(\.1)
     }
 
+    /// Zero-allocation name for any single-bit category, falling back to comma-joined names.
+    var singleOrJoinedName: String {
+        switch self {
+        case .input: "input"
+        case .hitTest: "hittest"
+        case .focus: "focus"
+        case .panel: "panel"
+        case .store: "store"
+        case .invariants: "invariants"
+        default: names.joined(separator: ",")
+        }
+    }
+
     /// The category one token of `RAVINE_TRACE` names, in any case; nil for any other token.
     public static func parse(_ token: String) -> TraceCategory? {
         let t = token.trimmingCharacters(in: .whitespaces).lowercased()
@@ -424,6 +437,21 @@ public enum TraceRedaction {
     /// for, and any other character, a colon, a slash or an invisible space as much as `_`, only
     /// separates words.
     static func normalized(_ key: String) -> String {
+        var key = key
+        let ascii: String? = key.withUTF8 { buf in
+            for b in buf where b >= 0x80 { return nil }
+            var out: [UInt8] = []
+            out.reserveCapacity(buf.count)
+            for b in buf {
+                if b >= 0x41 && b <= 0x5A {
+                    out.append(b + 32)
+                } else if (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) {
+                    out.append(b)
+                }
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+        if let ascii { return ascii }
         var out = String.UnicodeScalarView()
         for scalar in key.precomposedStringWithCompatibilityMapping.lowercased().unicodeScalars
         where scalar.properties.isAlphabetic || scalar.properties.generalCategory == .decimalNumber {
@@ -520,6 +548,7 @@ public final class AppTracer {
     /// While `secretFieldActive` or `isSecretFieldActive`, fields that hold what is typed are
     /// kept as `<redacted>`. `name` is never redacted: it must be a fixed text of the code,
     /// never one built from what the person typed or from a secret.
+    @inline(__always)
     public func record(
         category: TraceCategory,
         name: String,
@@ -527,9 +556,13 @@ public final class AppTracer {
         fields: @autoclosure () -> [String: String] = [:]
     ) {
         guard config.enabled, !category.isEmpty, config.categories.contains(category) else { return }
+        recordEnabled(category: category, name: name, secretFieldActive: secretFieldActive, fields: fields())
+    }
+
+    private func recordEnabled(category: TraceCategory, name: String, secretFieldActive: Bool, fields: [String: String]) {
         emit(
-            category: category.names.joined(separator: ","), name: name,
-            fields: prepared(fields(), secretFieldActive: isSecretFieldActive || secretFieldActive))
+            category: category.singleOrJoinedName, name: name,
+            fields: prepared(fields, secretFieldActive: isSecretFieldActive || secretFieldActive))
     }
 
     /// Fields cleared of secrets, then bounded.
@@ -718,6 +751,7 @@ public final class AppTracer {
     /// the failure is recorded as `fail` records it, and the app goes on. `message` is never
     /// redacted: it must be a fixed text of the code, never one built from what the person
     /// typed or from a secret.
+    @inline(__always)
     public func assert(
         _ condition: @autoclosure () -> Bool,
         kind: TraceFailureKind = .assertion,
@@ -726,17 +760,22 @@ public final class AppTracer {
         fields: @autoclosure () -> [String: String] = [:]
     ) {
         guard config.enabled, config.enableValidation else { return }
-        if !condition() { fail(kind: kind, message: message(), secretFieldActive: secretFieldActive, fields: fields()) }
+        if !condition() { failEnabled(kind: kind, message: message(), secretFieldActive: secretFieldActive, fields: fields()) }
     }
 
     /// Records a broken rule: counts it, keeps it while fewer than `failureCapacity` are kept,
     /// records an `invariant.fail` event in any category, and writes a snapshot for each of the
     /// first `failureCapacity` failures while the capture runs. `fields` are redacted as
     /// `record` redacts them; `message` is not, and must be a fixed text of the code.
+    @inline(__always)
     public func fail(
         kind: TraceFailureKind, message: String, secretFieldActive: Bool = false, fields: [String: String] = [:]
     ) {
         guard config.enabled else { return }
+        failEnabled(kind: kind, message: message, secretFieldActive: secretFieldActive, fields: fields)
+    }
+
+    private func failEnabled(kind: TraceFailureKind, message: String, secretFieldActive: Bool, fields: [String: String]) {
         failedChecks += 1
         let failure = TraceFailureRecord(kind: kind, seq: eventCount + 1, timestampMs: nowMs(), message: message)
         lastFailure = failure
@@ -771,6 +810,7 @@ public final class AppTracer {
     /// the capture runs, it is also written as one JSON line where the capture goes, or as text
     /// to standard error when it goes nowhere, within the byte bound. `reason` must be a fixed
     /// text of the code.
+    @inline(__always)
     @discardableResult
     public func dumpSnapshot(reason: String) -> String {
         guard config.enabled else { return "" }

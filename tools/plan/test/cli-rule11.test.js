@@ -71,3 +71,19 @@ test('a file under plan/ marked assume-unchanged or skip-worktree stops take and
     assert.equal((await run(root, ['drop', 'no-detour'])).code, 0);
   });
 });
+
+test('plan check fails closed when .git exists at root and git cannot run (never silently skips rule 11)', async () => {
+  await withRepo(async (root) => {
+    const entry = readJson(root, 'engine/decisions/engine-language.json');
+    writeJson(root, 'engine/decisions/engine-language.json', { ...entry, answer: 'Rust.' });
+    const prevPath = process.env.PATH;
+    process.env.PATH = '';
+    try {
+      const res = await run(root, ['check']);
+      assert.equal(res.code, 1);
+      assert.match(res.err, /git could not read/);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+});

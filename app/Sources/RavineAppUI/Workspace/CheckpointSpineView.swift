@@ -4,19 +4,7 @@ import RavineClient
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The 58pt Optical Spine spanning a computer's workspace (`design/workbench/index.html`):
-/// 4 machined regions separated by vertical hairlines on `e2`:
-/// 1. Left Cap (`158pt` / `142pt` narrow): hoverable `38×38pt` aperture button + LIVE/RECEIPT
-///    status or clickable grouped Endpoints popover, swapping cleanly to the hover readout.
-/// 2. Center Grain Bench (`OpticalSpineCanvasView`): 120fps dual-layer CoreGraphics + CALayer
-///    bench with recessed ancestor segments, 5 lens-weighted strata, vertical checkpoint stems,
-///    collision-thinned `#N` numbers, non-overlapping bottom scale strip, Clay calipers with
-///    knurled grips, carmine verify-failed tack, Clay timing needle / folded-run bracket, and
-///    full drag/click/sweep/trim/slide pointer interactions.
-/// 3. `56pt` NOW Cell: `• NOW` with 600ms emerald arrival blink (amber when recorder behind) in
-///    Live, or machined `Live ↩` (`R`) button in Receipt.
-/// 4. Right Cap: Live lifecycle/checkpoint/pause/boundary/`···` controls, or Receipt
-///    `Copy receipt | ⌄` split button, `Fork #N`, `Restore #N…`, and `···` menu.
+/// The 58pt Optical Spine spanning a computer's workspace (`design/workbench/index.html`): 4 machined regions separated by vertical hairlines on `e2`: 1.
 struct CheckpointSpineView: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -43,6 +31,7 @@ struct CheckpointSpineView: View {
     var exportReceiptTrigger: UUID? = nil
 
     @State private var readoutBox = SpineReadoutBox()
+    @State private var modelCache = SpineModelCache()
     @State private var isNarrow = false
     @State private var showsEndpoints = false
     @State private var showsCopyMenu = false
@@ -83,9 +72,9 @@ struct CheckpointSpineView: View {
         let history = store.projection?.history
         let lens = activeLens ?? store.lens(of: computer.id)
         let narrow = isNarrow
-        let spineModel = SpineModelBuilder.build(
-            store: store, computer: computer, scope: scope, activeLens: lens,
-            selectedLineSpan: selectedLineSpan)
+        let spineModel = modelCache.resolve(
+            store: store, computer: computer, scope: scope,
+            activeLens: lens, selectedLineSpan: selectedLineSpan)
         let effectiveFrom = resolvedEffectiveFrom(in: spineModel)
 
         HStack(spacing: 0) {
@@ -243,7 +232,7 @@ struct CheckpointSpineView: View {
             let cancelled = Task.isCancelled
             switch result {
             case .success(.inlineText(let text)):
-                if receiptCopy.deliver(text, key: key, round: round, cancelled: cancelled, write: WorkspacePasteboard.copy) {
+                if receiptCopy.deliver(text, key: key, round: round, cancelled: cancelled, write: Clipboard.copy) {
                     try? await Task.sleep(for: .seconds(1.5))
                     receiptCopy.settle(round: round)
                 }
@@ -314,8 +303,7 @@ struct CheckpointSpineView: View {
         }
     }
 
-    /// Jumps to the Record line of `stratum` nearest to `timeNs`, matching `jumpToNearestLine`
-    /// in `design/workbench/index.html`.
+    /// Jumps to the Record line of `stratum` nearest to `timeNs`, matching `jumpToNearestLine` in `design/workbench/index.html`.
     private func jumpToNearestLine(stratum: Int, timeNs: Int64, model: OpticalSpineModel) {
         guard let onJumpToLine else { return }
         var best: (computerId: UInt64, line: RecordLine, dist: Double)?
@@ -726,7 +714,65 @@ struct CheckpointSpineView: View {
     }
 }
 
-// MARK: - Spine Model Builder
+// MARK: - Spine Model Cache & Builder
+
+@MainActor
+private final class SpineModelCache {
+    struct Key: Equatable {
+        let computerId: UInt64
+        let state: ComputerState
+        let parentComputer: UInt64?
+        let parentCheckpoint: UInt64?
+        let scope: ComputerScope
+        let chainIds: [UInt64]
+        let chainNames: [String]
+        let logVersions: [UInt64]
+        let grainVersions: [UInt64]
+        let checkpoints: [[CheckpointRow]]
+        let verifyFailure: VerifyPin?
+        let recorderBehind: Bool
+    }
+
+    private var cachedKey: Key?
+    private var cachedModel: OpticalSpineModel?
+
+    func resolve(
+        store: RavineStore,
+        computer: ComputerRow,
+        scope: ComputerScope,
+        activeLens: ComputerLens,
+        selectedLineSpan: SelectedRecordTimeSpan?
+    ) -> OpticalSpineModel {
+        let ancestors = ReceiptCut.ancestors(of: computer.id, store: store)
+        let chain = Array(ancestors.reversed()) + [computer.id]
+        let ownFeed = store.feed(computer.id)
+        let key = Key(
+            computerId: computer.id,
+            state: computer.state,
+            parentComputer: computer.parentComputer,
+            parentCheckpoint: computer.parentCheckpoint,
+            scope: scope,
+            chainIds: chain,
+            chainNames: chain.map { store.computerName($0) ?? "" },
+            logVersions: chain.map { store.feed($0).logVersion },
+            grainVersions: chain.map { store.feed($0).grainVersion },
+            checkpoints: chain.map { store.checkpointsByComputer[$0]?.value ?? [] },
+            verifyFailure: ownFeed.verifyFailure,
+            recorderBehind: store.fleetSummary.recorderState == .behind && store.connectionState.isLive
+        )
+        if cachedKey == key, var model = cachedModel {
+            model.activeLens = activeLens
+            model.selectedLineSpan = selectedLineSpan
+            return model
+        }
+        let built = SpineModelBuilder.build(
+            store: store, computer: computer, scope: scope,
+            activeLens: activeLens, selectedLineSpan: selectedLineSpan)
+        cachedKey = key
+        cachedModel = built
+        return built
+    }
+}
 
 @MainActor
 private enum SpineModelBuilder {
@@ -862,8 +908,7 @@ private enum SpineModelBuilder {
 
 // MARK: - Left Cap & Endpoints Popover
 
-/// Isolated observable holder so Spine mouse hover updates ONLY the left-cap readout text
-/// without re-evaluating `CheckpointSpineView.body` or rebuilding `OpticalSpineModel`.
+/// Isolated observable holder so Spine mouse hover updates ONLY the left-cap readout text without re-evaluating `CheckpointSpineView.body` or rebuilding `OpticalSpineModel`.
 @MainActor @Observable
 private final class SpineReadoutBox {
     var readout: OpticalSpineReadout?
@@ -1083,7 +1128,7 @@ private struct SpineEndpointsPopover: View {
     }
 
     private func markDetail(_ mk: OpticalSpineMark) -> String {
-        let desc = (mk.name?.isEmpty == false ? mk.name! : mk.trigger.workspaceTitle.lowercased())
+        let desc = (mk.name?.isEmpty == false ? mk.name! : mk.trigger.title.lowercased())
         return "\(desc) · \(WorkbenchFormat.hourMinute(ns: mk.createdAtNs))"
     }
 }
@@ -1217,7 +1262,7 @@ private struct SpineMorePopover: View {
                 title: "Copy SSH command", symbol: "terminal",
                 isDisabled: !canCopySsh
             ) {
-                if let sshCommand { WorkspacePasteboard.copy(sshCommand) }
+                if let sshCommand { Clipboard.copy(sshCommand) }
                 onClose()
             }
             MachinedMenuRow(title: "SSH details…", symbol: "doc.text") {
@@ -1387,27 +1432,17 @@ private struct SpineSshDetailsPopover: View {
     @Environment(\.fleetHost) private var fleetHost
 
     var body: some View {
-        let presentation = SpineSshPresentation.resolve(
+        let p = SpineSshPresentation.resolve(
             store: store, computer: computer, fleet: fleet, host: fleetHost.host)
-        let alias = presentation.alias
-        let user = presentation.user
-        let configText = presentation.configText
-        let cmd = presentation.command
 
         VStack(alignment: .leading, spacing: 10) {
-            Text("SSH · \(computer.name)")
-                .font(RavineFonts.font(size: 10, weight: .medium))
-                .textCase(.uppercase)
-                .tracking(0.9)
-                .foregroundStyle(palette.ink3)
-
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 5) {
-                kvRow("alias", alias)
-                kvRow("user", user)
-                kvRow("config", configText)
-                kvRow("command", cmd)
-            }
-
+            WorkbenchSectionTitle(title: "SSH · \(computer.name)")
+            WorkbenchKeyValueGrid(items: [
+                .init(key: "alias", value: p.alias),
+                .init(key: "user", value: p.user),
+                .init(key: "config", value: p.configText),
+                .init(key: "command", value: p.command),
+            ])
             if let fleet, !fleet.localSshInclude.isEnabled {
                 Hairline()
                 SshEnableSection(fleet: fleet)
@@ -1422,18 +1457,6 @@ private struct SpineSshDetailsPopover: View {
             if store.sshInfoByComputer[computer.id]?.value == nil, store.connectionState.isLive {
                 await store.loadSshInfo(computer: computer.id)
             }
-        }
-    }
-
-    private func kvRow(_ key: String, _ value: String) -> some View {
-        GridRow {
-            Text(key)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink3)
-            Text(verbatim: value)
-                .font(.ravineMono(.small))
-                .foregroundStyle(palette.ink)
-                .textSelection(.enabled)
         }
     }
 }
@@ -1476,31 +1499,18 @@ private struct SpineInlineForkPopover: View {
         let sameHistory = store.projection?.history == history
 
         VStack(alignment: .leading, spacing: 8) {
-            Text("Fork \(computer.name) from #\(checkpoint)")
-                .font(RavineFonts.font(size: 10, weight: .medium))
-                .textCase(.uppercase)
-                .tracking(0.9)
-                .foregroundStyle(palette.ink3)
+            WorkbenchSectionTitle(title: "Fork \(computer.name) from #\(checkpoint)")
 
             HStack(spacing: 6) {
-                TextField("New computer name", text: $name)
-                    .textFieldStyle(.plain)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                    .background {
-                        MachinedBackground(fill: palette.e0, layers: palette.shadow(.recess), radius: Metrics.Radius.control)
-                    }
-                    .overlay {
-                        if fieldFocused {
-                            RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-                                .strokeBorder(palette.clay, lineWidth: 1.5)
-                        }
-                    }
-                    .focused($fieldFocused)
-                    .disabled(busy)
-                    .onSubmit(submitFork)
+                RavineTextField(
+                    placeholder: "New computer name",
+                    text: $name,
+                    height: 26,
+                    fontSize: DesignTokens.FontSize.small,
+                    externalFocus: $fieldFocused,
+                    onSubmit: submitFork
+                )
+                .disabled(busy)
 
                 Button(action: submitFork) {
                     HStack(spacing: 5) {
@@ -1640,8 +1650,7 @@ struct BoundaryGateIcon: View {
     }
 }
 
-/// Busy status shown in the right cap of the optical spine. Isolated so `CheckpointSpineView`
-/// only observes `store.baseImageStatus` while a fresh computer is setting up.
+/// Busy status shown in the right cap of the optical spine.
 private struct SpineBusyStatusView: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -1688,9 +1697,7 @@ extension ComputerState {
 
 // MARK: - Aperture Cap Isolation
 
-/// The left cap's aperture, isolated from hover readout updates and memoizing its Receipt model
-/// synchronously so switching to Receipt never flashes an empty frame and 120Hz hover never
-/// recomputes `ReceiptCut.of` or `ReceiptApertureSlots`.
+/// The left cap's aperture, isolated from hover readout updates and memoizing its Receipt model synchronously so switching to Receipt never flashes an empty frame and 120Hz hover never recomputes `ReceiptCut.of` or `ReceiptApertureSlots`.
 private struct SpineApertureCapView: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -1836,11 +1843,9 @@ struct SpineAlert: Equatable {
 
 // MARK: - Pure Bench, Scale & Geometry Models (preserved for structural invariants & tests)
 
-/// What the spine's grain bench is drawn from: the computer's own grain and that of the
-/// computers it was forked from, on an axis whose knots are the checkpoints where the rail
-/// places them, so a mark and the checkpoint taken at its moment line up.
+/// What the spine's grain bench is drawn from: the computer's own grain and that of the computers it was forked from, on an axis whose knots are the checkpoints where the rail places them, so a mark and the checkpoint taken at its moment line up.
 @MainActor
-struct SpineBench {
+enum SpineBench {
     /// The checkpoint rail at the top of the bench, clear of the Model stratum at 17pt.
     static let railHeight: CGFloat = DesignGeometry.GrainBench.railBottom
 
@@ -1854,73 +1859,7 @@ struct SpineBench {
         }
     }
 
-    let axis: GrainAxis
-    let sources: [GrainBenchSource]
-    let grainVersion: UInt64
-    let isLive: Bool
-    let liveEndX: CGFloat
-    let verifyFailX: CGFloat?
-
-    var axisMeta: AxisMeta {
-        AxisMeta(axis: axis, isLive: isLive, liveEndX: liveEndX)
-    }
-
-    /// Resolves the bench axis at `nowNs`, including the live-end knot when live.
-    func resolvedAxis(nowNs: Int64 = GrainBenchClock.nowNs()) -> GrainAxis {
-        axisMeta.resolvedAxis(nowNs: nowNs)
-    }
-
-    init(store: RavineStore, computer: ComputerRow, line: SpineLine, width: CGFloat, nowNs: Int64 = GrainBenchClock.nowNs()) {
-        let feed = store.feed(computer.id)
-        let ancestors = ReceiptCut.ancestors(of: computer.id, store: store)
-        let baseTime = computer.parentCheckpoint.flatMap { WorkspaceScoping.checkpoint($0, store: store)?.createdAtNs }
-        var sources = [GrainBenchSource(series: feed.grain, fromNs: baseTime)]
-        var version = feed.grainVersion
-        var ancestorStart: Int64?
-        for id in ancestors {
-            let parentFeed = store.feed(id)
-            sources.append(GrainBenchSource(series: parentFeed.grain, throughNs: baseTime, isAncestor: true))
-            version = version &* 31 &+ parentFeed.grainVersion
-            if let first = parentFeed.log.lines.first?.timeNs { ancestorStart = min(ancestorStart ?? first, first) }
-        }
-        self.sources = sources
-        grainVersion = version
-        liveEndX = max(SpineLayout.padding, width - DesignGeometry.GrainBench.padRight)
-        isLive = computer.state == .running
-
-        var knots: [GrainKnot] = []
-        let ownStart = feed.log.lines.first?.timeNs
-        let layout = line.layout
-        let firstShownTime: Int64? = line.checkpoints.indices.contains(layout.firstShown)
-            ? line.checkpoints[layout.firstShown].createdAtNs : nil
-        let leftTime = [ancestorStart, ownStart, baseTime, firstShownTime].compactMap { $0 }.min()
-        if layout.hiddenCount > 0 {
-            let hiddenLast = line.checkpoints[layout.firstShown - 1].createdAtNs
-            knots.append(GrainKnot(timeNs: hiddenLast, x: line.leftEdgeX))
-        } else if let leftTime {
-            knots.append(GrainKnot(timeNs: leftTime, x: DesignGeometry.GrainBench.padLeft))
-        }
-        if let originX = layout.originX, let baseTime { knots.append(GrainKnot(timeNs: baseTime, x: originX)) }
-        for position in line.shown where position >= 0 {
-            knots.append(GrainKnot(timeNs: line.checkpoints[position].createdAtNs, x: line.x(position)))
-        }
-        if !isLive {
-            let lastTime = [feed.log.lines.last?.timeNs, line.checkpoints.last?.createdAtNs].compactMap { $0 }.max()
-            if let lastTime { knots.append(GrainKnot(timeNs: lastTime, x: liveEndX)) }
-        }
-        let builtAxis = GrainAxis(knots: knots)
-        axis = builtAxis
-        if let failSeq = feed.verifyFailure?.seq {
-            _ = feed.logVersion
-            let resolved = isLive ? builtAxis.withLiveEnd(nowNs: nowNs, x: liveEndX) : builtAxis
-            verifyFailX = Self.timeNs(forSeq: failSeq, in: feed.log).flatMap { resolved.x(for: $0) }
-        } else {
-            verifyFailX = nil
-        }
-    }
-
-    /// Finds the timestamp of `seq` in `log` via binary search, anchoring to the nearest readable
-    /// neighbor when `seq` itself is unreadable or evicted.
+    /// Finds the timestamp of `seq` in `log` via binary search, anchoring to the nearest readable neighbor when `seq` itself is unreadable or evicted.
     nonisolated static func timeNs(forSeq seq: UInt64, in log: RecordLog) -> Int64? {
         let lines = log.lines
         guard !lines.isEmpty else { return nil }
@@ -1953,103 +1892,18 @@ struct SpineBench {
 }
 
 /// The scale under the strata: clamps edge timestamps inside the bench edges.
-struct SpineScale: View {
-    let bench: SpineBench
-    let line: SpineLine
-
-    @Environment(\.palette) private var palette
-
+enum SpineScale {
     static let edgePad: CGFloat = 44
-    static let minLabelSpacing: CGFloat = 88
 
     static func clampedLabelX(_ x: CGFloat, width: CGFloat) -> CGFloat {
         guard width > 0 else { return x }
         let pad = min(edgePad, width / 2)
         return min(max(x, pad), width - pad)
     }
-
-    var body: some View {
-        let top = DesignGeometry.GrainBench.scaleTop
-        let ink = palette.ink3
-        let rawMarks: [(x: CGFloat, text: String)] = line.shown.compactMap { position in
-            guard position >= 0 else { return nil }
-            let x = line.x(position)
-            return (x, WorkspaceFormat.clock(WorkspaceFormat.date(ns: line.checkpoints[position].createdAtNs)))
-        }
-        return Canvas { context, size in
-            guard size.width >= 2 * Self.edgePad else { return }
-            var lastTextX = -CGFloat.infinity
-            for mark in rawMarks where mark.x >= 0 && mark.x <= size.width {
-                let textX = Self.clampedLabelX(mark.x, width: size.width)
-                guard textX - lastTextX >= Self.minLabelSpacing else { continue }
-                context.fill(Path(CGRect(x: mark.x.rounded(), y: top, width: 1, height: 2)), with: .color(ink))
-                context.draw(
-                    Text(verbatim: mark.text).font(.ravineMono(.micro)).foregroundStyle(ink),
-                    at: CGPoint(x: textX, y: top + 6), anchor: .center)
-                lastTextX = textX
-            }
-        }
-        .accessibilityHidden(true)
-    }
-}
-
-struct SpineCapReadout: Equatable {
-    let title: String
-    let value: String
-}
-
-enum SpineTarget: Hashable, Sendable {
-    case checkpoint(UInt64)
-    case origin(UInt64)
-
-    var checkpointId: UInt64 {
-        switch self {
-        case .checkpoint(let id), .origin(let id): id
-        }
-    }
 }
 
 enum SpineGrip: Equatable {
     case start, end, body
-}
-
-enum SpineCursor: Equatable {
-    case resize, openHand, closedHand
-
-    init(hovering grip: SpineGrip) {
-        self = grip == .body ? .openHand : .resize
-    }
-
-    @MainActor var nsCursor: NSCursor {
-        switch self {
-        case .resize: .columnResize
-        case .openHand: .openHand
-        case .closedHand: .closedHand
-        }
-    }
-}
-
-@MainActor
-final class SpineEscapeMonitor {
-    nonisolated(unsafe) private var monitor: Any?
-
-    deinit {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-    }
-
-    func start(_ onEscape: @escaping @MainActor () -> Bool) {
-        stop()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard SpineDrag.cancels(keyCode: event.keyCode) else { return event }
-            let used = MainActor.assumeIsolated { onEscape() }
-            return used ? nil : event
-        }
-    }
-
-    func stop() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-    }
 }
 
 struct SpineRegion: Equatable {
@@ -2090,14 +1944,6 @@ struct SpineDrag: Equatable {
               let span = preview, scope != .receipt(span)
         else { return nil }
         return span
-    }
-
-    var cursor: SpineCursor? {
-        switch kind {
-        case .sweep: nil
-        case .trim: .resize
-        case .slide: .closedHand
-        }
     }
 
     static func shown(_ held: SpineDrag?, scope: ComputerScope) -> ComputerScope {
@@ -2180,7 +2026,6 @@ struct SpineLayout {
     static let dragBand: CGFloat = 56
     static let bandInset: CGFloat = 6
     static let bandHalfHeight: CGFloat = 9
-    static let edgeReach: CGFloat = 6
 
     let width: CGFloat
     let count: Int
@@ -2192,11 +2037,6 @@ struct SpineLayout {
     let overflowWidth: CGFloat
 
     var hiddenCount: Int { firstShown }
-
-    static func idealWidth(count: Int, origin: UInt64?) -> CGFloat {
-        let leading = origin != nil ? originSpacing : (count > 0 ? leadingRoom : 0)
-        return 2 * padding + tail + leading + CGFloat(max(count - 1, 0)) * maxSpacing
-    }
 
     init(width: CGFloat, count: Int, origin: UInt64?) {
         self.width = width
@@ -2231,18 +2071,6 @@ struct SpineLayout {
 
     func x(_ index: Int) -> CGFloat {
         startX + CGFloat(index - firstShown) * spacing
-    }
-
-    var lastX: CGFloat? { count > firstShown ? x(count - 1) : nil }
-
-    func target(at pointX: CGFloat, checkpoints: [CheckpointRow]) -> SpineTarget? {
-        let reach = min(10, max(spacing / 2, 6))
-        if let originX, let origin, abs(pointX - originX) <= reach { return .origin(origin) }
-        guard count > firstShown, pointX >= startX - reach else { return nil }
-        let raw = ((pointX - startX) / max(spacing, 1)).rounded() + CGFloat(firstShown)
-        let index = min(max(Int(raw), firstShown), count - 1)
-        guard abs(pointX - x(index)) <= reach, checkpoints.indices.contains(index) else { return nil }
-        return .checkpoint(checkpoints[index].id)
     }
 }
 
@@ -2342,8 +2170,6 @@ struct SpineOffBranchConnector: Equatable {
     let target: Int
     let source: Source
     let blockedRange: ClosedRange<Int>?
-
-    var hopsOverOffBranch: Bool { blockedRange != nil }
 }
 
 enum SpineConnectorSegment: Equatable {
@@ -2657,104 +2483,8 @@ struct SpineRegionColors {
     }
 }
 
-struct SpineReadout: View {
-    let hovered: SpineTarget?
-    let preview: ReceiptSpan?
-    let scope: ComputerScope
-    let ancestry: SpineAncestry
-    let computer: ComputerRow
-    let store: RavineStore
-
-    @Environment(\.palette) private var palette
-
+enum SpineReadout {
     static func liveSince(scope: ComputerScope, ancestry: SpineAncestry) -> UInt64? {
         scope.isLive ? ancestry.activeHead : nil
-    }
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            line(detail: true).fixedSize()
-            line(detail: false).fixedSize()
-            line(detail: false)
-        }
-        .font(.ravine(.small))
-        .lineLimit(1)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func line(detail: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
-            if let preview {
-                Text(verbatim: preview.spanText)
-                    .font(.ravineMono(.small, weight: .medium))
-                    .foregroundStyle(palette.amberText)
-                    .fixedSize()
-                if let row = WorkspaceScoping.checkpoint(preview.to, store: store), let name = row.label, !name.isEmpty {
-                    Text(name).foregroundStyle(palette.ink).truncationMode(.tail)
-                }
-            } else {
-                hoveredLine(detail: detail)
-            }
-        }
-    }
-
-    @ViewBuilder private func hoveredLine(detail: Bool) -> some View {
-        switch hovered {
-        case .origin(let id):
-            Text("Fork from").foregroundStyle(palette.ink2).fixedSize()
-            if let parent = parentName {
-                Text(parent).foregroundStyle(palette.ink).truncationMode(.tail)
-            }
-            Text(verbatim: "#\(id)")
-                .font(.ravineMono(.small, weight: .medium))
-                .foregroundStyle(palette.ink)
-                .fixedSize()
-            if ancestry.hasOffBranch, ancestry.headPosition == -1 {
-                Text("Current")
-                    .foregroundStyle(computer.state == .running ? palette.emeraldText : palette.ink2)
-                    .fixedSize()
-            }
-            if detail, let row = WorkspaceScoping.checkpoint(id, store: store) {
-                Text(WorkspaceFormat.day(ns: row.createdAtNs))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.ink2)
-            }
-        case .checkpoint(let id):
-            Text(verbatim: "#\(id)")
-                .font(.ravineMono(.small, weight: .medium))
-                .foregroundStyle(palette.ink)
-                .fixedSize()
-            if let row = WorkspaceScoping.checkpoint(id, store: store) {
-                if let name = row.label, !name.isEmpty {
-                    Text(name).foregroundStyle(palette.ink).truncationMode(.tail)
-                }
-                if ancestry.hasOffBranch, ancestry.isHead(id) {
-                    Text("Current")
-                        .foregroundStyle(computer.state == .running ? palette.emeraldText : palette.ink2)
-                        .fixedSize()
-                } else if ancestry.isOffBranch(id), !detail || row.trigger != .beforeRestore {
-                    Text(row.trigger == .beforeRestore ? row.trigger.workspaceTitle : "Earlier branch")
-                        .foregroundStyle(palette.ink2)
-                        .fixedSize()
-                }
-                if detail {
-                    Text(row.trigger.workspaceTitle).foregroundStyle(palette.ink2)
-                    Text(WorkspaceFormat.day(ns: row.createdAtNs))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.ink2)
-                }
-            }
-        case nil:
-            if let activeHead = Self.liveSince(scope: scope, ancestry: ancestry) {
-                Text("Since").foregroundStyle(palette.ink2)
-                Text(verbatim: "#\(activeHead)")
-                    .font(.ravineMono(.small, weight: .medium))
-                    .foregroundStyle(palette.ink2)
-            }
-        }
-    }
-
-    private var parentName: String? {
-        computer.parentComputer.flatMap { store.observedComputerNames[$0] }
     }
 }

@@ -15,6 +15,7 @@
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { resolveExec } from '../history/steps.js';
 import { wordId } from '../model/names.js';
 
 /** The plan could not be read: a file is missing or is not JSON. */
@@ -89,11 +90,14 @@ export function loadDir(dir) {
  * or a submodule under `plan/`, whatever its name, throws a PlanError, and so does a plan folder
  * that is itself a link or not a folder, and a file that is not valid UTF-8.
  * @param {string} repo a directory inside the repository @param {string} ref @param {string} [prefix] the plan's folder in the tree
+ * @param {{ filter?: (name: string) => boolean }} [options]
  * @returns {Map<string, string>}
  */
-export function loadRef(repo, ref, prefix = 'plan') {
+export function loadRef(repo, ref, prefix = 'plan', { filter } = {}) {
+  const gitBin = resolveExec('git', process.env.PATH);
+  if (!gitBin) throw new Error('git executable not found on PATH');
   // Replace refs and grafts are not followed: the plan read is the one committed.
-  const inRepo = (dir, args, input) => execFileSync('git', ['-C', dir, ...args], { input, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' } });
+  const inRepo = (dir, args, input) => execFileSync(gitBin, ['-C', dir, ...args], { input, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' } });
   // Paths given to git are relative to the directory it runs in: run it at the top level, so any directory inside the repository works.
   const top = inRepo(repo, ['rev-parse', '--show-toplevel']).toString().trim();
   const git = (args, input) => inRepo(top, args, input);
@@ -117,7 +121,7 @@ export function loadRef(repo, ref, prefix = 'plan') {
   // Looked at before the name: a link or a submodule is an error whatever it is called.
   const links = all.filter((record) => record.type !== 'blob' || record.mode === '120000');
   if (links.length) throw new PlanError(links.map((record) => (record.mode === '120000' ? linkProblem(record.name) : { file: `plan/${record.name}`, field: '-', message: `a ${record.type}, not a file`, fix: 'replace it with the files themselves' })));
-  const records = all.filter((record) => !isHidden(record.name));
+  const records = all.filter((record) => !isHidden(record.name) && (!filter || filter(record.name)));
   /** @type {Map<string, string>} */
   const files = new Map();
   if (!records.length) return files;

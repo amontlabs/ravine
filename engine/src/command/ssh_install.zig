@@ -23,9 +23,7 @@ const World = calls.World;
 /// Carries out `ravine ssh-install` (or `--uninstall`) and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.SshInstallArgs) u8 {
     var data_buf: sys.PathBuf = undefined;
-    const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
-        error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
-    }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
+    const data = calls.resolveDataDir(world, data_arg, &data_buf, "ravine ssh-install") orelse return @backingInt(Exit.failed);
 
     const trimmed = std.mem.trimEnd(u8, data, "/");
     var ravine_buf: sys.PathBuf = undefined;
@@ -115,11 +113,7 @@ fn failInclude(world: *const World, err: ssh.include.Error, data: []const u8, un
 }
 
 fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
-    say: {
-        world.err.print("ravine ssh-install: {s}\n", .{message}) catch break :say;
-        world.err.flush() catch break :say;
-    }
-    return @backingInt(exit);
+    return calls.failMsg(world, "ravine ssh-install", message, exit);
 }
 
 const testing = std.testing;
@@ -133,33 +127,7 @@ fn makeTmpDir(buf: *sys.PathBuf) ![:0]const u8 {
 }
 
 fn removeTree(dir: [:0]const u8) void {
-    const names = sys.listDir(testing.allocator, dir) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong, error.OutOfMemory => return,
-    };
-    defer sys.freeNames(testing.allocator, names);
-    for (names) |name| {
-        var child_buf: sys.PathBuf = undefined;
-        const child = sys.pathZ(&child_buf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
-            error.NameTooLong => continue,
-        };
-        const info = sys.stat(child) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => {
-                sys.unlink(child) catch |uerr| switch (uerr) {
-                    error.WriteFailed => {},
-                };
-                continue;
-            },
-        };
-        switch (info.kind) {
-            .directory => removeTree(child),
-            .file, .socket, .symlink, .other => sys.unlink(child) catch |uerr| switch (uerr) {
-                error.WriteFailed => {},
-            },
-        }
-    }
-    sys.rmdir(dir) catch |err| switch (err) {
-        error.WriteFailed => {},
-    };
+    sys.removeTreeQuiet(testing.allocator, dir, 8);
 }
 
 test "B12: ravine ssh-install installs Include first, is idempotent, and --uninstall removes it" {

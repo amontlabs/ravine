@@ -5,13 +5,8 @@
 // and every scenario `then[].id` clause (plus `contrast_checked` on `failure` scenarios) actually
 // executed and passed.
 //
-// It also refuses a scenario bound to a test that cannot reach what the scenario says it
-// exercises: a `helper`, `guest` or `boundary` scenario must bind to a test file known to run the
-// real helper, computer, or boundary stack (failing closed on `MockDriver`, `FakeEngine`, and any
-// new mock suite). A `guest` scenario of a built feature or of a stage is bound to the real-VM
-// acceptance runner under `engine/test/acceptance/`; the ones built before that rule are listed in
-// `GUEST_QUARANTINE`, which only shrinks: a new one outside the runner fails, and so does a listed
-// one that no longer needs its place.
+// Also enforces real-stack bindings for `helper`, `guest`, and `boundary` scenarios, and holds
+// `GUEST_QUARANTINE` to only pre-existing built-feature `guest` scenarios outside `ACCEPTANCE_DIR`.
 
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
@@ -22,27 +17,20 @@ import { loadDir, parsePlan } from '../plan/read/index.js';
 /** @typedef {{ source: string, at: string, message: string, fix: string }} VerificationError */
 /**
  * @typedef {{
- *   source: string,
- *   at: string,
- *   file: string,
- *   test: string,
- *   kind: 'property' | 'use' | 'failure',
- *   clauses: string[],
+ *   source: string, at: string, file: string, test: string,
+ *   kind: 'property' | 'use' | 'failure', clauses: string[],
  *   scenario?: { key: string, surfaces: string[], builtOrStage: boolean },
  * }} CheckRef
  */
 
-/** The surfaces whose scenarios must bind to real-stack suites (failing closed on mocks). */
 export const REAL_STACK_SURFACES = Object.freeze(['helper', 'guest', 'boundary']);
 
-/** Directory prefixes of test suites that exercise the real helper, boundary, SSH, or VM stack. */
 export const REAL_STACK_PREFIXES = Object.freeze([
   'engine/test/acceptance/',
   'engine/src/helper/',
   'engine/src/ssh/',
 ]);
 
-/** Specific test files outside `REAL_STACK_PREFIXES` that exercise real helper/boundary/disk code. */
 export const REAL_STACK_FILES = Object.freeze([
   'engine/src/drivers/helper.zig',
   'engine/src/drivers/helper_test.zig',
@@ -51,43 +39,20 @@ export const REAL_STACK_FILES = Object.freeze([
   'engine/test/persistence_test.zig',
 ]);
 
-/**
- * App-level boundary contract suites allowed only for `boundary` scenarios that do not claim
- * `helper` or `guest` (e.g. verifying app parsing against real boundary wire formats).
- */
 export const BOUNDARY_CONTRACT_FILES = Object.freeze([
   'app/Tests/RavineAppTests/UIContractParityTests.swift',
 ]);
 
-/**
- * Returns true if `file` is allowed to prove a scenario with real-stack surfaces `realSurfaces`.
- * @param {string} file
- * @param {string[]} realSurfaces
- * @returns {boolean}
- */
+/** @param {string} file @param {string[]} realSurfaces @returns {boolean} */
 export function isRealStackFile(file, realSurfaces) {
   if (REAL_STACK_PREFIXES.some((prefix) => file.startsWith(prefix))) return true;
   if (REAL_STACK_FILES.includes(file)) return true;
-  if (
-    BOUNDARY_CONTRACT_FILES.includes(file) &&
-    realSurfaces.every((s) => s === 'boundary')
-  ) {
-    return true;
-  }
-  return false;
+  return BOUNDARY_CONTRACT_FILES.includes(file) && realSurfaces.every((s) => s === 'boundary');
 }
 
-/** The app's unit tests: none of them starts a computer, so none binds a `guest` scenario. */
 export const APP_UNIT_TESTS_DIR = 'app/Tests/RavineAppTests/';
-
-/** Where a `guest` scenario of a built feature or a stage is bound: the real-VM acceptance runner. */
 export const ACCEPTANCE_DIR = 'engine/test/acceptance/';
 
-/**
- * The `guest` scenarios of built features bound outside `ACCEPTANCE_DIR` when that rule came,
- * as `<feature>/<scenario>`. Each leaves the list when its scenario moves to the runner; the list
- * never grows.
- */
 export const GUEST_QUARANTINE = Object.freeze([
   'computers-linux-main-on-a-mac/vm-boots-locked-down-without-host-shares',
   'computers-linux-main-on-a-mac/vm-setup-prepares-base-disk-and-pins-ssh',
@@ -101,67 +66,111 @@ export const GUEST_QUARANTINE = Object.freeze([
 ]);
 
 /** @param {string} text */
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
- * Strips line comments (`// ...`) and block comments (`/* ... *\/`) while preserving string
- * literals so a commented-out test declaration never satisfies a check reference.
- * @param {string} source
+ * Strips comments while preserving string literals using span slicing.
+ * When `ext === '.zig'`, uses Zig lexical rules (`//` to `\n`, `\\` multiline string lines to `\n`,
+ * `"..."`, single-line `'...'`; no `/* *\/` block comments or backticks).
+ * @param {string} source @param {string} [ext]
  */
-export function stripComments(source) {
-  let out = '';
+export function stripComments(source, ext = '') {
+  const isZig = ext === '.zig';
+  const n = source.length;
+  /** @type {string[]} */
+  const chunks = [];
+  let segStart = 0;
   let i = 0;
-  let quote = '';
-  let blockDepth = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (blockDepth > 0) {
-      if (ch === '/' && next === '*') {
-        blockDepth += 1;
+
+  while (i < n) {
+    const ch = source.charCodeAt(i);
+    if (ch === 47) { // '/'
+      const next = source.charCodeAt(i + 1);
+      if (next === 47) {
+        if (i > segStart) chunks.push(source.slice(segStart, i));
         i += 2;
-      } else if (ch === '*' && next === '/') {
-        blockDepth -= 1;
-        out += ' ';
+        while (i < n && source.charCodeAt(i) !== 10) i += 1;
+        segStart = i;
+        continue;
+      }
+      if (!isZig && next === 42) { // '/*'
+        if (i > segStart) chunks.push(source.slice(segStart, i));
         i += 2;
-      } else {
-        if (ch === '\n') out += '\n';
+        let depth = 1;
+        while (i < n && depth > 0) {
+          const c = source.charCodeAt(i);
+          if (c === 47 && source.charCodeAt(i + 1) === 42) {
+            depth += 1;
+            i += 2;
+          } else if (c === 42 && source.charCodeAt(i + 1) === 47) {
+            depth -= 1;
+            if (depth === 0) chunks.push(' ');
+            i += 2;
+          } else {
+            if (c === 10) chunks.push('\n');
+            i += 1;
+          }
+        }
+        segStart = i;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (isZig && ch === 92 && source.charCodeAt(i + 1) === 92) { // '\\'
+      i += 2;
+      while (i < n && source.charCodeAt(i) !== 10) i += 1;
+      continue;
+    }
+    if (ch === 34 || ch === 39 || (!isZig && ch === 96)) { // '"', "'", '`'
+      const quote = ch;
+      i += 1;
+      while (i < n) {
+        const c = source.charCodeAt(i);
+        if (c === 92) {
+          if (isZig && source.charCodeAt(i + 1) === 10) {
+            i += 1;
+            break;
+          }
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i += 1;
+          break;
+        }
+        if (isZig && c === 10) break;
         i += 1;
       }
       continue;
     }
-    if (quote) {
-      out += ch;
-      if (ch === '\\' && next !== undefined) {
-        out += next;
-        i += 2;
-        continue;
-      }
-      if (ch === quote) quote = '';
-      i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      while (i < source.length && source[i] !== '\n') i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      blockDepth = 1;
-      i += 2;
-      continue;
-    }
-    if (ch === '"' || ch === '\'' || ch === '`') {
-      quote = ch;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    out += ch;
     i += 1;
   }
-  return out;
+  if (segStart === 0) return source;
+  if (segStart < n) chunks.push(source.slice(segStart, n));
+  return chunks.join('');
+}
+
+const JS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.mts']);
+
+/** @param {string} ext @param {string} clean @param {string} testName @param {string} fullAt */
+function hasCleanTestDeclaration(ext, clean, testName, fullAt) {
+  const esc = escapeRegExp(testName);
+  if (ext === '.zig') {
+    const escFull = escapeRegExp(fullAt);
+    return (
+      new RegExp(`\\btest\\s+"${esc}"`).test(clean) ||
+      new RegExp(`\\.name\\s*=\\s*"${esc}"`).test(clean) ||
+      new RegExp(`ScenarioRun\\.init\\s*\\(\\s*"${escFull}"`).test(clean)
+    );
+  }
+  if (ext === '.swift') {
+    return new RegExp(`@Test\\s*\\(\\s*"${esc}"`).test(clean) || new RegExp(`\\bfunc\\s+${esc}\\s*\\(`).test(clean);
+  }
+  if (JS_EXTS.has(ext)) {
+    return new RegExp(`\\b(?:test|it)\\s*\\(\\s*['"\`]${esc}['"\`]`).test(clean);
+  }
+  return new RegExp(`"${esc}"|'${esc}'`).test(clean);
 }
 
 /**
@@ -169,42 +178,18 @@ export function stripComments(source) {
  * @param {string} filePath @param {string} source @param {string} testName @param {string} fullAt
  */
 export function hasTestDeclaration(filePath, source, testName, fullAt) {
-  const clean = stripComments(source);
   const ext = extname(filePath);
-  const esc = escapeRegExp(testName);
-  const escFull = escapeRegExp(fullAt);
-  if (ext === '.zig') {
-    const zigTest = new RegExp(`\\btest\\s+"${esc}"`);
-    const zigSpec = new RegExp(`\\.name\\s*=\\s*"${esc}"`);
-    const zigRun = new RegExp(`ScenarioRun\\.init\\s*\\(\\s*"${escFull}"`);
-    return zigTest.test(clean) || zigSpec.test(clean) || zigRun.test(clean);
-  }
-  if (ext === '.swift') {
-    const swiftAttr = new RegExp(`@Test\\s*\\(\\s*"${esc}"`);
-    const swiftFunc = new RegExp(`\\bfunc\\s+${esc}\\s*\\(`);
-    return swiftAttr.test(clean) || swiftFunc.test(clean);
-  }
-  if (['.js', '.mjs', '.cjs', '.ts', '.tsx', '.mts'].includes(ext)) {
-    const jsTest = new RegExp(`\\b(?:test|it)\\s*\\(\\s*['"\`]${esc}['"\`]`);
-    return jsTest.test(clean);
-  }
-  return new RegExp(`"${esc}"|'${esc}'`).test(clean);
+  return hasCleanTestDeclaration(ext, stripComments(source, ext), testName, fullAt);
 }
 
 /** @param {any} scenario @returns {string[]} */
-function surfacesOf(scenario) {
-  return Array.isArray(scenario.surfaces) ? scenario.surfaces.filter((x) => typeof x === 'string') : [];
-}
+const surfacesOf = (scenario) =>
+  Array.isArray(scenario.surfaces) ? scenario.surfaces.filter((x) => typeof x === 'string') : [];
 
 /** @param {any} entry */
-function isBuilt(entry) {
-  return typeof entry.built === 'string' ? entry.built.trim() !== '' : Boolean(entry.built);
-}
+const isBuilt = (entry) => (typeof entry.built === 'string' ? entry.built.trim() !== '' : Boolean(entry.built));
 
 /**
- * Refuses scenario bindings that cannot reach the surfaces their scenario names (see the head of
- * this file), and holds `quarantine` to exactly the `guest` scenarios of built features bound
- * outside `ACCEPTANCE_DIR`.
  * @param {CheckRef[]} refs
  * @param {readonly string[]} [quarantine]
  * @returns {VerificationError[]}
@@ -222,53 +207,57 @@ export function verifyScenarioBindings(refs, quarantine = GUEST_QUARANTINE) {
     if (real.length > 0 && !isRealStackFile(ref.file, real)) {
       if (surfaces.includes('guest') && ref.file.startsWith(APP_UNIT_TESTS_DIR)) {
         errors.push({
-          source: ref.source,
-          at: ref.at,
+          source: ref.source, at: ref.at,
           message: `a guest scenario is bound to the app's unit tests (${ref.file}), which start no computer`,
           fix: `bind it to the real-VM acceptance runner under ${ACCEPTANCE_DIR}`,
         });
       } else {
         errors.push({
-          source: ref.source,
-          at: ref.at,
+          source: ref.source, at: ref.at,
           message: `a scenario on ${real.join(', ')} is bound to ${ref.file}, which is not a real-stack test suite`,
           fix: 'bind the scenario to a test that runs the real helper, computer or boundary',
         });
       }
       continue;
     }
-    if (!surfaces.includes('guest')) continue;
-    if (!builtOrStage || ref.file.startsWith(ACCEPTANCE_DIR)) continue;
+    if (!surfaces.includes('guest') || !builtOrStage || ref.file.startsWith(ACCEPTANCE_DIR)) continue;
     if (listed.has(key)) {
       held.add(key);
       continue;
     }
     errors.push({
-      source: ref.source,
-      at: ref.at,
+      source: ref.source, at: ref.at,
       message: `a guest scenario of a built feature or a stage is bound outside ${ACCEPTANCE_DIR}`,
       fix: `bind it to the real-VM acceptance runner under ${ACCEPTANCE_DIR}; the quarantine in tools/ci/verify-checks.mjs never grows`,
     });
   }
   for (const key of listed) {
-    if (held.has(key)) continue;
-    errors.push({
-      source: 'tools/ci/verify-checks.mjs (GUEST_QUARANTINE)',
-      at: key,
-      message: `"${key}" is quarantined but is no longer a built feature's guest scenario bound outside ${ACCEPTANCE_DIR}`,
-      fix: `remove "${key}" from GUEST_QUARANTINE`,
-    });
+    if (!held.has(key)) {
+      errors.push({
+        source: 'tools/ci/verify-checks.mjs (GUEST_QUARANTINE)', at: key,
+        message: `"${key}" is quarantined but is no longer a built feature's guest scenario bound outside ${ACCEPTANCE_DIR}`,
+        fix: `remove "${key}" from GUEST_QUARANTINE`,
+      });
+    }
   }
   return errors;
 }
 
-/**
- * Extracts all `file::test_name` check references from a parsed plan object.
- * @param {any} plan @returns {CheckRef[]}
- */
+/** @param {any} plan @returns {CheckRef[]} */
 export function extractCheckRefs(plan) {
   /** @type {CheckRef[]} */
   const refs = [];
+  const pushScenario = (/** @type {any} */ s, /** @type {string} */ source, /** @type {string} */ key, /** @type {boolean} */ builtOrStage) => {
+    if (!s || typeof s !== 'object' || typeof s.at !== 'string') return;
+    const parsed = parseAt(s.at);
+    if ('error' in parsed || parsed.test === null) return;
+    const clauses = Array.isArray(s.then) ? s.then.map((c) => c?.id).filter((id) => typeof id === 'string') : [];
+    refs.push({
+      source, at: s.at, file: parsed.path, test: parsed.test,
+      kind: s.kind === 'failure' ? 'failure' : 'use', clauses,
+      scenario: { key, surfaces: surfacesOf(s), builtOrStage },
+    });
+  };
   for (const prop of plan.properties ?? []) {
     const source = prop.part ? `plan/${prop.part}/properties.json (${prop.id})` : `plan/properties.json (${prop.id})`;
     for (const raw of Array.isArray(prop.at) ? prop.at : []) {
@@ -281,42 +270,17 @@ export function extractCheckRefs(plan) {
   for (const entry of Object.values(plan.entries ?? {})) {
     if (entry.kind !== 'feature' || !Array.isArray(entry.scenarios)) continue;
     const file = entry.part ? `plan/${entry.part}/features/${entry.id}.json` : `plan/features/${entry.id}.json`;
-    for (const s of entry.scenarios) {
-      if (!s || typeof s !== 'object' || typeof s.at !== 'string') continue;
-      const parsed = parseAt(s.at);
-      if ('error' in parsed || parsed.test === null) continue;
-      const clauses = Array.isArray(s.then) ? s.then.map((c) => c?.id).filter((id) => typeof id === 'string') : [];
-      refs.push({
-        source: `${file} (${s.id})`,
-        at: s.at,
-        file: parsed.path,
-        test: parsed.test,
-        kind: s.kind === 'failure' ? 'failure' : 'use',
-        clauses,
-        scenario: { key: `${entry.id}/${s.id}`, surfaces: surfacesOf(s), builtOrStage: isBuilt(entry) },
-      });
-    }
+    const built = isBuilt(entry);
+    for (const s of entry.scenarios) pushScenario(s, `${file} (${s?.id})`, `${entry.id}/${s?.id}`, built);
   }
   for (const s of plan.scenarios ?? []) {
-    if (!s || typeof s !== 'object' || typeof s.at !== 'string') continue;
-    const parsed = parseAt(s.at);
-    if ('error' in parsed || parsed.test === null) continue;
-    const clauses = Array.isArray(s.then) ? s.then.map((c) => c?.id).filter((id) => typeof id === 'string') : [];
-    refs.push({
-      source: `plan/scenarios.json (${s.id})`,
-      at: s.at,
-      file: parsed.path,
-      test: parsed.test,
-      kind: s.kind === 'failure' ? 'failure' : 'use',
-      clauses,
-      scenario: { key: `${s.stage ?? 'stage'}/${s.id}`, surfaces: surfacesOf(s), builtOrStage: true },
-    });
+    pushScenario(s, `plan/scenarios.json (${s?.id})`, `${s?.stage ?? 'stage'}/${s?.id}`, true);
   }
   return refs;
 }
 
 /**
- * Parses an `executed-checks.jsonl` manifest into a map keyed by `at`.
+ * Parses an `executed-checks.jsonl` manifest into a map keyed by `at`, conservatively merging duplicates.
  * @param {string} text
  * @returns {{ entries: Map<string, { passed: boolean, contrast_checked: boolean, clauses: Set<string> }>, errors: VerificationError[] }}
  */
@@ -325,8 +289,7 @@ export function parseManifest(text) {
   const entries = new Map();
   /** @type {VerificationError[]} */
   const errors = [];
-  const lines = text.split(/\r?\n/);
-  lines.forEach((line, idx) => {
+  text.split(/\r?\n/).forEach((line, idx) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let obj;
@@ -334,8 +297,7 @@ export function parseManifest(text) {
       obj = JSON.parse(trimmed);
     } catch (err) {
       errors.push({
-        source: `manifest:${idx + 1}`,
-        at: '-',
+        source: `manifest:${idx + 1}`, at: '-',
         message: `invalid JSON in checks manifest (${/** @type {Error} */ (err).message})`,
         fix: 'emit one valid JSON object per line from the test harness',
       });
@@ -343,32 +305,29 @@ export function parseManifest(text) {
     }
     if (!obj || typeof obj !== 'object' || typeof obj.at !== 'string' || typeof obj.passed !== 'boolean') {
       errors.push({
-        source: `manifest:${idx + 1}`,
-        at: '-',
+        source: `manifest:${idx + 1}`, at: '-',
         message: 'manifest line must have string "at" and boolean "passed"',
         fix: 'emit {"at":"<file>::<test>","passed":true,"clauses":[...]}',
       });
       return;
     }
     const clauses = new Set(Array.isArray(obj.clauses) ? obj.clauses.filter((c) => typeof c === 'string') : []);
-    entries.set(obj.at, {
-      passed: obj.passed,
-      contrast_checked: obj.contrast_checked === true,
-      clauses,
-    });
+    const prev = entries.get(obj.at);
+    if (prev) {
+      prev.passed = prev.passed && obj.passed;
+      prev.contrast_checked = prev.contrast_checked && obj.contrast_checked === true;
+      for (const c of prev.clauses) {
+        if (!clauses.has(c)) prev.clauses.delete(c);
+      }
+    } else {
+      entries.set(obj.at, { passed: obj.passed, contrast_checked: obj.contrast_checked === true, clauses });
+    }
   });
   return { entries, errors };
 }
 
 /**
- * Verifies every `file::test_name` reference in `plan` against files under `repoRoot`,
- * and optionally against an executed-checks manifest text. When `manifestScope` is given,
- * manifest execution/clause verification applies to references whose file equals or sits under
- * `manifestScope` (failing loudly if zero references match the scope), while static declaration
- * verification still covers every reference in the plan.
- * @param {string} repoRoot
- * @param {any} plan
- * `quarantine` replaces `GUEST_QUARANTINE`, for tests.
+ * @param {string} repoRoot @param {any} plan
  * @param {{ manifestText?: string, manifestScope?: string, quarantine?: readonly string[] }} [options]
  * @returns {{ ok: boolean, checked: number, errors: VerificationError[] }}
  */
@@ -377,37 +336,37 @@ export function verifyChecks(repoRoot, plan, options = {}) {
   const refs = extractCheckRefs(plan);
   /** @type {VerificationError[]} */
   const errors = verifyScenarioBindings(refs, options.quarantine);
-  /** @type {Map<string, string | null>} */
+  /** @type {Map<string, { raw: string, clean: string, ext: string } | null>} */
   const fileCache = new Map();
 
   for (const ref of refs) {
-    let content = fileCache.get(ref.file);
-    if (content === undefined) {
+    let cached = fileCache.get(ref.file);
+    if (cached === undefined) {
       try {
         const real = realpathSync(join(top, ref.file));
         if (!real.startsWith(top + sep) || !statSync(real).isFile()) {
-          content = null;
+          cached = null;
         } else {
-          content = readFileSync(real, 'utf8');
+          const raw = readFileSync(real, 'utf8');
+          const ext = extname(ref.file);
+          cached = { raw, clean: stripComments(raw, ext), ext };
         }
       } catch {
-        content = null;
+        cached = null;
       }
-      fileCache.set(ref.file, content);
+      fileCache.set(ref.file, cached);
     }
-    if (content === null) {
+    if (cached === null) {
       errors.push({
-        source: ref.source,
-        at: ref.at,
+        source: ref.source, at: ref.at,
         message: `target file "${ref.file}" does not exist as a regular file inside the repository`,
         fix: `create ${ref.file} or update at to an existing repository test file`,
       });
       continue;
     }
-    if (!hasTestDeclaration(ref.file, content, ref.test, ref.at)) {
+    if (!hasCleanTestDeclaration(cached.ext, cached.clean, ref.test, ref.at)) {
       errors.push({
-        source: ref.source,
-        at: ref.at,
+        source: ref.source, at: ref.at,
         message: `no uncommented test named "${ref.test}" found in ${ref.file}`,
         fix: `declare an active test "${ref.test}" in ${ref.file} or update the at reference`,
       });
@@ -423,8 +382,7 @@ export function verifyChecks(repoRoot, plan, options = {}) {
       : refs;
     if (scope && manifestRefs.length === 0) {
       errors.push({
-        source: 'manifest',
-        at: scope,
+        source: 'manifest', at: scope,
         message: `manifest scope "${scope}" matched zero check references in plan/`,
         fix: 'pass a valid repository file or directory prefix referenced by plan/ at fields',
       });
@@ -433,8 +391,7 @@ export function verifyChecks(repoRoot, plan, options = {}) {
       const rec = parsed.entries.get(ref.at);
       if (!rec) {
         errors.push({
-          source: ref.source,
-          at: ref.at,
+          source: ref.source, at: ref.at,
           message: `test "${ref.at}" did not run in the checks manifest`,
           fix: 'run the test suite with RAVINE_CHECKS_MANIFEST enabled so every contract test records execution',
         });
@@ -442,8 +399,7 @@ export function verifyChecks(repoRoot, plan, options = {}) {
       }
       if (!rec.passed) {
         errors.push({
-          source: ref.source,
-          at: ref.at,
+          source: ref.source, at: ref.at,
           message: `test "${ref.at}" failed in the checks manifest`,
           fix: 'fix the failing test and re-run the suite',
         });
@@ -451,8 +407,7 @@ export function verifyChecks(repoRoot, plan, options = {}) {
       for (const cid of ref.clauses) {
         if (!rec.clauses.has(cid)) {
           errors.push({
-            source: ref.source,
-            at: ref.at,
+            source: ref.source, at: ref.at,
             message: `scenario clause "${cid}" was not verified by "${ref.at}"`,
             fix: `assert and record clause "${cid}" in ${ref.file}`,
           });
@@ -460,8 +415,7 @@ export function verifyChecks(repoRoot, plan, options = {}) {
       }
       if (ref.kind === 'failure' && !rec.contrast_checked) {
         errors.push({
-          source: ref.source,
-          at: ref.at,
+          source: ref.source, at: ref.at,
           message: `failure scenario "${ref.at}" did not verify its non-vacuous contrast`,
           fix: `exercise and record contrast via recordContrast(true) in ${ref.file}`,
         });
@@ -482,12 +436,19 @@ function cli(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--root') root = resolve(argv[++i] ?? '');
-    else if (arg === '--manifest') manifestPath = argv[++i];
-    else if (arg === '--manifest-scope') manifestScope = argv[++i];
-    else if (arg === '--json') jsonOut = true;
-    else {
-      process.stderr.write(`usage: verify-checks.mjs [--root <dir>] [--manifest <file>] [--manifest-scope <path>] [--json]\n`);
+    if (arg === '--root' || arg === '--manifest' || arg === '--manifest-scope') {
+      if (i + 1 >= argv.length) {
+        process.stderr.write(`error: ${arg} requires a value\n`);
+        return 2;
+      }
+      const val = argv[++i];
+      if (arg === '--root') root = resolve(val);
+      else if (arg === '--manifest') manifestPath = val;
+      else manifestScope = val;
+    } else if (arg === '--json') {
+      jsonOut = true;
+    } else {
+      process.stderr.write('usage: verify-checks.mjs [--root <dir>] [--manifest <file>] [--manifest-scope <path>] [--json]\n');
       return 2;
     }
   }
@@ -498,7 +459,16 @@ function cli(argv) {
     for (const p of problems) process.stderr.write(`${p.file}: ${p.field}: ${p.message}\n`);
     return 1;
   }
-  const manifestText = manifestPath !== undefined ? readFileSync(manifestPath, 'utf8') : undefined;
+  /** @type {string | undefined} */
+  let manifestText;
+  if (manifestPath !== undefined) {
+    try {
+      manifestText = readFileSync(manifestPath, 'utf8');
+    } catch (err) {
+      process.stderr.write(`verify-checks: failed to read manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  }
   const result = verifyChecks(root, plan, { manifestText, manifestScope });
   if (jsonOut) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

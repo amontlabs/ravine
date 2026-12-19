@@ -102,6 +102,8 @@ pub const Outcome = enum { refused, not_found, empty, forwarded, failed, malform
 pub const Facts = struct {
     ptr: *anyopaque,
     lookupFn: *const fn (ptr: *anyopaque, name: []const u8, qtype: u16, outcome: Outcome) void,
+    /// Optional atomic callback for `.denied` with rule metadata from the same policy lock.
+    deniedFn: ?*const fn (ptr: *anyopaque, name: []const u8, qtype: u16, rule: []const u8, reason: []const u8, version: u64) void = null,
     /// The first lookup of a name: the earliest sign of a host seen for the first time.
     firstSeenFn: *const fn (ptr: *anyopaque, name: []const u8) void,
 };
@@ -110,6 +112,8 @@ pub const Facts = struct {
 pub const Policy = struct {
     ptr: *anyopaque,
     lookupFn: *const fn (ptr: *anyopaque, name: []const u8) Lookup,
+    /// Optional atomic lookup returning rule id/reason/version for `.denied`.
+    lookupRuleFn: ?*const fn (ptr: *anyopaque, name: []const u8, text: *policy.RuleText) policy.Registry.LookupWithRule = null,
 };
 
 // ---- Names -----------------------------------------------------------------------------------
@@ -631,12 +635,16 @@ const Writer = struct {
 pub const ResolvedCache = struct {
     mutex: c.pthread_mutex_t = .{},
     entries: [capacity]Entry = undefined,
+    /// Open-addressed hash index into `entries`: `entry_index + 1`, or 0 for empty.
+    index: [index_cap]u16 = @splat(0),
     len: usize = 0,
     /// Counts every address given, so that the one given longest ago is always one entry, even
     /// among several given in the same millisecond.
     given: u64 = 0,
 
     pub const capacity = 4096;
+    const index_cap = capacity * 2;
+    const index_mask = index_cap - 1;
     /// However short a TTL, an address stays this long: a program connects just after it looks up.
     pub const min_keep_s: u32 = 60;
     /// And this much longer than its TTL, for a connection opened as the TTL ends.
@@ -655,58 +663,109 @@ pub const ResolvedCache = struct {
     };
 
     fn key(a: net.Address) [16]u8 {
-        if (a.ip6) |b| return b;
-        var out: [16]u8 = @splat(0);
-        out[10] = 0xff;
-        out[11] = 0xff;
-        out[12..16].* = @bitCast(a.ip);
-        return out;
+        return egress.as16(a);
+    }
+
+    fn hashEntry(ip: *const [16]u8, lower_host: []const u8) usize {
+        var h = std.hash.Wyhash.init(0x5110ca5e);
+        h.update(ip);
+        h.update(lower_host);
+        return @intCast(h.final() & index_mask);
+    }
+
+    fn findSlot(self: *const ResolvedCache, ip: *const [16]u8, lower_host: []const u8) ?usize {
+        var slot = hashEntry(ip, lower_host);
+        while (self.index[slot] != 0) : (slot = (slot + 1) & index_mask) {
+            const e = &self.entries[self.index[slot] - 1];
+            if (std.mem.eql(u8, &e.ip, ip) and std.mem.eql(u8, e.hostText(), lower_host)) return slot;
+        }
+        return null;
+    }
+
+    fn indexInsert(self: *ResolvedCache, idx: usize) void {
+        const e = &self.entries[idx];
+        var slot = hashEntry(&e.ip, e.hostText());
+        while (self.index[slot] != 0) slot = (slot + 1) & index_mask;
+        self.index[slot] = @intCast(idx + 1);
+    }
+
+    fn indexRemove(self: *ResolvedCache, idx: usize) void {
+        const e = &self.entries[idx];
+        const val: u16 = @intCast(idx + 1);
+        var slot = hashEntry(&e.ip, e.hostText());
+        while (self.index[slot] != 0) : (slot = (slot + 1) & index_mask) {
+            if (self.index[slot] == val) {
+                var hole = slot;
+                var cur = (hole + 1) & index_mask;
+                while (self.index[cur] != 0) : (cur = (cur + 1) & index_mask) {
+                    const ce = &self.entries[self.index[cur] - 1];
+                    const home_s = hashEntry(&ce.ip, ce.hostText());
+                    if (((hole -% home_s) & index_mask) < ((cur -% home_s) & index_mask)) {
+                        self.index[hole] = self.index[cur];
+                        hole = cur;
+                    }
+                }
+                self.index[hole] = 0;
+                return;
+            }
+        }
     }
 
     /// Remembers that `a` answered `host` for `ttl_s` seconds.
     pub fn put(self: *ResolvedCache, a: net.Address, host: []const u8, ttl_s: u32) void {
         if (host.len == 0 or host.len > 253) return;
         const ip = key(a);
+        var lower_buf: [253]u8 = undefined;
+        const lower = std.ascii.lowerString(lower_buf[0..host.len], host);
         const now = net.monotonicMs();
         const expires = now + @as(i64, @max(ttl_s, min_keep_s) + grace_s) * 1000;
         _ = c.pthread_mutex_lock(&self.mutex);
         defer _ = c.pthread_mutex_unlock(&self.mutex);
-        var ended: ?usize = null;
-        var oldest: usize = 0;
-        for (self.entries[0..self.len], 0..) |*e, i| {
-            if (std.mem.eql(u8, &e.ip, &ip) and std.ascii.eqlIgnoreCase(e.hostText(), host)) {
-                e.expires_ms = @max(e.expires_ms, expires);
-                self.given += 1;
-                e.given_seq = self.given;
-                return;
-            }
-            if (ended == null and e.expires_ms <= now) ended = i;
-            if (e.given_seq < self.entries[oldest].given_seq) oldest = i;
+        if (self.findSlot(&ip, lower)) |slot| {
+            const e = &self.entries[self.index[slot] - 1];
+            e.expires_ms = @max(e.expires_ms, expires);
+            self.given += 1;
+            e.given_seq = self.given;
+            return;
         }
-        const i = ended orelse if (self.len < capacity) blk: {
+        const i: usize = if (self.len < capacity) blk: {
             self.len += 1;
             break :blk self.len - 1;
-        } else oldest;
+        } else blk: {
+            var ended: ?usize = null;
+            var oldest: usize = 0;
+            for (self.entries[0..self.len], 0..) |*e, k| {
+                if (ended == null and e.expires_ms <= now) {
+                    ended = k;
+                    break;
+                }
+                if (e.given_seq < self.entries[oldest].given_seq) oldest = k;
+            }
+            const evict = ended orelse oldest;
+            self.indexRemove(evict);
+            break :blk evict;
+        };
         const e = &self.entries[i];
         e.ip = ip;
-        _ = std.ascii.lowerString(e.host[0..host.len], host);
-        e.host_len = @intCast(host.len);
+        @memcpy(e.host[0..lower.len], lower);
+        e.host_len = @intCast(lower.len);
         self.given += 1;
         e.given_seq = self.given;
         e.expires_ms = expires;
+        self.indexInsert(i);
     }
 
     /// Whether Ravine gave `a` as an address of `host`, and it may still be connected to.
     pub fn allows(self: *ResolvedCache, a: net.Address, host: []const u8) bool {
+        if (host.len == 0 or host.len > 253) return false;
         const ip = key(a);
+        var lower_buf: [253]u8 = undefined;
+        const lower = std.ascii.lowerString(lower_buf[0..host.len], host);
         const now = net.monotonicMs();
         _ = c.pthread_mutex_lock(&self.mutex);
         defer _ = c.pthread_mutex_unlock(&self.mutex);
-        for (self.entries[0..self.len]) |*e| {
-            if (e.expires_ms <= now) continue;
-            if (std.mem.eql(u8, &e.ip, &ip) and std.ascii.eqlIgnoreCase(e.hostText(), host)) return true;
-        }
-        return false;
+        const slot = self.findSlot(&ip, lower) orelse return false;
+        return self.entries[self.index[slot] - 1].expires_ms > now;
     }
 };
 
@@ -747,7 +806,7 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8, 
         net.sendTo(fd, query, up.address) catch return error.Unreachable;
         const try_deadline = @min(net.monotonicMs() + up.timeout_ms, deadline);
         while (true) {
-            const left = leftOf(try_deadline) catch break;
+            const left = net.leftMs(try_deadline) catch break;
             const got = net.recvFromEither(fd, buf, left, up.cancel, up.cut) catch |err| switch (err) {
                 error.TimedOut => break,
                 error.Closed => return error.Unreachable,
@@ -772,13 +831,13 @@ fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeErr
     var dial = up.dial;
     dial.cancel = up.cancel;
     dial.also = up.cut;
-    const fd = net.connectTcpWith(up.address, leftOf(deadline) catch return error.Unreachable, dial) catch return error.Unreachable;
+    const fd = net.connectTcpWith(up.address, net.leftMs(deadline) catch return error.Unreachable, dial) catch return error.Unreachable;
     var s: net.Stream = .{ .fd = fd, .cancel = up.cancel, .also = up.cut };
     defer s.end(false);
     var len_buf: [2]u8 = undefined;
     std.mem.writeInt(u16, &len_buf, @intCast(query.len), .big);
-    s.writeAll(&len_buf, leftOf(deadline) catch return error.Unreachable) catch return error.Unreachable;
-    s.writeAll(query, leftOf(deadline) catch return error.Unreachable) catch return error.Unreachable;
+    s.writeAll(&len_buf, net.leftMs(deadline) catch return error.Unreachable) catch return error.Unreachable;
+    s.writeAll(query, net.leftMs(deadline) catch return error.Unreachable) catch return error.Unreachable;
     readFull(&s, &len_buf, deadline) catch return error.Unreachable;
     const len = std.mem.readInt(u16, &len_buf, .big);
     if (len > buf.len) return error.Malformed;
@@ -793,18 +852,11 @@ fn readableNow(fd: net.Fd) bool {
     return c.poll(&p, 1, 0) > 0;
 }
 
-/// The milliseconds left until `deadline`, on the monotonic clock.
-fn leftOf(deadline: i64) net.Error!i32 {
-    const left = deadline - net.monotonicMs();
-    if (left <= 0) return error.TimedOut;
-    return @intCast(@min(left, std.math.maxInt(i32)));
-}
-
 /// Fills `buf` by `deadline`, on the monotonic clock, however the bytes come.
 fn readFull(s: *net.Stream, buf: []u8, deadline: i64) net.Error!void {
     var got: usize = 0;
     while (got < buf.len) {
-        const n = try s.read(buf[got..], try leftOf(deadline));
+        const n = try s.read(buf[got..], try net.leftMs(deadline));
         if (n == 0) return error.Closed;
         got += n;
     }
@@ -865,30 +917,52 @@ pub const Resolver = struct {
         return r.answerBy(msg, tcp, out, net.monotonicMs() + r.upstream.budgetMs(), r.upstream.cancel);
     }
 
-    /// `answer`, by `deadline` on the monotonic clock, its waits on the upstream ended as soon
-    /// as `cancel` is readable.
-    pub fn answerBy(r: *Resolver, msg: []const u8, tcp: bool, out: []u8, deadline: i64, cancel: net.Fd) ?[]const u8 {
-        const q = parseQuery(msg) orelse return null;
+    const LocalResult = union(enum) {
+        drop,
+        answered: []const u8,
+        upstream: struct { q: Query, canonical: [255 + 4]u8, canonical_len: usize },
+    };
+
+    /// Evaluates every local verdict without touching any upstream socket: malformed, non-zero
+    /// opcode, refused/denied/not_found/placeholder, HTTPS/SVCB, non-standard listed types.
+    fn tryLocal(r: *Resolver, msg: []const u8, out: []u8) LocalResult {
+        const q = parseQuery(msg) orelse return .drop;
         if (q.malformed) {
             r.fact("", 0, .malformed);
-            return local(&q, rcode_formerr, out);
+            return .{ .answered = local(&q, rcode_formerr, out) };
         }
-        var q_mut = q;
         const name = q.name.text();
         if (q.opcode != 0) {
             r.fact(name, q.qtype, .refused);
-            return local(&q, rcode_notimp, out);
+            return .{ .answered = local(&q, rcode_notimp, out) };
         }
         // A closed computer looks nothing up, a name inside or not.
-        const verdict: Lookup = switch (r.policy.lookupFn(r.policy.ptr, name)) {
+        var rule_text: policy.RuleText = undefined;
+        var denied_rule: []const u8 = "";
+        var denied_reason: []const u8 = "";
+        var denied_version: u64 = 0;
+        const looked: Lookup = if (r.policy.lookupRuleFn) |f| blk: {
+            const res = f(r.policy.ptr, name, &rule_text);
+            denied_rule = res.rule;
+            denied_reason = rule_text.reasonText();
+            denied_version = res.version;
+            break :blk res.how;
+        } else r.policy.lookupFn(r.policy.ptr, name);
+        const verdict: Lookup = switch (looked) {
             .refuse => {
                 r.fact(name, q.qtype, .refused);
-                return local(&q, rcode_refused, out);
+                return .{ .answered = local(&q, rcode_refused, out) };
             },
             // A host a deny rule names: no such name, and the record says which rule.
             .denied => {
-                r.fact(name, q.qtype, .denied);
-                return local(&q, rcode_nxdomain, out);
+                if (r.facts) |f| {
+                    if (f.deniedFn) |df| {
+                        df(f.ptr, name, q.qtype, denied_rule, denied_reason, denied_version);
+                    } else {
+                        f.lookupFn(f.ptr, name, q.qtype, .denied);
+                    }
+                }
+                return .{ .answered = local(&q, rcode_nxdomain, out) };
             },
             .not_found => .not_found,
             .forward => .forward,
@@ -897,7 +971,7 @@ pub const Resolver = struct {
         };
         if (q.qclass != class_in or q.qtype == type_axfr or q.qtype == type_ixfr) {
             r.fact(name, q.qtype, .refused);
-            return local(&q, rcode_refused, out);
+            return .{ .answered = local(&q, rcode_refused, out) };
         }
         // Names inside, and reverse lookups of addresses inside, are answered here in every mode;
         // in a limited computer, every name not on its lists.
@@ -907,59 +981,65 @@ pub const Resolver = struct {
         };
         if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name) or not_listed) {
             r.fact(name, q.qtype, .not_found);
-            return local(&q, rcode_nxdomain, out);
+            return .{ .answered = local(&q, rcode_nxdomain, out) };
         }
         // A name not on the list, while the computer asks on unlisted hosts: a placeholder of
         // Ravine's own, and nothing asked of any other server.
         switch (verdict) {
             .placeholder => {
-                // A reverse name stands for no host a program connects to by name.
                 const reverse = std.ascii.endsWithIgnoreCase(name, ".arpa");
                 const table = if (reverse) null else r.placeholders orelse null;
                 const t = table orelse {
                     r.fact(name, q.qtype, .not_found);
-                    return local(&q, rcode_nxdomain, out);
+                    return .{ .answered = local(&q, rcode_nxdomain, out) };
                 };
                 if (q.qtype != type_a) {
                     r.fact(name, q.qtype, .empty);
-                    return local(&q, rcode_noerror, out);
+                    return .{ .answered = local(&q, rcode_noerror, out) };
                 }
                 const ip = t.give(name) orelse {
                     r.fact(name, q.qtype, .not_found);
-                    return local(&q, rcode_nxdomain, out);
+                    return .{ .answered = local(&q, rcode_nxdomain, out) };
                 };
                 r.firstSeen(name);
                 r.fact(name, q.qtype, .placeholder);
-                return localA(&q, ip, out);
+                return .{ .answered = localA(&q, ip, out) };
             },
             .listed, .forward, .refuse, .not_found, .denied => {},
         }
         // The keys that would hide the host's name in the handshake: never given.
         if (q.qtype == type_https or q.qtype == type_svcb) {
             r.fact(name, q.qtype, .empty);
-            return local(&q, rcode_noerror, out);
+            return .{ .answered = local(&q, rcode_noerror, out) };
         }
-        // A limited computer's host is asked in one form: its name lowercase, a standard type.
         var canonical: [255 + 4]u8 = undefined;
+        var canonical_len: usize = 0;
         switch (verdict) {
             .listed => {
                 if (!isStandardType(q.qtype)) {
                     r.fact(name, q.qtype, .empty);
-                    return local(&q, rcode_noerror, out);
+                    return .{ .answered = local(&q, rcode_noerror, out) };
                 }
                 var wire: [255]u8 = undefined;
-                const w = wireOf(name, &wire) orelse return local(&q, rcode_formerr, out);
+                const w = wireOf(name, &wire) orelse return .{ .answered = local(&q, rcode_formerr, out) };
                 @memcpy(canonical[0..w.len], w);
                 writeU16(&canonical, w.len, q.qtype);
                 writeU16(&canonical, w.len + 2, q.qclass);
-                q_mut.asked = canonical[0 .. w.len + 4];
+                canonical_len = w.len + 4;
             },
             .forward, .refuse, .not_found, .placeholder, .denied => {},
         }
+        return .{ .upstream = .{ .q = q, .canonical = canonical, .canonical_len = canonical_len } };
+    }
+
+    fn answerUpstream(r: *Resolver, q_in: *const Query, canonical: []const u8, tcp: bool, out: []u8, deadline: i64, cancel: net.Fd) []const u8 {
+        var q = q_in.*;
+        if (canonical.len > 0) q.asked = canonical;
+        const name = q.name.text();
         r.firstSeen(name);
         var up = r.upstream;
         up.cancel = cancel;
-        const got = exchangeBy(up, &q_mut, tcp, out, deadline) catch {
+        const got = exchangeBy(up, &q, tcp, out, deadline) catch {
             r.fact(name, q.qtype, .failed);
             return local(&q, rcode_servfail, out);
         };
@@ -974,6 +1054,16 @@ pub const Resolver = struct {
         // Remembered only once the answer that carries them is the one given.
         for (got.found[0..got.found_len]) |f| r.cache.put(f.address, name, f.ttl);
         return got.bytes;
+    }
+
+    /// `answer`, by `deadline` on the monotonic clock, its waits on the upstream ended as soon
+    /// as `cancel` is readable.
+    pub fn answerBy(r: *Resolver, msg: []const u8, tcp: bool, out: []u8, deadline: i64, cancel: net.Fd) ?[]const u8 {
+        return switch (r.tryLocal(msg, out)) {
+            .drop => null,
+            .answered => |reply| reply,
+            .upstream => |u| r.answerUpstream(&u.q, u.canonical[0..u.canonical_len], tcp, out, deadline, cancel),
+        };
     }
 };
 
@@ -1055,6 +1145,7 @@ pub const Server = struct {
     port: u16 = 0,
     stopping: std.atomic.Value(bool) = .init(false),
     udp_inflight: std.atomic.Value(u32) = .init(0),
+    udp_pool: ?*UdpPool = null,
     tcp_workers: net.Workers(tcp_max) = .{},
     udp_thread: ?std.Thread = null,
     tcp_thread: ?std.Thread = null,
@@ -1067,16 +1158,68 @@ pub const Server = struct {
     /// Tests only: a UDP worker waits this long after its answer, before it ends.
     test_answer_hold_ms: u32 = 0,
 
-    /// Queries over UDP answered at once; past it a query is dropped, and the computer asks
-    /// again. TCP connections have a limit of their own, so slow ones never hold UDP's places.
+    /// Queries over UDP queued or active upstream at once; past it a query is dropped, and the
+    /// computer asks again. Local verdicts answer inline in `udpLoop` without taking a slot.
     const udp_max = 64;
+    const udp_workers = 8;
+    const udp_buf_len = 4096;
     const tcp_max = 16;
     /// How long one query over TCP may take, from its first byte to the last of its answer.
     const tcp_message_ms = 10_000;
     const poll_ms = 200;
 
+    const UdpJob = struct {
+        from: net.Address,
+        len: u16,
+        buf: [udp_buf_len]u8,
+    };
+
+    const UdpPool = struct {
+        mutex: c.pthread_mutex_t = .{},
+        cond: c.pthread_cond_t = .{},
+        jobs: [udp_max]UdpJob = undefined,
+        head: usize = 0,
+        tail: usize = 0,
+        count: usize = 0,
+        closed: bool = false,
+        threads: [udp_workers]?std.Thread = @splat(null),
+        n_threads: usize = 0,
+    };
+
+    fn startUdpPool(s: *Server) !void {
+        const pool = std.heap.page_allocator.create(UdpPool) catch return error.SystemResources;
+        pool.* = .{};
+        s.udp_pool = pool;
+        errdefer s.stopUdpPool();
+        for (0..udp_workers) |i| {
+            pool.threads[i] = try std.Thread.spawn(.{}, udpWorker, .{ s, pool });
+            pool.n_threads = i + 1;
+        }
+    }
+
+    fn stopUdpPool(s: *Server) void {
+        const pool = s.udp_pool orelse return;
+        _ = c.pthread_mutex_lock(&pool.mutex);
+        pool.closed = true;
+        // Drop any unstarted queued jobs since the server is stopping.
+        if (pool.count > 0) {
+            _ = s.udp_inflight.fetchSub(@intCast(pool.count), .acq_rel);
+            pool.count = 0;
+            pool.head = pool.tail;
+        }
+        _ = c.pthread_cond_broadcast(&pool.cond);
+        _ = c.pthread_mutex_unlock(&pool.mutex);
+        for (pool.threads[0..pool.n_threads]) |maybe_t| {
+            if (maybe_t) |t| t.join();
+        }
+        _ = c.pthread_cond_destroy(&pool.cond);
+        _ = c.pthread_mutex_destroy(&pool.mutex);
+        std.heap.page_allocator.destroy(pool);
+        s.udp_pool = null;
+    }
+
     pub fn start(s: *Server) !void {
-        if (c.pipe(&s.cancel_pipe) != 0) return error.NoPipe;
+        if (!net.pipeCloexec(&s.cancel_pipe)) return error.NoPipe;
         errdefer for (&s.cancel_pipe) |*fd| {
             if (fd.* >= 0) net.close(fd.*);
             fd.* = -1;
@@ -1092,23 +1235,22 @@ pub const Server = struct {
         s.tcp = pair.tcp;
         s.port = pair.port;
         errdefer s.closeSockets();
+        try s.startUdpPool();
+        errdefer s.stopUdpPool();
         s.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{s});
         if (builtin.is_test) {
             if (s.test_before_tcp_thread) |f| f(s);
         }
         const spawned = if (builtin.is_test and s.test_no_tcp_thread) error.SystemResources else std.Thread.spawn(.{}, tcpLoop, .{s});
         s.tcp_thread = spawned catch |err| {
-            // As `stop` does: every wait ends, the UDP loop is joined and each query it took has
-            // been answered, before the sockets and the pipe are closed.
+            // As `stop` does: every wait ends, the UDP loop and its worker pool are joined before
+            // the sockets and the pipe are closed.
             s.stopping.store(true, .release);
             net.close(s.cancel_pipe[1]);
             s.cancel_pipe[1] = -1;
             if (s.udp_thread) |t| t.join();
             s.udp_thread = null;
-            while (s.udp_inflight.load(.acquire) > 0) {
-                var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
-                _ = c.nanosleep(&ts, null);
-            }
+            s.stopUdpPool();
             return err;
         };
     }
@@ -1127,10 +1269,7 @@ pub const Server = struct {
         s.tcp_thread = null;
         s.tcp_workers.cancel();
         s.tcp_workers.wait();
-        while (s.udp_inflight.load(.acquire) > 0) {
-            var ts: c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
-            _ = c.nanosleep(&ts, null);
-        }
+        s.stopUdpPool();
         net.close(s.cancel_pipe[0]);
         s.cancel_pipe = .{ -1, -1 };
         s.closeSockets();
@@ -1143,56 +1282,78 @@ pub const Server = struct {
         s.tcp = -1;
     }
 
-    fn takeUdp(s: *Server) bool {
-        if (s.udp_inflight.fetchAdd(1, .acq_rel) >= udp_max) {
-            _ = s.udp_inflight.fetchSub(1, .acq_rel);
-            return false;
-        }
-        return true;
-    }
-
-    const Datagram = struct { s: *Server, from: net.Address, len: usize, buf: [message_max]u8 };
-
     fn udpLoop(s: *Server) void {
-        var buf: [message_max]u8 = undefined;
+        var in_buf: [udp_buf_len]u8 = undefined;
+        var out_buf: [udp_buf_len]u8 = undefined;
         while (!s.stopping.load(.acquire)) {
-            const got = net.recvFromOr(s.udp, &buf, poll_ms, s.cancel_pipe[0]) catch |err| switch (err) {
+            const got = net.recvFromOr(s.udp, &in_buf, poll_ms, s.cancel_pipe[0]) catch |err| switch (err) {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
-            if (!s.takeUdp()) continue;
-            const d = std.heap.page_allocator.create(Datagram) catch {
-                _ = s.udp_inflight.fetchSub(1, .acq_rel);
+            const msg = in_buf[0..got.n];
+            // Answer all local verdicts (malformed, refused, denied, not_found, placeholder,
+            // HTTPS/SVCB, non-standard listed types) inline with zero thread dispatch.
+            switch (s.resolver.tryLocal(msg, &out_buf)) {
+                .drop => continue,
+                .answered => |reply| {
+                    net.sendTo(s.udp, reply, got.from) catch |err| switch (err) {
+                        error.Closed, error.TimedOut => {},
+                    };
+                    continue;
+                },
+                .upstream => {},
+            }
+            const pool = s.udp_pool orelse continue;
+            _ = c.pthread_mutex_lock(&pool.mutex);
+            if (pool.closed or s.udp_inflight.load(.acquire) >= udp_max or pool.count >= udp_max) {
+                _ = c.pthread_mutex_unlock(&pool.mutex);
                 continue;
-            };
-            d.* = .{ .s = s, .from = got.from, .len = got.n, .buf = undefined };
-            @memcpy(d.buf[0..got.n], buf[0..got.n]);
-            const t = std.Thread.spawn(.{}, answerDatagram, .{d}) catch {
-                std.heap.page_allocator.destroy(d);
-                _ = s.udp_inflight.fetchSub(1, .acq_rel);
-                continue;
-            };
-            t.detach();
+            }
+            const job = &pool.jobs[pool.tail];
+            job.from = got.from;
+            job.len = @intCast(got.n);
+            @memcpy(job.buf[0..got.n], msg);
+            pool.tail = (pool.tail + 1) % udp_max;
+            pool.count += 1;
+            _ = s.udp_inflight.fetchAdd(1, .acq_rel);
+            _ = c.pthread_cond_signal(&pool.cond);
+            _ = c.pthread_mutex_unlock(&pool.mutex);
         }
     }
 
-    fn answerDatagram(d: *Datagram) void {
-        const s = d.s;
-        defer {
-            std.heap.page_allocator.destroy(d);
-            _ = s.udp_inflight.fetchSub(1, .acq_rel);
+    fn udpWorker(s: *Server, pool: *UdpPool) void {
+        const out = std.heap.page_allocator.alloc(u8, message_max) catch return;
+        defer std.heap.page_allocator.free(out);
+        var job_buf: [udp_buf_len]u8 = undefined;
+        while (true) {
+            _ = c.pthread_mutex_lock(&pool.mutex);
+            while (pool.count == 0 and !pool.closed) {
+                _ = c.pthread_cond_wait(&pool.cond, &pool.mutex);
+            }
+            if (pool.count == 0) {
+                _ = c.pthread_mutex_unlock(&pool.mutex);
+                return;
+            }
+            const slot = &pool.jobs[pool.head];
+            const from = slot.from;
+            const len: usize = slot.len;
+            @memcpy(job_buf[0..len], slot.buf[0..len]);
+            pool.head = (pool.head + 1) % udp_max;
+            pool.count -= 1;
+            _ = c.pthread_mutex_unlock(&pool.mutex);
+
+            defer _ = s.udp_inflight.fetchSub(1, .acq_rel);
+            const deadline = net.monotonicMs() + s.resolver.upstream.budgetMs();
+            const reply = s.resolver.answerBy(job_buf[0..len], false, out, deadline, s.cancel_pipe[0]) orelse continue;
+            if (builtin.is_test and s.test_answer_hold_ms > 0) {
+                var ts: c.timespec = .{ .sec = 0, .nsec = @as(c_long, s.test_answer_hold_ms) * 1_000_000 };
+                _ = c.nanosleep(&ts, null);
+            }
+            // A computer that is gone asks again, or not: nothing to do.
+            net.sendTo(s.udp, reply, from) catch |err| switch (err) {
+                error.Closed, error.TimedOut => {},
+            };
         }
-        var out: [message_max]u8 = undefined;
-        const deadline = net.monotonicMs() + s.resolver.upstream.budgetMs();
-        const reply = s.resolver.answerBy(d.buf[0..d.len], false, &out, deadline, s.cancel_pipe[0]) orelse return;
-        if (builtin.is_test and s.test_answer_hold_ms > 0) {
-            var ts: c.timespec = .{ .sec = 0, .nsec = @as(c_long, s.test_answer_hold_ms) * 1_000_000 };
-            _ = c.nanosleep(&ts, null);
-        }
-        // A computer that is gone asks again, or not: nothing to do.
-        net.sendTo(s.udp, reply, d.from) catch |err| switch (err) {
-            error.Closed, error.TimedOut => {},
-        };
     }
 
     fn tcpLoop(s: *Server) void {
@@ -1234,8 +1395,8 @@ pub const Server = struct {
             // One deadline from the first byte of the query to the last of the answer.
             const reply = s.resolver.answerBy(in[0..len], true, out, deadline, s.cancel_pipe[0]) orelse return;
             std.mem.writeInt(u16, &len_buf, @intCast(reply.len), .big);
-            stream.writeAll(&len_buf, leftOf(deadline) catch return) catch return;
-            stream.writeAll(reply, leftOf(deadline) catch return) catch return;
+            stream.writeAll(&len_buf, net.leftMs(deadline) catch return) catch return;
+            stream.writeAll(reply, net.leftMs(deadline) catch return) catch return;
         }
     }
 };
@@ -1290,10 +1451,7 @@ const MockUpstream = struct {
     cancel_pipe: [2]net.Fd = .{ -1, -1 },
 
     fn start(m: *MockUpstream) !void {
-        var pipe: [2]net.Fd = undefined;
-        if (c.pipe(&pipe) != 0) return error.NoPipe;
-        for (pipe) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-        m.cancel_pipe = pipe;
+        if (!net.pipeCloexec(&m.cancel_pipe)) return error.NoPipe;
         errdefer {
             for (&m.cancel_pipe) |*fd| {
                 if (fd.* >= 0) {
@@ -1695,6 +1853,7 @@ test "a limited computer that asks on unlisted hosts gets a placeholder for them
     defer p.deinit();
     var cache: ResolvedCache = .{};
     var table: placeholders.Placeholders = .{};
+    defer table.deinit();
     var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = &cache, .placeholders = &table };
     var qbuf: [512]u8 = undefined;
     var out: [message_max]u8 = undefined;
@@ -1740,6 +1899,7 @@ test "a computer that does not ask on unlisted hosts, or always denies one, gets
     defer p.deinit();
     var cache: ResolvedCache = .{};
     var table: placeholders.Placeholders = .{};
+    defer table.deinit();
     var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = &cache, .placeholders = &table };
     var qbuf: [512]u8 = undefined;
     var out: [message_max]u8 = undefined;

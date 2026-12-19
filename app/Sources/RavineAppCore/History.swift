@@ -118,6 +118,11 @@ public enum HistoryBuilder {
         let kind: EpistemicKind
         let source: HistorySource
 
+        var recordLineSeq: UInt64? {
+            if case .record(let seq) = source { return seq }
+            return nil
+        }
+
         var key: String {
             if let history { return "\(history):\(eventSeq)" }
             // A line of the first version names no history; its number counts within its
@@ -130,16 +135,19 @@ public enum HistoryBuilder {
     /// The items of record lines: only facts that are engine events. Decoding them is the
     /// costly part: call it off the main actor, when the record is read.
     public static func recordItems(_ lines: [RecordLine]) -> [Item] {
-        lines.compactMap { line -> Item? in
-            guard case .engineEvent(let eventSeq, let history) = line.source,
-                  let event = try? line.engineEvent()
-            else { return nil }
-            var scope: UInt64?
-            if case .computer(let id) = line.computer { scope = id }
-            return Item(
-                event: event, eventSeq: eventSeq, history: history, time: line.time, timeNs: line.timeNs,
-                scope: scope, kind: EpistemicClassifier.classify(recordLine: line), source: .record(lineSeq: line.seq))
-        }
+        let decoder = RecordEventDecoder()
+        return lines.compactMap { recordItem($0, using: decoder) }
+    }
+
+    static func recordItem(_ line: RecordLine, using decoder: RecordEventDecoder) -> Item? {
+        guard case .engineEvent(let eventSeq, let history) = line.source,
+              let event = try? decoder.decode(line)
+        else { return nil }
+        var scope: UInt64?
+        if case .computer(let id) = line.computer { scope = id }
+        return Item(
+            event: event, eventSeq: eventSeq, history: history, time: line.time, timeNs: line.timeNs,
+            scope: scope, kind: EpistemicClassifier.classify(recordLine: line), source: .record(lineSeq: line.seq))
     }
 
     /// `names` holds the name of every computer seen in this history, dropped ones too.
@@ -393,6 +401,30 @@ public enum HistoryBuilder {
                 case .failed: return make(.lifecycle, e.computer, "Copy into \(name(e.computer)) at \(dest) placed nothing")
                 }
             }
+        }
+    }
+}
+
+extension RavineEvent {
+    /// Whether this event can create a History entry, update History Walk state, or change revert
+    /// availability (`Walk.settled` checks `row.op == nil`, so operation start/finish affect it).
+    var affectsHistory: Bool {
+        switch self {
+        case .computerAdded, .computerDropped, .computerState, .computerCheckpoint, .networkMode,
+             .hostAllowed, .hostRevoked, .hostRead, .hostUnread,
+             .secretAdded, .secretDeleted, .secretAttached, .secretDetached,
+             .portOpening, .portClosed, .serviceGranted, .serviceRevoked,
+             .portGranted, .portRevoked, .ruleAdded, .ruleRemoved, .askUnlisted,
+             .filesImported, .operationStarted, .operationFinished:
+            true
+        case .linkResolved(_, let outcome, _):
+            outcome == .approved || outcome == .denied
+        case .askLine(let row):
+            (row.status == .held && row.copies == 1) || (row.status == .answered && row.answer != nil)
+        case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested,
+             .portState, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved,
+             .listenersChanged:
+            false
         }
     }
 }

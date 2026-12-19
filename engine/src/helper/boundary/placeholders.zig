@@ -53,48 +53,146 @@ const Entry = struct {
     }
 };
 
-pub const Placeholders = struct {
-    mutex: c.pthread_mutex_t = .{},
+const index_cap = capacity * 2;
+const index_mask = index_cap - 1;
+
+const Table = struct {
     entries: [capacity]Entry = undefined,
+    /// Open-addressed index by lowercased host: `entry_index + 1`, or 0 for empty.
+    host_index: [index_cap]u16 = @splat(0),
+    /// Open-addressed index by IPv4 address: `entry_index + 1`, or 0 for empty.
+    ip_index: [index_cap]u16 = @splat(0),
     len: usize = 0,
     seq: u64 = 0,
+
+    fn hostHash(lower: []const u8) usize {
+        return @intCast(std.hash.Wyhash.hash(0x198_18_0001, lower) & index_mask);
+    }
+
+    fn ipHash(ip: u32) usize {
+        return @intCast(((ip *% 0x9E3779B1) >> 19) & index_mask);
+    }
+
+    fn findHost(t: *const Table, lower: []const u8) ?usize {
+        var slot = hostHash(lower);
+        while (t.host_index[slot] != 0) : (slot = (slot + 1) & index_mask) {
+            const idx: usize = t.host_index[slot] - 1;
+            if (std.mem.eql(u8, t.entries[idx].hostText(), lower)) return idx;
+        }
+        return null;
+    }
+
+    fn findIp(t: *const Table, ip: u32) ?usize {
+        var slot = ipHash(ip);
+        while (t.ip_index[slot] != 0) : (slot = (slot + 1) & index_mask) {
+            const idx: usize = t.ip_index[slot] - 1;
+            if (t.entries[idx].ip == ip) return idx;
+        }
+        return null;
+    }
+
+    fn insertSlot(index: *[index_cap]u16, start: usize, val: u16) void {
+        var s = start;
+        while (index[s] != 0) s = (s + 1) & index_mask;
+        index[s] = val;
+    }
+
+    fn removeSlot(t: *const Table, index: *[index_cap]u16, start: usize, val: u16, comptime homeFn: fn (*const Table, usize) usize) void {
+        var s = start;
+        while (index[s] != 0) : (s = (s + 1) & index_mask) {
+            if (index[s] != val) continue;
+            var hole = s;
+            var cur = (hole + 1) & index_mask;
+            while (index[cur] != 0) : (cur = (cur + 1) & index_mask) {
+                const h = homeFn(t, index[cur] - 1);
+                if (((hole -% h) & index_mask) < ((cur -% h) & index_mask)) {
+                    index[hole] = index[cur];
+                    hole = cur;
+                }
+            }
+            index[hole] = 0;
+            return;
+        }
+    }
+
+    fn entryHostHash(t: *const Table, idx: usize) usize {
+        return hostHash(t.entries[idx].hostText());
+    }
+
+    fn entryIpHash(t: *const Table, idx: usize) usize {
+        return ipHash(t.entries[idx].ip);
+    }
+
+    fn insertIndices(t: *Table, idx: usize) void {
+        const val: u16 = @intCast(idx + 1);
+        insertSlot(&t.host_index, entryHostHash(t, idx), val);
+        insertSlot(&t.ip_index, entryIpHash(t, idx), val);
+    }
+
+    fn removeIndices(t: *Table, idx: usize) void {
+        const val: u16 = @intCast(idx + 1);
+        removeSlot(t, &t.host_index, entryHostHash(t, idx), val, entryHostHash);
+        removeSlot(t, &t.ip_index, entryIpHash(t, idx), val, entryIpHash);
+    }
+
+    fn oldest(t: *const Table) usize {
+        var at: usize = 0;
+        for (t.entries[0..t.len], 0..) |*e, i| if (e.seq < t.entries[at].seq) {
+            at = i;
+        };
+        return at;
+    }
+};
+
+pub const Placeholders = struct {
+    mutex: c.pthread_mutex_t = .{},
+    /// Allocated lazily on the first `give`, avoiding ~1.1 MiB inline footprint when unused.
+    table: ?*Table = null,
+
+    pub fn deinit(p: *Placeholders) void {
+        if (p.table) |t| {
+            std.heap.page_allocator.destroy(t);
+            p.table = null;
+        }
+        _ = c.pthread_mutex_destroy(&p.mutex);
+    }
 
     /// The placeholder for `host`, given now or before. Null for a name too long to keep.
     pub fn give(p: *Placeholders, host: []const u8) ?u32 {
         if (host.len == 0 or host.len > 253) return null;
+        var lower_buf: [253]u8 = undefined;
+        const lower = std.ascii.lowerString(lower_buf[0..host.len], host);
         _ = c.pthread_mutex_lock(&p.mutex);
         defer _ = c.pthread_mutex_unlock(&p.mutex);
-        p.seq += 1;
-        for (p.entries[0..p.len]) |*e| if (std.ascii.eqlIgnoreCase(e.hostText(), host)) {
-            e.seq = p.seq;
-            return e.ip;
+        const t = p.table orelse blk: {
+            const allocated = std.heap.page_allocator.create(Table) catch return null;
+            allocated.* = .{};
+            p.table = allocated;
+            break :blk allocated;
         };
-        var ip = home(host);
+        t.seq += 1;
+        if (t.findHost(lower)) |idx| {
+            t.entries[idx].seq = t.seq;
+            return t.entries[idx].ip;
+        }
+        var ip = home(lower);
         // Taken by another host: the next free one.
-        while (p.taken(ip)) ip = if (ip + 1 >= base + size - 1) base + 1 else ip + 1;
-        const at = if (p.len < capacity) blk: {
-            p.len += 1;
-            break :blk p.len - 1;
-        } else p.oldest();
-        const e = &p.entries[at];
-        e.ip = ip;
-        _ = std.ascii.lowerString(e.host[0..host.len], host);
-        e.host_len = @intCast(host.len);
-        e.seq = p.seq;
-        return ip;
-    }
-
-    fn taken(p: *const Placeholders, ip: u32) bool {
-        for (p.entries[0..p.len]) |*e| if (e.ip == ip) return true;
-        return false;
-    }
-
-    fn oldest(p: *const Placeholders) usize {
-        var at: usize = 0;
-        for (p.entries[0..p.len], 0..) |*e, i| if (e.seq < p.entries[at].seq) {
-            at = i;
+        while (t.findIp(ip) != null) ip = if (ip + 1 >= base + size - 1) base + 1 else ip + 1;
+        const at = if (t.len < capacity) blk: {
+            t.len += 1;
+            break :blk t.len - 1;
+        } else blk: {
+            const evict = t.oldest();
+            t.removeIndices(evict);
+            break :blk evict;
         };
-        return at;
+        const e = &t.entries[at];
+        e.ip = ip;
+        @memcpy(e.host[0..lower.len], lower);
+        e.host_len = @intCast(lower.len);
+        e.seq = t.seq;
+        t.insertIndices(at);
+        return ip;
     }
 
     /// Whether `a` is the placeholder Ravine gives `host`: the one it gave, or, for a host it has
@@ -102,12 +200,16 @@ pub const Placeholders = struct {
     pub fn standsFor(p: *Placeholders, a: net.Address, host: []const u8) bool {
         if (!isPlaceholder(a)) return false;
         const ip = std.mem.bigToNative(u32, a.ip);
+        var lower_buf: [253]u8 = undefined;
+        const n = @min(host.len, lower_buf.len);
+        const lower = std.ascii.lowerString(lower_buf[0..n], host[0..n]);
         _ = c.pthread_mutex_lock(&p.mutex);
         defer _ = c.pthread_mutex_unlock(&p.mutex);
-        for (p.entries[0..p.len]) |*e| {
-            if (std.ascii.eqlIgnoreCase(e.hostText(), host)) return e.ip == ip;
+        const t = p.table orelse return home(lower) == ip;
+        if (host.len <= 253) {
+            if (t.findHost(lower)) |idx| return t.entries[idx].ip == ip;
         }
-        return home(host) == ip and !p.taken(ip);
+        return home(lower) == ip and t.findIp(ip) == null;
     }
 };
 
@@ -122,6 +224,7 @@ const testing = std.testing;
 
 test "a placeholder is in 198.18.0.0/15, the same for a host after a restart, and stands for that host alone" {
     var p: Placeholders = .{};
+    defer p.deinit();
     const ip = p.give("new.example").?;
     try testing.expect(isPlaceholder(address(ip, 443)));
     try testing.expectEqual(ip, p.give("NEW.example").?);
@@ -129,6 +232,7 @@ test "a placeholder is in 198.18.0.0/15, the same for a host after a restart, an
     try testing.expect(!p.standsFor(address(ip, 443), "other.example"));
     // A helper started again gives the same address, and knows it without having given it.
     var again: Placeholders = .{};
+    defer again.deinit();
     try testing.expect(again.standsFor(address(ip, 443), "new.example"));
     try testing.expectEqual(ip, again.give("new.example").?);
     // An address outside the range is never a placeholder.
@@ -137,6 +241,7 @@ test "a placeholder is in 198.18.0.0/15, the same for a host after a restart, an
 
 test "two hosts never share a placeholder, however full the table" {
     var p: Placeholders = .{};
+    defer p.deinit();
     var seen = std.AutoHashMap(u32, void).init(testing.allocator);
     defer seen.deinit();
     var name_buf: [32]u8 = undefined;

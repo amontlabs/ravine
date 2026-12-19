@@ -98,6 +98,9 @@ pub const StorageIo = struct {
         clone: *const fn (*anyopaque, []const u8, []const u8) Error!void,
         exists: *const fn (*anyopaque, []const u8) Error!bool,
         list: *const fn (*anyopaque, *Names) Error!void,
+        /// Byte offset `>= off` of the next non-hole data region, or `null` at/past EOF or in a
+        /// trailing hole (`SEEK_DATA`). Falls back to `off` when unsupported.
+        next_data: *const fn (*anyopaque, Handle, u64) Error!?u64,
     };
 
     pub fn create(s: StorageIo, name: []const u8, exclusive: bool) Error!Handle {
@@ -146,6 +149,9 @@ pub const StorageIo = struct {
         out.len = 0;
         return s.vtable.list(s.ptr, out);
     }
+    pub fn nextData(s: StorageIo, h: Handle, off: u64) Error!?u64 {
+        return s.vtable.next_data(s.ptr, h, off);
+    }
 
     /// Reads exactly `buf.len` bytes; a file that ends first fails.
     pub fn preadExact(s: StorageIo, h: Handle, buf: []u8, off: u64) Error!void {
@@ -176,6 +182,63 @@ const path_max = 1024;
 
 /// The most times a call cut short by a signal is made again.
 const intr_max = 1000;
+/// `SEEK_DATA`: `4` on Darwin (`<sys/_types/_seek_set.h>`), `3` on Linux (`<linux/fs.h>`).
+const seek_data: c_int = if (is_darwin) 4 else 3;
+
+pub fn errorOfErrno(e: c.E) Error {
+    return switch (e) {
+        .NOSPC, .DQUOT => error.NoSpace,
+        .NOENT => error.NotFound,
+        .EXIST => error.AlreadyExists,
+        else => error.Failed,
+    };
+}
+
+pub fn pwriteFd(fd: c.fd_t, bytes: []const u8, off: u64) Error!void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const at = std.math.cast(c.off_t, off + done) orelse return error.Failed;
+        const rc = c.pwrite(fd, bytes[done..].ptr, bytes.len - done, at);
+        if (rc < 0) switch (c.errno(rc)) {
+            .INTR => continue,
+            else => |e| return errorOfErrno(e),
+        };
+        if (rc == 0) return error.Failed;
+        done += @intCast(rc);
+    }
+}
+
+pub fn preadFd(fd: c.fd_t, buf: []u8, off: u64) Error!usize {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const at = std.math.cast(c.off_t, off + done) orelse return error.Failed;
+        const rc = c.pread(fd, buf[done..].ptr, buf.len - done, at);
+        if (rc < 0) switch (c.errno(rc)) {
+            .INTR => continue,
+            else => |e| return errorOfErrno(e),
+        };
+        if (rc == 0) break;
+        done += @intCast(rc);
+    }
+    return done;
+}
+
+pub fn fileSizeFd(fd: c.fd_t) Error!u64 {
+    const end = c.lseek(fd, 0, c.SEEK.END);
+    if (end < 0) return error.Failed;
+    return @intCast(end);
+}
+
+pub fn flushFd(fd: c.fd_t) Error!void {
+    while (true) {
+        const rc = if (is_darwin) c.fcntl(fd, c.F.FULLFSYNC) else c.fsync(fd);
+        if (rc != -1) return;
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            else => |e| return errorOfErrno(e),
+        }
+    }
+}
 
 extern "c" fn clonefileat(src_dirfd: c.fd_t, src: [*:0]const u8, dst_dirfd: c.fd_t, dst: [*:0]const u8, flags: u32) c_int;
 
@@ -357,6 +420,7 @@ pub const PosixStorageIo = struct {
         .clone = clone,
         .exists = exists,
         .list = list,
+        .next_data = nextData,
     };
 
     fn of(p: *anyopaque) *PosixStorageIo {
@@ -412,49 +476,36 @@ pub const PosixStorageIo = struct {
     }
 
     fn pwrite(_: *anyopaque, h: Handle, bytes: []const u8, off: u64) Error!void {
-        var done: usize = 0;
-        while (done < bytes.len) {
-            const at = std.math.cast(c.off_t, off + done) orelse return error.Failed;
-            const rc = c.pwrite(fdOf(h), bytes[done..].ptr, bytes.len - done, at);
-            if (rc < 0) switch (c.errno(rc)) {
-                .INTR => continue,
-                else => |e| return errorOf(e),
-            };
-            if (rc == 0) return error.Failed;
-            done += @intCast(rc);
-        }
+        return pwriteFd(fdOf(h), bytes, off);
     }
 
     fn pread(_: *anyopaque, h: Handle, buf: []u8, off: u64) Error!usize {
-        var done: usize = 0;
-        while (done < buf.len) {
-            const at = std.math.cast(c.off_t, off + done) orelse return error.Failed;
-            const rc = c.pread(fdOf(h), buf[done..].ptr, buf.len - done, at);
-            if (rc < 0) switch (c.errno(rc)) {
-                .INTR => continue,
-                else => |e| return errorOf(e),
-            };
-            if (rc == 0) break;
-            done += @intCast(rc);
-        }
-        return done;
+        return preadFd(fdOf(h), buf, off);
     }
 
     fn size(_: *anyopaque, h: Handle) Error!u64 {
-        const end = c.lseek(fdOf(h), 0, c.SEEK.END);
-        if (end < 0) return error.Failed;
-        return @intCast(end);
+        return fileSizeFd(fdOf(h));
     }
 
     fn fullsync(_: *anyopaque, h: Handle) Error!void {
-        while (true) {
-            const rc = if (is_darwin) c.fcntl(fdOf(h), c.F.FULLFSYNC) else c.fsync(fdOf(h));
-            if (rc != -1) return;
-            switch (c.errno(rc)) {
-                .INTR => continue,
-                else => |e| return errorOf(e),
-            }
+        return flushFd(fdOf(h));
+    }
+
+    fn nextData(p: *anyopaque, h: Handle, off: u64) Error!?u64 {
+        const end = try size(p, h);
+        if (off >= end) return null;
+        if (!is_darwin and !is_linux) return off;
+        const at = std.math.cast(c.off_t, off) orelse return error.Failed;
+        const rc = c.lseek(fdOf(h), at, seek_data);
+        if (rc >= 0) {
+            const found: u64 = @intCast(rc);
+            return if (found >= end) null else @max(found, off);
         }
+        return switch (c.errno(rc)) {
+            .NXIO => null,
+            .INVAL, .OPNOTSUPP, .NOSYS, .SPIPE => off,
+            else => |e| errorOf(e),
+        };
     }
 
     const Fstore = extern struct { flags: u32, posmode: c_int, offset: c.off_t, length: c.off_t, bytesalloc: c.off_t };
@@ -602,12 +653,7 @@ pub const PosixStorageIo = struct {
     }
 
     fn errorOf(e: c.E) Error {
-        return switch (e) {
-            .NOSPC, .DQUOT => error.NoSpace,
-            .NOENT => error.NotFound,
-            .EXIST => error.AlreadyExists,
-            else => error.Failed,
-        };
+        return errorOfErrno(e);
     }
 };
 
@@ -724,6 +770,7 @@ pub const SimStorageIo = struct {
         .clone = simClone,
         .exists = simExists,
         .list = simList,
+        .next_data = simNextData,
     };
 
     fn ofPtr(p: *anyopaque) *SimStorageIo {
@@ -1011,6 +1058,13 @@ pub const SimStorageIo = struct {
         const self = ofPtr(p);
         _ = try self.enter(.list);
         for (self.entries.items) |e| try out.add(e.name.slice());
+    }
+
+    fn simNextData(p: *anyopaque, h: Handle, off: u64) Error!?u64 {
+        const self = ofPtr(p);
+        if (self.crashed) return error.Crashed;
+        const len: u64 = self.files.items[try self.fileOf(h)].cur.items.len;
+        return if (off < len) off else null;
     }
 
     // --- Crashes and writeback.

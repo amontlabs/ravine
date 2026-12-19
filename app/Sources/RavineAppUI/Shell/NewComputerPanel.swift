@@ -189,27 +189,15 @@ struct NewComputerPanel: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader("Name")
-                FieldShell(isFocused: nameFocused) {
-                    ZStack(alignment: .leading) {
-                        if name.isEmpty {
-                            Text("name")
-                                .foregroundStyle(palette.ink3)
-                                .lineLimit(1)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                        TextField("", text: $name)
-                            .textFieldStyle(.plain)
-                            .foregroundStyle(palette.ink)
-                            .tint(palette.ink)
-                            .focused($nameFocused)
-                            .onSubmit { create() }
-                            .accessibilityLabel("Name")
-                            .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerNameField)
-                    }
-                    .font(.ravineMono(Metrics.controlTextSize(compact: false)))
-                }
-                .onTapGesture { nameFocused = true }
+                RavineTextField(
+                    placeholder: "name",
+                    text: $name,
+                    monospaced: true,
+                    externalFocus: $nameFocused,
+                    accessibilityLabel: "Name",
+                    accessibilityIdentifier: RavineAccessibilityID.panelNewComputerNameField,
+                    onSubmit: create
+                )
                 .disabled(sendingOwn)
             }
             if !recipes.isEmpty {

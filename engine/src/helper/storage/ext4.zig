@@ -6,6 +6,7 @@
 //! wave3-hardening`, O1 to O19).
 
 const std = @import("std");
+const io_mod = @import("io.zig");
 
 pub const block_size = 4096;
 pub const Block = [block_size]u8;
@@ -37,8 +38,17 @@ pub fn le16(b: []const u8, o: usize) u16 {
 pub fn le32(b: []const u8, o: usize) u32 {
     return std.mem.readInt(u32, b[o..][0..4], .little);
 }
+pub fn le64(b: []const u8, o: usize) u64 {
+    return std.mem.readInt(u64, b[o..][0..8], .little);
+}
+pub fn be16(b: []const u8, o: usize) u16 {
+    return std.mem.readInt(u16, b[o..][0..2], .big);
+}
 pub fn be32(b: []const u8, o: usize) u32 {
     return std.mem.readInt(u32, b[o..][0..4], .big);
+}
+pub fn be64(b: []const u8, o: usize) u64 {
+    return std.mem.readInt(u64, b[o..][0..8], .big);
 }
 
 pub const incompat_filetype = 0x2;
@@ -85,6 +95,42 @@ pub const Reader = struct {
 
     pub fn get(self: Reader, b: u64, out: *Block) Error!void {
         return self.read(self.ctx, b, out);
+    }
+};
+
+/// Block reader backed by `StorageIo` and a file handle.
+pub const IoBlockReader = struct {
+    s: io_mod.StorageIo,
+    h: io_mod.Handle,
+    blocks: u64,
+
+    fn readBlock(ctx: *anyopaque, b: u64, out: *Block) Error!void {
+        const self: *IoBlockReader = @ptrCast(@alignCast(ctx));
+        if (b >= self.blocks) return error.Unreadable;
+        self.s.preadExact(self.h, out, b * block_size) catch return error.Unreadable;
+    }
+
+    pub fn reader(self: *IoBlockReader) Reader {
+        return .{ .ctx = self, .read = readBlock };
+    }
+};
+
+/// Block reader backed by a POSIX descriptor and byte size.
+pub const FdBlockReader = struct {
+    fd: std.c.fd_t,
+    size: u64,
+
+    fn readBlock(ctx: *anyopaque, b: u64, out: *Block) Error!void {
+        const self: *FdBlockReader = @ptrCast(@alignCast(ctx));
+        const off = std.math.mul(u64, b, block_size) catch return error.Unreadable;
+        const end = std.math.add(u64, off, block_size) catch return error.Unreadable;
+        if (end > self.size) return error.Unreadable;
+        const got = io_mod.preadFd(self.fd, out, off) catch return error.Unreadable;
+        if (got != block_size) return error.Unreadable;
+    }
+
+    pub fn reader(self: *FdBlockReader) Reader {
+        return .{ .ctx = self, .read = readBlock };
     }
 };
 
@@ -421,6 +467,54 @@ pub fn staticRanges(geo: *const Geo, out: []Range) usize {
         n += 3;
     }
     return n;
+}
+
+/// Reads and parses inode `ino` through `reader`.
+pub fn readInode(geo: *const Geo, reader: Reader, ino: u32) Error!Inode {
+    const loc = try geo.inodeLoc(ino);
+    var blk: Block = undefined;
+    try reader.get(loc.block, &blk);
+    return Inode.parse(blk[loc.off..][0..geo.inode_size]);
+}
+
+/// Looks up `name` in directory `dir` (requiring `dir` to be a directory), reading at most
+/// `max_blocks` directory blocks.
+pub fn lookupDir(geo: *const Geo, reader: Reader, dir: u32, name: []const u8, max_blocks: usize) Error!?u32 {
+    const node = try readInode(geo, reader, dir);
+    switch (node.kind()) {
+        .dir => {},
+        .file, .link, .other => return error.Dirent,
+    }
+    var ext_buf: [extents_max]Extent = undefined;
+    var tree_buf: [extents_max]u64 = undefined;
+    const walked = try extents(geo, &node, reader, &ext_buf, &tree_buf);
+    var seen: usize = 0;
+    var blk: Block = undefined;
+    for (ext_buf[0..walked.extents]) |ex| {
+        for (0..ex.len) |k| {
+            seen += 1;
+            if (seen > max_blocks) return error.Dirent;
+            try reader.get(ex.pblk + k, &blk);
+            var it: Dirents = .{ .block = &blk };
+            while (try it.next()) |de| {
+                if (std.mem.eql(u8, de.name, name)) return de.ino;
+            }
+        }
+    }
+    return null;
+}
+
+/// Resolves slash-separated `path` starting at `root` (`2` for `/`).
+pub fn lookupPath(geo: *const Geo, reader: Reader, root: u32, path: []const u8, max_blocks: usize) Error!?u32 {
+    var ino = root;
+    const trimmed = std.mem.trim(u8, path, "/");
+    if (trimmed.len == 0) return ino;
+    var it = std.mem.splitScalar(u8, trimmed, '/');
+    while (it.next()) |part| {
+        if (part.len == 0) continue;
+        ino = (try lookupDir(geo, reader, ino, part, max_blocks)) orelse return null;
+    }
+    return ino;
 }
 
 const testing = std.testing;

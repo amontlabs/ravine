@@ -337,6 +337,10 @@ const Node = struct {
     uid: sys.Uid,
     mtime_ns: i128,
     locked_by: ?Fd = null,
+    /// True whenever in-memory `data`/`entries` may differ from `disk`/`disk_entries`.
+    dirty: bool = false,
+    /// True after a `fail_dropping` flush left un-flushed changes in cache without pending records.
+    dropped: bool = false,
 
     fn clone(n: *const Node, gpa: Allocator) error{OutOfMemory}!Node {
         var out: Node = .{
@@ -345,6 +349,8 @@ const Node = struct {
             .uid = n.uid,
             .mtime_ns = n.mtime_ns,
             .locked_by = n.locked_by,
+            .dirty = n.dirty,
+            .dropped = n.dropped,
         };
         errdefer out.deinit(gpa);
         try out.data.appendSlice(gpa, n.data.items);
@@ -866,9 +872,13 @@ pub const SimSys = struct {
         for (self.pending.items) |*p| p.deinit(self.gpa);
         self.pending.clearRetainingCapacity();
         for (self.nodes.items) |*n| {
-            n.data.clearRetainingCapacity();
-            n.data.appendSlice(self.gpa, n.disk.items) catch oom();
-            n.entries.copyFrom(self.gpa, &n.disk_entries);
+            if (n.dirty) {
+                n.data.clearRetainingCapacity();
+                n.data.appendSlice(self.gpa, n.disk.items) catch oom();
+                n.entries.copyFrom(self.gpa, &n.disk_entries);
+                n.dirty = false;
+                n.dropped = false;
+            }
             n.locked_by = null;
         }
         for (self.fds.values()) |*f| f.dead = true;
@@ -1157,7 +1167,9 @@ pub const SimSys = struct {
     fn changeEntries(self: *SimSys, first: EntrySpec, second: ?EntrySpec) void {
         for ([_]?EntrySpec{ first, second }) |maybe| {
             const ch = maybe orelse continue;
-            const map = &self.nodes.items[ch.dir].entries;
+            const dir_node = &self.nodes.items[ch.dir];
+            dir_node.dirty = true;
+            const map = &dir_node.entries;
             if (ch.node) |n| self.setEntry(map, ch.name, n) else removeEntry(self.gpa, map, ch.name);
         }
         self.pending.append(self.gpa, .{ .entries = .{
@@ -1174,7 +1186,9 @@ pub const SimSys = struct {
         }
         switch (p.*) {
             .write => |*w| {
-                const disk = &self.nodes.items[w.node].disk;
+                const node = &self.nodes.items[w.node];
+                node.dirty = true;
+                const disk = &node.disk;
                 const bytes = w.slice();
                 switch (keep) {
                     .lost => {},
@@ -1183,10 +1197,20 @@ pub const SimSys = struct {
                     .zeros => if (disk.items.len < w.offset + bytes.len) resize(self.gpa, disk, w.offset + bytes.len),
                 }
             },
-            .truncate => |t| resize(self.gpa, &self.nodes.items[t.node].disk, t.len),
+            .truncate => |t| {
+                const node = &self.nodes.items[t.node];
+                node.dirty = true;
+                resize(self.gpa, &node.disk, t.len);
+            },
             .entries => |*e| {
-                if (e.first) |*ch| self.entryToDisk(ch);
-                if (e.second) |*ch| self.entryToDisk(ch);
+                if (e.first) |*ch| {
+                    self.nodes.items[ch.dir].dirty = true;
+                    self.entryToDisk(ch);
+                }
+                if (e.second) |*ch| {
+                    self.nodes.items[ch.dir].dirty = true;
+                    self.entryToDisk(ch);
+                }
             },
         }
     }
@@ -1214,6 +1238,13 @@ pub const SimSys = struct {
             var p = self.pending.orderedRemove(i);
             self.toDisk(&p, keep);
             p.deinit(self.gpa);
+        }
+        const n = &self.nodes.items[node];
+        if (keep == .lost) {
+            n.dropped = true;
+            n.dirty = true;
+        } else if (keep == .whole and !n.dropped) {
+            n.dirty = false;
         }
     }
 
@@ -1244,6 +1275,15 @@ pub const SimSys = struct {
             }
             i += 1;
         }
+        if (only == null) {
+            const d = &self.nodes.items[dir];
+            if (keep == .lost) {
+                d.dropped = true;
+                d.dirty = true;
+            } else if (keep == .whole and !d.dropped) {
+                d.dirty = false;
+            }
+        }
     }
 
     /// The node at `abs` (an absolute path) as reads see it, or null.
@@ -1253,13 +1293,13 @@ pub const SimSys = struct {
         stack[0] = root_node;
         var it = std.mem.tokenizeScalar(u8, abs, '/');
         while (it.next()) |name| {
+            const at = &self.nodes.items[stack[depth - 1]];
+            if (at.kind != .directory) return null;
             if (std.mem.eql(u8, name, ".")) continue;
             if (std.mem.eql(u8, name, "..")) {
                 if (depth > 1) depth -= 1;
                 continue;
             }
-            const at = &self.nodes.items[stack[depth - 1]];
-            if (at.kind != .directory) return null;
             const next = at.entries.get(name) orelse return null;
             if (depth == stack.len) return null;
             stack[depth] = next;
@@ -1336,7 +1376,7 @@ pub const SimSys = struct {
             if (access.exclusive) return error.AlreadyExists;
             const node = &self.nodes.items[n];
             if (dir_only and node.kind != .directory) return error.AccessDenied;
-            if (node.kind == .directory and access.write) return error.OpenFailed;
+            if (!dir_only and node.kind == .directory) return if (access.write) error.OpenFailed else error.AccessDenied;
             if (access.read and !self.allows(n, false)) return error.AccessDenied;
             if (access.write and !self.allows(n, true)) return error.AccessDenied;
             // A file empty in the cache may still hold bytes on disk, after a flush that dropped
@@ -1344,6 +1384,7 @@ pub const SimSys = struct {
             if (access.trunc and (node.data.items.len > 0 or node.disk.items.len > 0)) {
                 node.data.clearRetainingCapacity();
                 node.mtime_ns = self.wall_ns;
+                node.dirty = true;
                 self.pending.append(self.gpa, .{ .truncate = .{ .node = n, .len = 0 } }) catch oom();
             }
             break :blk n;
@@ -1367,6 +1408,7 @@ pub const SimSys = struct {
         const offset = if (at) |o| o else if (f.append) node.data.items.len else f.offset;
         writeAt(self.gpa, &node.data, offset, bytes);
         node.mtime_ns = self.wall_ns;
+        node.dirty = true;
         if (at == null) f.offset = offset + bytes.len;
         self.pending.append(self.gpa, .{ .write = WriteChange.init(self.gpa, f.node, offset, bytes) catch oom() }) catch oom();
     }
@@ -1677,7 +1719,9 @@ pub const SimSys = struct {
         }
         const f = self.file(fd) orelse return error.WriteFailed;
         if (!f.write) return error.WriteFailed;
-        resize(self.gpa, &self.nodes.items[f.node].data, len);
+        const node = &self.nodes.items[f.node];
+        resize(self.gpa, &node.data, len);
+        node.dirty = true;
         self.pending.append(self.gpa, .{ .truncate = .{ .node = f.node, .len = len } }) catch oom();
         if (self.after(plan)) return error.WriteFailed;
     }
@@ -2513,4 +2557,19 @@ test "dirContentHash returns null when crashed and hashCanonical captures unlink
         try writeFile(&sb, "/d/f", "pending", false);
         try testing.expect(!std.mem.eql(u8, &try canonOf(&a), &try canonOf(&b)));
     }
+}
+
+test "resolve rejects dot and dotdot through non-directory and open rejects directory when not dir_only" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.writeDurable("/d/f", "hello");
+    const s = sim.ops();
+    try testing.expectError(error.NotFound, s.stat("/d/f/."));
+    try testing.expectError(error.NotFound, s.stat("/d/f/.."));
+    try testing.expectError(error.NotFound, s.stat("/d/f/../f"));
+    try testing.expectError(error.AccessDenied, s.open("/d", .read));
+    try testing.expectError(error.OpenFailed, s.open("/d", .write_create));
+    const dfd = try s.openDir("/d");
+    s.close(dfd);
+    try sim.expectNoLeaks();
 }

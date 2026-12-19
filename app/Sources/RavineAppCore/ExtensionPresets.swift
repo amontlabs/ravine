@@ -8,7 +8,7 @@ import RavineClient
 /// the client library (`ravine_extension_manifest_read`), so it refuses exactly what the engine
 /// refuses, for the same reason and at the same place, and never shows a manifest the engine
 /// would not import.
-public struct ExtensionManifest: Equatable, Sendable {
+public struct ExtensionManifest: Equatable, Sendable, Decodable {
     public let v: Int
     public let kind: String
     public let id: String
@@ -24,7 +24,7 @@ public struct ExtensionManifest: Equatable, Sendable {
     /// 64 lower-case hex digits. Enabling passes it back, so what is enabled is what was shown.
     public let digest: String
 
-    public struct Presets: Equatable, Sendable {
+    public struct Presets: Equatable, Sendable, Decodable {
         public let hosts: [String]
         public let read: [String]
         public let secrets: [SecretTemplate]
@@ -33,14 +33,14 @@ public struct ExtensionManifest: Equatable, Sendable {
 
     /// A service of your Mac the extension asks to reach: a port of `127.0.0.1` and the name it
     /// is shown by. Enabling the extension never grants it; the grant is a call of its own.
-    public struct Service: Equatable, Sendable {
+    public struct Service: Equatable, Sendable, Decodable {
         public let id: String
         public let name: String
         public let port: Int
     }
 
     /// What the Add Secret form is filled with. It holds no value.
-    public struct SecretTemplate: Equatable, Sendable {
+    public struct SecretTemplate: Equatable, Sendable, Decodable {
         public let template: String
         public let envVar: String
         public let hosts: [String]
@@ -48,9 +48,9 @@ public struct ExtensionManifest: Equatable, Sendable {
         public let knownPrefix: String?
     }
 
-    public enum Action: String, CaseIterable, Equatable, Sendable { case allow, hold, deny }
+    public enum Action: String, CaseIterable, Equatable, Sendable, Decodable { case allow, hold, deny }
 
-    public struct Rule: Equatable, Sendable {
+    public struct Rule: Equatable, Sendable, Decodable {
         public let id: String
         public let when: When
         public let action: Action
@@ -72,8 +72,8 @@ public struct ExtensionManifest: Equatable, Sendable {
 
             /// A top-level field of a request's JSON body: its value compared, by `op`, with each of
             /// `values`.
-            public struct Field: Equatable, Sendable {
-                public enum Op: String, Equatable, Sendable {
+            public struct Field: Equatable, Sendable, Decodable {
+                public enum Op: String, Equatable, Sendable, Decodable {
                     case equals, prefix, suffix
 
                     /// How the engine writes the comparison in a grant line.
@@ -92,7 +92,7 @@ public struct ExtensionManifest: Equatable, Sendable {
             }
 
             /// Exactly one of the two: a kind that begins with a text, or one that is it.
-            public struct Kind: Equatable, Sendable {
+            public struct Kind: Equatable, Sendable, Decodable {
                 public let versionedPrefix: String?
                 public let equals: String?
             }
@@ -131,7 +131,9 @@ public struct ExtensionManifest: Equatable, Sendable {
             }
             throw ExtensionManifestError(reason, at: field)
         case .manifest(let json):
-            guard let wire = try? JSONDecoder().decode(WireManifest.self, from: json), let manifest = wire.manifest else {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            guard let manifest = try? decoder.decode(ExtensionManifest.self, from: json) else {
                 throw ExtensionManifestError(.notRead)
             }
             return manifest
@@ -381,134 +383,31 @@ public struct ExtensionPresetCatalog: Equatable, Sendable {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// The manifest as the client library writes it
-// ---------------------------------------------------------------------------------------------
+extension ExtensionManifest.Rule.When: Decodable {
+    private enum CodingKeys: String, CodingKey { case host, fact, kind, service, method, path, field }
 
-/// The manifest as `ravine_extension_manifest_read` answers it. Every field is always written:
-/// one the manifest left out is `null` or an empty list.
-private struct WireManifest: Decodable {
-    let v: Int
-    let kind: String
-    let id: String
-    let name: String
-    let about: String?
-    let digest: String
-    let presets: WirePresets
-    let rules: [WireRule]
-    let decoders: [String]
-    let panels: [WirePanel]
-    let tools: [String]
-
-    /// The manifest, or nil when the library wrote an action this build does not know.
-    var manifest: ExtensionManifest? {
-        var out: [ExtensionManifest.Rule] = []
-        for r in rules {
-            guard let action = ExtensionManifest.Action(rawValue: r.action) else { return nil }
-            let kind = r.when.kind.map { ExtensionManifest.Rule.When.Kind(versionedPrefix: $0.versionedPrefix, equals: $0.equals) }
-            var field: ExtensionManifest.Rule.When.Field?
-            if let f = r.when.field {
-                guard let op = ExtensionManifest.Rule.When.Field.Op(rawValue: f.op) else { return nil }
-                field = .init(key: f.key, op: op, values: f.values)
-            }
-            out.append(
-                .init(
-                    id: r.id,
-                    when: .init(
-                        host: r.when.host ?? "", fact: r.when.fact ?? "", kind: kind, service: r.when.service,
-                        method: r.when.method, path: r.when.path, field: field),
-                    action: action, ask: r.ask))
-        }
-        return ExtensionManifest(
-            v: v, kind: kind, id: id, name: name, about: about,
-            presets: .init(
-                hosts: presets.hosts, read: presets.read,
-                secrets: presets.secrets.map {
-                    .init(template: $0.template, envVar: $0.envVar, hosts: $0.hosts, places: $0.places, knownPrefix: $0.knownPrefix)
-                },
-                services: presets.services.map { .init(id: $0.id, name: $0.name, port: $0.port) }),
-            rules: out, decoders: decoders, panels: panels.map(\.panel), tools: tools, digest: digest)
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        fact = try c.decodeIfPresent(String.self, forKey: .fact) ?? ""
+        kind = try c.decodeIfPresent(Kind.self, forKey: .kind)
+        service = try c.decodeIfPresent(Int.self, forKey: .service)
+        method = try c.decodeIfPresent(String.self, forKey: .method)
+        path = try c.decodeIfPresent(String.self, forKey: .path)
+        field = try c.decodeIfPresent(Field.self, forKey: .field)
     }
 }
 
-private struct WirePresets: Decodable {
-    let hosts: [String]
-    let read: [String]
-    let secrets: [WireSecret]
-    let services: [WireService]
-}
+extension ExtensionManifest.Panel: Decodable {
+    private enum SpecKeys: String, CodingKey { case id, title }
 
-private struct WireService: Decodable {
-    let id: String
-    let name: String
-    let port: Int
-}
-
-private struct WireSecret: Decodable {
-    let template: String
-    let envVar: String
-    let hosts: [String]
-    let places: [String]
-    let knownPrefix: String?
-
-    enum CodingKeys: String, CodingKey {
-        case template, hosts, places
-        case envVar = "env_var"
-        case knownPrefix = "known_prefix"
-    }
-}
-
-private struct WireRule: Decodable {
-    let id: String
-    let when: WireWhen
-    let action: String
-    let ask: String?
-}
-
-/// The `when` of a rule as the library writes it: a rule on a host has `host`, `fact` and `kind`, a
-/// rule on a service has `service`, `method`, `path` and `field`, `null` for what it leaves out.
-private struct WireWhen: Decodable {
-    let host: String?
-    let fact: String?
-    let kind: WireKind?
-    let service: Int?
-    let method: String?
-    let path: String?
-    let field: WireField?
-}
-
-private struct WireField: Decodable {
-    let key: String
-    let op: String
-    let values: [String]
-}
-
-private struct WireKind: Decodable {
-    let versionedPrefix: String?
-    let equals: String?
-
-    enum CodingKeys: String, CodingKey {
-        case equals
-        case versionedPrefix = "versioned_prefix"
-    }
-}
-
-/// A panel: its file's name, or the name and title of one written in the manifest.
-private struct WirePanel: Decodable {
-    let panel: ExtensionManifest.Panel
-
-    private struct Spec: Decodable {
-        let id: String
-        let title: String
-    }
-
-    init(from decoder: any Decoder) throws {
+    public init(from decoder: any Decoder) throws {
         let one = try decoder.singleValueContainer()
         if let file = try? one.decode(String.self) {
-            panel = .file(file)
+            self = .file(file)
         } else {
-            let spec = try one.decode(Spec.self)
-            panel = .spec(id: spec.id, title: spec.title)
+            let c = try decoder.container(keyedBy: SpecKeys.self)
+            self = .spec(id: try c.decode(String.self, forKey: .id), title: try c.decode(String.self, forKey: .title))
         }
     }
 }

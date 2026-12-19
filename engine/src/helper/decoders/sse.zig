@@ -28,12 +28,10 @@ pub const Reader = struct {
         name,
         /// After the colon: one space is not part of the value.
         after_colon,
-        /// In a field's value.
+        /// In a field's value or a comment.
         value,
         /// After a CR: a LF that follows belongs to the same line end.
         after_cr,
-        /// In a comment.
-        comment,
     };
 
     const bom = [3]u8{ 0xEF, 0xBB, 0xBF };
@@ -75,7 +73,8 @@ pub const Reader = struct {
                         },
                         ':' => {
                             i += 1;
-                            r.state = .comment;
+                            r.is_data = false;
+                            r.state = .value;
                         },
                         else => {
                             r.name_len = 0;
@@ -104,22 +103,12 @@ pub const Reader = struct {
                     if (c == ' ') i += 1;
                 },
                 .value => {
-                    var j = i;
-                    while (j < bytes.len and bytes[j] != '\r' and bytes[j] != '\n') j += 1;
+                    const j = std.mem.indexOfAnyPos(u8, bytes, i, "\r\n") orelse bytes.len;
                     if (r.is_data and j > i) sink.data(bytes[i..j]);
                     i = j;
                     if (j < bytes.len) {
                         i += 1;
                         r.endLine(bytes[j]);
-                    }
-                },
-                .comment => {
-                    var j = i;
-                    while (j < bytes.len and bytes[j] != '\r' and bytes[j] != '\n') j += 1;
-                    i = j;
-                    if (j < bytes.len) {
-                        i += 1;
-                        r.state = if (bytes[j] == '\r') .after_cr else .line_start;
                     }
                 },
             }

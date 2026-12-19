@@ -282,6 +282,14 @@ public struct RecordLog: Equatable, Sendable {
     /// The highest seq read: a read that goes on from here asks for the lines past it. It stays
     /// when the line itself was left out to stay within the bounds.
     public private(set) var lastSeq: UInt64?
+    /// Whether `lines` has non-decreasing `timeNs`, maintained incrementally so callers like
+    /// `StratumProfile` can stop scanning once past the rolling time window.
+    private(set) var timestampsMonotonic = true
+
+    public static func == (lhs: RecordLog, rhs: RecordLog) -> Bool {
+        lhs.lines == rhs.lines && lhs.unreadable == rhs.unreadable && lhs.isTruncated == rhs.isTruncated
+            && lhs.byteCount == rhs.byteCount && lhs.lastSeq == rhs.lastSeq
+    }
 
     public init(lines: [RecordLine] = []) {
         merge(lines)
@@ -298,7 +306,21 @@ public struct RecordLog: Equatable, Sendable {
     /// Every line held, read or not, oldest first.
     public var entries: [RecordEntry] {
         guard !unreadable.isEmpty else { return lines.map(RecordEntry.line) }
-        return (lines.map(RecordEntry.line) + unreadable.map(RecordEntry.unreadable)).sorted { $0.position < $1.position }
+        var out: [RecordEntry] = []
+        out.reserveCapacity(lines.count + unreadable.count)
+        var li = 0
+        var ui = 0
+        while li < lines.count || ui < unreadable.count {
+            if ui < unreadable.count,
+               li == lines.count || unreadable[ui].position < RecordPosition(seq: lines[li].seq, sub: 0) {
+                out.append(.unreadable(unreadable[ui]))
+                ui += 1
+            } else {
+                out.append(.line(lines[li]))
+                li += 1
+            }
+        }
+        return out
     }
 
     /// Whether this log and `other` hold the same lines byte for byte, including the truncation
@@ -346,51 +368,110 @@ public struct RecordLog: Equatable, Sendable {
         merge(entries: new.map(RecordEntry.line))
     }
 
-    /// Adds `new`; a line already held is replaced by the newer read of it, whether or not
-    /// either read could be read. Returns whether the lines held changed: a line was added, or
-    /// one held was read again with other bytes. Only the lines of `new` are compared, so a read
-    /// that brings one line costs one line, however many the log holds.
+    private var lastHeldPosition: RecordPosition? {
+        [lines.last.map { RecordPosition(seq: $0.seq, sub: 0) }, unreadable.last?.position].compactMap { $0 }.max()
+    }
+
+    /// Adds `new`; a line already held is replaced by the newer read of it.
     @discardableResult
     public mutating func merge(entries new: [RecordEntry]) -> Bool {
         guard !new.isEmpty else { return false }
-        var held: [RecordPosition: RecordEntry] = [:]
-        held.reserveCapacity(lines.count + unreadable.count + new.count)
-        for line in lines { held[RecordPosition(seq: line.seq, sub: 0)] = .line(line) }
-        for u in unreadable { held[u.position] = .unreadable(u) }
-        var changed = false
-        var bytes = byteCount
-        for entry in new {
-            if let seq = entry.seq { lastSeq = max(lastSeq ?? seq, seq) }
-            bytes += entry.byteCount
-            if let before = held.updateValue(entry, forKey: entry.position) {
-                bytes -= before.byteCount
-                if !changed, !Self.sameEntry(before, entry) { changed = true }
+
+        // O(k) fast path: `new` is strictly increasing and lies strictly past every held entry.
+        var strictTail = lastHeldPosition.map { new[0].position > $0 } ?? true
+        if strictTail {
+            for i in 1..<new.count where new[i].position <= new[i - 1].position { strictTail = false; break }
+        }
+        if strictTail {
+            var bytes = byteCount
+            var lastTime = lines.last?.timeNs
+            for entry in new {
+                if let seq = entry.seq { lastSeq = max(lastSeq ?? seq, seq) }
+                bytes += entry.byteCount
+                switch entry {
+                case .line(let line):
+                    if timestampsMonotonic, let prev = lastTime, line.timeNs < prev { timestampsMonotonic = false }
+                    lastTime = line.timeNs
+                    lines.append(line)
+                case .unreadable(let u): unreadable.append(u)
+                }
+            }
+            var total = lines.count + unreadable.count, dropL = 0, dropU = 0
+            while total > 0 && (total > Self.capacity || bytes > Self.byteCapacity) {
+                if dropU < unreadable.count,
+                   dropL == lines.count || unreadable[dropU].position < RecordPosition(seq: lines[dropL].seq, sub: 0) {
+                    bytes -= unreadable[dropU].raw.utf8.count; dropU += 1
+                } else {
+                    bytes -= lines[dropL].raw.utf8.count; dropL += 1
+                }
+                total -= 1
+            }
+            if dropL > 0 || dropU > 0 {
+                isTruncated = true
+                if dropL > 0 { lines.removeFirst(dropL) }
+                if dropU > 0 { unreadable.removeFirst(dropU) }
+            }
+            byteCount = bytes
+            return true
+        }
+
+        // Fallback: sort only `new` stably (last entry wins per position), then two-pointer merge
+        // with sorted `lines` and `unreadable` (zero hash table).
+        var indexed = new.enumerated().map { (pos: $0.element.position, idx: $0.offset, entry: $0.element) }
+        for item in indexed { if let seq = item.entry.seq { lastSeq = max(lastSeq ?? seq, seq) } }
+        indexed.sort { $0.pos != $1.pos ? $0.pos < $1.pos : $0.idx < $1.idx }
+        var dedup: [(pos: RecordPosition, entry: RecordEntry, internalChanged: Bool)] = []
+        dedup.reserveCapacity(indexed.count)
+        for item in indexed {
+            if let last = dedup.last, last.pos == item.pos {
+                dedup[dedup.count - 1] = (item.pos, item.entry, last.internalChanged || !Self.sameEntry(last.entry, item.entry))
             } else {
-                changed = true
+                dedup.append((item.pos, item.entry, false))
             }
         }
-        var merged = held.values.sorted { $0.position < $1.position }
-        // The oldest lines go first, until both bounds hold.
+
+        var merged: [RecordEntry] = []
+        merged.reserveCapacity(lines.count + unreadable.count + dedup.count)
+        var changed = false, bytes = 0, li = 0, ui = 0, ni = 0
+        func nextExistingPos() -> (pos: RecordPosition, isUnreadable: Bool)? {
+            if ui < unreadable.count, li == lines.count || unreadable[ui].position < RecordPosition(seq: lines[li].seq, sub: 0) {
+                return (unreadable[ui].position, true)
+            }
+            return li < lines.count ? (RecordPosition(seq: lines[li].seq, sub: 0), false) : nil
+        }
+        func takeExisting(_ isUnreadable: Bool) -> RecordEntry {
+            if isUnreadable { defer { ui += 1 }; return .unreadable(unreadable[ui]) }
+            defer { li += 1 }; return .line(lines[li])
+        }
+        while li < lines.count || ui < unreadable.count || ni < dedup.count {
+            let ex = nextExistingPos()
+            if ni < dedup.count, ex.map({ dedup[ni].pos < $0.pos }) ?? true {
+                let e = dedup[ni].entry; merged.append(e); bytes += e.byteCount; changed = true; ni += 1
+            } else if ni < dedup.count, let ex, dedup[ni].pos == ex.pos {
+                let before = takeExisting(ex.isUnreadable), item = dedup[ni]
+                merged.append(item.entry); bytes += item.entry.byteCount
+                if !changed, item.internalChanged || !Self.sameEntry(before, item.entry) { changed = true }
+                ni += 1
+            } else if let ex {
+                let e = takeExisting(ex.isUnreadable); merged.append(e); bytes += e.byteCount
+            }
+        }
+
         var drop = max(merged.count - Self.capacity, 0)
         for entry in merged.prefix(drop) { bytes -= entry.byteCount }
-        while drop < merged.count, bytes > Self.byteCapacity {
-            bytes -= merged[drop].byteCount
-            drop += 1
-        }
-        if drop > 0 {
-            merged.removeFirst(drop)
-            isTruncated = true
-        }
-        byteCount = bytes
-        lines = []
-        unreadable = []
-        lines.reserveCapacity(merged.count)
+        while drop < merged.count, bytes > Self.byteCapacity { bytes -= merged[drop].byteCount; drop += 1 }
+        if drop > 0 { merged.removeFirst(drop); isTruncated = true }
+        byteCount = bytes; lines = []; unreadable = []; lines.reserveCapacity(merged.count)
+        var mono = true, prevTime: Int64?
         for entry in merged {
             switch entry {
-            case .line(let line): lines.append(line)
+            case .line(let line):
+                if mono, let prev = prevTime, line.timeNs < prev { mono = false }
+                prevTime = line.timeNs; lines.append(line)
             case .unreadable(let u): unreadable.append(u)
             }
         }
+        timestampsMonotonic = mono
         return changed
     }
 

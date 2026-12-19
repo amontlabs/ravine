@@ -58,6 +58,15 @@ pub const Shown = struct {
     pub fn format(s: Shown, w: *std.Io.Writer) std.Io.Writer.Error!void {
         var at: usize = 0;
         while (at < s.text.len) {
+            const run = at;
+            while (at < s.text.len) : (at += 1) {
+                const c = s.text[at];
+                if (c < 0x20 or c >= 0x7f or c == '\\') break;
+            }
+            if (at > run) {
+                try w.writeAll(s.text[run..at]);
+                if (at == s.text.len) break;
+            }
             const b = s.text[at];
             const len = std.unicode.utf8ByteSequenceLength(b) catch {
                 try w.print("\\x{x:0>2}", .{b});

@@ -201,102 +201,123 @@ pub const Store = struct {
         }
     }
 
-    const Found = union(enum) {
+    const RawFound = union(enum) {
         missing,
         damaged,
-        valid: struct { save: u64, bytes: []u8 },
+        raw: []u8,
     };
 
-    fn readSaved(self: *Store, w: Which, scratch: *core.State) OpenError!Found {
+    /// Reads one saved state file from an open descriptor checked via `fstat` (`checkPrivateFileWithSys`)
+    /// to prevent TOCTOU between permission check and read.
+    fn readSavedBytes(self: *Store, w: Which) OpenError!RawFound {
         var buf: sys.PathBuf = undefined;
         const p = try self.dir.sub(&buf, fileName(w));
-        const bytes = self.ops.readFileAlloc(self.gpa, p, codec.state_size_max) catch |err| switch (err) {
+        const fd = self.ops.open(p, .read) catch |err| switch (err) {
             error.NotFound => return .missing,
-            error.TooLarge => return .damaged,
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.ReadFailed => return error.ReadFailed,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
-            error.OutOfMemory => return error.OutOfMemory,
         };
-        const info = self.ops.stat(p) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => {
-                self.gpa.free(bytes);
-                return error.ReadFailed;
-            },
-            error.NameTooLong => {
-                self.gpa.free(bytes);
-                return error.NameTooLong;
-            },
+        defer self.ops.close(fd);
+        try datadir.checkPrivateFileWithSys(self.ops, fd);
+        const info = self.ops.fstat(fd) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
         };
-        if (info.uid != self.ops.geteuid() or info.sharedWithOthers()) {
-            self.gpa.free(bytes);
-            return error.InsecurePermissions;
-        }
-        const saved = codec.decodeState(bytes, scratch) catch |err| switch (err) {
-            error.StateDamaged => {
-                self.gpa.free(bytes);
-                return .damaged;
-            },
-            error.VersionUnsupported => {
-                self.gpa.free(bytes);
-                return error.VersionUnsupported;
-            },
+        if (info.size > codec.state_size_max) return .damaged;
+        const bytes = try self.gpa.alloc(u8, @intCast(info.size));
+        errdefer self.gpa.free(bytes);
+        const n = self.ops.preadFull(fd, bytes, 0) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
         };
-        return .{ .valid = .{ .save = saved.save, .bytes = bytes } };
+        if (n != bytes.len) return error.ReadFailed;
+        return .{ .raw = bytes };
     }
 
     const Loaded = enum { fresh, loaded };
 
+    const Candidate = struct { which: Which, bytes: []const u8, save_hint: u64 };
+
+    fn peekSaveHint(bytes: []const u8) u64 {
+        if (bytes.len < codec.state_header_size) return 0;
+        return std.mem.readInt(u64, bytes[64..72], .little);
+    }
+
+    /// Rejects any saved file carrying a checksum-verified unsupported format version (even when
+    /// the sibling file has a higher save number), without doing a full state decode for known
+    /// formats.
+    fn checkUnsupportedVersion(self: *Store, bytes: []const u8) OpenError!bool {
+        if (bytes.len < codec.state_header_size) return false;
+        const fmt = std.mem.readInt(u16, bytes[8..10], .little);
+        if (std.mem.indexOfScalar(u16, &codec.state_formats_read, fmt) != null) return false;
+        _ = codec.decodeState(bytes, self.state) catch |err| switch (err) {
+            error.StateDamaged => return true,
+            error.VersionUnsupported => return error.VersionUnsupported,
+        };
+        return false;
+    }
+
     fn load(self: *Store, log: []const u8) OpenError!Loaded {
-        // `self.state` is not yet live: validate each saved file into it before replaying the
-        // chosen one into `self.state` below.
-        const a = try self.readSaved(.a, self.state);
+        const a = try self.readSavedBytes(.a);
         defer switch (a) {
-            .valid => |v| self.gpa.free(v.bytes),
+            .raw => |bytes| self.gpa.free(bytes),
             .missing, .damaged => {},
         };
-        const b = try self.readSaved(.b, self.state);
+        const b = try self.readSavedBytes(.b);
         defer switch (b) {
-            .valid => |v| self.gpa.free(v.bytes),
+            .raw => |bytes| self.gpa.free(bytes),
             .missing, .damaged => {},
         };
 
-        const chosen: struct { which: Which, save: u64, bytes: []const u8 } = switch (a) {
-            .valid => |va| switch (b) {
-                .valid => |vb| if (vb.save > va.save)
-                    .{ .which = .b, .save = vb.save, .bytes = vb.bytes }
-                else
-                    .{ .which = .a, .save = va.save, .bytes = va.bytes },
-                .missing, .damaged => .{ .which = .a, .save = va.save, .bytes = va.bytes },
-            },
-            .missing => switch (b) {
-                .valid => |vb| .{ .which = .b, .save = vb.save, .bytes = vb.bytes },
-                .missing => {
-                    // A log with no saved state is a state that was lost.
-                    if (log.len != 0) return error.StateDamaged;
-                    try self.fresh();
-                    return .fresh;
-                },
-                .damaged => return error.StateDamaged,
-            },
-            .damaged => switch (b) {
-                .valid => |vb| .{ .which = .b, .save = vb.save, .bytes = vb.bytes },
-                .missing, .damaged => return error.StateDamaged,
+        var cands: [2]Candidate = undefined;
+        var n_cands: usize = 0;
+        var saw_damaged = false;
+        for ([_]struct { w: Which, found: RawFound }{
+            .{ .w = .a, .found = a },
+            .{ .w = .b, .found = b },
+        }) |item| switch (item.found) {
+            .missing => {},
+            .damaged => saw_damaged = true,
+            .raw => |bytes| {
+                if (try self.checkUnsupportedVersion(bytes)) {
+                    saw_damaged = true;
+                    continue;
+                }
+                cands[n_cands] = .{ .which = item.w, .bytes = bytes, .save_hint = peekSaveHint(bytes) };
+                n_cands += 1;
             },
         };
+
+        if (n_cands == 0) {
+            if (saw_damaged or log.len != 0) return error.StateDamaged;
+            try self.fresh();
+            return .fresh;
+        }
+        // Try the higher save number first (`.a` wins ties) so the common startup path decodes
+        // the saved state exactly once inside `codec.replay`, instead of decoding a, b, and replay.
+        if (n_cands == 2 and cands[1].save_hint > cands[0].save_hint) {
+            std.mem.swap(Candidate, &cands[0], &cands[1]);
+        }
 
         const count = (log.len + slot_size - 1) / slot_size;
         const slices = try self.gpa.alloc([]const u8, count);
         defer self.gpa.free(slices);
         for (slices, 0..) |*s, i| s.* = log[i * slot_size .. @min(log.len, (i + 1) * slot_size)];
 
-        const result = codec.replay(.none, self.state, chosen.bytes, slices) catch |err| switch (err) {
-            error.StateDamaged => return error.StateDamaged,
-            error.LogDamaged => return error.LogDamaged,
-            error.VersionUnsupported => return error.VersionUnsupported,
-            error.CountersExhausted => return error.CountersExhausted,
-        };
-        self.save = chosen.save;
-        self.newest = chosen.which;
+        var chosen: Which = undefined;
+        var result: codec.Replayed = undefined;
+        for (cands[0..n_cands], 0..) |cand, i| {
+            if (codec.replay(.none, self.state, cand.bytes, slices)) |r| {
+                chosen = cand.which;
+                result = r;
+                break;
+            } else |err| switch (err) {
+                error.StateDamaged => if (i + 1 < n_cands) continue else return error.StateDamaged,
+                error.LogDamaged => return error.LogDamaged,
+                error.VersionUnsupported => return error.VersionUnsupported,
+                error.CountersExhausted => return error.CountersExhausted,
+            }
+        }
+        self.save = result.saved.save;
+        self.newest = chosen;
         self.slots = result.applied;
         self.replayed = result.applied;
         self.dropped_torn_tail = result.dropped_torn_tail;
@@ -331,39 +352,23 @@ pub const Store = struct {
     }
 
     fn maxExistingComputerId(self: *const Store) OpenError!u64 {
-        var max_id: u64 = 0;
-        // Scan `{data}/computers/c-<16hex>`.
+        const a = try self.maxIdInDir("computers", parseHexComputerFolder);
+        const b = try self.maxIdInDir("record", parseRecordComputerScope);
+        return @max(a, b);
+    }
+
+    fn maxIdInDir(self: *const Store, rel: []const u8, comptime parse: fn ([]const u8) ?u64) OpenError!u64 {
         var dir_buf: sys.PathBuf = undefined;
-        const computers_dir = try self.dir.sub(&dir_buf, "computers");
-        if (self.ops.listDir(self.gpa, computers_dir)) |names| {
-            defer {
-                for (names) |n| self.gpa.free(n);
-                self.gpa.free(names);
-            }
-            for (names) |name| {
-                if (parseHexComputerFolder(name)) |cid| max_id = @max(max_id, cid);
-            }
-        } else |err| switch (err) {
-            error.NotFound => {},
+        const names = self.ops.listDir(self.gpa, try self.dir.sub(&dir_buf, rel)) catch |err| switch (err) {
+            error.NotFound => return 0,
             error.OutOfMemory => return error.OutOfMemory,
             error.NameTooLong => return error.NameTooLong,
             error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-        }
-        // Also scan `{data}/record/c<decimal>` so rebuilt state does not collide with surviving records.
-        const record_dir = try self.dir.sub(&dir_buf, "record");
-        if (self.ops.listDir(self.gpa, record_dir)) |names| {
-            defer {
-                for (names) |n| self.gpa.free(n);
-                self.gpa.free(names);
-            }
-            for (names) |name| {
-                if (parseRecordComputerScope(name)) |cid| max_id = @max(max_id, cid);
-            }
-        } else |err| switch (err) {
-            error.NotFound => {},
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NameTooLong => return error.NameTooLong,
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+        };
+        defer sys.freeNames(self.gpa, names);
+        var max_id: u64 = 0;
+        for (names) |name| {
+            if (parse(name)) |cid| max_id = @max(max_id, cid);
         }
         return max_id;
     }
@@ -616,23 +621,23 @@ fn durableStartOne(alloc: std.mem.Allocator, buffers: Store.Buffers, expect_stat
     try sim.expectNoLeaks();
 }
 
-test "a failure or a crash at any call never bricks the store, nor loses a committed input" {
-    const seeds = [_]u64{ 1, 2, 3 };
-    const calls_total: usize = @intCast((try cleanRun()).calls);
-    const effects = std.enums.values(Effect);
-    const total_tasks: usize = seeds.len * calls_total * effects.len;
+fn runStoreWorkers(
+    total_tasks: usize,
+    ctx: anytype,
+    cpus: usize,
+    spawn_workers: @import("server_test.zig").ParallelSpawn,
+    comptime step: fn (@TypeOf(ctx), std.mem.Allocator, Store.Buffers, *core.State, usize) anyerror!bool,
+) !Sweep {
     const workers_max: usize = 16;
-    const cpus = std.Thread.getCpuCount() catch 1;
     const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
-    var next_task: std.atomic.Value(usize) = .init(0);
-    var failed: std.atomic.Value(bool) = .init(false);
+    const Ctx = @TypeOf(ctx);
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{}) = .init,
         runs: u64 = 0,
         struck: u64 = 0,
         err: ?anyerror = null,
 
-        fn run(self: *@This(), calls_n: usize, tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
+        fn run(self: *@This(), c: Ctx, tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
             var pool = @import("server_test.zig").PoolAllocator.init(self.dbg.allocator());
             defer pool.deinit();
             const alloc = pool.allocator();
@@ -658,11 +663,7 @@ test "a failure or a crash at any call never bricks the store, nor loses a commi
             while (!fail_flag.load(.acquire)) {
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= tot) return;
-                const e_idx = idx % effects.len;
-                const rem = idx / effects.len;
-                const k: u64 = (rem % calls_n) + 1;
-                const seed = seeds[rem / calls_n];
-                const struck = sweepOne(alloc, buffers, exp, seed, k, effects[e_idx]) catch |err| {
+                const struck = step(c, alloc, buffers, exp, idx) catch |err| {
                     self.err = err;
                     fail_flag.store(true, .release);
                     return;
@@ -672,26 +673,67 @@ test "a failure or a crash at any call never bricks the store, nor loses a commi
             }
         }
     };
-    var states: [workers_max]Worker = @splat(.{});
-    var threads: [workers_max - 1]?std.Thread = @splat(null);
-    for (1..n_workers) |i| {
-        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], calls_total, total_tasks, &next_task, &failed }) catch null;
-    }
-    states[0].run(calls_total, total_tasks, &next_task, &failed);
-    for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    const State = struct {
+        states: [workers_max]Worker = @splat(.{}),
+        ctx: Ctx,
+        tot: usize,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn work(raw: *anyopaque, i: usize) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.states[i].run(s.ctx, s.tot, &s.next, &s.failed);
+        }
+    };
+    var st: State = .{ .ctx = ctx, .tot = total_tasks };
+    try spawn_workers(n_workers, &st, State.work);
     // Deinit each worker's DebugAllocator serially after join so leak reporting cannot race on
     // Zig's test runner log counter.
     var leaked = false;
-    for (states[0..n_workers]) |*s| {
-        if (s.dbg.deinit() == .leak) leaked = true;
+    for (st.states[0..n_workers]) |*s| {
+        switch (s.dbg.deinit()) {
+            .leak => leaked = true,
+            .ok => {},
+        }
     }
     var found: Sweep = .{};
-    for (states[0..n_workers]) |*s| {
+    for (st.states[0..n_workers]) |*s| {
         if (s.err) |err| return err;
         found.runs += s.runs;
         found.struck += s.struck;
     }
     if (leaked) return error.MemoryLeak;
+    return found;
+}
+
+test "a failure or a crash at any call never bricks the store, nor loses a committed input" {
+    const seeds = [_]u64{ 1, 2, 3 };
+    const calls_total: usize = @intCast((try cleanRun()).calls);
+    const effects = std.enums.values(Effect);
+    const total_tasks: usize = seeds.len * calls_total * effects.len;
+    const found = try runStoreWorkers(total_tasks, calls_total, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        f(p, idx);
+                    }
+                }.call, .{ s, c, i });
+                spawned += 1;
+            }
+        }
+    }.spawn, struct {
+        fn step(calls_n: usize, alloc: std.mem.Allocator, buffers: Store.Buffers, exp: *core.State, idx: usize) !bool {
+            const e_idx = idx % effects.len;
+            const rem = idx / effects.len;
+            const k: u64 = (rem % calls_n) + 1;
+            const seed = seeds[rem / calls_n];
+            return sweepOne(alloc, buffers, exp, seed, k, effects[e_idx]);
+        }
+    }.step);
     try testing.expectEqual(found.runs, found.struck);
 }
 
@@ -756,75 +798,52 @@ test "a start after a failed call makes what it finds durable before it commits 
     const crashes = std.enums.values(io.sim_sys.Crash);
     const stops = [_]?u64{ 0, 1, null };
     const total_tasks: usize = @as(usize, @intCast(total)) * effs.len * crashes.len * stops.len;
-    const workers_max: usize = 16;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
-    var next_task: std.atomic.Value(usize) = .init(0);
-    var failed: std.atomic.Value(bool) = .init(false);
-    const Worker = struct {
-        dbg: std.heap.DebugAllocator(.{}) = .init,
-        runs: u64 = 0,
-        err: ?anyerror = null,
-
-        fn run(self: *@This(), tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
-            var pool = @import("server_test.zig").PoolAllocator.init(self.dbg.allocator());
-            defer pool.deinit();
-            const alloc = pool.allocator();
-            const st = alloc.create(core.State) catch |err| {
-                self.err = err;
-                fail_flag.store(true, .release);
-                return;
-            };
-            defer alloc.destroy(st);
-            const sb = alloc.alloc(u8, codec.state_size_max) catch |err| {
-                self.err = err;
-                fail_flag.store(true, .release);
-                return;
-            };
-            defer alloc.free(sb);
-            const exp = alloc.create(core.State) catch |err| {
-                self.err = err;
-                fail_flag.store(true, .release);
-                return;
-            };
-            defer alloc.destroy(exp);
-            const buffers: Store.Buffers = .{ .state = st, .state_buf = sb };
-            while (!fail_flag.load(.acquire)) {
-                const idx = next.fetchAdd(1, .monotonic);
-                if (idx >= tot) return;
-                const s_idx = idx % stops.len;
-                const r1 = idx / stops.len;
-                const c_idx = r1 % crashes.len;
-                const r2 = r1 / crashes.len;
-                const e_idx = r2 % effs.len;
-                const k: u64 = (r2 / effs.len) + 1;
-                durableStartOne(alloc, buffers, exp, k, effs[e_idx], crashes[c_idx], stops[s_idx]) catch |err| {
-                    self.err = err;
-                    fail_flag.store(true, .release);
-                    return;
-                };
-                self.runs += 1;
+    const found = try runStoreWorkers(total_tasks, {}, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        f(p, idx);
+                    }
+                }.call, .{ s, c, i });
+                spawned += 1;
             }
         }
-    };
-    var states: [workers_max]Worker = @splat(.{});
-    var threads: [workers_max - 1]?std.Thread = @splat(null);
-    for (1..n_workers) |i| {
-        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], total_tasks, &next_task, &failed }) catch null;
+    }.spawn, struct {
+        fn step(_: void, alloc: std.mem.Allocator, buffers: Store.Buffers, exp: *core.State, idx: usize) !bool {
+            const s_idx = idx % stops.len;
+            const r1 = idx / stops.len;
+            const c_idx = r1 % crashes.len;
+            const r2 = r1 / crashes.len;
+            const e_idx = r2 % effs.len;
+            const k: u64 = (r2 / effs.len) + 1;
+            try durableStartOne(alloc, buffers, exp, k, effs[e_idx], crashes[c_idx], stops[s_idx]);
+            return true;
+        }
+    }.step);
+    try testing.expectEqual(total * 3 * crashes.len * 3, found.runs);
+}
+
+test "B4: readSaved checks permissions on the opened descriptor without path TOCTOU" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var h: History = .{};
+    try h.run(&ops);
+    sim.chmod("/data/engine/state.a", 0o644);
+    {
+        var dir = try datadir.openWithSys(&ops, "/data");
+        defer dir.release();
+        if (Store.open(testing.allocator, &dir, History.save_every)) |opened| {
+            var s = opened;
+            s.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.InsecurePermissions, err);
     }
-    states[0].run(total_tasks, &next_task, &failed);
-    for (threads) |maybe_t| if (maybe_t) |t| t.join();
-    var leaked = false;
-    for (states[0..n_workers]) |*s| {
-        if (s.dbg.deinit() == .leak) leaked = true;
-    }
-    var runs: u64 = 0;
-    for (states[0..n_workers]) |*s| {
-        if (s.err) |err| return err;
-        runs += s.runs;
-    }
-    if (leaked) return error.MemoryLeak;
-    try testing.expectEqual(total * 3 * crashes.len * 3, runs);
+    try sim.expectNoLeaks();
 }
 
 test "a flush that fails stops the history, and a crash after it loses nothing committed" {

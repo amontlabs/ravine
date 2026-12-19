@@ -90,6 +90,7 @@ struct OverviewHistoryView: View {
     let computers: Set<UInt64>
     var displayKinds: Set<HistoryDisplayKind> = []
     var searchQuery: String = ""
+    var entries: [HistoryEntry]? = nil
     var selectedEntryId: Binding<HistoryEntry.ID?> = .constant(nil)
     var confirmingEntryId: Binding<HistoryEntry.ID?> = .constant(nil)
 
@@ -102,7 +103,7 @@ struct OverviewHistoryView: View {
     private var extraNarrow: Bool { windowWidth < Metrics.extraNarrowBreakpoint }
 
     var body: some View {
-        let entries = HistoryQueryFilter.filter(
+        let entries = self.entries ?? HistoryQueryFilter.filter(
             entries: store.visibleHistory,
             displayKinds: displayKinds,
             categories: categories,

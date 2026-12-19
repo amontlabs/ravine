@@ -107,25 +107,7 @@ fn rulesMode(m: config.NetworkMode) rules.Mode {
 /// The verdict of `p`'s rules on what is known of a request. `later`: the connection is read, so
 /// a rule that names a method or a path decides each of its requests, not the connection.
 pub fn verdictOf(p: *const Config, f: rules.Facts, later: bool) rules.Verdict {
-    if (!later) return rules.decide(rulesMode(p.mode), p.allow, p.ask_unlisted, p.rules, f);
-    var wide: [rules.rules_max]rules.Rule = undefined;
-    var n: usize = 0;
-    for (p.rules) |r| {
-        if (r.narrow()) continue;
-        wide[n] = r;
-        n += 1;
-    }
-    const v = rules.decide(rulesMode(p.mode), p.allow, p.ask_unlisted, wide[0..n], f);
-    // Named by its place among all the rules, as a verdict on every rule is.
-    return switch (v.by) {
-        .rule => |i| .{ .action = v.action, .by = .{ .rule = indexOfRule(p.rules, wide[i].id) } },
-        .list, .open, .ask_unlisted, .closed, .none => v,
-    };
-}
-
-fn indexOfRule(list: []const rules.Rule, id: []const u8) usize {
-    for (list, 0..) |r, i| if (std.mem.eql(u8, r.id, id)) return i;
-    return 0;
+    return rules.decideFiltered(rulesMode(p.mode), p.allow, p.ask_unlisted, p.rules, f, later);
 }
 
 /// The id of the rule a verdict names; empty when no rule the engine issued decided it.
@@ -151,6 +133,21 @@ pub const RuleText = struct {
 
     pub fn reasonText(t: *const RuleText) []const u8 {
         return t.reason[0..t.reason_len];
+    }
+
+    /// Copies the id, reason and optional service field key of `rule` into `t`, returning the id.
+    pub fn setFrom(t: *RuleText, rule: ?*const rules.Rule) []const u8 {
+        t.reason_len = 0;
+        t.field_len = 0;
+        const r = rule orelse return t.id[0..0];
+        @memcpy(t.id[0..r.id.len], r.id);
+        @memcpy(t.reason[0..r.reason.len], r.reason);
+        t.reason_len = r.reason.len;
+        if (r.field) |fm| {
+            @memcpy(t.field[0..fm.key.len], fm.key);
+            t.field_len = fm.key.len;
+        }
+        return t.id[0..r.id.len];
     }
 };
 
@@ -405,7 +402,7 @@ pub const Entry = struct {
     /// Its sockets, shut down when it is cut. -1 when it has none yet.
     fds: [2]net.Fd = .{ -1, -1 },
     /// A newer policy no longer allows it: it must end, and nothing more of it goes on.
-    cut: bool = false,
+    cut: std.atomic.Value(bool) = .init(false),
     /// Held, and let go by your yes (`Registry.release`).
     released: bool = false,
     /// A connection on the channel to a service of your Mac (`host-service-channel`): the
@@ -424,8 +421,20 @@ pub const Entry = struct {
     /// The label of the service's grant, as the record names it.
     label_buf: [64]u8 = undefined,
     label_len: u8 = 0,
+    /// The denying rule id and version recorded atomically when `enter` refuses by rule.
+    refused_rule_buf: [rules.id_max]u8 = undefined,
+    refused_rule_len: u8 = 0,
+    refused_version: u64 = 0,
     registered: bool = false,
     next: ?*Entry = null,
+
+    pub fn isCut(e: *const Entry) bool {
+        return e.cut.load(.acquire);
+    }
+
+    pub fn refusedRule(e: *const Entry) []const u8 {
+        return e.refused_rule_buf[0..e.refused_rule_len];
+    }
 
     pub fn heldSlice(e: *const Entry) []const Held {
         return e.held[0..e.held_len];
@@ -455,6 +464,7 @@ pub const ApplyError = error{
 pub const Registry = struct {
     mutex: c.pthread_mutex_t = .{},
     changed: c.pthread_cond_t = .{},
+    cond_monotonic: bool = false,
     /// The policy in force. Owned by the caller of `init` and of each `begin`, and freed by
     /// `retire` once a newer one is in force.
     policy: *const Config,
@@ -473,6 +483,17 @@ pub const Registry = struct {
 
     pub fn init(policy: *const Config) Registry {
         return .{ .policy = policy };
+    }
+
+    pub fn initInPlace(r: *Registry, policy: *const Config) void {
+        r.* = .{ .policy = policy };
+        net.monotonicCond(&r.changed);
+        r.cond_monotonic = true;
+    }
+
+    pub fn deinit(r: *Registry) void {
+        _ = c.pthread_cond_destroy(&r.changed);
+        _ = c.pthread_mutex_destroy(&r.mutex);
     }
 
     fn lock(r: *Registry) void {
@@ -496,7 +517,7 @@ pub const Registry = struct {
         e.service = 0;
         e.grant = 0;
         r.fill(e, hold);
-        e.cut = false;
+        e.cut.store(false, .release);
         e.released = false;
         e.registered = true;
         e.next = r.head;
@@ -531,7 +552,7 @@ pub const Registry = struct {
     pub fn redecide(r: *Registry, e: *Entry, hold: anytype) Decision {
         r.lock();
         defer r.unlock();
-        if (e.cut) return .{ .refuse = "policy-narrowed" };
+        if (e.isCut()) return .{ .refuse = "policy-narrowed" };
         r.fill(e, hold);
         e.released = false;
         return e.decision;
@@ -544,6 +565,22 @@ pub const Registry = struct {
         e.epoch = r.policy.epoch;
         e.mode = r.policy.mode;
         e.held_len = 0;
+        e.refused_rule_len = 0;
+        e.refused_version = r.policy.rule_version;
+        switch (e.decision) {
+            .refuse => |why| if (std.mem.eql(u8, why, "denied-by-rule") and e.ask.host.len > 0) {
+                const v = verdictOf(r.policy, .{ .host = e.ask.host }, false);
+                switch (v.by) {
+                    .rule => |i| if (i < r.policy.rules.len) {
+                        const id = r.policy.rules[i].id;
+                        e.refused_rule_len = @intCast(@min(id.len, e.refused_rule_buf.len));
+                        @memcpy(e.refused_rule_buf[0..e.refused_rule_len], id[0..e.refused_rule_len]);
+                    },
+                    .list, .open, .ask_unlisted, .closed, .none => {},
+                }
+            },
+            .pass, .read, .hold => {},
+        }
         const reads = switch (e.decision) {
             .read => true,
             .hold => |then| switch (then) {
@@ -580,7 +617,7 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         e.fds[slot] = fd;
-        if (e.cut) {
+        if (e.isCut()) {
             e.fds[slot] = -1;
             return false;
         }
@@ -599,7 +636,7 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         if (builtin.is_test and r.test_gate_skipped) return r.policy.mode;
-        if (e.cut) return null;
+        if (e.isCut()) return null;
         if (e.epoch == r.policy.epoch) return e.mode;
         if (r.allows(r.policy, e)) {
             e.epoch = r.policy.epoch;
@@ -625,7 +662,7 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         e.released = true;
-        return !e.cut;
+        return !e.isCut();
     }
 
     /// Whether policy `p` still allows registered connection `e`: a service connection while
@@ -649,7 +686,7 @@ pub const Registry = struct {
     pub fn callOn(r: *Registry, e: *Entry, call: *const rules.ServiceFacts, by_you: bool) bool {
         r.lock();
         defer r.unlock();
-        if (e.cut or !holdsGrant(r.policy, e.service, e.grant, r.test_cut_by_port)) return false;
+        if (e.isCut() or !holdsGrant(r.policy, e.service, e.grant, r.test_cut_by_port)) return false;
         if (!callStillAllowed(r.policy, e.service, call, by_you)) return false;
         e.call = call;
         e.call_by_you = by_you;
@@ -673,44 +710,38 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         const v = rules.decideService(r.policy.rules, port, f);
-        return .{ .v = v, .version = r.policy.rule_version, .rule = r.serviceText(v.rule, text) };
+        return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(v.rule, text) };
     }
 
-    /// The deny the service rules in force give a call to the service on `port` by its method
-    /// and path alone, whatever its body (`rules.decideServiceHead`), with the rule version and
-    /// the id of the rule that gave it, copied with its reason into `text`; null when its body
-    /// may change the verdict.
-    pub fn serviceHeadVerdict(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden, text: *RuleText) ?struct { version: u64, rule: []const u8 } {
+    pub const ServiceHeadDenied = struct { version: u64, rule: []const u8 };
+    pub const ServiceHeadCheck = struct {
+        denied: ?ServiceHeadDenied,
+        reads_body: bool,
+    };
+
+    /// Combined single-lock check of `serviceHeadVerdict` and `serviceReadsBody`.
+    pub fn serviceHeadCheck(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden, text: *RuleText) ServiceHeadCheck {
         r.lock();
         defer r.unlock();
-        const v = rules.decideServiceHead(r.policy.rules, port, method, path, overridden) orelse return null;
-        return .{ .version = r.policy.rule_version, .rule = r.serviceText(v.rule, text) };
+        const info = rules.decideServiceHeadInfo(r.policy.rules, port, method, path, overridden);
+        return .{
+            .denied = if (info.verdict) |v| .{ .version = r.policy.rule_version, .rule = r.ruleText(v.rule, text) } else null,
+            .reads_body = info.reads_body,
+        };
     }
 
-    /// Whether the service rules in force read the body of a call to the service on `port` with
-    /// this method and path (`rules.serviceReadsBody`).
+    pub fn serviceHeadVerdict(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden, text: *RuleText) ?ServiceHeadDenied {
+        return r.serviceHeadCheck(port, method, path, overridden, text).denied;
+    }
+
     pub fn serviceReadsBody(r: *Registry, port: u16, method: []const u8, path: []const u8, overridden: rules.Overridden) bool {
-        r.lock();
-        defer r.unlock();
-        return rules.serviceReadsBody(r.policy.rules, port, method, path, overridden);
+        var text: RuleText = undefined;
+        return r.serviceHeadCheck(port, method, path, overridden, &text).reads_body;
     }
 
-    /// Copies the id, reason and field key of service rule `which` of the policy in force into
-    /// `text`. Returns the id, empty for none. Called with the lock held.
-    fn serviceText(r: *Registry, which: ?usize, text: *RuleText) []const u8 {
-        text.reason_len = 0;
-        text.field_len = 0;
-        const i = which orelse return text.id[0..0];
-        const rule = &r.policy.rules[i];
-        @memcpy(text.id[0..rule.id.len], rule.id);
-        @memcpy(text.reason[0..rule.reason.len], rule.reason);
-        text.reason_len = rule.reason.len;
-        // The field the rule matched, as the record names it.
-        if (rule.field) |fm| {
-            @memcpy(text.field[0..fm.key.len], fm.key);
-            text.field_len = fm.key.len;
-        }
-        return text.id[0..rule.id.len];
+    fn ruleText(r: *Registry, which: ?usize, text: *RuleText) []const u8 {
+        const ptr: ?*const rules.Rule = if (which) |i| if (i < r.policy.rules.len) &r.policy.rules[i] else null else null;
+        return text.setFrom(ptr);
     }
 
     /// The keys of a call's body the service rules in force on `port` name, each once, copied
@@ -756,18 +787,11 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         const v = verdictOf(r.policy, f, later);
-        const id = ruleIdOf(r.policy, v);
-        @memcpy(text.id[0..id.len], id);
-        text.reason_len = 0;
-        switch (v.by) {
-            .rule => |i| if (i < r.policy.rules.len) {
-                const reason = r.policy.rules[i].reason;
-                @memcpy(text.reason[0..reason.len], reason);
-                text.reason_len = reason.len;
-            },
-            .list, .open, .ask_unlisted, .closed, .none => {},
-        }
-        return .{ .v = v, .version = r.policy.rule_version, .rule = text.id[0..id.len] };
+        const which: ?usize = switch (v.by) {
+            .rule => |i| i,
+            .list, .open, .ask_unlisted, .closed, .none => null,
+        };
+        return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(which, text) };
     }
 
     /// The verdict of the tool rules in force on a limited computer's model call to `host` that
@@ -778,16 +802,7 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         const v = rules.decideTools(r.policy.rules, host, tools, overflow);
-        text.reason_len = 0;
-        var id_len: usize = 0;
-        if (v.rule) |i| {
-            const rule = &r.policy.rules[i];
-            id_len = rule.id.len;
-            @memcpy(text.id[0..id_len], rule.id);
-            @memcpy(text.reason[0..rule.reason.len], rule.reason);
-            text.reason_len = rule.reason.len;
-        }
-        return .{ .v = v, .version = r.policy.rule_version, .rule = text.id[0..id_len] };
+        return .{ .v = v, .version = r.policy.rule_version, .rule = r.ruleText(v.rule, text) };
     }
 
     /// Whether `host` is listed by the policy in force: an open computer lists every host.
@@ -815,6 +830,26 @@ pub const Registry = struct {
         return lookupBy(r.policy, name);
     }
 
+    pub const LookupWithRule = struct { how: Lookup, version: u64, rule: []const u8 };
+
+    /// Atomic lookup verdict + rule id/version under one lock (avoids stale re-query race).
+    pub fn lookupWithRule(r: *Registry, name: []const u8, text: *RuleText) LookupWithRule {
+        r.lock();
+        defer r.unlock();
+        const how = lookupBy(r.policy, name);
+        const which: ?usize = switch (how) {
+            .denied => blk: {
+                const v = verdictOf(r.policy, .{ .host = name }, false);
+                break :blk switch (v.by) {
+                    .rule => |i| i,
+                    .list, .open, .ask_unlisted, .closed, .none => null,
+                };
+            },
+            .refuse, .not_found, .forward, .listed, .placeholder => null,
+        };
+        return .{ .how = how, .version = r.policy.rule_version, .rule = r.ruleText(which, text) };
+    }
+
     /// The network setting of the policy in force.
     pub fn mode(r: *Registry) config.NetworkMode {
         r.lock();
@@ -823,8 +858,8 @@ pub const Registry = struct {
     }
 
     fn markCut(r: *Registry, e: *Entry) void {
-        if (e.cut) return;
-        e.cut = true;
+        if (e.isCut()) return;
+        e.cut.store(true, .release);
         r.cutting += 1;
         e.shutDown();
     }
@@ -844,7 +879,7 @@ pub const Registry = struct {
         }
         e.registered = false;
         e.fds = .{ -1, -1 };
-        if (e.cut) {
+        if (e.isCut()) {
             r.cutting -= 1;
             _ = c.pthread_cond_broadcast(&r.changed);
         }
@@ -860,7 +895,7 @@ pub const Registry = struct {
         r.policy = next;
         var it = r.head;
         while (it) |e| : (it = e.next) {
-            if (e.cut) continue;
+            if (e.isCut()) continue;
             if (r.allows(next, e)) {
                 e.epoch = next.epoch;
                 e.mode = next.mode;
@@ -871,22 +906,17 @@ pub const Registry = struct {
 
     /// Waits until every connection marked cut has left, for at most `timeout_ms`.
     pub fn wait(r: *Registry, timeout_ms: i64) ApplyError!void {
-        const deadline = net.nowMs() + timeout_ms;
+        const deadline = net.monotonicMs() + timeout_ms;
         r.lock();
         defer r.unlock();
+        if (!r.cond_monotonic) {
+            net.monotonicCond(&r.changed);
+            r.cond_monotonic = true;
+        }
         while (r.cutting > 0) {
-            const now = net.nowMs();
+            const now = net.monotonicMs();
             if (now >= deadline) return error.TimedOut;
-            var ts: c.timespec = undefined;
-            _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
-            const left_ms = @min(deadline - now, 50);
-            var nsec = @as(i64, ts.nsec) + left_ms * 1_000_000;
-            var sec = @as(i64, ts.sec);
-            sec += @divTrunc(nsec, 1_000_000_000);
-            nsec = @mod(nsec, 1_000_000_000);
-            ts.sec = @intCast(sec);
-            ts.nsec = @intCast(nsec);
-            _ = c.pthread_cond_timedwait(&r.changed, &r.mutex, &ts);
+            net.condTimedWait(&r.changed, &r.mutex, @min(deadline - now, 50));
         }
     }
 
@@ -1005,7 +1035,7 @@ test "turning reading on or off cuts the live connections it changes before the 
     var passed: Entry = .{};
     try testing.expect(reg.enter(&passed, .{ .host = "api.example.com" }, NoHold{}).same(.pass));
     _ = try reg.begin(&read);
-    try testing.expect(passed.cut);
+    try testing.expect(passed.isCut());
     try testing.expectError(error.TimedOut, reg.wait(20));
     reg.leave(&passed);
     try reg.wait(20);
@@ -1014,7 +1044,7 @@ test "turning reading on or off cuts the live connections it changes before the 
     var read_conn: Entry = .{};
     try testing.expect(reg.enter(&read_conn, .{ .host = "api.example.com" }, NoHold{}).same(.read));
     _ = try reg.begin(&unread_again);
-    try testing.expect(read_conn.cut);
+    try testing.expect(read_conn.isCut());
     try testing.expect(!reg.check(&read_conn));
     try testing.expectError(error.TimedOut, reg.wait(20));
     reg.leave(&read_conn);
@@ -1280,7 +1310,7 @@ fn registryModel(fault: ModelFault) !void {
                 const next = try makePolicy(r, epoch, &policies, &grants);
                 _ = try reg.begin(next);
                 for (&entries) |*x| {
-                    if (x.registered and x.cut) {
+                    if (x.registered and x.isCut()) {
                         cuts += 1;
                         if (x.service != 0) service_cuts += 1;
                         // Cut by its call's rules alone: its grant still held.
@@ -1348,7 +1378,7 @@ test "a narrowing shuts the sockets of the connections it cuts and waits for the
 
     // Detaching the secret cuts the connection that holds its value.
     _ = try reg.begin(&detached);
-    try testing.expect(e.cut);
+    try testing.expect(e.isCut());
     // Its socket is shut down: a write on it fails, and the peer reads the end.
     var b: [1]u8 = undefined;
     try testing.expectEqual(@as(isize, 0), c.read(pair[1], &b, 1));

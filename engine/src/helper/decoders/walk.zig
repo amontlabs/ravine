@@ -45,14 +45,17 @@ pub const Value = union(enum) {
     }
 };
 
-/// `Key` is an enum whose first field is `unknown`, and whose other fields are named as the
-/// format's keys are written. `Handler` has `value(*Walker, Value)`, `raw([]const u8)` and
-/// `twice(Key)`.
+/// `Key` is either an enum whose first field is `unknown` and whose other fields are named as
+/// the format's keys are written, or `u8` (`0` for an unknown key and `1..127` from
+/// `handler.keyOf([]const u8) u8`). `Handler` has `value(*Walker, Value)`, `raw([]const u8)`
+/// and `twice(Key)`.
 pub fn Walker(comptime Key: type, comptime Handler: type) type {
-    comptime {
+    const dynamic = Key == u8;
+    const unknown_key: Key = if (dynamic) 0 else .unknown;
+    comptime if (!dynamic) {
         std.debug.assert(std.mem.eql(u8, @typeInfo(Key).@"enum".field_names[0], "unknown"));
         std.debug.assert(@typeInfo(Key).@"enum".field_names.len <= 128);
-    }
+    };
     return struct {
         tok: json.Tokenizer = .{},
         /// UTF-16 halves found alone in the documents before the one under way.
@@ -69,7 +72,7 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
         last_key: [key_max]u8 = undefined,
         last_key_len: usize = 0,
         last_key_long: bool = false,
-        cur_key: Key = .unknown,
+        cur_key: Key = unknown_key,
         in_string: bool = false,
         /// The bytes being fed, for `captureRaw`.
         bytes: []const u8 = &.{},
@@ -87,11 +90,18 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
             /// For an array, how many of its elements have started.
             index: u32 = 0,
             /// The known keys already seen in this object.
-            seen: u128 = 0,
+            seen: [2]u64 = .{ 0, 0 },
         };
 
         pub fn init(handler: *Handler) Self {
             return .{ .handler = handler };
+        }
+
+        pub fn initInPlace(w: *Self, handler: *Handler) void {
+            w.handler = handler;
+            w.lone_halves = 0;
+            w.tok.lone_halves = 0;
+            w.reset();
         }
 
         /// Starts again for another document. Only what a new document reads is set: the frames
@@ -105,7 +115,7 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
             w.key_long = false;
             w.last_key_len = 0;
             w.last_key_long = false;
-            w.cur_key = .unknown;
+            w.cur_key = unknown_key;
             w.in_string = false;
             w.bytes = &.{};
             w.capture_depth = 0;
@@ -124,11 +134,11 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
             w.tok.feed(bytes, w) catch |err| {
                 // Of a value being taken as written, what came before the byte that broke the
                 // document is still handed on: the same bytes however the document was cut.
-                if (w.capture_depth != 0 and w.tok.stopped >= w.capture_from) w.handler.raw(bytes[w.capture_from..w.tok.stopped]);
+                if (w.capture_depth != 0 and w.tok.stopped > w.capture_from) w.handler.raw(bytes[w.capture_from..w.tok.stopped]);
                 w.capture_depth = 0;
                 return err;
             };
-            if (w.capture_depth != 0) w.handler.raw(bytes[w.capture_from..]);
+            if (w.capture_depth != 0 and w.capture_from < bytes.len) w.handler.raw(bytes[w.capture_from..]);
         }
 
         pub fn finish(w: *Self) json.Error!void {
@@ -202,34 +212,60 @@ pub fn Walker(comptime Key: type, comptime Handler: type) type {
             if (w.frames[w.depth].pushed) w.n_keys -= 1;
         }
 
-        fn keyEnded(w: *Self) void {
-            @memcpy(w.last_key[0..w.key_len], w.key_buf[0..w.key_len]);
-            w.last_key_len = w.key_len;
-            w.last_key_long = w.key_long;
-            w.cur_key = if (w.key_long) .unknown else std.meta.stringToEnum(Key, w.key_buf[0..w.key_len]) orelse .unknown;
+        fn resolveKey(w: *Self, text: []const u8) Key {
+            return if (dynamic) w.handler.keyOf(text) else std.meta.stringToEnum(Key, text) orelse .unknown;
+        }
+
+        fn recordKey(w: *Self) void {
+            const idx: u7 = if (dynamic) blk: {
+                if (w.cur_key == 0) return;
+                break :blk @intCast(w.cur_key & 127);
+            } else switch (w.cur_key) {
+                .unknown => return,
+                else => @intCast(@backingInt(w.cur_key)),
+            };
+            const top = &w.frames[w.depth - 1];
+            const word: u1 = @intCast(idx >> 6);
+            const bit = @as(u64, 1) << @intCast(idx & 63);
+            if (top.seen[word] & bit != 0) w.handler.twice(w.cur_key);
+            top.seen[word] |= bit;
+        }
+
+        fn finishKey(w: *Self, text: ?[]const u8) void {
+            if (text) |t| {
+                w.last_key_len = t.len;
+                w.last_key_long = false;
+                w.cur_key = w.resolveKey(t);
+            } else {
+                w.last_key_len = 0;
+                w.last_key_long = true;
+                w.cur_key = unknown_key;
+            }
             w.key_len = 0;
             w.key_long = false;
-            switch (w.cur_key) {
-                .unknown => {},
-                else => {
-                    const top = &w.frames[w.depth - 1];
-                    const bit = @as(u128, 1) << @intCast(@backingInt(w.cur_key));
-                    if (top.seen & bit != 0) w.handler.twice(w.cur_key);
-                    top.seen |= bit;
-                },
-            }
+            w.recordKey();
         }
 
         pub fn event(w: *Self, ev: json.Event) void {
             switch (ev) {
                 .key => |p| {
+                    if (p.last and w.key_len == 0 and !w.key_long) {
+                        if (p.bytes.len > key_max) return w.finishKey(null);
+                        @memcpy(w.last_key[0..p.bytes.len], p.bytes);
+                        return w.finishKey(p.bytes);
+                    }
                     if (p.bytes.len > key_max - w.key_len) {
                         w.key_long = true;
                     } else if (!w.key_long) {
                         @memcpy(w.key_buf[w.key_len..][0..p.bytes.len], p.bytes);
                         w.key_len += p.bytes.len;
                     }
-                    if (p.last) w.keyEnded();
+                    if (p.last) {
+                        const n = w.key_len;
+                        if (w.key_long) return w.finishKey(null);
+                        @memcpy(w.last_key[0..n], w.key_buf[0..n]);
+                        w.finishKey(w.key_buf[0..n]);
+                    }
                 },
                 .string => |p| {
                     if (!w.in_string) {
@@ -261,11 +297,6 @@ pub fn is(comptime Key: type, path: []const Key, comptime want: []const Key) boo
     return std.mem.eql(Key, path, want);
 }
 
-/// Whether `path` starts with `want`.
-pub fn startsWith(comptime Key: type, path: []const Key, comptime want: []const Key) bool {
-    return std.mem.startsWith(Key, path, want);
-}
-
 const testing = std.testing;
 
 const TestKey = enum { unknown, a, b, list, input };
@@ -291,9 +322,7 @@ const TestHandler = struct {
             error.OutOfMemory => h.failed = true,
         };
         switch (v) {
-            .begin => if (startsWith(TestKey, w.path(), &.{ .list, .input })) {
-                if (w.path().len == 2) w.captureRaw();
-            },
+            .begin => if (is(TestKey, w.path(), &.{ .list, .input })) w.captureRaw(),
             else => {},
         }
     }
@@ -367,4 +396,29 @@ test "a key's text is kept as written, escapes resolved, and a key too long to k
     try w.feed("{\"go\\u006fgleSearch\":1,\"" ++ long ++ "\":2}");
     try w.finish();
     try testing.expectEqualStrings("googleSearch (long) ", h.keys.items);
+}
+
+test "capturing raw bytes hands on no empty slice across an empty feed or a failure at a boundary" {
+    const RawLog = struct {
+        calls: usize = 0,
+        empty: usize = 0,
+        pub fn value(_: *@This(), w: *Walker(TestKey, @This()), v: Value) void {
+            switch (v) {
+                .begin => if (is(TestKey, w.path(), &.{ .list, .input })) w.captureRaw(),
+                else => {},
+            }
+        }
+        pub fn raw(h: *@This(), bytes: []const u8) void {
+            h.calls += 1;
+            if (bytes.len == 0) h.empty += 1;
+        }
+        pub fn twice(_: *@This(), _: TestKey) void {}
+    };
+    var h: RawLog = .{};
+    var w = Walker(TestKey, RawLog).init(&h);
+    try w.feed("{\"list\":[{\"input\":{");
+    try w.feed("");
+    try testing.expectError(error.Syntax, w.feed("!"));
+    try testing.expectEqual(@as(usize, 1), h.calls);
+    try testing.expectEqual(@as(usize, 0), h.empty);
 }

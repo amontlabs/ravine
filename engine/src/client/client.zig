@@ -31,12 +31,16 @@ const host_words = io.hosts;
 
 pub const Projection = core.projection.Projection;
 
+fn mapDecodeError(err: api.DecodeError) error{ProtocolViolation} {
+    return switch (err) {
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => error.ProtocolViolation,
+    };
+}
+
 /// Reads a message's body, as `kind` expects. A body that does not read is one protocol 2
 /// does not allow.
 fn decode(comptime kind: api.Kind, msg: *const socket.Message, out: *api.Body(kind)) error{ProtocolViolation}!void {
-    socket.decodeBody(kind, msg, out) catch |err| switch (err) {
-        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
-    };
+    socket.decodeBody(kind, msg, out) catch |err| return mapDecodeError(err);
 }
 
 fn refuseToError(code: api.ErrorCode) Error {
@@ -46,32 +50,18 @@ fn refuseToError(code: api.ErrorCode) Error {
         error.ProtocolViolation;
 }
 
-fn decodeReply(version: u16, msg: *const socket.Message, out: *api.ReplyBody) error{ProtocolViolation}!void {
+fn decodeVersioned(comptime kind: api.Kind, version: u16, msg: *const socket.Message, out: *api.Body(kind)) error{ProtocolViolation}!void {
     if (version == 8) {
-        switch (msg.header.kind) {
-            .reply => {},
-            .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
-        }
-        api.decodeReplyBodyV8(msg.body, out) catch |err| switch (err) {
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
+        if (!std.meta.eql(msg.header.kind, kind)) return error.ProtocolViolation;
+        const decoder = switch (kind) {
+            .reply => api.decodeReplyBodyV8,
+            .events => api.decodeEventsV8,
+            .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .resync, .error_msg, .stop_engine => @compileError("no v8 decoder"),
         };
+        decoder(msg.body, out) catch |err| return mapDecodeError(err);
         return;
     }
-    try decode(.reply, msg, out);
-}
-
-fn decodeEvents(version: u16, msg: *const socket.Message, out: *api.Events) error{ProtocolViolation}!void {
-    if (version == 8) {
-        switch (msg.header.kind) {
-            .events => {},
-            .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
-        }
-        api.decodeEventsV8(msg.body, out) catch |err| switch (err) {
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
-        };
-        return;
-    }
-    try decode(.events, msg, out);
+    try decode(kind, msg, out);
 }
 
 pub const Error = error{
@@ -364,6 +354,9 @@ pub const ReadClient = struct {
     /// The engine was found in another history: every read, and every call of the `Client` that
     /// holds this, fails with `HistoryChanged`.
     history_changed: bool = false,
+    /// Reusable reply decode buffer, allocated lazily on first single-reply read (or eagerly by
+    /// `Client.openAt` so mutating calls never fail for want of memory after the engine took them).
+    reply: ?*api.ReplyBody = null,
 
     /// Connects to the engine whose data is at `data`, and opens no session.
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*ReadClient {
@@ -398,6 +391,7 @@ pub const ReadClient = struct {
         self.opts = opts;
         self.history_changed = false;
         self.pinned = @fromBackingInt(0);
+        self.reply = null;
         try self.route.init(target);
         self.conn = .{ .buf = try gpa.create(socket.FrameBuf) };
     }
@@ -410,8 +404,17 @@ pub const ReadClient = struct {
 
     fn deinit(self: *ReadClient) void {
         self.conn.close();
+        if (self.reply) |r| {
+            std.crypto.secureZero(u8, std.mem.asBytes(r));
+            self.gpa.destroy(r);
+            self.reply = null;
+        }
         std.crypto.secureZero(u8, self.conn.buf);
         self.gpa.destroy(self.conn.buf);
+    }
+
+    fn ensureReply(self: *ReadClient) error{OutOfMemory}!*api.ReplyBody {
+        return ensureReplySlot(self.gpa, &self.reply);
     }
 
     /// Wakes a read waiting on the engine in another thread, and keeps the client from
@@ -461,25 +464,19 @@ pub const ReadClient = struct {
         if (self.conn.history != self.pinned) return self.historyChanged();
     }
 
-    /// Carries out a read. A read is sent again after a drop, but for an export the engine
-    /// writes to a file: whether it was written is then unknown, and the caller decides.
-    pub fn read(self: *ReadClient, c: *const api.ReadCall) Error!Answer {
+    /// Shared retry loop for pinned read-channel operations.
+    fn retryPinned(self: *ReadClient, comptime T: type, once_only: bool, op: anytype) Error!T {
         if (self.history_changed) return error.HistoryChanged;
-        const writes_files = writesFiles(c);
         var sent = false;
         var attempt: u32 = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
-            if (writes_files and sent) return error.OutcomeUnknown;
-            // A read in a rebuilt engine would answer about rows of another history than the
-            // one the caller's state is of: `reconnect` fails with `HistoryChanged` instead.
+            if (once_only and sent) return error.OutcomeUnknown;
             if (self.conn.fd < 0) try self.reconnect();
-            if (readOn(self.gpa, &self.conn, self.pinned, c, &sent)) |r| return r else |err| switch (err) {
+            if (op.run(self, &sent)) |r| return r else |err| switch (err) {
                 error.EngineUnreachable => {
                     self.conn.close();
                     continue;
                 },
-                // A read given up part way leaves the rest of its answer on the connection,
-                // where the next read or call would take it for its own: the connection goes.
                 error.OutOfMemory, error.ProtocolViolation, error.VersionUnsupported => {
                     self.conn.close();
                     return err;
@@ -487,12 +484,24 @@ pub const ReadClient = struct {
                 error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
             }
         }
-        return error.EngineUnreachable;
+        return if (once_only and sent) error.OutcomeUnknown else error.EngineUnreachable;
     }
 
-    /// A read answered with one reply, which the caller destroys.
-    pub fn readReply(self: *ReadClient, c: *const api.ReadCall) Error!*api.ReadReply {
-        return switch (try self.read(c)) {
+    fn readWith(self: *ReadClient, writes_files: bool, encoder: anytype) Error!BorrowedAnswer {
+        const Op = struct {
+            enc: @TypeOf(encoder),
+            fn run(op: @This(), rc: *ReadClient, sent: *bool) Error!BorrowedAnswer {
+                const body = op.enc.encode(rc.pinned, rc.conn.buf[api.header_size..]) catch |err| switch (err) {
+                    error.NoSpace => return error.ProtocolViolation,
+                };
+                return readBodyOn(rc.gpa, &rc.conn, &rc.reply, body.len, sent);
+            }
+        };
+        return self.retryPinned(BorrowedAnswer, writes_files, Op{ .enc = encoder });
+    }
+
+    fn expectReplyBorrowed(self: *ReadClient, ans: BorrowedAnswer) Error!*api.ReadReply {
+        return switch (ans) {
             .reply => |r| r,
             .bytes => |b| {
                 self.gpa.free(b);
@@ -501,42 +510,119 @@ pub const ReadClient = struct {
         };
     }
 
+    fn cloneBorrowed(self: *ReadClient, ans: BorrowedAnswer) Error!Answer {
+        return switch (ans) {
+            .bytes => |b| .{ .bytes = b },
+            .reply => |r| {
+                const moved = try self.gpa.create(api.ReadReply);
+                @memcpy(std.mem.asBytes(moved), std.mem.asBytes(r));
+                return .{ .reply = moved };
+            },
+        };
+    }
+
+    /// Carries out a read, borrowing any single-reply payload from `self.reply` until the next
+    /// read, call, or close on this client.
+    pub fn readBorrowed(self: *ReadClient, c: *const api.ReadCall) Error!BorrowedAnswer {
+        const Enc = struct {
+            call: *const api.ReadCall,
+            fn encode(e: @This(), history_id: api.HistoryId, out: []u8) api.EncodeError![]u8 {
+                return api.encodeRead(history_id, e.call, out);
+            }
+        };
+        return self.readWith(writesFiles(c), Enc{ .call = c });
+    }
+
+    /// Carries out a typed read action without materializing a 64 KiB `api.ReadCall`, borrowing
+    /// any single-reply payload from `self.reply`.
+    pub fn readActionBorrowed(
+        self: *ReadClient,
+        comptime group: std.meta.Tag(api.ReadCall),
+        comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+        payload: *const api.ReadActionPayload(group, action),
+    ) Error!BorrowedAnswer {
+        const Payload = api.ReadActionPayload(group, action);
+        const Enc = struct {
+            p: *const Payload,
+            fn encode(e: @This(), history_id: api.HistoryId, out: []u8) api.EncodeError![]u8 {
+                return api.encodeReadAction(history_id, group, action, e.p, out);
+            }
+        };
+        return self.readWith(writesFilesAction(group, action, payload), Enc{ .p = payload });
+    }
+
+    /// Carries out a typed read action and returns its borrowed single reply.
+    pub fn readActionReplyBorrowed(
+        self: *ReadClient,
+        comptime group: std.meta.Tag(api.ReadCall),
+        comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+        payload: *const api.ReadActionPayload(group, action),
+    ) Error!*api.ReadReply {
+        return self.expectReplyBorrowed(try self.readActionBorrowed(group, action, payload));
+    }
+
+    /// Carries out an `extensions.import` read directly from raw `manifest` bytes without
+    /// materializing a 64 KiB `ManifestBytes` or `ReadCall`.
+    pub fn readExtensionImportBorrowed(self: *ReadClient, manifest: []const u8) (Error || error{TooLong})!*api.ReadReply {
+        if (manifest.len > api.ManifestBytes.capacity) return error.TooLong;
+        const Enc = struct {
+            bytes: []const u8,
+            fn encode(e: @This(), history_id: api.HistoryId, out: []u8) api.EncodeError![]u8 {
+                return api.encodeReadExtensionImport(history_id, e.bytes, out) catch |err| switch (err) {
+                    error.NoSpace, error.TooLong => return error.NoSpace,
+                };
+            }
+        };
+        return self.expectReplyBorrowed(try self.readWith(true, Enc{ .bytes = manifest }));
+    }
+
+    /// Carries out a typed read action, returning an owned `Answer`.
+    pub fn readAction(
+        self: *ReadClient,
+        comptime group: std.meta.Tag(api.ReadCall),
+        comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+        payload: *const api.ReadActionPayload(group, action),
+    ) Error!Answer {
+        return self.cloneBorrowed(try self.readActionBorrowed(group, action, payload));
+    }
+
+    /// Carries out a read. A read is sent again after a drop, but for an export the engine
+    /// writes to a file: whether it was written is then unknown, and the caller decides.
+    pub fn read(self: *ReadClient, c: *const api.ReadCall) Error!Answer {
+        return self.cloneBorrowed(try self.readBorrowed(c));
+    }
+
+    /// A read answered with one reply, which the caller destroys.
+    pub fn readReply(self: *ReadClient, c: *const api.ReadCall) Error!*api.ReadReply {
+        const r = try self.expectReplyBorrowed(try self.readBorrowed(c));
+        const moved = try self.gpa.create(api.ReadReply);
+        // Copied byte for byte: an assignment would go through the stack in a debug build.
+        @memcpy(std.mem.asBytes(moved), std.mem.asBytes(r));
+        return moved;
+    }
+
     /// The whole state the clients see, as of the engine's last flushed input.
     pub fn snapshot(self: *ReadClient) Error!Result(*Projection) {
-        const got = try self.read(&snapshot_call);
-        return snapshotOn(self.gpa, self.conn.negotiated_version, got);
+        const got = try self.readActionBorrowed(.engine, .snapshot, &{});
+        return snapshotFromBorrowed(self.gpa, self.conn.negotiated_version, got);
     }
 
     /// Asks the engine process to stop cleanly (`quitting-the-mac-app`). Pinned to `self.pinned`:
     /// a rebuilt engine refuses with `session_evicted`, latching `HistoryChanged`. Never resent
     /// after the frame was written whole, so a post-send drop yields `OutcomeUnknown`.
     pub fn stopEngine(self: *ReadClient, force: bool, app_managed_only: bool) Error!api.EngineStopReply {
-        if (self.history_changed) return error.HistoryChanged;
-        var sent = false;
-        var attempt: u32 = 0;
-        while (attempt <= self.opts.retries) : (attempt += 1) {
-            if (sent) return error.OutcomeUnknown;
-            if (self.conn.fd < 0) try self.reconnect();
-            const reply = stopEngineOn(self.gpa, &self.conn, self.pinned, force, app_managed_only, &sent) catch |err| switch (err) {
-                error.EngineUnreachable => {
-                    self.conn.close();
-                    continue;
-                },
-                error.OutOfMemory, error.ProtocolViolation, error.VersionUnsupported => {
-                    self.conn.close();
-                    return err;
-                },
-                error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
-            };
-            switch (reply) {
-                .stopping => return reply,
-                .refused => |code| {
-                    if (std.meta.eql(code, api.ErrorCode.session_evicted)) return self.historyChanged();
-                    return reply;
-                },
+        const Op = struct {
+            force: bool,
+            app_managed_only: bool,
+            fn run(op: @This(), rc: *ReadClient, sent: *bool) Error!api.EngineStopReply {
+                return stopEngineOn(rc.gpa, &rc.conn, &rc.reply, rc.pinned, op.force, op.app_managed_only, sent);
             }
-        }
-        return if (sent) error.OutcomeUnknown else error.EngineUnreachable;
+        };
+        const reply = try self.retryPinned(api.EngineStopReply, true, Op{ .force = force, .app_managed_only = app_managed_only });
+        return switch (reply) {
+            .stopping => reply,
+            .refused => |code| if (std.meta.eql(code, api.ErrorCode.session_evicted)) self.historyChanged() else reply,
+        };
     }
 };
 
@@ -565,9 +651,6 @@ pub const Client = struct {
     /// Where a call is sealed to be validated before it is sent: off the stack, which is only
     /// 512 KiB on a thread an app starts.
     check: *Check,
-    /// Where the reply to a call is decoded. Held from the start, so a call the engine took
-    /// never fails for want of memory before its reply is read.
-    reply: *api.ReplyBody,
 
     /// Connects to the engine whose data is at `data`, and opens a session.
     pub fn open(gpa: std.mem.Allocator, data: []const u8, opts: Options) Error!*Client {
@@ -589,12 +672,13 @@ pub const Client = struct {
         errdefer gpa.destroy(self);
         try self.reads.init(gpa, target, opts);
         errdefer self.reads.deinit();
+        // Hold the reply decode buffer from the start so a call the engine took never fails for
+        // want of memory before its reply is read.
+        _ = try self.reads.ensureReply();
         self.scratch = try gpa.create([api.body_size_max]u8);
         errdefer gpa.destroy(self.scratch);
         self.check = try gpa.create(Check);
         errdefer gpa.destroy(self.check);
-        self.reply = try gpa.create(api.ReplyBody);
-        errdefer gpa.destroy(self.reply);
         self.next_number = 1;
         self.unresolved = false;
         self.last_sends = 0;
@@ -608,8 +692,6 @@ pub const Client = struct {
         const gpa = self.reads.gpa;
         std.crypto.secureZero(u8, self.scratch);
         std.crypto.secureZero(u8, std.mem.asBytes(self.check));
-        std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
-        gpa.destroy(self.reply);
         gpa.destroy(self.check);
         gpa.destroy(self.scratch);
         self.reads.deinit();
@@ -668,7 +750,8 @@ pub const Client = struct {
     /// session belongs to. The engine refuses a session of another history, so a call sent
     /// again into a rebuilt engine is never carried out there.
     pub fn encodeRequest(self: *Client, c: *const api.MutationCall) Error![]u8 {
-        defer scrubStack();
+        const secret = isSecretCall(c);
+        defer if (secret) scrubStack();
         return encodeRequestInto(self.scratch, self.reads.pinned, c) catch |err| switch (err) {
             // A request fits in a frame: the protocol checks it when compiling.
             error.NoSpace => return error.ProtocolViolation,
@@ -679,20 +762,25 @@ pub const Client = struct {
     /// taking a number of the session: `invalid_input` or `invalid_host`. Null when validation
     /// takes it. The encoded call, which can hold a secret's value, is wiped before it returns.
     pub fn refusedBeforeSending(self: *Client, c: *const api.MutationCall) ?api.ErrorCode {
+        const secret = isSecretCall(c);
         // Looking for the value in the name and the hosts leaves it on the stack too: the stack
         // is wiped on every way out, a refusal found there included.
-        defer scrubStack();
-        if (secretInMeta(c)) return .invalid_input;
-        defer std.crypto.secureZero(u8, self.scratch);
+        defer if (secret) scrubStack();
+        if (secret and secretInMeta(c)) return .invalid_input;
         const body = encodeRequestInto(self.scratch, self.reads.pinned, c) catch |err| switch (err) {
-            error.NoSpace => return .invalid_input,
+            error.NoSpace => {
+                if (secret) std.crypto.secureZero(u8, self.scratch);
+                return .invalid_input;
+            },
         };
+        defer std.crypto.secureZero(u8, body);
         // Validation reads the session and the number only to see that they are not zero.
         return refusedLocally(body, 1, 1, self.check);
     }
 
-    /// The reply to a mutating call, borrowing an accepted payload from `self.reply` until the
-    /// next call or `close` on this client so callers on small stacks do not copy `api.Reply` by value.
+    /// The reply to a mutating call, borrowing an accepted payload from `self.reads.reply` until
+    /// the next call, read, or `close` on this client so callers on small stacks do not copy
+    /// `api.Reply` by value.
     pub const CallReply = union(enum) {
         accepted: *const api.Accepted,
         refused: api.ErrorCode,
@@ -706,29 +794,32 @@ pub const Client = struct {
     };
 
     /// Carries out a mutating call and returns its reply without copying `api.Reply` onto the
-    /// stack. An `.accepted` pointer points into `self.reply` and stays valid until the next call
-    /// or `close` on this client.
+    /// stack. Encodes once, validates in place before sending, and wipes only the bytes written.
     pub fn callReply(self: *Client, c: *const api.MutationCall) Error!CallReply {
         if (self.reads.history_changed) return error.HistoryChanged;
-        if (self.refusedBeforeSending(c)) |code| return .{ .refused = code };
+        const secret = isSecretCall(c);
+        defer if (secret) scrubStack();
+        if (secret and secretInMeta(c)) return .{ .refused = .invalid_input };
+        const body = encodeRequestInto(self.scratch, self.reads.pinned, c) catch |err| switch (err) {
+            error.NoSpace => {
+                if (secret) std.crypto.secureZero(u8, self.scratch);
+                return .{ .refused = .invalid_input };
+            },
+        };
+        defer std.crypto.secureZero(u8, body);
+        if (refusedLocally(body, 1, 1, self.check)) |code| return .{ .refused = code };
         // A number whose outcome is unknown is never used for another call: the next call goes
         // in a session of its own.
         if (self.unresolved) try self.newSession();
-        var body = try self.encodeRequest(c);
-        defer std.crypto.secureZero(u8, self.scratch);
         var reply = self.sendReply(body, self.next_number) catch |err| {
             self.noteUnresolved(err);
             return err;
         };
         // A session the engine evicted before it read this call: the call was not carried out,
-        // and is sent once in a new session. The session is dead from here: a new session that
-        // fails to open leaves the next call to open one. A call that was sent before, and is
-        // sent again after a drop, may have been carried out before the eviction: it is not sent
-        // again.
+        // and is sent once in a new session using the already-encoded `body` in `self.scratch`.
         if (self.last_sends == 1 and reply.isRefused(.session_evicted)) {
             self.unresolved = true;
             try self.newSession();
-            body = try self.encodeRequest(c);
             reply = self.sendReply(body, self.next_number) catch |err| {
                 self.noteUnresolved(err);
                 return err;
@@ -805,9 +896,9 @@ pub const Client = struct {
         // connection goes.
         errdefer conn.close();
         var attempt: u32 = 0;
-        // The frame in the connection's buffer holds the call, maybe a secret's value: it is
-        // wiped however the sending ends.
-        defer std.crypto.secureZero(u8, conn.buf);
+        // The frame bytes in the connection's buffer hold the call (maybe a secret's value): wipe
+        // the exact bytes written however sending ends.
+        defer std.crypto.secureZero(u8, conn.buf[api.header_size..][0..body.len]);
         self.last_sends = 0;
         while (attempt <= self.reads.opts.retries) : (attempt += 1) {
             if (conn.fd < 0) self.reads.reconnect() catch |err| switch (err) {
@@ -842,8 +933,8 @@ pub const Client = struct {
                         // The number 0 is a refusal made before the core: the number is not
                         // taken, and the next call uses it.
                         if (msg.header.number != number and msg.header.number != 0) return error.ProtocolViolation;
-                        const r = self.reply;
-                        try decodeReply(conn.negotiated_version, &msg, r);
+                        const r = try self.reads.ensureReply();
+                        try decodeVersioned(.reply, conn.negotiated_version, &msg, r);
                         const reply = switch (api.tagOf(api.ReplyBody, r)) {
                             .call => api.caseOf(api.ReplyBody, "call", r),
                             .read, .stop_engine => return error.ProtocolViolation,
@@ -878,6 +969,41 @@ pub const Client = struct {
     /// A read answered with one reply, which the caller destroys.
     pub fn readReply(self: *Client, c: *const api.ReadCall) Error!*api.ReadReply {
         return self.reads.readReply(c);
+    }
+
+    /// Carries out a typed read action, borrowing any single reply from `self.reads.reply`.
+    pub fn readActionBorrowed(
+        self: *Client,
+        comptime group: std.meta.Tag(api.ReadCall),
+        comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+        payload: *const api.ReadActionPayload(group, action),
+    ) Error!BorrowedAnswer {
+        return self.reads.readActionBorrowed(group, action, payload);
+    }
+
+    /// Carries out a typed read action and returns its borrowed single reply.
+    pub fn readActionReplyBorrowed(
+        self: *Client,
+        comptime group: std.meta.Tag(api.ReadCall),
+        comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+        payload: *const api.ReadActionPayload(group, action),
+    ) Error!*api.ReadReply {
+        return self.reads.readActionReplyBorrowed(group, action, payload);
+    }
+
+    /// Carries out an `extensions.import` read directly from raw `manifest` bytes.
+    pub fn readExtensionImportBorrowed(self: *Client, manifest: []const u8) (Error || error{TooLong})!*api.ReadReply {
+        return self.reads.readExtensionImportBorrowed(manifest);
+    }
+
+    /// Carries out a typed read action, returning an owned `Answer`.
+    pub fn readAction(
+        self: *Client,
+        comptime group: std.meta.Tag(api.ReadCall),
+        comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+        payload: *const api.ReadActionPayload(group, action),
+    ) Error!Answer {
+        return self.reads.readAction(group, action, payload);
     }
 
     /// A call whose outcome is unknown leaves its number unresolved: the next call goes in a
@@ -916,7 +1042,32 @@ pub const Answer = union(enum) {
     }
 };
 
+/// A read result whose `.reply` borrows the client's reusable reply buffer (valid until the next
+/// read, call, or close) while `.bytes` is an owned slice.
+pub const BorrowedAnswer = union(enum) {
+    reply: *api.ReadReply,
+    bytes: []u8,
+
+    pub fn deinit(self: BorrowedAnswer, gpa: std.mem.Allocator) void {
+        switch (self) {
+            .reply => {},
+            .bytes => |b| gpa.free(b),
+        }
+    }
+};
+
 fn snapshotOn(gpa: std.mem.Allocator, version: u16, got: Answer) Error!Result(*Projection) {
+    defer switch (got) {
+        .reply => |r| gpa.destroy(r),
+        .bytes => {},
+    };
+    return snapshotFromBorrowed(gpa, version, switch (got) {
+        .reply => |r| .{ .reply = r },
+        .bytes => |b| .{ .bytes = b },
+    });
+}
+
+fn snapshotFromBorrowed(gpa: std.mem.Allocator, version: u16, got: BorrowedAnswer) Error!Result(*Projection) {
     defer got.deinit(gpa);
     switch (got) {
         .reply => |r| return switch (api.tagOf(api.ReadReply, r)) {
@@ -932,19 +1083,33 @@ fn snapshotOn(gpa: std.mem.Allocator, version: u16, got: Answer) Error!Result(*P
             const out = try gpa.create(Projection);
             errdefer gpa.destroy(out);
             if (version == 8) {
-                core.codec.decodeProjectionV8(bytes, out) catch |err| switch (err) {
-                    error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
-                };
+                core.codec.decodeProjectionV8(bytes, out) catch |err| return mapDecodeError(err);
             } else {
-                api.decodeAll(Projection, bytes, out) catch |err| switch (err) {
-                    error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.ProtocolViolation,
-                };
+                api.decodeAll(Projection, bytes, out) catch |err| return mapDecodeError(err);
             }
             // A state that does not hold together is not one the engine was ever in.
             if (!core.invariants.projectionHolds(out)) return error.ProtocolViolation;
             return .{ .ok = out };
         },
     }
+}
+
+fn writesFilesAction(
+    comptime group: std.meta.Tag(api.ReadCall),
+    comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+    payload: *const api.ReadActionPayload(group, action),
+) bool {
+    return switch (group) {
+        .receipts => switch (action) {
+            .@"export" => payload.dest_path != null,
+            .list, .get => false,
+        },
+        .extensions => switch (action) {
+            .import => true,
+            .list, .inspect => false,
+        },
+        .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .panels => false,
+    };
 }
 
 /// Whether the engine keeps something of the read `c`, which it would then do again were `c`
@@ -967,6 +1132,13 @@ fn writesFiles(c: *const api.ReadCall) bool {
             .list, .inspect => false,
         },
         .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .panels => false,
+    };
+}
+
+fn isSecretCall(c: *const api.MutationCall) bool {
+    return switch (api.tagOf(api.MutationCall, c)) {
+        .secrets => true,
+        .computers, .network, .checkpoints, .links, .ports, .extensions => false,
     };
 }
 
@@ -1038,13 +1210,15 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
     };
     // Validation reads the call as the engine seals it; the key only changes the digest.
     const key: [32]u8 = @splat(0);
-    // `seal` wipes the decoded request; the sealed body is wiped here.
-    defer std.crypto.secureZero(u8, &check.sealed);
+    // `seal` wipes the decoded request; wipe only the sealed slice written into `check.sealed`.
+    var sealed_len: usize = @min(check.sealed.len, body.len + 64);
+    defer std.crypto.secureZero(u8, check.sealed[0..sealed_len]);
     const sealed = api.seal(&key, header, body, &check.sealed, &check.request, 0) catch |err| switch (err) {
         error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .invalid_input,
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .invalid_input,
         error.NoSpace => return .invalid_input,
     };
+    sealed_len = sealed.body.len;
     const raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header, .sealed = sealed.body } };
     _ = input.validate(&raw) catch |err| switch (err) {
         error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return input.refusal(err),
@@ -1055,41 +1229,128 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
 /// The most bytes an answer in several messages may hold.
 const answer_size_max: usize = 64 << 20;
 
-/// The part of an answer in several replies a reply carries, when it carries one: of an
-/// export's text, or of the JSON text of an extensions or a panels read.
-fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
-    return switch (api.tagOf(api.ReadReply, reply)) {
-        .receipts_export => {
-            const e = api.constCaseOf(api.ReadReply, "receipts_export", reply);
-            return switch (api.tagOf(api.ExportResult, e)) {
-                .text => api.constCaseOf(api.ExportResult, "text", e),
-                .written => null,
-            };
-        },
-        .extensions_list => api.constCaseOf(api.ReadReply, "extensions_list", reply),
-        .extensions_inspect => api.constCaseOf(api.ReadReply, "extensions_inspect", reply),
-        .extensions_import => null,
-        .panels_list => api.constCaseOf(api.ReadReply, "panels_list", reply),
-        .panels_show => api.constCaseOf(api.ReadReply, "panels_show", reply),
-        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => null,
-        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => null,
-        .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .refused => null,
-    };
+const ChunkStream = enum {
+    state,
+    receipts_export,
+    extensions_list,
+    extensions_inspect,
+    panels_list,
+    panels_show,
+};
+
+const SliceChunk = struct { index: u16, count: u16, bytes: []const u8 };
+
+comptime {
+    const sc = @typeInfo(api.StateChunk).@"struct".field_names;
+    if (sc.len != 5 or !std.mem.eql(u8, sc[0], "history") or !std.mem.eql(u8, sc[1], "event_seq") or
+        !std.mem.eql(u8, sc[2], "index") or !std.mem.eql(u8, sc[3], "count") or !std.mem.eql(u8, sc[4], "bytes"))
+    {
+        @compileError("StateChunk wire layout changed");
+    }
+    const ch = @typeInfo(api.Chunk).@"struct".field_names;
+    if (ch.len != 3 or !std.mem.eql(u8, ch[0], "index") or !std.mem.eql(u8, ch[1], "count") or !std.mem.eql(u8, ch[2], "bytes")) {
+        @compileError("Chunk wire layout changed");
+    }
 }
 
-/// Sends a read of `history` on `conn` and puts its answer together. The engine refuses a read of
-/// another history than its own. Sets `sent.*` once the whole request frame has been written.
-fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const api.ReadCall, sent: ?*bool) Error!Answer {
-    const body = api.encodeRead(history, c, conn.buf[api.header_size..]) catch |err| switch (err) {
-        // A read fits in a frame: the protocol checks it when compiling.
-        error.NoSpace => return error.ProtocolViolation,
+fn ensureReplySlot(gpa: std.mem.Allocator, slot: *?*api.ReplyBody) error{OutOfMemory}!*api.ReplyBody {
+    if (slot.*) |r| return r;
+    const r = try gpa.create(api.ReplyBody);
+    slot.* = r;
+    return r;
+}
+
+fn decodeChunkTail(r: *api.Reader) error{ProtocolViolation}!SliceChunk {
+    const index = r.int(u16) catch |err| return mapDecodeError(err);
+    const count = r.int(u16) catch |err| return mapDecodeError(err);
+    const len = r.int(u16) catch |err| return mapDecodeError(err);
+    if (len > api.ChunkBytes.capacity) return error.ProtocolViolation;
+    const bytes = r.take(len) catch |err| return mapDecodeError(err);
+    r.finish() catch |err| return mapDecodeError(err);
+    return .{ .index = index, .count = count, .bytes = bytes };
+}
+
+fn decodeStateChunkSlice(body: []const u8) error{ProtocolViolation}!SliceChunk {
+    var r: api.Reader = .{ .bytes = body };
+    _ = r.int(u128) catch |err| return mapDecodeError(err);
+    _ = r.int(u64) catch |err| return mapDecodeError(err);
+    return decodeChunkTail(&r);
+}
+
+const ReplyChunk = struct { stream: ChunkStream, chunk: SliceChunk };
+
+/// Parses a chunked `.reply` directly out of `body` without allocating or decoding `api.ReplyBody`.
+/// Returns `null` when the reply is a single non-chunked `ReadReply`.
+fn decodeReplyChunkSlice(body: []const u8) error{ProtocolViolation}!?ReplyChunk {
+    var r: api.Reader = .{ .bytes = body };
+    const top = std.enums.fromInt(std.meta.Tag(api.ReplyBody), r.int(u8) catch |err| return mapDecodeError(err)) orelse return error.ProtocolViolation;
+    switch (top) {
+        .read => {},
+        .call, .stop_engine => return error.ProtocolViolation,
+    }
+    const rtag = std.enums.fromInt(std.meta.Tag(api.ReadReply), r.int(u8) catch |err| return mapDecodeError(err)) orelse return error.ProtocolViolation;
+    const stream: ChunkStream = switch (rtag) {
+        .receipts_export => blk: {
+            const etag = std.enums.fromInt(std.meta.Tag(api.ExportResult), r.int(u8) catch |err| return mapDecodeError(err)) orelse return error.ProtocolViolation;
+            switch (etag) {
+                .text => break :blk .receipts_export,
+                .written => return null,
+            }
+        },
+        .extensions_list => .extensions_list,
+        .extensions_inspect => .extensions_inspect,
+        .panels_list => .panels_list,
+        .panels_show => .panels_show,
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return null,
+        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return null,
+        .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .extensions_import, .refused => return null,
     };
-    socket.sendRawVersioned(conn.fd, conn.buf, conn.negotiated_version, .read, 0, 0, &conn.nonce, body.len) catch |err| switch (err) {
+    return .{ .stream = stream, .chunk = try decodeChunkTail(&r) };
+}
+
+fn appendChunk(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    stream: *?ChunkStream,
+    expected: *u16,
+    index: *u16,
+    kind: ChunkStream,
+    chunk: SliceChunk,
+) Error!?[]u8 {
+    if (chunk.index != index.*) return error.ProtocolViolation;
+    if (index.* == 0) {
+        stream.* = kind;
+        expected.* = chunk.count;
+    } else {
+        const prev = stream.* orelse return error.ProtocolViolation;
+        if (!std.meta.eql(prev, kind)) return error.ProtocolViolation;
+    }
+    if (chunk.count != expected.* or expected.* == 0) return error.ProtocolViolation;
+    if (out.items.len + chunk.bytes.len > answer_size_max) return error.ProtocolViolation;
+    if (index.* == 0 and expected.* == 1) return try gpa.dupe(u8, chunk.bytes);
+    try out.appendSlice(gpa, chunk.bytes);
+    index.* += 1;
+    if (index.* == expected.*) return try out.toOwnedSlice(gpa);
+    return null;
+}
+
+/// Sends an already-encoded `.read` body in `conn.buf[api.header_size..][0..body_len]` and reads
+/// its answer. Single replies are decoded in place into `reply_slot.*`; chunked replies and `.state`
+/// chunks are sliced directly from `conn.buf` without allocating `ReplyBody` or `StateChunk`.
+fn readBodyOn(
+    gpa: std.mem.Allocator,
+    conn: *Conn,
+    reply_slot: *?*api.ReplyBody,
+    body_len: usize,
+    sent: ?*bool,
+) Error!BorrowedAnswer {
+    socket.sendRawVersioned(conn.fd, conn.buf, conn.negotiated_version, .read, 0, 0, &conn.nonce, body_len) catch |err| switch (err) {
         error.SendFailed => return error.EngineUnreachable,
     };
     if (sent) |flag| flag.* = true;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
+    var stream: ?ChunkStream = null;
     var expected: u16 = 0;
     var index: u16 = 0;
     while (true) {
@@ -1097,44 +1358,27 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
         switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
             .message => |msg| switch (msg.header.kind) {
                 .reply => {
-                    const r = try gpa.create(api.ReplyBody);
-                    defer gpa.destroy(r);
-                    try decodeReply(conn.negotiated_version, &msg, r);
+                    if (try decodeReplyChunkSlice(msg.body)) |rc| {
+                        if (try appendChunk(gpa, &out, &stream, &expected, &index, rc.stream, rc.chunk)) |done| {
+                            return .{ .bytes = done };
+                        }
+                        continue;
+                    }
+                    if (index != 0) return error.ProtocolViolation;
+                    const r = try ensureReplySlot(gpa, reply_slot);
+                    try decodeVersioned(.reply, conn.negotiated_version, &msg, r);
                     const rr = switch (api.tagOf(api.ReplyBody, r)) {
                         .read => api.caseOf(api.ReplyBody, "read", r),
                         .call, .stop_engine => return error.ProtocolViolation,
                     };
-                    // An export's text and a panels read's come in parts, each a reply.
-                    if (exportPart(rr)) |chunk| {
-                        if (chunk.index != index) return error.ProtocolViolation;
-                        if (index == 0) expected = chunk.count;
-                        if (chunk.count != expected or expected == 0) return error.ProtocolViolation;
-                        if (out.items.len + chunk.bytes.len > answer_size_max) return error.ProtocolViolation;
-                        try out.appendSlice(gpa, chunk.bytes.slice());
-                        index += 1;
-                        if (index == expected) return .{ .bytes = try out.toOwnedSlice(gpa) };
-                        continue;
-                    }
-                    if (index != 0) return error.ProtocolViolation;
-                    // The reply is handed out as the `ReadReply` it holds, at the start of it.
-                    const moved = try gpa.create(api.ReadReply);
-                    // Copied byte for byte: an assignment would go through the stack in a debug
-                    // build, and a reply is up to a frame's body.
-                    @memcpy(std.mem.asBytes(moved), std.mem.asBytes(rr));
                     out.deinit(gpa);
-                    return .{ .reply = moved };
+                    return .{ .reply = rr };
                 },
                 .state => {
-                    const chunk = try gpa.create(api.StateChunk);
-                    defer gpa.destroy(chunk);
-                    try decode(.state, &msg, chunk);
-                    if (chunk.index != index) return error.ProtocolViolation;
-                    if (index == 0) expected = chunk.count;
-                    if (chunk.count != expected or expected == 0) return error.ProtocolViolation;
-                    if (out.items.len + chunk.bytes.len > answer_size_max) return error.ProtocolViolation;
-                    try out.appendSlice(gpa, chunk.bytes.slice());
-                    index += 1;
-                    if (index == expected) return .{ .bytes = try out.toOwnedSlice(gpa) };
+                    const chunk = try decodeStateChunkSlice(msg.body);
+                    if (try appendChunk(gpa, &out, &stream, &expected, &index, .state, chunk)) |done| {
+                        return .{ .bytes = done };
+                    }
                 },
                 .hello, .welcome, .register, .registered, .request, .read, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
             },
@@ -1146,7 +1390,15 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
 
 /// Sends a `stop_engine` request pinned to `history` on `conn`. Sets `sent.*` once the whole
 /// frame has been written to the socket.
-fn stopEngineOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, force: bool, app_managed_only: bool, sent: *bool) Error!api.EngineStopReply {
+fn stopEngineOn(
+    gpa: std.mem.Allocator,
+    conn: *Conn,
+    reply_slot: *?*api.ReplyBody,
+    history: api.HistoryId,
+    force: bool,
+    app_managed_only: bool,
+    sent: *bool,
+) Error!api.EngineStopReply {
     const req: api.EngineStop = .{ .history = history, .force = force, .app_managed_only = app_managed_only };
     const body = api.encodeToBuffer(api.EngineStop, &req, conn.buf[api.header_size..]) catch |err| switch (err) {
         error.NoSpace => return error.ProtocolViolation,
@@ -1159,9 +1411,8 @@ fn stopEngineOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, for
     return switch (socket.readFrameVersioned(conn.fd, conn.buf, conn.negotiated_version, &count)) {
         .message => |msg| switch (msg.header.kind) {
             .reply => {
-                const r = try gpa.create(api.ReplyBody);
-                defer gpa.destroy(r);
-                try decodeReply(conn.negotiated_version, &msg, r);
+                const r = try ensureReplySlot(gpa, reply_slot);
+                try decodeVersioned(.reply, conn.negotiated_version, &msg, r);
                 return switch (api.tagOf(api.ReplyBody, r)) {
                     .stop_engine => api.caseOf(api.ReplyBody, "stop_engine", r).*,
                     .call, .read => error.ProtocolViolation,
@@ -1231,40 +1482,6 @@ fn positionOf(next: anytype) u64 {
     };
 }
 
-/// The payload of the read `action` of `group`.
-pub fn ReadPayload(comptime group: []const u8, comptime action: []const u8) type {
-    return @FieldType(@FieldType(api.ReadCall, group), action);
-}
-
-/// The read `action` of `group`, on the heap, its payload left for the caller to fill through
-/// `readPayload`; the caller destroys it. An `api.ReadCall` is the size of its largest case, an
-/// extension's manifest: built on the stack, it would take that much of the stack of a thread an
-/// app starts (512 KiB on macOS) in a debug build, and a copy more in each call it is handed to.
-pub fn newRead(gpa: std.mem.Allocator, comptime group: []const u8, comptime action: []const u8) error{OutOfMemory}!*api.ReadCall {
-    const c = try gpa.create(api.ReadCall);
-    // Each case is set where it is, never built apart and copied in.
-    c.* = @unionInit(api.ReadCall, group, undefined);
-    const in = api.caseOf(api.ReadCall, group, c);
-    in.* = @unionInit(@FieldType(api.ReadCall, group), action, undefined);
-    return c;
-}
-
-/// The payload of `c`, a read of `action` of `group`.
-pub fn readPayload(comptime group: []const u8, comptime action: []const u8, c: *api.ReadCall) *ReadPayload(group, action) {
-    return api.caseOf(@FieldType(api.ReadCall, group), action, api.caseOf(api.ReadCall, group, c));
-}
-
-/// The read of `action` of `group` with `payload`, on the heap through `newRead`, for a payload
-/// small enough to be handed by value; the caller destroys it.
-pub fn newReadOf(gpa: std.mem.Allocator, comptime group: []const u8, comptime action: []const u8, payload: ReadPayload(group, action)) error{OutOfMemory}!*api.ReadCall {
-    const c = try newRead(gpa, group, action);
-    readPayload(group, action, c).* = payload;
-    return c;
-}
-
-/// The snapshot read, which has no payload: built once, never on a caller's stack.
-const snapshot_call: api.ReadCall = .{ .engine = .snapshot };
-
 /// The group and the action of the read a reply of the kind `tag` answers: the reply is named
 /// `<group>_<action>`.
 fn readNameOf(comptime tag: std.meta.Tag(api.ReadReply)) struct { []const u8, []const u8 } {
@@ -1278,26 +1495,22 @@ fn readNameOf(comptime tag: std.meta.Tag(api.ReadReply)) struct { []const u8, []
 /// `next` goes into the read of the page after, and must be a step past the one before. The C
 /// interface and the `ravine` command both read pages through it, so they hand out the same rows.
 pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
+    const names = comptime readNameOf(tag);
+    const group_tag = comptime @field(std.meta.Tag(api.ReadCall), names[0]);
+    const action_tag = comptime @field(std.meta.Tag(@FieldType(api.ReadCall, names[0])), names[1]);
     return struct {
         const Self = @This();
         pub const Page = PageOf(tag);
         pub const Row = @FieldType(Page, "rows").Item;
-        const group = readNameOf(tag)[0];
-        const action = readNameOf(tag)[1];
         /// What the read of the first page asks: its `after` is null. Each page's `next` goes
         /// into the `after` of the read of the page after.
-        pub const Query = ReadPayload(group, action);
+        pub const Query = api.ReadActionPayload(group_tag, action_tag);
 
         reads: *ReadClient,
         query: Query,
-        /// The read sent for each page, on the heap (`newRead`), made with the first.
-        call: ?*api.ReadCall = null,
         pages: usize = 0,
         last: ?u64 = null,
         ended: bool = false,
-        /// The reply that holds the page handed out last, on the heap: a page is up to a
-        /// frame's body.
-        reply: ?*api.ReadReply = null,
 
         /// The pages of `first`, which asks for the first page: its `after` is null.
         pub fn init(reads: *ReadClient, first: Query) Self {
@@ -1305,31 +1518,17 @@ pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
             return .{ .reads = reads, .query = first };
         }
 
-        pub fn deinit(self: *Self) void {
-            self.release();
-            if (self.call) |c| self.reads.gpa.destroy(c);
-            self.call = null;
-        }
+        pub fn deinit(_: *Self) void {}
 
-        fn release(self: *Self) void {
-            if (self.reply) |r| self.reads.gpa.destroy(r);
-            self.reply = null;
-        }
-
-        /// The next page, held until the next call or `deinit`; null after the last one. A
-        /// refusal of the engine ends the pages. A reply that is not a page of this read, a page
-        /// that does not move past the one before, or more than `pages_max` pages, is
-        /// `ProtocolViolation`.
+        /// The next page, borrowed from `reads.reply` until the next call or `reads` operation;
+        /// null after the last one. A refusal of the engine ends the pages. A reply that is not a
+        /// page of this read, a page that does not move past the one before, or more than
+        /// `pages_max` pages, is `ProtocolViolation`.
         pub fn next(self: *Self) Error!?Result(*const Page) {
-            self.release();
             if (self.ended) return null;
             if (self.pages == pages_max) return error.ProtocolViolation;
             self.pages += 1;
-            const c = self.call orelse try newRead(self.reads.gpa, group, action);
-            self.call = c;
-            readPayload(group, action, c).* = self.query;
-            const r = try self.reads.readReply(c);
-            self.reply = r;
+            const r = try self.reads.readActionReplyBorrowed(group_tag, action_tag, &self.query);
             const page = switch (replyAs(tag, r)) {
                 .answer => |p| p,
                 .refused => |code| {
@@ -1352,154 +1551,82 @@ pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
     };
 }
 
-/// The lines of a record query, page after page, each page going on after the last line of the
-/// one before, until no line is left or the query's limit is reached. Each page is the lines as
-/// the engine stores them, each with its newline.
-pub const RecordPages = struct {
-    reads: *ReadClient,
-    /// The query of the next page.
-    query: api.RecordQuery,
-    /// The read sent for each page, on the heap (`newRead`), made with the first.
-    call: ?*api.ReadCall = null,
-    /// The limit the query was given: how many lines in all.
-    limit: ?u32,
-    lines: u64 = 0,
-    pages: usize = 0,
-    ended: bool = false,
-    /// The reply that holds the lines handed out last, on the heap.
-    reply: ?*api.ReadReply = null,
+const LinePageKind = enum { record_query, record_opinions };
 
-    /// The pages of `query`, from the line after its `after_seq`.
-    pub fn init(reads: *ReadClient, query: api.RecordQuery) RecordPages {
-        return .{ .reads = reads, .query = query, .limit = query.limit };
-    }
+/// Line-paged reads (`record.query` and `record.opinions`), page after page, advancing the cursor
+/// after each page until EOF or `limit` is reached.
+pub fn LinePages(comptime kind: LinePageKind) type {
+    const action: std.meta.Tag(api.RecordRead) = switch (kind) {
+        .record_query => .query,
+        .record_opinions => .opinions,
+    };
+    const reply_tag: std.meta.Tag(api.ReadReply) = switch (kind) {
+        .record_query => .record_query,
+        .record_opinions => .record_opinions,
+    };
+    const cursor_field = switch (kind) {
+        .record_query => "after_seq",
+        .record_opinions => "after_line",
+    };
+    const Query = api.ReadActionPayload(.record, action);
+    return struct {
+        const Self = @This();
+        pub const QueryType = Query;
 
-    pub fn deinit(self: *RecordPages) void {
-        self.release();
-        if (self.call) |c| self.reads.gpa.destroy(c);
-        self.call = null;
-    }
+        reads: *ReadClient,
+        query: Query,
+        limit: ?u32,
+        lines: u64 = 0,
+        pages: usize = 0,
+        ended: bool = false,
 
-    fn release(self: *RecordPages) void {
-        if (self.reply) |r| self.reads.gpa.destroy(r);
-        self.reply = null;
-    }
+        pub fn init(reads: *ReadClient, query: Query) Self {
+            return .{ .reads = reads, .query = query, .limit = query.limit };
+        }
 
-    /// The next page's lines, held until the next call or `deinit`; null after the last page.
-    /// A query of no line is still asked of the engine: it still names a computer it does not
-    /// hold, or a record that does not read. A reply that is not a page of lines, a page that
-    /// does not go on past the line the query went on from, or more than `pages_max` pages, is
-    /// `ProtocolViolation`.
-    pub fn next(self: *RecordPages) Error!?Result([]const u8) {
-        self.release();
-        if (self.ended) return null;
-        if (self.pages == pages_max) return error.ProtocolViolation;
-        self.pages += 1;
-        const c = self.call orelse try newRead(self.reads.gpa, "record", "query");
-        self.call = c;
-        readPayload("record", "query", c).* = self.query;
-        const r = try self.reads.readReply(c);
-        self.reply = r;
-        const page = switch (replyAs(.record_query, r)) {
-            .answer => |p| p,
-            .refused => |code| {
-                self.ended = true;
-                return .{ .refused = code };
-            },
-            .other => return error.ProtocolViolation,
-        };
-        const text = page.lines.slice();
-        self.lines += std.mem.count(u8, text, "\n");
-        const q = &self.query;
-        const n = page.next_seq orelse {
-            self.ended = true;
-            return .{ .ok = text };
-        };
-        if (self.limit) |lim| {
-            if (self.lines >= lim) {
+        pub fn deinit(_: *Self) void {}
+
+        pub fn next(self: *Self) Error!?Result([]const u8) {
+            if (self.ended) return null;
+            if (self.pages == pages_max) return error.ProtocolViolation;
+            self.pages += 1;
+            const r = try self.reads.readActionReplyBorrowed(.record, action, &self.query);
+            const page = switch (replyAs(reply_tag, r)) {
+                .answer => |p| p,
+                .refused => |code| {
+                    self.ended = true;
+                    return .{ .refused = code };
+                },
+                .other => return error.ProtocolViolation,
+            };
+            const text = page.lines.slice();
+            self.lines += std.mem.count(u8, text, "\n");
+            const n = page.next_seq orelse {
                 self.ended = true;
                 return .{ .ok = text };
+            };
+            if (self.limit) |lim| {
+                if (self.lines >= lim) {
+                    self.ended = true;
+                    return .{ .ok = text };
+                }
             }
-        }
-        // A page that does not move past the line the query went on from would be asked for
-        // again for ever.
-        if (q.after_seq) |before| {
-            if (n <= before) return error.ProtocolViolation;
-        }
-        q.after_seq = n;
-        if (self.limit) |lim| q.limit = lim - @as(u32, @intCast(self.lines));
-        return .{ .ok = text };
-    }
-};
-
-/// The lines of a matcher opinions query, page after page, each page going on after the last
-/// 1-based line number of the one before, until EOF or the query's limit is reached.
-pub const OpinionsPages = struct {
-    reads: *ReadClient,
-    /// The query of the next page.
-    query: api.OpinionsQuery,
-    /// The read sent for each page, on the heap (`newRead`), made with the first.
-    call: ?*api.ReadCall = null,
-    limit: ?u32,
-    lines: u64 = 0,
-    pages: usize = 0,
-    ended: bool = false,
-    reply: ?*api.ReadReply = null,
-
-    pub fn init(reads: *ReadClient, query: api.OpinionsQuery) OpinionsPages {
-        return .{ .reads = reads, .query = query, .limit = query.limit };
-    }
-
-    pub fn deinit(self: *OpinionsPages) void {
-        self.release();
-        if (self.call) |c| self.reads.gpa.destroy(c);
-        self.call = null;
-    }
-
-    fn release(self: *OpinionsPages) void {
-        if (self.reply) |r| self.reads.gpa.destroy(r);
-        self.reply = null;
-    }
-
-    pub fn next(self: *OpinionsPages) Error!?Result([]const u8) {
-        self.release();
-        if (self.ended) return null;
-        if (self.pages == pages_max) return error.ProtocolViolation;
-        self.pages += 1;
-        const c = self.call orelse try newRead(self.reads.gpa, "record", "opinions");
-        self.call = c;
-        readPayload("record", "opinions", c).* = self.query;
-        const r = try self.reads.readReply(c);
-        self.reply = r;
-        const page = switch (replyAs(.record_opinions, r)) {
-            .answer => |p| p,
-            .refused => |code| {
-                self.ended = true;
-                return .{ .refused = code };
-            },
-            .other => return error.ProtocolViolation,
-        };
-        const text = page.lines.slice();
-        self.lines += std.mem.count(u8, text, "\n");
-        const q = &self.query;
-        const n = page.next_seq orelse {
-            self.ended = true;
+            const cursor = &@field(self.query, cursor_field);
+            if (cursor.*) |before| {
+                if (n <= before) return error.ProtocolViolation;
+            }
+            cursor.* = n;
+            if (self.limit) |lim| self.query.limit = lim - @as(u32, @intCast(self.lines));
             return .{ .ok = text };
-        };
-        if (self.limit) |lim| {
-            if (self.lines >= lim) {
-                self.ended = true;
-                return .{ .ok = text };
-            }
         }
-        if (q.after_line) |before| {
-            if (n <= before) return error.ProtocolViolation;
-        }
-        q.after_line = n;
-        if (self.limit) |lim| q.limit = lim - @as(u32, @intCast(self.lines));
-        return .{ .ok = text };
-    }
-};
+    };
+}
+
+/// The lines of a record query, page after page.
+pub const RecordPages = LinePages(.record_query);
+
+/// The lines of a matcher opinions query, page after page.
+pub const OpinionsPages = LinePages(.record_opinions);
 
 // ---------------------------------------------------------------------------------------------
 // Following
@@ -1615,7 +1742,13 @@ pub const Follower = struct {
     /// connection, so the next `poll` starts again; what the follower shows stays as it was.
     fn resync(self: *Follower) Error!void {
         errdefer self.conn.close();
-        const snap = switch (try snapshotOn(self.gpa, self.conn.negotiated_version, try readOn(self.gpa, &self.conn, self.conn.history, &.{ .engine = .snapshot }, null))) {
+        const body = api.encodeReadAction(self.conn.history, .engine, .snapshot, &{}, self.conn.buf[api.header_size..]) catch |err| switch (err) {
+            error.NoSpace => return error.ProtocolViolation,
+        };
+        var tmp_reply: ?*api.ReplyBody = null;
+        defer if (tmp_reply) |r| self.gpa.destroy(r);
+        const got = try readBodyOn(self.gpa, &self.conn, &tmp_reply, body.len, null);
+        const snap = switch (try snapshotFromBorrowed(self.gpa, self.conn.negotiated_version, got)) {
             .ok => |p| p,
             .refused => return error.ProtocolViolation,
         };
@@ -1691,7 +1824,7 @@ pub const Follower = struct {
     /// Takes the events of one message. Each goes to the core's follower, which applies an
     /// input only once it is whole and leaves the state as it was when any of it fails.
     fn receive(self: *Follower, msg: *const socket.Message) Error!void {
-        decodeEvents(self.conn.negotiated_version, msg, self.events) catch |err| switch (err) {
+        decodeVersioned(.events, self.conn.negotiated_version, msg, self.events) catch |err| switch (err) {
             error.ProtocolViolation => return self.lost(),
         };
         for (self.events.records.constSlice()) |*record| {
@@ -3247,4 +3380,14 @@ test "client handshake offers versions_read by default, accepts negotiated v8 we
         thread.join();
         try testing.expectEqual(@as(u16, 10), listener.seen_header_version);
     }
+}
+
+test "appendChunk rejects mixed chunk stream kinds with ProtocolViolation" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var stream: ?ChunkStream = null;
+    var expected: u16 = 0;
+    var index: u16 = 0;
+    try testing.expectEqual(@as(?[]u8, null), try appendChunk(testing.allocator, &out, &stream, &expected, &index, .state, .{ .index = 0, .count = 2, .bytes = "ab" }));
+    try testing.expectError(error.ProtocolViolation, appendChunk(testing.allocator, &out, &stream, &expected, &index, .panels_list, .{ .index = 1, .count = 2, .bytes = "cd" }));
 }

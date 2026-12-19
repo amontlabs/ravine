@@ -49,6 +49,7 @@ pub const build_hosts_max = 64;
 pub const build_hosts_entries_max = 128;
 pub const pkg_downloads_max = 4;
 pub const pkg_hosts_max = 8;
+pub const pkg_unfree_names_max = 16;
 
 /// What a cached disk's `meta.json` records beside its content hash: primary nixpkgs commit and
 /// Nix version. Production code never fixes a default nixpkgs commit (`nix-under-recipes-v2`).
@@ -145,6 +146,9 @@ pub const ResolvedPackage = struct {
         nixpkgs: struct {
             nixpkgs_index: u8 = 0,
             unfree: bool = false,
+            /// Actual Nix derivation `lib.getName` values (the package's `pname` plus any unfree
+            /// transitive inputs) allowed in `config.allowUnfreePredicate`. Empty falls back to `name`.
+            unfree_names: []const []const u8 = &.{},
             arm64: ?NixpkgsArch = null,
             x86_64: ?NixpkgsArch = null,
         },
@@ -238,6 +242,7 @@ pub const OwnedResolved = struct {
                 .nixpkgs => |n| .{ .nixpkgs = .{
                     .nixpkgs_index = n.nixpkgs_index,
                     .unfree = n.unfree,
+                    .unfree_names = try cloneStringSlice(a, n.unfree_names),
                     .arm64 = if (n.arm64) |na| try cloneNixpkgsArch(a, na) else null,
                     .x86_64 = if (n.x86_64) |na| try cloneNixpkgsArch(a, na) else null,
                 } },
@@ -253,18 +258,31 @@ pub const OwnedResolved = struct {
         };
     }
 
-    fn cloneNixpkgsArch(a: std.mem.Allocator, src: NixpkgsArch) error{OutOfMemory}!NixpkgsArch {
-        const dls = try a.alloc([]const u8, src.downloads.len);
-        for (src.downloads, dls) |u, *dst| dst.* = try a.dupe(u8, u);
-        return .{ .prebuilt = src.prebuilt, .downloads = dls };
+    pub fn cloneStringSlice(a: std.mem.Allocator, src: []const []const u8) error{OutOfMemory}![]const []const u8 {
+        if (src.len == 0) return &.{};
+        const out = try a.alloc([]const u8, src.len);
+        for (src, out) |s, *dst| dst.* = try a.dupe(u8, s);
+        return out;
     }
 
-    fn cloneDirectArch(a: std.mem.Allocator, src: DirectArch) error{OutOfMemory}!DirectArch {
-        const hs = try a.alloc([]const u8, src.hosts.len);
-        for (src.hosts, hs) |h, *dst| dst.* = try a.dupe(u8, h);
-        return .{ .url = try a.dupe(u8, src.url), .sha256 = src.sha256, .hosts = hs };
+    pub fn cloneNixpkgsArch(a: std.mem.Allocator, src: NixpkgsArch) error{OutOfMemory}!NixpkgsArch {
+        return .{ .prebuilt = src.prebuilt, .downloads = try cloneStringSlice(a, src.downloads) };
+    }
+
+    pub fn cloneDirectArch(a: std.mem.Allocator, src: DirectArch) error{OutOfMemory}!DirectArch {
+        return .{ .url = try a.dupe(u8, src.url), .sha256 = src.sha256, .hosts = try cloneStringSlice(a, src.hosts) };
     }
 };
+
+/// Whether `name` is a safe Nix derivation `pname` (`lib.getName`) for `allowUnfreePredicate`.
+pub fn validUnfreeName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |ch| {
+        if (ch < 0x21 or ch > 0x7e) return false;
+        if (ch == '"' or ch == '\\' or ch == '$' or ch == ';') return false;
+    }
+    return true;
+}
 
 /// Validates that `resolved` is well-formed and matches `recipe` strictly.
 pub fn validateResolved(recipe: *const Recipe, resolved: *const Resolved) bool {
@@ -293,6 +311,11 @@ pub fn validateResolved(recipe: *const Recipe, resolved: *const Resolved) bool {
                 if (ln.nixpkgs_index >= resolved.nixpkgs.len) return false;
                 if (orig.rev) |want_rev| {
                     if (!std.mem.eql(u8, &resolved.nixpkgs[ln.nixpkgs_index].rev, want_rev)) return false;
+                }
+                if (!ln.unfree and ln.unfree_names.len != 0) return false;
+                if (ln.unfree_names.len > pkg_unfree_names_max) return false;
+                for (ln.unfree_names) |un| {
+                    if (!validUnfreeName(un)) return false;
                 }
                 if (ln.arm64 == null and ln.x86_64 == null) return false;
                 for ([_]?NixpkgsArch{ ln.arm64, ln.x86_64 }) |maybe| {
@@ -666,10 +689,27 @@ pub fn writeFlake(w: *Writer, recipe: *const Recipe, resolved: *const Resolved) 
                     \\            system = "{s}";
                     \\            config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs_{c}.lib.getName pkg) [
                 , .{ id, id, arch.nixSystem(), id });
+                var emitted: [256][]const u8 = undefined;
+                var emitted_len: usize = 0;
                 for (resolved.packages) |*lp| {
                     switch (lp.kind) {
                         .nixpkgs => |n| if (n.nixpkgs_index == idx and n.unfree) {
-                            try w.print(" \"{s}\"", .{lp.name});
+                            const names: []const []const u8 = if (n.unfree_names.len != 0) n.unfree_names else &.{lp.name};
+                            for (names) |uname| {
+                                var seen = false;
+                                for (emitted[0..emitted_len]) |had| {
+                                    if (std.mem.eql(u8, had, uname)) {
+                                        seen = true;
+                                        break;
+                                    }
+                                }
+                                if (seen) continue;
+                                if (emitted_len < emitted.len) {
+                                    emitted[emitted_len] = uname;
+                                    emitted_len += 1;
+                                }
+                                try w.print(" \"{s}\"", .{uname});
+                            }
                         },
                         .direct => {},
                     }
@@ -781,6 +821,12 @@ fn writeLockBody(jw: *std.json.Stringify, recipe: *const Recipe, resolved: *cons
                 try jw.write(&id_str);
                 try jw.objectField("licence");
                 try jw.write(if (n.unfree) "unfree" else "free");
+                if (n.unfree_names.len != 0) {
+                    try jw.objectField("unfree_names");
+                    try jw.beginArray();
+                    for (n.unfree_names) |un| try jw.write(un);
+                    try jw.endArray();
+                }
                 for (std.enums.values(Arch)) |arch| {
                     const na = lp.nixpkgsArch(arch) orelse continue;
                     try jw.objectField(arch.name());
@@ -926,6 +972,7 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
         version: []const u8,
         nixpkgs: ?[]const u8 = null,
         licence: ?[]const u8 = null,
+        unfree_names: ?[]const []const u8 = null,
         bin: ?[]const u8 = null,
         arm64: ?ArchJson = null,
         x86_64: ?ArchJson = null,
@@ -981,16 +1028,19 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
                 if (idx >= commits.len) return error.BadLock;
                 const lic = pj.licence orelse return error.BadLock;
                 const unfree = if (std.mem.eql(u8, lic, "unfree")) true else if (std.mem.eql(u8, lic, "free")) false else return error.BadLock;
+                const raw_un = pj.unfree_names orelse &[_][]const u8{};
+                if (raw_un.len > pkg_unfree_names_max) return error.BadLock;
                 dst.kind = .{ .nixpkgs = .{
                     .nixpkgs_index = idx,
                     .unfree = unfree,
+                    .unfree_names = try OwnedResolved.cloneStringSlice(a, raw_un),
                     .arm64 = if (pj.arm64) |aj| (try parseNixpkgsArchJson(a, aj)) else null,
                     .x86_64 = if (pj.x86_64) |aj| (try parseNixpkgsArchJson(a, aj)) else null,
                 } };
             },
             .github => |g| {
                 if (!std.mem.eql(u8, pj.origin, "github")) return error.LockMismatch;
-                if (pj.nixpkgs != null or pj.licence != null) return error.BadLock;
+                if (pj.nixpkgs != null or pj.licence != null or pj.unfree_names != null) return error.BadLock;
                 const r = pj.repo orelse return error.BadLock;
                 if (!std.mem.eql(u8, r, g.repo)) return error.LockMismatch;
                 const bin = pj.bin orelse return error.BadLock;
@@ -1002,7 +1052,7 @@ pub fn verifyLock(gpa: std.mem.Allocator, recipe: *const Recipe, lock_text: []co
             },
             .url => {
                 if (!std.mem.eql(u8, pj.origin, "url")) return error.LockMismatch;
-                if (pj.nixpkgs != null or pj.licence != null or pj.repo != null) return error.BadLock;
+                if (pj.nixpkgs != null or pj.licence != null or pj.unfree_names != null or pj.repo != null) return error.BadLock;
                 const bin = pj.bin orelse return error.BadLock;
                 if (!std.mem.eql(u8, bin, rp.binPath())) return error.LockMismatch;
                 dst.kind = .{ .direct = .{

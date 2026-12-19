@@ -1,6 +1,6 @@
 // Single-view Workshop body: interactive particle sculpture, 7 capability areas (orthogonal Area × Status),
 // and the links to the community's proposals on GitHub.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { entryGitHubUrl, entryNotesGitHubUrl, PROPOSALS_URL, PROPOSE_URL } from './links';
 import { Markdown } from './Markdown';
 import { featureBadge, featurePip, pillarForPart } from './plan';
@@ -142,23 +142,38 @@ export function ProductView({
     }
   }, [onSearch, onSelectArea, scrollAreaIntoView]);
 
+  const handleSelectSearchArea = useCallback((id: string) => {
+    onSearch('');
+    onSelectArea(id);
+  }, [onSearch, onSelectArea]);
+
   const trimmed = search.trim();
   const needle = trimmed.toLowerCase();
-  const activePillar: PillarGroup | null = areaId ? plan.pillars.find((p) => p.id === areaId) ?? null : null;
+  const activePillar: PillarGroup | null = useMemo(
+    () => (areaId ? plan.pillars.find((p) => p.id === areaId) ?? null : null),
+    [areaId, plan.pillars],
+  );
 
   const statusLens: 'all' | 'built' | 'planned' = lens === 'built' ? 'built' : lens === 'planned' ? 'planned' : 'all';
 
   const scopeFeatures = activePillar ? activePillar.features : plan.activeFeatures;
-  const builtScope = scopeFeatures.filter((f) => f.status === 'built');
-  const plannedScope = scopeFeatures.filter((f) => f.status !== 'built');
+  const builtScope = useMemo(() => scopeFeatures.filter((f) => f.status === 'built'), [scopeFeatures]);
+  const plannedScope = useMemo(() => scopeFeatures.filter((f) => f.status !== 'built'), [scopeFeatures]);
+  const sortedBuiltScope = useMemo(() => sortFeatures(builtScope), [builtScope]);
+  const sortedPlannedScope = useMemo(() => sortFeatures(plannedScope), [plannedScope]);
+  const sortedPillarFeatures = useMemo(
+    () => (activePillar ? sortFeatures(activePillar.features) : []),
+    [activePillar],
+  );
 
-  const searchMatches: Row[] = needle
-    ? sortFeatures(plan.activeFeatures).filter((f) => {
-        const partTitle = f.part ? plan.partById.get(f.part)?.part.title ?? '' : '';
-        const pilTitle = pillarForPart(plan, f.part)?.title ?? '';
-        return matchesSearch(f, needle, partTitle, pilTitle);
-      })
-    : [];
+  const searchMatches: Row[] = useMemo(() => {
+    if (!needle) return [];
+    return sortFeatures(plan.activeFeatures).filter((f) => {
+      const partTitle = f.part ? plan.partById.get(f.part)?.part.title ?? '' : '';
+      const pilTitle = pillarForPart(plan, f.part)?.title ?? '';
+      return matchesSearch(f, needle, partTitle, pilTitle);
+    });
+  }, [needle, plan]);
 
   let headTitle = 'Capabilities';
   if (needle) {
@@ -285,7 +300,7 @@ export function ProductView({
               plan={plan}
               openRows={openRows}
               onToggleRow={onToggleRow}
-              onSelectArea={(id) => { onSearch(''); onSelectArea(id); }}
+              onSelectArea={handleSelectSearchArea}
               notes={notes}
             />
           ) : (
@@ -303,9 +318,9 @@ export function ProductView({
             </div>
 
             {statusLens === 'built' ? (
-              builtScope.length > 0 ? (
+              sortedBuiltScope.length > 0 ? (
                 <FeatureRowList
-                  rows={sortFeatures(builtScope)}
+                  rows={sortedBuiltScope}
                   plan={plan}
                   openRows={openRows}
                   onToggleRow={onToggleRow}
@@ -318,9 +333,9 @@ export function ProductView({
                 <p className="ws-empty">No features in {activePillar.title} are marked built yet.</p>
               )
             ) : statusLens === 'planned' ? (
-              plannedScope.length > 0 ? (
+              sortedPlannedScope.length > 0 ? (
                 <FeatureRowList
-                  rows={sortFeatures(plannedScope)}
+                  rows={sortedPlannedScope}
                   plan={plan}
                   openRows={openRows}
                   onToggleRow={onToggleRow}
@@ -334,7 +349,7 @@ export function ProductView({
               )
             ) : (
               <GroupedFeatureList
-                rows={sortFeatures(activePillar.features)}
+                rows={sortedPillarFeatures}
                 plan={plan}
                 openRows={openRows}
                 onToggleRow={onToggleRow}
@@ -344,9 +359,9 @@ export function ProductView({
             )}
           </div>
         ) : statusLens === 'built' ? (
-          builtScope.length > 0 ? (
+          sortedBuiltScope.length > 0 ? (
             <FeatureRowList
-              rows={sortFeatures(builtScope)}
+              rows={sortedBuiltScope}
               plan={plan}
               openRows={openRows}
               onToggleRow={onToggleRow}
@@ -358,9 +373,9 @@ export function ProductView({
             <p className="ws-empty">No features are marked built yet.</p>
           )
         ) : statusLens === 'planned' ? (
-          plannedScope.length > 0 ? (
+          sortedPlannedScope.length > 0 ? (
             <FeatureRowList
-              rows={sortFeatures(plannedScope)}
+              rows={sortedPlannedScope}
               plan={plan}
               openRows={openRows}
               onToggleRow={onToggleRow}
@@ -445,7 +460,7 @@ export function ProductView({
   );
 }
 
-function GroupedFeatureList({
+const GroupedFeatureList = memo(function GroupedFeatureList({
   rows,
   plan,
   openRows,
@@ -460,14 +475,16 @@ function GroupedFeatureList({
   onSelectArea: (areaId: string) => void;
   notes: NotesLoader;
 }) {
-  const built = rows.filter((r) => r.status === 'built');
-  const building = rows.filter((r) => r.status === 'building');
-  const planned = rows.filter((r) => r.status !== 'built' && r.status !== 'building');
-  const groups = [
-    { key: 'built', label: 'Built', rows: built },
-    { key: 'building', label: 'Building', rows: building },
-    { key: 'planned', label: 'Planned', rows: planned },
-  ].filter((g) => g.rows.length > 0);
+  const groups = useMemo(() => {
+    const built = rows.filter((r) => r.status === 'built');
+    const building = rows.filter((r) => r.status === 'building');
+    const planned = rows.filter((r) => r.status !== 'built' && r.status !== 'building');
+    return [
+      { key: 'built', label: 'Built', rows: built },
+      { key: 'building', label: 'Building', rows: building },
+      { key: 'planned', label: 'Planned', rows: planned },
+    ].filter((g) => g.rows.length > 0);
+  }, [rows]);
 
   if (groups.length <= 1) {
     return (
@@ -506,9 +523,9 @@ function GroupedFeatureList({
       ))}
     </div>
   );
-}
+});
 
-function FeatureRowList({
+const FeatureRowList = memo(function FeatureRowList({
   rows,
   plan,
   openRows,
@@ -576,7 +593,7 @@ function FeatureRowList({
       })}
     </ul>
   );
-}
+});
 
 /** What an open row shows: the feature's text, where it sits, and its notes and file in the plan. */
 function RowPanel({

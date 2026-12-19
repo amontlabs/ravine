@@ -5,6 +5,7 @@
 #include "tlsglue.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,8 @@
 struct stls_ctx {
     SSL_CTX *ctx;
     int server;
+    X509 *ca;
+    EVP_PKEY *leaf_key;
 };
 
 struct stls_conn {
@@ -44,7 +47,19 @@ struct stls_conn {
     char detail[200];
 };
 
-static int g_pq_groups = 0;
+static _Atomic int g_pq_groups = 0;
+
+#if defined(OPENSSL_IS_BORINGSSL)
+#define SUITES_13_NOTE " (fixed by the library)"
+#else
+#define SUITES_13_NOTE ""
+#endif
+#define SETTINGS_PREFIX                                                                                 \
+    "versions TLS 1.2 to 1.3 (1.3 only towards the computer when asked); TLS 1.3 suites " SUITES_13     \
+    SUITES_13_NOTE "; TLS 1.2 suites " SUITES_12 "; groups "
+#define SETTINGS_SUFFIX                                                                                 \
+    "; no compression; no renegotiation; no session tickets; no early data; "                           \
+    "the host's certificate checked against one file of roots and for the host's name, partial wildcards refused"
 
 const char *stls_library(void) {
 #if defined(OPENSSL_IS_BORINGSSL)
@@ -57,19 +72,9 @@ const char *stls_library(void) {
 }
 
 const char *stls_settings(void) {
-    static char text[640];
-    snprintf(text, sizeof text,
-             "versions TLS 1.2 to 1.3 (1.3 only towards the computer when asked); TLS 1.3 suites %s%s; "
-             "TLS 1.2 suites %s; groups %s; no compression; no renegotiation; no session tickets; no early data; "
-             "the host's certificate checked against one file of roots and for the host's name, partial wildcards refused",
-             SUITES_13,
-#if defined(OPENSSL_IS_BORINGSSL)
-             " (fixed by the library)",
-#else
-             "",
-#endif
-             SUITES_12, g_pq_groups ? GROUPS_PQ : GROUPS);
-    return text;
+    return atomic_load_explicit(&g_pq_groups, memory_order_relaxed)
+               ? SETTINGS_PREFIX GROUPS_PQ SETTINGS_SUFFIX
+               : SETTINGS_PREFIX GROUPS SETTINGS_SUFFIX;
 }
 
 static void last_error_text(char *out, size_t len) {
@@ -128,7 +133,7 @@ stls_ctx *stls_ctx_new(int server, const char *roots_pem, int min_tls13, char *e
 #endif
     if (ok) {
         if (SSL_CTX_set1_groups_list(ctx, GROUPS_PQ) == 1) {
-            g_pq_groups = 1;
+            atomic_store_explicit(&g_pq_groups, 1, memory_order_relaxed);
         } else {
             ERR_clear_error();
             ok = SSL_CTX_set1_groups_list(ctx, GROUPS) == 1;
@@ -139,6 +144,7 @@ stls_ctx *stls_ctx_new(int server, const char *roots_pem, int min_tls13, char *e
         SSL_CTX_free(ctx);
         return NULL;
     }
+    SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
     SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_NO_TICKET
 #ifdef SSL_OP_NO_RENEGOTIATION
                                  | SSL_OP_NO_RENEGOTIATION
@@ -173,8 +179,29 @@ stls_ctx *stls_ctx_new(int server, const char *roots_pem, int min_tls13, char *e
     return out;
 }
 
+int stls_ctx_set_server_creds(stls_ctx *ctx, const uint8_t *chain, size_t chain_len,
+                              const uint8_t *key, size_t key_len) {
+    if (!ctx || !ctx->server || !chain || !key) return 0;
+    const unsigned char *p = chain;
+    X509 *ca = d2i_X509(NULL, &p, (long)chain_len);
+    p = key;
+    EVP_PKEY *pkey = d2i_AutoPrivateKey(NULL, &p, (long)key_len);
+    if (!ca || !pkey) {
+        X509_free(ca);
+        EVP_PKEY_free(pkey);
+        return 0;
+    }
+    X509_free(ctx->ca);
+    EVP_PKEY_free(ctx->leaf_key);
+    ctx->ca = ca;
+    ctx->leaf_key = pkey;
+    return 1;
+}
+
 void stls_ctx_free(stls_ctx *ctx) {
     if (!ctx) return;
+    X509_free(ctx->ca);
+    EVP_PKEY_free(ctx->leaf_key);
     SSL_CTX_free(ctx->ctx);
     free(ctx);
 }
@@ -204,15 +231,25 @@ stls_conn *stls_server_new(stls_ctx *ctx, int fd, const uint8_t *leaf, size_t le
     if (!c) return NULL;
     const unsigned char *p = leaf;
     X509 *cert = d2i_X509(NULL, &p, (long)leaf_len);
-    p = chain;
-    X509 *ca = d2i_X509(NULL, &p, (long)chain_len);
-    p = key;
-    EVP_PKEY *pkey = d2i_AutoPrivateKey(NULL, &p, (long)key_len);
+    X509 *ca = ctx->ca;
+    int own_ca = 0;
+    if (!ca && chain) {
+        p = chain;
+        ca = d2i_X509(NULL, &p, (long)chain_len);
+        own_ca = 1;
+    }
+    EVP_PKEY *pkey = ctx->leaf_key;
+    int own_key = 0;
+    if (!pkey && key) {
+        p = key;
+        pkey = d2i_AutoPrivateKey(NULL, &p, (long)key_len);
+        own_key = 1;
+    }
     int ok = cert && ca && pkey && SSL_use_certificate(c->ssl, cert) == 1 &&
              SSL_use_PrivateKey(c->ssl, pkey) == 1 && SSL_add1_chain_cert(c->ssl, ca) == 1;
     X509_free(cert);
-    X509_free(ca);
-    EVP_PKEY_free(pkey);
+    if (own_ca) X509_free(ca);
+    if (own_key) EVP_PKEY_free(pkey);
     if (!ok) {
         last_error_text(c->detail, sizeof c->detail);
         stls_free(c);
@@ -246,9 +283,10 @@ stls_conn *stls_client_new(stls_ctx *ctx, int fd, const char *host, const uint8_
     return c;
 }
 
-// Turns the library's answer to a call into the caller's four cases.
-static int classify(stls_conn *c, int rc, int want_read, int want_write, int failed) {
+// Turns the library's answer to a call into the caller's cases.
+static int classify(stls_conn *c, int rc, int want_read, int want_write, int failed, int zero_is_end) {
     int e = SSL_get_error(c->ssl, rc);
+    if (zero_is_end && e == SSL_ERROR_ZERO_RETURN) return STLS_IO_END;
     c->last_error = e;
     if (e == SSL_ERROR_WANT_READ) return want_read;
     if (e == SSL_ERROR_WANT_WRITE) return want_write;
@@ -265,22 +303,21 @@ int stls_handshake(stls_conn *c) {
     ERR_clear_error();
     int rc = SSL_do_handshake(c->ssl);
     if (rc == 1) return STLS_DONE;
-    return classify(c, rc, STLS_WANT_READ, STLS_WANT_WRITE, STLS_FAILED);
+    return classify(c, rc, STLS_WANT_READ, STLS_WANT_WRITE, STLS_FAILED, 0);
 }
 
 int stls_read(stls_conn *c, void *buf, int len) {
     ERR_clear_error();
     int rc = SSL_read(c->ssl, buf, len);
     if (rc > 0) return rc;
-    if (SSL_get_error(c->ssl, rc) == SSL_ERROR_ZERO_RETURN) return STLS_IO_END;
-    return classify(c, rc, STLS_IO_WANT_READ, STLS_IO_WANT_WRITE, STLS_IO_FAILED);
+    return classify(c, rc, STLS_IO_WANT_READ, STLS_IO_WANT_WRITE, STLS_IO_FAILED, 1);
 }
 
 int stls_write(stls_conn *c, const void *buf, int len) {
     ERR_clear_error();
     int rc = SSL_write(c->ssl, buf, len);
     if (rc > 0) return rc;
-    return classify(c, rc, STLS_IO_WANT_READ, STLS_IO_WANT_WRITE, STLS_IO_FAILED);
+    return classify(c, rc, STLS_IO_WANT_READ, STLS_IO_WANT_WRITE, STLS_IO_FAILED, 0);
 }
 
 int stls_pending(stls_conn *c) { return SSL_pending(c->ssl); }

@@ -14,6 +14,7 @@ final class PreviewWindows {
     static let shared = PreviewWindows()
 
     private struct Key: Hashable {
+        let storeId: ObjectIdentifier
         let history: String
         let computer: UInt64
     }
@@ -25,7 +26,7 @@ final class PreviewWindows {
     /// Shows `target` in its computer's preview window, opening the window when there is none.
     /// When the window closes, the computer's preview proxy is closed through `store`.
     func show(_ target: PortPreview.Target, computerName: String, store: RavineStore) {
-        let key = Key(history: target.history, computer: target.computer)
+        let key = Key(storeId: ObjectIdentifier(store), history: target.history, computer: target.computer)
         if let controller = open[key], controller.proxyPort == target.proxyPort {
             controller.allow(target.addresses)
             controller.load(target.url, title: computerName)
@@ -46,12 +47,21 @@ final class PreviewWindows {
         controller.start()
     }
 
-    /// Follows the state shown: a window whose computer is gone, or whose preview proxy closed,
-    /// closes; one still open loads only the forwards open now; the web data of every computer
-    /// the engine no longer has is removed.
-    func sync(_ p: RavineProjection?) {
-        guard let p else { return }
+    /// Follows every host's state in `fleet`: a window whose host, history, computer or preview
+    /// proxy is gone closes; one still open loads only the forwards open now; the web data of
+    /// every computer no host in `fleet` still holds is removed.
+    func sync(fleet: FleetStore) {
+        sync(stores: fleet.hosts.compactMap { fleet.store(for: $0) })
+    }
+
+    func sync(stores: [RavineStore]) {
+        let byStore = Dictionary(uniqueKeysWithValues: stores.map { (ObjectIdentifier($0), $0) })
         for (key, controller) in open {
+            guard let store = byStore[key.storeId], let p = store.projection else {
+                controller.closeWindow()
+                open[key] = nil
+                continue
+            }
             let proxy = key.history == p.history ? p.previewPort(of: key.computer) : nil
             if proxy == nil || proxy?.state != .open || proxy?.hostPort != controller.proxyPort {
                 controller.closeWindow()
@@ -60,10 +70,23 @@ final class PreviewWindows {
                 controller.allow(PortPreview.addresses(computer: key.computer, in: p))
             }
         }
-        sweep(history: p.history, computers: p.computers.map(\.id))
+        let scopes: [(history: String, computers: [UInt64])] = stores.compactMap { store in
+            store.projection.map { ($0.history, $0.computers.map(\.id)) }
+        }
+        guard !scopes.isEmpty else { return }
+        sweep(scopes: scopes)
     }
 
-    private func sweep(history: String, computers: [UInt64]) {
+    static func staleDataStores(_ existing: [UUID], scopes: [(history: String, computers: [UInt64])]) -> [UUID] {
+        guard let first = scopes.first else { return [] }
+        var stale = Set(PortPreview.staleDataStores(existing, history: first.history, computers: first.computers))
+        for scope in scopes.dropFirst() {
+            stale.formIntersection(PortPreview.staleDataStores(existing, history: scope.history, computers: scope.computers))
+        }
+        return existing.filter { stale.contains($0) }
+    }
+
+    private func sweep(scopes: [(history: String, computers: [UInt64])]) {
         guard !sweeping else { return }
         sweeping = true
         // WebKit sets itself up on the main thread when its first object is made: listing the
@@ -71,7 +94,7 @@ final class PreviewWindows {
         _ = WKWebsiteDataStore.default()
         WKWebsiteDataStore.fetchAllDataStoreIdentifiers { [weak self] existing in
             MainActor.assumeIsolated {
-                let stale = PortPreview.staleDataStores(existing, history: history, computers: computers)
+                let stale = Self.staleDataStores(existing, scopes: scopes)
                 var left = stale.count
                 guard left > 0 else {
                     self?.sweeping = false

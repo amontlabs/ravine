@@ -13,6 +13,31 @@ enum Clipboard {
     }
 }
 
+extension View {
+    /// Resets `flag` back to `false` after `delay` whenever it becomes `true` (or `token` bumps).
+    func resetCopyFlash(_ flag: Binding<Bool>, token: UInt64 = 0, after delay: Duration = .seconds(1.4)) -> some View {
+        task(id: CopyFlashKey(active: flag.wrappedValue, token: token)) {
+            guard flag.wrappedValue else { return }
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            flag.wrappedValue = false
+        }
+    }
+
+    func resetCopyFlash<Value: Equatable>(_ value: Binding<Value?>, after delay: Duration = .seconds(1.2)) -> some View {
+        task(id: value.wrappedValue) {
+            guard let current = value.wrappedValue else { return }
+            try? await Task.sleep(for: delay)
+            if !Task.isCancelled, value.wrappedValue == current { value.wrappedValue = nil }
+        }
+    }
+}
+
+private struct CopyFlashKey: Equatable {
+    let active: Bool
+    let token: UInt64
+}
+
 /// The store's notices, newest at the bottom, at the bottom-trailing corner of the window.
 struct ToastOverlay: View {
     let store: RavineStore
@@ -88,12 +113,7 @@ private struct ToastCard: View {
             guard !Task.isCancelled else { return }
             store.dismissToast(item.id)
         }
-        .task(id: copied) {
-            guard copied else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            copied = false
-        }
+        .resetCopyFlash($copied)
     }
 
     private func detailRow(_ detail: ToastItem.CopyableDetail) -> some View {

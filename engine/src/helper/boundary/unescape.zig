@@ -112,13 +112,27 @@ pub const Unescaper = struct {
         u.resolve(out, true);
     }
 
+    /// How many bytes at the start of `b` are not ASCII hex digits.
+    fn nonHexRun(b: []const u8) usize {
+        const V = @Vector(16, u8);
+        var i: usize = 0;
+        while (i + 16 <= b.len) : (i += 16) {
+            const v: V = b[i..][0..16].*;
+            const lower = v | @as(V, @splat(0x20));
+            const is_digit = @intFromBool(v >= @as(V, @splat('0'))) & @intFromBool(v <= @as(V, @splat('9')));
+            const is_af = @intFromBool(lower >= @as(V, @splat('a'))) & @intFromBool(lower <= @as(V, @splat('f')));
+            if (@reduce(.Or, is_digit | is_af) != 0) break;
+        }
+        while (i < b.len and !std.ascii.isHex(b[i])) : (i += 1) {}
+        return i;
+    }
+
     /// `feed` for the view of hex. `buf[0]` holds a digit waiting for the one after it.
     fn feedHex(u: *Unescaper, bytes: []const u8, out: anytype) void {
         var i: usize = 0;
         while (i < bytes.len) {
             if (u.len == 0) {
-                var n: usize = 0;
-                while (i + n < bytes.len and !std.ascii.isHex(bytes[i + n])) n += 1;
+                const n = nonHexRun(bytes[i..]);
                 if (n > 0) {
                     u.emitRun(bytes[i..][0..n], out);
                     u.in_run = false;

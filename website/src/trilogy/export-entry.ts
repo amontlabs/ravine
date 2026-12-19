@@ -1,6 +1,6 @@
 import './trilogy.css';
 import { TrilogyEngine } from './engine';
-import { EXPORT_FILM_MODULES } from './registry';
+import { loadExportFilm } from './registry';
 import type { ExportFilmId, ThemeMode } from './types';
 
 declare global {
@@ -21,12 +21,12 @@ const showSubs = params.get('nosubs') !== '1';
 document.documentElement.dataset.theme = theme;
 
 const host = document.getElementById('export-host')!;
-const mod = EXPORT_FILM_MODULES[filmId];
 
 async function boot() {
   if (document.fonts) {
     await document.fonts.ready;
   }
+  const mod = await loadExportFilm(filmId);
   const engine = new TrilogyEngine(host, { exportMode: true, showExportSubs: showSubs });
   engine.load(mod, 0);
   await engine.whenReady();

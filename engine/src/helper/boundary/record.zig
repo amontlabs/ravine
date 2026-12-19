@@ -59,7 +59,8 @@ pub const Record = struct {
     /// it happens is refused on false.
     pub fn put(r: *Record, comptime fmt: []const u8, args: anytype) bool {
         var buf: [8192]u8 = undefined;
-        defer std.crypto.secureZero(u8, &buf);
+        var used: usize = 0;
+        defer std.crypto.secureZero(u8, buf[0..used]);
         var ts: c.timespec = undefined;
         _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
         const ms = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
@@ -73,8 +74,12 @@ pub const Record = struct {
         };
         var gap_why: ?[]const u8 = null;
         var need_bytes: usize = 0;
-        const formatted: ?[]u8 = std.fmt.bufPrint(&buf, full_fmt, full_args) catch |err| switch (err) {
+        const formatted: ?[]u8 = if (std.fmt.bufPrint(&buf, full_fmt, full_args)) |written| blk: {
+            used = written.len;
+            break :blk written;
+        } else |err| switch (err) {
             error.NoSpaceLeft => blk: {
+                used = buf.len;
                 need_bytes = std.fmt.count(full_fmt, full_args);
                 if (need_bytes <= max_line_bytes) {
                     // Single exact-size allocation so no grown/shrunk block is ever freed unwiped.
@@ -105,29 +110,10 @@ pub const Record = struct {
         var out_text: []const u8 = &.{};
         if (formatted) |text| {
             need_bytes = text.len;
-            var found = false;
-            var scrub_ok = true;
-            if (r.values) |set| {
-                if (r.scrub(set, text)) |f| {
-                    found = found or f;
-                } else |_| {
-                    scrub_ok = false;
-                }
-            }
-            if (scrub_ok) {
-                for (r.values_older) |set| {
-                    if (r.scrub(set, text)) |f| {
-                        found = found or f;
-                    } else |_| {
-                        scrub_ok = false;
-                        break;
-                    }
-                }
-            }
-            if (scrub_ok) {
+            if (r.scrubAllLocked(text, .{})) |found| {
                 if (found) r.scrubbed += 1;
                 out_text = text;
-            } else {
+            } else |_| {
                 gap_why = "oom";
             }
         }
@@ -151,12 +137,31 @@ pub const Record = struct {
         return gap_why == null;
     }
 
+    /// Replaces in `text` every value of the live policy and any lingering older policies, under
+    /// `r.mutex` so sets cannot be freed concurrently and newly attached secrets are also scrubbed.
+    pub fn scrubAll(r: *Record, text: []u8, opts: escaped.Options) error{OutOfMemory}!bool {
+        _ = c.pthread_mutex_lock(&r.mutex);
+        defer _ = c.pthread_mutex_unlock(&r.mutex);
+        return r.scrubAllLocked(text, opts);
+    }
+
+    fn scrubAllLocked(r: *Record, text: []u8, opts: escaped.Options) error{OutOfMemory}!bool {
+        var found = false;
+        if (r.values) |set| {
+            if (try r.scrub(set, text, opts)) found = true;
+        }
+        for (r.values_older) |set| {
+            if (try r.scrub(set, text, opts)) found = true;
+        }
+        return found;
+    }
+
     /// Replaces in `text` every value of `set`, as it is and as a reader of the record decodes
     /// it: `esc` writes a `"` or a `\\` in a value in two bytes, which no run of the value as it
     /// is matches. Returns whether it found one.
-    fn scrub(r: *Record, set: *const redact.Set, text: []u8) error{OutOfMemory}!bool {
+    fn scrub(r: *Record, set: *const redact.Set, text: []u8, opts: escaped.Options) error{OutOfMemory}!bool {
         var removals: redact.Removals = .{};
-        try escaped.redactAll(r.gpa, set, text, &removals, .{});
+        try escaped.redactAll(r.gpa, set, text, &removals, opts);
         return removals.count() > 0;
     }
 
@@ -324,19 +329,40 @@ test "a line longer than the stack buffer is never dropped silently, and is stil
     try std.testing.expect(std.mem.indexOf(u8, marker, "\"kind\":\"gap\",\"why\":\"too-large\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, marker, secret) == null);
 
-    // Under total allocator exhaustion WITH secrets configured: neither >8 KiB formatting OOM nor
-    // <=8 KiB scrub OOM silently drops the event or leaks any secret bytes.
+    // Under total allocator exhaustion WITH secrets configured: <=8 KiB lines scrub zero-alloc
+    // without dropping, while >8 KiB formatting OOM or >8 KiB scrub OOM emits a `gap` notice and
+    // leaks zero secret bytes.
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var r_oom: Record = .{ .fd = -1, .gpa = failing.allocator(), .computer = "00aa" };
     r_oom.setValues(&set, &.{});
     var seen_oom: Seen = .{};
     r_oom.on_line = .{ .ctx = &seen_oom, .line_fn = Seen.take };
     r_oom.write("\"kind\":\"model\",\"fact\":\"{s}\"", .{&big});
-    r_oom.write("\"kind\":\"model\",\"fact\":\"short-{s}\"", .{secret});
-    try std.testing.expectEqual(@as(u64, 2), r_oom.lines);
-    try std.testing.expectEqual(@as(u64, 2), r_oom.gaps);
-    try std.testing.expectEqual(@as(usize, 2), seen_oom.count);
+    try std.testing.expectEqual(@as(u64, 1), r_oom.gaps);
     const oom_line = seen_oom.buf[0..seen_oom.len];
     try std.testing.expect(std.mem.indexOf(u8, oom_line, "\"kind\":\"gap\",\"why\":\"oom\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, oom_line, secret) == null);
+
+    // <=8 KiB line succeeds zero-alloc and scrubs the secret even when heap allocation fails.
+    r_oom.write("\"kind\":\"model\",\"fact\":\"short-{s}\"", .{secret});
+    try std.testing.expectEqual(@as(u64, 2), r_oom.lines);
+    try std.testing.expectEqual(@as(u64, 1), r_oom.gaps);
+    try std.testing.expectEqual(@as(u64, 1), r_oom.scrubbed);
+    try std.testing.expectEqual(@as(usize, 2), seen_oom.count);
+    const short_line = seen_oom.buf[0..seen_oom.len];
+    try std.testing.expect(std.mem.indexOf(u8, short_line, "short-") != null);
+    try std.testing.expect(std.mem.indexOf(u8, short_line, secret) == null);
+
+    // >8 KiB scrub OOM (formatting allocation succeeds, scrub allocation fails): emits `gap`.
+    var failing_scrub = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var r_scrub_oom: Record = .{ .fd = -1, .gpa = failing_scrub.allocator(), .computer = "00aa" };
+    r_scrub_oom.setValues(&set, &.{});
+    var seen_scrub_oom: Seen = .{};
+    r_scrub_oom.on_line = .{ .ctx = &seen_scrub_oom, .line_fn = Seen.take };
+    r_scrub_oom.write("\"kind\":\"model\",\"fact\":\"{s}\"", .{&big});
+    try std.testing.expectEqual(@as(u64, 1), r_scrub_oom.lines);
+    try std.testing.expectEqual(@as(u64, 1), r_scrub_oom.gaps);
+    const scrub_oom_line = seen_scrub_oom.buf[0..seen_scrub_oom.len];
+    try std.testing.expect(std.mem.indexOf(u8, scrub_oom_line, "\"kind\":\"gap\",\"why\":\"oom\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scrub_oom_line, secret) == null);
 }

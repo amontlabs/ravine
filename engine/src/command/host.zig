@@ -73,9 +73,7 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
     }
 
     var data_buf: sys.PathBuf = undefined;
-    const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
-        error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
-    }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
+    const data = calls.resolveDataDir(world, data_arg, &data_buf, "ravine host") orelse return @backingInt(Exit.failed);
 
     switch (args) {
         .authorize_key => {
@@ -104,17 +102,14 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
         .list, .status, .sync_ssh, .setup, .update, .uninstall => false,
         .authorize_key, .sign_key, .check => false,
     };
-    const lock: ?hosts.Lock = if (needs_lock) hosts.Lock.acquire(data) catch |err| switch (err) {
-        error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
-    } else null;
-    defer if (lock) |l| l.release();
-    var registry = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
+    var locked = switch (LockedRegistry.open(world, data, needs_lock) catch |err| switch (err) {
         error.OutOfMemory => return fail(world, "out of memory.", .failed),
-        error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
-        error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+    }) {
+        .ok => |lr| lr,
+        .failed => |code| return code,
     };
-    defer registry.deinit();
-    const code = act(world, data, &registry, args) catch |err| switch (err) {
+    defer locked.deinit();
+    const code = act(world, data, &locked.reg, args) catch |err| switch (err) {
         error.WriteFailed => @backingInt(Exit.failed),
         error.OutOfMemory => fail(world, "out of memory.", .failed),
     };
@@ -123,6 +118,38 @@ pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.HostArgs) u8 
     };
     return code;
 }
+
+/// Acquires `hosts.Lock` (when `take_lock`) and loads `hosts.json`, reporting errors on stderr.
+const LockedRegistry = struct {
+    lock: ?hosts.Lock,
+    reg: hosts.Registry,
+
+    const OpenResult = union(enum) { ok: LockedRegistry, failed: u8 };
+
+    fn open(world: *const World, data: []const u8, take_lock: bool) error{OutOfMemory}!OpenResult {
+        const lock: ?hosts.Lock = if (take_lock) hosts.Lock.acquire(data) catch |err| switch (err) {
+            error.WriteFailed, error.NameTooLong => return .{ .failed = fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed) },
+        } else null;
+        errdefer if (lock) |l| l.release();
+        const reg = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged => {
+                if (lock) |l| l.release();
+                return .{ .failed = fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed) };
+            },
+            error.ReadFailed, error.NameTooLong => {
+                if (lock) |l| l.release();
+                return .{ .failed = fail(world, "hosts.json in the data directory could not be read.", .failed) };
+            },
+        };
+        return .{ .ok = .{ .lock = lock, .reg = reg } };
+    }
+
+    fn deinit(self: *LockedRegistry) void {
+        self.reg.deinit();
+        if (self.lock) |l| l.release();
+    }
+};
 
 fn act(world: *const World, data: []const u8, registry: *hosts.Registry, args: parse.HostArgs) (Writer.Error || error{OutOfMemory})!u8 {
     return switch (args) {
@@ -249,17 +276,16 @@ const EngineSeen = union(enum) {
 
 /// Opens a connection to the host's engine through its relay, which is the protocol's
 /// handshake, and reads its status.
-fn probeEngine(world: *const World, h: *const hosts.Host) error{OutOfMemory}!EngineSeen {
-    const rc = client_mod.ReadClient.openAt(world.gpa, calls.targetOf(h), calls.optionsFor(world, true)) catch |err| switch (err) {
+fn probeEngine(gpa: std.mem.Allocator, opts: client_mod.Options, h: *const hosts.Host) error{OutOfMemory}!EngineSeen {
+    const rc = client_mod.ReadClient.openAt(gpa, calls.targetOf(h), opts) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return .{ .failed = e },
     };
     defer rc.close();
-    const r = rc.readReply(&.{ .engine = .status }) catch |err| switch (err) {
+    const r = rc.readActionReplyBorrowed(.engine, .status, &{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return .{ .failed = e },
     };
-    defer world.gpa.destroy(r);
     return switch (client_mod.replyAs(.engine_status, r)) {
         .answer => |v| .{ .ok = .{ .version = v.version, .computers = v.computers_count } },
         .refused => |code| .{ .refused = code },
@@ -278,6 +304,56 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
         try w.writeAll("No host is registered: every computer is this machine's.\n");
         return 0;
     }
+    var targets: [hosts.hosts_max]*const hosts.Host = undefined;
+    var target_len: usize = 0;
+    for (registry.hosts.items) |*h| {
+        if (only) |name| {
+            if (!std.mem.eql(u8, h.name, name)) continue;
+        }
+        if (target_len < targets.len) {
+            targets[target_len] = h;
+            target_len += 1;
+        }
+    }
+    const ProbeResult = struct {
+        uname: ?ssh_sync.Uname = null,
+        engine: ?EngineSeen = null,
+        now_ns: ?i64 = null,
+        oom: bool = false,
+    };
+    var probed: [hosts.hosts_max]ProbeResult = @splat(.{});
+    var locked_alloc: calls.LockedAllocator = .{ .child = world.gpa };
+    const ProbeCtx = struct {
+        world: *const World,
+        gpa: std.mem.Allocator,
+        opts: client_mod.Options,
+        hosts: []const *const hosts.Host,
+        out: []ProbeResult,
+
+        fn run(ctx: *const @This(), idx: usize) void {
+            const h = ctx.hosts[idx];
+            const uname = probeSsh(ctx.world, h) orelse return;
+            ctx.out[idx].uname = uname;
+            const eng = probeEngine(ctx.gpa, ctx.opts, h) catch {
+                ctx.out[idx].oom = true;
+                return;
+            };
+            ctx.out[idx].engine = eng;
+            switch (eng) {
+                .ok => ctx.out[idx].now_ns = sys.tryWallNs() catch null,
+                .failed, .refused => {},
+            }
+        }
+    };
+    const pctx: ProbeCtx = .{
+        .world = world,
+        .gpa = if (target_len > 1) locked_alloc.allocator() else world.gpa,
+        .opts = calls.optionsFor(world, true),
+        .hosts = targets[0..target_len],
+        .out = probed[0..target_len],
+    };
+    calls.fanOut(target_len, &pctx, ProbeCtx.run);
+
     const SeenUpdate = struct {
         name: []const u8,
         now_ns: i64,
@@ -286,25 +362,22 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
     var updates: [hosts.hosts_max]SeenUpdate = undefined;
     var update_len: usize = 0;
     var down: usize = 0;
-    for (registry.hosts.items) |*h| {
-        if (only) |name| {
-            if (!std.mem.eql(u8, h.name, name)) continue;
-        }
-        const uname = probeSsh(world, h) orelse {
+    for (targets[0..target_len], probed[0..target_len]) |h, res| {
+        if (res.oom) return error.OutOfMemory;
+        const uname = res.uname orelse {
             down += 1;
             try w.print("{s}: unreachable. ssh {s} did not answer, or refused your key.\n", .{ h.name, h.ssh_target });
             continue;
         };
         try w.print("{s}: ssh answers ({f} {f}). ", .{ h.name, safeText(uname.os() orelse "unknown"), safeText(uname.arch() orelse "unknown") });
-        switch (try probeEngine(world, h)) {
+        switch (res.engine orelse EngineSeen{ .failed = error.EngineUnreachable }) {
             .ok => |e| {
                 try w.print("Its engine answers: protocol {d}, {d} computer{s}.\n", .{ e.version, e.computers, if (e.computers == 1) "" else "s" });
-                const now = sys.tryWallNs() catch |err| switch (err) {
-                    error.ClockFailed => continue,
-                };
-                if (update_len < updates.len) {
-                    updates[update_len] = .{ .name = h.name, .now_ns = now, .uname = uname };
-                    update_len += 1;
+                if (res.now_ns) |now| {
+                    if (update_len < updates.len) {
+                        updates[update_len] = .{ .name = h.name, .now_ns = now, .uname = uname };
+                        update_len += 1;
+                    }
                 }
             },
             .failed => |err| {
@@ -326,30 +399,22 @@ fn status(world: *const World, data: []const u8, registry: *hosts.Registry, only
     // What the hosts said is kept under the hosts lock by reloading and merging, so a concurrent
     // add or remove during the SSH probes is never overwritten.
     if (update_len > 0) {
-        const lock = hosts.Lock.acquire(data) catch |err| switch (err) {
-            error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
-        };
-        defer lock.release();
-        var fresh = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged, error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+        var fresh = switch (try LockedRegistry.open(world, data, true)) {
+            .ok => |lr| lr,
+            .failed => |code| return code,
         };
         defer fresh.deinit();
         for (updates[0..update_len]) |*u| {
-            try fresh.seen(u.name, u.now_ns, u.uname.os(), u.uname.arch());
+            try fresh.reg.seen(u.name, u.now_ns, u.uname.os(), u.uname.arch());
         }
-        if (save(world, data, &fresh)) |code| return code;
+        if (save(world, data, &fresh.reg)) |code| return code;
     }
     return if (down == 0) 0 else @backingInt(Exit.engine_unreachable);
 }
 
 /// Says `message` on standard error, and gives the exit code.
 fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
-    say: {
-        world.err.print("ravine host: {s}\n", .{message}) catch break :say;
-        world.err.flush() catch break :say;
-    }
-    return @backingInt(exit);
+    return calls.failMsg(world, "ravine host", message, exit);
 }
 
 fn worldWithSshPath(world: *const World, ssh_path_arg: ?[]const u8, buf: *sys.PathBuf) ?World {
@@ -612,17 +677,12 @@ fn setupServer(
         error.ClockFailed => return fail(world, "the clock could not be read.", .failed),
     };
 
-    const lock = hosts.Lock.acquire(data) catch |err| switch (err) {
-        error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
-    };
-    defer lock.release();
-    var fresh = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
-        error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+    var fresh = switch (try LockedRegistry.open(world, data, true)) {
+        .ok => |lr| lr,
+        .failed => |code| return code,
     };
     defer fresh.deinit();
-    fresh.add(.{
+    fresh.reg.add(.{
         .name = name,
         .ssh_target = ssh_target,
         .remote_data_dir = remote_data,
@@ -636,7 +696,7 @@ fn setupServer(
         error.Duplicate => return fail(world, "a server is already registered under this name: ravine server remove takes it out first.", .refused),
         error.Full => return fail(world, "the list of servers is full.", .refused),
     };
-    if (save(world, data, &fresh)) |code| return code;
+    if (save(world, data, &fresh.reg)) |code| return code;
 
     if (installed_now) {
         try world.out.print("Installed Ravine {s} on {s} ({s}, {s}, {s}) and registered server {s}.\n", .{
@@ -655,7 +715,7 @@ fn setupServer(
         });
     }
 
-    const sync_code = try host_ssh.syncSsh(&sync_world, data, &fresh, name);
+    const sync_code = try host_ssh.syncSsh(&sync_world, data, &fresh.reg, name);
     try world.out.writeAll("\n");
     try world.out.writeAll(secrets_disclosure);
     return sync_code;
@@ -681,27 +741,22 @@ fn updateServer(
     };
     defer install_res.deinit(world.gpa);
 
-    const lock = hosts.Lock.acquire(data) catch |err| switch (err) {
-        error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
-    };
-    defer lock.release();
-    var fresh = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
-        error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+    var fresh = switch (try LockedRegistry.open(world, data, true)) {
+        .ok => |lr| lr,
+        .failed => |code| return code,
     };
     defer fresh.deinit();
-    if (fresh.find(name)) |fh| {
+    if (fresh.reg.find(name)) |fh| {
         if (install_res.remote_ravine_path) |p| {
             if (hosts.validRemoteData(p)) {
-                fh.remote_ravine_path = try fresh.arena.allocator().dupe(u8, p);
+                fh.remote_ravine_path = try fresh.reg.arena.allocator().dupe(u8, p);
             }
         }
-        if (save(world, data, &fresh)) |code| return code;
+        if (save(world, data, &fresh.reg)) |code| return code;
     }
 
     try world.out.print("Updated server {s} in place to Ravine {s} without stopping running computers.\n", .{ name, build_info.version });
-    return host_ssh.syncSsh(&sync_world, data, &fresh, name);
+    return host_ssh.syncSsh(&sync_world, data, &fresh.reg, name);
 }
 
 fn uninstallRemoteServer(
@@ -736,22 +791,17 @@ fn uninstallRemoteServer(
         .ok => {},
     }
 
-    const lock = hosts.Lock.acquire(data) catch |err| switch (err) {
-        error.WriteFailed, error.NameTooLong => return fail(world, "hosts.json could not be locked in the data directory: the list is as it was.", .failed),
-    };
-    defer lock.release();
-    var fresh = hosts.Registry.load(world.gpa, data) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Damaged => return fail(world, "hosts.json in the data directory is no list of hosts this command reads: nothing was done, and the file is left as it is.", .failed),
-        error.ReadFailed, error.NameTooLong => return fail(world, "hosts.json in the data directory could not be read.", .failed),
+    var fresh = switch (try LockedRegistry.open(world, data, true)) {
+        .ok => |lr| lr,
+        .failed => |code| return code,
     };
     defer fresh.deinit();
-    _ = fresh.remove(name);
-    if (save(world, data, &fresh)) |code| return code;
+    _ = fresh.reg.remove(name);
+    if (save(world, data, &fresh.reg)) |code| return code;
 
     try writeUninstallReport(world.out, &res, h.remote_data_dir);
     try world.out.print("Removed server {s} from this machine's list.\n", .{name});
-    if (host_ssh.dropHost(world, data, &fresh, name)) |code| return code;
+    if (host_ssh.dropHost(world, data, &fresh.reg, name)) |code| return code;
     return 0;
 }
 

@@ -26,23 +26,11 @@ const default_data = io.default_data;
 const Exit = table.Exit;
 const World = calls.World;
 
-/// The data directory `--data` gave, or the default one; or what to say when there is none.
-fn dataOf(world: *const World, data_arg: ?[]const u8, buf: *sys.PathBuf) union(enum) { ok: []const u8, missing: []const u8 } {
-    if (data_arg) |d| return .{ .ok = d };
-    const found = default_data.defaultData(buf, world.env, world.darwin) catch |err| switch (err) {
-        error.NameTooLong => return .{ .missing = "the default data directory's path is too long: give --data." },
-    };
-    return if (found) |d| .{ .ok = d } else .{ .missing = "no data directory: give --data, or set RAVINE_DATA or HOME." };
-}
-
 /// Carries out `ravine engine relay`, and returns its exit code.
 pub fn runEngine(world: *const World, data_arg: ?[]const u8) u8 {
     const name = "ravine engine relay";
     var data_buf: sys.PathBuf = undefined;
-    const data = switch (dataOf(world, data_arg, &data_buf)) {
-        .ok => |d| d,
-        .missing => |why| return fail(world, name, why, .failed),
-    };
+    const data = calls.resolveDataDir(world, data_arg, &data_buf, name) orelse return @backingInt(Exit.failed);
     var path_buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&path_buf, "{s}/run/engine.sock", .{std.mem.trimEnd(u8, data, "/")}) catch |err| switch (err) {
         error.NameTooLong => return fail(world, name, "the data directory's path is too long for its socket.", .failed),
@@ -67,10 +55,7 @@ pub fn runEngine(world: *const World, data_arg: ?[]const u8) u8 {
 pub fn runComputer(world: *const World, data_arg: ?[]const u8, computer: u64) u8 {
     const name = "ravine proxy-vm";
     var data_buf: sys.PathBuf = undefined;
-    const data = switch (dataOf(world, data_arg, &data_buf)) {
-        .ok => |d| d,
-        .missing => |why| return fail(world, name, why, .failed),
-    };
+    const data = calls.resolveDataDir(world, data_arg, &data_buf, name) orelse return @backingInt(Exit.failed);
     ssh.proxy.ignoreSigpipe();
     const helpers: ssh.reach.Helpers = .{ .data_dir = data };
     const conn = helpers.reach().connect(computer) catch |err| switch (err) {
@@ -87,11 +72,7 @@ pub fn runComputer(world: *const World, data_arg: ?[]const u8, computer: u64) u8
 /// Says `message` on standard error, which ssh shows on the machine that asked, and gives the
 /// exit code.
 fn fail(world: *const World, name: []const u8, message: []const u8, exit: Exit) u8 {
-    say: {
-        world.err.print("{s}: {s}\n", .{ name, message }) catch break :say;
-        world.err.flush() catch break :say;
-    }
-    return @backingInt(exit);
+    return calls.failMsg(world, name, message, exit);
 }
 
 const testing = std.testing;

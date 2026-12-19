@@ -56,7 +56,13 @@ export function mountChrome(doc: Document = document): () => void {
     };
     sync();
     win.addEventListener('scroll', onScroll, { passive: true });
-    cleanups.push(() => win.removeEventListener('scroll', onScroll));
+    cleanups.push(() => {
+      win.removeEventListener('scroll', onScroll);
+      if (raf) {
+        win.cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    });
   }
 
   // The joints of the row most in view fill with ink. Rows the page renders later join in.
@@ -134,9 +140,48 @@ export function mountChrome(doc: Document = document): () => void {
     }
   };
   if (typeof win.MutationObserver !== 'undefined' && doc.body) {
-    const mo = new win.MutationObserver(schedule);
-    mo.observe(doc.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-selected', 'aria-pressed', 'class'] });
-    cleanups.push(() => mo.disconnect());
+    const observedTracks = new WeakSet<HTMLElement>();
+    const trackMo = new win.MutationObserver((records) => {
+      for (const r of records) {
+        if (r.type === 'childList' || !(r.target instanceof Element && r.target.classList.contains('cal-track'))) {
+          schedule();
+          return;
+        }
+      }
+    });
+    const observeTrack = (track: HTMLElement) => {
+      if (observedTracks.has(track)) return;
+      observedTracks.add(track);
+      trackMo.observe(track, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-selected', 'aria-pressed', 'class'] });
+    };
+    for (const track of doc.querySelectorAll<HTMLElement>('.cal-track')) observeTrack(track);
+
+    const treeMo = new win.MutationObserver((records) => {
+      let relevant = false;
+      for (const r of records) {
+        for (const node of r.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          const el = node as HTMLElement;
+          if (el.classList.contains('cal-track')) {
+            observeTrack(el);
+            relevant = true;
+          }
+          for (const track of el.querySelectorAll<HTMLElement>('.cal-track')) {
+            observeTrack(track);
+            relevant = true;
+          }
+          if (!relevant && (el.classList.contains('joint') || el.querySelector('.joint'))) {
+            relevant = true;
+          }
+        }
+      }
+      if (relevant) schedule();
+    });
+    treeMo.observe(doc.body, { subtree: true, childList: true });
+    cleanups.push(() => {
+      trackMo.disconnect();
+      treeMo.disconnect();
+    });
   }
   win.addEventListener('resize', schedule);
   cleanups.push(() => win.removeEventListener('resize', schedule));

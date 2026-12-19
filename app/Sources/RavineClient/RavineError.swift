@@ -163,6 +163,10 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         uniqueKeysWithValues: table.map { ($0.raw, $0.code) })
     private static let byName: [String: RavineErrorCode] = Dictionary(
         uniqueKeysWithValues: table.map { ($0.name, $0.code) })
+    private static let rawByCode: [RavineErrorCode: Int32] = Dictionary(
+        uniqueKeysWithValues: table.map { ($0.code, $0.raw) })
+    private static let nameByCode: [RavineErrorCode: String] = Dictionary(
+        uniqueKeysWithValues: table.map { ($0.code, $0.name) })
 
     /// The code of a failed status. 0 is success and is no failure: it maps to `unknown(0)`.
     public init(rawCode: Int32) {
@@ -178,12 +182,12 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
 
     public var rawCode: Int32 {
         if case .unknown(let unknown) = self { return unknown.rawCode }
-        return Self.table.first { $0.code == self }?.raw ?? 0
+        return Self.rawByCode[self] ?? 0
     }
 
     /// The name the header and the engine give this code, without `RAVINE_`, in lower case.
     public var engineName: String? {
-        Self.table.first { $0.code == self }?.name
+        Self.nameByCode[self]
     }
 
     /// Whether the engine or the transport named it (1 to 57), rather than the client library.

@@ -38,9 +38,7 @@ const setup_script = "engine/scripts/linux-setup-xfs-store.sh";
 /// Carries out `ravine store ...`, and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8, args: parse.StoreArgs) u8 {
     var data_buf: sys.PathBuf = undefined;
-    const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
-        error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
-    }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
+    const data = calls.resolveDataDir(world, data_arg, &data_buf, "ravine store") orelse return @backingInt(Exit.failed);
     if (args.host) |name| return onHost(world, data, name, args);
     var dir_buf: sys.PathBuf = undefined;
     const dir = sys.pathZ(&dir_buf, "{s}", .{trimmed(data)}) catch |err| switch (err) {
@@ -192,7 +190,7 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
     const h = registry.find(name) orelse return fail(world, "no host is registered under this name. ravine host list shows the hosts.", .refused);
     var gib_buf: [24]u8 = undefined;
     var command: [6][]const u8 = undefined;
-    command[0] = "ravine";
+    command[0] = h.remote_ravine_path orelse "ravine";
     command[1] = "store";
     var n: usize = 3;
     switch (args.what) {
@@ -243,11 +241,7 @@ fn onHost(world: *const World, data: []const u8, name: []const u8, args: parse.S
 
 /// Says `message` on standard error, and gives the exit code.
 fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
-    say: {
-        world.err.print("ravine store: {s}\n", .{message}) catch break :say;
-        world.err.flush() catch break :say;
-    }
-    return @backingInt(exit);
+    return calls.failMsg(world, "ravine store", message, exit);
 }
 
 const testing = std.testing;
@@ -434,7 +428,8 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
     var reg: hosts.Registry = .init(testing.allocator);
     defer reg.deinit();
     try reg.add(.{ .name = "devbox", .ssh_target = "me@devbox", .remote_data_dir = "/srv/ravine", .added_at_ns = 1 });
-    try reg.add(.{ .name = "mini", .ssh_target = "mini", .added_at_ns = 2 });
+    try reg.add(.{ .name = "custom", .ssh_target = "me@custom", .remote_data_dir = "/srv/ravine", .remote_ravine_path = "/opt/ravine/bin/ravine", .added_at_ns = 2 });
+    try reg.add(.{ .name = "mini", .ssh_target = "mini", .added_at_ns = 3 });
     try reg.save(testing.allocator, data);
     var ssh_buf: sys.PathBuf = undefined;
     const fake = try remote.writeFakeSsh(data, "ssh", "echo \"$RAVINE_TARGET: $*\"\n[ \"$RAVINE_TARGET\" = mini ] && exit 255\nexit 0", &ssh_buf);
@@ -443,6 +438,12 @@ test "with --host the request is run as ravine store on that host, over ssh, wit
         defer ran.deinit();
         try testing.expectEqual(@as(u8, 0), ran.code);
         try testing.expectEqualStrings("me@devbox: ravine store grow 80 --data /srv/ravine\n", ran.out);
+    }
+    {
+        const ran = try runStore(data, .{ .what = .status, .host = "custom" }, fake);
+        defer ran.deinit();
+        try testing.expectEqual(@as(u8, 0), ran.code);
+        try testing.expectEqualStrings("me@custom: /opt/ravine/bin/ravine store status --data /srv/ravine\n", ran.out);
     }
     {
         // A host ssh does not reach: said so, with the exit of a host that does not answer.

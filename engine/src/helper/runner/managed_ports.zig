@@ -26,6 +26,7 @@
 const std = @import("std");
 const io = @import("io");
 const daemon = @import("helper_daemon");
+const http = @import("signin").listener;
 const serve = @import("serve.zig");
 
 const c = std.c;
@@ -76,7 +77,7 @@ const is_linux = switch (@import("builtin").os.tag) {
     else => false,
 };
 const nonblock_flag: c_int = if (is_darwin) 0x0004 else 0o4000;
-const send_flags: u32 = if (is_linux) std.os.linux.MSG.NOSIGNAL else 0;
+const so_rcvlowat: c_int = if (is_darwin) 0x1004 else 18;
 
 pub const Kind = enum { forward, preview };
 
@@ -525,7 +526,7 @@ const Forward = struct {
         };
         const count: usize = if (f.listen6 != null) 3 else 2;
         while (!f.stopping.load(.acquire)) {
-            const ready = io.socket.pollMany(fds[0..count], 1000) catch 0;
+            const ready = io.socket.pollMany(fds[0..count], -1) catch 0;
             // Drain wake BEFORE reaping so a bridge that sets `done = true` + `wake.signal()`
             // concurrently with `reap()` either is reaped now or leaves a wake byte for the next poll.
             if (ready > 0 and fds[0].revents != 0) f.wake.drain();
@@ -611,43 +612,47 @@ const Forward = struct {
         pump(b.mac, guest);
     }
 
-    /// Serves a connection to a forward. The guest is dialled first, and nothing of the
-    /// client's reaches the guest before its first bytes are decided (`classify`): bytes that
-    /// are not HTTP pass as they are; an HTTP head is read whole, within `forward_head_max` and
-    /// `head_timeout_ms` from the connection, and held to `refusal`. A head that passes asks for
-    /// a WebSocket or another upgrade, and the connection is passed as it is from then on, or is
-    /// one request: it reaches the guest saying `Connection: close`, its reply comes back saying
-    /// so too, and the connection ends, so every request a browser sends on a connection to a
-    /// forward is held to the guard. What the guest says before that is held as `Held` says.
+    const ForwardAction = union(enum) {
+        done,
+        pump: Fd,
+        exchange: struct { guest: Fd, body_left: usize },
+    };
+
+    /// Serves a connection to a forward while keeping >220 KiB of temporary head buffers off the
+    /// stack across the connection's `pump` / `finishExchange` lifetime.
     fn serveForward(f: *Forward, b: *Bridge) void {
-        // Both bounds count from the connection: a client that never speaks holds a bridge
-        // `head_timeout_ms` at most.
+        switch (f.prepareForward(b)) {
+            .done => {},
+            .pump => |guest| pump(b.mac, guest),
+            .exchange => |ex| finishExchange(b.mac, ex.guest, ex.body_left, f.ports.head_timeout_ms),
+        }
+    }
+
+    noinline fn prepareForward(f: *Forward, b: *Bridge) ForwardAction {
         const accepted = nowMs();
         const deadline = accepted + f.ports.head_timeout_ms;
         const release_at = accepted + f.ports.greeting_grace_ms;
-        const guest = f.dialFor(b, f.guest_port) orelse return;
+        const guest = f.dialFor(b, f.guest_port) orelse return .done;
         var head_buf: [forward_head_max]u8 = undefined;
         var got: usize = 0;
         var held: Held = .{};
         while (true) {
             const now = nowMs();
-            if (now >= release_at) held.pass(b.mac) catch return;
-            // A guest that ended, all it said passed on, ends the connection.
+            if (now >= release_at) held.pass(b.mac) catch return .done;
             if (held.ended and !held.reply and held.len == 0) {
                 _ = c.shutdown(b.mac, c.SHUT.WR);
-                return;
+                return .done;
             }
             if (now >= deadline) {
-                // A client that began a head is told; one that said nothing is only closed.
                 if (got > 0) respond(b.mac, 0, "408 Request Timeout");
-                return;
+                return .done;
             }
             const until = if (held.len > 0 and !held.reply and now < release_at) release_at else deadline;
             var fds = [_]io.socket.PollFd{
                 .{ .fd = b.mac, .events = io.socket.poll_in, .revents = 0 },
                 .{ .fd = if (held.reading()) guest else -1, .events = io.socket.poll_in, .revents = 0 },
             };
-            _ = io.socket.pollMany(&fds, @intCast(until - now)) catch return;
+            _ = io.socket.pollMany(&fds, @intCast(until - now)) catch return .done;
             if (fds[1].revents != 0) held.read(guest);
             if (fds[0].revents == 0) continue;
             const rc = c.recv(b.mac, head_buf[got..].ptr, head_buf.len - got, 0);
@@ -656,117 +661,77 @@ const Forward = struct {
                 else => {},
             };
             if (rc <= 0) {
-                // The client ended before it said anything that decides: what it said passes,
-                // unless it was an unfinished HTTP head.
                 switch (classify(head_buf[0..got])) {
                     .raw, .token => {},
-                    .more, .head => return,
+                    .more, .head => return .done,
                 }
-                if (held.reply) return;
-                held.flush(b.mac) catch return;
-                sendAll(guest, head_buf[0..got]) catch return;
-                if (rc < 0) return;
+                if (held.reply) return .done;
+                held.flush(b.mac) catch return .done;
+                sendAll(guest, head_buf[0..got]) catch return .done;
+                if (rc < 0) return .done;
                 _ = c.shutdown(guest, c.SHUT.WR);
-                pump(b.mac, guest);
-                return;
+                return .{ .pump = guest };
             }
             got += @intCast(rc);
             switch (classify(head_buf[0..got])) {
                 .raw => {
-                    // A client that is not HTTP gets what the guest said first, unless that
-                    // could be a reply: then the guest is not what it was taken for.
-                    if (held.reply) return;
-                    held.flush(b.mac) catch return;
-                    sendAll(guest, head_buf[0..got]) catch return;
-                    pump(b.mac, guest);
-                    return;
+                    if (held.reply) return .done;
+                    held.flush(b.mac) catch return .done;
+                    sendAll(guest, head_buf[0..got]) catch return .done;
+                    return .{ .pump = guest };
                 },
                 .token, .more => if (got == head_buf.len) {
                     respond(b.mac, 0, "431 Request Header Fields Too Large");
-                    return;
+                    return .done;
                 },
-                .head => |len| {
-                    f.forwardRequest(b, guest, head_buf[0..len], head_buf[len..got], held.spoke);
-                    return;
-                },
+                .head => |len| return f.forwardRequest(b, guest, head_buf[0..len], head_buf[len..got], held.spoke),
             }
         }
     }
 
-    /// Holds one request head to the guard, then passes it as `serveForward` says.
-    fn forwardRequest(f: *Forward, b: *Bridge, guest: Fd, head: []const u8, early: []const u8, guest_spoke: bool) void {
+    /// Holds one request head to the guard, sends it on, and tells `serveForward` how to finish.
+    fn forwardRequest(f: *Forward, b: *Bridge, guest: Fd, head: []const u8, early: []const u8, guest_spoke: bool) ForwardAction {
         var pairs: [forwards_max]PortPair = undefined;
         const guard: Guard = .{ .computer = f.ports.computer, .guest_port = f.guest_port, .host_port = f.host_port };
         if (refusal(head, guard, f.ports.forwardPairs(&pairs))) |status| {
             respond(b.mac, 0, status);
-            return;
+            return .done;
         }
-        // An HTTP server never speaks first: a request to one that did is not passed.
         if (guest_spoke) {
             respond(b.mac, 0, "400 Bad Request");
-            return;
+            return .done;
         }
         if (asksUpgrade(head)) {
-            // After a switch of protocols nothing on the connection is HTTP/1 any more.
-            sendAll(guest, head) catch return;
-            sendAll(guest, early) catch return;
-            pump(b.mac, guest);
-            return;
+            sendAll(guest, head) catch return .done;
+            sendAll(guest, early) catch return .done;
+            return .{ .pump = guest };
         }
-        const length = switch (lengthOf(head)) {
-            .none => 0,
-            .bytes => |n| n,
-            .chunked => {
-                respond(b.mac, 0, "411 Length Required");
-                return;
-            },
-            .bad => {
-                respond(b.mac, 0, "400 Bad Request");
-                return;
-            },
-        };
-        var out: [forward_head_max + 32]u8 = undefined;
-        const closing = closingHead(&out, head) orelse {
-            respond(b.mac, 0, "431 Request Header Fields Too Large");
-            return;
-        };
-        exchangeOne(b.mac, guest, closing, early, length, f.ports.head_timeout_ms);
+        const length = bodyLengthOrRespond(b.mac, head) orelse return .done;
+        sendClosingHead(guest, head) catch return .done;
+        const first_body = early[0..@min(early.len, length)];
+        sendAll(guest, first_body) catch return .done;
+        return .{ .exchange = .{ .guest = guest, .body_left = length - first_body.len } };
     }
 
-    /// Passes one plain request to guest port `port` and its one reply back, as `exchangeOne`.
-    fn oneRequest(f: *Forward, b: *Bridge, port: u16, head: []const u8) void {
-        const length = switch (lengthOf(head)) {
-            .none => 0,
-            .bytes => |n| n,
-            .chunked => {
-                respond(b.mac, 0, "411 Length Required");
-                return;
-            },
-            .bad => {
-                respond(b.mac, 0, "400 Bad Request");
-                return;
-            },
-        };
+    /// Passes one plain request to guest port `port` and its one reply back.
+    fn oneRequest(f: *Forward, b: *Bridge, port: u16, head: []const u8, early: []const u8) void {
+        const length = bodyLengthOrRespond(b.mac, head) orelse return;
         const guest = f.dialFor(b, port) orelse {
             respond(b.mac, 0, "502 Bad Gateway");
             return;
         };
-        exchangeOne(b.mac, guest, head, "", length, f.ports.head_timeout_ms);
+        sendAll(guest, head) catch return;
+        const first_body = early[0..@min(early.len, length)];
+        sendAll(guest, first_body) catch return;
+        finishExchange(b.mac, guest, length - first_body.len, f.ports.head_timeout_ms);
     }
 
-    /// Passes one request, `head` then its body of `length` bytes (`early_body` holds the first
-    /// of them, and maybe more, which are dropped), from `mac` to `guest`, and the one reply
-    /// back, its head made to say `Connection: close`, then ends the connection. A connection
-    /// the guest kept open as a raw pipe would carry the browser's next request to the guest
-    /// unread.
-    fn exchangeOne(mac: Fd, guest: Fd, head: []const u8, early_body: []const u8, length: usize, head_ms: u32) void {
-        sendAll(guest, head) catch return;
-        // The body, as long as the head says, and nothing after it.
-        const first_body = early_body[0..@min(early_body.len, length)];
-        sendAll(guest, first_body) catch return;
-        io.socket.setTimeouts(mac, head_ms);
+    /// Sends the remaining `body_left` bytes from `mac` to `guest`, then relays the guest's one
+    /// reply back with `Connection: close`, reusing a single 64 KiB stack buffer across phases.
+    fn finishExchange(mac: Fd, guest: Fd, body_left: usize, head_ms: u32) void {
         var buf: [chunk]u8 = undefined;
-        var left = length - first_body.len;
+        io.socket.setTimeouts(mac, head_ms);
+        var left = body_left;
         while (left > 0) {
             const got = io.socket.recvFull(mac, buf[0..@min(left, buf.len)]) catch return;
             if (got == 0) return;
@@ -774,9 +739,8 @@ const Forward = struct {
             left -= got;
         }
         sendTimeout(mac);
-        // The reply's head, rewritten, then the rest of the reply to its end.
         io.socket.setTimeouts(guest, reply_head_ms);
-        var reply: [head_max]u8 = undefined;
+        const reply = buf[0..head_max];
         var got: usize = 0;
         const head_end = while (true) {
             if (std.mem.indexOf(u8, reply[0..got], "\r\n\r\n")) |at| break at + 4;
@@ -787,10 +751,8 @@ const Forward = struct {
             got += read;
         };
         sendTimeout(guest);
-        var rewritten: [head_max + 32]u8 = undefined;
-        const reply_head = closingReply(&rewritten, reply[0..head_end]) orelse return;
-        // A reply that says its length ends there, whatever the guest sends after; one that does
-        // not ends when the guest ends it, or after `half_open_ms` with nothing from it.
+        const rewritten = buf[head_max..][0 .. head_max + 32];
+        const reply_head = closingReply(rewritten, reply[0..head_end]) orelse return;
         var reply_left: ?usize = switch (lengthOf(reply[0..head_end])) {
             .bytes => |n| n,
             .none, .chunked, .bad => null,
@@ -814,45 +776,49 @@ const Forward = struct {
 
     fn servePreview(f: *Forward, b: *Bridge) void {
         var head_buf: [head_max]u8 = undefined;
-        const head = peekHead(b.mac, &head_buf) orelse return;
-        const req = parseHead(head) orelse {
-            respond(b.mac, head.len, "400 Bad Request");
+        const read = readPreviewHead(b.mac, &head_buf, f.ports.head_timeout_ms) orelse return;
+        const req = parseHead(read.head) orelse {
+            respond(b.mac, read.unread, "400 Bad Request");
             return;
         };
         if (previewPort(req.host, f.ports.computer)) |port| {
-            // Named first: a close of the port read from here on ends the bridge.
-            if (!f.claim(b, port)) return;
-            if (!f.ports.forwarded(port)) {
-                respond(b.mac, head.len, "404 Not Found");
+            // B2: raw CONNECT to a preview port is disallowed (never sends 200 or dials bypassing Guard).
+            if (req.connect) {
+                respond(b.mac, read.unread, "403 Forbidden");
                 return;
             }
-            // The head is taken off the socket; what the browser sends next goes to the guest.
-            discard(b.mac, head.len) catch return;
-            if (req.connect) {
-                sendAll(b.mac, "HTTP/1.1 200 Connection established\r\n\r\n") catch return;
-                f.bridgeTo(b, port);
+            if (!f.claim(b, port)) return;
+            var pairs: [forwards_max]PortPair = undefined;
+            const open_pairs = f.ports.forwardPairs(&pairs);
+            const fwd_host_port = for (open_pairs) |pair| {
+                if (pair.guest_port == port) break pair.host_port;
             } else {
-                var out: [head_max + 32]u8 = undefined;
-                const origin = originForm(&out, head, req) orelse {
-                    respond(b.mac, 0, "400 Bad Request");
-                    return;
-                };
-                f.oneRequest(b, port, origin);
+                respond(b.mac, read.unread, "404 Not Found");
+                return;
+            };
+            if (read.unread > 0) discard(b.mac, read.unread) catch return;
+            var out: [head_max + 32]u8 = undefined;
+            const origin = originForm(&out, read.head, req) orelse {
+                respond(b.mac, 0, "400 Bad Request");
+                return;
+            };
+            const guard: Guard = .{ .computer = f.ports.computer, .guest_port = port, .host_port = fwd_host_port };
+            if (refusal(origin, guard, open_pairs)) |status| {
+                respond(b.mac, 0, status);
+                return;
             }
+            f.oneRequest(b, port, origin, read.early);
             return;
         }
         const boundary = f.ports.boundary orelse {
-            respond(b.mac, head.len, "403 Forbidden");
+            respond(b.mac, read.unread, "403 Forbidden");
             return;
         };
         if (!req.connect) {
-            // A plain request to another host would leave outside the boundary's TLS: refused,
-            // and recorded as the computer's.
             boundary.refuse_fn(boundary.ctx, req.host, "preview-plain-request");
-            respond(b.mac, head.len, "403 Forbidden");
+            respond(b.mac, read.unread, "403 Forbidden");
             return;
         }
-        // The boundary reads the `CONNECT` itself and owns the socket from here.
         const fd = b.mac;
         {
             f.mutex.lock();
@@ -1067,44 +1033,139 @@ pub fn closingHead(out: []u8, head: []const u8) ?[]const u8 {
     return w.buffered();
 }
 
-/// Writes each header line of `lines`, each after `\r\n`, but the ones that say how the
-/// connection goes on, with the lines folded under them.
-fn writeHeaders(w: *std.Io.Writer, lines_text: []const u8) error{WriteFailed}!void {
+fn filterConnectionHeaders(lines_text: []const u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), []const u8) anyerror!void) !void {
     var lines = std.mem.splitSequence(u8, lines_text, "\r\n");
     var dropping = false;
     while (lines.next()) |h| {
         if (h.len > 0 and (h[0] == ' ' or h[0] == '\t')) {
-            if (!dropping) {
-                try w.writeAll("\r\n");
-                try w.writeAll(h);
-            }
+            if (!dropping) try emit(ctx, h);
             continue;
         }
         const name = std.mem.trim(u8, h[0 .. std.mem.indexOfScalar(u8, h, ':') orelse h.len], " \t");
         dropping = std.ascii.eqlIgnoreCase(name, "connection") or std.ascii.eqlIgnoreCase(name, "proxy-connection") or std.ascii.eqlIgnoreCase(name, "keep-alive");
-        if (dropping) continue;
-        try w.writeAll("\r\n");
-        try w.writeAll(h);
+        if (!dropping) try emit(ctx, h);
     }
 }
 
-/// The head of the request waiting on `fd`, read without taking it off the socket, within
-/// `head_timeout_ms` in all.
-fn peekHead(fd: Fd, buf: []u8) ?[]const u8 {
-    const deadline = nowMs() + head_timeout_ms;
+/// Writes each header line of `lines`, each after `\r\n`, but the ones that say how the
+/// connection goes on, with the lines folded under them.
+fn writeHeaders(w: *std.Io.Writer, lines_text: []const u8) error{WriteFailed}!void {
+    filterConnectionHeaders(lines_text, w, struct {
+        fn put(wr: *std.Io.Writer, line: []const u8) error{WriteFailed}!void {
+            try wr.writeAll("\r\n");
+            try wr.writeAll(line);
+        }
+    }.put) catch return error.WriteFailed;
+}
+
+fn bodyLengthOrRespond(mac: Fd, head: []const u8) ?usize {
+    return switch (lengthOf(head)) {
+        .none => 0,
+        .bytes => |n| n,
+        .chunked => {
+            respond(mac, 0, "411 Length Required");
+            return null;
+        },
+        .bad => {
+            respond(mac, 0, "400 Bad Request");
+            return null;
+        },
+    };
+}
+
+/// Streams `head` to `guest` with connection-persistence headers replaced by `Connection: close`,
+/// without allocating a second 128 KiB stack buffer.
+fn sendClosingHead(guest: Fd, head: []const u8) error{SendFailed}!void {
+    const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return error.SendFailed;
+    const end = std.mem.indexOf(u8, head, "\r\n\r\n") orelse return error.SendFailed;
+    try sendAll(guest, head[0..line_end]);
+    if (line_end < end) {
+        filterConnectionHeaders(head[line_end + 2 .. end], guest, struct {
+            fn put(fd: Fd, line: []const u8) error{SendFailed}!void {
+                try sendAll(fd, "\r\n");
+                try sendAll(fd, line);
+            }
+        }.put) catch return error.SendFailed;
+    }
+    try sendAll(guest, "\r\nConnection: close\r\n\r\n");
+}
+
+const PreviewHead = struct {
+    head: []const u8,
+    early: []const u8,
+    /// Bytes still unread in the socket buffer (`> 0` only when peeked for `CONNECT`).
+    unread: usize,
+};
+
+/// Reads a preview request head directly into `buf` for non-`CONNECT` requests (zero `MSG_PEEK`
+/// loop and zero `sleepMs(20)`), while keeping `CONNECT` heads unread in the socket buffer for
+/// `boundary.connect_fn`.
+fn readPreviewHead(fd: Fd, buf: []u8, timeout_ms: u32) ?PreviewHead {
+    const deadline = nowMs() + timeout_ms;
+    while (true) {
+        const now = nowMs();
+        if (now >= deadline) return null;
+        if (!(io.socket.pollReadable(fd, @intCast(deadline - now)) catch false)) return null;
+        var prefix: [8]u8 = undefined;
+        const rc = c.recv(fd, &prefix, prefix.len, c.MSG.PEEK);
+        if (rc < 0) switch (c.errno(rc)) {
+            .INTR => continue,
+            else => return null,
+        };
+        if (rc == 0) return null;
+        const peeked = prefix[0..@intCast(rc)];
+        if (std.mem.startsWith(u8, "CONNECT ", peeked)) {
+            const head = peekHead(fd, buf, deadline) orelse return null;
+            return .{ .head = head, .early = "", .unread = head.len };
+        }
+        break;
+    }
+    var have: usize = 0;
+    while (have < buf.len) {
+        const now = nowMs();
+        if (now >= deadline) return null;
+        if (!(io.socket.pollReadable(fd, @intCast(deadline - now)) catch false)) return null;
+        const rc = c.recv(fd, buf[have..].ptr, buf.len - have, 0);
+        if (rc < 0) switch (c.errno(rc)) {
+            .INTR => continue,
+            else => return null,
+        };
+        if (rc == 0) return null;
+        have += @intCast(rc);
+        if (std.mem.indexOf(u8, buf[0..have], "\r\n\r\n")) |end| {
+            const head_len = end + 4;
+            return .{ .head = buf[0..head_len], .early = buf[head_len..have], .unread = 0 };
+        }
+    }
+    respond(fd, 0, "400 Bad Request");
+    return null;
+}
+
+/// Peeks a `CONNECT` head without consuming it from `fd`, retrying `.INTR` and raising
+/// `SO_RCVLOWAT` so `poll` wakes only when new bytes arrive instead of sleeping 20 ms.
+fn peekHead(fd: Fd, buf: []u8, deadline: u64) ?[]const u8 {
+    defer {
+        const one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, so_rcvlowat, &one, @sizeOf(c_int));
+    }
     var last: usize = 0;
     while (true) {
         const now = nowMs();
         if (now >= deadline) return null;
-        // Bytes already peeked keep the socket readable: poll waits only for the first ones.
         if (!(io.socket.pollReadable(fd, @intCast(deadline - now)) catch false)) return null;
         const rc = c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK);
-        if (rc <= 0) return null;
+        if (rc < 0) switch (c.errno(rc)) {
+            .INTR => continue,
+            else => return null,
+        };
+        if (rc == 0) return null;
         const n: usize = @intCast(rc);
         if (std.mem.indexOf(u8, buf[0..n], "\r\n\r\n")) |end| return buf[0 .. end + 4];
         if (n == buf.len) return null;
-        // Nothing new since the last peek: the rest of the head is still on its way.
-        if (n == last) sys.sleepMs(20);
+        const lowat: c_int = @intCast(n + 1);
+        if (c.setsockopt(fd, c.SOL.SOCKET, so_rcvlowat, &lowat, @sizeOf(c_int)) != 0 and n == last) {
+            sys.sleepMs(2);
+        }
         last = n;
     }
 }
@@ -1194,7 +1255,7 @@ pub const Class = union(enum) {
 /// HTTP/2's connection preface, which no browser sends to an `http:` address, is not HTTP/1.
 pub fn classify(bytes: []const u8) Class {
     var i: usize = 0;
-    while (i < bytes.len and isTchar(bytes[i])) i += 1;
+    while (i < bytes.len and http.isHttpTchar(bytes[i])) i += 1;
     if (i == bytes.len) return .token;
     if (i == 0 or bytes[i] != ' ') return .raw;
     const h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -1202,13 +1263,6 @@ pub fn classify(bytes: []const u8) Class {
     if (std.mem.eql(u8, bytes[0..n], h2_preface[0..n])) return if (n == h2_preface.len) .raw else .more;
     const end = std.mem.indexOf(u8, bytes, "\r\n\r\n") orelse return .more;
     return .{ .head = end + 4 };
-}
-
-fn isTchar(ch: u8) bool {
-    return switch (ch) {
-        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
-        else => false,
-    };
 }
 
 /// What a guest said before its client spoke could become, as far as it goes.
@@ -1321,33 +1375,27 @@ pub fn refusal(head: []const u8, g: Guard, open: []const PortPair) ?[]const u8 {
     for (head, 0..) |ch, i| switch (ch) {
         '\r' => if (i + 1 == head.len or head[i + 1] != '\n') return bad,
         '\n' => if (i == 0 or head[i - 1] != '\r') return bad,
-        '\t' => {},
-        0...8, 11...12, 14...31, 127 => return bad,
-        else => {},
+        else => if (http.isHttpControl(ch, true)) return bad,
     };
     var lines = std.mem.splitSequence(u8, head[0 .. head.len - 4], "\r\n");
     const line = lines.next() orelse return bad;
+    for (line) |ch| if (http.isHttpControl(ch, false)) return bad;
     var parts = std.mem.splitScalar(u8, line, ' ');
     const method = parts.next() orelse return bad;
     const target = parts.next() orelse return bad;
     const version = parts.next() orelse return bad;
-    if (parts.next() != null or method.len == 0 or target.len == 0) return bad;
-    for (method) |ch| if (!isTchar(ch)) return bad;
+    if (parts.next() != null or !http.isHttpToken(method) or target.len == 0) return bad;
     if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) return bad;
     var host: ?[]const u8 = null;
     var origin: ?[]const u8 = null;
-    while (lines.next()) |h| {
-        const colon = std.mem.indexOfScalar(u8, h, ':') orelse return bad;
-        const name = h[0..colon];
-        if (name.len == 0) return bad;
-        for (name) |ch| if (!isTchar(ch)) return bad;
-        const value = std.mem.trim(u8, h[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "host")) {
+    while (lines.next()) |raw| {
+        const hdr = http.parseHttpHeaderLine(raw) orelse return bad;
+        if (std.ascii.eqlIgnoreCase(hdr.name, "host")) {
             if (host != null) return bad;
-            host = value;
-        } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
+            host = hdr.value;
+        } else if (std.ascii.eqlIgnoreCase(hdr.name, "origin")) {
             if (origin != null) return "403 Forbidden";
-            origin = value;
+            origin = hdr.value;
         }
     }
     const host_value = host orelse return bad;
@@ -1402,10 +1450,10 @@ fn splitAuthority(text: []const u8) ?Authority {
         const host = a[1..close];
         if (close + 1 == a.len) return .{ .host = host, .port = null, .authority = a };
         if (a[close + 1] != ':') return null;
-        return .{ .host = host, .port = decimal(u16, a[close + 2 ..]) orelse return null, .authority = a };
+        return .{ .host = host, .port = http.parseHttpDecimal(u16, a[close + 2 ..]) orelse return null, .authority = a };
     }
     if (std.mem.lastIndexOfScalar(u8, a, ':')) |colon| {
-        return .{ .host = a[0..colon], .port = decimal(u16, a[colon + 1 ..]) orelse return null, .authority = a };
+        return .{ .host = a[0..colon], .port = http.parseHttpDecimal(u16, a[colon + 1 ..]) orelse return null, .authority = a };
     }
     return .{ .host = a, .port = null, .authority = a };
 }
@@ -1421,19 +1469,11 @@ fn previewAddress(host: []const u8) ?Named {
     if (it.next() != null) return null;
     if (!std.ascii.eqlIgnoreCase(tld, "localhost")) return null;
     if (id_text.len < 2 or (id_text[0] != 'c' and id_text[0] != 'C')) return null;
-    const id = decimal(u64, id_text[1..]) orelse return null;
+    const id = http.parseHttpDecimal(u64, id_text[1..]) orelse return null;
     if (port_text.len == 0 or port_text[0] == '0') return null;
-    const port = decimal(u16, port_text) orelse return null;
+    const port = http.parseHttpDecimal(u16, port_text) orelse return null;
     if (port == 0) return null;
     return .{ .computer = id, .guest_port = port };
-}
-
-/// `text` as a number when it is only decimal digits: no sign and no `_`, which `parseInt`
-/// takes.
-fn decimal(comptime T: type, text: []const u8) ?T {
-    if (text.len == 0) return null;
-    for (text) |ch| if (ch < '0' or ch > '9') return null;
-    return std.fmt.parseInt(T, text, 10) catch null;
 }
 
 /// Bytes both ways between `a` and `b` until both sides ended. A side that ends its writing is
@@ -1479,21 +1519,7 @@ fn move(from: Fd, to: Fd, buf: []u8) bool {
 }
 
 fn sendAll(fd: Fd, bytes: []const u8) error{SendFailed}!void {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const rc = c.send(fd, bytes[done..].ptr, bytes.len - done, send_flags);
-        if (rc < 0) switch (c.errno(rc)) {
-            .INTR => continue,
-            .AGAIN => {
-                var pfd: [1]c.pollfd = .{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
-                if (c.poll(&pfd, 1, send_timeout_ms) <= 0) return error.SendFailed;
-                continue;
-            },
-            else => return error.SendFailed,
-        };
-        if (rc == 0) return error.SendFailed;
-        done += @intCast(rc);
-    }
+    return http.sendAllTimed(fd, bytes, send_timeout_ms, null);
 }
 
 fn setBlocking(fd: Fd) void {
@@ -2162,6 +2188,19 @@ test "the preview bridges its computer's open ports, hands CONNECT to the bounda
     try testing.expectEqualStrings("boundary", try exchange(proxy, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", &out));
     try testing.expectEqual(@as(u32, 1), fake.connects.load(.monotonic));
     try testing.expect(std.mem.startsWith(u8, try exchange(proxy, "not a request\r\n\r\n", &out), "HTTP/1.1 400 "));
+
+    // B2: raw CONNECT to <port>.c<computer>.localhost is refused (never sends 200 or dials).
+    const conn_preview = try std.fmt.bufPrint(&req_buf, "CONNECT {d}.c7.localhost:{d} HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port });
+    try testing.expect(std.mem.startsWith(u8, try exchange(proxy, conn_preview, &out), "HTTP/1.1 403 "));
+    try testing.expectEqual(@as(u32, 1), fake.connects.load(.monotonic));
+
+    // B2: cross-origin Origin, folded Origin, and Host mismatch on preview originForm are refused.
+    const bad_origin = try std.fmt.bufPrint(&req_buf, "POST http://{d}.c7.localhost:{d}/api HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nOrigin: https://attacker.example\r\nContent-Length: 0\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port });
+    try testing.expect(std.mem.startsWith(u8, try exchange(proxy, bad_origin, &out), "HTTP/1.1 403 "));
+    const folded_origin = try std.fmt.bufPrint(&req_buf, "GET http://{d}.c7.localhost:{d}/api HTTP/1.1\r\nHost: {d}.c7.localhost:{d}\r\nX-Test: 1\r\n Origin: https://attacker.example\r\n\r\n", .{ guest_port, forward_port, guest_port, forward_port });
+    try testing.expect(std.mem.startsWith(u8, try exchange(proxy, folded_origin, &out), "HTTP/1.1 400 "));
+    const bad_host = try std.fmt.bufPrint(&req_buf, "GET http://{d}.c7.localhost:{d}/api HTTP/1.1\r\nHost: evil.example\r\n\r\n", .{ guest_port, forward_port });
+    try testing.expect(std.mem.startsWith(u8, try exchange(proxy, bad_host, &out), "HTTP/1.1 421 "));
 }
 
 /// A guest's HTTP server that records every byte it is sent: it greets first when `greeting`

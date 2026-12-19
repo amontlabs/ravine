@@ -329,28 +329,17 @@ struct ImportPanel: View {
             ImportSourceRow(choice: $choice, ids: .importPanel, label: C.from)
             HStack(spacing: 6) {
                 ImportFieldLabel(text: C.to)
-                HStack(spacing: 0) {
-                    Text(C.home).foregroundStyle(palette.ink3)
-                    TextField("", text: Binding(get: { choice.dest }, set: { choice.setDest($0) }))
-                        .textFieldStyle(.plain)
-                        .foregroundStyle(palette.ink)
-                        .focused($destFocused)
-                        .onSubmit(submit)
-                        .accessibilityLabel(C.to)
-                        .accessibilityIdentifier(RavineAccessibilityID.panelImportDestField)
-                }
-                .font(.ravineMono(Metrics.controlTextSize(compact: false)))
-                .padding(.horizontal, 8)
-                .frame(height: 26)
-                .background {
-                    MachinedBackground(fill: palette.e0, layers: palette.shadow(.recess), radius: Metrics.Radius.control)
-                }
-                .overlay {
-                    if destFocused {
-                        RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-                            .strokeBorder(palette.clay, lineWidth: 1.5)
-                    }
-                }
+                RavineTextField(
+                    placeholder: "",
+                    text: Binding(get: { choice.dest }, set: { choice.setDest($0) }),
+                    height: 26,
+                    monospaced: true,
+                    leadingPrefix: C.home,
+                    externalFocus: $destFocused,
+                    accessibilityLabel: C.to,
+                    accessibilityIdentifier: RavineAccessibilityID.panelImportDestField,
+                    onSubmit: submit
+                )
                 .disabled(choice.source == nil)
             }
             if let problem = choice.destProblem {

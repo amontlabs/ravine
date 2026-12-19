@@ -281,6 +281,30 @@ pub const Work = union(enum(u8)) {
     grant_service: effects.Policy(api.ServiceGrantChange) = 22,
     /// A revoke of a service: out of the row from the call on, asked until applied.
     revoke_service: effects.Policy(api.ServiceRef) = 23,
+
+    /// Metadata of a policy-epoch operation: the computer, epoch, whether it narrows, and whether
+    /// it is a secret attach/detach (which carries an epoch without rewriting network/rule policy).
+    pub const PolicyInfo = struct {
+        computer: ids.ComputerId,
+        epoch: u64,
+        narrowing: bool,
+        is_secret: bool,
+    };
+
+    pub fn policyInfo(self: *const Work) ?PolicyInfo {
+        return switch (self.*) {
+            .set_mode => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = w.narrowing, .is_secret = false },
+            .allow_host, .read_host => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = false, .is_secret = false },
+            .revoke_host, .unread_host => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = true, .is_secret = false },
+            .grant_service => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = false, .is_secret = false },
+            .revoke_service => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = true, .is_secret = false },
+            .change_rules => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = w.narrowing, .is_secret = false },
+            .apply_extension => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = w.narrowing, .is_secret = false },
+            .attach_secret => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = false, .is_secret = true },
+            .detach_secret => |*w| .{ .computer = w.change.computer, .epoch = w.epoch, .narrowing = true, .is_secret = true },
+            .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask, .import_files => null,
+        };
+    }
 };
 
 /// An operation under way, and the one effect it issued. One row holds both, so there is never
@@ -381,9 +405,11 @@ pub const Operation = struct {
         };
     }
 
-    /// How often this operation's effect was asked again, when its work is one asked again: a
-    /// narrowing, a deletion, a bind, a close.
-    pub fn retry(self: *Operation) ?*effects.Retry {
+    fn RetryPtr(comptime SelfPtr: type) type {
+        return if (@typeInfo(SelfPtr).pointer.attrs.@"const") ?*const effects.Retry else ?*effects.Retry;
+    }
+
+    fn retryOf(self: anytype) RetryPtr(@TypeOf(self)) {
         return switch (self.work) {
             .set_mode => |*w| &w.retry,
             .revoke_host => |*w| &w.retry,
@@ -404,57 +430,72 @@ pub const Operation = struct {
         };
     }
 
+    /// How often this operation's effect was asked again, when its work is one asked again: a
+    /// narrowing, a deletion, a bind, a close.
+    pub fn retry(self: *Operation) ?*effects.Retry {
+        return retryOf(self);
+    }
+
     /// The awake time until which this operation's effect waits before it is asked again; null
     /// while the effect is out with its driver.
     pub fn waitingUntil(self: *const Operation) ?u64 {
-        var copy = self.*;
-        const r = copy.retry() orelse return null;
+        const r = retryOf(self) orelse return null;
         return r.wait_until;
+    }
+
+    /// Writes what a driver is asked to do for this operation directly into `out`.
+    pub fn writeEffectRow(self: *const Operation, out: *effects.EffectRow) void {
+        out.id = self.effect;
+        out.op = self.id;
+        writeEffectOf(&self.work, &out.effect);
     }
 
     /// What a driver is asked to do for this operation.
     pub fn effectRow(self: *const Operation) effects.EffectRow {
-        return .{ .id = self.effect, .op = self.id, .effect = effectOf(&self.work) };
+        var out: effects.EffectRow = undefined;
+        self.writeEffectRow(&out);
+        return out;
     }
 };
 
-fn effectOf(work: *const Work) effects.Effect {
-    return switch (work.*) {
-        .setup => |w| .{ .setup_computer = .{ .computer = w.computer, .name = w.name, .network_mode = w.network_mode } },
-        .fork => |w| .{ .fork_computer = w },
-        .control => |w| if (w.save) |save| (if (save.taken)
-            controlEffect(w)
-        else
-            .{ .create_checkpoint = .{ .computer = w.computer, .checkpoint = save.checkpoint, .label = null, .trigger = .before_drop } }) else controlEffect(w),
-        .restore => |w| if (w.save.taken)
+fn writeEffectOf(work: *const Work, out: *effects.Effect) void {
+    switch (work.*) {
+        .setup => |*w| out.* = .{ .setup_computer = .{ .computer = w.computer, .name = w.name, .network_mode = w.network_mode } },
+        .fork => |*w| out.* = .{ .fork_computer = w.* },
+        .control => |*w| if (w.save) |save| (if (save.taken)
+            controlEffect(w, out)
+        else {
+            out.* = .{ .create_checkpoint = .{ .computer = w.computer, .checkpoint = save.checkpoint, .label = null, .trigger = .before_drop } };
+        }) else controlEffect(w, out),
+        .restore => |*w| out.* = if (w.save.taken)
             .{ .restore_checkpoint = .{ .computer = w.computer, .checkpoint = w.checkpoint, .save = w.save.checkpoint, .helper_gen = w.helper_gen } }
         else
             .{ .create_checkpoint = .{ .computer = w.computer, .checkpoint = w.save.checkpoint, .label = null, .trigger = .before_restore } },
-        .set_mode => |w| .{ .update_network_mode = w },
-        .allow_host => |w| .{ .allow_host = w },
-        .revoke_host => |w| .{ .revoke_host = w },
-        .read_host => |w| .{ .read_host = w },
-        .unread_host => |w| .{ .unread_host = w },
-        .change_rules => |w| .{ .change_rules = w },
-        .apply_extension => |w| .{ .apply_extension = w },
-        .grant_service => |w| .{ .grant_service = w },
-        .revoke_service => |w| .{ .revoke_service = w },
-        .answer_ask => |w| .{ .answer_ask = w },
-        .attach_secret => |w| .{ .attach_secret = w },
-        .detach_secret => |w| .{ .detach_secret = w },
-        .delete_secret => |w| .{ .delete_secret = w },
-        .create_checkpoint => |w| .{ .create_checkpoint = w },
-        .open_link => |w| .{ .open_link = w },
-        .bind_callback => |w| .{ .open_port = w.port },
-        .open_port => |w| .{ .open_port = w.port },
-        .close_port => |w| .{ .close_port = .{ .port = w.port } },
-        .import_files => |w| .{ .import_files = w },
-    };
+        .set_mode => |*w| out.* = .{ .update_network_mode = w.* },
+        .allow_host => |*w| out.* = .{ .allow_host = w.* },
+        .revoke_host => |*w| out.* = .{ .revoke_host = w.* },
+        .read_host => |*w| out.* = .{ .read_host = w.* },
+        .unread_host => |*w| out.* = .{ .unread_host = w.* },
+        .change_rules => |*w| out.* = .{ .change_rules = w.* },
+        .apply_extension => |*w| out.* = .{ .apply_extension = w.* },
+        .grant_service => |*w| out.* = .{ .grant_service = w.* },
+        .revoke_service => |*w| out.* = .{ .revoke_service = w.* },
+        .answer_ask => |*w| out.* = .{ .answer_ask = w.* },
+        .attach_secret => |*w| out.* = .{ .attach_secret = w.* },
+        .detach_secret => |*w| out.* = .{ .detach_secret = w.* },
+        .delete_secret => |*w| out.* = .{ .delete_secret = w.* },
+        .create_checkpoint => |*w| out.* = .{ .create_checkpoint = w.* },
+        .open_link => |*w| out.* = .{ .open_link = w.* },
+        .bind_callback => |*w| out.* = .{ .open_port = w.port },
+        .open_port => |*w| out.* = .{ .open_port = w.port },
+        .close_port => |*w| out.* = .{ .close_port = .{ .port = w.port } },
+        .import_files => |*w| out.* = .{ .import_files = w.* },
+    }
 }
 
-fn controlEffect(w: Controlling) effects.Effect {
+fn controlEffect(w: *const Controlling, out: *effects.Effect) void {
     const ref: api.ComputerRef = .{ .computer = w.computer };
-    return switch (w.control) {
+    out.* = switch (w.control) {
         .start => .{ .start_computer = .{ .computer = w.computer, .helper_gen = w.helper_gen, .policy_epoch = w.policy_epoch } },
         .stop => .{ .stop_computer = ref },
         .pause => .{ .pause_computer = ref },
@@ -628,23 +669,29 @@ pub const State = struct {
     /// the row takes in only once it is applied. A helper launched from the row is given this
     /// number, so that the widening's own policy, numbered above it, is still applied to it.
     pub fn rowPolicyEpoch(self: *const State, computer: ids.ComputerId) u64 {
-        const c = self.computers.items[indexOf(&self.computers, computer) orelse return 0];
-        const mark = self.computer_marks.items[indexOf(&self.computer_marks, computer) orelse return c.policy_epoch];
+        const c = &self.computers.items[indexOf(&self.computers, computer) orelse return 0];
+        const mark = &self.computer_marks.items[indexOf(&self.computer_marks, computer) orelse return c.policy_epoch];
         var epoch = c.policy_epoch;
         for (self.operations.constSlice()) |*op| {
-            const on, const widening = switch (op.work) {
-                .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
-                .grant_service => |*w| .{ w.change.computer, w.epoch },
-                .set_mode => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
-                .change_rules => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
-                .apply_extension => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
-                .revoke_host, .unread_host, .revoke_service, .attach_secret, .detach_secret, .delete_secret, .answer_ask => continue,
-                .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .import_files => continue,
-            };
-            if (on != computer or mark.passed(widening)) continue;
-            epoch = @min(epoch, widening - 1);
+            const p = op.work.policyInfo() orelse continue;
+            if (p.is_secret or p.narrowing or p.computer != computer or mark.passed(p.epoch)) continue;
+            epoch = @min(epoch, p.epoch - 1);
         }
         return epoch;
+    }
+
+    /// The parts staged for `change`, an install or an enable under way: the staging names its
+    /// computer, its extension and its digest, and holds every part. Null for a disable.
+    pub fn stagedOf(self: *const State, change: *const effects.ExtensionChange) ?*const ExtensionStaging {
+        switch (change.action) {
+            .install, .enable => {},
+            .disable => return null,
+        }
+        if (self.extension_staging.len == 0) return null;
+        const s = &self.extension_staging.items[0];
+        if (!stagingNames(s, change.computer, &change.id, &change.digest)) return null;
+        if (s.items.len != s.total) return null;
+        return s;
     }
 
     /// Sets up the state of a new history, in place: the state is too large for the stack.
@@ -689,17 +736,68 @@ pub const State = struct {
     }
 };
 
-/// The position of the row whose id is `id`, if the table holds one.
+pub fn stagingNames(s: *const ExtensionStaging, computer: ids.ComputerId, id: *const api.ExtensionId, digest: *const [32]u8) bool {
+    return s.computer == computer and s.id.eql(id) and std.mem.eql(u8, &s.digest, digest);
+}
+
+/// The position of the row whose id is `id`, if the table holds one. Every keyed table is kept
+/// strictly sorted by `id` (`IdsOutOfOrder`), so binary search finds it in O(log n).
 pub fn indexOf(list: anytype, id: anytype) ?usize {
-    for (list.constSlice(), 0..) |*row, i| {
-        if (row.id == id) return i;
+    const target = ids.raw(id);
+    const items = list.constSlice();
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const cur = ids.raw(items[mid].id);
+        if (cur == target) return mid;
+        if (cur < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
     return null;
 }
 
-pub fn indexOfAttachment(state: *const State, secret: ids.SecretId, computer: ids.ComputerId) ?usize {
-    for (state.attachments.constSlice(), 0..) |*row, i| {
+pub fn indexOfAttachment(attachments: []const api.AttachmentRow, secret: ids.SecretId, computer: ids.ComputerId) ?usize {
+    for (attachments, 0..) |*row, i| {
         if (row.secret == secret and row.computer == computer) return i;
     }
     return null;
+}
+
+pub fn hostIndex(hosts: []const api.Host, host: *const api.Host) ?usize {
+    for (hosts, 0..) |*h, i| {
+        if (h.eql(host)) return i;
+    }
+    return null;
+}
+
+pub fn serviceIndex(c: *const api.ComputerRow, port: u16) ?usize {
+    for (c.services.constSlice(), 0..) |*g, i| {
+        if (g.port == port) return i;
+    }
+    return null;
+}
+
+pub fn askLineIndex(lines: []const api.AskLineRow, computer: ids.ComputerId, fingerprint: *const [32]u8) ?usize {
+    for (lines, 0..) |*row, i| {
+        if (row.computer == computer and std.mem.eql(u8, &row.fingerprint, fingerprint)) return i;
+    }
+    return null;
+}
+
+pub fn extensionRowIndex(rows: []const api.ExtensionRow, computer: ids.ComputerId, id: *const api.ExtensionId) ?usize {
+    for (rows, 0..) |*row, i| {
+        if (row.computer == computer and row.id.eql(id)) return i;
+    }
+    return null;
+}
+
+pub fn coveredBy(grants: []const api.PortRange, computer: ids.ComputerId, port: u16) bool {
+    for (grants) |g| {
+        if (g.computer == computer and g.first <= port and port <= g.last) return true;
+    }
+    return false;
 }

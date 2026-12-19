@@ -30,6 +30,12 @@ pub const flag_escape = 1;
 pub const flag_same_uuid = 2;
 pub const flag_last = 8;
 
+/// Wrapping 32-bit jbd2 transaction sequence ordering (`a < b`).
+pub fn seqBefore(a: u32, b: u32) bool {
+    const d: i32 = @bitCast(a -% b);
+    return d < 0;
+}
+
 /// The longest journal read: 1 GiB of 4 KiB blocks, the largest journal `mke2fs` makes.
 pub const journal_max = 1 << 18;
 /// The most blocks one transaction writes, and revokes, that the reader keeps. A transaction
@@ -152,6 +158,37 @@ pub const Super = struct {
 /// journal, and whether its first four bytes were escaped.
 pub const Tag = struct { fs_block: u64, pos: u32, escaped: bool };
 
+/// Borrowed-slice transaction view: callers size `tags` and `revoked` to their journal cache
+/// (e.g. 24 KiB in `Observer` instead of 6 MiB inline arrays).
+pub const TxnView = struct {
+    seq: u32 = 0,
+    start: u32 = 0,
+    /// The position after its commit block.
+    end: u32 = 0,
+    tags: []Tag = &.{},
+    tag_count: usize = 0,
+    revoked: []u64 = &.{},
+    revoke_count: usize = 0,
+    commit_sec: u64 = 0,
+    commit_nsec: u32 = 0,
+    /// Every block it read: descriptor, data, revoke and commit, in order.
+    blocks_read: u32 = 0,
+
+    pub fn tagSlice(self: *const TxnView) []const Tag {
+        return self.tags[0..self.tag_count];
+    }
+
+    pub fn revokeSlice(self: *const TxnView) []const u64 {
+        return self.revoked[0..self.revoke_count];
+    }
+
+    /// The bytes the filesystem block gets: the journal's copy, its magic put back if escaped.
+    pub fn dataOf(tag: Tag, copy: *const Block, out: *Block) void {
+        out.* = copy.*;
+        if (tag.escaped) std.mem.writeInt(u32, out[0..4], magic, .big);
+    }
+};
+
 pub const Txn = struct {
     seq: u32 = 0,
     start: u32 = 0,
@@ -174,11 +211,7 @@ pub const Txn = struct {
         return self.revoked[0..self.revoke_count];
     }
 
-    /// The bytes the filesystem block gets: the journal's copy, its magic put back if escaped.
-    pub fn dataOf(tag: Tag, copy: *const Block, out: *Block) void {
-        out.* = copy.*;
-        if (tag.escaped) std.mem.writeInt(u32, out[0..4], magic, .big);
-    }
+    pub const dataOf = TxnView.dataOf;
 };
 
 pub const Parse = union(enum) {
@@ -197,9 +230,9 @@ pub const Source = struct {
     get: *const fn (*anyopaque, u32) ?*const Block,
 };
 
-/// Reads transaction `seq` from position `start` into `t`.
-pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, t: *Txn) Parse {
-    t.* = .{ .seq = seq, .start = start, .end = start };
+/// Reads transaction `seq` from position `start` into caller-supplied slices on `t`.
+pub fn parseTxnInto(j: *const Super, src: Source, start: u32, seq: u32, tags: []Tag, revoked: []u64, t: *TxnView) Parse {
+    t.* = .{ .seq = seq, .start = start, .end = start, .tags = tags, .revoked = revoked };
     if (start < j.first or start >= j.maxlen) return .{ .bad = .superblock };
     const tag_bytes = j.tagBytes();
     const tail: usize = if (j.checksummed()) 4 else 0;
@@ -240,7 +273,7 @@ pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, t: *Txn) Par
                     const d = src.get(src.ctx, pos) orelse return .{ .missing = pos };
                     t.blocks_read += 1;
                     if (!j.dataOk(seq, d, want)) return .{ .bad = .block_checksum };
-                    if (t.tag_count == tags_max) return .{ .bad = .too_long };
+                    if (t.tag_count == t.tags.len) return .{ .bad = .too_long };
                     t.tags[t.tag_count] = .{ .fs_block = blk, .pos = pos, .escaped = flags & flag_escape != 0 };
                     t.tag_count += 1;
                     if (flags & flag_last != 0) break;
@@ -261,7 +294,7 @@ pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, t: *Txn) Par
                 var o: usize = 16;
                 while (o + w <= count) : (o += w) {
                     const v: u64 = if (j.is64) std.mem.readInt(u64, b[o..][0..8], .big) else be32(b, o);
-                    if (t.revoke_count == revokes_max) return .{ .bad = .too_long };
+                    if (t.revoke_count == t.revoked.len) return .{ .bad = .too_long };
                     t.revoked[t.revoke_count] = v;
                     t.revoke_count += 1;
                 }
@@ -270,6 +303,21 @@ pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, t: *Txn) Par
         }
         pos = j.next(pos);
     }
+}
+
+/// Reads transaction `seq` from position `start` into `t` without zeroing/copying its 6 MiB arrays.
+pub fn parseTxn(j: *const Super, src: Source, start: u32, seq: u32, t: *Txn) Parse {
+    var view: TxnView = .{};
+    const res = parseTxnInto(j, src, start, seq, &t.tags, &t.revoked, &view);
+    t.seq = view.seq;
+    t.start = view.start;
+    t.end = view.end;
+    t.tag_count = view.tag_count;
+    t.revoke_count = view.revoke_count;
+    t.commit_sec = view.commit_sec;
+    t.commit_nsec = view.commit_nsec;
+    t.blocks_read = view.blocks_read;
+    return res;
 }
 
 const testing = std.testing;

@@ -92,7 +92,7 @@ const Prep = struct {
 fn watchSignals(p: *Prep, wake: *sys.Wake, done: *std.atomic.Value(bool)) void {
     var fds = [_]io.socket.PollFd{.{ .fd = wake.read_fd, .events = io.socket.poll_in, .revents = 0 }};
     while (!done.load(.acquire)) {
-        const ready = io.socket.pollMany(&fds, 500) catch |err| switch (err) {
+        const ready = io.socket.pollMany(&fds, -1) catch |err| switch (err) {
             error.PollFailed => {
                 sys.sleepMs(100);
                 continue;

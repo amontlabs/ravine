@@ -52,6 +52,8 @@ pub const Set = struct {
     table: scan.Table,
     /// The longest form.
     longest: usize,
+    /// Bytes that can end a partial prefix of length `1..w-1` of any form: O(1) reject in `pending`.
+    pending_bytes: std.StaticBitSet(256),
     /// Each secret's public prefix, as `SecretIn.public` gives it.
     publics: [][]const u8 = &.{},
 
@@ -121,7 +123,15 @@ pub const Set = struct {
             return err;
         };
         for (secrets, publics) |sec, *p| p.* = if (sec.public.len <= 32) sec.public else "";
-        return .{ .mode = options.mode, .w = @intCast(w), .builts = builts, .forms = all, .table = table, .longest = longest, .publics = publics };
+        var pending_bytes: std.StaticBitSet(256) = .empty;
+        for (all) |f| {
+            const limit = switch (options.mode) {
+                .runs => f.text.len - 1,
+                .whole => w - 1,
+            };
+            for (f.text[0..limit]) |b| pending_bytes.set(b);
+        }
+        return .{ .mode = options.mode, .w = @intCast(w), .builts = builts, .forms = all, .table = table, .longest = longest, .pending_bytes = pending_bytes, .publics = publics };
     }
 
     /// The length of the public prefix to record with a removal of `form` at `offset` that
@@ -402,9 +412,12 @@ pub const Matcher = struct {
     pub fn pending(m: *const Matcher) bool {
         const set = m.set;
         const w: usize = set.w;
-        for (m.verifiers) |v| {
-            if (v.active) return true;
+        if (isWhole(set.mode)) {
+            for (m.verifiers) |v| {
+                if (v.active) return true;
+            }
         }
+        if (m.tail_len == 0 or !set.pending_bytes.isSet(m.tail[m.tail_len - 1])) return false;
         var k: usize = 1;
         while (k <= m.tail_len) : (k += 1) {
             const suffix = m.tail[m.tail_len - k .. m.tail_len];

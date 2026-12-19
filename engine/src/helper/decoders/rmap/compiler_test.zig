@@ -152,13 +152,110 @@ test "an event that could cost more than its bound is refused" {
     try testing.expectError(error.TooManySteps, compileText(w.buffered()));
 }
 
-/// The anthropic map, compiled, broken in one place by `plant`, and verified.
-fn plantedVerify(plant: *const fn (*program.Program) void) program.VerifyError!void {
+const Fault = enum {
+    none,
+    self_jump,
+    past_block,
+    reg_oob,
+    counter_as_text,
+    table_cycle,
+    fail_open_default,
+    bad_cond_stack,
+    pool_overflow,
+    absent_index,
+    bad_key,
+    body_oob,
+    alias_reg,
+    alias_scratch,
+    match_no_src,
+    other_side_reg,
+    other_side_scratch,
+    capture_on_string,
+    request_table_text,
+    early_wildcard,
+    overlap_regs,
+    overlap_rules,
+    overlap_tables,
+};
+
+/// The anthropic map, compiled, broken in one place by `fault`, and verified.
+fn plantedVerify(fault: Fault) program.VerifyError!void {
     const p = gpa.create(program.Program) catch return error.OutOfBounds;
     defer gpa.destroy(p);
     var diag: compiler.Diag = .{};
     compiler.compile(providers.texts[0][1], p, &diag) catch return error.OutOfBounds;
-    plant(p);
+    switch (fault) {
+        .none => {},
+        .self_jump => if (firstOp(p, .jump_unless)) |at| {
+            p.ops[at] = .{ .jump = @intCast(at) };
+        },
+        .past_block => if (firstOp(p, .jump)) |at| {
+            p.ops[at] = .{ .jump = p.n_ops + 1 };
+        },
+        .reg_oob => if (firstOp(p, .num_add)) |at| {
+            p.ops[at] = .{ .num_add = .{ .reg = 200, .src = .{ .lit = 1 } } };
+        },
+        .counter_as_text => if (firstOp(p, .num_add)) |at| {
+            const r = p.ops[at].num_add.reg;
+            p.ops[at] = .{ .text_add = .{ .reg = r, .src = .piece } };
+        },
+        .table_cycle => p.arms[p.tables[0].arms.from].result = .{ .table = 0 },
+        .fail_open_default => p.arms[p.tables[0].arms.end() - 1].result = .{ .lit = .program },
+        .bad_cond_stack => {
+            p.conds[p.n_conds] = .{ .atom = .wrapped };
+            p.conds[p.n_conds + 1] = .{ .atom = .wrapped };
+            p.n_conds += 2;
+            if (firstOp(p, .jump_unless)) |at| p.ops[at].jump_unless.cond = .{ .from = p.n_conds - 2, .n = 2 };
+        },
+        .pool_overflow => for (p.regs[0..p.n_regs]) |*r| if (r.kind.holdsText() and r.cap > 0) {
+            r.cap = program.pool_max;
+            break;
+        },
+        .absent_index => p.indexes[0] = .{ .sources = .{ .{ .at = 1 }, .{ .lit = 0 }, .{ .lit = 0 } }, .n = 1 },
+        .bad_key => p.reply.envelope = 200,
+        .body_oob => p.rules[p.request.rules.from].body = .{ .from = p.n_ops - 1, .n = 5 },
+        .alias_reg => for (p.ops[0..p.n_ops]) |*op| switch (op.*) {
+            .text_add => |t| {
+                op.* = .{ .text_set = .{ .reg = t.reg, .src = .{ .reg = t.reg } } };
+                break;
+            },
+            else => {},
+        },
+        .alias_scratch => if (firstOp(p, .num_add)) |at| {
+            p.ops[at] = .{ .text_set = .{ .reg = p.request.scratch, .src = .whole } };
+        },
+        .match_no_src => p.tables[0].src = null,
+        .other_side_reg => if (firstOp(p, .num_add)) |at| {
+            p.ops[at].num_add.reg = @intCast(p.reply.regs.end() - 1);
+        },
+        .other_side_scratch => p.request.scratch = @intCast(p.reply.regs.from),
+        .capture_on_string => for (p.rules[p.request.rules.from..p.request.rules.end()]) |r| {
+            for (p.ops[r.body.from..r.body.end()]) |op| switch (op) {
+                .capture => {
+                    p.rules[p.request.rules.from].events = program.Event.string.bit();
+                    p.ops[p.rules[p.request.rules.from].body.from] = .capture;
+                    break;
+                },
+                else => {},
+            };
+        },
+        .request_table_text => if (p.tables[0].src) |s| {
+            p.regs[s.reg].kind = .text;
+        },
+        .early_wildcard => p.arms[p.tables[0].arms.from] = .{ .result = .{ .lit = .program } },
+        .overlap_regs => {
+            p.reply.regs.from -= 1;
+            p.reply.regs.n += 1;
+        },
+        .overlap_rules => {
+            p.reply.rules.from -= 1;
+            p.reply.rules.n += 1;
+        },
+        .overlap_tables => {
+            p.reply.tables.from -= 1;
+            p.reply.tables.n += 1;
+        },
+    }
     return program.verify(p);
 }
 
@@ -187,123 +284,23 @@ fn firstOp(p: *program.Program, which: Which) ?usize {
 }
 
 test "planted: a compiled program broken on purpose is refused by verify" {
-    // Unbroken, it verifies.
-    try plantedVerify(struct {
-        fn f(_: *program.Program) void {}
-    }.f);
-    const Plant = struct { *const fn (*program.Program) void, program.VerifyError };
-    const plants = [_]Plant{
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A jump back to itself: a loop.
-                    const at = firstOp(p, .jump_unless) orelse return;
-                    p.ops[at] = .{ .jump = @intCast(at) };
-                }
-            }.f,
-            error.BackwardJump,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A jump past the end of its block.
-                    const at = firstOp(p, .jump) orelse return;
-                    p.ops[at] = .{ .jump = p.n_ops + 1 };
-                }
-            }.f,
-            error.BackwardJump,
-        },
-        .{ struct {
-            fn f(p: *program.Program) void {
-                const at = firstOp(p, .num_add) orelse return;
-                p.ops[at] = .{ .num_add = .{ .reg = 200, .src = .{ .lit = 1 } } };
-            }
-        }.f, error.OutOfBounds },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A counter written as text.
-                    const at = firstOp(p, .num_add) orelse return;
-                    const r = p.ops[at].num_add.reg;
-                    p.ops[at] = .{ .text_add = .{ .reg = r, .src = .piece } };
-                }
-            }.f,
-            error.WrongRegister,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A table that leads to itself.
-                    const t = p.tables[0];
-                    p.arms[t.arms.from].result = .{ .table = 0 };
-                }
-            }.f,
-            error.TableCycle,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A table whose last arm lets what matches nothing through.
-                    const t = p.tables[0];
-                    p.arms[t.arms.end() - 1].result = .{ .lit = .program };
-                }
-            }.f,
-            error.FailOpen,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A condition that leaves two values on its stack.
-                    p.conds[p.n_conds] = .{ .atom = .wrapped };
-                    p.conds[p.n_conds + 1] = .{ .atom = .wrapped };
-                    p.n_conds += 2;
-                    const at = firstOp(p, .jump_unless) orelse return;
-                    p.ops[at].jump_unless.cond = .{ .from = p.n_conds - 2, .n = 2 };
-                }
-            }.f,
-            error.BadCondition,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A text register past the pool.
-                    for (p.regs[0..p.n_regs]) |*r| {
-                        if (r.kind.holdsText() and r.cap > 0) {
-                            r.cap = program.pool_max;
-                            return;
-                        }
-                    }
-                }
-            }.f,
-            error.PoolTooLarge,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // An index that may be absent at its end.
-                    p.indexes[0] = .{ .sources = .{ .{ .at = 1 }, .{ .lit = 0 }, .{ .lit = 0 } }, .n = 1 };
-                }
-            }.f,
-            error.IndexMayBeAbsent,
-        },
-        .{ struct {
-            fn f(p: *program.Program) void {
-                p.reply.envelope = 200;
-            }
-        }.f, error.BadKey },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A rule whose body reaches past the operations held.
-                    p.rules[p.request.rules.from].body = .{ .from = p.n_ops - 1, .n = 5 };
-                }
-            }.f,
-            error.OutOfBounds,
-        },
+    try plantedVerify(.none);
+    const cases = [_]struct { Fault, program.VerifyError }{
+        .{ .self_jump, error.BackwardJump },
+        .{ .past_block, error.BackwardJump },
+        .{ .reg_oob, error.OutOfBounds },
+        .{ .counter_as_text, error.WrongRegister },
+        .{ .table_cycle, error.TableCycle },
+        .{ .fail_open_default, error.FailOpen },
+        .{ .bad_cond_stack, error.BadCondition },
+        .{ .pool_overflow, error.PoolTooLarge },
+        .{ .absent_index, error.IndexMayBeAbsent },
+        .{ .bad_key, error.BadKey },
+        .{ .body_oob, error.OutOfBounds },
     };
-    for (plants, 0..) |plant, i| {
+    for (cases, 0..) |c, i| {
         errdefer std.log.err("plant {d}", .{i});
-        try testing.expectError(plant[1], plantedVerify(plant[0]));
+        try testing.expectError(c[1], plantedVerify(c[0]));
     }
 }
 
@@ -554,96 +551,19 @@ test "procedures read in place again and again stop at a bound of tokens" {
 }
 
 test "planted: a program that aliases, reads the other side or lets a table fail open is refused" {
-    const Plant = struct { *const fn (*program.Program) void, program.VerifyError };
-    const plants = [_]Plant{
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A text set from itself.
-                    for (p.ops[0..p.n_ops]) |*op| switch (op.*) {
-                        .text_add => |t| {
-                            op.* = .{ .text_set = .{ .reg = t.reg, .src = .{ .reg = t.reg } } };
-                            return;
-                        },
-                        else => {},
-                    };
-                }
-            }.f,
-            error.Alias,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // The string read whole written into the text it is read into.
-                    const at = firstOp(p, .num_add) orelse return;
-                    p.ops[at] = .{ .text_set = .{ .reg = p.request.scratch, .src = .whole } };
-                }
-            }.f,
-            error.Alias,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A table that reads no text, with an arm that matches one.
-                    p.tables[0].src = null;
-                }
-            }.f,
-            error.FailOpen,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A request's operation that counts in a register of the reply.
-                    const at = firstOp(p, .num_add) orelse return;
-                    p.ops[at].num_add.reg = @intCast(p.reply.regs.end() - 1);
-                }
-            }.f,
-            error.OtherSide,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // The request reads its strings whole into the reply's text.
-                    p.request.scratch = @intCast(p.reply.regs.from);
-                }
-            }.f,
-            error.OtherSide,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A `capture` on a rule of strings.
-                    for (p.rules[p.request.rules.from..p.request.rules.end()]) |r| {
-                        for (p.ops[r.body.from..r.body.end()]) |op| switch (op) {
-                            .capture => {
-                                p.rules[p.request.rules.from].events = program.Event.string.bit();
-                                p.ops[p.rules[p.request.rules.from].body.from] = .capture;
-                                return;
-                            },
-                            else => {},
-                        };
-                    }
-                }
-            }.f,
-            error.WrongEvent,
-        },
-        .{
-            struct {
-                fn f(p: *program.Program) void {
-                    // A request's table that reads a text.
-                    p.regs[p.tables[0].src.?.reg].kind = .text;
-                }
-            }.f,
-            error.FailOpen,
-        },
+    const cases = [_]struct { Fault, program.VerifyError }{
+        .{ .alias_reg, error.Alias },
+        .{ .alias_scratch, error.Alias },
+        .{ .match_no_src, error.FailOpen },
+        .{ .other_side_reg, error.OtherSide },
+        .{ .other_side_scratch, error.OtherSide },
+        .{ .capture_on_string, error.WrongEvent },
+        .{ .request_table_text, error.FailOpen },
     };
-    var caught: usize = 0;
-    for (plants, 0..) |plant, i| {
+    for (cases, 0..) |c, i| {
         errdefer std.log.err("plant {d}", .{i});
-        try testing.expectError(plant[1], plantedVerify(plant[0]));
-        caught += 1;
+        try testing.expectError(c[1], plantedVerify(c[0]));
     }
-    try testing.expectEqual(plants.len, caught);
 }
 
 test "an event that could read too many bytes is refused" {
@@ -894,12 +814,7 @@ test "a slot equals the string read whole only when both are kept whole" {
 }
 
 test "planted: a table arm that holds for anything before its last is refused" {
-    try testing.expectError(error.FailOpen, plantedVerify(struct {
-        fn f(p: *program.Program) void {
-            const t = p.tables[0];
-            p.arms[t.arms.from] = .{ .result = .{ .lit = .program } };
-        }
-    }.f));
+    try testing.expectError(error.FailOpen, plantedVerify(.early_wildcard));
 }
 
 test "procedures padded with blank text stop at a bound of bytes read" {
@@ -914,28 +829,9 @@ test "procedures padded with blank text stop at a bound of bytes read" {
 }
 
 test "planted: two sides that share registers, rules or tables are refused" {
-    const Plant = struct { *const fn (*program.Program) void, program.VerifyError };
-    const plants = [_]Plant{
-        .{ struct {
-            fn f(p: *program.Program) void {
-                p.reply.regs.from -= 1;
-                p.reply.regs.n += 1;
-            }
-        }.f, error.SidesOverlap },
-        .{ struct {
-            fn f(p: *program.Program) void {
-                p.reply.rules.from -= 1;
-                p.reply.rules.n += 1;
-            }
-        }.f, error.SidesOverlap },
-        .{ struct {
-            fn f(p: *program.Program) void {
-                p.reply.tables.from -= 1;
-                p.reply.tables.n += 1;
-            }
-        }.f, error.SidesOverlap },
-    };
-    for (plants) |plant| try testing.expectError(plant[1], plantedVerify(plant[0]));
+    for ([_]Fault{ .overlap_regs, .overlap_rules, .overlap_tables }) |f| {
+        try testing.expectError(error.SidesOverlap, plantedVerify(f));
+    }
 }
 
 test "a side that holds no rule is refused" {
@@ -1057,4 +953,53 @@ test "planted: an unused table with an unreachable fallback is refused" {
     defer gpa.destroy(p);
     p.arms[p.tables[0].arms.from] = .{ .result = .{ .lit = .program } };
     try testing.expectError(error.FailOpen, program.verify(p));
+}
+
+test "wave 1 regressions: second slot piece unclear at once, scratch reset by declare, chained whole table, aliases, unused when and framing syntax" {
+    // Bug 5 & Bug 6: self-alias in add/set, unused when (even chained), duplicate envelope, trailing comma in framing.
+    try testing.expectError(error.Alias, compileText(head ++ "request { doc text t 8 on string a { add t t } }"));
+    try testing.expectError(error.Alias, compileText(head ++ "request { doc text t 8 on string a { set t = t } }"));
+    try testing.expectError(error.Unused, compileText(head ++ "request { when w1 = wrapped when w2 = w1 on string a { } }"));
+    try testing.expectError(error.Duplicate, compileText(head ++ "request { envelope a envelope b on string x { } }"));
+    try testing.expectError(error.Syntax, compileText("reading t route ends \"/t\" framing json, request { on string a { } }"));
+    try testing.expectError(error.Syntax, compileText("reading t route ends \"/t\" framing json,"));
+    // Bug 4: a table chaining to a `classify ... of text` table compiles inside `whole` and is refused outside it.
+    try testing.expectError(error.WrongPlace, compileText(head ++
+        \\request { scratch 8 doc slot k 8 doc text n 8 declared name n reset k, n
+        \\  classify inner of text { == "z" -> program else -> unknown }
+        \\  classify outer of k { == "a" -> inner else -> unknown }
+        \\  on string begin number bool null k { take k }
+        \\  on string x { declare outer "" }
+        \\}
+    ));
+    const p = try compiledOf(head ++
+        \\request {
+        \\  scratch 8
+        \\  doc slot k 8
+        \\  doc text n 8
+        \\  doc counter seen
+        \\  declared name n reset n
+        \\  classify inner of text { == "z" -> program else -> unknown }
+        \\  classify outer of k { == "a" -> inner else -> unknown }
+        \\  on string begin number bool null k { take k  if k unclear { add seen 100000 } }
+        \\  on string x { whole { declare outer "" } if not last { declare program "" } }
+        \\  on document end { account messages seen }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // Bug 1: the first piece of a second string write marks the slot unclear before its last piece arrives, and wide u64 literal works.
+    try readPieces(p, &.{ "{\"k\":\"a\",\"k\":\"b", "c\",\"x\":\"z\"}" }, &out);
+    try testing.expect(std.mem.find(u8, out.items, "program.messages=200000\n") != null);
+    try testing.expect(std.mem.find(u8, out.items, "runs=unknown") != null);
+    // Chained table inside `whole` resolves to `program` when `k == "a"` and `text == "z"`.
+    out.clearRetainingCapacity();
+    try readPieces(p, &.{"{\"k\":\"a\",\"x\":\"z\"}"}, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=program") != null);
+    // Bug 2: if `declare_reset` resets `scratch` mid-string, `scratch_ok` is cleared so `whole` fails closed.
+    p.resets[p.request.declare_reset.from] = p.request.scratch;
+    out.clearRetainingCapacity();
+    try readPieces(p, &.{ "{\"k\":\"a\",\"x\":\"1", "z\"}" }, &out);
+    try testing.expect(std.mem.find(u8, out.items, "tool_declared index=1 runs=unknown") != null);
 }

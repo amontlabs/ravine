@@ -208,24 +208,6 @@ struct Palette: Equatable, Sendable {
         isDark ? .white.opacity(dark) : .black.opacity(light)
     }
 
-    // Liquid Glass tints. They only tone the glass toward the app's surfaces, so they stay
-    // neutral: amber and indigo carry meaning and never tint a surface.
-
-    /// A sheet or a jump panel.
-    var glassPanelTint: Color {
-        swatch(isDark ? .e1 : .e3).opacity(isDark ? 0.42 : 0.56).color
-    }
-
-    /// A toast.
-    var glassToastTint: Color {
-        swatch(isDark ? .e1 : .e3).opacity(isDark ? 0.48 : 0.62).color
-    }
-
-    /// A control that sits on glass.
-    var glassControlTint: Color {
-        swatch(isDark ? .e2 : .e3).opacity(isDark ? 0.32 : 0.45).color
-    }
-
     // SwiftUI colors
     var e0: Color { color(.e0) }
     var e1: Color { color(.e1) }
@@ -247,9 +229,6 @@ struct Palette: Equatable, Sendable {
     var elevated: Color { color(.elevated) }
     var hover: Color { color(.hover) }
     var activeFill: Color { color(.activeFill) }
-    var inactiveActiveFill: Color { color(.inactiveActiveFill) }
-    var thumb: Color { color(.thumb) }
-    var thumbEdge: Color { color(.thumbEdge) }
     var line: Color { color(.line) }
     var lineStrong: Color { color(.lineStrong) }
     var focusRing: Color { color(.focusRing) }
@@ -276,12 +255,6 @@ struct Palette: Equatable, Sendable {
     var onOpinion: Color { color(.onOpinion) }
     var factRail: Color { color(.factRail) }
     var reportRail: Color { color(.reportRail) }
-    var synKw: Color { color(.synKw) }
-    var synStr: Color { color(.synStr) }
-    var synCmt: Color { color(.synCmt) }
-    var synType: Color { color(.synType) }
-    var synFn: Color { color(.synFn) }
-    var synNum: Color { color(.synNum) }
 
     // AppKit colors, from the same swatches
     var nsE0: NSColor { nsColor(.e0) }
@@ -291,53 +264,13 @@ struct Palette: Equatable, Sendable {
     var nsE4: NSColor { nsColor(.e4) }
     var nsLine2: NSColor { nsColor(.line2) }
     var nsClay: NSColor { nsColor(.clay) }
-    var nsClayWash: NSColor { nsColor(.clayWash) }
     var nsCarmine: NSColor { nsColor(.carmine) }
-    var nsCarmineWash: NSColor { nsColor(.carmineWash) }
-    var nsDangerBg: NSColor { nsColor(.dangerBg) }
-    var nsMutedRing: NSColor { nsColor(.mutedRing) }
-    var nsInv: NSColor { nsColor(.inv) }
-    var nsInvInk: NSColor { nsColor(.invInk) }
-    var nsCanvas: NSColor { nsColor(.canvas) }
-    var nsPlane: NSColor { nsColor(.plane) }
-    var nsElevated: NSColor { nsColor(.elevated) }
-    var nsHover: NSColor { nsColor(.hover) }
-    var nsActiveFill: NSColor { nsColor(.activeFill) }
-    var nsInactiveActiveFill: NSColor { nsColor(.inactiveActiveFill) }
-    var nsThumb: NSColor { nsColor(.thumb) }
-    var nsThumbEdge: NSColor { nsColor(.thumbEdge) }
-    var nsLine: NSColor { nsColor(.line) }
-    var nsLineStrong: NSColor { nsColor(.lineStrong) }
     var nsFocusRing: NSColor { nsColor(.focusRing) }
     var nsInk: NSColor { nsColor(.ink) }
     var nsInk2: NSColor { nsColor(.ink2) }
     var nsInk3: NSColor { nsColor(.ink3) }
     var nsAmber: NSColor { nsColor(.amber) }
-    var nsAmberText: NSColor { nsColor(.amberText) }
-    var nsAmberWash: NSColor { nsColor(.amberWash) }
-    var nsOnAmber: NSColor { nsColor(.onAmber) }
-    var nsCrimson: NSColor { nsColor(.crimson) }
-    var nsCrimsonText: NSColor { nsColor(.crimsonText) }
-    var nsCrimsonWash: NSColor { nsColor(.crimsonWash) }
-    var nsCrimsonStrongWash: NSColor { nsColor(.crimsonStrongWash) }
-    var nsOnCrimson: NSColor { nsColor(.onCrimson) }
-    var nsEmerald: NSColor { nsColor(.emerald) }
-    var nsEmeraldText: NSColor { nsColor(.emeraldText) }
-    var nsEmeraldWash: NSColor { nsColor(.emeraldWash) }
-    var nsEmeraldStrongWash: NSColor { nsColor(.emeraldStrongWash) }
-    var nsOpinion: NSColor { nsColor(.opinion) }
     var nsOpinionText: NSColor { nsColor(.opinionText) }
-    var nsOpinionWash: NSColor { nsColor(.opinionWash) }
-    var nsOpinionRail: NSColor { nsColor(.opinionRail) }
-    var nsOnOpinion: NSColor { nsColor(.onOpinion) }
-    var nsFactRail: NSColor { nsColor(.factRail) }
-    var nsReportRail: NSColor { nsColor(.reportRail) }
-    var nsSynKw: NSColor { nsColor(.synKw) }
-    var nsSynStr: NSColor { nsColor(.synStr) }
-    var nsSynCmt: NSColor { nsColor(.synCmt) }
-    var nsSynType: NSColor { nsColor(.synType) }
-    var nsSynFn: NSColor { nsColor(.synFn) }
-    var nsSynNum: NSColor { nsColor(.synNum) }
 }
 
 /// The machined edges of `design/tokens.json`: a specular hairline, a lip, a contact shadow, the

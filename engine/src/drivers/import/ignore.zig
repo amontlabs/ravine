@@ -23,6 +23,15 @@ pub const pattern_max = 4096;
 /// The most runs of `*` in one pattern: each costs one level of the matcher's recursion.
 pub const stars_max = 64;
 
+pub const MatchKind = enum {
+    /// No glob metacharacters (`*`, `?`, `[`, `\`) in the pattern body.
+    literal,
+    /// Basename pattern of the form `*<literal>` (e.g. `*.log`, `*.o`).
+    suffix,
+    /// General glob pattern requiring full `wildmatch`.
+    glob,
+};
+
 pub const Pattern = struct {
     /// The glob: no leading `!`, no trailing `/`, a leading `/` kept (it anchors the pattern).
     text: []const u8,
@@ -30,6 +39,8 @@ pub const Pattern = struct {
     dir_only: bool,
     /// No `/` in it: matched against the last component.
     basename: bool,
+    /// Pre-classified fast-path match kind computed once at parse time.
+    kind: MatchKind = .glob,
     /// The folder of the pattern's file, relative to the top of its repository; "" at the top.
     base: []const u8,
 };
@@ -97,35 +108,67 @@ pub const Set = struct {
 
 /// What `patterns` say of `rel`: the last that matches decides.
 pub fn decideIn(patterns: []const Pattern, rel: []const u8, is_dir: bool, fold: bool) ?bool {
+    const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
+    const name = if (slash) |at| rel[at + 1 ..] else rel;
     var i = patterns.len;
     while (i > 0) {
         i -= 1;
         const p = patterns[i];
-        if (matches(p, rel, is_dir, fold)) return !p.negate;
+        if (matchesWith(p, rel, name, is_dir, fold)) return !p.negate;
     }
     return null;
 }
 
 /// Whether `p` matches `rel`, a path relative to the top of its repository.
 pub fn matches(p: Pattern, rel: []const u8, is_dir: bool, fold: bool) bool {
+    const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
+    const name = if (slash) |at| rel[at + 1 ..] else rel;
+    return matchesWith(p, rel, name, is_dir, fold);
+}
+
+fn matchesWith(p: Pattern, rel: []const u8, name: []const u8, is_dir: bool, fold: bool) bool {
     if (p.dir_only and !is_dir) return false;
     if (p.basename) {
-        const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
-        const name = if (slash) |at| rel[at + 1 ..] else rel;
-        return wildmatch(p.text, name, false, fold);
+        return switch (p.kind) {
+            .literal => samePrefix(name, p.text, fold),
+            .suffix => endsWithFold(name, p.text[1..], fold),
+            .glob => wildmatch(p.text, name, false, fold),
+        };
     }
     var text = p.text;
     if (text.len > 0 and text[0] == '/') text = text[1..];
-    if (p.base.len > 0) {
+    const target = if (p.base.len > 0) blk: {
         if (rel.len < p.base.len + 1 or rel[p.base.len] != '/') return false;
         if (!samePrefix(rel[0..p.base.len], p.base, fold)) return false;
-        return wildmatch(text, rel[p.base.len + 1 ..], true, fold);
-    }
-    return wildmatch(text, rel, true, fold);
+        break :blk rel[p.base.len + 1 ..];
+    } else rel;
+    return switch (p.kind) {
+        .literal => samePrefix(target, text, fold),
+        .suffix, .glob => wildmatch(text, target, true, fold),
+    };
 }
 
 fn samePrefix(a: []const u8, b: []const u8, fold: bool) bool {
     return if (fold) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+}
+
+fn endsWithFold(haystack: []const u8, suffix: []const u8, fold: bool) bool {
+    if (haystack.len < suffix.len) return false;
+    return samePrefix(haystack[haystack.len - suffix.len ..], suffix, fold);
+}
+
+fn hasGlobMeta(s: []const u8) bool {
+    for (s) |ch| {
+        if (isGlobSpecial(ch)) return true;
+    }
+    return false;
+}
+
+fn classifyPattern(text: []const u8, is_basename: bool) MatchKind {
+    const effective = if (!is_basename and text.len > 0 and text[0] == '/') text[1..] else text;
+    if (!hasGlobMeta(effective)) return .literal;
+    if (is_basename and effective.len >= 2 and effective[0] == '*' and !hasGlobMeta(effective[1..])) return .suffix;
+    return .glob;
 }
 
 /// Reads the patterns of `bytes` into `out`, each with `base`. The patterns point into `bytes`.
@@ -152,6 +195,7 @@ pub fn parse(gpa: std.mem.Allocator, out: *std.ArrayList(Pattern), base: []const
         if (p.text.len == 0) continue;
         if (p.text.len > pattern_max or starRuns(p.text) > stars_max) return error.TooComplex;
         p.basename = std.mem.indexOfScalar(u8, p.text, '/') == null;
+        p.kind = classifyPattern(p.text, p.basename);
         try out.append(gpa, p);
     }
 }
@@ -289,7 +333,7 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                         p += 1;
                         if (p >= p_all.len) return .abort_all;
                         p_ch = p_all[p];
-                        if (t_ch == p_ch) matched = true;
+                        if (sameChar(t_ch, p_ch, fold)) matched = true;
                     } else if (p_ch == '-' and prev_ch != 0 and p + 1 < p_all.len and p_all[p + 1] != ']') {
                         p += 1;
                         p_ch = p_all[p];
@@ -324,7 +368,7 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
                             }
                             p_ch = 0;
                         }
-                    } else if (t_ch == p_ch) {
+                    } else if (sameChar(t_ch, p_ch, fold)) {
                         matched = true;
                     }
                     prev_ch = p_ch;
@@ -338,8 +382,7 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
             },
             '\\' => {
                 p += 1;
-                // The byte after `\` is compared as it is written, never folded, as Git does.
-                if (p >= p_all.len or t_ch != p_all[p]) return .no_match;
+                if (p >= p_all.len or !sameChar(t_ch, p_all[p], fold)) return .no_match;
                 continue;
             },
             else => {
@@ -349,6 +392,11 @@ fn dowild(p_all: []const u8, p_start: usize, t_all: []const u8, t_start: usize, 
         }
     }
     return if (t < t_all.len) .no_match else .match;
+}
+
+fn sameChar(t_lowered: u8, p_raw: u8, fold: bool) bool {
+    const p_ch = if (fold and std.ascii.isUpper(p_raw)) lower(p_raw) else p_raw;
+    return t_lowered == p_ch;
 }
 
 fn isMatch(w: Wild) bool {
@@ -425,6 +473,16 @@ test "wildmatch: stars, sets, escapes and double stars as Git reads them" {
     }
     try testing.expect(wildmatch("FOO*", "foobar", true, true));
     try testing.expect(!wildmatch("FOO*", "foobar", true, false));
+    // Case-folding in bracket sets `[AB]`, escaped bracket chars `[\A]`, and `\A` escapes.
+    try testing.expect(wildmatch("[AB]", "a", true, true));
+    try testing.expect(wildmatch("[AB]", "B", true, true));
+    try testing.expect(!wildmatch("[!AB]", "a", true, true));
+    try testing.expect(wildmatch("[\\A]", "a", true, true));
+    try testing.expect(wildmatch("\\A", "A", true, true));
+    try testing.expect(wildmatch("\\A", "a", true, true));
+    try testing.expect(!wildmatch("[AB]", "a", true, false));
+    try testing.expect(!wildmatch("\\A", "a", true, false));
+    try testing.expect(wildmatch("\\A", "A", true, false));
 }
 
 test "parsing: comments, negation, folders only, anchors and trailing spaces" {

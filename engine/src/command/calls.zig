@@ -121,6 +121,117 @@ const Session = struct {
     }
 };
 
+/// Mutex-protected allocator wrapper so bounded worker threads in `fanOut` stay thread-safe even
+/// when tests pass a non-thread-safe `FailingAllocator`.
+pub const LockedAllocator = struct {
+    child: std.mem.Allocator,
+    mutex: sys.Mutex = .{},
+
+    pub fn allocator(self: *LockedAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn of(ctx: *anyopaque) *LockedAllocator {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self = of(ctx);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self = of(ctx);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self = of(ctx);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self = of(ctx);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Runs `work(ctx, idx)` for `idx` in `0..count` across up to 8 bounded worker threads (inline
+/// when `count <= 1`, degrading cleanly if spawning fails). Callers store per-index outputs so
+/// deterministic output order is preserved.
+pub fn fanOut(count: usize, ctx: anytype, comptime work: fn (@TypeOf(ctx), usize) void) void {
+    if (count <= 1) {
+        if (count == 1) work(ctx, 0);
+        return;
+    }
+    const max_workers = 8;
+    const worker_count = @min(count, max_workers);
+    var next: std.atomic.Value(usize) = .init(0);
+    const Ctx = @TypeOf(ctx);
+    const Runner = struct {
+        ctx: Ctx,
+        count: usize,
+        next: *std.atomic.Value(usize),
+
+        fn go(self: *@This()) void {
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= self.count) return;
+                work(self.ctx, idx);
+            }
+        }
+    };
+    var runner: Runner = .{ .ctx = ctx, .count = count, .next = &next };
+    var threads: [max_workers - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    while (spawned < worker_count - 1) {
+        threads[spawned] = std.Thread.spawn(.{}, Runner.go, .{&runner}) catch break;
+        spawned += 1;
+    }
+    runner.go();
+    for (threads[0..spawned]) |t| t.join();
+}
+
+/// Prints `prefix: message\n` to standard error, flushes, and returns `exit` as a process code.
+pub fn failMsg(world: *const World, prefix: []const u8, message: []const u8, exit: table.Exit) u8 {
+    say: {
+        world.err.print("{s}: {s}\n", .{ prefix, message }) catch break :say;
+        world.err.flush() catch break :say;
+    }
+    return @backingInt(exit);
+}
+
+/// Resolves `--data` or the platform default data directory; reports on stderr and returns null
+/// if missing or too long.
+pub fn resolveDataDir(world: *const World, data_arg: ?[]const u8, buf: *sys.PathBuf, prefix: []const u8) ?[]const u8 {
+    if (data_arg) |d| return d;
+    const found = io.default_data.defaultData(buf, world.env, world.darwin) catch |err| switch (err) {
+        error.NameTooLong => {
+            _ = failMsg(world, prefix, "the default data directory's path is too long: give --data.", .failed);
+            return null;
+        },
+    };
+    return found orelse {
+        _ = failMsg(world, prefix, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
+        return null;
+    };
+}
+
 /// How many times a connection to another machine is made again after it drops: each try is an
 /// ssh session, which takes as long as the machine takes to answer or not to.
 const remote_retries = 2;
@@ -166,9 +277,12 @@ pub fn run(world: *const World, data: []const u8, host: ?[]const u8, parsed: *co
         s.target = targetOf(h);
         s.host = h.name;
     }
-    // The names the command line gave are put in their ids here: its own copy.
-    var resolved = parsed.*;
-    return actNamed(&s, &resolved) catch |err| switch (err) {
+    // Only copy `parsed` when a parameter actually names a computer to resolve to an id.
+    const err_or_fail = if (parsed.hasUnresolvedNames()) blk: {
+        var resolved = parsed.*;
+        break :blk actNamed(&s, &resolved);
+    } else act(&s, parsed);
+    return err_or_fail catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Interrupted => return error.Interrupted,
         error.Quit => return error.Quit,
@@ -187,8 +301,7 @@ fn actNamed(s: *Session, p: *Parsed) RunError!?Failure {
 /// list of the engine the action goes to, which gives no two computers one name. None of that
 /// name is `unknown_computer`, as an id no computer has.
 fn resolveNames(s: *Session, p: *Parsed) RunError!?Failure {
-    var rows_reply: ?*api.ReadReply = null;
-    defer if (rows_reply) |r| s.world.gpa.destroy(r);
+    var list_loaded: ?*const api.ComputerList = null;
     for (0..table.specOf(p.action).params.len) |i| {
         const slot = &p.slots[i];
         if (slot.len == 0) continue;
@@ -196,17 +309,17 @@ fn resolveNames(s: *Session, p: *Parsed) RunError!?Failure {
             .name => |n| n,
             .text, .number, .time, .word, .on => continue,
         };
-        if (rows_reply == null) {
+        if (list_loaded == null) {
             const rc = try s.reads();
-            rows_reply = try rc.readReply(&.{ .computers = .list });
+            const reply = try rc.readActionReplyBorrowed(.computers, .list, &{});
+            list_loaded = switch (client_mod.replyAs(.computers_list, reply)) {
+                .answer => |v| v,
+                .refused => |code| return .{ .refused = code },
+                .other => return error.ProtocolViolation,
+            };
         }
-        const list = switch (client_mod.replyAs(.computers_list, rows_reply.?)) {
-            .answer => |v| v,
-            .refused => |code| return .{ .refused = code },
-            .other => return error.ProtocolViolation,
-        };
         var found: ?api.ComputerId = null;
-        for (list.rows.constSlice()) |*row| {
+        for (list_loaded.?.rows.constSlice()) |*row| {
             if (!std.mem.eql(u8, row.name.slice(), name)) continue;
             // An engine holds no two computers of one name.
             if (found != null) return error.ProtocolViolation;
@@ -446,6 +559,16 @@ fn fieldValue(comptime action: Action, comptime pm: Param, comptime F: type, p: 
     }
 }
 
+/// The group tag within `ReadCall` for `action`.
+fn readGroupTag(comptime action: Action) std.meta.Tag(api.ReadCall) {
+    return comptime @field(std.meta.Tag(api.ReadCall), @tagName(table.groupOf(action)));
+}
+
+/// The action tag within a `ReadCall` group for `action`.
+fn readActionTag(comptime action: Action) std.meta.Tag(@FieldType(api.ReadCall, @tagName(table.groupOf(action)))) {
+    return comptime @field(std.meta.Tag(@FieldType(api.ReadCall, @tagName(table.groupOf(action)))), table.nameOf(action));
+}
+
 /// An action whose call is its parameters, carried out and printed as its shape says.
 fn derived(s: *Session, comptime action: Action, p: *const Parsed) RunError!?Failure {
     var payload: PayloadOf(action) = undefined;
@@ -454,12 +577,14 @@ fn derived(s: *Session, comptime action: Action, p: *const Parsed) RunError!?Fai
     payloadOf(action, p, &payload) catch |err| switch (err) {
         error.TooLong => return notTaken(action, .invalid_input),
     };
-    const c = callOf(action, &payload);
     return switch (comptime table.halfOf(action)) {
-        .mutation => mutate(s, action, &c),
+        .mutation => blk: {
+            const c = callOf(action, &payload);
+            break :blk mutate(s, &c);
+        },
         .read => switch (comptime table.specOf(action).shape) {
-            .one => readOne(s, action, &c),
-            .rows => if (comptime @hasField(client_mod.PageOf(replyOf(action)), "next")) listPages(s, action, &payload) else listOne(s, action, &c),
+            .one => readOne(s, action, &payload),
+            .rows => if (comptime @hasField(client_mod.PageOf(replyOf(action)), "next")) listPages(s, action, &payload) else listOne(s, action, &payload),
             .accepted, .imported, .record, .follow, .export_text, .panel_list, .panel => @compileError(@tagName(action) ++ " is no read printed by its shape"),
         },
         .follow => @compileError("engine follow is no call"),
@@ -473,6 +598,16 @@ fn notTaken(comptime action: Action, code: api.ErrorCode) ?Failure {
     return .{ .usage = .{ .scope = .{ .group = table.groupOf(action), .action = action }, .problem = .{ .invalid = code } } };
 }
 
+/// Decodes a 64-hex-digit digest or fingerprint into 32 bytes; null on wrong length or bad hex.
+fn parseHex32(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return null,
+    };
+    return out;
+}
+
 /// The reply that answers an action, which the protocol names as the action.
 fn replyOf(comptime action: Action) std.meta.Tag(api.ReadReply) {
     return comptime blk: {
@@ -483,10 +618,9 @@ fn replyOf(comptime action: Action) std.meta.Tag(api.ReadReply) {
 
 /// A read answered with one value, printed whole. An action whose answer says whether a check
 /// passed exits with 1 when it did not.
-fn readOne(s: *Session, comptime action: Action, c: *const api.ReadCall) RunError!?Failure {
+fn readOne(s: *Session, comptime action: Action, payload: *const PayloadOf(action)) RunError!?Failure {
     const rc = try s.reads();
-    const r = try rc.readReply(c);
-    defer s.world.gpa.destroy(r);
+    const r = try rc.readActionReplyBorrowed(comptime readGroupTag(action), comptime readActionTag(action), payload);
     const v = switch (client_mod.replyAs(replyOf(action), r)) {
         .answer => |v| v,
         .refused => |code| return .{ .refused = code },
@@ -503,6 +637,22 @@ fn showOne(s: *Session, comptime action: Action, v: *const table.Line(action)) R
     const T = table.Line(action);
     if (s.json) return jsonl.line(s.world.out, T, v);
     try text.writeFields(s.world.gpa, s.world.out, T, v);
+}
+
+const RemoteComputers = union(enum) {
+    none,
+    rows: []api.ComputerSummary,
+    refused: api.ErrorCode,
+    failed: client_mod.Error,
+    oom,
+};
+
+fn emitComputerRows(s: *Session, t: *text.Table(table.ComputerLine), host: []const u8, rows: []const api.ComputerSummary) RunError!void {
+    for (rows) |*row| {
+        var alias_buf: AliasBuf = undefined;
+        const line: table.ComputerLine = .of(host, aliasFrom(&alias_buf, row.ssh_alias.slice(), host), row);
+        if (s.json) try jsonl.line(s.world.out, table.ComputerLine, &line) else try t.add(&line);
+    }
 }
 
 /// `computers list`: the computers of the engine the command line names, or with no host named
@@ -528,28 +678,80 @@ fn computersList(s: *Session) RunError!?Failure {
     if (try listComputers(s, &t, s.host orelse fleet.local_name, try s.reads())) |refused| return .{ .refused = refused };
     var unreachable_hosts: usize = 0;
     if (registry) |*reg| {
-        for (reg.hosts.items) |*h| {
-            const rc = ReadClient.openAt(world.gpa, targetOf(h), optionsFor(world, true)) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| {
-                    unreachable_hosts += 1;
-                    try hostNotListed(s, h.name, fromHost(e));
-                    continue;
-                },
-            };
-            defer rc.close();
-            const refused = listComputers(s, &t, h.name, rc) catch |err| switch (err) {
-                error.OutOfMemory, error.WriteFailed, error.Interrupted, error.Quit => |e| return e,
-                error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| {
-                    unreachable_hosts += 1;
-                    try hostNotListed(s, h.name, fromHost(e));
-                    continue;
-                },
-            };
-            if (refused) |code| {
-                unreachable_hosts += 1;
-                try hostNotListed(s, h.name, .{ .refused = code });
+        const n = reg.hosts.items.len;
+        if (n > 0) {
+            const results = try world.gpa.alloc(RemoteComputers, n);
+            @memset(results, .none);
+            defer {
+                for (results) |res| switch (res) {
+                    .rows => |rows| world.gpa.free(rows),
+                    .none, .refused, .failed, .oom => {},
+                };
+                world.gpa.free(results);
             }
+            var locked: LockedAllocator = .{ .child = world.gpa };
+            const Ctx = struct {
+                gpa: std.mem.Allocator,
+                opts: client_mod.Options,
+                hosts: []const fleet.Host,
+                results: []RemoteComputers,
+
+                fn fetch(ctx: *const @This(), idx: usize) void {
+                    const h = &ctx.hosts[idx];
+                    const rc = ReadClient.openAt(ctx.gpa, targetOf(h), ctx.opts) catch |err| switch (err) {
+                        error.OutOfMemory => {
+                            ctx.results[idx] = .oom;
+                            return;
+                        },
+                        error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| {
+                            ctx.results[idx] = .{ .failed = e };
+                            return;
+                        },
+                    };
+                    defer rc.close();
+                    const r = rc.readActionReplyBorrowed(.computers, .list, &{}) catch |err| switch (err) {
+                        error.OutOfMemory => {
+                            ctx.results[idx] = .oom;
+                            return;
+                        },
+                        error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| {
+                            ctx.results[idx] = .{ .failed = e };
+                            return;
+                        },
+                    };
+                    switch (client_mod.replyAs(.computers_list, r)) {
+                        .answer => |v| {
+                            const duped = ctx.gpa.dupe(api.ComputerSummary, v.rows.constSlice()) catch {
+                                ctx.results[idx] = .oom;
+                                return;
+                            };
+                            ctx.results[idx] = .{ .rows = duped };
+                        },
+                        .refused => |code| ctx.results[idx] = .{ .refused = code },
+                        .other => ctx.results[idx] = .{ .failed = error.ProtocolViolation },
+                    }
+                }
+            };
+            const ctx: Ctx = .{
+                .gpa = if (n > 1) locked.allocator() else world.gpa,
+                .opts = optionsFor(world, true),
+                .hosts = reg.hosts.items,
+                .results = results,
+            };
+            fanOut(n, &ctx, Ctx.fetch);
+            for (results, reg.hosts.items) |res, *h| switch (res) {
+                .oom => return error.OutOfMemory,
+                .none => {},
+                .rows => |rows| try emitComputerRows(s, &t, h.name, rows),
+                .failed => |e| {
+                    unreachable_hosts += 1;
+                    try hostNotListed(s, h.name, fromHost(e));
+                },
+                .refused => |code| {
+                    unreachable_hosts += 1;
+                    try hostNotListed(s, h.name, .{ .refused = code });
+                },
+            };
         }
     }
     if (!s.json) {
@@ -563,18 +765,13 @@ fn computersList(s: *Session) RunError!?Failure {
 /// Reads the computers of the engine `rc` reaches, the host `host`'s, and prints each or adds it
 /// to `t`. The engine's refusal, if it refuses.
 fn listComputers(s: *Session, t: *text.Table(table.ComputerLine), host: []const u8, rc: *ReadClient) RunError!?api.ErrorCode {
-    const r = try rc.readReply(&.{ .computers = .list });
-    defer s.world.gpa.destroy(r);
+    const r = try rc.readActionReplyBorrowed(.computers, .list, &{});
     const list = switch (client_mod.replyAs(.computers_list, r)) {
         .answer => |v| v,
         .refused => |code| return code,
         .other => return error.ProtocolViolation,
     };
-    for (list.rows.constSlice()) |*row| {
-        var alias_buf: AliasBuf = undefined;
-        const line: table.ComputerLine = .of(host, aliasFrom(&alias_buf, row.ssh_alias.slice(), host), row);
-        if (s.json) try jsonl.line(s.world.out, table.ComputerLine, &line) else try t.add(&line);
-    }
+    try emitComputerRows(s, t, host, list.rows.constSlice());
     return null;
 }
 
@@ -611,11 +808,10 @@ fn hostNotListed(s: *Session, host: []const u8, why: Failure) RunError!void {
 }
 
 /// A read answered with one list, printed a row at a time.
-fn listOne(s: *Session, comptime action: Action, c: *const api.ReadCall) RunError!?Failure {
+fn listOne(s: *Session, comptime action: Action, payload: *const PayloadOf(action)) RunError!?Failure {
     const Row = table.Line(action);
     const rc = try s.reads();
-    const r = try rc.readReply(c);
-    defer s.world.gpa.destroy(r);
+    const r = try rc.readActionReplyBorrowed(comptime readGroupTag(action), comptime readActionTag(action), payload);
     const list = switch (client_mod.replyAs(replyOf(action), r)) {
         .answer => |v| v,
         .refused => |code| return .{ .refused = code },
@@ -652,11 +848,10 @@ fn listPages(s: *Session, comptime action: Action, first: *const PayloadOf(actio
     return null;
 }
 
-/// A mutating call: what the engine accepted, or its refusal. An input its validation refuses
-/// whatever its state is refused by its name before anything is sent.
-fn mutate(s: *Session, comptime action: Action, c: *const api.MutationCall) RunError!?Failure {
+/// A mutating call: what the engine accepted, or its refusal (`Client.call` validates locally in
+/// place before sending).
+fn mutate(s: *Session, c: *const api.MutationCall) RunError!?Failure {
     const cl = try s.calls();
-    if (cl.refusedBeforeSending(c)) |code| return notTaken(action, code);
     const reply = try cl.call(c);
     switch (reply) {
         .refused => |code| return .{ .refused = code },
@@ -671,25 +866,18 @@ fn mutate(s: *Session, comptime action: Action, c: *const api.MutationCall) RunE
 // Extensions
 // ---------------------------------------------------------------------------------------------
 
-/// The JSON text the engine answers a read of the extensions with, put together from its
-/// parts; the caller frees it.
-const ExtensionsText = union(enum) { text: []u8, refused: api.ErrorCode };
+/// Chunked JSON text answered by an extensions or panels read, or the engine's refusal.
+const ChunkedText = union(enum) { text: []u8, refused: api.ErrorCode };
 
-fn extensionsText(s: *Session, c: *const api.ReadCall) RunError!ExtensionsText {
-    const got = try (try s.reads()).read(c);
-    switch (got) {
-        .bytes => |bytes| return .{ .text = bytes },
-        .reply => |r| {
-            defer s.world.gpa.destroy(r);
-            return switch (api.tagOf(api.ReadReply, r)) {
-                .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
-                .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => error.ProtocolViolation,
-                .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
-                .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
-                .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => error.ProtocolViolation,
-            };
+fn readChunkedText(s: *Session, comptime action: Action, payload: *const PayloadOf(action)) RunError!ChunkedText {
+    const got = try (try s.reads()).readActionBorrowed(comptime readGroupTag(action), comptime readActionTag(action), payload);
+    return switch (got) {
+        .bytes => |bytes| .{ .text = bytes },
+        .reply => |r| switch (client_mod.replyAs(replyOf(action), r)) {
+            .refused => |code| .{ .refused = code },
+            .answer, .other => error.ProtocolViolation,
         },
-    }
+    };
 }
 
 /// The engine's JSON text, read: text that does not read is no answer the engine gives.
@@ -748,7 +936,7 @@ fn itemsOf(value: ?*const std.json.Value) []const std.json.Value {
 
 /// `extensions list`: every extension the engine holds, one line each.
 fn extensionsList(s: *Session) RunError!?Failure {
-    const got = switch (try extensionsText(s, &.{ .extensions = .list })) {
+    const got = switch (try readChunkedText(s, .extensions_list, &{})) {
         .text => |t| t,
         .refused => |code| return .{ .refused = code },
     };
@@ -799,7 +987,8 @@ fn extensionsInspect(s: *Session, p: *const Parsed) RunError!?Failure {
 }
 
 fn showExtension(s: *Session, id: api.ExtensionId, computer: ?api.ComputerId) RunError!?Failure {
-    const got = switch (try extensionsText(s, &.{ .extensions = .{ .inspect = .{ .id = id, .computer = computer } } })) {
+    const payload: api.ExtensionInspect = .{ .id = id, .computer = computer };
+    const got = switch (try readChunkedText(s, .extensions_inspect, &payload)) {
         .text => |t| t,
         .refused => |code| return .{ .refused = code },
     };
@@ -869,15 +1058,10 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     defer gpa.free(bytes);
     if (bytes.len > api.ManifestBytes.capacity) return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } };
-    // A manifest is up to a frame's body: the read is built in place, never on the stack.
-    const c = try gpa.create(api.ReadCall);
-    defer gpa.destroy(c);
-    c.* = .{ .extensions = .{ .import = .{ .manifest = .{} } } };
-    const m = &c.extensions.import.manifest;
-    @memcpy(m.bytes[0..bytes.len], bytes);
-    m.len = @intCast(bytes.len);
-    const r = try (try s.reads()).readReply(c);
-    defer gpa.destroy(r);
+    const r = (try s.reads()).readExtensionImportBorrowed(bytes) catch |err| switch (err) {
+        error.TooLong => return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } },
+        error.OutOfMemory, error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
+    };
     const answer = switch (client_mod.replyAs(.extensions_import, r)) {
         .answer => |x| x,
         .refused => |code| return .{ .refused = code },
@@ -919,17 +1103,13 @@ fn extensionsActivate(s: *Session, p: *const Parsed, comptime activation: enum {
         if (try showExtension(s, id, computer)) |f| return f;
         return .digest_not_given;
     };
-    var digest: [32]u8 = undefined;
-    if (hex.len != 64) return notTaken(action, .invalid_input);
-    _ = std.fmt.hexToBytes(&digest, hex) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return notTaken(action, .invalid_input),
-    };
+    const digest = parseHex32(hex) orelse return notTaken(action, .invalid_input);
     const change: api.ExtensionInstall = .{ .computer = computer, .id = id, .shown_digest = digest };
     const c: api.MutationCall = .{ .extensions = switch (activation) {
         .install => .{ .install = change },
         .enable => .{ .enable = change },
     } };
-    return mutate(s, action, &c);
+    return mutate(s, &c);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -943,7 +1123,7 @@ fn networkAddRule(s: *Session, p: *const Parsed) RunError!?Failure {
         error.TooLong, error.KindWithoutTool, error.FieldIncomplete => return notTaken(action, .invalid_input),
     };
     const c: api.MutationCall = .{ .network = .{ .add_rule = .{ .computer = @fromBackingInt(p.number(action, "computer")), .rule = rule } } };
-    if (try mutate(s, action, &c)) |bad| return bad;
+    if (try mutate(s, &c)) |bad| return bad;
     if (allowsAllCalls(&rule)) try warn(s, .all_calls, p.number(action, "computer"), null, all_calls_warning, .{rule.service});
     return null;
 }
@@ -1010,18 +1190,13 @@ fn networkAskUnlisted(s: *Session, p: *const Parsed) RunError!?Failure {
         .off => false,
     };
     const c: api.MutationCall = .{ .network = .{ .ask_unlisted = .{ .computer = @fromBackingInt(p.number(action, "computer")), .on = on } } };
-    return mutate(s, action, &c);
+    return mutate(s, &c);
 }
 
 /// An answer to a line of an ask, whose fingerprint is given as the hex digits list-asks prints.
 fn networkAnswerAsk(s: *Session, p: *const Parsed) RunError!?Failure {
     const action: Action = .network_answer_ask;
-    var fingerprint: [32]u8 = undefined;
-    const hex = p.text(action, "fingerprint");
-    if (hex.len != 64) return notTaken(action, .invalid_input);
-    _ = std.fmt.hexToBytes(&fingerprint, hex) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return notTaken(action, .invalid_input),
-    };
+    const fingerprint = parseHex32(p.text(action, "fingerprint")) orelse return notTaken(action, .invalid_input);
     const c: api.MutationCall = .{ .network = .{ .answer_ask = .{
         .computer = @fromBackingInt(p.number(action, "computer")),
         .fingerprint = fingerprint,
@@ -1029,24 +1204,19 @@ fn networkAnswerAsk(s: *Session, p: *const Parsed) RunError!?Failure {
         .action = p.choice(action, "action", api.AskAction),
         .revision = p.number(action, "revision"),
     } } };
-    return mutate(s, action, &c);
+    return mutate(s, &c);
 }
 
 /// A line of an ask set aside, its fingerprint given as the hex digits list-asks prints.
 fn networkDismissAsk(s: *Session, p: *const Parsed) RunError!?Failure {
     const action: Action = .network_dismiss_ask;
-    var fingerprint: [32]u8 = undefined;
-    const hex = p.text(action, "fingerprint");
-    if (hex.len != 64) return notTaken(action, .invalid_input);
-    _ = std.fmt.hexToBytes(&fingerprint, hex) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return notTaken(action, .invalid_input),
-    };
+    const fingerprint = parseHex32(p.text(action, "fingerprint")) orelse return notTaken(action, .invalid_input);
     const c: api.MutationCall = .{ .network = .{ .dismiss_ask = .{
         .computer = @fromBackingInt(p.number(action, "computer")),
         .fingerprint = fingerprint,
         .line = @intCast(p.number(action, "line")),
     } } };
-    return mutate(s, action, &c);
+    return mutate(s, &c);
 }
 
 /// `ports open <computer> <guest_port> [forward|preview]`: a forward unless said otherwise.
@@ -1061,7 +1231,7 @@ fn portsOpen(s: *Session, p: *const Parsed) RunError!?Failure {
         .guest_port = @intCast(p.number(action, "guest_port")),
         .kind = kind,
     } } };
-    return mutate(s, action, &c);
+    return mutate(s, &c);
 }
 
 /// The ports a `ports grant` or `ports revoke` names: `<first>` or `<first>-<last>`, each from
@@ -1091,23 +1261,21 @@ fn portRangeOf(p: *const Parsed, comptime action: Action) ?api.PortRange {
 
 fn portsGrant(s: *Session, p: *const Parsed) RunError!?Failure {
     const r = portRangeOf(p, .ports_grant) orelse return notTaken(.ports_grant, .invalid_input);
-    return mutate(s, .ports_grant, &.{ .ports = .{ .grant = r } });
+    return mutate(s, &.{ .ports = .{ .grant = r } });
 }
 
 fn portsRevoke(s: *Session, p: *const Parsed) RunError!?Failure {
     const r = portRangeOf(p, .ports_revoke) orelse return notTaken(.ports_revoke, .invalid_input);
-    return mutate(s, .ports_revoke, &.{ .ports = .{ .revoke = r } });
+    return mutate(s, &.{ .ports = .{ .revoke = r } });
 }
 
 /// `ports list`: the ports opened on your Mac with their address, then the listeners each
 /// computer reports, then the pre-grants.
 fn portsList(s: *Session, p: *const Parsed) RunError!?Failure {
     const action: Action = .ports_list;
-    const filter: ?api.ComputerId = if (p.optNumber(action, "computer")) |id| @fromBackingInt(id) else null;
-    const c: api.ReadCall = .{ .ports = .{ .list = .{ .computer = filter } } };
+    const payload: api.ReadActionPayload(.ports, .list) = .{ .computer = if (p.optNumber(action, "computer")) |id| @fromBackingInt(id) else null };
     const rc = try s.reads();
-    const r = try rc.readReply(&c);
-    defer s.world.gpa.destroy(r);
+    const r = try rc.readActionReplyBorrowed(.ports, .list, &payload);
     const list = switch (client_mod.replyAs(.ports_list, r)) {
         .answer => |v| v,
         .refused => |code| return .{ .refused = code },
@@ -1220,7 +1388,6 @@ fn secretsAdd(s: *Session, p: *const Parsed) RunError!?Failure {
     // The bytes read are wiped as soon as the call holds them, before the engine is waited on
     // (`mvp-api-v2`): the call is the one copy left, and it is wiped when this returns.
     std.crypto.secureZero(u8, &buf);
-    if (cl.refusedBeforeSending(&c)) |code| return notTaken(.secrets_add, code);
     const reply = try cl.call(&c);
     switch (reply) {
         .refused => |code| return .{ .refused = code },
@@ -1228,6 +1395,34 @@ fn secretsAdd(s: *Session, p: *const Parsed) RunError!?Failure {
             if (s.json) try jsonl.line(world.out, api.Accepted, a) else try text.writeAccepted(world.out, a);
         },
     }
+    return null;
+}
+
+/// Streams every page of line-oriented JSONL reads (`record query` or `record opinions`), reusing
+/// a single arena across all lines and pages when rendering human text.
+fn streamLinePages(s: *Session, comptime action: Action, comptime PagesT: type, query: PagesT.QueryType, comptime writeLineFn: fn (*std.heap.ArenaAllocator, *Writer, []const u8, usize) (text.Error || error{OutOfMemory})!void) RunError!?Failure {
+    var pages = PagesT.init(try s.reads(), query);
+    defer pages.deinit();
+    var arena: std.heap.ArenaAllocator = .init(s.world.gpa);
+    defer arena.deinit();
+    var printed: usize = 0;
+    while (try pages.next()) |got| {
+        const lines = switch (got) {
+            .ok => |t| t,
+            .refused => |code| return .{ .refused = code },
+        };
+        if (s.json) {
+            try io.printable.writeSafeJson(s.world.out, lines);
+            continue;
+        }
+        var it = std.mem.splitScalar(u8, lines, '\n');
+        while (it.next()) |l| {
+            if (l.len == 0) continue;
+            try writeLineFn(&arena, s.world.out, l, s.world.width);
+            printed += 1;
+        }
+    }
+    if (!s.json and printed == 0) try s.world.out.print("{s}\n", .{table.specOf(action).empty});
     return null;
 }
 
@@ -1247,29 +1442,7 @@ fn recordQuery(s: *Session, p: *const Parsed) RunError!?Failure {
         .limit = if (p.optNumber(.record_query, "limit")) |n| std.math.cast(u32, n) orelse return notTaken(.record_query, .invalid_input) else null,
         .after_seq = p.optNumber(.record_query, "after"),
     };
-    var pages = client_mod.RecordPages.init(try s.reads(), payload);
-    defer pages.deinit();
-    var printed: usize = 0;
-    while (try pages.next()) |got| {
-        const lines = switch (got) {
-            .ok => |t| t,
-            .refused => |code| return .{ .refused = code },
-        };
-        // With `--json`, the lines go out as the engine stores them, but for what must not
-        // reach a terminal, which is escaped in their strings: the JSON means the same.
-        if (s.json) {
-            try io.printable.writeSafeJson(s.world.out, lines);
-            continue;
-        }
-        var it = std.mem.splitScalar(u8, lines, '\n');
-        while (it.next()) |l| {
-            if (l.len == 0) continue;
-            try text.writeRecordLine(s.world.gpa, s.world.out, l, s.world.width);
-            printed += 1;
-        }
-    }
-    if (!s.json and printed == 0) try s.world.out.print("{s}\n", .{table.specOf(.record_query).empty});
-    return null;
+    return streamLinePages(s, .record_query, client_mod.RecordPages, payload, text.writeRecordLineWith);
 }
 
 /// `record opinions`: every page of matcher opinions for one computer, stored apart from the
@@ -1280,27 +1453,7 @@ fn recordOpinions(s: *Session, p: *const Parsed) RunError!?Failure {
         .limit = if (p.optNumber(.record_opinions, "limit")) |n| std.math.cast(u32, n) orelse return notTaken(.record_opinions, .invalid_input) else null,
         .after_line = p.optNumber(.record_opinions, "after"),
     };
-    var pages = client_mod.OpinionsPages.init(try s.reads(), payload);
-    defer pages.deinit();
-    var printed: usize = 0;
-    while (try pages.next()) |got| {
-        const lines = switch (got) {
-            .ok => |t| t,
-            .refused => |code| return .{ .refused = code },
-        };
-        if (s.json) {
-            try io.printable.writeSafeJson(s.world.out, lines);
-            continue;
-        }
-        var it = std.mem.splitScalar(u8, lines, '\n');
-        while (it.next()) |l| {
-            if (l.len == 0) continue;
-            try text.writeOpinionLine(s.world.gpa, s.world.out, l, s.world.width);
-            printed += 1;
-        }
-    }
-    if (!s.json and printed == 0) try s.world.out.print("{s}\n", .{table.specOf(.record_opinions).empty});
-    return null;
+    return streamLinePages(s, .record_opinions, client_mod.OpinionsPages, payload, text.writeOpinionLineWith);
 }
 
 /// The receipt `receipts get` and `receipts export` name: by its id, or as the span between two
@@ -1318,10 +1471,8 @@ fn receiptTarget(comptime action: Action, p: *const Parsed) api.ReceiptGet {
 /// the facts it does not list, and the export that holds them, named as it was asked for.
 fn receiptsGet(s: *Session, p: *const Parsed) RunError!?Failure {
     const target = receiptTarget(.receipts_get, p);
-    const c = callOf(.receipts_get, &target);
     const rc = try s.reads();
-    const r = try rc.readReply(&c);
-    defer s.world.gpa.destroy(r);
+    const r = try rc.readActionReplyBorrowed(.receipts, .get, &target);
     const v = switch (client_mod.replyAs(.receipts_get, r)) {
         .answer => |v| v,
         .refused => |code| return .{ .refused = code },
@@ -1359,8 +1510,7 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
         .include_diffs = p.isOn(.receipts_export, "include_diffs"),
         .dest_path = dest,
     };
-    const c = callOf(.receipts_export, &payload);
-    const got = try (try s.reads()).read(&c);
+    const got = try (try s.reads()).readActionBorrowed(.receipts, .@"export", &payload);
     defer got.deinit(s.world.gpa);
     const out = s.world.out;
     switch (got) {
@@ -1387,26 +1537,10 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
     return null;
 }
 
-/// The JSON text of a panels read, as the engine wrote it, or the engine's refusal.
-fn panelText(s: *Session, comptime action: Action, c: *const api.ReadCall) RunError!union(enum) { text: []u8, refused: api.ErrorCode } {
-    const got = try (try s.reads()).read(c);
-    switch (got) {
-        .bytes => |bytes| return .{ .text = bytes },
-        .reply => |r| {
-            defer s.world.gpa.destroy(r);
-            return switch (client_mod.replyAs(replyOf(action), r)) {
-                .refused => |code| .{ .refused = code },
-                // The text comes in parts, which the client puts together.
-                .answer, .other => error.ProtocolViolation,
-            };
-        },
-    }
-}
-
 /// `panels list`: a line for each panel the engine lists, or a table of them.
 fn panelsList(s: *Session, p: *const Parsed) RunError!?Failure {
-    const c: api.ReadCall = .{ .panels = .{ .list = .{ .where = p.optChoice(.panels_list, "where", api.PanelWhere) } } };
-    const bytes = switch (try panelText(s, .panels_list, &c)) {
+    const payload: api.ReadActionPayload(.panels, .list) = .{ .where = p.optChoice(.panels_list, "where", api.PanelWhere) };
+    const bytes = switch (try readChunkedText(s, .panels_list, &payload)) {
         .text => |t| t,
         .refused => |code| return .{ .refused = code },
     };
@@ -1453,8 +1587,7 @@ fn panelsShow(s: *Session, p: *const Parsed) RunError!?Failure {
             error.TooLong => return notTaken(.panels_show, .invalid_input),
         },
     };
-    const c = callOf(.panels_show, &payload);
-    const bytes = switch (try panelText(s, .panels_show, &c)) {
+    const bytes = switch (try readChunkedText(s, .panels_show, &payload)) {
         .text => |t| t,
         .refused => |code| return .{ .refused = code },
     };
@@ -1600,7 +1733,7 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
             return .{ .usage = .{ .scope = .{ .group = .computers, .action = .computers_setup }, .problem = .{ .missing = import_param } } };
         }
         const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = null } } };
-        return mutate(s, .computers_setup, &c);
+        return mutate(s, &c);
     };
     // The path is one of the machine the engine runs on.
     if (s.host != null) return .path_on_another_host;
@@ -1609,7 +1742,7 @@ fn computersSetup(s: *Session, p: *const Parsed) RunError!?Failure {
         .failure => |f| return f,
     };
     const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = spec } } };
-    return importAndWait(s, .computers_setup, &c);
+    return importAndWait(s, &c);
 }
 
 /// `computers setup --recipe` (`made-from-a-recipe`, `recipe-names-its-needs`): a computer made
@@ -1651,7 +1784,6 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
 
     const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = name, .network_mode = mode, .copy_in = null } } };
     const cl = try s.calls();
-    if (cl.refusedBeforeSending(&setup)) |code| return notTaken(.computers_setup, code);
     // Opened before the setup is asked, so its end is told on it. The build may have taken
     // long: the name is looked at again, since with no computer of it no setup waits for a
     // stamp left under it (`recipes.claim`).
@@ -1769,8 +1901,7 @@ fn setupFromRecipe(s: *Session, name: api.ComputerName, mode: api.NetworkMode, r
 /// The computer the engine holds under `name`, if it holds one.
 fn computerNamed(s: *Session, name: *const api.ComputerName) RunError!?api.ComputerId {
     const rc = try s.reads();
-    const reply = try rc.readReply(&.{ .computers = .list });
-    defer s.world.gpa.destroy(reply);
+    const reply = try rc.readActionReplyBorrowed(.computers, .list, &{});
     const list = switch (client_mod.replyAs(.computers_list, reply)) {
         .answer => |v| v,
         .refused, .other => return error.ProtocolViolation,
@@ -1789,25 +1920,53 @@ const Ended = union(enum) {
     unknown,
 };
 
+const PollOutcome = union(enum) {
+    stopped,
+    retry,
+    unreachable_exhausted,
+    update: client_mod.Update,
+};
+
+/// Polls `f` once for at most `wait_ms`, honoring `world.stop`, updating `world.follow_fd`, and
+/// sleeping/counting retries on transient `EngineUnreachable` (for an engine restart).
+fn pollNext(s: *const Session, f: *Follower, wait_ms: u64, tries: *u32) RunError!PollOutcome {
+    const world = s.world;
+    if (world.stop) |stop| {
+        if (stop.load(.acquire)) return .stopped;
+    }
+    if (world.follow_fd) |slot| slot.store(f.waitFd() orelse -1, .release);
+    const update = f.poll(@intCast(wait_ms)) catch |err| switch (err) {
+        error.EngineUnreachable => {
+            tries.* += 1;
+            if (tries.* > world.follow_retries) return .unreachable_exhausted;
+            sys.sleepMs(100);
+            return .retry;
+        },
+        error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
+    };
+    tries.* = 0;
+    return .{ .update = update };
+}
+
+/// Extracts the payload pointer of `event` when its active tag is `name`, or null otherwise.
+fn eventCase(comptime name: []const u8, event: *const api.Event) ?*const @FieldType(api.Event, name) {
+    if (!std.mem.eql(u8, @tagName(api.tagOf(api.Event, event)), name)) return null;
+    return api.constCaseOf(api.Event, name, event);
+}
+
 /// Waits on `f`, opened before the operation `op` was asked, until `op` ends.
 fn operationEnded(s: *Session, f: *Follower, op: api.OperationId) RunError!Ended {
     var tries: u32 = 0;
     while (true) {
-        const update = f.poll(@intCast(look_ms)) catch |err| switch (err) {
-            // The engine went away: it is waited for, a while, as a restart takes.
-            error.EngineUnreachable => {
-                tries += 1;
-                if (tries > s.world.follow_retries) return .unknown;
-                sys.sleepMs(100);
-                continue;
-            },
-            error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
+        const update = switch (try pollNext(s, f, look_ms, &tries)) {
+            .stopped, .unreachable_exhausted => return .unknown,
+            .retry => continue,
+            .update => |u| u,
         };
-        tries = 0;
         switch (update) {
             .none => {},
             .events => for (f.applied.items) |*record| {
-                const e = endOf(&record.event) orelse continue;
+                const e = eventCase("operation_finished", &record.event) orelse continue;
                 if (e.op == op) return switch (e.outcome) {
                     .done => .done,
                     .failed => |code| .{ .failed = code },
@@ -1829,16 +1988,15 @@ fn computersImport(s: *Session, p: *const Parsed) RunError!?Failure {
         .failure => |f| return f,
     };
     const c: api.MutationCall = .{ .computers = .{ .import = .{ .computer = computer, .spec = spec } } };
-    return importAndWait(s, .computers_import, &c);
+    return importAndWait(s, &c);
 }
 
 /// Asks for `c`, prints what was accepted, and waits for the line that tells the copy's end:
 /// the import's, or the copy-in's whose setup or start ended with no import. Prints it, or the
 /// failure it names. Ctrl-C stops the wait, never the copy.
-fn importAndWait(s: *Session, comptime action: Action, c: *const api.MutationCall) RunError!?Failure {
+fn importAndWait(s: *Session, c: *const api.MutationCall) RunError!?Failure {
     const world = s.world;
     const cl = try s.calls();
-    if (cl.refusedBeforeSending(c)) |code| return notTaken(action, code);
     // Opened before the call, so no event of the copy comes before it.
     const f = try s.follows();
     defer f.close();
@@ -1874,26 +2032,19 @@ fn importAndWait(s: *Session, comptime action: Action, c: *const api.MutationCal
     defer if (world.follow_fd) |slot| slot.store(-1, .release);
     var tries: u32 = 0;
     while (true) {
-        if (world.stop) |stop| if (stop.load(.acquire)) {
-            try world.err.writeAll("Stopped waiting. The copy goes on in the engine: ravine engine follow tells when it ends.\n");
-            return null;
-        };
-        if (world.follow_fd) |slot| slot.store(f.waitFd() orelse -1, .release);
-        const update = f.poll(@intCast(look_ms)) catch |err| switch (err) {
-            // The engine went away: it is waited for, a while, as a restart takes.
-            error.EngineUnreachable => {
-                tries += 1;
-                if (tries > world.follow_retries) return .outcome_unknown;
-                sys.sleepMs(100);
-                continue;
+        const update = switch (try pollNext(s, f, look_ms, &tries)) {
+            .stopped => {
+                try world.err.writeAll("Stopped waiting. The copy goes on in the engine: ravine engine follow tells when it ends.\n");
+                return null;
             },
-            error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
+            .retry => continue,
+            .unreachable_exhausted => return .outcome_unknown,
+            .update => |u| u,
         };
-        tries = 0;
         switch (update) {
             .none => {},
             .events => for (f.applied.items) |*record| {
-                const line = importLineOf(&record.event) orelse continue;
+                const line = eventCase("files_imported", &record.event) orelse continue;
                 if (!endsThisCopy(line, computer, op)) continue;
                 if (s.json) try jsonl.line(world.out, api.FilesImported, line);
                 switch (line.outcome) {
@@ -1922,18 +2073,6 @@ fn endsThisCopy(line: *const api.FilesImported, computer: api.ComputerId, op: ?a
     return line.op == id;
 }
 
-/// The line of an import `event` tells, when it tells one.
-fn importLineOf(event: *const api.Event) ?*const api.FilesImported {
-    return switch (event.*) {
-        .files_imported => |*e| e,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => null,
-        .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
-        .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs => null,
-        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .service_granted, .service_revoked => null,
-        .listeners_changed, .port_granted, .port_revoked => null,
-    };
-}
-
 // ---------------------------------------------------------------------------------------------
 // Attaching a secret
 // ---------------------------------------------------------------------------------------------
@@ -1953,36 +2092,43 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     const env_var = api.EnvVar.init(p.text(.secrets_attach, "env_var")) catch |err| switch (err) {
         error.TooLong => return notTaken(.secrets_attach, .invalid_input),
     };
+    if (!engine.core.input.validEnvVar(env_var.slice())) return notTaken(.secrets_attach, .invalid_input);
     const attach: api.MutationCall = .{ .secrets = .{ .attach = .{ .secret = secret, .computer = computer, .env_var = env_var } } };
-    if ((try s.calls()).refusedBeforeSending(&attach)) |code| return notTaken(.secrets_attach, code);
     const f = try s.follows();
     defer f.close();
     const allow = p.isOn(.secrets_attach, "allow");
     const read = p.isOn(.secrets_attach, "read");
-    if (!attachTaken(f.view(), &attach.secrets.attach)) return mutate(s, .secrets_attach, &attach);
-    // Both rows are there: `attachTaken` found them.
+    if (!attachTaken(f.view(), &attach.secrets.attach)) return mutate(s, &attach);
+    // Both rows are there: `attachTaken` found them. Copy `hosts` by value and re-query the
+    // computer row on every iteration so no pointer into `f.view()` survives across `f.poll()`.
     const hosts = (secretRow(f.view(), secret) orelse return error.ProtocolViolation).hosts;
-    const before = computerRow(f.view(), computer) orelse return error.ProtocolViolation;
-    const limited = switch (before.network_mode) {
+    const initial_limited = switch ((computerRow(f.view(), computer) orelse return error.ProtocolViolation).network_mode) {
         .limited => true,
         .open, .closed => false,
     };
-    if (allow and limited) for (hosts.constSlice()) |*h| {
-        if (listed(&before.hosts, h)) continue;
+    if (allow and initial_limited) for (hosts.constSlice()) |*h| {
+        const cur = computerRow(f.view(), computer) orelse return .{ .refused = .unknown_computer };
+        const still_limited = switch (cur.network_mode) {
+            .limited => true,
+            .open, .closed => false,
+        };
+        if (!still_limited) break;
+        if (listed(&cur.hosts, h)) continue;
         if (try inForce(s, f, .allow, computer, h)) |bad| return bad;
     };
     if (read) for (hosts.constSlice()) |*h| {
-        if (listed(&before.read_hosts, h)) continue;
+        const cur = computerRow(f.view(), computer) orelse return .{ .refused = .unknown_computer };
+        if (listed(&cur.read_hosts, h)) continue;
         if (try inForce(s, f, .read, computer, h)) |bad| return bad;
     };
-    if (try mutate(s, .secrets_attach, &attach)) |bad| return bad;
+    if (try mutate(s, &attach)) |bad| return bad;
     const now = computerRow(f.view(), computer) orelse return null;
     const id = @backingInt(computer);
     switch (now.network_mode) {
         .closed => try warn(s, .network_closed, id, null, "Computer {d}'s network is closed: the secret is sent to no host until you open or limit it.", .{id}),
         .open, .limited => {},
     }
-    if (allow and !limited) {
+    if (allow and !initial_limited) {
         try warn(s, .allow_not_limited, id, null, "Computer {d}'s network is not limited: --allow allowed nothing.", .{id});
     }
     const now_limited = switch (now.network_mode) {
@@ -2067,15 +2213,21 @@ fn inForce(s: *Session, f: *Follower, comptime change: enum { allow, read }, com
     const start = sys.tryAwakeNs() catch |err| switch (err) {
         error.ClockFailed => return .clock_failed,
     };
+    var tries: u32 = 0;
     while (true) {
         const now = sys.tryAwakeNs() catch |err| switch (err) {
             error.ClockFailed => return .clock_failed,
         };
         if (now - start >= in_force_ms * std.time.ns_per_ms) return .outcome_unknown;
-        switch (try f.poll(@intCast(look_ms))) {
+        const update = switch (try pollNext(s, f, look_ms, &tries)) {
+            .stopped, .unreachable_exhausted => return .outcome_unknown,
+            .retry => continue,
+            .update => |u| u,
+        };
+        switch (update) {
             .none => {},
             .events => for (f.applied.items) |*record| {
-                const e = endOf(&record.event) orelse continue;
+                const e = eventCase("operation_finished", &record.event) orelse continue;
                 if (e.op == op) return switch (e.outcome) {
                     .done => null,
                     .failed => |code| .{ .refused = code },
@@ -2092,19 +2244,6 @@ fn inForce(s: *Session, f: *Follower, comptime change: enum { allow, read }, com
             },
         }
     }
-}
-
-/// The end of an operation `event` tells, when it tells one.
-fn endOf(event: *const api.Event) ?api.OperationFinished {
-    return switch (event.*) {
-        .operation_finished => |e| e,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => null,
-        .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
-        .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .computer_epochs => null,
-        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed, .files_imported => null,
-        .service_granted, .service_revoked => null,
-        .listeners_changed, .port_granted, .port_revoked => null,
-    };
 }
 
 fn secretRow(view: *const Projection, id: api.SecretId) ?*const api.SecretRow {
@@ -2150,9 +2289,6 @@ fn follow(s: *Session, p: *const Parsed) RunError!?Failure {
     try out.flush();
     var tries: u32 = 0;
     while (true) {
-        if (world.stop) |stop| {
-            if (stop.load(.acquire)) return null;
-        }
         const now = sys.tryAwakeNs() catch |err| switch (err) {
             error.ClockFailed => return .clock_failed,
         };
@@ -2162,21 +2298,12 @@ fn follow(s: *Session, p: *const Parsed) RunError!?Failure {
             if (elapsed >= limit) return null;
             wait_ms = @min(wait_ms, (limit - elapsed + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
         }
-        // A signal shuts the connection waited on, so the wait ends at once.
-        if (world.follow_fd) |slot| slot.store(f.waitFd() orelse -1, .release);
-        const update = f.poll(@intCast(wait_ms)) catch |err| switch (err) {
-            // The engine went away: it is waited for, a while, as a restart takes.
-            error.EngineUnreachable => {
-                tries += 1;
-                if (tries > world.follow_retries) return .engine_unreachable;
-                sys.sleepMs(100);
-                continue;
-            },
-            // A follower is pinned to no history: it follows the engine into a new one, with a
-            // `resync`. A failure that names one ends it all the same.
-            error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |e| return e,
+        const update = switch (try pollNext(s, f, wait_ms, &tries)) {
+            .stopped => return null,
+            .retry => continue,
+            .unreachable_exhausted => return .engine_unreachable,
+            .update => |u| u,
         };
-        tries = 0;
         switch (update) {
             .none => continue,
             .events => for (f.applied.items) |*record| {

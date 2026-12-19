@@ -20,6 +20,31 @@ const Program = program.Program;
 const SideProgram = program.SideProgram;
 const Reg = program.Reg;
 
+fn keyHash(text: []const u8) u8 {
+    var h: u32 = @intCast(text.len);
+    if (text.len >= 4) {
+        h ^= std.mem.readInt(u32, text[0..4], .little);
+        h *%= 0x9e3779b1;
+        h ^= std.mem.readInt(u32, text[text.len - 4 ..][0..4], .little);
+    } else {
+        for (text) |b| h = (h *% 31) ^ b;
+    }
+    h *%= 0x85ebca6b;
+    return @truncate(h ^ (h >> 16) ^ (h >> 8));
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    const first = std.ascii.toLower(needle[0]);
+    const rest = needle[1..];
+    for (0..haystack.len - needle.len + 1) |i| {
+        if (std.ascii.toLower(haystack[i]) == first and
+            std.ascii.eqlIgnoreCase(haystack[i + 1 ..][0..rest.len], rest)) return true;
+    }
+    return false;
+}
+
 /// One register's value: what each kind keeps, in one place.
 pub const RegState = struct {
     /// A counter, a temp, the bits, or a present index.
@@ -67,6 +92,9 @@ pub fn Reader(comptime Sink: type) type {
         sink: *Sink,
         w: W,
         st: State,
+        event_last_mask: [6]u128,
+        key_len_mask: u64,
+        key_hash: [256]u8,
         /// Whether a string's pieces are under way, so that the next piece is not its first.
         in_string: bool = false,
         /// A string is complete only if the scratch received each piece once in order.
@@ -79,15 +107,42 @@ pub fn Reader(comptime Sink: type) type {
 
         /// Sets the reader up in place: it holds pointers to itself and must not move after.
         pub fn init(self: *Self, prog: *const Program, side: facts.Side, sink: *Sink) void {
+            const s = prog.side(side);
             self.prog = prog;
-            self.side = prog.side(side);
+            self.side = s;
             self.sink = sink;
-            self.st = .{};
+            const regs_from = @min(@as(usize, s.regs.from), self.st.regs.len);
+            const regs_end = @min(s.regs.end(), self.st.regs.len);
+            @memset(self.st.regs[regs_from..regs_end], .{});
+            if (s.scratch < self.st.regs.len) self.st.regs[s.scratch] = .{};
+            self.st.declared_now = .{};
+            self.st.declared = .{};
+            self.event_last_mask = @splat(0);
+            for (prog.rules[s.rules.from..s.rules.end()]) |rule| {
+                var last: u128 = 0;
+                for (prog.patterns[rule.pats.from..rule.pats.end()]) |pat| {
+                    if (pat.segs.n > 0) last |= prog.segments[pat.segs.end() - 1];
+                }
+                for (0..6) |e| {
+                    if (rule.events & (@as(u8, 1) << @intCast(e)) != 0) self.event_last_mask[e] |= last;
+                }
+            }
+            self.key_len_mask = 0;
+            self.key_hash = @splat(0);
+            for (1..prog.n_keys) |k| {
+                const kt = prog.keyText(@intCast(k));
+                self.key_len_mask |= @as(u64, 1) << @intCast(@min(kt.len, 63));
+                var slot = keyHash(kt);
+                while (self.key_hash[slot] != 0) : (slot +%= 1) {
+                    if (std.mem.eql(u8, prog.keyText(self.key_hash[slot]), kt)) break;
+                }
+                if (self.key_hash[slot] == 0) self.key_hash[slot] = @intCast(k);
+            }
             self.in_string = false;
             self.string_piece_idx = 0;
             self.scratch_next_piece = 0;
             self.scratch_ok = false;
-            self.w = W.init(self);
+            self.w.initInPlace(self);
         }
 
         pub fn feed(self: *Self, bytes: []const u8) json.Error!void {
@@ -140,12 +195,15 @@ pub fn Reader(comptime Sink: type) type {
 
         // What the walker calls.
 
-        pub fn keyOf(self: *Self, text: []const u8) rwalk.Key {
+        pub fn keyOf(self: *const Self, text: []const u8) rwalk.Key {
+            if (self.key_len_mask & (@as(u64, 1) << @intCast(@min(text.len, 63))) == 0) return 0;
             const p = self.prog;
-            for (1..p.n_keys) |k| {
-                if (std.mem.eql(u8, p.keyText(@intCast(k)), text)) return @intCast(k);
+            var slot = keyHash(text);
+            while (true) : (slot +%= 1) {
+                const k = self.key_hash[slot];
+                if (k == 0) return 0;
+                if (std.mem.eql(u8, p.keyText(k), text)) return k;
             }
-            return 0;
         }
 
         pub fn twice(self: *Self, key: rwalk.Key) void {
@@ -163,16 +221,9 @@ pub fn Reader(comptime Sink: type) type {
             const env = self.side.envelope;
             const nested: usize = if (env != 0 and full.len > 0 and full[0] == env) 1 else 0;
             var ctx: Ctx = .{ .full = full, .nested = nested };
-            const ev: program.Event = switch (v) {
-                .begin => |c| blk: {
-                    ctx.container = c;
-                    break :blk .begin;
-                },
-                .end => |c| blk: {
-                    ctx.container = c;
-                    break :blk .end;
-                },
-                .string => |p| blk: {
+            switch (v) {
+                .begin, .end => |c| ctx.container = c,
+                .string => |p| {
                     ctx.piece = p;
                     ctx.first = !self.in_string;
                     self.in_string = !p.last;
@@ -186,19 +237,23 @@ pub fn Reader(comptime Sink: type) type {
                         self.string_piece_idx +|= 1;
                         if (self.string_piece_idx == std.math.maxInt(u64)) self.scratch_ok = false;
                     }
-                    break :blk .string;
                 },
-                .number => |n| blk: {
-                    ctx.number = n;
-                    break :blk .number;
-                },
-                .bool => |b| blk: {
-                    ctx.boolean = b;
-                    break :blk .bool;
-                },
+                .number => |n| ctx.number = n,
+                .bool => |b| ctx.boolean = b,
+                .null => {},
+            }
+            const ev: program.Event = switch (v) {
+                .begin => .begin,
+                .end => .end,
+                .string => .string,
+                .number => .number,
+                .bool => .bool,
                 .null => .null,
             };
             ctx.event = ev;
+            if (full.len == 0) return;
+            const last_bit = @as(u128, 1) << @intCast(full[full.len - 1] & 127);
+            if (self.event_last_mask[@backingInt(ev)] & last_bit == 0) return;
             const p = self.prog;
             const s = self.side;
             for (p.rules[s.rules.from..s.rules.end()]) |rule| {
@@ -287,6 +342,7 @@ pub fn Reader(comptime Sink: type) type {
         fn numValue(self: *const Self, n: program.Num, ctx: *const Ctx) ?u64 {
             return switch (n) {
                 .lit => |v| v,
+                .wide => |at| self.prog.nums[at],
                 .reg => |r| self.st.regs[r].n,
                 .len => if (ctx.event == null) ctx.raw.len else ctx.piece.bytes.len,
                 .count => json.count(ctx.number),
@@ -332,7 +388,7 @@ pub fn Reader(comptime Sink: type) type {
                     }
                     break :blk true;
                 },
-                .contains_ci => std.ascii.findIgnoreCase(text, lit) != null,
+                .contains_ci => containsIgnoreCase(text, lit),
                 .starts_ci => std.ascii.startsWithIgnoreCase(text, lit),
                 .ends_ci => std.ascii.endsWithIgnoreCase(text, lit),
                 .basename_starts_ci => blk: {
@@ -388,24 +444,7 @@ pub fn Reader(comptime Sink: type) type {
                     .temp, .bits => false,
                 },
                 .reg_cut => |r| self.st.regs[r].cut,
-                .state => |s| switch (self.slotState(s.reg)) {
-                    .absent => switch (s.state) {
-                        .absent => true,
-                        .one, .cut, .unclear => false,
-                    },
-                    .one => switch (s.state) {
-                        .one => true,
-                        .absent, .cut, .unclear => false,
-                    },
-                    .cut => switch (s.state) {
-                        .cut => true,
-                        .absent, .one, .unclear => false,
-                    },
-                    .unclear => switch (s.state) {
-                        .unclear => true,
-                        .absent, .one, .cut => false,
-                    },
-                },
+                .state => |s| self.slotState(s.reg).is(s.state),
                 .match => |m| self.matches(m.src, m.how, m.strs),
                 .same => |r| if (self.srcText(.{ .reg = r })) |t| !t[1] and self.wholeIsComplete(ctx) and std.mem.eql(u8, t[0], self.textOf(self.side.scratch)) else false,
                 .bit => |b| if (bitOf(self.indexValue(b.at, ctx))) |bit| self.st.regs[b.reg].n & bit != 0 else false,
@@ -446,22 +485,12 @@ pub fn Reader(comptime Sink: type) type {
                     .key => if (self.w.keyText() == null) .unclear else .one,
                 };
                 switch (arm.when) {
-                    .absent => switch (state) {
-                        .absent => {},
-                        .one, .cut, .unclear => return false,
-                    },
-                    .one => switch (state) {
-                        .one => {},
-                        .absent, .cut, .unclear => return false,
-                    },
+                    .absent => if (!state.is(.absent)) return false,
+                    .one => if (!state.is(.one)) return false,
                     .any => {},
                 }
                 if (arm.how) |how| {
-                    switch (state) {
-                        .one => {},
-                        .absent, .cut, .unclear => return false,
-                    }
-                    if (!self.matches(src, how, arm.strs)) return false;
+                    if (!state.is(.one) or !self.matches(src, how, arm.strs)) return false;
                 }
             }
             if (arm.guard) |g| {
@@ -486,13 +515,7 @@ pub fn Reader(comptime Sink: type) type {
         fn tableReadable(self: *const Self, table: program.Table, ctx: *const Ctx) bool {
             const src = table.src orelse return true;
             return switch (src) {
-                .reg => |r| switch (self.prog.regs[r].kind) {
-                    .slot => switch (self.slotState(r)) {
-                        .absent, .one => true,
-                        .cut, .unclear => false,
-                    },
-                    .text, .counter, .flag, .index, .temp, .bits => true,
-                },
+                .reg => |r| !self.prog.regs[r].kind.is(.slot) or (!self.slotState(r).is(.cut) and !self.slotState(r).is(.unclear)),
                 .whole => self.wholeIsComplete(ctx),
                 .key => true,
             };
@@ -561,10 +584,7 @@ pub fn Reader(comptime Sink: type) type {
                     },
                     .other => |r| self.slotOther(r),
                     .mark => |r| self.st.regs[r].writes +|= 1,
-                    .reset => |range| for (p.resets[range.from..range.end()]) |r| {
-                        if (r == self.side.scratch) self.scratch_ok = false;
-                        self.st.regs[r] = .{};
-                    },
+                    .reset => |range| self.resetRegs(range),
                     .num_add => |n| if (self.numValue(n.src, ctx)) |v| {
                         self.st.regs[n.reg].n +|= v;
                     },
@@ -592,29 +612,17 @@ pub fn Reader(comptime Sink: type) type {
                     },
                     .close_all => |r| {
                         const s = &self.st.regs[r];
-                        for (0..64) |i| {
-                            const bit = @as(u64, 1) << @intCast(i);
-                            if (s.n & bit != 0) {
-                                s.n &= ~bit;
-                                self.sink.fact(.{ .tool_call_end = @intCast(i) });
-                            }
+                        while (s.n != 0) {
+                            const i: u32 = @ctz(s.n);
+                            s.n &= s.n - 1;
+                            self.sink.fact(.{ .tool_call_end = i });
                         }
                     },
                     .capture => self.w.captureRaw(),
                     .fact_text => |f| {
                         const text = self.textValue(f.src, ctx);
                         self.sink.fact(switch (f.kind) {
-                            .model_asked => .{ .model_asked = text },
-                            .effort => .{ .effort = text },
-                            .thinking => .{ .thinking = text },
-                            .speed => .{ .speed = text },
-                            .model_answered => .{ .model_answered = text },
-                            .tier_answered => .{ .tier_answered = text },
-                            .reply_id => .{ .reply_id = text },
-                            .previous_reply => .{ .previous_reply = text },
-                            .conversation => .{ .conversation = text },
-                            .stop => .{ .stop = text },
-                            .failure => .{ .failure = text },
+                            inline else => |tag| @unionInit(facts.Fact, @tagName(tag), text),
                         });
                         // A text read whole that was cut says so, after the fact.
                         switch (f.src) {
@@ -623,10 +631,7 @@ pub fn Reader(comptime Sink: type) type {
                         }
                     },
                     .fact_num => |f| if (self.numValue(f.src, ctx)) |v| self.sink.fact(switch (f.kind) {
-                        .thinking_budget => .{ .thinking_budget = v },
-                        .max_output => .{ .max_output = v },
-                        .tools => .{ .tools = v },
-                        .reasoning_bytes => .{ .reasoning_bytes = v },
+                        inline else => |tag| @unionInit(facts.Fact, @tagName(tag), v),
                     }),
                     .fact_stream => self.sink.fact(.{ .stream = ctx.boolean }),
                     .fact_tokens => |f| if (self.numValue(f.src, ctx)) |v| self.sink.fact(.{ .tokens = .{ .kind = f.kind, .n = v } }),
@@ -649,9 +654,7 @@ pub fn Reader(comptime Sink: type) type {
                     .account_text => |a| {
                         const text = self.textValue(a.src, ctx);
                         self.sink.account(switch (a.kind) {
-                            .previous_reply => .{ .previous_reply = text },
-                            .conversation => .{ .conversation = text },
-                            .client_tag => .{ .client_tag = text },
+                            inline else => |tag| @unionInit(facts.Account, @tagName(tag), text),
                         });
                         switch (a.src) {
                             .whole => if (self.st.regs[self.side.scratch].cut) self.sink.account(.{ .cut = @tagName(a.kind) }),
@@ -659,11 +662,14 @@ pub fn Reader(comptime Sink: type) type {
                         }
                     },
                     .account_messages => |n| if (self.numValue(n, ctx)) |v| self.sink.account(.{ .messages = v }),
-                    .account_result => |a| self.sink.account(.{ .tool_result = .{
-                        .id = self.textValue(a.id, ctx),
-                        .bytes = self.numValue(a.bytes, ctx) orelse 0,
-                        .cut = self.cond(a.cut, ctx),
-                    } }),
+                    .account_result => |at| {
+                        const a = p.results[at];
+                        self.sink.account(.{ .tool_result = .{
+                            .id = self.textValue(a.id, ctx),
+                            .bytes = self.numValue(a.bytes, ctx) orelse 0,
+                            .cut = self.cond(a.cut, ctx),
+                        } });
+                    },
                     .declare => |d| self.declare(self.runner(d.runs, ctx), self.textValue(d.kind, ctx)),
                 }
             }
@@ -682,13 +688,24 @@ pub fn Reader(comptime Sink: type) type {
 
         fn slotPiece(self: *Self, r: Reg, piece: json.Piece) void {
             // Two values are never joined into one: the second makes the slot unclear.
-            if (self.st.regs[r].writes == 0) self.textAdd(r, piece.bytes);
-            if (piece.last) self.st.regs[r].writes +|= 1;
+            if (self.st.regs[r].writes == 0) {
+                self.textAdd(r, piece.bytes);
+                if (piece.last) self.st.regs[r].writes = 1;
+            } else {
+                self.st.regs[r].writes = 2;
+            }
         }
 
         fn slotOther(self: *Self, r: Reg) void {
             self.st.regs[r].writes +|= 1;
             self.st.regs[r].other = true;
+        }
+
+        fn resetRegs(self: *Self, range: program.Range) void {
+            for (self.prog.resets[range.from..range.end()]) |r| {
+                if (r == self.side.scratch) self.scratch_ok = false;
+                self.st.regs[r] = .{};
+            }
         }
 
         fn declare(self: *Self, runs: facts.Runner, kind: []const u8) void {
@@ -698,9 +715,7 @@ pub fn Reader(comptime Sink: type) type {
             self.st.declared_now.add(runs);
             self.st.declared.add(runs);
             self.sink.fact(.{ .tool_declared = .{ .index = index, .runs = runs, .kind = kind, .name = self.textOf(name_reg), .cut = self.st.regs[name_reg].cut } });
-            for (self.prog.resets[s.declare_reset.from..s.declare_reset.end()]) |r| {
-                self.st.regs[r] = .{};
-            }
+            self.resetRegs(s.declare_reset);
         }
     };
 }

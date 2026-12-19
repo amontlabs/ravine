@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import RavineClient
 
@@ -298,25 +299,31 @@ public enum ManifestFile {
         case unreadable(String)
     }
 
+    private static let manifestIO = DispatchQueue(label: "dev.ravine.manifest-io", qos: .userInitiated)
+
     /// The bytes of the file at `url`, at most `limit + 1` of them read, inside the access the
     /// file picker granted to it.
     public static func read(_ url: URL, limit: Int = ManifestFile.limit) async -> Result<Data, Problem> {
-        await Task.detached(priority: .userInitiated) { () -> Result<Data, Problem> in
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let handle = try FileHandle(forReadingFrom: url)
-                defer { try? handle.close() }
-                var data = Data()
-                while data.count <= limit {
-                    guard let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty else { break }
-                    data.append(chunk)
+        await withCheckedContinuation { continuation in
+            manifestIO.async {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let result: Result<Data, Problem>
+                do {
+                    let handle = try FileHandle(forReadingFrom: url)
+                    defer { try? handle.close() }
+                    var data = Data()
+                    while data.count <= limit {
+                        guard let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty else { break }
+                        data.append(chunk)
+                    }
+                    result = data.count > limit ? .failure(.tooLarge) : .success(data)
+                } catch {
+                    result = .failure(.unreadable(error.localizedDescription))
                 }
-                return data.count > limit ? .failure(.tooLarge) : .success(data)
-            } catch {
-                return .failure(.unreadable(error.localizedDescription))
+                continuation.resume(returning: result)
             }
-        }.value
+        }
     }
 }
 

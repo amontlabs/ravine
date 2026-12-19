@@ -36,8 +36,8 @@ const store = @import("store.zig");
 const c = std.c;
 const sys = io.sys;
 const socket = io.socket;
+const proc = io.proc;
 const lease = helper_daemon.lease;
-const spawn = helper_daemon.spawn;
 
 /// How the build script reaches the build computer.
 pub const Deliver = struct {
@@ -166,33 +166,27 @@ pub const HelperBuildRunner = struct {
         // Appended to, as the delivery's own lines are: neither writes over the other's.
         const log_fd = sys.open(launch.log_path, .append_create) catch return error.StartFailed;
         defer sys.close(log_fd);
-        const keep = [_]spawn.Keep{
-            .{ .from = log_fd, .to = c.STDOUT_FILENO },
-            .{ .from = log_fd, .to = c.STDERR_FILENO },
-        };
-        const prog = args.ptrs[0] orelse return error.StartFailed;
-        return spawn.spawn(.{
+        const prog = std.mem.span(args.ptrs[0] orelse return error.StartFailed);
+        return proc.spawn(.{
             .path = prog,
             .argv = args.list(),
             // A fixed `PATH` and a locale: nothing the engine was given reaches the helper.
-            .env = &spawn.clean_env,
-            .keep = &keep,
+            .env = &proc.clean_env,
+            .stdin = .dev_null,
+            .stdout = .{ .fd = log_fd },
+            .stderr = .{ .fd = log_fd },
+            .new_pgroup = true,
         }) catch return error.StartFailed;
     }
 
     fn doPoll(ctx: *anyopaque) builder.ChildStatus {
         const self: *HelperBuildRunner = @ptrCast(@alignCast(ctx));
         if (self.reaped) return self.status;
-        const exit = spawn.reap(self.pid) catch {
-            // A helper that cannot be waited for is not one whose disk is kept.
-            self.end();
-            return self.status;
-        };
-        const ended = exit orelse return .running;
+        const ended = proc.tryWait(self.pid) orelse return .running;
         self.reaped = true;
         const clean = switch (ended) {
-            .code => |code| code == 0,
-            .signal => false,
+            .exited => |code| code == 0,
+            .signalled, .gone => false,
         };
         self.status = if (clean and self.returnDisk()) .exited_ok else .exited_failed;
         removeFolder(self.folder());
@@ -212,15 +206,12 @@ pub const HelperBuildRunner = struct {
         self.end();
     }
 
-    /// Ends the helper and removes its folder, the disk in it too: a build that is ended
-    /// keeps nothing.
+    /// Ends the helper (and its process group) and removes its folder, the disk in it too: a
+    /// build that is ended keeps nothing.
     fn end(self: *HelperBuildRunner) void {
         if (!self.reaped and self.pid > 0) {
-            _ = c.kill(self.pid, c.SIG.KILL);
-            _ = spawn.wait(self.pid) catch |err| switch (err) {
-                // Nothing more can be done for a child that cannot be waited for.
-                error.WaitFailed => {},
-            };
+            proc.killGroup(self.pid, c.SIG.KILL);
+            _ = proc.wait(self.pid);
         }
         self.reaped = true;
         self.status = .exited_failed;
@@ -438,17 +429,17 @@ pub const SshDeliver = struct {
             const one: c_int = 1;
             _ = c.setsockopt(ends[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
         }
-        var keep: [3]spawn.Keep = undefined;
-        keep[0] = .{ .from = ends[1], .to = c.STDIN_FILENO };
-        var kept: usize = 1;
-        if (out) |fd| {
-            keep[1] = .{ .from = fd, .to = c.STDOUT_FILENO };
-            keep[2] = .{ .from = fd, .to = c.STDERR_FILENO };
-            kept = 3;
-        }
         const pid = start: {
-            const prog = args.ptrs[0] orelse break :start null;
-            break :start spawn.spawn(.{ .path = prog, .argv = args.list(), .env = &spawn.clean_env, .keep = keep[0..kept] }) catch null;
+            const prog = std.mem.span(args.ptrs[0] orelse break :start null);
+            break :start proc.spawn(.{
+                .path = prog,
+                .argv = args.list(),
+                .env = &proc.clean_env,
+                .stdin = .{ .fd = ends[1] },
+                .stdout = if (out) |fd| .{ .fd = fd } else .dev_null,
+                .stderr = if (out) |fd| .{ .fd = fd } else .dev_null,
+                .new_pgroup = true,
+            }) catch null;
         } orelse {
             sys.close(ends[0]);
             sys.close(ends[1]);
@@ -466,26 +457,19 @@ pub const SshDeliver = struct {
         return sent and code == 0;
     }
 
-    /// Waits for the ssh `pid` and gives its exit code; null when a signal ended it, or it was
-    /// ended here because it outlasted its time or the build was called off.
+    /// Waits for the ssh `pid` and gives its exit code; null when a signal ended it, or its
+    /// process group was killed here because it outlasted its time or the build was called off.
     fn ended(self: *const SshDeliver, pid: c.pid_t) ?u8 {
-        const begun: ?u64 = sys.tryAwakeNs() catch null;
+        const deadline: ?socket.Deadline = socket.Deadline.afterMs(self.session_timeout_ms) catch null;
         while (true) {
-            const exit = spawn.reap(pid) catch return null;
-            if (exit) |how| return switch (how) {
-                .code => |code| code,
-                .signal => null,
+            if (proc.tryWait(pid)) |how| return switch (how) {
+                .exited => |code| code,
+                .signalled, .gone => null,
             };
-            const late = if (begun) |from| late: {
-                const now = sys.tryAwakeNs() catch break :late true;
-                break :late now - from >= @as(u64, self.session_timeout_ms) * std.time.ns_per_ms;
-            } else true;
+            const late = if (deadline) |dl| dl.expired() else true;
             if (late or self.stopped()) {
-                _ = c.kill(pid, c.SIG.KILL);
-                _ = spawn.wait(pid) catch |err| switch (err) {
-                    // Nothing more can be done for a child that cannot be waited for.
-                    error.WaitFailed => {},
-                };
+                proc.killGroup(pid, c.SIG.KILL);
+                _ = proc.wait(pid);
                 return null;
             }
             sys.sleepMs(5);
@@ -536,25 +520,5 @@ pub const Args = struct {
 /// Removes a build computer's folder and what the helper left in it, one folder deep. What
 /// cannot be removed stays in the build's own data directory, where nothing reads it.
 fn removeFolder(dir: [:0]const u8) void {
-    removeTree(dir, 1);
-}
-
-fn removeTree(dir: [:0]const u8, depth: u8) void {
-    const gpa = std.heap.page_allocator;
-    const names = sys.listDir(gpa, dir) catch return;
-    defer sys.freeNames(gpa, names);
-    for (names) |name| {
-        var buf: sys.PathBuf = undefined;
-        const path = sys.pathZ(&buf, "{s}/{s}", .{ dir, name }) catch continue;
-        const info = sys.stat(path) catch continue;
-        switch (info.kind) {
-            .directory => if (depth > 0) removeTree(path, depth - 1),
-            .file, .socket, .symlink, .other => sys.unlink(path) catch |err| switch (err) {
-                error.WriteFailed => {},
-            },
-        }
-    }
-    sys.rmdir(dir) catch |err| switch (err) {
-        error.WriteFailed => {},
-    };
+    sys.removeTreeQuiet(std.heap.page_allocator, dir, 1);
 }

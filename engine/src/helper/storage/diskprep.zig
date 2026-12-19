@@ -17,9 +17,15 @@
 
 const std = @import("std");
 const ext4 = @import("ext4.zig");
+const io_mod = @import("io.zig");
 
 const c = std.c;
 const flate = std.compress.flate;
+const be32 = ext4.be32;
+const be64 = ext4.be64;
+const le16 = ext4.le16;
+const le32 = ext4.le32;
+const le64 = ext4.le64;
 
 pub const Error = error{
     /// The input is not the qcow2/GPT/ext4 shape Ravine expects; nothing usable was written.
@@ -58,70 +64,26 @@ pub const Summary = struct {
 // Low-level POSIX file helpers (fd-based, EINTR-safe, F_FULLFSYNC on macOS)
 // ---------------------------------------------------------------------------------------------
 
-fn preadAll(fd: c.fd_t, buf: []u8, offset: u64) Error!usize {
-    var done: usize = 0;
-    while (done < buf.len) {
-        const at = std.math.cast(c.off_t, offset + done) orelse return error.Refused;
-        const rc = c.pread(fd, buf[done..].ptr, buf.len - done, at);
-        if (rc < 0) switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return error.IoFailed,
-        };
-        if (rc == 0) break;
-        done += @intCast(rc);
-    }
-    return done;
+fn mapIoErr(err: io_mod.Error) Error {
+    return switch (err) {
+        error.NoSpace => error.NoSpace,
+        error.NotFound, error.AlreadyExists, error.Failed, error.Crashed => error.IoFailed,
+    };
 }
 
 fn preadExact(fd: c.fd_t, buf: []u8, offset: u64) Error!void {
-    const got = try preadAll(fd, buf, offset);
+    if (std.math.cast(c.off_t, offset +| buf.len) == null) return error.Refused;
+    const got = io_mod.preadFd(fd, buf, offset) catch |err| return mapIoErr(err);
     if (got != buf.len) return error.Refused;
 }
 
 fn pwriteAll(fd: c.fd_t, bytes: []const u8, offset: u64) Error!void {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const at = std.math.cast(c.off_t, offset + done) orelse return error.Refused;
-        const rc = c.pwrite(fd, bytes[done..].ptr, bytes.len - done, at);
-        if (rc < 0) switch (c.errno(rc)) {
-            .INTR => continue,
-            .NOSPC => return error.NoSpace,
-            else => return error.IoFailed,
-        };
-        if (rc == 0) return error.IoFailed;
-        done += @intCast(rc);
-    }
+    if (std.math.cast(c.off_t, offset +| bytes.len) == null) return error.Refused;
+    return io_mod.pwriteFd(fd, bytes, offset) catch |err| mapIoErr(err);
 }
 
 fn fileSize(fd: c.fd_t) Error!u64 {
-    switch (@import("builtin").os.tag) {
-        // `std.c` declares no `fstat` on Linux, where `struct stat` differs by architecture:
-        // `statx` is the same on all of them.
-        .linux => {
-            const linux = std.os.linux;
-            var stx: linux.Statx = undefined;
-            switch (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stx))) {
-                .SUCCESS => {},
-                else => return error.IoFailed,
-            }
-            // A file system may leave out a field it was asked for: one left out is not 0.
-            if (!stx.mask.SIZE) return error.IoFailed;
-            return stx.size;
-        },
-        else => {},
-    }
-    var st: c.Stat = undefined;
-    while (true) {
-        const rc = c.fstat(fd, &st);
-        if (rc == 0) {
-            if (st.size < 0) return error.Refused;
-            return @intCast(st.size);
-        }
-        switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return error.IoFailed,
-        }
-    }
+    return io_mod.fileSizeFd(fd) catch |err| mapIoErr(err);
 }
 
 fn setFileSize(fd: c.fd_t, size: u64) Error!void {
@@ -138,50 +100,11 @@ fn setFileSize(fd: c.fd_t, size: u64) Error!void {
 }
 
 fn flushFd(fd: c.fd_t) Error!void {
-    if (@import("builtin").os.tag.isDarwin()) {
-        while (true) {
-            const rc = c.fcntl(fd, c.F.FULLFSYNC);
-            if (rc != -1) return;
-            switch (c.errno(rc)) {
-                .INTR => continue,
-                .NOSPC => return error.NoSpace,
-                else => return error.IoFailed,
-            }
-        }
-    } else {
-        while (true) {
-            const rc = c.fdatasync(fd);
-            if (rc == 0) return;
-            switch (c.errno(rc)) {
-                .INTR => continue,
-                .NOSPC => return error.NoSpace,
-                else => return error.IoFailed,
-            }
-        }
-    }
+    return io_mod.flushFd(fd) catch |err| mapIoErr(err);
 }
 
 fn allZero(bytes: []const u8) bool {
     return std.mem.allEqual(u8, bytes, 0);
-}
-
-fn be16(b: []const u8, o: usize) u16 {
-    return std.mem.readInt(u16, b[o..][0..2], .big);
-}
-fn be32(b: []const u8, o: usize) u32 {
-    return std.mem.readInt(u32, b[o..][0..4], .big);
-}
-fn be64(b: []const u8, o: usize) u64 {
-    return std.mem.readInt(u64, b[o..][0..8], .big);
-}
-fn le16(b: []const u8, o: usize) u16 {
-    return std.mem.readInt(u16, b[o..][0..2], .little);
-}
-fn le32(b: []const u8, o: usize) u32 {
-    return std.mem.readInt(u32, b[o..][0..4], .little);
-}
-fn le64(b: []const u8, o: usize) u64 {
-    return std.mem.readInt(u64, b[o..][0..8], .little);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -476,30 +399,39 @@ fn parseGptHeader(hdr: *const [92]u8) Error!struct { entries_lba: u64, n: u32, e
     return .{ .entries_lba = entries_lba, .n = n, .esize = esize };
 }
 
-/// Extracts the single GPT partition named `label` from raw disk `disk_fd` into sparse `dst_fd`.
-pub fn extractRootfs(gpa: std.mem.Allocator, disk_fd: c.fd_t, dst_fd: c.fd_t, label: []const u8) Error!u64 {
-    const flen = try fileSize(disk_fd);
-    if (flen < 512 + 92) return error.Refused;
+fn locateRootfsPartition(
+    gpa: std.mem.Allocator,
+    total_bytes: u64,
+    label: []const u8,
+    ctx: anytype,
+    comptime readAt: fn (@TypeOf(ctx), u64, []u8) Error!void,
+) Error!PartitionRange {
+    if (total_bytes < 512 + 92) return error.Refused;
     var hdr: [92]u8 = undefined;
-    try preadExact(disk_fd, &hdr, 512);
+    try readAt(ctx, 512, &hdr);
     const info = try parseGptHeader(&hdr);
     const table_off = std.math.mul(u64, info.entries_lba, 512) catch return error.Refused;
     const table_len = std.math.mul(usize, info.n, info.esize) catch return error.Refused;
-    const table_end = std.math.add(u64, table_off, table_len) catch return error.Refused;
-    if (table_end > flen) return error.Refused;
-
+    if ((std.math.add(u64, table_off, table_len) catch return error.Refused) > total_bytes) return error.Refused;
     const table = try gpa.alloc(u8, table_len);
     defer gpa.free(table);
-    try preadExact(disk_fd, table, table_off);
-
+    try readAt(ctx, table_off, table);
     const part = try findGptPartitionFromBytes(&hdr, table, info.n, info.esize, label);
-    const part_end = std.math.add(u64, part.start_byte, part.length_bytes) catch return error.Refused;
-    if (part_end > flen) return error.Refused;
-
+    if ((std.math.add(u64, part.start_byte, part.length_bytes) catch return error.Refused) > total_bytes) return error.Refused;
     var sb: [1024]u8 = undefined;
-    try preadExact(disk_fd, &sb, part.start_byte + 1024);
+    try readAt(ctx, part.start_byte + 1024, &sb);
     if (le16(&sb, 56) != 0xEF53) return error.Refused;
+    return part;
+}
 
+/// Extracts the single GPT partition named `label` from raw disk `disk_fd` into sparse `dst_fd`.
+pub fn extractRootfs(gpa: std.mem.Allocator, disk_fd: c.fd_t, dst_fd: c.fd_t, label: []const u8) Error!u64 {
+    const flen = try fileSize(disk_fd);
+    const part = try locateRootfsPartition(gpa, flen, label, disk_fd, struct {
+        fn r(fd: c.fd_t, off: u64, buf: []u8) Error!void {
+            return preadExact(fd, buf, off);
+        }
+    }.r);
     try setFileSize(dst_fd, part.length_bytes);
     const chunk = try gpa.alloc(u8, copy_chunk_len);
     defer gpa.free(chunk);
@@ -508,9 +440,7 @@ pub fn extractRootfs(gpa: std.mem.Allocator, disk_fd: c.fd_t, dst_fd: c.fd_t, la
     while (off < part.length_bytes) {
         const take: usize = @intCast(@min(@as(u64, copy_chunk_len), part.length_bytes - off));
         try preadExact(disk_fd, chunk[0..take], part.start_byte + off);
-        if (!allZero(chunk[0..take])) {
-            try pwriteAll(dst_fd, chunk[0..take], off);
-        }
+        if (!allZero(chunk[0..take])) try pwriteAll(dst_fd, chunk[0..take], off);
         off += take;
     }
     return part.length_bytes;
@@ -547,42 +477,26 @@ pub fn qcow2ExtractRootfsWithProgress(
     const cluster = try gpa.alloc(u8, qr.hdr.cluster_size);
     defer gpa.free(cluster);
 
-    var hdr: [92]u8 = undefined;
-    try qr.readVirtual(512, &hdr, cluster);
-    const info = try parseGptHeader(&hdr);
-    const table_off = std.math.mul(u64, info.entries_lba, 512) catch return error.Refused;
-    const table_len = std.math.mul(usize, info.n, info.esize) catch return error.Refused;
-    const table = try gpa.alloc(u8, table_len);
-    defer gpa.free(table);
-    try qr.readVirtual(table_off, table, cluster);
-
-    const part = try findGptPartitionFromBytes(&hdr, table, info.n, info.esize, label);
-    const part_end = std.math.add(u64, part.start_byte, part.length_bytes) catch return error.Refused;
-    if (part_end > qr.hdr.virtual_size) return error.Refused;
-
-    var sb: [1024]u8 = undefined;
-    try qr.readVirtual(part.start_byte + 1024, &sb, cluster);
-    if (le16(&sb, 56) != 0xEF53) return error.Refused;
+    const QRead = struct { qr: *Qcow2Reader, cluster: []u8 };
+    const part = try locateRootfsPartition(gpa, qr.hdr.virtual_size, label, QRead{ .qr = &qr, .cluster = cluster }, struct {
+        fn r(q: QRead, off: u64, buf: []u8) Error!void {
+            return q.qr.readVirtual(off, buf, q.cluster);
+        }
+    }.r);
+    const part_end = part.start_byte + part.length_bytes;
 
     try setFileSize(dst_fd, part.length_bytes);
     progress.emit(0, part.length_bytes);
     const cs: u64 = qr.hdr.cluster_size;
-    const first_cluster = part.start_byte / cs;
+    var cidx = part.start_byte / cs;
     const last_cluster = (part_end - 1) / cs;
-    var cidx = first_cluster;
     while (cidx <= last_cluster) : (cidx += 1) {
         const c_start = cidx * cs;
-        const c_end = c_start + cs;
         const ov_start = @max(c_start, part.start_byte);
-        const ov_end = @min(c_end, part_end);
-        const has_data = try qr.readCluster(cidx, cluster);
-        if (has_data) {
-            const slice_off: usize = @intCast(ov_start - c_start);
-            const slice_len: usize = @intCast(ov_end - ov_start);
-            const slice = cluster[slice_off..][0..slice_len];
-            if (!allZero(slice)) {
-                try pwriteAll(dst_fd, slice, ov_start - part.start_byte);
-            }
+        const ov_end = @min(c_start + cs, part_end);
+        if (try qr.readCluster(cidx, cluster)) {
+            const slice = cluster[@intCast(ov_start - c_start)..][0..@intCast(ov_end - ov_start)];
+            if (!allZero(slice)) try pwriteAll(dst_fd, slice, ov_start - part.start_byte);
         }
         progress.emit(ov_end - part.start_byte, part.length_bytes);
     }
@@ -593,69 +507,27 @@ pub fn qcow2ExtractRootfsWithProgress(
 // Whole-disk ext4 reader, in-place /etc/fstab editor and verifier
 // ---------------------------------------------------------------------------------------------
 
-const FdBlockReader = struct {
-    fd: c.fd_t,
-    size: u64,
-
-    fn reader(self: *FdBlockReader) ext4.Reader {
-        return .{ .ctx = self, .read = read };
-    }
-
-    fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
-        const self: *FdBlockReader = @ptrCast(@alignCast(ctx));
-        const off = std.math.mul(u64, b, ext4.block_size) catch return error.Unreadable;
-        const end = std.math.add(u64, off, ext4.block_size) catch return error.Unreadable;
-        if (end > self.size) return error.Unreadable;
-        const got = preadAll(self.fd, out, off) catch return error.Unreadable;
-        if (got != ext4.block_size) return error.Unreadable;
-    }
-};
+const FdBlockReader = ext4.FdBlockReader;
 
 fn loadInode(geo: *const ext4.Geo, reader: ext4.Reader, ino: u32) Error!ext4.Inode {
-    const loc = geo.inodeLoc(ino) catch return error.Refused;
-    var blk: ext4.Block = undefined;
-    reader.get(loc.block, &blk) catch return error.Refused;
-    return ext4.Inode.parse(blk[loc.off..][0..geo.inode_size]) catch return error.Refused;
+    return ext4.readInode(geo, reader, ino) catch error.Refused;
 }
 
 fn lookupPath(geo: *const ext4.Geo, reader: ext4.Reader, path: []const u8) Error!?u32 {
-    var ino: u32 = 2;
-    const trimmed = std.mem.trim(u8, path, "/");
-    if (trimmed.len == 0) return ino;
-    var it = std.mem.splitScalar(u8, trimmed, '/');
-    var ext_buf: [ext4.extents_max]ext4.Extent = undefined;
-    var tree_buf: [ext4.extents_max]u64 = undefined;
-    var blk: ext4.Block = undefined;
-    while (it.next()) |name| {
-        if (name.len == 0) continue;
-        const node = try loadInode(geo, reader, ino);
-        switch (node.kind()) {
-            .dir => {},
-            .file, .link, .other => return error.Refused,
-        }
-        const walked = ext4.extents(geo, &node, reader, &ext_buf, &tree_buf) catch return error.Refused;
-        var next_ino: ?u32 = null;
-        for (ext_buf[0..walked.extents]) |ex| {
-            var b: u64 = 0;
-            while (b < ex.len) : (b += 1) {
-                reader.get(ex.pblk + b, &blk) catch return error.Refused;
-                var dir_it: ext4.Dirents = .{ .block = &blk };
-                while (dir_it.next() catch return error.Refused) |de| {
-                    if (std.mem.eql(u8, de.name, name)) {
-                        next_ino = de.ino;
-                    }
-                }
-            }
-        }
-        ino = next_ino orelse return null;
-    }
-    return ino;
+    return ext4.lookupPath(geo, reader, 2, path, 4096) catch error.Refused;
 }
 
 const FilePiece = struct {
     disk_offset: u64,
     len: usize,
 };
+
+fn parseGeoFd(gpa: std.mem.Allocator, br: *FdBlockReader, sb: *const [1024]u8) Error!ext4.Geo {
+    return ext4.Geo.parse(gpa, sb, br.reader()) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Refused,
+    };
+}
 
 /// Comments out, in place and at the exact same length, every active `/etc/fstab` line except the
 /// single `/` entry. File data sits outside ext4's metadata checksums, so keeping the length
@@ -665,16 +537,11 @@ pub fn patchFstabInPlace(gpa: std.mem.Allocator, rootfs_fd: c.fd_t) Error!void {
     if (flen < 2048) return error.Refused;
     var sb: [1024]u8 = undefined;
     try preadExact(rootfs_fd, &sb, 1024);
-    const incompat = le32(&sb, 0x60);
-    if (incompat & ext4.incompat_recover != 0) return error.Refused;
-    if (incompat & ext4.incompat_inline != 0) return error.Refused;
+    if (le32(&sb, 0x60) & (ext4.incompat_recover | ext4.incompat_inline) != 0) return error.Refused;
 
     var br: FdBlockReader = .{ .fd = rootfs_fd, .size = flen };
     const reader = br.reader();
-    var geo = ext4.Geo.parse(gpa, &sb, reader) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Refused,
-    };
+    var geo = try parseGeoFd(gpa, &br, &sb);
     defer geo.deinit(gpa);
 
     const fstab_ino = (try lookupPath(&geo, reader, "/etc/fstab")) orelse return error.Refused;
@@ -805,15 +672,10 @@ pub fn checkWholeDiskExt4(gpa: std.mem.Allocator, img_fd: c.fd_t) Error!Summary 
 
     const sb = head[1024..2048];
     const incompat = le32(sb, 0x60);
-    if (incompat & ext4.incompat_extents == 0) return error.Refused;
-    if (incompat & ext4.incompat_recover != 0) return error.Refused;
-    if (incompat & ext4.incompat_inline != 0) return error.Refused;
+    if (incompat & ext4.incompat_extents == 0 or incompat & (ext4.incompat_recover | ext4.incompat_inline) != 0) return error.Refused;
 
     var br: FdBlockReader = .{ .fd = img_fd, .size = flen };
-    var geo = ext4.Geo.parse(gpa, sb, br.reader()) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Refused,
-    };
+    var geo = try parseGeoFd(gpa, &br, sb);
     defer geo.deinit(gpa);
 
     const fs_bytes = std.math.mul(u64, geo.blocks_count, ext4.block_size) catch return error.Refused;
@@ -836,10 +698,7 @@ pub fn hasRegularFile(gpa: std.mem.Allocator, img_fd: c.fd_t, path: []const u8) 
     try preadExact(img_fd, &sb, 1024);
     var br: FdBlockReader = .{ .fd = img_fd, .size = flen };
     const reader = br.reader();
-    var geo = ext4.Geo.parse(gpa, &sb, reader) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Refused,
-    };
+    var geo = try parseGeoFd(gpa, &br, &sb);
     defer geo.deinit(gpa);
 
     const found = (try lookupPath(&geo, reader, path)) orelse return false;

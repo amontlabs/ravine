@@ -23,40 +23,14 @@ ENGINE=$ROOT/engine
 RAVINE_CACHE_KEY=
 unset RAVINE_BATCH_CACHE_DIR RAVINE_ENGINE_PLAN_FILE
 
-# batch_cache_prepare OUT_DIR SCOPE...: runs one memoized `cache.mjs batch-get --json` lookup for
-# all SCOPES and materializes `<safe_scope>.hit` (formatted cached verdict line) or
-# `<safe_scope>.miss` (64-hex expectedKey or empty if uncacheable) in OUT_DIR.
-# Returns non-zero if RAVINE_NO_CACHE=1 or batch-get fails (callers treat missing files as misses).
+# batch_cache_prepare OUT_DIR SCOPE...: runs one memoized `cache.mjs batch-get --materialize-dir`
+# lookup for all SCOPES, writing `<safe_scope>.hit` or `<safe_scope>.miss` in OUT_DIR.
 batch_cache_prepare() {
-  local out_dir=$1 json_file
+  local out_dir=$1
   shift
   [ "${RAVINE_NO_CACHE:-0}" != "1" ] || return 1
   [ $# -gt 0 ] || return 0
-  mkdir -p "$out_dir" || return 1
-  json_file="$out_dir/_batch_get.json"
-  node "$ROOT/tools/ci/cache.mjs" batch-get "$@" --root "$ROOT" --json >"$json_file" 2>/dev/null || return 1
-  node -e '
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const outDir = process.argv[1];
-    const data = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-    if (!data || typeof data !== "object" || !data.scopes || typeof data.scopes !== "object") {
-      process.exit(1);
-    }
-    for (const [scope, entry] of Object.entries(data.scopes)) {
-      const safe = scope.replaceAll(":", "__");
-      if (entry && entry.hit && entry.receipt && typeof entry.key === "string") {
-        const line = `cached (${scope} ${entry.key.slice(0, 12)}): ${entry.receipt.verdict}\n`;
-        fs.writeFileSync(path.join(outDir, `${safe}.hit`), line, "utf8");
-      } else {
-        const key = entry && entry.cacheable && typeof entry.key === "string" && /^[0-9a-f]{64}$/.test(entry.key)
-          ? entry.key
-          : "";
-        fs.writeFileSync(path.join(outDir, `${safe}.miss`), key ? `${key}\n` : "", "utf8");
-      }
-    }
-  ' "$out_dir" "$json_file" 2>/dev/null || return 1
-  rm -f "$json_file"
+  node "$ROOT/tools/ci/cache.mjs" batch-get "$@" --root "$ROOT" --materialize-dir "$out_dir" >/dev/null 2>&1
 }
 
 cache_get() {
@@ -504,7 +478,7 @@ node_tests_selfcheck() {
     trap "rm -rf $dir_q" EXIT
     trap "rm -rf $dir_q; exit 130" INT
     trap "rm -rf $dir_q; exit 143" TERM
-    # suite NAME [TEXT...]: a suite with one test file per TEXT, run by node --test into NAME.log.
+    # suite NAME [TEXT...]: creates test files synchronously and runs node --test in the background.
     suite() {
       local name=$1 text i=0
       shift
@@ -513,20 +487,21 @@ node_tests_selfcheck() {
         i=$((i + 1))
         printf '%s\n' "$text" >"$dir/$name/test/t$i.test.mjs"
       done
-      (cd "$dir/$name" && node --test test/ >"$dir/$name.log" 2>&1)
-      return 0
+      (cd "$dir/$name" && node --test test/ >"$dir/$name.log" 2>&1 || true) &
     }
     taken() { node_tests_verdict "$dir/$1.log" "${2:-1}" >/dev/null 2>&1; }
     vitest_tests() { printf ' Test Files  1 passed (1)\n      Tests  %s\n' "$1" >>"$dir/$2.log"; }
     suite passed "$head test('a', () => {}); test('s', { skip: 'off' }, () => {}); test.todo('t');"
-    taken passed || { echo "check.sh: a suite whose test passed was refused" >&2; status=1; }
-    (cd "$dir/passed" && FORCE_COLOR=1 node --test test/ >"$dir/colored.log" 2>&1)
-    taken colored || { echo "check.sh: a suite whose test passed, in color, was refused" >&2; status=1; }
+    (cd "$dir/passed" && FORCE_COLOR=1 node --test test/ >"$dir/colored.log" 2>&1 || true) &
     suite empty
-    taken empty && { echo "check.sh: a suite with no test file was taken" >&2; status=1; }
     suite none '// no test here' "$head test('a', () => {});"
-    taken none && { echo "check.sh: a suite with a file that holds no test was taken" >&2; status=1; }
     suite skipped "$head test('s', { skip: 'off' }, () => {}); test.todo('t', () => { throw new Error('t'); });"
+    suite expected "$head test('a', () => {}); test('k', { expectFailure: true }, () => { throw new Error('k'); });"
+    wait
+    taken passed || { echo "check.sh: a suite whose test passed was refused" >&2; status=1; }
+    taken colored || { echo "check.sh: a suite whose test passed, in color, was refused" >&2; status=1; }
+    taken empty && { echo "check.sh: a suite with no test file was taken" >&2; status=1; }
+    taken none && { echo "check.sh: a suite with a file that holds no test was taken" >&2; status=1; }
     taken skipped && { echo "check.sh: a suite with only skipped and todo tests was taken" >&2; status=1; }
     sed 's/^ℹ cancelled 0$/ℹ cancelled 1/' "$dir/passed.log" >"$dir/cancelled.log"
     taken cancelled && { echo "check.sh: a suite with a cancelled test was taken" >&2; status=1; }
@@ -537,7 +512,6 @@ node_tests_selfcheck() {
     taken vskipped 2 && { echo "check.sh: a vitest run with only skipped and todo tests was taken" >&2; status=1; }
     cp "$dir/passed.log" "$dir/vnone.log" && vitest_tests 'no tests' vnone
     taken vnone 2 && { echo "check.sh: a vitest run with no test was taken" >&2; status=1; }
-    suite expected "$head test('a', () => {}); test('k', { expectFailure: true }, () => { throw new Error('k'); });"
     taken expected && { echo "check.sh: a suite with a failure its test expected was taken" >&2; status=1; }
     cp "$dir/passed.log" "$dir/vexpected.log" && vitest_tests '1 passed | 1 expected fail (2)' vexpected
     taken vexpected 2 && { echo "check.sh: a vitest run with a failure its test expected was taken" >&2; status=1; }
@@ -691,67 +665,72 @@ engine_plan_inspect() {
   node -e '
     const fs = require("node:fs");
     const files = process.argv.slice(1);
-    if (files.length === 0) process.exit(1);
-    let hitsCount = 0;
-    let missesCount = 0;
-    let totalCount = 0;
-    let preflightTotal = 0;
-    let preflightMiss = 0;
-    let prodTotal = 0;
-    let tinyTotal = 0;
-    let simsTotal = 0;
-    const prodMiss = [];
-    const tinyMiss = [];
-    const simsMiss = [];
-    let uncacheable = 0;
+    if (!files.length) process.exit(1);
+    let hits = 0, misses = 0, total = 0, preTotal = 0, preMiss = 0, prodTotal = 0, tinyTotal = 0, simsTotal = 0, uncacheable = 0;
+    const prodMiss = [], tinyMiss = [], simsMiss = [];
     for (const file of files) {
       const p = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (!p || typeof p !== "object" || p.graphOk !== true || !Number.isInteger(p.total) || p.total <= 0) {
-        process.exit(1);
-      }
-      if (!Array.isArray(p.hits) || !Array.isArray(p.misses) || p.hits.length + p.misses.length !== p.total) {
-        process.exit(1);
-      }
+      if (!p || typeof p !== "object" || p.graphOk !== true || !Number.isInteger(p.total) || p.total <= 0) process.exit(1);
+      if (!Array.isArray(p.hits) || !Array.isArray(p.misses) || p.hits.length + p.misses.length !== p.total) process.exit(1);
       if (p.uncacheable) uncacheable = 1;
-      hitsCount += p.hits.length;
-      missesCount += p.misses.length;
-      totalCount += p.total;
+      hits += p.hits.length; misses += p.misses.length; total += p.total;
       for (const h of p.hits) {
         if (!h || typeof h !== "object") process.exit(1);
-        if (h.kind === "preflight") preflightTotal += 1;
-        else if (h.kind === "test-prod") prodTotal += 1;
-        else if (h.kind === "test-tiny") tinyTotal += 1;
-        else if (h.kind === "sim") simsTotal += 1;
+        if (h.kind === "preflight") preTotal++;
+        else if (h.kind === "test-prod") prodTotal++;
+        else if (h.kind === "test-tiny") tinyTotal++;
+        else if (h.kind === "sim") simsTotal++;
         else process.exit(1);
       }
       for (const m of p.misses) {
         if (!m || typeof m !== "object") process.exit(1);
-        if (m.kind === "preflight") { preflightTotal += 1; preflightMiss = 1; }
-        else if (m.kind === "test-prod") { prodTotal += 1; prodMiss.push(m.name); }
-        else if (m.kind === "test-tiny") { tinyTotal += 1; tinyMiss.push(m.name); }
-        else if (m.kind === "sim") { simsTotal += 1; simsMiss.push(m.name); }
+        if (m.kind === "preflight") { preTotal++; preMiss = 1; }
+        else if (m.kind === "test-prod") { prodTotal++; prodMiss.push(m.name); }
+        else if (m.kind === "test-tiny") { tinyTotal++; tinyMiss.push(m.name); }
+        else if (m.kind === "sim") { simsTotal++; simsMiss.push(m.name); }
         else process.exit(1);
       }
     }
-    const out = [
-      `hits_count=${hitsCount}`,
-      `misses_count=${missesCount}`,
-      `total_count=${totalCount}`,
-      `preflight_total=${preflightTotal}`,
-      `preflight_miss=${preflightMiss}`,
-      `prod_total=${prodTotal}`,
-      `prod_miss_count=${prodMiss.length}`,
-      `prod_miss_csv=${prodMiss.join(",")}`,
-      `tiny_total=${tinyTotal}`,
-      `tiny_miss_count=${tinyMiss.length}`,
-      `tiny_miss_csv=${tinyMiss.join(",")}`,
-      `sims_total=${simsTotal}`,
-      `sims_miss_count=${simsMiss.length}`,
-      `sims_miss_csv=${simsMiss.join(",")}`,
+    process.stdout.write([
+      `hits_count=${hits}`, `misses_count=${misses}`, `total_count=${total}`,
+      `preflight_total=${preTotal}`, `preflight_miss=${preMiss}`,
+      `prod_total=${prodTotal}`, `prod_miss_count=${prodMiss.length}`, `prod_miss_csv=${prodMiss.join(",")}`,
+      `tiny_total=${tinyTotal}`, `tiny_miss_count=${tinyMiss.length}`, `tiny_miss_csv=${tinyMiss.join(",")}`,
+      `sims_total=${simsTotal}`, `sims_miss_count=${simsMiss.length}`, `sims_miss_csv=${simsMiss.join(",")}`,
       `uncacheable=${uncacheable}`,
-    ];
-    process.stdout.write(out.join("\n") + "\n");
+    ].join("\n") + "\n");
   ' "$@"
+}
+
+# load_engine_plan_vars PLAN_FILE...: runs engine_plan_inspect and populates EP_* variables.
+load_engine_plan_vars() {
+  EP_hits_count=0; EP_misses_count=0; EP_total_count=0
+  EP_preflight_total=0; EP_preflight_miss=1
+  EP_prod_total=0; EP_prod_miss_count=0; EP_prod_miss_csv=""
+  EP_tiny_total=0; EP_tiny_miss_count=0; EP_tiny_miss_csv=""
+  EP_sims_total=0; EP_sims_miss_count=0; EP_sims_miss_csv=""
+  EP_uncacheable=0
+  local out k v
+  out=$(engine_plan_inspect "$@" 2>/dev/null) || return 1
+  while IFS='=' read -r k v; do
+    case "$k" in
+      hits_count) EP_hits_count=$v ;;
+      misses_count) EP_misses_count=$v ;;
+      total_count) EP_total_count=$v ;;
+      preflight_total) EP_preflight_total=$v ;;
+      preflight_miss) EP_preflight_miss=$v ;;
+      prod_total) EP_prod_total=$v ;;
+      prod_miss_count) EP_prod_miss_count=$v ;;
+      prod_miss_csv) EP_prod_miss_csv=$v ;;
+      tiny_total) EP_tiny_total=$v ;;
+      tiny_miss_count) EP_tiny_miss_count=$v ;;
+      tiny_miss_csv) EP_tiny_miss_csv=$v ;;
+      sims_total) EP_sims_total=$v ;;
+      sims_miss_count) EP_sims_miss_count=$v ;;
+      sims_miss_csv) EP_sims_miss_csv=$v ;;
+      uncacheable) EP_uncacheable=$v ;;
+    esac
+  done <<< "$out"
 }
 
 # engine_plan_batch_put PROD_COUNTS_FILE TINY_COUNTS_FILE PLAN_FILE...: builds the batch-put
@@ -765,83 +744,35 @@ engine_plan_batch_put() {
   RAVINE_TEMP_DIRS+=("$put_json")
   put_count=$(node -e '
     const fs = require("node:fs");
-    const prodCountsFile = process.argv[1];
-    const tinyCountsFile = process.argv[2];
-    const outFile = process.argv[3];
-    const planFiles = process.argv.slice(4);
-    const readCounts = (file) => {
-      if (!file || !fs.existsSync(file)) return [];
-      const lines = fs.readFileSync(file, "utf8").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      const nums = lines.map((s) => Number(s));
-      if (nums.some((n) => !Number.isInteger(n) || n < 1)) {
-        throw new Error(`invalid test count in ${file}`);
-      }
+    const [prodFile, tinyFile, outFile, ...planFiles] = process.argv.slice(1);
+    const readCounts = (f) => {
+      if (!f || !fs.existsSync(f)) return [];
+      const nums = fs.readFileSync(f, "utf8").split(/\r?\n/).map((s) => s.trim()).filter(Boolean).map(Number);
+      if (nums.some((n) => !Number.isInteger(n) || n < 1)) throw new Error(`invalid test count in ${f}`);
       return nums;
     };
-    const prodCounts = readCounts(prodCountsFile);
-    const tinyCounts = readCounts(tinyCountsFile);
-    const missedPreflight = [];
-    const missedProd = [];
-    const missedTiny = [];
-    const missedSims = [];
+    const prodCounts = readCounts(prodFile), tinyCounts = readCounts(tinyFile);
+    const pre = [], prod = [], tiny = [], sims = [];
     for (const pf of planFiles) {
       const p = JSON.parse(fs.readFileSync(pf, "utf8"));
       if (!p || p.graphOk !== true || !Array.isArray(p.misses)) process.exit(1);
       for (const m of p.misses) {
-        if (m.kind === "preflight") missedPreflight.push(m);
-        else if (m.kind === "test-prod") missedProd.push(m);
-        else if (m.kind === "test-tiny") missedTiny.push(m);
-        else if (m.kind === "sim") missedSims.push(m);
+        if (m.kind === "preflight") pre.push(m);
+        else if (m.kind === "test-prod") prod.push(m);
+        else if (m.kind === "test-tiny") tiny.push(m);
+        else if (m.kind === "sim") sims.push(m);
       }
     }
     const entries = [];
-    const validKey = (m) => Boolean(m && m.cacheable === true && typeof m.key === "string" && /^[0-9a-f]{64}$/.test(m.key));
-    for (const m of missedPreflight) {
-      if (validKey(m)) {
-        entries.push({
-          scope: m.scope,
-          verdict: "engine-preflight: C header, zig build, check-source, check-bitrot ok",
-          testCount: 4,
-          expectedKey: m.key,
-        });
-      }
+    const ok = (m) => Boolean(m && m.cacheable === true && typeof m.key === "string" && /^[0-9a-f]{64}$/.test(m.key));
+    for (const m of pre) if (ok(m)) entries.push({ scope: m.scope, verdict: "engine-preflight: C header, zig build, check-source, check-bitrot ok", testCount: 4, expectedKey: m.key });
+    if (prod.length > 0 && prodCounts.length === prod.length) {
+      prod.forEach((m, i) => { if (ok(m)) entries.push({ scope: m.scope, verdict: `${m.scope}: ${prodCounts[i]} passed (prod)`, testCount: prodCounts[i], expectedKey: m.key }); });
     }
-    if (missedProd.length > 0 && prodCounts.length === missedProd.length) {
-      for (let i = 0; i < missedProd.length; i += 1) {
-        const m = missedProd[i];
-        if (validKey(m)) {
-          entries.push({
-            scope: m.scope,
-            verdict: `${m.scope}: ${prodCounts[i]} passed (prod)`,
-            testCount: prodCounts[i],
-            expectedKey: m.key,
-          });
-        }
-      }
+    if (tiny.length > 0 && tinyCounts.length === tiny.length) {
+      tiny.forEach((m, i) => { if (ok(m)) entries.push({ scope: m.scope, verdict: `${m.scope}: ${tinyCounts[i]} passed (tiny)`, testCount: tinyCounts[i], expectedKey: m.key }); });
     }
-    if (missedTiny.length > 0 && tinyCounts.length === missedTiny.length) {
-      for (let i = 0; i < missedTiny.length; i += 1) {
-        const m = missedTiny[i];
-        if (validKey(m)) {
-          entries.push({
-            scope: m.scope,
-            verdict: `${m.scope}: ${tinyCounts[i]} passed (tiny)`,
-            testCount: tinyCounts[i],
-            expectedKey: m.key,
-          });
-        }
-      }
-    }
-    for (const m of missedSims) {
-      if (validKey(m)) {
-        entries.push({
-          scope: m.scope,
-          verdict: `${m.scope}: ok`,
-          testCount: 1,
-          expectedKey: m.key,
-        });
-      }
-    }
+    for (const m of sims) if (ok(m)) entries.push({ scope: m.scope, verdict: `${m.scope}: ok`, testCount: 1, expectedKey: m.key });
     fs.writeFileSync(outFile, JSON.stringify(entries), "utf8");
     process.stdout.write(String(entries.length));
   ' "$prod_counts_file" "$tiny_counts_file" "$put_json" "$@" 2>/dev/null || true)
@@ -905,14 +836,13 @@ zig_engine_tests_chain() {
 # (`test_c_api` runs in `.debug` inside `zig build test`), using granular per-module receipts
 # shared with `zig_engine` (`engine-preflight`, `engine-test-prod:*`, `engine-test-tiny:*`).
 zig_engine_tests() {
-  local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_tests inspect_out
-  local use_plan=0 hits_count=0 misses_count=0 total_count=0 preflight_total=0 preflight_miss=1
+  local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_tests
+  local use_plan=0 hits_count=0 total_count=0 preflight_miss=1
   local prod_total=0 prod_miss_count=0 prod_miss_csv=""
-  local tiny_total=0 tiny_miss_count=0 tiny_miss_csv="" sims_total=0
-  local k v prod_counts tiny_counts p1 p2
+  local tiny_total=0 tiny_miss_count=0 tiny_miss_csv=""
+  local prod_counts tiny_counts p1 p2
   prefer_direct_git
   zig_present "$zig" || return 1
-  zig_tests_selfcheck || return 1
   expected_prod=$(tested_roots prod) || return 1
   expected_tiny=$(tested_roots tiny) || return 1
 
@@ -924,27 +854,14 @@ zig_engine_tests() {
 
   if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
     if node "$ROOT/tools/ci/cache.mjs" engine-plan tests --root "$ROOT" --json >"$plan_tests" 2>/dev/null \
-      && inspect_out=$(engine_plan_inspect "$plan_tests" 2>/dev/null); then
-      while IFS='=' read -r k v; do
-        case "$k" in
-          hits_count) hits_count=$v ;;
-          misses_count) misses_count=$v ;;
-          total_count) total_count=$v ;;
-          preflight_total) preflight_total=$v ;;
-          preflight_miss) preflight_miss=$v ;;
-          prod_total) prod_total=$v ;;
-          prod_miss_count) prod_miss_count=$v ;;
-          prod_miss_csv) prod_miss_csv=$v ;;
-          tiny_total) tiny_total=$v ;;
-          tiny_miss_count) tiny_miss_count=$v ;;
-          tiny_miss_csv) tiny_miss_csv=$v ;;
-          sims_total) sims_total=$v ;;
-        esac
-      done <<< "$inspect_out"
-      if [ "$preflight_total" -eq 1 ] && [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ] && [ "$sims_total" -eq 0 ]; then
+      && load_engine_plan_vars "$plan_tests"; then
+      hits_count=$EP_hits_count; total_count=$EP_total_count; preflight_miss=$EP_preflight_miss
+      prod_total=$EP_prod_total; prod_miss_count=$EP_prod_miss_count; prod_miss_csv=$EP_prod_miss_csv
+      tiny_total=$EP_tiny_total; tiny_miss_count=$EP_tiny_miss_count; tiny_miss_csv=$EP_tiny_miss_csv
+      if [ "$EP_preflight_total" -eq 1 ] && [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ] && [ "$EP_sims_total" -eq 0 ]; then
         use_plan=1
       else
-        echo "engine-tests: engine-plan root counts (preflight=$preflight_total, prod=$prod_total, tiny=$tiny_total, sims=$sims_total) differed from build.zig (preflight=1, prod=$expected_prod, tiny=$expected_tiny, sims=0); running full uncached suite" >&2
+        echo "engine-tests: engine-plan root counts (preflight=$EP_preflight_total, prod=$prod_total, tiny=$tiny_total, sims=$EP_sims_total) differed from build.zig (preflight=1, prod=$expected_prod, tiny=$expected_tiny, sims=0); running full uncached suite" >&2
       fi
     else
       echo "engine-tests: engine-plan unavailable; falling back to full uncached suite" >&2
@@ -953,12 +870,8 @@ zig_engine_tests() {
 
   if [ "$use_plan" -eq 0 ]; then
     preflight_miss=1
-    prod_total=$expected_prod
-    prod_miss_count=$expected_prod
-    prod_miss_csv=""
-    tiny_total=$expected_tiny
-    tiny_miss_count=$expected_tiny
-    tiny_miss_csv=""
+    prod_total=$expected_prod; prod_miss_count=$expected_prod; prod_miss_csv=""
+    tiny_total=$expected_tiny; tiny_miss_count=$expected_tiny; tiny_miss_csv=""
   elif [ "$preflight_miss" -eq 0 ] && [ "$prod_miss_count" -eq 0 ] && [ "$tiny_miss_count" -eq 0 ]; then
     echo "cached (engine-tests): $hits_count/$total_count granular scopes hit (preflight + $prod_total prod + $tiny_total tiny)"
     rm -rf "$work_dir"
@@ -966,6 +879,8 @@ zig_engine_tests() {
   else
     echo "engine-tests plan: $hits_count/$total_count hit (preflight_miss=$preflight_miss, prod_miss=$prod_miss_count/$prod_total, tiny_miss=$tiny_miss_count/$tiny_total)"
   fi
+
+  zig_tests_selfcheck || { rm -rf "$work_dir"; return 1; }
 
   if [ "$prod_miss_count" -gt 0 ] || [ "$tiny_miss_count" -gt 0 ]; then
     setup_ramdisk
@@ -1029,8 +944,8 @@ zig_engine_tests() {
 # zig_engine_sims: builds and runs missed deterministic simulators concurrently via granular
 # `engine-sim:*` receipts shared with `zig_engine`. Needs no RAM disk.
 zig_engine_sims() {
-  local zig=${ZIG:-zig} work_dir plan_sims inspect_out
-  local use_plan=0 hits_count=0 misses_count=0 total_count=0 sims_total=6 sims_miss_count=6 sims_miss_csv="" k v
+  local zig=${ZIG:-zig} work_dir plan_sims
+  local use_plan=0 hits_count=0 total_count=0 sims_total=6 sims_miss_count=6 sims_miss_csv=""
   prefer_direct_git
   zig_present "$zig" || return 1
 
@@ -1040,17 +955,9 @@ zig_engine_sims() {
 
   if [ "${RAVINE_NO_CACHE:-0}" != "1" ]; then
     if node "$ROOT/tools/ci/cache.mjs" engine-plan sims --root "$ROOT" --json >"$plan_sims" 2>/dev/null \
-      && inspect_out=$(engine_plan_inspect "$plan_sims" 2>/dev/null); then
-      while IFS='=' read -r k v; do
-        case "$k" in
-          hits_count) hits_count=$v ;;
-          misses_count) misses_count=$v ;;
-          total_count) total_count=$v ;;
-          sims_total) sims_total=$v ;;
-          sims_miss_count) sims_miss_count=$v ;;
-          sims_miss_csv) sims_miss_csv=$v ;;
-        esac
-      done <<< "$inspect_out"
+      && load_engine_plan_vars "$plan_sims"; then
+      hits_count=$EP_hits_count; total_count=$EP_total_count
+      sims_total=$EP_sims_total; sims_miss_count=$EP_sims_miss_count; sims_miss_csv=$EP_sims_miss_csv
       if [ "$sims_total" -eq 6 ] && [ "$total_count" -eq 6 ]; then
         use_plan=1
       else
@@ -1104,12 +1011,12 @@ zig_engine_sims() {
 # launching multi-core test+sim storms.
 zig_engine() {
   local ready_file=${1:-} done_file=${2:-} fast_done_file=${3:-} parent_pid=${4:-} app_done_file=${5:-} app_pid=${6:-}
-  local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_all inspect_out
-  local use_plan=0 hits_count=0 misses_count=0 total_count=0 preflight_total=0 preflight_miss=1
+  local zig=${ZIG:-zig} expected_prod expected_tiny work_dir plan_all
+  local use_plan=0 hits_count=0 total_count=0 preflight_miss=1
   local prod_total=0 prod_miss_count=0 prod_miss_csv=""
   local tiny_total=0 tiny_miss_count=0 tiny_miss_csv=""
   local sims_total=6 sims_miss_count=6 sims_miss_csv=""
-  local k v prod_counts tiny_counts p1 p2
+  local prod_counts tiny_counts p1 p2
   if [ -n "$ready_file" ]; then
     RAVINE_READY_FILE=$ready_file
   fi
@@ -1128,7 +1035,7 @@ zig_engine() {
     fi
   }
   prefer_direct_git
-  if ! zig_present "$zig" || ! zig_tests_selfcheck; then
+  if ! zig_present "$zig"; then
     signal_ready_on_failure
     return 1
   fi
@@ -1147,29 +1054,15 @@ zig_engine() {
     else
       node "$ROOT/tools/ci/cache.mjs" engine-plan all --root "$ROOT" --json >"$plan_all" 2>/dev/null || rm -f "$plan_all"
     fi
-    if [ -s "$plan_all" ] && inspect_out=$(engine_plan_inspect "$plan_all" 2>/dev/null); then
-      while IFS='=' read -r k v; do
-        case "$k" in
-          hits_count) hits_count=$v ;;
-          misses_count) misses_count=$v ;;
-          total_count) total_count=$v ;;
-          preflight_total) preflight_total=$v ;;
-          preflight_miss) preflight_miss=$v ;;
-          prod_total) prod_total=$v ;;
-          prod_miss_count) prod_miss_count=$v ;;
-          prod_miss_csv) prod_miss_csv=$v ;;
-          tiny_total) tiny_total=$v ;;
-          tiny_miss_count) tiny_miss_count=$v ;;
-          tiny_miss_csv) tiny_miss_csv=$v ;;
-          sims_total) sims_total=$v ;;
-          sims_miss_count) sims_miss_count=$v ;;
-          sims_miss_csv) sims_miss_csv=$v ;;
-        esac
-      done <<< "$inspect_out"
-      if [ "$preflight_total" -eq 1 ] && [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ] && [ "$sims_total" -eq 6 ]; then
+    if [ -s "$plan_all" ] && load_engine_plan_vars "$plan_all"; then
+      hits_count=$EP_hits_count; total_count=$EP_total_count; preflight_miss=$EP_preflight_miss
+      prod_total=$EP_prod_total; prod_miss_count=$EP_prod_miss_count; prod_miss_csv=$EP_prod_miss_csv
+      tiny_total=$EP_tiny_total; tiny_miss_count=$EP_tiny_miss_count; tiny_miss_csv=$EP_tiny_miss_csv
+      sims_total=$EP_sims_total; sims_miss_count=$EP_sims_miss_count; sims_miss_csv=$EP_sims_miss_csv
+      if [ "$EP_preflight_total" -eq 1 ] && [ "$prod_total" -eq "$expected_prod" ] && [ "$tiny_total" -eq "$expected_tiny" ] && [ "$sims_total" -eq 6 ]; then
         use_plan=1
       else
-        echo "engine: engine-plan counts (preflight=$preflight_total, prod=$prod_total, tiny=$tiny_total, sims=$sims_total) differed from build.zig; running full uncached suite" >&2
+        echo "engine: engine-plan counts (preflight=$EP_preflight_total, prod=$prod_total, tiny=$tiny_total, sims=$sims_total) differed from build.zig; running full uncached suite" >&2
       fi
     else
       echo "engine: engine-plan unavailable; falling back to full uncached suite" >&2
@@ -1178,15 +1071,9 @@ zig_engine() {
 
   if [ "$use_plan" -eq 0 ]; then
     preflight_miss=1
-    prod_total=$expected_prod
-    prod_miss_count=$expected_prod
-    prod_miss_csv=""
-    tiny_total=$expected_tiny
-    tiny_miss_count=$expected_tiny
-    tiny_miss_csv=""
-    sims_total=6
-    sims_miss_count=6
-    sims_miss_csv=""
+    prod_total=$expected_prod; prod_miss_count=$expected_prod; prod_miss_csv=""
+    tiny_total=$expected_tiny; tiny_miss_count=$expected_tiny; tiny_miss_csv=""
+    sims_total=6; sims_miss_count=6; sims_miss_csv=""
   elif [ "$preflight_miss" -eq 0 ] && [ "$prod_miss_count" -eq 0 ] && [ "$tiny_miss_count" -eq 0 ] && [ "$sims_miss_count" -eq 0 ]; then
     echo "cached (engine): $hits_count/$total_count granular scopes hit (preflight + $prod_total prod + $tiny_total tiny + $sims_total sims)"
     signal_ready
@@ -1194,6 +1081,12 @@ zig_engine() {
     return 0
   else
     echo "engine plan: $hits_count/$total_count hit (preflight_miss=$preflight_miss, prod_miss=$prod_miss_count/$prod_total, tiny_miss=$tiny_miss_count/$tiny_total, sims_miss=$sims_miss_count/$sims_total)"
+  fi
+
+  if ! zig_tests_selfcheck; then
+    signal_ready_on_failure
+    rm -rf "$work_dir"
+    return 1
   fi
 
   if [ "$prod_miss_count" -gt 0 ] || [ "$tiny_miss_count" -gt 0 ]; then
@@ -1760,7 +1653,6 @@ acceptance_check() {
 
   manifest=$(mktemp "${TMPDIR:-/tmp}/ravine-executed-checks.XXXXXX") || return 1
   RAVINE_TEMP_DIRS+=("$manifest")
-  rm -f "$manifest"
   (
     RAVINE_CHECKS_MANIFEST="$manifest" \
     RAVINE_ACCEPTANCE_BIN_DIR="$ENGINE/zig-out/bin" \
@@ -1770,11 +1662,7 @@ acceptance_check() {
     RAVINE_GVPROXY="$gvproxy" \
     zig_build "$zig" acceptance
   ) || return 1
-  if [ -f "$manifest" ]; then
-    node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT" --manifest "$manifest" --manifest-scope engine/test/acceptance/acceptance_runner.zig
-  else
-    node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT"
-  fi
+  node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT" --manifest "$manifest" --manifest-scope engine/test/acceptance/acceptance_runner.zig
 }
 
 acceptance() { step acceptance acceptance_check; }
@@ -1806,26 +1694,31 @@ design() { step design-check design_check; }
 # Every non-merge commit on HEAD must follow Conventional Commits with the 11 standard types.
 # Always run live because it reads git history directly.
 commits_check() {
-  local pat='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9._,/-]+\))?!?: [^[:space:]]'
-  local total=0 bad=0 sha subj
-  while IFS=$'\t' read -r sha subj; do
-    total=$((total + 1))
-    if ! [[ "$subj" =~ $pat ]]; then
-      if [ "$bad" -lt 20 ]; then
-        echo "non-conventional commit: $sha $subj" >&2
-      fi
-      bad=$((bad + 1))
-    fi
-  done < <(git -C "$ROOT" log --no-merges --format='%h%x09%s' HEAD)
-  if [ "$total" -eq 0 ]; then
-    echo "commits check scanned 0 commits" >&2
-    return 1
-  fi
-  if [ "$bad" -ne 0 ]; then
-    echo "$bad non-conventional commit(s) found (expected <type>[(<scope>)][!]: <description>)" >&2
-    return 1
-  fi
-  echo "commits check: $total non-merge commits ok"
+  git -C "$ROOT" log --no-merges --format='%h%x09%s' HEAD | perl -e '
+    use strict;
+    use warnings;
+    my $pat = qr/^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([a-zA-Z0-9._,\/-]+\))?!?: [^\s]/;
+    my ($total, $bad) = (0, 0);
+    while (my $line = <STDIN>) {
+      $line =~ s/\r?\n$//;
+      my ($sha, $subj) = split /\t/, $line, 2;
+      $subj = "" unless defined $subj;
+      $total++;
+      if ($subj !~ $pat) {
+        print STDERR "non-conventional commit: $sha $subj\n" if $bad < 20;
+        $bad++;
+      }
+    }
+    if ($total == 0) {
+      print STDERR "commits check scanned 0 commits\n";
+      exit 1;
+    }
+    if ($bad != 0) {
+      print STDERR "$bad non-conventional commit(s) found (expected <type>[(<scope>)][!]: <description>)\n";
+      exit 1;
+    }
+    print "commits check: $total non-merge commits ok\n";
+  '
 }
 
 commits() { step commits commits_check; }
@@ -1900,7 +1793,7 @@ after_barrier() {
 run_parallel_waves() {
   local mode=$1 coord_dir batch_dir engine_plan_file dir ready_file fast_done_file app_done_file engine_pid deps_ready deps_ok deps_pid
   local parent_pid=$$ fail_fast=${RAVINE_FAIL_FAST:-1}
-  local batch_ok=0 engine_plan_ok=0 need_ramdisk=0 engine_or_app_ran=0 bp_pid ep_pid
+  local batch_ok=0 engine_plan_ok=0 need_ramdisk=0 engine_or_app_ran=0
   local names=() pids=() logs=() groups=() done_flags=()
   local fast_remaining=0 heavy_remaining=0 fast_signaled=0
   local count i pid rc rc_file ticks=0 check_proc progressed vw
@@ -1918,17 +1811,13 @@ run_parallel_waves() {
         batch_ok=1
       fi
     else
-      batch_cache_prepare "$batch_dir" \
-        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests design links app &
-      bp_pid=$!
-      node "$ROOT/tools/ci/cache.mjs" engine-plan all --root "$ROOT" --json >"$engine_plan_file" 2>/dev/null &
-      ep_pid=$!
-      RAVINE_BG_PIDS=("$bp_pid" "$ep_pid")
-      if wait "$bp_pid"; then batch_ok=1; fi
-      remove_bg_pid "$bp_pid"
-      if wait "$ep_pid"; then engine_plan_ok=1; else rm -f "$engine_plan_file"; fi
-      remove_bg_pid "$ep_pid"
-      RAVINE_BG_PIDS=()
+      if node "$ROOT/tools/ci/cache.mjs" batch-get \
+        website-typecheck website-tests website-build plan-tests workshop-tests ci-checks-tests design links app \
+        --root "$ROOT" --materialize-dir "$batch_dir" \
+        --engine-plan-out "$engine_plan_file" --engine-plan-group all >/dev/null 2>&1; then
+        batch_ok=1
+        [ -s "$engine_plan_file" ] && engine_plan_ok=1
+      fi
     fi
   fi
 
@@ -1955,35 +1844,18 @@ run_parallel_waves() {
         need_ramdisk=1
         engine_or_app_ran=1
       else
-        local ep_inspect ep_k ep_v ep_expected_prod="" ep_expected_tiny=""
-        local ep_preflight_total=0 ep_prod_total=0 ep_tiny_total=0 ep_sims_total=0
-        local ep_prod_miss_count=0 ep_tiny_miss_count=0 ep_misses_count=0
+        local ep_expected_prod="" ep_expected_tiny=""
         if ep_expected_prod=$(tested_roots prod 2>/dev/null) \
           && ep_expected_tiny=$(tested_roots tiny 2>/dev/null) \
-          && ep_inspect=$(engine_plan_inspect "$engine_plan_file" 2>/dev/null); then
-          while IFS='=' read -r ep_k ep_v; do
-            case "$ep_k" in
-              misses_count) ep_misses_count=$ep_v ;;
-              preflight_total) ep_preflight_total=$ep_v ;;
-              prod_total) ep_prod_total=$ep_v ;;
-              prod_miss_count) ep_prod_miss_count=$ep_v ;;
-              tiny_total) ep_tiny_total=$ep_v ;;
-              tiny_miss_count) ep_tiny_miss_count=$ep_v ;;
-              sims_total) ep_sims_total=$ep_v ;;
-            esac
-          done <<< "$ep_inspect"
-          if [ "$ep_preflight_total" -eq 1 ] \
-            && [ "$ep_prod_total" -eq "$ep_expected_prod" ] \
-            && [ "$ep_tiny_total" -eq "$ep_expected_tiny" ] \
-            && [ "$ep_sims_total" -eq 6 ]; then
-            if [ "$ep_prod_miss_count" -gt 0 ] || [ "$ep_tiny_miss_count" -gt 0 ]; then
-              need_ramdisk=1
-            fi
-            if [ "$ep_misses_count" -gt 0 ]; then
-              engine_or_app_ran=1
-            fi
-          else
+          && load_engine_plan_vars "$engine_plan_file" \
+          && [ "$EP_preflight_total" -eq 1 ] \
+          && [ "$EP_prod_total" -eq "$ep_expected_prod" ] \
+          && [ "$EP_tiny_total" -eq "$ep_expected_tiny" ] \
+          && [ "$EP_sims_total" -eq 6 ]; then
+          if [ "$EP_prod_miss_count" -gt 0 ] || [ "$EP_tiny_miss_count" -gt 0 ]; then
             need_ramdisk=1
+          fi
+          if [ "$EP_misses_count" -gt 0 ]; then
             engine_or_app_ran=1
           fi
         else

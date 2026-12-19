@@ -22,6 +22,71 @@ pub fn close(fd: Fd) void {
     _ = c.close(fd);
 }
 
+/// Marks `fd` close-on-exec so no child process inherits boundary descriptors.
+pub fn setCloexec(fd: Fd) bool {
+    const flags = c.fcntl(fd, c.F.GETFD);
+    if (flags < 0) return false;
+    return c.fcntl(fd, c.F.SETFD, flags | c.FD_CLOEXEC) >= 0;
+}
+
+const has_sock_cloexec = !builtin.os.tag.isDarwin() and @hasDecl(c.SOCK, "CLOEXEC");
+
+/// Opens a socket with `FD_CLOEXEC` set (`SOCK_CLOEXEC` where the kernel supports it).
+pub fn socketCloexec(domain: c_uint, sock_type: c_uint, protocol: c_uint) Fd {
+    if (has_sock_cloexec) return c.socket(domain, sock_type | c.SOCK.CLOEXEC, protocol);
+    const fd = c.socket(domain, sock_type, protocol);
+    if (fd >= 0 and !setCloexec(fd)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/// Opens a pipe with `FD_CLOEXEC` set on both ends.
+pub fn pipeCloexec(fds: *[2]Fd) bool {
+    switch (builtin.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            return switch (linux.errno(linux.pipe2(fds, .{ .CLOEXEC = true }))) {
+                .SUCCESS => true,
+                else => false,
+            };
+        },
+        else => {
+            if (c.pipe(fds) != 0) return false;
+            if (!setCloexec(fds[0]) or !setCloexec(fds[1])) {
+                close(fds[0]);
+                close(fds[1]);
+                return false;
+            }
+            return true;
+        },
+    }
+}
+
+/// Opens a socketpair with `FD_CLOEXEC` set on both ends.
+pub fn socketpairCloexec(domain: c_uint, sock_type: c_uint, protocol: c_uint, sv: *[2]Fd) bool {
+    if (has_sock_cloexec) return c.socketpair(domain, sock_type | c.SOCK.CLOEXEC, protocol, sv) == 0;
+    if (c.socketpair(domain, sock_type, protocol, sv) != 0) return false;
+    if (!setCloexec(sv[0]) or !setCloexec(sv[1])) {
+        close(sv[0]);
+        close(sv[1]);
+        return false;
+    }
+    return true;
+}
+
+/// Duplicates `fd` with `FD_CLOEXEC` set atomically.
+pub fn dupCloexec(fd: Fd) Fd {
+    if (@hasDecl(c.F, "DUPFD_CLOEXEC")) return c.fcntl(fd, c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+    const copy = c.dup(fd);
+    if (copy >= 0 and !setCloexec(copy)) {
+        close(copy);
+        return -1;
+    }
+    return copy;
+}
+
 /// Makes `fd` not block. A socket that would still block could hold a thread past every limit,
 /// so the caller does not use one this fails on.
 pub fn setNonBlocking(fd: Fd) error{NotNonBlocking}!void {
@@ -31,6 +96,7 @@ pub fn setNonBlocking(fd: Fd) error{NotNonBlocking}!void {
 }
 
 fn prepare(fd: Fd) error{NotNonBlocking}!void {
+    if (!setCloexec(fd)) return error.NotNonBlocking;
     const one: c_int = 1;
     if (@hasDecl(c.SO, "NOSIGPIPE")) _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     _ = c.setsockopt(fd, c.IPPROTO.TCP, c.TCP.NODELAY, &one, @sizeOf(c_int));
@@ -50,20 +116,7 @@ pub const Address = struct {
 
     /// `1.2.3.4:443`, or `[2001:db8:0:0:0:0:0:1]:443`, in `buf`.
     pub fn written(a: Address, buf: *[64]u8) []const u8 {
-        if (a.ip6) |b| {
-            var n: usize = 0;
-            buf[0] = '[';
-            n = 1;
-            for (0..8) |g| {
-                const word = std.mem.readInt(u16, b[2 * g ..][0..2], .big);
-                const part = std.fmt.bufPrint(buf[n..], "{s}{x}", .{ if (g == 0) "" else ":", word }) catch return "";
-                n += part.len;
-            }
-            const tail = std.fmt.bufPrint(buf[n..], "]:{d}", .{a.port}) catch return "";
-            return buf[0 .. n + tail.len];
-        }
-        const o: [4]u8 = @bitCast(a.ip);
-        return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}:{d}", .{ o[0], o[1], o[2], o[3], a.port }) catch "";
+        return a.format(buf);
     }
 
     pub fn loopback(port: u16) Address {
@@ -253,7 +306,7 @@ test "addresses a name may not open" {
 
 pub fn listenTcp(address: Address) !Fd {
     var sa = address.sockaddr();
-    const fd = c.socket(sa.family, c.SOCK.STREAM, 0);
+    const fd = socketCloexec(sa.family, c.SOCK.STREAM, 0);
     if (fd < 0) return error.ListenFailed;
     errdefer close(fd);
     const one: c_int = 1;
@@ -336,7 +389,7 @@ pub fn connectLoopback(port: u16, timeout_ms: i32, cancel: Fd) DialError!Fd {
 
 fn openTcp(address: Address, timeout_ms: i32, dial: Dial, bind_default: bool) DialError!Fd {
     var sa = address.sockaddr();
-    const fd = c.socket(sa.family, c.SOCK.STREAM, 0);
+    const fd = socketCloexec(sa.family, c.SOCK.STREAM, 0);
     if (fd < 0) return error.Closed;
     errdefer close(fd);
     if (bind_default) egress.bindToDefault(fd, address.ip6 != null) catch |err| return switch (err) {
@@ -362,7 +415,7 @@ fn openTcp(address: Address, timeout_ms: i32, dial: Dial, bind_default: bool) Di
 pub fn udpSocket(address: Address, dial: Dial) DialError!Fd {
     if (dial.checked() and egress.isDeniedIp(address)) return error.Denied;
     const sa = address.sockaddr();
-    const fd = c.socket(sa.family, c.SOCK.DGRAM, 0);
+    const fd = socketCloexec(sa.family, c.SOCK.DGRAM, 0);
     if (fd < 0) return error.Closed;
     errdefer close(fd);
     if (dial.checked()) egress.bindToDefault(fd, address.ip6 != null) catch |err| return switch (err) {
@@ -376,7 +429,7 @@ pub fn udpSocket(address: Address, dial: Dial) DialError!Fd {
 /// Binds a UDP socket to `address`, for a server on this Mac.
 pub fn listenUdp(address: Address) !Fd {
     var sa = address.sockaddr();
-    const fd = c.socket(sa.family, c.SOCK.DGRAM, 0);
+    const fd = socketCloexec(sa.family, c.SOCK.DGRAM, 0);
     if (fd < 0) return error.ListenFailed;
     errdefer close(fd);
     if (c.bind(fd, @ptrCast(&sa.storage), sa.len) != 0) return error.ListenFailed;
@@ -561,7 +614,7 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
     var temp_sa = unixAddress(temp);
     const temp_z: [*:0]const u8 = @ptrCast(&temp_sa.path);
 
-    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    const fd = socketCloexec(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return error.ListenFailed;
     errdefer close(fd);
     // Not blocking: a connection that goes away between `poll` and `accept` makes `accept` fail
@@ -617,7 +670,7 @@ fn publish(sa: *const c.sockaddr.un, path_z: [*:0]const u8, temp_z: [*:0]const u
 
 /// Whether `sa`'s path may take a new socket: nothing is there, or a socket no server answers on.
 fn checkFree(sa: *const c.sockaddr.un, path_z: [*:0]const u8) UnixListenError!void {
-    const probe = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    const probe = socketCloexec(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (probe < 0) return error.ListenFailed;
     defer close(probe);
     // Not blocking, so a server too busy to take it cannot hold the directory's lock: busy is
@@ -653,6 +706,7 @@ pub fn Workers(comptime max: usize) type {
     return struct {
         const Self = @This();
         mutex: c.pthread_mutex_t = .{},
+        done: c.pthread_cond_t = .{},
         slots: [max]Fd = @splat(-1),
         count: usize = 0,
         cancelled: bool = false,
@@ -663,7 +717,7 @@ pub fn Workers(comptime max: usize) type {
             _ = c.pthread_mutex_lock(&w.mutex);
             defer _ = c.pthread_mutex_unlock(&w.mutex);
             if (w.cancelled or w.count >= @min(limit, max)) return null;
-            const copy = c.dup(fd);
+            const copy = dupCloexec(fd);
             if (copy < 0) return null;
             for (&w.slots, 0..) |*slot, i| {
                 if (slot.* >= 0) continue;
@@ -682,6 +736,7 @@ pub fn Workers(comptime max: usize) type {
             net_close(w.slots[slot]);
             w.slots[slot] = -1;
             w.count -= 1;
+            if (w.count == 0) _ = c.pthread_cond_broadcast(&w.done);
         }
 
         /// Takes no more connections, and shuts down every one served: each thread's next read
@@ -703,10 +758,9 @@ pub fn Workers(comptime max: usize) type {
 
         /// Waits until every connection has ended.
         pub fn wait(w: *Self) void {
-            while (w.active() > 0) {
-                var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
-                _ = c.nanosleep(&ts, null);
-            }
+            _ = c.pthread_mutex_lock(&w.mutex);
+            defer _ = c.pthread_mutex_unlock(&w.mutex);
+            while (w.count > 0) _ = c.pthread_cond_wait(&w.done, &w.mutex);
         }
     };
 }
@@ -784,15 +838,17 @@ pub fn peek(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!usize {
 
 /// `peek`, bounded by an absolute monotonic `deadline`.
 pub fn peekUntil(fd: Fd, buf: []u8, deadline: i64, cancel: Fd) Error!usize {
-    try waitUntil(fd, true, deadline, cancel);
-    _ = try leftMs(deadline);
-    const rc = c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK);
-    if (rc > 0) return @intCast(rc);
-    if (rc == 0) return 0;
-    return switch (c.errno(rc)) {
-        .AGAIN, .INTR => 0,
-        else => error.Closed,
-    };
+    while (true) {
+        try waitUntil(fd, true, deadline, cancel);
+        _ = try leftMs(deadline);
+        const rc = c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK);
+        if (rc > 0) return @intCast(rc);
+        if (rc == 0) return 0;
+        switch (c.errno(rc)) {
+            .AGAIN, .INTR => continue,
+            else => return error.Closed,
+        }
+    }
 }
 
 pub const Stream = struct {
@@ -882,6 +938,7 @@ pub const Stream = struct {
                     done += @intCast(rc);
                     continue;
                 }
+                if (rc == 0) return error.Closed;
                 switch (c.errno(rc)) {
                     .AGAIN => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
                     .INTR => {},
@@ -960,6 +1017,51 @@ pub fn monotonicNs() u64 {
     var ts: c.timespec = undefined;
     _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+const darwin_cond = struct {
+    extern "c" fn pthread_cond_timedwait_relative_np(cond: *c.pthread_cond_t, mutex: *c.pthread_mutex_t, reltime: *const c.timespec) c_int;
+};
+const linux_cond = struct {
+    /// `pthread_condattr_t`: 4 bytes in glibc and musl, kept larger here.
+    const Attr = extern struct { bytes: [16]u8 align(8) = @splat(0) };
+    extern "c" fn pthread_condattr_init(attr: *Attr) c_int;
+    extern "c" fn pthread_condattr_destroy(attr: *Attr) c_int;
+    extern "c" fn pthread_condattr_setclock(attr: *Attr, clock: c.clockid_t) c_int;
+    extern "c" fn pthread_cond_init(cond: *c.pthread_cond_t, attr: *const Attr) c_int;
+};
+
+/// Makes `cond`'s timed waits count on the monotonic clock: a wall clock set back must not
+/// stretch a wait past its limit. macOS waits by a relative time instead (`condTimedWait`).
+pub fn monotonicCond(cond: *c.pthread_cond_t) void {
+    switch (builtin.os.tag) {
+        .linux => {},
+        else => return,
+    }
+    var attr: linux_cond.Attr = .{};
+    if (linux_cond.pthread_condattr_init(&attr) != 0) return;
+    defer _ = linux_cond.pthread_condattr_destroy(&attr);
+    if (linux_cond.pthread_condattr_setclock(&attr, c.CLOCK.MONOTONIC) != 0) return;
+    _ = linux_cond.pthread_cond_init(cond, &attr);
+}
+
+/// Waits on `cond` (with `mutex` held) for at most `ms` monotonic milliseconds.
+pub fn condTimedWait(cond: *c.pthread_cond_t, mutex: *c.pthread_mutex_t, ms: i64) void {
+    const wait_ms = @max(ms, 1);
+    if (builtin.os.tag.isDarwin()) {
+        const rel: c.timespec = .{ .sec = @intCast(@divTrunc(wait_ms, 1000)), .nsec = @intCast(@mod(wait_ms, 1000) * 1_000_000) };
+        _ = darwin_cond.pthread_cond_timedwait_relative_np(cond, mutex, &rel);
+        return;
+    }
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
+    var nsec = @as(i64, ts.nsec) + wait_ms * 1_000_000;
+    var sec = @as(i64, ts.sec);
+    sec += @divTrunc(nsec, 1_000_000_000);
+    nsec = @mod(nsec, 1_000_000_000);
+    ts.sec = @intCast(sec);
+    ts.nsec = @intCast(nsec);
+    _ = c.pthread_cond_timedwait(cond, mutex, &ts);
 }
 
 /// Fills `buf` with the system's random bytes. On Linux it is `getrandom`, which every kernel

@@ -1,10 +1,19 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer, ThemeMode } from '../types';
-import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
+import {
+  SwarmPointerState,
+  createSmoothedPointer,
+  paintPointerField,
+  reactSwarmToPointer,
+  resetSmoothedPointer,
+  setSmoothedPointer,
+  stepPointer as advancePointer,
+} from './interactive';
 import { angDiff, clamp, eIO, eO, lerp, seg, TAU, type Pt } from './math';
 import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, markLatticeSwarm, paintMark } from './mark';
 import { Flex } from './membrane';
-import { acquireOptics, acquireOpticsSync, disposeSharedOptics, opticsAllowed, type Optics, type OpticsLease } from './optics';
+import { acquireOptics, acquireOpticsSync, disposeSharedOptics, opticsAllowed, syncOpticsView, type Optics, type OpticsLease, type OpticsView } from './optics';
 import { Painter, STAGE_H, STAGE_W, buildField } from './paint';
+import { collar, paintField, paintOutsidePull } from './primitives';
 import { NP, assignByX, type SwarmSeeds } from './swarm';
 import { MONO, SANS, css, mix, readPalette, type RGB, type SculpturePalette } from './tokens';
 
@@ -219,34 +228,6 @@ function pairSwarms(from: SwarmSnap, to: SwarmSnap): Int16Array {
   return assignByX(from.x, from.y, targets);
 }
 
-function paintFieldWithMoats(
-  P: Painter,
-  img: HTMLCanvasElement | null,
-  alpha: number,
-  moats: ReadonlyArray<{ x: number; y: number; r: number; a: number }>,
-) {
-  if (!img || alpha <= 0.003) return;
-  const c = P.ctx;
-  c.save();
-  c.setTransform(1, 0, 0, 1, 0, 0);
-  c.globalAlpha = clamp(alpha);
-  c.drawImage(img, 0, 0);
-  c.restore();
-  if (!moats.length) return;
-  c.save();
-  c.globalCompositeOperation = 'destination-out';
-  c.fillStyle = css(P.pal.ink);
-  for (let i = 0; i < moats.length; i++) {
-    const m = moats[i];
-    if (m.a <= 0.003 || m.r <= 0.5) continue;
-    c.globalAlpha = clamp(m.a);
-    c.beginPath();
-    c.arc(m.x, m.y, m.r, 0, TAU);
-    c.fill();
-  }
-  c.restore();
-}
-
 function paintMemSnap(P: Painter, m: MemSnap) {
   if (m.alpha <= 0.003 || m.sweep <= 1e-3 || m.R <= 0.5) return;
   const c = P.ctx;
@@ -262,31 +243,7 @@ function paintMemSnap(P: Painter, m: MemSnap) {
 }
 
 function paintCollarSnap(P: Painter, col: CollarSnap) {
-  if (col.alpha <= 0.003 || col.sweep <= 1e-3 || col.R <= 1) return;
-  const c = P.ctx;
-  P.stroke(P.pal.ink, col.alpha, col.lw && col.lw > P.HW ? col.lw : P.HW);
-  c.lineCap = col.round ? 'round' : 'butt';
-  c.beginPath();
-  c.arc(col.x, col.y, col.R, col.start, col.start + col.sweep);
-  c.stroke();
-  c.lineCap = 'butt';
-  const ta = col.ticks * col.alpha;
-  if (ta > 0.004) {
-    P.stroke(P.pal.ink, ta, P.HW * 0.85);
-    c.beginPath();
-    const n = 72;
-    for (let k = 0; k < n; k++) {
-      const a = (k * TAU) / n;
-      let rel = (a - col.start) % TAU;
-      if (rel < 0) rel += TAU;
-      if (rel > col.sweep) continue;
-      const len = k % 6 === 0 ? 10 : 5;
-      c.moveTo(col.x + Math.cos(a) * (col.R + 4), col.y + Math.sin(a) * (col.R + 4));
-      c.lineTo(col.x + Math.cos(a) * (col.R + 4 + len), col.y + Math.sin(a) * (col.R + 4 + len));
-    }
-    c.stroke();
-  }
-  c.globalAlpha = 1;
+  collar(P, col, col.alpha, { start: col.start, sweep: col.sweep, ticks: col.ticks, lw: col.lw, round: col.round });
 }
 
 function paintEngineSnap(P: Painter, eng: EngineSnap) {
@@ -456,6 +413,7 @@ export function createSculptureStage(
   // reattaches the already-compiled WebGL2 layer on frame 0 without a shader-compile stall.
   let opticsLease: OpticsLease | null = null;
   let optics: Optics | null = null;
+  let lastOpticsView: OpticsView | null = null;
   let opticsLoading = false;
   let suspended = false;
   let opticsBorn = 0;
@@ -463,14 +421,12 @@ export function createSculptureStage(
   let opticsDust = 0;
   let opticsLast = 0;
   let opticsFadeRaf = 0;
-  let fieldFade = 1;
+  let coldOpticsRaf = 0;
 
   // Shared pointer physics carried smoothly across idle poster switches.
   const pointerState = new SwarmPointerState();
-  let rawPtr: { x: number; y: number } | null = null;
-  let wasRawInside = false;
-  let lastPosterT: number | null = null;
-  const ptr: StagePointer = { x: STAGE_W / 2, y: 470, vx: 0, vy: 0, presence: 0 };
+  const ptrTracker = createSmoothedPointer(STAGE_W / 2, 470);
+  const { ptr } = ptrTracker;
 
   // Scratch buffers for zero-allocation morph frames.
   const toX = new Float32Array(NP);
@@ -491,12 +447,7 @@ export function createSculptureStage(
   let lastMorphedPose: SculpturePose | null = null;
 
   const resetPointer = () => {
-    rawPtr = null;
-    wasRawInside = false;
-    lastPosterT = null;
-    ptr.vx = 0;
-    ptr.vy = 0;
-    ptr.presence = 0;
+    resetSmoothedPointer(ptrTracker);
     pointerState.reset();
   };
 
@@ -505,41 +456,14 @@ export function createSculptureStage(
       ptr.presence = 0;
       ptr.vx = 0;
       ptr.vy = 0;
-      lastPosterT = motionT;
+      ptrTracker.lastT = motionT;
       pointerState.reset();
       return null;
     }
-    const rawDt = lastPosterT === null ? 1 / 60 : motionT - lastPosterT;
+    const rawDt = ptrTracker.lastT === null ? 1 / 60 : motionT - ptrTracker.lastT;
     const dt = rawDt <= 0 ? 0 : Math.min(0.05, rawDt);
-    lastPosterT = motionT;
-    if (dt > 0) {
-      const targetP = rawPtr ? 1 : 0;
-      const kp = 1 - Math.exp(-dt * (targetP > ptr.presence ? 9.5 : 4.5));
-      ptr.presence += (targetP - ptr.presence) * kp;
-      if (rawPtr) {
-        const kpos = 1 - Math.exp(-dt * 19);
-        const nx = ptr.x + (rawPtr.x - ptr.x) * kpos;
-        const ny = ptr.y + (rawPtr.y - ptr.y) * kpos;
-        let ivx = (nx - ptr.x) / dt;
-        let ivy = (ny - ptr.y) / dt;
-        const mag = Math.hypot(ivx, ivy);
-        if (mag > 1200) {
-          const s = 1200 / mag;
-          ivx *= s;
-          ivy *= s;
-        }
-        const kv = 1 - Math.exp(-dt * 10);
-        ptr.vx += (ivx - ptr.vx) * kv;
-        ptr.vy += (ivy - ptr.vy) * kv;
-        ptr.x = nx;
-        ptr.y = ny;
-      } else {
-        const decay = Math.exp(-dt * 9);
-        ptr.vx *= decay;
-        ptr.vy *= decay;
-      }
-    }
-    return ptr.presence > 0.002 ? ptr : null;
+    ptrTracker.lastT = motionT;
+    return advancePointer(ptrTracker, dt);
   };
 
   const sizeBacking = () => {
@@ -714,7 +638,7 @@ export function createSculptureStage(
     }
 
     const fieldAlpha = lerp(tr.fromPose.fieldAlpha, 1, eO(seg(u, 0, 0.45)));
-    paintFieldWithMoats(painter, field, fieldAlpha, moats);
+    paintField(painter, field, fieldAlpha, moats);
 
     const ptrZones = [{ x: curGeo.x, y: curGeo.y, R: moats[0].r - 22 }];
     for (let i = 0; i < toMeta.extraMoats.length; i++) {
@@ -774,13 +698,7 @@ export function createSculptureStage(
       painter.stroke(pal.ink, curMemAlpha, painter.BW);
       painter.ring(curGeo.x, curGeo.y, curGeo.R, curMemStart, curMemSweep, morphFlex, 1 - curMemHull, curMemHull);
       c.stroke();
-      if (rxn.outsidePull > 0.04 && curMemHull < 0.05) {
-        c.lineCap = 'round';
-        painter.stroke(pal.accent, rxn.outsidePull * 0.62 * curMemAlpha, painter.BW * 1.32);
-        painter.ring(curGeo.x, curGeo.y, curGeo.R, rxn.contactAngle - 0.24, 0.48, morphFlex, 1);
-        c.stroke();
-        c.lineCap = 'butt';
-      }
+      if (curMemHull < 0.05) paintOutsidePull(painter, curGeo.x, curGeo.y, curGeo.R, morphFlex, rxn, 0.62 * curMemAlpha, 1.32);
     }
 
     let morphedMark: MarkSnap | null = null;
@@ -827,12 +745,12 @@ export function createSculptureStage(
         : null,
       label: { text: toMeta.label.text, x: curGeo.x, y: curGeo.y - curGeo.R + toMeta.label.yOff, alpha: lblA },
       swarm: {
-        x: new Float32Array(curX),
-        y: new Float32Array(curY),
-        size: new Float32Array(curSize),
+        x: curX,
+        y: curY,
+        size: curSize,
         alpha: swAlpha,
         uniform: swUniform,
-        sn: new Float32Array(curSn),
+        sn: curSn,
         baseColor: swCol,
       },
       amber: { ...curAmber },
@@ -908,7 +826,7 @@ export function createSculptureStage(
         moats.push({ x: m.x, y: m.y, r: m.r, a: m.a * outA });
       }
     }
-    paintFieldWithMoats(painter, field, fieldAlpha, moats);
+    paintField(painter, field, fieldAlpha, moats);
 
     const outP = 1 - eO(seg(u, 0, 0.54));
     const hasContinuousCollar = Boolean(tr.fromPose.collar && target.collar);
@@ -1005,12 +923,12 @@ export function createSculptureStage(
           }
         : null,
       swarm: {
-        x: new Float32Array(curX),
-        y: new Float32Array(curY),
-        size: new Float32Array(curSize),
+        x: curX,
+        y: curY,
+        size: curSize,
         alpha: swAlpha,
         uniform: 0,
-        sn: new Float32Array(curSn),
+        sn: curSn,
       },
       amber: null,
       fieldAlpha,
@@ -1077,7 +995,7 @@ export function createSculptureStage(
         a: lerp(fe.alpha, te.alpha, e),
       });
     }
-    paintFieldWithMoats(painter, field, fieldAlpha, moats);
+    paintField(painter, field, fieldAlpha, moats);
 
     // 2. Outgoing chrome recedes crisply right as the geometry launches (zero ghost membranes/particles).
     const outChromeA = 1 - eO(seg(u, 0, 0.36));
@@ -1117,12 +1035,12 @@ export function createSculptureStage(
       const swCol = fSw.baseColor || tSw.baseColor ? mix(fSw.baseColor ?? pal.ink, tSw.baseColor ?? pal.ink, e) : null;
       paintSwarmDots(painter, curX, curY, curSn, curSize, swAlpha, swUniform, swCol);
       morphedPrimarySwarm = {
-        x: new Float32Array(curX),
-        y: new Float32Array(curY),
-        size: new Float32Array(curSize),
+        x: curX,
+        y: curY,
+        size: curSize,
         alpha: swAlpha,
         uniform: swUniform,
-        sn: new Float32Array(curSn),
+        sn: curSn,
         baseColor: swCol,
       };
     } else if (fSw) {
@@ -1155,12 +1073,12 @@ export function createSculptureStage(
         const a = lerp(fa.alpha, tb.alpha, e);
         paintSwarmDots(painter, rx, ry, rsn, rs, a, lerp(fa.uniform, tb.uniform, e), null);
         morphedExtraSwarms.push({
-          x: new Float32Array(rx),
-          y: new Float32Array(ry),
-          size: new Float32Array(rs),
+          x: rx,
+          y: ry,
+          size: rs,
           alpha: a,
           uniform: lerp(fa.uniform, tb.uniform, e),
-          sn: new Float32Array(rsn),
+          sn: rsn,
         });
       } else if (fa) {
         const a = fa.alpha * (1 - eO(seg(u, 0, 0.46)));
@@ -1430,22 +1348,22 @@ export function createSculptureStage(
 
   const trProgress = (tr: ActiveTransition) => (tr.dur <= 0 ? 1 : clamp((nowSec() - tr.startSec) / tr.dur));
 
-  const opticsView = () => ({ w: STAGE_W, h: STAGE_H, bw: canvas.width, bh: canvas.height, scale: k, offX: 0, offY: 0 });
+  const opticsView = (): OpticsView => ({ w: STAGE_W, h: STAGE_H, bw: canvas.width, bh: canvas.height, scale: k, offX: 0, offY: 0 });
 
   const releaseOptics = (destroy = false) => {
+    if (coldOpticsRaf) cancelAnimationFrame(coldOpticsRaf);
+    coldOpticsRaf = 0;
     if (opticsFadeRaf) cancelAnimationFrame(opticsFadeRaf);
     opticsFadeRaf = 0;
     const lease = opticsLease;
     opticsLease = null;
     optics = null;
+    lastOpticsView = null;
     painter.sink = null;
     painter.dots2D = 1;
+    painter.fieldAlpha = 1;
     lease?.release();
     if (destroy) disposeSharedOptics();
-    if (fieldFade !== 1) {
-      fieldFade = 1;
-      fieldDirty = true;
-    }
   };
 
   const onOpticsLost = () => {
@@ -1456,6 +1374,7 @@ export function createSculptureStage(
   const attachOptics = (lease: OpticsLease, paintNow: boolean) => {
     opticsLease = lease;
     optics = lease.optics;
+    lastOpticsView = null;
     lease.optics.setPalette(pal);
     opticsLast = nowSec();
     opticsBorn = lease.warm ? opticsLast - OPTICS_FADE - 1 : opticsLast;
@@ -1511,7 +1430,7 @@ export function createSculptureStage(
     const ny = p ? clamp((p.y - STAGE_H / 2) / (STAGE_H / 2), -1, 1) : 0;
     const pres = p ? p.presence : 0;
     o.canvas.style.opacity = share >= 1 ? '' : String(share);
-    o.setView(opticsView());
+    lastOpticsView = syncOpticsView(o, lastOpticsView, opticsView());
     o.render({
       time: last.motionT,
       depth: opticsDepth,
@@ -1528,10 +1447,12 @@ export function createSculptureStage(
   /** Draws the current frame; returns how far the chamber has taken over (0 without it, 1 once faded in). */
   const paint = (): number => {
     if (!last || disposed) return 1;
-    const live = optics && !options.exportMode && !reduced ? optics : null;
+    const live = optics && film.capturePose && !options.exportMode && !reduced ? optics : null;
+    if (optics && !live) optics.canvas.style.opacity = '0';
     const share = live ? smoothstep01(clamp((nowSec() - opticsBorn) / OPTICS_FADE)) : 0;
     painter.sink = live;
     painter.dots2D = 1 - share;
+    painter.fieldAlpha = 1 - share;
     painter.pointerFocus = 0;
     live?.begin();
     paintFrame();
@@ -1542,13 +1463,8 @@ export function createSculptureStage(
   const paintFrame = () => {
     if (!last || disposed) return;
     sizeBacking();
-    const fade = 1 - (optics ? smoothstep01(clamp((nowSec() - opticsBorn) / OPTICS_FADE)) : 0);
-    if (fade !== fieldFade) {
-      fieldFade = fade;
-      fieldDirty = true;
-    }
     if (fieldDirty) {
-      buildField(field, k, pal, fieldFade);
+      buildField(field, k, pal, 1);
       fieldDirty = false;
     }
     painter.begin(pal, k, viewScale);
@@ -1599,12 +1515,103 @@ export function createSculptureStage(
           })
       : Promise.resolve();
 
+  const captureOutgoingChrome = (
+    prevFilm: SculptureFilm,
+    prevPose: SculpturePose,
+    prevLast: { poster: boolean; t: number; motionT: number } | null,
+    prevTr: ActiveTransition | null,
+    motionT: number,
+    includePosterChrome: boolean,
+  ): boolean => {
+    if (!outChromePainter || !outChromeCtx) return false;
+    ensureChromeBacking();
+    if (prevTr && prevTr.kind === 'seek-morph' && inChromeCanvas.width > 0) {
+      const prevInA = prevTr.lastInChromeA;
+      outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
+      outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
+      if (prevInA > 0.02) {
+        outChromeCtx.globalAlpha = prevInA;
+        outChromeCtx.drawImage(inChromeCanvas, 0, 0);
+        outChromeCtx.globalAlpha = 1;
+        return true;
+      }
+      return false;
+    }
+    if (includePosterChrome && prevPose.kind === 'poster' && prevFilm.drawPosterChrome && prevPose.mem) {
+      outChromePainter.begin(pal, k, viewScale);
+      prevFilm.drawPosterChrome(outChromePainter, prevLast?.motionT ?? motionT, {
+        progress: 1,
+        dir: 'out',
+        geo: prevPose.mem,
+        amber: prevPose.amber ?? { x: prevPose.mem.x + prevPose.mem.R + 140, y: prevPose.mem.y },
+        controlFocus: 0,
+        skipCollar: true,
+      });
+      return true;
+    }
+    if (prevLast && !prevLast.poster) {
+      outChromePainter.begin(pal, k, viewScale);
+      prevFilm.draw(outChromePainter, prevLast.t, null, prevLast.motionT, { skipHero: true });
+      return true;
+    }
+    outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
+    outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
+    return false;
+  };
+
+  const makeSeekMorphTransition = (
+    prevFilm: SculptureFilm,
+    prevPose: SculpturePose,
+    nextFilm: SculptureFilm,
+    t: number,
+    motionT: number,
+    transitionDur: number,
+    hasOutChrome: boolean,
+  ): ActiveTransition => {
+    inChromePainter!.begin(pal, k, viewScale);
+    nextFilm.draw(inChromePainter!, t, null, motionT, { skipHero: true });
+    const toPose = nextFilm.capturePose!();
+
+    const fromMarkSwarm = !prevPose.swarm && prevPose.mark && toPose.swarm ? makeMarkSwarmSnap(prevPose.mark) : null;
+    const toMarkSwarm = !toPose.swarm && toPose.mark && prevPose.swarm ? makeMarkSwarmSnap(toPose.mark) : null;
+    const effFromSwarm = prevPose.swarm ?? fromMarkSwarm;
+    const effToSwarm = toPose.swarm ?? toMarkSwarm;
+    const pair = effFromSwarm && effToSwarm ? pairSwarms(effFromSwarm, effToSwarm) : null;
+    const extraPairs: Array<Int16Array | null> = [];
+    for (let j = 0; j < 2; j++) {
+      const fa = prevPose.extraSwarms?.[j] ?? null;
+      const tb = toPose.extraSwarms?.[j] ?? null;
+      extraPairs.push(fa && tb ? pairSwarms(fa, tb) : null);
+    }
+    return {
+      kind: 'seek-morph',
+      startSec: nowSec(),
+      dur: transitionDur,
+      fromFilm: prevFilm,
+      fromPose: prevPose,
+      pair,
+      extraPairs,
+      fromBaseX: null,
+      fromBaseY: null,
+      fromMarkSwarm,
+      toMarkSwarm,
+      hasSnap: false,
+      hasOutChrome,
+      lastInChromeA: 0,
+    };
+  };
+
   // If the shared optical chamber is already warm (e.g. arriving from Workshop), attach it now so
-  // frame 0 paints with 3D optics immediately; otherwise fetch three.js after frame 0 paints in 2D.
+  // frame 0 paints with 3D optics immediately; otherwise load the shader chunk after frame 0 paints in 2D.
   if (!options.exportMode && !reduced && opticsAllowed(options.exportMode)) {
     const warm = acquireOpticsSync(container, canvas, 'st-optics', onOpticsLost);
     if (warm) attachOptics(warm, false);
-    else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => enableOptics());
+    else if (typeof requestAnimationFrame === 'function') {
+      coldOpticsRaf = requestAnimationFrame(() => {
+        coldOpticsRaf = 0;
+        enableOptics();
+      });
+    }
   }
 
   return {
@@ -1632,28 +1639,10 @@ export function createSculptureStage(
       const prevLast = last;
       const prevTr = transition;
       const canAnimate = !options.exportMode && !reduced && opts.transitionDur > 0 && Boolean(prevPose);
-      const canOutChrome = Boolean(
-        canAnimate && prevPose?.kind === 'film' && prevFilm.capturePose && outChromePainter && outChromeCtx,
-      );
-      let hasOutChrome = false;
-      if (canOutChrome && outChromePainter && outChromeCtx) {
-        ensureChromeBacking();
-        if (prevTr && prevTr.kind === 'seek-morph' && inChromeCanvas.width > 0) {
-          const prevInA = prevTr.lastInChromeA;
-          outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
-          outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
-          if (prevInA > 0.02) {
-            outChromeCtx.globalAlpha = prevInA;
-            outChromeCtx.drawImage(inChromeCanvas, 0, 0);
-            outChromeCtx.globalAlpha = 1;
-            hasOutChrome = true;
-          }
-        } else if (prevLast && !prevLast.poster) {
-          outChromePainter.begin(pal, k, viewScale);
-          prevFilm.draw(outChromePainter, prevLast.t, null, prevLast.motionT, { skipHero: true });
-          hasOutChrome = true;
-        }
-      }
+      const hasOutChrome =
+        canAnimate && prevPose?.kind === 'film' && Boolean(prevFilm.capturePose)
+          ? captureOutgoingChrome(prevFilm, prevPose, prevLast, prevTr, opts.motionT, false)
+          : false;
       const hasSnap = canAnimate && !hasOutChrome && (!opts.showPoster || prevPose?.kind === 'film') ? captureSnap() : false;
 
       next.setCalm(reduced);
@@ -1708,37 +1697,7 @@ export function createSculptureStage(
             outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
             outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
           }
-          inChromePainter.begin(pal, k, viewScale);
-          next.draw(inChromePainter, opts.t, null, opts.motionT, { skipHero: true });
-          const toPose = next.capturePose();
-
-          const fromMarkSwarm = !prevPose.swarm && prevPose.mark && toPose.swarm ? makeMarkSwarmSnap(prevPose.mark) : null;
-          const toMarkSwarm = !toPose.swarm && toPose.mark && prevPose.swarm ? makeMarkSwarmSnap(toPose.mark) : null;
-          const effFromSwarm = prevPose.swarm ?? fromMarkSwarm;
-          const effToSwarm = toPose.swarm ?? toMarkSwarm;
-          const pair = effFromSwarm && effToSwarm ? pairSwarms(effFromSwarm, effToSwarm) : null;
-          const extraPairs: Array<Int16Array | null> = [];
-          for (let j = 0; j < 2; j++) {
-            const fa = prevPose.extraSwarms?.[j] ?? null;
-            const tb = toPose.extraSwarms?.[j] ?? null;
-            extraPairs.push(fa && tb ? pairSwarms(fa, tb) : null);
-          }
-          transition = {
-            kind: 'seek-morph',
-            startSec: nowSec(),
-            dur: opts.transitionDur,
-            fromFilm: prevFilm,
-            fromPose: prevPose,
-            pair,
-            extraPairs,
-            fromBaseX: null,
-            fromBaseY: null,
-            fromMarkSwarm,
-            toMarkSwarm,
-            hasSnap: false,
-            hasOutChrome,
-            lastInChromeA: 0,
-          };
+          transition = makeSeekMorphTransition(prevFilm, prevPose, next, opts.t, opts.motionT, opts.transitionDur, hasOutChrome);
         } else if (!opts.showPoster && hasSnap) {
           resetPointer();
           transition = {
@@ -1828,69 +1787,8 @@ export function createSculptureStage(
       resetPointer();
 
       if (canAnimate && prevPose && film.capturePose && outChromePainter && inChromePainter && outChromeCtx) {
-        ensureChromeBacking();
-
-        // Capture pure outgoing chrome (zero hero membranes/swarms/beads -> zero double-vision).
-        if (prevTr && prevTr.kind === 'seek-morph' && inChromeCanvas.width > 0) {
-          const prevInA = prevTr.lastInChromeA;
-          outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
-          outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
-          if (prevInA > 0.02) {
-            outChromeCtx.globalAlpha = prevInA;
-            outChromeCtx.drawImage(inChromeCanvas, 0, 0);
-            outChromeCtx.globalAlpha = 1;
-          }
-        } else if (prevPose.kind === 'poster' && film.drawPosterChrome && prevPose.mem) {
-          outChromePainter.begin(pal, k, viewScale);
-          film.drawPosterChrome(outChromePainter, prevLast?.motionT ?? motionT, {
-            progress: 1,
-            dir: 'out',
-            geo: prevPose.mem,
-            amber: prevPose.amber ?? { x: prevPose.mem.x + prevPose.mem.R + 140, y: prevPose.mem.y },
-            controlFocus: 0,
-            skipCollar: true,
-          });
-        } else if (prevLast && !prevLast.poster) {
-          outChromePainter.begin(pal, k, viewScale);
-          film.draw(outChromePainter, prevLast.t, null, prevLast.motionT, { skipHero: true });
-        } else {
-          outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
-          outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
-        }
-
-        // Compose target pose once to compute crisp 1-to-1 particle pairings.
-        inChromePainter.begin(pal, k, viewScale);
-        film.draw(inChromePainter, t, null, motionT, { skipHero: true });
-        const toPose = film.capturePose();
-
-        const fromMarkSwarm = !prevPose.swarm && prevPose.mark && toPose.swarm ? makeMarkSwarmSnap(prevPose.mark) : null;
-        const toMarkSwarm = !toPose.swarm && toPose.mark && prevPose.swarm ? makeMarkSwarmSnap(toPose.mark) : null;
-        const effFromSwarm = prevPose.swarm ?? fromMarkSwarm;
-        const effToSwarm = toPose.swarm ?? toMarkSwarm;
-        const pair = effFromSwarm && effToSwarm ? pairSwarms(effFromSwarm, effToSwarm) : null;
-        const extraPairs: Array<Int16Array | null> = [];
-        for (let j = 0; j < 2; j++) {
-          const fa = prevPose.extraSwarms?.[j] ?? null;
-          const tb = toPose.extraSwarms?.[j] ?? null;
-          extraPairs.push(fa && tb ? pairSwarms(fa, tb) : null);
-        }
-
-        transition = {
-          kind: 'seek-morph',
-          startSec: nowSec(),
-          dur: transitionDur,
-          fromFilm: film,
-          fromPose: prevPose,
-          pair,
-          extraPairs,
-          fromBaseX: null,
-          fromBaseY: null,
-          fromMarkSwarm,
-          toMarkSwarm,
-          hasSnap: false,
-          hasOutChrome: true,
-          lastInChromeA: 0,
-        };
+        captureOutgoingChrome(film, prevPose, prevLast, prevTr, motionT, true);
+        transition = makeSeekMorphTransition(film, prevPose, film, t, motionT, transitionDur, true);
       } else {
         transition = null;
         lastMorphedPose = null;
@@ -1916,21 +1814,7 @@ export function createSculptureStage(
       return true;
     },
     setPointer(pt: { x: number; y: number } | null) {
-      if (pt) {
-        const jumpDist = Math.hypot(pt.x - ptr.x, pt.y - ptr.y);
-        if (!wasRawInside && (ptr.presence < 0.14 || jumpDist > 200)) {
-          ptr.x = pt.x;
-          ptr.y = pt.y;
-          ptr.vx = 0;
-          ptr.vy = 0;
-          ptr.presence = Math.min(ptr.presence, 0.02);
-        }
-        wasRawInside = true;
-        rawPtr = { x: pt.x, y: pt.y };
-      } else {
-        wasRawInside = false;
-        rawPtr = null;
-      }
+      setSmoothedPointer(ptrTracker, pt);
     },
     setTheme(mode: ThemeMode) {
       pal = readPalette(mode);

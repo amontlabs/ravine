@@ -128,44 +128,24 @@ struct JumpToPalette: View {
     // MARK: Parts
 
     private func field(_ items: [JumpItem], picked: String?) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.ink3)
-                .accessibilityHidden(true)
-            ZStack(alignment: .leading) {
-                if query.isEmpty {
-                    Text("Computer, checkpoint or #12 #15")
-                        .foregroundStyle(palette.ink3)
-                        .lineLimit(1)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                TextField("", text: $query)
-                    .textFieldStyle(.plain)
-                    .foregroundStyle(palette.ink)
-                    .tint(palette.ink)
-                    .focused($fieldFocused)
-                    .onSubmit {
-                        if let asking { confirm(asking) } else { run(picked) }
-                    }
-                    .onKeyPress(.downArrow) {
-                        if confirming == nil { move(1, in: items, from: picked) }
-                        return .handled
-                    }
-                    .onKeyPress(.upArrow) {
-                        if confirming == nil { move(-1, in: items, from: picked) }
-                        return .handled
-                    }
-                    .onKeyPress(.escape) {
-                        escape()
-                        return .handled
-                    }
-                    .accessibilityLabel("Computer, checkpoint or #12 #15")
-                    .accessibilityIdentifier(RavineAccessibilityID.panelJumpToField)
+        RavineTextField(
+            placeholder: "Computer, checkpoint or #12 #15",
+            text: $query,
+            fontSize: 14,
+            symbol: "magnifyingglass",
+            trailingBadge: "esc",
+            chromeless: true,
+            externalFocus: $fieldFocused,
+            accessibilityIdentifier: RavineAccessibilityID.panelJumpToField,
+            onArrowMove: { step in
+                if confirming == nil { move(step, in: items, from: picked) }
+            },
+            onEscape: {
+                escape()
+                return true
             }
-            .font(RavineFonts.font(size: 14))
-            Keycap(text: "esc")
+        ) {
+            if let asking { confirm(asking) } else { run(picked) }
         }
         .padding(.horizontal, 14)
         .frame(height: 44)

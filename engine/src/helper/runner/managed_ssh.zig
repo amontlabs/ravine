@@ -54,11 +54,8 @@ pub fn ensureKnownHostsWithin(dir: [:0]const u8, computer: u64, sock: [:0]const 
     _ = sys.writeFileNew(ssh_dir, "known_hosts", text) catch return;
 }
 
-const msg_disconnect = 1;
 const msg_ignore = 2;
-const msg_debug = 4;
 const msg_kexinit = 20;
-const msg_kex_ecdh_init = 30;
 const msg_kex_ecdh_reply = 31;
 
 // ---------------------------------------------------------------------------------------------

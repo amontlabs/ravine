@@ -72,8 +72,8 @@ final class OverviewRestoreArcCache {
 
 struct OverviewTimelineView: View {
     let store: RavineStore
-    let flags: OverviewFlags
-    let gaps: OverviewGapIndex
+    var flags: OverviewFlags? = nil
+    var gaps: OverviewGapIndex? = nil
     /// Kept for compatibility with callers that narrow to flagged computers.
     var onlyFlagged: Bool = false
     let onOpenNewComputer: () -> Void
@@ -110,8 +110,11 @@ struct OverviewTimelineView: View {
     }
 
     var body: some View {
+        let resolvedFlags: OverviewFlags? = onlyFlagged
+            ? (flags ?? OverviewFlags(store: store, gaps: gaps ?? OverviewGapIndex()))
+            : nil
         let model = OverviewWorkbenchModel.build(
-            store: store, nowNs: nowNs, onlyFlagged: onlyFlagged, flags: flags, restoreArcCache: restoreArcCache)
+            store: store, nowNs: nowNs, onlyFlagged: onlyFlagged, flags: resolvedFlags, restoreArcCache: restoreArcCache)
         let recorderBehind = store.connectionState.isLive && store.fleetSummary.recorderState == .behind
         let lanesHeight = CGFloat(max(model.lanes.count, 1)) * TimelineLayout.laneHeight
 
@@ -157,7 +160,7 @@ struct OverviewTimelineView: View {
                         ZStack(alignment: .topLeading) {
                             HStack(alignment: .top, spacing: 0) {
                                 // Left column: 48pt rows
-                                VStack(alignment: .leading, spacing: 0) {
+                                LazyVStack(alignment: .leading, spacing: 0) {
                                     ForEach(Array(model.lanes.enumerated()), id: \.element.id) { index, lane in
                                         OverviewLaneRowView(
                                             store: store,
@@ -567,7 +570,40 @@ struct OverviewWorkbenchModel: Equatable {
         let checkpoints: [CheckpointRow]
         let restoreArcs: [RestoreArc]
         let grainVersion: UInt64
-        let logVersion: UInt64
+
+        init(
+            id: String,
+            computerId: UInt64?,
+            name: String,
+            state: ComputerState,
+            isGhost: Bool,
+            ghostSubtitle: String?,
+            startNs: Int64,
+            endNs: Int64,
+            parentComputerId: UInt64?,
+            parentCheckpointId: UInt64?,
+            waitingLinkCount: Int,
+            checkpoints: [CheckpointRow],
+            restoreArcs: [RestoreArc],
+            grainVersion: UInt64,
+            logVersion: UInt64 = 0
+        ) {
+            _ = logVersion
+            self.id = id
+            self.computerId = computerId
+            self.name = name
+            self.state = state
+            self.isGhost = isGhost
+            self.ghostSubtitle = ghostSubtitle
+            self.startNs = startNs
+            self.endNs = endNs
+            self.parentComputerId = parentComputerId
+            self.parentCheckpointId = parentCheckpointId
+            self.waitingLinkCount = waitingLinkCount
+            self.checkpoints = checkpoints
+            self.restoreArcs = restoreArcs
+            self.grainVersion = grainVersion
+        }
     }
 
     let lanes: [Lane]
@@ -1236,9 +1272,9 @@ private struct OverviewTimelineCanvasRepresentable: NSViewRepresentable {
     }
 }
 
-/// 120fps dual-layer `CALayer` CoreGraphics canvas for Overview's branching peer timeline:
-/// - `staticLayer`: one cached Retina `CGImage` (`ovStatic` 1:1), invalidated ONLY when data,
-///   size, scale, or palette changes.
+/// 120fps per-lane `CALayer` CoreGraphics canvas for Overview's branching peer timeline:
+/// - `lanesContainerLayer`: viewport-culled 48pt Retina `CALayer` strips keyed per lane, avoiding
+///   monolithic full-fleet textures and re-rasterizing only lanes whose data changed.
 /// - `hoverLaneLayer`, `nowRuleLayer`, `hoverRingLayer`, `shiftAnchorLayer`, `crosshairLineLayer`,
 ///   `crosshairDotLayer`: zero-raster GPU layers updated on mouse move & crosshair scrubs.
 @MainActor
@@ -1271,40 +1307,107 @@ final class OverviewTimelineCanvasNSView: NSView {
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil { resetCursor() }
+        if newWindow == nil {
+            resetCursor()
+            detachScrollObserver()
+        }
         super.viewWillMove(toWindow: newWindow)
     }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        attachScrollObserver()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        attachScrollObserver()
+        rasterStaticIfNeeded()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
     private var hoveredCheckpoint: (laneIndex: Int, computerId: UInt64, checkpoint: CheckpointRow)?
     private var shiftAnchor: TimelineNodeKey?
     private var crosshairNs: Int64?
     private var crosshairComputer: UInt64?
+    private weak var observedClipView: NSClipView?
 
     private let root = CALayer()
     private let hoverLaneLayer = CALayer()
-    private let staticLayer = CALayer()
+    private let lanesContainerLayer = CALayer()
+    private var laneLayers: [Int: CALayer] = [:]
+    private var laneKeys: [Int: LaneStaticKey] = [:]
     private let nowRuleLayer = CALayer()
     private let hoverRingLayer = CAShapeLayer()
     private let shiftAnchorLayer = CAShapeLayer()
     private let crosshairLineLayer = CALayer()
     private let crosshairDotLayer = CAShapeLayer()
 
-    private struct StaticKey: Equatable {
-        let model: OverviewWorkbenchModel
+    private struct LaneStaticKey: Equatable {
+        let lane: OverviewWorkbenchModel.Lane
+        let range: OverviewTimeRange
+        let childFork: OverviewForkCurve?
+        let intersectingForks: [OverviewForkCurve]
+        let forkSourceIds: [UInt64]
+        let isFirst: Bool
+        let isLast: Bool
         let width: Int
-        let height: Int
         let scale: CGFloat
         let palette: Palette
     }
 
-    private var staticKey: StaticKey?
+    private struct ForkPlan {
+        let allForks: [OverviewForkCurve]
+        let childForks: [Int: OverviewForkCurve]
+        let forkSourceCheckpoints: [UInt64: Set<UInt64>]
+
+        static func build(model: OverviewWorkbenchModel, width W: CGFloat) -> ForkPlan {
+            let laneH = TimelineLayout.laneHeight
+            let railOffset = DesignGeometry.OverviewTimeline.railOffset
+            let lanes = model.lanes
+            let range = model.range
+            let nowX = range.x(for: range.t1Ns, width: W)
+            let indexByComputer = Dictionary(
+                lanes.enumerated().compactMap { idx, lane in lane.computerId.map { ($0, idx) } },
+                uniquingKeysWith: { a, _ in a }
+            )
+            var allForks: [OverviewForkCurve] = []
+            var childForks: [Int: OverviewForkCurve] = [:]
+            var sources: [UInt64: Set<UInt64>] = [:]
+            for (i, lane) in lanes.enumerated() {
+                guard let parentCid = lane.parentComputerId,
+                      let parentCpId = lane.parentCheckpointId,
+                      let pIdx = indexByComputer[parentCid],
+                      let mk = lanes[pIdx].checkpoints.first(where: { $0.id == parentCpId })
+                else { continue }
+                let a = range.x(for: lane.startNs, width: W)
+                let b = range.x(for: lane.endNs, width: W)
+                let railEnd: CGFloat = lane.isGhost
+                    ? max(a + 4, nowX)
+                    : ((lane.state == .stopped || lane.state == .paused) ? max(b, min(nowX - 8, a + 10)) : b)
+                let fx = range.x(for: mk.createdAtNs, width: W)
+                let fy = CGFloat(pIdx) * laneH + railOffset + 0.5
+                let ty = CGFloat(i) * laneH + railOffset + 0.5
+                let curve = OverviewForkCurve.make(
+                    fx: fx, fy: fy, tx: a, ty: ty, childEndX: railEnd, dashed: lane.isGhost
+                )
+                allForks.append(curve)
+                childForks[i] = curve
+                sources[parentCid, default: []].insert(parentCpId)
+            }
+            return ForkPlan(allForks: allForks, childForks: childForks, forkSourceCheckpoints: sources)
+        }
+    }
+
     private(set) var staticRasterCount = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layerContentsRedrawPolicy = .never
-        // Match `GrainBenchNSView`: unflipped NSView backing layer + single flip on `root`
-        // so all sublayers share top-left coordinates without double-flipping.
         root.isGeometryFlipped = true
         root.masksToBounds = true
         layer?.addSublayer(root)
@@ -1312,10 +1415,7 @@ final class OverviewTimelineCanvasNSView: NSView {
         hoverLaneLayer.isHidden = true
         root.addSublayer(hoverLaneLayer)
 
-        staticLayer.contentsGravity = .resize
-        staticLayer.magnificationFilter = .nearest
-        root.addSublayer(staticLayer)
-
+        root.addSublayer(lanesContainerLayer)
         root.addSublayer(nowRuleLayer)
 
         hoverRingLayer.fillColor = nil
@@ -1352,6 +1452,31 @@ final class OverviewTimelineCanvasNSView: NSView {
         window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
     }
 
+    private func attachScrollObserver() {
+        let nextClip = enclosingScrollView?.contentView
+        guard nextClip !== observedClipView else { return }
+        detachScrollObserver()
+        observedClipView = nextClip
+        if let clip = nextClip {
+            clip.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(clipBoundsDidChange(_:)),
+                name: NSView.boundsDidChangeNotification, object: clip
+            )
+        }
+    }
+
+    private func detachScrollObserver() {
+        if let old = observedClipView {
+            NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: old)
+            observedClipView = nil
+        }
+    }
+
+    @objc private func clipBoundsDidChange(_ note: Notification) {
+        rasterStaticIfNeeded()
+    }
+
     func apply(
         store: RavineStore,
         model: OverviewWorkbenchModel,
@@ -1368,6 +1493,7 @@ final class OverviewTimelineCanvasNSView: NSView {
         self.crosshairNs = crosshairNs
         self.crosshairComputer = crosshairComputer
         self.palette = palette
+        attachScrollObserver()
         rasterStaticIfNeeded()
         layoutDynamicOverlays()
     }
@@ -1384,40 +1510,151 @@ final class OverviewTimelineCanvasNSView: NSView {
         layoutDynamicOverlays()
     }
 
-    // MARK: - Static Retina CGImage raster (`ovStatic` 1:1)
+    private func visibleLaneRange(laneCount: Int) -> Range<Int> {
+        guard laneCount > 0 else { return 0..<0 }
+        guard let clip = enclosingScrollView?.contentView else { return 0..<laneCount }
+        let vis = convert(clip.bounds, from: clip)
+        guard vis.height > 0, bounds.height > 0 else { return 0..<laneCount }
+        let laneH = TimelineLayout.laneHeight
+        let topY = max(0, bounds.height - vis.maxY)
+        let bottomY = min(bounds.height, bounds.height - vis.minY)
+        let first = max(0, Int((topY / laneH).rounded(.down)) - 2)
+        let last = min(laneCount, Int((bottomY / laneH).rounded(.up)) + 2)
+        return first..<max(first, last)
+    }
+
+    // MARK: - Per-lane 48pt Retina CALayer strips (`ovStatic` 1:1)
 
     private func rasterStaticIfNeeded() {
         let W = bounds.width
-        let Hh = max(bounds.height, CGFloat(model.lanes.count) * TimelineLayout.laneHeight)
+        let laneH = TimelineLayout.laneHeight
+        let laneCount = model.lanes.count
+        let Hh = max(bounds.height, CGFloat(laneCount) * laneH)
         guard W > 10, Hh > 0 else { return }
-        let sc = scale
-        let key = StaticKey(
-            model: model,
-            width: Int(W.rounded()),
-            height: Int(Hh.rounded()),
-            scale: sc,
-            palette: palette
-        )
-        guard key != staticKey else { return }
-        staticKey = key
-        staticRasterCount += 1
 
-        let image = Self.renderStaticImage(
-            model: model,
-            store: store,
-            width: W,
-            height: Hh,
-            scale: sc,
-            palette: palette
-        )
+        let sc = scale
+        let intW = Int(W.rounded())
+        let visible = visibleLaneRange(laneCount: laneCount)
+        let forkPlan = ForkPlan.build(model: model, width: W)
+        let monoFont = RavineFonts.monoNSFont(size: 9.5, weight: .medium)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         root.frame = bounds
-        staticLayer.frame = CGRect(x: 0, y: 0, width: W, height: Hh)
-        staticLayer.contentsScale = sc
-        staticLayer.contents = image
+        lanesContainerLayer.frame = CGRect(x: 0, y: 0, width: W, height: Hh)
+
+        for idx in Array(laneLayers.keys) where !visible.contains(idx) {
+            laneLayers[idx]?.removeFromSuperlayer()
+            laneLayers.removeValue(forKey: idx)
+            laneKeys.removeValue(forKey: idx)
+        }
+
+        var didRasterAny = false
+        for i in visible {
+            let lane = model.lanes[i]
+            let y0 = CGFloat(i) * laneH
+            let y1 = y0 + laneH
+            let intersecting = forkPlan.allForks.filter {
+                min($0.fy, $0.ty) - 4 <= y1 && max($0.fy, $0.ty) + 4 >= y0
+            }
+            let sources = lane.computerId.flatMap { forkPlan.forkSourceCheckpoints[$0] } ?? []
+            let key = LaneStaticKey(
+                lane: lane,
+                range: model.range,
+                childFork: forkPlan.childForks[i],
+                intersectingForks: intersecting,
+                forkSourceIds: sources.sorted(),
+                isFirst: i == 0,
+                isLast: i == laneCount - 1,
+                width: intW,
+                scale: sc,
+                palette: palette
+            )
+            let layer: CALayer
+            if let existing = laneLayers[i] {
+                layer = existing
+            } else {
+                let created = CALayer()
+                created.contentsGravity = .resize
+                created.magnificationFilter = .nearest
+                lanesContainerLayer.addSublayer(created)
+                laneLayers[i] = created
+                layer = created
+            }
+            layer.frame = CGRect(x: 0, y: y0, width: W, height: laneH)
+            layer.contentsScale = sc
+
+            if laneKeys[i] != key {
+                laneKeys[i] = key
+                layer.contents = Self.renderLaneStripImage(
+                    laneIndex: i,
+                    lane: lane,
+                    laneCount: laneCount,
+                    range: model.range,
+                    childFork: forkPlan.childForks[i],
+                    intersectingForks: intersecting,
+                    forkSources: sources,
+                    store: store,
+                    width: W,
+                    scale: sc,
+                    palette: palette,
+                    monoFont: monoFont
+                )
+                didRasterAny = true
+            }
+        }
         CATransaction.commit()
+
+        if didRasterAny {
+            staticRasterCount += 1
+        }
+    }
+
+    private static func renderLaneStripImage(
+        laneIndex: Int,
+        lane: OverviewWorkbenchModel.Lane,
+        laneCount: Int,
+        range: OverviewTimeRange,
+        childFork: OverviewForkCurve?,
+        intersectingForks: [OverviewForkCurve],
+        forkSources: Set<UInt64>,
+        store: RavineStore?,
+        width W: CGFloat,
+        scale: CGFloat,
+        palette: Palette,
+        monoFont: NSFont
+    ) -> CGImage? {
+        let laneH = TimelineLayout.laneHeight
+        let pixelW = Int((W * scale).rounded(.up))
+        let pixelH = Int((laneH * scale).rounded(.up))
+        guard pixelW > 0, pixelH > 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil, width: pixelW, height: pixelH, bitsPerComponent: 8, bytesPerRow: 0,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else { return nil }
+
+        let y0 = CGFloat(laneIndex) * laneH
+        ctx.translateBy(x: 0, y: CGFloat(pixelH))
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.translateBy(x: 0, y: -y0)
+
+        drawLane(
+            laneIndex: laneIndex,
+            lane: lane,
+            laneCount: laneCount,
+            range: range,
+            childFork: childFork,
+            intersectingForks: intersectingForks,
+            forkSources: forkSources,
+            store: store,
+            width: W,
+            palette: palette,
+            monoFont: monoFont,
+            in: ctx
+        )
+        return ctx.makeImage()
     }
 
     static func renderStaticImage(
@@ -1438,161 +1675,134 @@ final class OverviewTimelineCanvasNSView: NSView {
               )
         else { return nil }
 
-        // Top-left origin in points.
         ctx.translateBy(x: 0, y: CGFloat(pixelH))
         ctx.scaleBy(x: scale, y: -scale)
 
         let laneH = TimelineLayout.laneHeight
-        let railOffset = DesignGeometry.OverviewTimeline.railOffset
-        let maxRidgeH = railOffset - DesignGeometry.OverviewTimeline.ridgeTopInset
         let lanes = model.lanes
-        let range = model.range
-        let indexByComputer = Dictionary(
-            lanes.enumerated().compactMap { idx, lane in lane.computerId.map { ($0, idx) } },
-            uniquingKeysWith: { a, _ in a }
-        )
-        let laneByComputer = Dictionary(
-            lanes.compactMap { lane in lane.computerId.map { ($0, lane) } },
-            uniquingKeysWith: { a, _ in a }
-        )
-
-        // 1. Horizontal 1px lane dividers
-        ctx.setFillColor(palette.swatch(.line).cgColor)
-        for i in 1..<lanes.count {
-            ctx.fill(CGRect(x: 0, y: CGFloat(i) * laneH - 0.5, width: W, height: 1))
-        }
-
+        let forkPlan = ForkPlan.build(model: model, width: W)
         let monoFont = RavineFonts.monoNSFont(size: 9.5, weight: .medium)
-        let nowX = range.x(for: range.t1Ns, width: W)
 
-        struct LaneMeta {
-            let y0: CGFloat
-            let ry: CGFloat
-            let a: CGFloat
-            let railEnd: CGFloat
-            let leftX: CGFloat
-            let rightX: CGFloat
-            let profile: OverviewRidgeProfile?
-            let deniedXs: [CGFloat]
-            let reportXs: [CGFloat]
-            let unreadableXs: [CGFloat]
-            let controlXs: [CGFloat]
-            let gapTimes: [Int64]
-            var fork: OverviewForkCurve?
-        }
-
-        var laneMetas: [LaneMeta] = []
-        laneMetas.reserveCapacity(lanes.count)
         for (i, lane) in lanes.enumerated() {
             let y0 = CGFloat(i) * laneH
-            let ry = y0 + railOffset + 0.5
-            let a = range.x(for: lane.startNs, width: W)
-            let b = range.x(for: lane.endNs, width: W)
-
-            if lane.isGhost {
-                laneMetas.append(LaneMeta(
-                    y0: y0, ry: ry, a: a, railEnd: max(a + 4, nowX),
-                    leftX: a, rightX: max(a + 4, nowX),
-                    profile: nil, deniedXs: [], reportXs: [], unreadableXs: [], controlXs: [], gapTimes: [], fork: nil
-                ))
-                continue
+            let y1 = y0 + laneH
+            let intersecting = forkPlan.allForks.filter {
+                min($0.fy, $0.ty) - 4 <= y1 && max($0.fy, $0.ty) + 4 >= y0
             }
-
-            // Give a stopped/paused computer created with zero active span a short visible stub
-            // leading into its end-cap rather than collapsing into a 1px speck.
-            let railEnd: CGFloat = (lane.state == .stopped || lane.state == .paused)
-                ? max(b, min(nowX - 8, a + 10))
-                : b
-
-            let clampedStartNs = max(range.t0Ns, lane.startNs)
-            let clampedEndNs = min(range.t1Ns, lane.endNs)
-            let leftX = range.x(for: clampedStartNs, width: W)
-            let rightX = range.x(for: clampedEndNs, width: W)
-
-            var profile: OverviewRidgeProfile?
-            var deniedXs: [CGFloat] = []
-            var reportXs: [CGFloat] = []
-            var unreadableXs: [CGFloat] = []
-            var controlXs: [CGFloat] = []
-            var gapTimes: [Int64] = []
-
-            if let cid = lane.computerId, let store {
-                let feed = store.feed(cid)
-                gapTimes = feed.grain.gapTimes.filter { $0 >= range.t0Ns && $0 <= range.t1Ns }
-                let spanW = rightX - leftX
-                if spanW >= 3, clampedEndNs > clampedStartNs {
-                    let binCount = OverviewRidgeProfile.binCount(spanWidth: spanW)
-                    let proj = feed.grain.project(columnCount: binCount, t0: clampedStartNs, t1: clampedEndNs)
-                    let bins = OverviewRidgeProfile.bins(from: proj)
-                    profile = OverviewRidgeProfile.build(left: leftX, right: rightX, bins: bins, maxHeight: maxRidgeH)
-                    let step = spanW / CGFloat(binCount - 1)
-                    for col in 0..<binCount {
-                        let cx = leftX + CGFloat(col) * step
-                        if proj.denied[col] { deniedXs.append(cx) }
-                        if proj.densities[4][col] > 0 { reportXs.append(cx) }
-                        if proj.unreadable[col] { unreadableXs.append(cx) }
-                        if proj.control[col] { controlXs.append(cx) }
-                    }
-                } else if clampedEndNs >= clampedStartNs {
-                    let proj = feed.grain.project(columnCount: 1, t0: clampedStartNs, t1: clampedEndNs)
-                    let midX = (leftX + rightX) * 0.5
-                    if proj.denied.first == true { deniedXs.append(midX) }
-                    if (proj.densities[4].first ?? 0) > 0 { reportXs.append(midX) }
-                    if proj.unreadable.first == true { unreadableXs.append(midX) }
-                    if proj.control.first == true { controlXs.append(midX) }
-                }
-            }
-
-            laneMetas.append(LaneMeta(
-                y0: y0, ry: ry, a: a, railEnd: railEnd,
-                leftX: leftX, rightX: rightX,
-                profile: profile, deniedXs: deniedXs, reportXs: reportXs,
-                unreadableXs: unreadableXs, controlXs: controlXs, gapTimes: gapTimes, fork: nil
-            ))
-        }
-
-        // Precompute fork curves and remember which parent checkpoints originate a fork.
-        var forks: [OverviewForkCurve] = []
-        var forkSourceCheckpoints: [UInt64: Set<UInt64>] = [:]
-        for (i, lane) in lanes.enumerated() {
-            guard let parentCid = lane.parentComputerId,
-                  let parentCpId = lane.parentCheckpointId,
-                  let pIdx = indexByComputer[parentCid],
-                  let pLane = laneByComputer[parentCid],
-                  let mk = pLane.checkpoints.first(where: { $0.id == parentCpId })
-            else { continue }
-            let fx = range.x(for: mk.createdAtNs, width: W)
-            let fy = CGFloat(pIdx) * laneH + railOffset + 0.5
-            let curve = OverviewForkCurve.make(
-                fx: fx, fy: fy, tx: laneMetas[i].a, ty: laneMetas[i].ry,
-                childEndX: laneMetas[i].railEnd, dashed: lane.isGhost
+            let sources = lane.computerId.flatMap { forkPlan.forkSourceCheckpoints[$0] } ?? []
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: 0, y: y0, width: W, height: laneH))
+            drawLane(
+                laneIndex: i,
+                lane: lane,
+                laneCount: lanes.count,
+                range: model.range,
+                childFork: forkPlan.childForks[i],
+                intersectingForks: intersecting,
+                forkSources: sources,
+                store: store,
+                width: W,
+                palette: palette,
+                monoFont: monoFont,
+                in: ctx
             )
-            forks.append(curve)
-            laneMetas[i].fork = curve
-            forkSourceCheckpoints[parentCid, default: []].insert(parentCpId)
+            ctx.restoreGState()
+        }
+        return ctx.makeImage()
+    }
+
+    private static func drawLane(
+        laneIndex: Int,
+        lane: OverviewWorkbenchModel.Lane,
+        laneCount: Int,
+        range: OverviewTimeRange,
+        childFork: OverviewForkCurve?,
+        intersectingForks: [OverviewForkCurve],
+        forkSources: Set<UInt64>,
+        store: RavineStore?,
+        width W: CGFloat,
+        palette: Palette,
+        monoFont: NSFont,
+        in ctx: CGContext
+    ) {
+        let laneH = TimelineLayout.laneHeight
+        let railOffset = DesignGeometry.OverviewTimeline.railOffset
+        let maxRidgeH = railOffset - DesignGeometry.OverviewTimeline.ridgeTopInset
+        let y0 = CGFloat(laneIndex) * laneH
+        let ry = y0 + railOffset + 0.5
+        let nowX = range.x(for: range.t1Ns, width: W)
+        let a = range.x(for: lane.startNs, width: W)
+        let b = range.x(for: lane.endNs, width: W)
+
+        // 1. Horizontal 1px lane dividers straddling lane boundaries (0.5pt inside each strip)
+        ctx.setFillColor(palette.swatch(.line).cgColor)
+        if laneIndex > 0 {
+            ctx.fill(CGRect(x: 0, y: y0 - 0.5, width: W, height: 1))
+        }
+        if laneIndex + 1 < laneCount {
+            ctx.fill(CGRect(x: 0, y: y0 + laneH - 0.5, width: W, height: 1))
         }
 
-        // 2. Continuous density-based activity ridges (translucent body fill + nested contours)
+        let railEnd: CGFloat = lane.isGhost
+            ? max(a + 4, nowX)
+            : ((lane.state == .stopped || lane.state == .paused) ? max(b, min(nowX - 8, a + 10)) : b)
+        let clampedStartNs = max(range.t0Ns, lane.startNs)
+        let clampedEndNs = min(range.t1Ns, lane.endNs)
+        let leftX = lane.isGhost ? a : range.x(for: clampedStartNs, width: W)
+        let rightX = lane.isGhost ? railEnd : range.x(for: clampedEndNs, width: W)
+
+        var profile: OverviewRidgeProfile?
+        var deniedXs: [CGFloat] = []
+        var reportXs: [CGFloat] = []
+        var unreadableXs: [CGFloat] = []
+        var controlXs: [CGFloat] = []
+        var gapTimes: [Int64] = []
+
+        if !lane.isGhost, let cid = lane.computerId, let store {
+            let feed = store.feed(cid)
+            gapTimes = feed.grain.gapTimes.filter { $0 >= range.t0Ns && $0 <= range.t1Ns }
+            let spanW = rightX - leftX
+            if spanW >= 3, clampedEndNs > clampedStartNs {
+                let binCount = OverviewRidgeProfile.binCount(spanWidth: spanW)
+                let proj = feed.grain.project(columnCount: binCount, t0: clampedStartNs, t1: clampedEndNs)
+                let bins = OverviewRidgeProfile.bins(from: proj)
+                profile = OverviewRidgeProfile.build(left: leftX, right: rightX, bins: bins, maxHeight: maxRidgeH)
+                let step = spanW / CGFloat(binCount - 1)
+                for col in 0..<binCount {
+                    let cx = leftX + CGFloat(col) * step
+                    if proj.denied[col] { deniedXs.append(cx) }
+                    if proj.densities[4][col] > 0 { reportXs.append(cx) }
+                    if proj.unreadable[col] { unreadableXs.append(cx) }
+                    if proj.control[col] { controlXs.append(cx) }
+                }
+            } else if clampedEndNs >= clampedStartNs {
+                let proj = feed.grain.project(columnCount: 1, t0: clampedStartNs, t1: clampedEndNs)
+                let midX = (leftX + rightX) * 0.5
+                if proj.denied.first == true { deniedXs.append(midX) }
+                if (proj.densities[4].first ?? 0) > 0 { reportXs.append(midX) }
+                if proj.unreadable.first == true { unreadableXs.append(midX) }
+                if proj.control.first == true { controlXs.append(midX) }
+            }
+        }
+
         let ink2 = palette.swatch(.ink2)
-        let contourCount = DesignGeometry.OverviewTimeline.ridgeContourCount
-        ctx.saveGState()
-        ctx.setLineJoin(.round)
-        ctx.setLineCap(.round)
-        ctx.setLineWidth(DesignGeometry.OverviewTimeline.ridgeStrokeWidth)
-        for (i, lane) in lanes.enumerated() {
-            let meta = laneMetas[i]
-            guard !lane.isGhost, let profile = meta.profile else { continue }
+
+        // 2. Continuous density-based activity ridge (translucent body fill + nested contours)
+        if !lane.isGhost, let profile {
+            let contourCount = DesignGeometry.OverviewTimeline.ridgeContourCount
             let laneAlpha = OverviewRidgeProfile.laneAlpha(for: lane.state)
             let n = profile.xs.count
-            let ry = meta.ry
-
+            ctx.saveGState()
+            ctx.setLineJoin(.round)
+            ctx.setLineCap(.round)
+            ctx.setLineWidth(DesignGeometry.OverviewTimeline.ridgeStrokeWidth)
             ctx.setFillColor(ink2.opacity(DesignGeometry.OverviewTimeline.ridgeFillOpacity * laneAlpha).cgColor)
             ctx.beginPath()
-            ctx.move(to: CGPoint(x: meta.leftX, y: ry))
+            ctx.move(to: CGPoint(x: leftX, y: ry))
             for j in 0..<n {
                 ctx.addLine(to: CGPoint(x: profile.xs[j], y: ry - profile.heights[j]))
             }
-            ctx.addLine(to: CGPoint(x: meta.rightX, y: ry))
+            ctx.addLine(to: CGPoint(x: rightX, y: ry))
             ctx.closePath()
             ctx.fillPath()
 
@@ -1615,18 +1825,18 @@ final class OverviewTimelineCanvasNSView: NSView {
                 }
                 ctx.strokePath()
             }
+            ctx.restoreGState()
         }
-        ctx.restoreGState()
 
         // 3. Fork branching curve knockout halo (transparent clear so e2 row hover shines through)
-        if !forks.isEmpty {
+        if !intersectingForks.isEmpty {
             ctx.saveGState()
             ctx.setBlendMode(.clear)
             ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
             ctx.setLineWidth(DesignGeometry.OverviewTimeline.forkHaloWidth)
             ctx.setLineCap(.butt)
             ctx.setLineJoin(.round)
-            for fork in forks {
+            for fork in intersectingForks {
                 ctx.beginPath()
                 fork.addPath(to: ctx)
                 ctx.strokePath()
@@ -1634,48 +1844,41 @@ final class OverviewTimelineCanvasNSView: NSView {
             ctx.restoreGState()
         }
 
-        // 4. Baseline rails & ghost lane outlines
-        for (i, lane) in lanes.enumerated() {
-            let meta = laneMetas[i]
-            if lane.isGhost {
-                ctx.saveGState()
-                ctx.setStrokeColor(palette.swatch(.ink3).cgColor)
-                ctx.setLineWidth(1)
-                ctx.setLineDash(phase: 0, lengths: [3, 3])
-                ctx.move(to: CGPoint(x: meta.a, y: meta.ry))
-                ctx.addLine(to: CGPoint(x: meta.railEnd, y: meta.ry))
-                ctx.strokePath()
-                ctx.stroke(CGRect(x: meta.a + 0.5, y: meta.y0 + 11.5, width: max(4, meta.railEnd - meta.a), height: railOffset - 11.5))
-                ctx.restoreGState()
-                continue
-            }
-            let railStart = meta.fork.map { min(meta.railEnd, $0.railStartX) } ?? meta.a
-            if meta.fork == nil || meta.railEnd > railStart {
+        // 4. Baseline rail or ghost lane outline
+        if lane.isGhost {
+            ctx.saveGState()
+            ctx.setStrokeColor(palette.swatch(.ink3).cgColor)
+            ctx.setLineWidth(1)
+            ctx.setLineDash(phase: 0, lengths: [3, 3])
+            ctx.move(to: CGPoint(x: a, y: ry))
+            ctx.addLine(to: CGPoint(x: railEnd, y: ry))
+            ctx.strokePath()
+            ctx.stroke(CGRect(x: a + 0.5, y: y0 + 11.5, width: max(4, railEnd - a), height: railOffset - 11.5))
+            ctx.restoreGState()
+        } else {
+            let railStart = childFork.map { min(railEnd, $0.railStartX) } ?? a
+            if childFork == nil || railEnd > railStart {
                 ctx.saveGState()
                 ctx.setStrokeColor(ink2.opacity(OverviewRidgeProfile.laneAlpha(for: lane.state)).cgColor)
                 ctx.setLineWidth(DesignGeometry.OverviewTimeline.railStrokeWidth)
                 ctx.setLineCap(.butt)
-                ctx.move(to: CGPoint(x: railStart, y: meta.ry))
-                ctx.addLine(to: CGPoint(x: meta.fork == nil ? max(railStart + 1, meta.railEnd) : meta.railEnd, y: meta.ry))
+                ctx.move(to: CGPoint(x: railStart, y: ry))
+                ctx.addLine(to: CGPoint(x: childFork == nil ? max(railStart + 1, railEnd) : railEnd, y: ry))
                 ctx.strokePath()
                 ctx.restoreGState()
             }
         }
 
         // 5. Clear branching curves on top of baselines
-        if !forks.isEmpty {
+        if !intersectingForks.isEmpty {
             ctx.saveGState()
             ctx.setLineWidth(DesignGeometry.OverviewTimeline.forkStrokeWidth)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
             let ink3 = palette.swatch(.ink3)
-            for fork in forks {
+            for fork in intersectingForks {
                 ctx.setStrokeColor(ink3.opacity(fork.dashed ? 0.72 : 0.85).cgColor)
-                if fork.dashed {
-                    ctx.setLineDash(phase: 0, lengths: [3, 3])
-                } else {
-                    ctx.setLineDash(phase: 0, lengths: [])
-                }
+                ctx.setLineDash(phase: 0, lengths: fork.dashed ? [3, 3] : [])
                 ctx.beginPath()
                 fork.addPath(to: ctx)
                 ctx.strokePath()
@@ -1683,188 +1886,166 @@ final class OverviewTimelineCanvasNSView: NSView {
             ctx.restoreGState()
         }
 
-        // 6. Per-lane restore arcs, gaps, refused marks, end caps, waiting dots, checkpoints & #N labels
-        for (i, lane) in lanes.enumerated() {
-            guard !lane.isGhost else { continue }
-            let meta = laneMetas[i]
-            let y0 = meta.y0
-            let ry = meta.ry
+        guard !lane.isGhost else { return }
 
-            // Dotted Bezier restore arcs curving cleanly inside the lane above the baseline
-            if !lane.restoreArcs.isEmpty {
-                ctx.saveGState()
-                ctx.setStrokeColor(ink2.cgColor)
-                ctx.setLineWidth(1)
-                ctx.setLineDash(phase: 0, lengths: [1.5, 2])
-                for arc in lane.restoreArcs {
-                    let xa = range.x(for: arc.restoreNs, width: W)
-                    let xb = range.x(for: arc.targetNs, width: W)
-                    ctx.move(to: CGPoint(x: xa, y: ry - 1))
-                    ctx.addCurve(
-                        to: CGPoint(x: xb, y: ry - 1),
-                        control1: CGPoint(x: xa, y: y0 + 6),
-                        control2: CGPoint(x: xb, y: y0 + 6)
-                    )
-                }
-                ctx.strokePath()
-                ctx.restoreGState()
+        // 6. Restore arcs, gaps, refused marks, end caps, waiting dots, checkpoints & #N labels
+        if !lane.restoreArcs.isEmpty {
+            ctx.saveGState()
+            ctx.setStrokeColor(ink2.cgColor)
+            ctx.setLineWidth(1)
+            ctx.setLineDash(phase: 0, lengths: [1.5, 2])
+            for arc in lane.restoreArcs {
+                let xa = range.x(for: arc.restoreNs, width: W)
+                let xb = range.x(for: arc.targetNs, width: W)
+                ctx.move(to: CGPoint(x: xa, y: ry - 1))
+                ctx.addCurve(
+                    to: CGPoint(x: xb, y: ry - 1),
+                    control1: CGPoint(x: xa, y: y0 + 6),
+                    control2: CGPoint(x: xb, y: y0 + 6)
+                )
             }
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
 
-            // Record gaps: vertical dashed amber line cutting through ridge and baseline
-            if !meta.gapTimes.isEmpty {
-                ctx.saveGState()
-                ctx.setStrokeColor(palette.swatch(.amber).cgColor)
-                ctx.setLineWidth(1.5)
-                ctx.setLineDash(phase: 0, lengths: [2, 2])
-                for gapNs in meta.gapTimes {
-                    let gx = range.x(for: gapNs, width: W).rounded() + 0.5
-                    ctx.move(to: CGPoint(x: gx, y: y0 + 4))
-                    ctx.addLine(to: CGPoint(x: gx, y: y0 + laneH - 4))
-                }
-                ctx.strokePath()
-                ctx.restoreGState()
+        if !gapTimes.isEmpty {
+            ctx.saveGState()
+            ctx.setStrokeColor(palette.swatch(.amber).cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.setLineDash(phase: 0, lengths: [2, 2])
+            for gapNs in gapTimes {
+                let gx = range.x(for: gapNs, width: W).rounded() + 0.5
+                ctx.move(to: CGPoint(x: gx, y: y0 + 4))
+                ctx.addLine(to: CGPoint(x: gx, y: y0 + laneH - 4))
             }
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
 
-            // Control ticks hanging below baseline (1×3 ink3, coalesced within 3pt)
-            if !meta.controlXs.isEmpty {
-                var rects: [CGRect] = []
-                var lastX: CGFloat = -.greatestFiniteMagnitude
-                for cx in meta.controlXs {
-                    guard cx - lastX >= 3 else { continue }
-                    lastX = cx
-                    rects.append(CGRect(x: cx.rounded(), y: y0 + railOffset + 1, width: 1, height: 3))
-                }
-                if !rects.isEmpty {
-                    ctx.setFillColor(palette.swatch(.ink3).opacity(0.7).cgColor)
-                    ctx.fill(rects)
-                }
+        if !controlXs.isEmpty {
+            var rects: [CGRect] = []
+            var lastX: CGFloat = -.greatestFiniteMagnitude
+            for cx in controlXs where cx - lastX >= 3 {
+                lastX = cx
+                rects.append(CGRect(x: cx.rounded(), y: y0 + railOffset + 1, width: 1, height: 3))
             }
-
-            // Unverified reports: dotted specks below baseline, never raising the fact ridge
-            if !meta.reportXs.isEmpty {
-                var rects: [CGRect] = []
-                var lastX: CGFloat = -.greatestFiniteMagnitude
-                for rx in meta.reportXs {
-                    guard rx - lastX >= 3 else { continue }
-                    lastX = rx
-                    let px = rx.rounded()
-                    rects.append(CGRect(x: px, y: y0 + railOffset + 2, width: 1, height: 1))
-                    rects.append(CGRect(x: px, y: y0 + railOffset + 4, width: 1, height: 1))
-                }
-                if !rects.isEmpty {
-                    ctx.setFillColor(ink2.opacity(0.85).cgColor)
-                    ctx.fill(rects)
-                }
-            }
-
-            // Unreadable lines: hollow tick on baseline, never raising the fact ridge
-            if !meta.unreadableXs.isEmpty {
-                ctx.saveGState()
-                ctx.setStrokeColor(ink2.opacity(0.9).cgColor)
-                ctx.setLineWidth(1)
-                var lastX: CGFloat = -.greatestFiniteMagnitude
-                for ux in meta.unreadableXs {
-                    guard ux - lastX >= 4 else { continue }
-                    lastX = ux
-                    ctx.stroke(CGRect(x: ux.rounded() - 0.5, y: ry - 2, width: 2, height: 4))
-                }
-                ctx.restoreGState()
-            }
-
-            // Refused host contacts: compact carmine ticks along the baseline (coalesced within 4pt)
-            if !meta.deniedXs.isEmpty {
-                ctx.saveGState()
-                ctx.setStrokeColor(palette.swatch(.carmine).cgColor)
-                ctx.setLineWidth(1.5)
-                var lastX: CGFloat = -.greatestFiniteMagnitude
-                for dx in meta.deniedXs {
-                    guard dx - lastX >= 4 else { continue }
-                    lastX = dx
-                    let rx = dx.rounded() + 0.5
-                    ctx.move(to: CGPoint(x: rx, y: ry - 4.5))
-                    ctx.addLine(to: CGPoint(x: rx, y: ry + 2.5))
-                }
-                ctx.strokePath()
-                ctx.restoreGState()
-            }
-
-            // End caps: stopped 5×5 hollow square, paused two 1×7 bars centered on baseline
-            if lane.state == .stopped {
-                ctx.setStrokeColor(ink2.cgColor)
-                ctx.setLineWidth(1)
-                ctx.stroke(CGRect(x: meta.railEnd.rounded() + 0.5, y: ry - 2.5, width: 5, height: 5))
-            } else if lane.state == .paused {
-                ctx.setFillColor(ink2.cgColor)
-                ctx.fill([
-                    CGRect(x: meta.railEnd.rounded() + 2, y: y0 + railOffset - 3, width: 1, height: 7),
-                    CGRect(x: meta.railEnd.rounded() + 5, y: y0 + railOffset - 3, width: 1, height: 7),
-                ])
-            }
-
-            // Amber waiting-link dot right of NOW
-            if lane.waitingLinkCount > 0 {
-                ctx.setFillColor(palette.swatch(.amber).cgColor)
-                ctx.fillEllipse(in: CGRect(x: nowX + 12 - 3, y: ry - 3, width: 6, height: 6))
-            }
-
-            // Vertical checkpoint stems hanging below the baseline
-            for mk in lane.checkpoints {
-                let sx = range.x(for: mk.createdAtNs, width: W).rounded()
-                switch mk.trigger {
-                case .asked:
-                    ctx.setFillColor(palette.swatch(.ink).cgColor)
-                    ctx.fill(CGRect(x: sx - 1, y: y0 + railOffset + 1, width: 2, height: 8))
-                case .scheduled:
-                    ctx.setFillColor(ink2.cgColor)
-                    ctx.fill(CGRect(x: sx, y: y0 + railOffset + 1, width: 1, height: 5))
-                case .beforeRestore, .beforeDrop:
-                    ctx.setStrokeColor(ink2.cgColor)
-                    ctx.setLineWidth(1)
-                    ctx.strokeEllipse(in: CGRect(x: sx + 0.5 - 3, y: y0 + railOffset + 5.5 - 3, width: 6, height: 6))
-                }
-            }
-
-            // Collision-thinned `#N` mono markers below the baseline, steering clear of stems & crossing forks.
-            let labelY = y0 + railOffset + 7.5
-            var stemBlocks: [(a: CGFloat, b: CGFloat, id: UInt64?)] = lane.checkpoints.map { mk in
-                let sx = range.x(for: mk.createdAtNs, width: W).rounded()
-                let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
-                return isRing ? (sx - 3, sx + 4, mk.id) : (sx - 1.5, sx + 1.5, mk.id)
-            }
-            for fork in forks {
-                if let cx = fork.crossX(atY: labelY) {
-                    stemBlocks.append((cx - 3.5, cx + 3.5, nil))
-                }
-            }
-            let sources = lane.computerId.flatMap { forkSourceCheckpoints[$0] } ?? []
-            let orderedForNumbers = lane.checkpoints.sorted { a, b in
-                let pa = a.trigger == .asked ? 0 : 1
-                let pb = b.trigger == .asked ? 0 : 1
-                if pa != pb { return pa < pb }
-                return a.createdAtNs > b.createdAtNs
-            }
-            var placed: [(CGFloat, CGFloat)] = []
-            for mk in orderedForNumbers {
-                let sx = range.x(for: mk.createdAtNs, width: W).rounded()
-                let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
-                let offset: CGFloat = isRing ? 5 : 3
-                let text = "#\(mk.id)"
-                let tw = OverviewCGText.width(text, font: monoFont)
-                let candidates = sources.contains(mk.id) ? [sx - offset - tw, sx + offset] : [sx + offset, sx - offset - tw]
-                guard let r0 = candidates.first(where: { left in
-                    let right = left + tw
-                    guard left >= 2, right <= W - 2 else { return false }
-                    if placed.contains(where: { left < $0.1 + 6 && right > $0.0 - 6 }) { return false }
-                    if stemBlocks.contains(where: { $0.id != mk.id && left < $0.b + 1 && right > $0.a - 1 }) { return false }
-                    return true
-                }) else { continue }
-                placed.append((r0, r0 + tw))
-                let color = mk.trigger == .asked ? ink2.cgColor : palette.swatch(.ink3).cgColor
-                OverviewCGText.draw(text, font: monoFont, color: color, x: r0, centerY: labelY, in: ctx)
+            if !rects.isEmpty {
+                ctx.setFillColor(palette.swatch(.ink3).opacity(0.7).cgColor)
+                ctx.fill(rects)
             }
         }
 
-        return ctx.makeImage()
+        if !reportXs.isEmpty {
+            var rects: [CGRect] = []
+            var lastX: CGFloat = -.greatestFiniteMagnitude
+            for rx in reportXs where rx - lastX >= 3 {
+                lastX = rx
+                let px = rx.rounded()
+                rects.append(CGRect(x: px, y: y0 + railOffset + 2, width: 1, height: 1))
+                rects.append(CGRect(x: px, y: y0 + railOffset + 4, width: 1, height: 1))
+            }
+            if !rects.isEmpty {
+                ctx.setFillColor(ink2.opacity(0.85).cgColor)
+                ctx.fill(rects)
+            }
+        }
+
+        if !unreadableXs.isEmpty {
+            ctx.saveGState()
+            ctx.setStrokeColor(ink2.opacity(0.9).cgColor)
+            ctx.setLineWidth(1)
+            var lastX: CGFloat = -.greatestFiniteMagnitude
+            for ux in unreadableXs where ux - lastX >= 4 {
+                lastX = ux
+                ctx.stroke(CGRect(x: ux.rounded() - 0.5, y: ry - 2, width: 2, height: 4))
+            }
+            ctx.restoreGState()
+        }
+
+        if !deniedXs.isEmpty {
+            ctx.saveGState()
+            ctx.setStrokeColor(palette.swatch(.carmine).cgColor)
+            ctx.setLineWidth(1.5)
+            var lastX: CGFloat = -.greatestFiniteMagnitude
+            for dx in deniedXs where dx - lastX >= 4 {
+                lastX = dx
+                let rx = dx.rounded() + 0.5
+                ctx.move(to: CGPoint(x: rx, y: ry - 4.5))
+                ctx.addLine(to: CGPoint(x: rx, y: ry + 2.5))
+            }
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        if lane.state == .stopped {
+            ctx.setStrokeColor(ink2.cgColor)
+            ctx.setLineWidth(1)
+            ctx.stroke(CGRect(x: railEnd.rounded() + 0.5, y: ry - 2.5, width: 5, height: 5))
+        } else if lane.state == .paused {
+            ctx.setFillColor(ink2.cgColor)
+            ctx.fill([
+                CGRect(x: railEnd.rounded() + 2, y: y0 + railOffset - 3, width: 1, height: 7),
+                CGRect(x: railEnd.rounded() + 5, y: y0 + railOffset - 3, width: 1, height: 7),
+            ])
+        }
+
+        if lane.waitingLinkCount > 0 {
+            ctx.setFillColor(palette.swatch(.amber).cgColor)
+            ctx.fillEllipse(in: CGRect(x: nowX + 12 - 3, y: ry - 3, width: 6, height: 6))
+        }
+
+        for mk in lane.checkpoints {
+            let sx = range.x(for: mk.createdAtNs, width: W).rounded()
+            switch mk.trigger {
+            case .asked:
+                ctx.setFillColor(palette.swatch(.ink).cgColor)
+                ctx.fill(CGRect(x: sx - 1, y: y0 + railOffset + 1, width: 2, height: 8))
+            case .scheduled:
+                ctx.setFillColor(ink2.cgColor)
+                ctx.fill(CGRect(x: sx, y: y0 + railOffset + 1, width: 1, height: 5))
+            case .beforeRestore, .beforeDrop:
+                ctx.setStrokeColor(ink2.cgColor)
+                ctx.setLineWidth(1)
+                ctx.strokeEllipse(in: CGRect(x: sx + 0.5 - 3, y: y0 + railOffset + 5.5 - 3, width: 6, height: 6))
+            }
+        }
+
+        let labelY = y0 + railOffset + 7.5
+        var stemBlocks: [(a: CGFloat, b: CGFloat, id: UInt64?)] = lane.checkpoints.map { mk in
+            let sx = range.x(for: mk.createdAtNs, width: W).rounded()
+            let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
+            return isRing ? (sx - 3, sx + 4, mk.id) : (sx - 1.5, sx + 1.5, mk.id)
+        }
+        for fork in intersectingForks {
+            if let cx = fork.crossX(atY: labelY) {
+                stemBlocks.append((cx - 3.5, cx + 3.5, nil))
+            }
+        }
+        let orderedForNumbers = lane.checkpoints.sorted { a, b in
+            let pa = a.trigger == .asked ? 0 : 1
+            let pb = b.trigger == .asked ? 0 : 1
+            if pa != pb { return pa < pb }
+            return a.createdAtNs > b.createdAtNs
+        }
+        var placed: [(CGFloat, CGFloat)] = []
+        for mk in orderedForNumbers {
+            let sx = range.x(for: mk.createdAtNs, width: W).rounded()
+            let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
+            let offset: CGFloat = isRing ? 5 : 3
+            let text = "#\(mk.id)"
+            let tw = OverviewCGText.width(text, font: monoFont)
+            let candidates = forkSources.contains(mk.id) ? [sx - offset - tw, sx + offset] : [sx + offset, sx - offset - tw]
+            guard let r0 = candidates.first(where: { left in
+                let right = left + tw
+                guard left >= 2, right <= W - 2 else { return false }
+                if placed.contains(where: { left < $0.1 + 6 && right > $0.0 - 6 }) { return false }
+                if stemBlocks.contains(where: { $0.id != mk.id && left < $0.b + 1 && right > $0.a - 1 }) { return false }
+                return true
+            }) else { continue }
+            placed.append((r0, r0 + tw))
+            let color = mk.trigger == .asked ? ink2.cgColor : palette.swatch(.ink3).cgColor
+            OverviewCGText.draw(text, font: monoFont, color: color, x: r0, centerY: labelY, in: ctx)
+        }
     }
 
     // MARK: - 120fps Dynamic Overlays (0 static re-raster!)
@@ -2088,29 +2269,17 @@ enum TimelineLayout {
     static let wideFrom: CGFloat = DesignTokens.Layout.narrowBreakpoint
     static let narrowRail: CGFloat = DesignTokens.Layout.overviewLabelNarrowWidth
     static let wideRail: CGFloat = DesignTokens.Layout.overviewLabelWidth
-
     static let axisBarHeight: CGFloat = 28
-    static let headerHeight: CGFloat = 28
     static let laneHeight: CGFloat = DesignTokens.Layout.overviewLaneHeight
-    static let raise: CGFloat = 26
     static let lineOffset: CGFloat = DesignGeometry.OverviewTimeline.railOffset
     static let bottomPad: CGFloat = 16
-    static let cardRoom: CGFloat = 180
-
     static let leftPad: CGFloat = 28
     static let tailRoom: CGFloat = 84
     static let tailEndPad: CGFloat = 18
     static let minStep: CGFloat = 32
     static let longestCountedStretch: Double = 40 * 60
     static let minTickSpacing: CGFloat = 70
-    static let originLead: CGFloat = 26
-
     static let lineWidth: CGFloat = 1.5
-    static let tailWidth: CGFloat = 2.5
-    static let nodeSize: CGFloat = 10
-    static let scheduledSize: CGFloat = 5
-    static let elbow: CGFloat = 8
-    static let hitRadius: CGFloat = 10
     static let nodeLabelOffsetX: CGFloat = 8
 
     static func nodeLabelOrigin(for point: CGPoint, isRaised: Bool) -> CGPoint {
@@ -2126,10 +2295,6 @@ enum TimelineLayout {
 struct TimelineNodeKey: Hashable, Sendable {
     let lane: UInt64
     let checkpoint: UInt64
-}
-
-enum TimelineCardStep: Equatable, Sendable {
-    case actions, fork, restore
 }
 
 enum TimelineSelection: Equatable, Sendable {
@@ -2173,54 +2338,23 @@ struct TimelineScene: Equatable, Sendable {
         var checkpoint: UInt64 { key.checkpoint }
     }
 
-    struct Edge: Equatable, Sendable {
-        let to: TimelineNodeKey
-        let from: CGPoint
-        let end: CGPoint
-        let fromCheckpoint: UInt64?
-        let fromKey: TimelineNodeKey?
-
-        var span: TimelineSpan? {
-            fromCheckpoint.map { TimelineSpan(computer: to.lane, span: ReceiptSpan(from: $0, to: to.checkpoint)) }
-        }
-    }
-
     struct Lane: Equatable, Sendable, Identifiable {
         let id: UInt64
         let index: Int
         let name: String
         let state: ComputerState
-        let networkMode: NetworkMode
         let top: CGFloat
         let height: CGFloat
         let lineY: CGFloat
-        let originX: CGFloat
-        let tailStartX: CGFloat
-        let endX: CGFloat
         let nodes: [Node]
         let parents: [UInt64: UInt64]
         let parentCheckpoint: UInt64?
         let parentLane: UInt64?
-        let isConnected: Bool
-        let gapXs: [CGFloat]
-        let leadInX: CGFloat?
-        let checkpointCount: Int
-        let checkpointsRead: Bool
-        let checkpointsLoading: Bool
-        let checkpointsFailed: Bool
-
-        var bottom: CGFloat { top + height }
     }
 
     struct Tick: Equatable, Sendable {
         let x: CGFloat
         let text: String
-    }
-
-    enum Target: Equatable, Sendable {
-        case node(TimelineNodeKey)
-        case span(TimelineNodeKey)
-        case tail(UInt64)
     }
 
     private(set) var lanes: [Lane] = []
@@ -2238,7 +2372,6 @@ struct TimelineScene: Equatable, Sendable {
     ) {
         guard let p = store.projection else { return }
         heads.keep(history: p.history)
-        let live = store.connectionState.isLive
         let byId = Dictionary(p.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let rows = store.peerTabOrder.compactMap { byId[$0] }
             .filter { !onlyFlagged || flags.reason($0.id) != nil }
@@ -2248,7 +2381,6 @@ struct TimelineScene: Equatable, Sendable {
             let row: ComputerRow
             let parentLane: UInt64?
             let checkpoints: [CheckpointRow]
-            let state: LoadState<[CheckpointRow]>?
         }
         var items: [Item] = []
         for row in rows {
@@ -2262,7 +2394,7 @@ struct TimelineScene: Equatable, Sendable {
                 .filter { seen.insert($0.id).inserted }
                 .filter { parentLane == nil || $0.id != row.parentCheckpoint }
                 .sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
-            items.append(Item(row: row, parentLane: parentLane, checkpoints: list, state: state))
+            items.append(Item(row: row, parentLane: parentLane, checkpoints: list))
         }
 
         struct Column: Hashable, Comparable {
@@ -2290,7 +2422,6 @@ struct TimelineScene: Equatable, Sendable {
         width = axis.width
         ticks = axis.ticks
         axisKnots = zip(sorted.map(\.ns), axis.positions).map { GrainKnot(timeNs: $0, x: $1) }
-        let endX = width - TimelineLayout.tailEndPad
 
         var top: CGFloat = 0
         for (index, item) in items.enumerated() {
@@ -2308,18 +2439,11 @@ struct TimelineScene: Equatable, Sendable {
                     isHead: row.lastCheckpoint == cp.id, isRaised: false)
             }
             for node in nodes { nodesByKey[node.key] = node }
-            let firstX = nodes.first?.point.x ?? TimelineLayout.leftPad
-            let state = item.state
             laneIndex[row.id] = index
             lanes.append(Lane(
-                id: row.id, index: index, name: row.name, state: row.state, networkMode: row.networkMode,
-                top: top, height: height, lineY: lineY, originX: firstX, tailStartX: nodes.last?.point.x ?? firstX,
-                endX: endX, nodes: nodes, parents: parents, parentCheckpoint: row.parentCheckpoint,
-                parentLane: item.parentLane, isConnected: item.parentLane != nil, gapXs: [], leadInX: nil,
-                checkpointCount: Set((state?.value ?? []).map(\.id)).count,
-                checkpointsRead: state?.value != nil,
-                checkpointsLoading: live && state?.value == nil && state?.error == nil && state?.unsupportedReason == nil,
-                checkpointsFailed: state?.value == nil && (state?.error != nil || state?.unsupportedReason != nil)))
+                id: row.id, index: index, name: row.name, state: row.state,
+                top: top, height: height, lineY: lineY, nodes: nodes, parents: parents,
+                parentCheckpoint: row.parentCheckpoint, parentLane: item.parentLane))
             top += height
         }
         height = top + TimelineLayout.bottomPad
@@ -2417,8 +2541,7 @@ struct TimelineAxis {
         else { return TimelineLayout.leftPad }
         if ns < first { return max(firstX - 10, 4) }
         if ns > last { return min(lastX + 16, endX - 10) }
-        var low = 0
-        var high = times.count - 1
+        var low = 0, high = times.count - 1
         while high - low > 1 {
             let mid = (low + high) / 2
             if times[mid] <= ns { low = mid } else { high = mid }
@@ -2454,18 +2577,6 @@ enum OverviewGrainAxis {
         list += knots
         return GrainAxis(knots: list).withLiveEnd(nowNs: nowNs, x: endX)
     }
-
-    static func make(scene: TimelineScene, leadNs: Int64?, nowNs: Int64) -> GrainAxis {
-        make(knots: scene.axisKnots, leadNs: leadNs, nowNs: nowNs, endX: scene.width - TimelineLayout.tailEndPad)
-    }
-}
-
-struct OverviewCrosshair: Equatable, Sendable {
-    var x: CGFloat?
-    var ns: Int64?
-    var computer: UInt64?
-
-    static let none = OverviewCrosshair()
 }
 
 enum TimelineTime {
@@ -2473,18 +2584,10 @@ enum TimelineTime {
         Date(timeIntervalSince1970: Double(ns) / 1_000_000_000)
     }
 
-    static func clock(_ ns: Int64) -> String {
-        WorkbenchFormat.clock(ns: ns)
-    }
-
     static func ns(_ date: Date) -> Int64 {
         let value = date.timeIntervalSince1970 * 1_000_000_000
         guard value.isFinite else { return 0 }
         return Int64(max(min(value, 9.2e18), -9.2e18))
-    }
-
-    static func text(_ ns: Int64) -> String {
-        date(ns).formatted(date: .abbreviated, time: .shortened)
     }
 }
 

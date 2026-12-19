@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 import RavineClient
 import Synchronization
@@ -240,35 +241,71 @@ public struct EngineLaunchPlan: Sendable, Equatable {
 /// after the app quits (`processes`).
 public final class SpawnedEngine: Sendable {
     public let pid: pid_t
-    private let exitState: Mutex<Int32?>
+
+    private struct ExitBox: @unchecked Sendable {
+        var status: Int32?
+        var source: (any DispatchSourceProcess)?
+    }
+
+    private let exitState: Mutex<ExitBox>
 
     init(pid: pid_t, reapedBySystem: Bool) {
         self.pid = pid
-        self.exitState = Mutex(nil)
-        if reapedBySystem {
-            DispatchQueue.global(qos: .utility).async { [self] in
-                var status: Int32 = 0
-                while waitpid(pid, &status, 0) < 0 {
-                    if errno == EINTR { continue }
-                    break
+        self.exitState = Mutex(ExitBox(status: nil, source: nil))
+        guard reapedBySystem else { return }
+        let queue = DispatchQueue.global(qos: .utility)
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+        exitState.withLock { $0.source = source }
+        let reap: @Sendable () -> Void = { [self] in
+            var status: Int32 = 0
+            while true {
+                let rc = waitpid(pid, &status, WNOHANG)
+                if rc > 0 {
+                    let src = self.exitState.withLock { s -> (any DispatchSourceProcess)? in
+                        s.status = status
+                        let old = s.source
+                        s.source = nil
+                        return old
+                    }
+                    src?.cancel()
+                    return
                 }
-                self.exitState.withLock { $0 = status }
+                if rc == 0 { return }
+                if errno == EINTR { continue }
+                let src = self.exitState.withLock { s -> (any DispatchSourceProcess)? in
+                    if s.status == nil { s.status = 0 }
+                    let old = s.source
+                    s.source = nil
+                    return old
+                }
+                src?.cancel()
+                return
             }
         }
+        source.setEventHandler(handler: reap)
+        source.resume()
+        // Reap immediately in case the child exited before the kqueue filter attached.
+        queue.async(execute: reap)
     }
 
     /// Test double handle that tracks exit state without owning an OS process.
     public init(syntheticExited: Bool = false) {
         self.pid = 0
-        self.exitState = Mutex(syntheticExited ? 0 : nil)
+        self.exitState = Mutex(ExitBox(status: syntheticExited ? 0 : nil, source: nil))
     }
 
     public var hasExited: Bool {
-        exitState.withLock { $0 != nil }
+        exitState.withLock { $0.status != nil }
     }
 
     public func markExited(status: Int32 = 0) {
-        exitState.withLock { $0 = status }
+        let src = exitState.withLock { s -> (any DispatchSourceProcess)? in
+            s.status = status
+            let old = s.source
+            s.source = nil
+            return old
+        }
+        src?.cancel()
     }
 }
 
@@ -334,6 +371,8 @@ public final class EngineLauncher: Sendable {
         state.withLock { $0.autoStartSuppressed = true }
     }
 
+    private static let launcherIO = DispatchQueue(label: "dev.ravine.launcher-io", qos: .utility)
+
     /// Waits off the main actor until the engine for this launcher's data directory has exited and
     /// released its directory `flock`, or until `timeout` elapses. Works both when this app
     /// instance spawned the engine and when it reconnected to an engine from an earlier launch.
@@ -341,9 +380,24 @@ public final class EngineLauncher: Sendable {
     public func waitForEngineExit(timeout: Duration = .milliseconds(1500)) async -> Bool {
         let child = state.withLock { $0.activeChild }
         let dataDir = config.dataDirectory
-        return await Task.detached(priority: .userInitiated) {
-            Self.waitForEngineExitSync(dataDirectory: dataDir, spawnedChild: child, timeout: timeout)
-        }.value
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            let childStillAlive = child.map { !$0.hasExited } ?? false
+            if !childStillAlive {
+                let free = await withCheckedContinuation { continuation in
+                    Self.launcherIO.async {
+                        continuation.resume(returning: Self.isDataDirectoryLockFree(dataDir))
+                    }
+                }
+                if free { return true }
+            }
+            if ContinuousClock.now >= deadline { return false }
+            do {
+                try await Task.sleep(for: .milliseconds(15))
+            } catch {
+                return false
+            }
+        }
     }
 
     /// Synchronous probe used by `waitForEngineExit`: succeeds once any spawned child tracked by
@@ -414,6 +468,7 @@ public final class EngineLauncher: Sendable {
     ) throws(RavineError) -> SpawnedEngine {
         let now = ContinuousClock.now
         let decision: (existing: SpawnedEngine?, allowed: Bool) = state.withLock { s in
+            if s.autoStartSuppressed { return (nil, false) }
             if let existing = s.activeChild, !existing.hasExited {
                 return (existing, false)
             }

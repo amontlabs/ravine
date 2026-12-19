@@ -12,6 +12,7 @@
 //! `limits.manifest_bytes` takes a bounded amount of memory to read, whatever its bytes.
 
 const std = @import("std");
+const writeObjectFields = @import("panels").writeObjectFields;
 
 /// The only version of the manifest this build reads.
 pub const version: i64 = 1;
@@ -231,40 +232,30 @@ pub const Manifest = struct {
     pub fn writeJson(self: *const Manifest, w: *std.Io.Writer) std.Io.Writer.Error!void {
         var s: std.json.Stringify = .{ .writer = w };
         try s.beginObject();
-        try s.objectField("v");
-        try s.write(version);
-        try s.objectField("kind");
-        try s.write("declarative");
-        try s.objectField("id");
-        try s.write(self.id);
-        try s.objectField("name");
-        try s.write(self.name);
-        try s.objectField("about");
-        // A text is never empty (`validText`): an empty one is one the manifest left out.
-        try s.write(if (self.about.len == 0) null else self.about);
-        try s.objectField("digest");
-        try s.write(&digestHex(self.digest));
+        try writeObjectFields(&s, .{
+            .v = version,
+            .kind = "declarative",
+            .id = self.id,
+            .name = self.name,
+            // A text is never empty (`validText`): an empty one is one the manifest left out.
+            .about = if (self.about.len == 0) null else self.about,
+            .digest = &digestHex(self.digest),
+        });
         try s.objectField("presets");
         try s.beginObject();
-        try s.objectField("hosts");
-        try s.write(self.hosts);
-        try s.objectField("read");
-        try s.write(self.read);
+        try writeObjectFields(&s, .{ .hosts = self.hosts, .read = self.read });
         try s.objectField("secrets");
         try s.beginArray();
         for (self.secrets) |t| {
             try s.beginObject();
-            try s.objectField("template");
-            try s.write(t.template);
-            try s.objectField("env_var");
-            try s.write(t.env_var);
-            try s.objectField("hosts");
-            try s.write(t.hosts);
-            try s.objectField("places");
-            try s.write(t.places);
-            try s.objectField("known_prefix");
-            // A prefix is never empty (`validPrefix`): an empty one is one left out.
-            try s.write(if (t.known_prefix.len == 0) null else t.known_prefix);
+            try writeObjectFields(&s, .{
+                .template = t.template,
+                .env_var = t.env_var,
+                .hosts = t.hosts,
+                .places = t.places,
+                // A prefix is never empty (`validPrefix`): an empty one is one left out.
+                .known_prefix = if (t.known_prefix.len == 0) null else t.known_prefix,
+            });
             try s.endObject();
         }
         try s.endArray();
@@ -277,61 +268,41 @@ pub const Manifest = struct {
         try s.beginArray();
         for (self.rules) |r| {
             try s.beginObject();
-            try s.objectField("id");
-            try s.write(r.id);
+            try writeObjectFields(&s, .{ .id = r.id });
             try s.objectField("when");
-            if (r.service != 0) {
-                try s.beginObject();
-                try writeServiceWhenFields(&s, r);
-                try s.endObject();
-                try s.objectField("action");
-                try s.write(@tagName(r.action));
-                try s.objectField("ask");
-                try s.write(r.ask);
-                try s.endObject();
-                continue;
-            }
             try s.beginObject();
-            try s.objectField("host");
-            try s.write(r.host);
-            try s.objectField("fact");
-            try s.write(r.fact);
-            try s.objectField("kind");
-            switch (r.match) {
-                .any => try s.write(null),
-                .versioned_prefix => |p| {
-                    try s.beginObject();
-                    try s.objectField("versioned_prefix");
-                    try s.write(p);
-                    try s.endObject();
-                },
-                .equals => |e| {
-                    try s.beginObject();
-                    try s.objectField("equals");
-                    try s.write(e);
-                    try s.endObject();
-                },
+            if (r.service != 0) {
+                try writeServiceWhenFields(&s, r);
+            } else {
+                try writeObjectFields(&s, .{ .host = r.host, .fact = r.fact });
+                try s.objectField("kind");
+                switch (r.match) {
+                    .any => try s.write(null),
+                    .versioned_prefix => |p| {
+                        try s.beginObject();
+                        try writeObjectFields(&s, .{ .versioned_prefix = p });
+                        try s.endObject();
+                    },
+                    .equals => |e| {
+                        try s.beginObject();
+                        try writeObjectFields(&s, .{ .equals = e });
+                        try s.endObject();
+                    },
+                }
             }
             try s.endObject();
-            try s.objectField("action");
-            try s.write(@tagName(r.action));
-            try s.objectField("ask");
-            try s.write(r.ask);
+            try writeObjectFields(&s, .{ .action = @tagName(r.action), .ask = r.ask });
             try s.endObject();
         }
         try s.endArray();
-        try s.objectField("decoders");
-        try s.write(self.decoders);
+        try writeObjectFields(&s, .{ .decoders = self.decoders });
         try s.objectField("panels");
         try s.beginArray();
         for (self.panels) |p| switch (p) {
             .file => |f| try s.write(f),
             .spec => |spec| {
                 try s.beginObject();
-                try s.objectField("id");
-                try s.write(spec.id);
-                try s.objectField("title");
-                try s.write(spec.title);
+                try writeObjectFields(&s, .{ .id = spec.id, .title = spec.title });
                 try s.endObject();
             },
         };
@@ -396,20 +367,15 @@ pub const GrantSummary = struct {
     pub fn writeJson(self: GrantSummary, w: *std.Io.Writer) std.Io.Writer.Error!void {
         var s: std.json.Stringify = .{ .writer = w };
         try s.beginObject();
-        try s.objectField("id");
-        try s.write(self.id);
-        try s.objectField("name");
-        try s.write(self.name);
-        try s.objectField("digest");
-        try s.write(&digestHex(self.digest));
-        try s.objectField("kind");
-        try s.write("declarative");
-        try s.objectField("needs_computer");
-        try s.write(self.needs_computer);
-        try s.objectField("hosts_to_allow");
-        try s.write(self.hosts_to_allow);
-        try s.objectField("hosts_to_read");
-        try s.write(self.hosts_to_read);
+        try writeObjectFields(&s, .{
+            .id = self.id,
+            .name = self.name,
+            .digest = &digestHex(self.digest),
+            .kind = "declarative",
+            .needs_computer = self.needs_computer,
+            .hosts_to_allow = self.hosts_to_allow,
+            .hosts_to_read = self.hosts_to_read,
+        });
         try s.objectField("services");
         try s.beginArray();
         for (self.services) |svc| try writeServiceJson(&s, svc);
@@ -418,75 +384,49 @@ pub const GrantSummary = struct {
         try s.beginArray();
         for (self.secret_templates) |t| {
             try s.beginObject();
-            try s.objectField("template");
-            try s.write(t.template);
-            try s.objectField("env_var");
-            try s.write(t.env_var);
-            try s.objectField("hosts");
-            try s.write(t.hosts);
-            try s.objectField("places");
-            try s.write(t.places);
-            try s.objectField("known_prefix");
-            try s.write(t.known_prefix);
+            try writeObjectFields(&s, .{
+                .template = t.template,
+                .env_var = t.env_var,
+                .hosts = t.hosts,
+                .places = t.places,
+                .known_prefix = t.known_prefix,
+            });
             try s.endObject();
         }
         try s.endArray();
         try s.objectField("rules");
         try s.beginObject();
-        try s.objectField("allow");
-        try s.write(self.rule_counts.allow);
-        try s.objectField("hold");
-        try s.write(self.rule_counts.hold);
-        try s.objectField("deny");
-        try s.write(self.rule_counts.deny);
+        try writeObjectFields(&s, .{
+            .allow = self.rule_counts.allow,
+            .hold = self.rule_counts.hold,
+            .deny = self.rule_counts.deny,
+        });
         try s.objectField("list");
         try s.beginArray();
         for (self.rules) |r| {
             try s.beginObject();
-            try s.objectField("id");
-            try s.write(r.id);
-            try s.objectField("action");
-            try s.write(@tagName(r.action));
+            try writeObjectFields(&s, .{ .id = r.id, .action = @tagName(r.action) });
             if (r.service != 0) {
                 try writeServiceWhenFields(&s, r);
-                if (r.ask) |ask| {
-                    try s.objectField("ask");
-                    try s.write(ask);
+            } else {
+                try writeObjectFields(&s, .{ .host = r.host, .fact = r.fact });
+                switch (r.match) {
+                    .any => {},
+                    .versioned_prefix => |p| try writeObjectFields(&s, .{ .versioned_prefix = p }),
+                    .equals => |e| try writeObjectFields(&s, .{ .equals = e }),
                 }
-                try s.endObject();
-                continue;
             }
-            try s.objectField("host");
-            try s.write(r.host);
-            try s.objectField("fact");
-            try s.write(r.fact);
-            switch (r.match) {
-                .any => {},
-                .versioned_prefix => |p| {
-                    try s.objectField("versioned_prefix");
-                    try s.write(p);
-                },
-                .equals => |e| {
-                    try s.objectField("equals");
-                    try s.write(e);
-                },
-            }
-            if (r.ask) |ask| {
-                try s.objectField("ask");
-                try s.write(ask);
-            }
+            if (r.ask) |ask| try writeObjectFields(&s, .{ .ask = ask });
             try s.endObject();
         }
         try s.endArray();
         try s.endObject();
-        try s.objectField("decoders");
-        try s.write(self.decoders);
+        try writeObjectFields(&s, .{ .decoders = self.decoders });
         try s.objectField("panels");
         try s.beginArray();
         for (self.panels) |p| try s.write(p.name());
         try s.endArray();
-        try s.objectField("tools");
-        try s.write(self.tools);
+        try writeObjectFields(&s, .{ .tools = self.tools });
         try s.endObject();
     }
 
@@ -549,33 +489,22 @@ pub const GrantSummary = struct {
 
 fn writeServiceJson(s: *std.json.Stringify, svc: Service) std.Io.Writer.Error!void {
     try s.beginObject();
-    try s.objectField("id");
-    try s.write(svc.id);
-    try s.objectField("name");
-    try s.write(svc.name);
-    try s.objectField("port");
-    try s.write(svc.port);
+    try writeObjectFields(s, .{ .id = svc.id, .name = svc.name, .port = svc.port });
     try s.endObject();
 }
 
 /// The keys that say where a rule on a service applies: its port, and `null` for a method, path
 /// or field the rule leaves out.
 fn writeServiceWhenFields(s: *std.json.Stringify, r: Rule) std.Io.Writer.Error!void {
-    try s.objectField("service");
-    try s.write(r.service);
-    try s.objectField("method");
-    try s.write(if (r.method.len == 0) null else r.method);
-    try s.objectField("path");
-    try s.write(if (r.path.len == 0) null else r.path);
+    try writeObjectFields(s, .{
+        .service = r.service,
+        .method = if (r.method.len == 0) null else r.method,
+        .path = if (r.path.len == 0) null else r.path,
+    });
     try s.objectField("field");
     if (r.field) |f| {
         try s.beginObject();
-        try s.objectField("key");
-        try s.write(f.key);
-        try s.objectField("op");
-        try s.write(@tagName(f.op));
-        try s.objectField("values");
-        try s.write(f.values);
+        try writeObjectFields(s, .{ .key = f.key, .op = @tagName(f.op), .values = f.values });
         try s.endObject();
     } else try s.write(null);
 }
@@ -615,10 +544,7 @@ fn lowerFirst(comptime name: []const u8) *const [name.len]u8 {
 pub fn writeRefusal(err: Error, diag: *const Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
     var s: std.json.Stringify = .{ .writer = w };
     try s.beginObject();
-    try s.objectField("error");
-    try s.write(reasonName(err));
-    try s.objectField("field");
-    try s.write(diag.field());
+    try writeObjectFields(&s, .{ .@"error" = reasonName(err), .field = diag.field() });
     try s.endObject();
 }
 
@@ -910,6 +836,13 @@ pub fn samePlace(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+fn hashPart(h: *std.crypto.hash.sha2.Sha256, part: []const u8) void {
+    var len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len, part.len, .little);
+    h.update(&len);
+    h.update(part);
+}
+
 /// The SHA-256 of what a rule does: its id, host, fact, match, action and question, and for a
 /// rule on a service its port, method, path and field. A rule whose digest differs is another
 /// rule, even under the same id.
@@ -920,12 +853,7 @@ fn ruleDigest(r: Rule) [32]u8 {
         .versioned_prefix => |p| .{ "versioned_prefix", p },
         .equals => |e| .{ "equals", e },
     };
-    for ([_][]const u8{ r.id, r.host, r.fact, match_tag, match_text, @tagName(r.action), r.ask orelse "" }) |part| {
-        var len: [8]u8 = undefined;
-        std.mem.writeInt(u64, &len, part.len, .little);
-        h.update(&len);
-        h.update(part);
-    }
+    for ([_][]const u8{ r.id, r.host, r.fact, match_tag, match_text, @tagName(r.action), r.ask orelse "" }) |part| hashPart(&h, part);
     h.update(if (r.ask == null) "\x00" else "\x01");
     // What only a rule on a service has is hashed only when it is one, so that the digest of a
     // rule on a host, which an installed computer holds, stays what it was.
@@ -933,29 +861,14 @@ fn ruleDigest(r: Rule) [32]u8 {
         var port: [2]u8 = undefined;
         std.mem.writeInt(u16, &port, r.service, .little);
         h.update(&port);
-        for ([_][]const u8{ r.method, r.path }) |part| {
-            var len: [8]u8 = undefined;
-            std.mem.writeInt(u64, &len, part.len, .little);
-            h.update(&len);
-            h.update(part);
-        }
+        for ([_][]const u8{ r.method, r.path }) |part| hashPart(&h, part);
         if (r.field) |f| {
             h.update("\x01");
-            for ([_][]const u8{ f.key, @tagName(f.op) }) |part| {
-                var len: [8]u8 = undefined;
-                std.mem.writeInt(u64, &len, part.len, .little);
-                h.update(&len);
-                h.update(part);
-            }
+            for ([_][]const u8{ f.key, @tagName(f.op) }) |part| hashPart(&h, part);
             var count: [8]u8 = undefined;
             std.mem.writeInt(u64, &count, f.values.len, .little);
             h.update(&count);
-            for (f.values) |v| {
-                var len: [8]u8 = undefined;
-                std.mem.writeInt(u64, &len, v.len, .little);
-                h.update(&len);
-                h.update(v);
-            }
+            for (f.values) |v| hashPart(&h, v);
         } else h.update("\x00");
     }
     var out: [32]u8 = undefined;

@@ -53,6 +53,9 @@ pub const Recording = struct {
     /// The counts of the sources that number their lines into a computer's scope, made when the
     /// first of them says hello (`countsFor`).
     counts: std.AutoArrayHashMapUnmanaged(u64, *ScopeCounts) = .empty,
+    /// Shared buffer for reading a counted line's fields (`recorder.counts`), allocated once on
+    /// first `countsFor` rather than 4 MiB per computer.
+    counts_fields: ?[]u8 = null,
     /// While a secret of the state has no value in the vault, the lines of computers' sources
     /// are refused (`VaultGate`). The runtime sets it after every start and every input.
     gated: bool = false,
@@ -135,7 +138,9 @@ pub const Recording = struct {
         defer sys.freeNames(gpa, names);
         for (names) |name| {
             const id = computerOfScope(name) orelse continue;
-            const scope = try self.scopeFor(id);
+            // `engine_scope` already flushed `record/h<history>` above, covering every existing
+            // computer scope directory listed here: skip redundant per-scope parent fsyncs.
+            const scope = try self.openComputerScope(id, false);
             // Scopes are opened to learn where they stop; their files are opened again when
             // they are written.
             scope.closeFd();
@@ -149,8 +154,15 @@ pub const Recording = struct {
     }
 
     fn closeScopes(self: *Recording) void {
-        for (self.counts.values()) |c| c.destroy(self.gpa);
+        for (self.counts.values()) |c| {
+            const is_shared = if (self.counts_fields) |buf| c.fields.ptr == buf.ptr else false;
+            c.destroy(self.gpa, !is_shared);
+        }
         self.counts.deinit(self.gpa);
+        if (self.counts_fields) |buf| {
+            self.gpa.free(buf);
+            self.counts_fields = null;
+        }
         self.engine_scope.close();
         for (self.computers.values()) |s| {
             s.close();
@@ -239,6 +251,12 @@ pub const Recording = struct {
         found: bool = false,
 
         fn visit(scan: *ValueScan, line: *const recorder.Line) recorder.QueryError!bool {
+            // Fast path: with no backslash escapes in the JSON line, every decoded string value
+            // appears verbatim in `line.bytes`. If no secret form is in the raw bytes, none can
+            // appear in any parsed string either.
+            if (std.mem.indexOfScalar(u8, line.bytes, '\\') == null and !scan.forms.foundIn(line.bytes)) {
+                return true;
+            }
             _ = scan.arena.reset(.retain_capacity);
             const parsed = receipts.parseLines(scan.arena.allocator(), line.bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -262,12 +280,16 @@ pub const Recording = struct {
     }
 
     pub fn scopeFor(self: *Recording, computer: u64) OpenError!*recorder.Scope {
+        return self.openComputerScope(computer, true);
+    }
+
+    fn openComputerScope(self: *Recording, computer: u64, flush_parent: bool) OpenError!*recorder.Scope {
         if (self.computers.get(computer)) |s| return s;
         var buf: sys.PathBuf = undefined;
         const p = try sys.pathZ(&buf, "{s}/c{d}", .{ self.rootZ(), computer });
         const scope = try self.gpa.create(recorder.Scope);
         errdefer self.gpa.destroy(scope);
-        scope.* = try recorder.Scope.openWithSys(self.gpa, self.dir.ops, p, computer);
+        scope.* = try recorder.Scope.openWithSysOptions(self.gpa, self.dir.ops, p, computer, .{ .flush_parent = flush_parent });
         scope.segment_size_max = self.segment_size_max;
         scope.scratch = self.scratch;
         errdefer scope.close();
@@ -282,8 +304,13 @@ pub const Recording = struct {
         if (self.counts.get(computer)) |c| return c;
         const scope = try self.scopeFor(computer);
         try self.counts.ensureUnusedCapacity(self.gpa, 1);
-        const c = try ScopeCounts.create(self.gpa, scope, self.filter(), &self.gated);
-        errdefer c.destroy(self.gpa);
+        const shared = self.counts_fields orelse blk: {
+            const buf = try self.gpa.alloc(u8, 8 * recorder.counts.frame_size_max);
+            self.counts_fields = buf;
+            break :blk buf;
+        };
+        const c = try ScopeCounts.createShared(self.gpa, scope, self.filter(), &self.gated, shared);
+        errdefer c.destroy(self.gpa, false);
         try c.log.recover(self.gpa, &c.counts);
         self.counts.putAssumeCapacity(computer, c);
         return c;
@@ -607,18 +634,16 @@ pub const ScopeCounts = struct {
     /// A source with nothing to say heartbeats more often than this: past it, a silence.
     pub const silence_after_ns: u64 = 60 * std.time.ns_per_s;
 
-    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter, gate: *const bool) error{OutOfMemory}!*ScopeCounts {
+    fn createShared(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter, gate: *const bool, shared_fields: []u8) error{OutOfMemory}!*ScopeCounts {
         const c = try gpa.create(ScopeCounts);
-        errdefer gpa.destroy(c);
-        // A line's fields, read into values: several times the frame's size.
-        c.fields = try gpa.alloc(u8, 8 * recorder.counts.frame_size_max);
+        c.fields = shared_fields;
         c.log = .{ .scope = scope, .filter = filter, .gate = gate };
         c.counts = .init(&c.log, c.fields, silence_after_ns);
         return c;
     }
 
-    fn destroy(c: *ScopeCounts, gpa: std.mem.Allocator) void {
-        gpa.free(c.fields);
+    fn destroy(c: *ScopeCounts, gpa: std.mem.Allocator, free_fields: bool) void {
+        if (free_fields) gpa.free(c.fields);
         gpa.destroy(c);
     }
 };

@@ -39,18 +39,6 @@ extension ApertureParticleKind {
         case .unreadable: self = .unreadable
         }
     }
-
-    var recordFilterKind: RecordLineKind? {
-        switch self {
-        case .model: .modelCall
-        case .tool: .toolCall
-        case .file: .fileChange
-        case .host: .hostReached
-        case .report: .report
-        case .gap: .gap
-        case .unreadable: nil
-        }
-    }
 }
 
 extension ApertureParticleItem {

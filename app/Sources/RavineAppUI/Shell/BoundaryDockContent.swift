@@ -2,11 +2,7 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-/// The boundary of one computer in the 360pt right dock, as the engine has it now whatever span
-/// the workspace shows: its network mode, its host list (which hosts it may reach in limited
-/// mode and which ones the boundary reads), the hosts it was seen reaching or refused, its ports
-/// and its attached secrets. A change sent and not done yet shows as a
-/// dashed ghost knob or row; what the engine holds moves only when the engine says so.
+/// The boundary of one computer in the 360pt right dock, as the engine has it now whatever span the workspace shows: its network mode, its host list (which hosts it may reach in limited mode and which ones the boundary reads), the hosts it was seen reaching or refused, its ports and its attached secrets.
 struct BoundaryDockContent: View {
     let store: RavineStore
     let shell: ShellState
@@ -104,9 +100,7 @@ struct BoundaryDockContent: View {
 
 // MARK: - What is under way
 
-/// The changes of one computer's boundary that were sent and are not done, read from the
-/// actions under way: what each asked, never what the engine holds. A secret shows by its
-/// number and the variable it is to be read under, never by its value.
+/// The changes of one computer's boundary that were sent and are not done, read from the actions under way: what each asked, never what the engine holds.
 struct BoundaryGhosts: Equatable {
     struct OpenPort: Equatable {
         let guestPort: UInt16
@@ -149,10 +143,7 @@ struct BoundaryGhosts: Equatable {
         let host: String
     }
 
-    /// The pending rows under the host list: a host being allowed or read that is not on the
-    /// list yet; a host being unread that left it, as unread takes the host off the read list
-    /// when it is called, and stays shown until the helper confirms; and a host being revoked
-    /// while it is still allowed.
+    /// The pending rows under the host list: a host being allowed or read that is not on the list yet; a host being unread that left it, as unread takes the host off the read list when it is called, and stays shown until the helper confirms; and a host being revoked while it is still allowed.
     func pendingHostRows(listed: Set<String>, allowed: Set<String>) -> [PendingHost] {
         allowing.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.allow, host: $0) }
             + reading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.read, host: $0) }
@@ -160,8 +151,7 @@ struct BoundaryGhosts: Equatable {
             + revoking.filter { allowed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
     }
 
-    /// `ports` are this computer's open ports: a close names its port by the engine's number,
-    /// which only they tie to the computer.
+    /// `ports` are this computer's open ports: a close names its port by the engine's number, which only they tie to the computer.
     init(actions: [ActionUnderWay], computer: UInt64, ports: [PortRow]) {
         let portIds = Set(ports.filter { $0.computer == computer }.map(\.id))
         for action in actions {
@@ -194,8 +184,7 @@ struct BoundaryGhosts: Equatable {
 
 // MARK: - Seen and refused
 
-/// A host the computer was seen reaching or was refused, and that is not allowed now: from the
-/// engine's lists and from the `host_reached` facts of the record held.
+/// A host the computer was seen reaching or was refused, and that is not allowed now: from the engine's lists and from the `host_reached` facts of the record held.
 struct BoundarySeenHost: Equatable, Identifiable {
     let host: String
     /// How often the record says it was refused or reached.
@@ -217,9 +206,7 @@ struct BoundarySeenHost: Equatable, Identifiable {
         return listedRefused ? "refused" : "seen"
     }
 
-    /// The hosts seen or refused and not in `allowed`, the one first seen last on top, then
-    /// those the record held does not show, by name. A port written after the host is dropped:
-    /// a host is allowed by its name.
+    /// The hosts seen or refused and not in `allowed`, the one first seen last on top, then those the record held does not show, by name.
     static func build(lists: HostLists?, lines: [RecordLine], allowed: [String]) -> [BoundarySeenHost] {
         let allowedSet = Set(allowed)
         var byHost: [String: BoundarySeenHost] = [:]
@@ -260,43 +247,9 @@ struct BoundarySeenHost: Equatable, Identifiable {
 
 // MARK: - Sections & Rows
 
-/// A workbench `.sh` section title with an optional mono count directly beside it and trailing controls.
-struct BoundarySectionTitle<Trailing: View>: View {
-    let title: String
-    var count: Int?
-    @ViewBuilder var trailing: Trailing
+typealias BoundarySectionTitle = WorkbenchSectionTitle
 
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(RavineFonts.font(size: 10.5, weight: .medium))
-                .textCase(.uppercase)
-                .tracking(0.95)
-                .foregroundStyle(palette.ink3)
-                .lineLimit(1)
-                .accessibilityAddTraits(.isHeader)
-            if let count {
-                Text(verbatim: "\(count)")
-                    .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
-                    .foregroundStyle(palette.ink3)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            trailing
-        }
-    }
-}
-
-extension BoundarySectionTitle where Trailing == EmptyView {
-    init(_ title: String, count: Int? = nil) {
-        self.init(title: title, count: count) { EmptyView() }
-    }
-}
-
-/// A workbench `.hr` row inside the Boundary dock: hover `e3` bleed, optional `2pt` Clay left bar
-/// when highlighted from the Network lens, single-line 30pt or two-line height.
+/// A workbench `.hr` row inside the Boundary dock: hover `e3` bleed, optional `2pt` Clay left bar when highlighted from the Network lens, single-line 30pt or two-line height.
 struct BoundaryRow<Leading: View, Trailing: View>: View {
     var isLit: Bool = false
     var twoLine: Bool = false
@@ -395,8 +348,7 @@ private struct BoundaryModeSection: View {
     }
 }
 
-/// Whether the limited computer holds a request to a host off its list for your answer rather
-/// than refusing it at once. Shown only in limited mode: open reaches every host and closed none.
+/// Whether the limited computer holds a request to a host off its list for your answer rather than refusing it at once.
 private struct BoundaryAskUnlistedSection: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -440,10 +392,7 @@ private struct BoundaryAskUnlistedSection: View {
     }
 }
 
-/// The computer's one host list: each host allowed or read. Whether a host is allowed counts
-/// only in limited mode, where a host that is read but not allowed says so and is not reached.
-/// Reading is a switch of its own on every row, off unless the host is marked read, in every
-/// mode. In open mode the field adds a host with reading on; otherwise it allows the host.
+/// The computer's one host list: each host allowed or read.
 private struct BoundaryHostsSection: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -457,8 +406,7 @@ private struct BoundaryHostsSection: View {
     @State private var draft: HostPresetDraft?
     /// The steps the preset's form sent, one after the other.
     @State private var draftSent: SequenceID?
-    /// The sign-in host whose `Read traffic` switch was turned on, waiting for the warning to be
-    /// confirmed before reading is sent (`google-sign-in-unread`).
+    /// The sign-in host whose `Read traffic` switch was turned on, waiting for the warning to be confirmed before reading is sent (`google-sign-in-unread`).
     @State private var confirmingRead: String?
     @Environment(\.palette) private var palette
 
@@ -676,6 +624,7 @@ private struct BoundarySeenSection: View {
     let computer: ComputerRow
     let highlightedHost: String?
 
+    @State private var cache = BoundarySeenCache()
     @Environment(\.palette) private var palette
 
     private static let freshWindowNs: Int64 = 10 * 60 * 1_000_000_000
@@ -683,10 +632,11 @@ private struct BoundarySeenSection: View {
     var body: some View {
         let lists = store.hostsByComputer[computer.id]
         let feed = store.feed(computer.id)
-        let _ = feed.logVersion
         // A host on the list, allowed or read, is not "not on the list".
-        let seen = BoundarySeenHost.build(
-            lists: lists?.value, lines: feed.log.lines, allowed: computer.hosts + computer.readHosts)
+        let seen = cache.entries(
+            computerId: computer.id, logVersion: feed.logVersion,
+            lists: lists?.value, lines: feed.log.lines,
+            allowed: computer.hosts, readHosts: computer.readHosts)
         let history = store.projection?.history
         let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
         let referenceNs: Int64 = if let latest = feed.log.lines.last?.timeNs {
@@ -724,7 +674,7 @@ private struct BoundarySeenSection: View {
                     .font(.ravine(.small))
                     .foregroundStyle(palette.ink3)
             }
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(seen) { entry in
                     let key = ActionKey.host(computer: computer.id, host: entry.host)
                     let lit = highlightedHost != nil && highlightedHost == entry.host
@@ -784,6 +734,32 @@ private struct BoundarySeenSection: View {
                 }
             }
         }
+    }
+}
+
+@MainActor
+private final class BoundarySeenCache {
+    private struct Key: Equatable {
+        let computerId: UInt64
+        let logVersion: UInt64
+        let lists: HostLists?
+        let allowed: [String]
+        let readHosts: [String]
+    }
+
+    private var cachedKey: Key?
+    private var cachedEntries: [BoundarySeenHost] = []
+
+    func entries(
+        computerId: UInt64, logVersion: UInt64, lists: HostLists?, lines: [RecordLine],
+        allowed: [String], readHosts: [String]
+    ) -> [BoundarySeenHost] {
+        let key = Key(computerId: computerId, logVersion: logVersion, lists: lists, allowed: allowed, readHosts: readHosts)
+        if cachedKey == key { return cachedEntries }
+        let next = BoundarySeenHost.build(lists: lists, lines: lines, allowed: allowed + readHosts)
+        cachedKey = key
+        cachedEntries = next
+        return next
     }
 }
 
@@ -930,32 +906,19 @@ private struct BoundarySecretsSection: View {
         picked.value(in: history).flatMap { id in free.contains { $0.id == id } ? id : nil }
     }
 
-    /// Sends what was ticked, then the attach, one at a time (`RavineStore.submitAttach`): an
-    /// attach the engine would refuse sends nothing and says why.
+    /// Sends what was ticked, then the attach, one at a time (`RavineStore.submitAttach`): an attach the engine would refuse sends nothing and says why.
     private func attach(free: [SecretRow], history: String?) {
         guard mine.flatMap({ store.sequences[$0] })?.isBusy != true, let secret = pick(in: free, history: history),
               !trimmed.isEmpty
         else { return }
-        mine = store.submitAttach(
+            mine = store.submitAttach(
             secret: secret, computer: computer.id, envVar: trimmed, allow: allowTicked, read: readTicked, history: history)
-    }
-}
-
-extension PortKind {
-    /// The kind as the dock writes it: `Forward` or `Callback`.
-    var boundaryTitle: String {
-        switch self {
-        case .forward: "Forward"
-        case .oneshotCallback: "Callback"
-        case .preview: "Preview"
-        }
     }
 }
 
 // MARK: - Presets
 
-/// The `Presets` picker beside a form: the extensions whose presets fill it. Picking one fills
-/// the form; nothing is sent.
+/// The `Presets` picker beside a form: the extensions whose presets fill it.
 struct PresetChooser: View {
     let options: [MachinedMenuPicker<String>.Item]
     /// The engine's list is being read and none was read before.
@@ -974,9 +937,7 @@ struct PresetChooser: View {
     }
 }
 
-/// The Add Host form filled from a preset: one row per host, with its `Read traffic` switch and a
-/// button to leave it out, a warning when a subscription's sign-in would be read, and the button
-/// that sends it.
+/// The Add Host form filled from a preset: one row per host, with its `Read traffic` switch and a button to leave it out, a warning when a subscription's sign-in would be read, and the button that sends it.
 private struct HostPresetDraftView: View {
     @Binding var draft: HostPresetDraft
     let computer: ComputerRow
@@ -1041,8 +1002,7 @@ private struct HostPresetDraftView: View {
     }
 }
 
-/// The warning before reading a subscription's sign-in (`google-sign-in-unread`), with the way out
-/// and the way to read it anyway. Nothing is sent until one is pressed.
+/// The warning before reading a subscription's sign-in (`google-sign-in-unread`), with the way out and the way to read it anyway.
 private struct SignInReadWarning: View {
     let cancelTitle: String
     let onCancel: @MainActor () -> Void
@@ -1062,8 +1022,7 @@ private struct SignInReadWarning: View {
 
 // MARK: - Extensions
 
-/// The extensions installed on the computer, each with whether its rules are on, and the way to
-/// every extension the engine holds.
+/// The extensions installed on the computer, each with whether its rules are on, and the way to every extension the engine holds.
 private struct BoundaryExtensionsSection: View {
     let store: RavineStore
     let computer: ComputerRow

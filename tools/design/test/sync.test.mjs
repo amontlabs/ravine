@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { REPO_ROOT, buildOutputs, syncDesign } from '../sync.mjs';
+import { fileURLToPath } from 'node:url';
+import { REPO_ROOT, buildOutputs, parseShadow, syncDesign } from '../sync.mjs';
+
+const SYNC_CLI = fileURLToPath(new URL('../sync.mjs', import.meta.url));
 
 function copyDesignInto(tmpDir) {
   fs.mkdirSync(path.join(tmpDir, 'design'), { recursive: true });
@@ -79,4 +83,14 @@ test('buildOutputs rejects mismatched dark/light color keys and invalid gate ang
 test('checked-in generated files match design/*.json', () => {
   const res = syncDesign({ root: REPO_ROOT, check: true });
   assert.deepEqual(res.drifted, [], `Out of sync: ${res.drifted.join(', ')}`);
+});
+
+test('CLI rejects unknown arguments with exit code 2 and parseShadow rejects invalid rgba/offsets', () => {
+  const badCli = spawnSync(process.execPath, [SYNC_CLI, '--unknown-flag'], { encoding: 'utf8' });
+  assert.equal(badCli.status, 2);
+  assert.throws(() => parseShadow('0 2px 4px rgba(300,0,0,0.5)', {}, 's'), /Out-of-range rgba/);
+  assert.throws(() => parseShadow('0 2px 4px rgba(0,0,0,1.5)', {}, 's'), /Out-of-range rgba/);
+  assert.throws(() => parseShadow('0 2px 4px rgba(0,0,0,1..2)', {}, 's'), /Out-of-range rgba/);
+  assert.throws(() => parseShadow('0 2px -4px #000000', {}, 's'), /Invalid shadow offsets/);
+  assert.throws(() => parseShadow('1..2px 2px #000000', {}, 's'), /Unsupported shadow layer/);
 });

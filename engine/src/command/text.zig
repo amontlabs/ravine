@@ -151,24 +151,15 @@ pub fn writeValue(w: *Writer, comptime T: type, v: *const T, comptime name: []co
             try w.writeAll("}");
         },
         .@"union" => |u| {
-            const tag = std.meta.activeTag(v.*);
-            try w.writeAll(@tagName(tag));
+            const tag_name = @tagName(api.tagOf(T, v));
+            try w.writeAll(tag_name);
             inline for (u.field_names, u.field_types) |field, F| {
-                if (std.mem.eql(u8, @tagName(tag), field)) switch (@typeInfo(F)) {
-                    .void => {},
-                    .type, .noreturn, .bool, .int, .float, .pointer, .array, .@"struct", .comptime_float, .comptime_int => {
+                if (std.mem.eql(u8, tag_name, field)) {
+                    if (comptime F != void) {
                         try w.writeAll(" ");
-                        try writeValue(w, F, &@field(v.*, field), field);
-                    },
-                    .undefined, .null, .optional, .error_union, .error_set, .@"enum", .@"union", .@"fn", .@"opaque", .frame => {
-                        try w.writeAll(" ");
-                        try writeValue(w, F, &@field(v.*, field), field);
-                    },
-                    .@"anyframe", .vector, .enum_literal, .spirv => {
-                        try w.writeAll(" ");
-                        try writeValue(w, F, &@field(v.*, field), field);
-                    },
-                };
+                        try writeValue(w, F, api.constCaseOf(T, field, v), field);
+                    }
+                }
             }
         },
         .type, .noreturn, .comptime_float, .comptime_int, .undefined, .null, .error_union, .error_set, .float, .pointer => @compileError("no text for " ++ @typeName(T)),
@@ -207,6 +198,91 @@ pub fn writeFields(gpa: std.mem.Allocator, w: *Writer, comptime T: type, v: *con
     }
 }
 
+/// Flat byte-buffer column layout shared by `Table` and panel `Grid`: every cell is rendered
+/// into one contiguous byte buffer, with its byte length kept in `lens`, avoiding per-cell heap
+/// allocations.
+const CellGrid = struct {
+    gpa: std.mem.Allocator,
+    bytes: Writer.Allocating,
+    lens: std.ArrayList(usize) = .empty,
+    cols: usize,
+
+    fn init(gpa: std.mem.Allocator, cols: usize) CellGrid {
+        return .{ .gpa = gpa, .bytes = .init(gpa), .cols = cols };
+    }
+
+    fn deinit(self: *CellGrid) void {
+        self.bytes.deinit();
+        self.lens.deinit(self.gpa);
+    }
+
+    fn rows(self: *const CellGrid) usize {
+        return self.lens.items.len / self.cols;
+    }
+
+    fn beginCell(self: *CellGrid) usize {
+        return self.bytes.written().len;
+    }
+
+    fn endCell(self: *CellGrid, start: usize) error{OutOfMemory}!void {
+        try self.lens.append(self.gpa, self.bytes.written().len - start);
+    }
+
+    fn printWithWidths(self: *const CellGrid, w: *Writer, widths: []usize, headers: ?[]const []const u8, indent: []const u8) Error!void {
+        @memset(widths, 0);
+        if (headers) |hs| for (hs, 0..) |h, j| {
+            widths[j] = h.len;
+        };
+        for (self.lens.items, 0..) |len, k| widths[k % self.cols] = @max(widths[k % self.cols], len);
+        if (headers) |hs| for (hs, 0..) |h, j| try cellOut(w, h, widths[j], j == 0, j + 1 == self.cols, indent);
+        const raw = self.bytes.writer.buffer[0..self.bytes.writer.end];
+        var off: usize = 0;
+        for (self.lens.items, 0..) |len, k| {
+            const j = k % self.cols;
+            try cellOut(w, raw[off .. off + len], widths[j], j == 0, j + 1 == self.cols, indent);
+            off += len;
+        }
+    }
+
+    fn printDynamic(self: *const CellGrid, w: *Writer, indent: []const u8) (Error || error{OutOfMemory})!void {
+        var stack_widths: [32]usize = undefined;
+        const widths = if (self.cols <= stack_widths.len)
+            stack_widths[0..self.cols]
+        else
+            try self.gpa.alloc(usize, self.cols);
+        defer if (self.cols > stack_widths.len) self.gpa.free(widths);
+        try self.printWithWidths(w, widths, null, indent);
+    }
+
+    fn addPanelValue(self: *CellGrid, v: std.json.Value, unpriced: ?i64) error{OutOfMemory}!void {
+        const start = self.beginCell();
+        writePanelValue(&self.bytes.writer, v) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        if (unpriced) |n| if (n > 0) {
+            self.bytes.writer.print(" ({d} not priced)", .{n}) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+            };
+        };
+        try self.endCell(start);
+    }
+
+    fn addEscapedText(self: *CellGrid, t: []const u8) error{OutOfMemory}!void {
+        const start = self.beginCell();
+        writeEscaped(&self.bytes.writer, t) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        try self.endCell(start);
+    }
+
+    fn cellOut(w: *Writer, cell: []const u8, width: usize, first: bool, last: bool, indent: []const u8) Error!void {
+        if (first and indent.len > 0) try w.writeAll(indent);
+        try w.writeAll(cell);
+        if (last) return w.writeAll("\n");
+        try w.splatByteAll(' ', width - cell.len + 2);
+    }
+};
+
 /// Rows of a table, rendered as they come and printed at the end with each column as wide as
 /// its widest cell. Its columns are the row's fields, named as `--json` names them.
 pub fn Table(comptime Row: type) type {
@@ -214,30 +290,28 @@ pub fn Table(comptime Row: type) type {
         const Self = @This();
         const names = std.meta.fieldNames(Row);
 
-        arena: std.heap.ArenaAllocator,
-        cells: std.ArrayList([]const u8) = .empty,
+        grid: CellGrid,
 
         pub fn init(gpa: std.mem.Allocator) Self {
-            return .{ .arena = .init(gpa) };
+            return .{ .grid = .init(gpa, names.len) };
         }
 
         pub fn deinit(self: *Self) void {
-            self.arena.deinit();
+            self.grid.deinit();
         }
 
         pub fn rows(self: *const Self) usize {
-            return self.cells.items.len / names.len;
+            return self.grid.rows();
         }
 
         pub fn add(self: *Self, row: *const Row) error{OutOfMemory}!void {
-            const a = self.arena.allocator();
             inline for (names) |name| {
-                var aw: Writer.Allocating = .init(a);
-                writeValue(&aw.writer, @FieldType(Row, name), &@field(row.*, name), name) catch |err| switch (err) {
+                const start = self.grid.beginCell();
+                writeValue(&self.grid.bytes.writer, @FieldType(Row, name), &@field(row.*, name), name) catch |err| switch (err) {
                     // The writer writes into memory: it fails only when there is none.
                     error.WriteFailed => return error.OutOfMemory,
                 };
-                try self.cells.append(a, try aw.toOwnedSlice());
+                try self.grid.endCell(start);
             }
         }
 
@@ -248,19 +322,7 @@ pub fn Table(comptime Row: type) type {
                 return;
             }
             var widths: [names.len]usize = undefined;
-            inline for (names, 0..) |name, j| widths[j] = name.len;
-            for (self.cells.items, 0..) |cell, k| widths[k % names.len] = @max(widths[k % names.len], cell.len);
-            inline for (names, 0..) |name, j| try cellOut(w, name, widths[j], j + 1 == names.len);
-            for (self.cells.items, 0..) |cell, k| {
-                const j = k % names.len;
-                try cellOut(w, cell, widths[j], j + 1 == names.len);
-            }
-        }
-
-        fn cellOut(w: *Writer, cell: []const u8, width: usize, last: bool) Error!void {
-            try w.writeAll(cell);
-            if (last) return w.writeAll("\n");
-            try w.splatByteAll(' ', width - cell.len + 2);
+            try self.grid.printWithWidths(w, &widths, names, "");
         }
     };
 }
@@ -395,20 +457,26 @@ const common_fields = [_][]const u8{ "v", "seq", "prev", "time", "computer", "so
 pub fn writeRecordLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var content: Writer.Allocating = .init(arena.allocator());
-    const mark = writeLineContent(arena.allocator(), &content.writer, raw) catch |err| switch (err) {
+    try writeRecordLineWith(&arena, w, raw, width);
+}
+
+/// Same as `writeRecordLine`, reusing `arena` across calls (stack-first for normal lines,
+/// freeing overflow nodes without calling `rawAlloc` on reset).
+pub fn writeRecordLineWith(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
+    defer _ = arena.reset(.free_all);
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, arena.allocator());
+    const a = bfa.allocator();
+    var content: Writer.Allocating = .init(a);
+    const mark = writeLineContent(a, &content.writer, raw) catch |err| switch (err) {
         // The writer writes into memory: it fails only when there is none.
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
-    var first_buf: [32]u8 = undefined;
-    var next_buf: [32]u8 = undefined;
-    const first = std.fmt.bufPrint(&first_buf, "{s}  ", .{mark.words()}) catch |err| switch (err) {
+    var prefix_buf: [32]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&prefix_buf, "{s}  ", .{mark.words()}) catch |err| switch (err) {
         error.NoSpaceLeft => return error.OutOfMemory,
     };
-    const next = std.fmt.bufPrint(&next_buf, "{s}  ", .{mark.words()}) catch |err| switch (err) {
-        error.NoSpaceLeft => return error.OutOfMemory,
-    };
-    try writeRows(w, first, next, content.written(), width);
+    try writeRows(w, prefix, prefix, content.written(), width);
 }
 
 /// Writes one line of matcher opinions (`opinions.jsonl`), always marked as an opinion (never as
@@ -416,8 +484,18 @@ pub fn writeRecordLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, widt
 pub fn writeOpinionLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var content: Writer.Allocating = .init(arena.allocator());
-    writeOpinionContent(arena.allocator(), &content.writer, raw) catch |err| switch (err) {
+    try writeOpinionLineWith(&arena, w, raw, width);
+}
+
+/// Same as `writeOpinionLine`, reusing `arena` across calls (stack-first for normal lines,
+/// freeing overflow nodes without calling `rawAlloc` on reset).
+pub fn writeOpinionLineWith(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
+    defer _ = arena.reset(.free_all);
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, arena.allocator());
+    const a = bfa.allocator();
+    var content: Writer.Allocating = .init(a);
+    writeOpinionContent(a, &content.writer, raw) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
     try writeRows(w, "opinion             ", "opinion             ", content.written(), width);
@@ -544,7 +622,11 @@ fn stringField(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
 fn writeJsonValue(arena: std.mem.Allocator, w: *Writer, v: std.json.Value) (Error || error{OutOfMemory})!void {
     switch (v) {
         .string => |s| try writeQuoted(w, s),
-        .null, .bool, .integer, .float, .number_string, .array, .object => {
+        .null => try w.writeAll("null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| try std.json.Stringify.value(f, .{}, w),
+        .number_string, .array, .object => {
             var aw: Writer.Allocating = .init(arena);
             std.json.Stringify.value(v, .{}, &aw.writer) catch |err| switch (err) {
                 error.WriteFailed => return error.OutOfMemory,
@@ -854,44 +936,6 @@ fn writePanelValue(w: *Writer, v: std.json.Value) Error!void {
     }
 }
 
-/// Cells rendered for a person, then printed in columns each as wide as its widest cell.
-const Grid = struct {
-    a: std.mem.Allocator,
-    cells: std.ArrayList([]const u8) = .empty,
-    cols: usize,
-
-    fn add(g: *Grid, v: std.json.Value) error{OutOfMemory}!void {
-        var aw: Writer.Allocating = .init(g.a);
-        writePanelValue(&aw.writer, v) catch |err| switch (err) {
-            // The writer writes into memory: it fails only when there is none.
-            error.WriteFailed => return error.OutOfMemory,
-        };
-        try g.cells.append(g.a, try aw.toOwnedSlice());
-    }
-
-    fn addText(g: *Grid, t: []const u8) error{OutOfMemory}!void {
-        var aw: Writer.Allocating = .init(g.a);
-        writeEscaped(&aw.writer, t) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-        };
-        try g.cells.append(g.a, try aw.toOwnedSlice());
-    }
-
-    fn print(g: *const Grid, w: *Writer) (Error || error{OutOfMemory})!void {
-        const widths = try g.a.alloc(usize, g.cols);
-        @memset(widths, 0);
-        for (g.cells.items, 0..) |cell, k| widths[k % g.cols] = @max(widths[k % g.cols], cell.len);
-        for (g.cells.items, 0..) |cell, k| {
-            const j = k % g.cols;
-            if (j == 0) try w.writeAll("  ");
-            try w.writeAll(cell);
-            if (j + 1 == g.cols) {
-                try w.writeAll("\n");
-            } else try w.splatByteAll(' ', widths[j] - cell.len + 2);
-        }
-    }
-};
-
 /// Writes a panel as the engine folded it (`panels.eval`): its title, what it read and counted,
 /// then each widget in its order, under its id: a summary a label and its value a line, a table
 /// and a list as columns, with how many groups or rows the engine saw past those it shows.
@@ -939,24 +983,13 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
         try writeEscaped(w, stringOf(wo.get("id")) orelse kind);
         if (std.mem.eql(u8, kind, "summary")) {
             try w.writeAll("\n");
-            var g: Grid = .{ .a = a, .cols = 2 };
+            var g: CellGrid = .init(a, 2);
             for (arrayOf(wo.get("items")) orelse return error.NotAPanel) |iv| {
                 const io_ = objectOf(iv) orelse return error.NotAPanel;
-                try g.addText(stringOf(io_.get("label")) orelse return error.NotAPanel);
-                if (countOf(io_.get("unpriced"))) |n| if (n > 0) {
-                    var aw: Writer.Allocating = .init(a);
-                    writePanelValue(&aw.writer, io_.get("value") orelse .null) catch |err| switch (err) {
-                        error.WriteFailed => return error.OutOfMemory,
-                    };
-                    aw.writer.print(" ({d} not priced)", .{n}) catch |err| switch (err) {
-                        error.WriteFailed => return error.OutOfMemory,
-                    };
-                    try g.cells.append(a, try aw.toOwnedSlice());
-                    continue;
-                };
-                try g.add(io_.get("value") orelse .null);
+                try g.addEscapedText(stringOf(io_.get("label")) orelse return error.NotAPanel);
+                try g.addPanelValue(io_.get("value") orelse .null, countOf(io_.get("unpriced")));
             }
-            try g.print(w);
+            try g.printDynamic(w, "  ");
             continue;
         }
         const table_kind = std.mem.eql(u8, kind, "table");
@@ -971,15 +1004,15 @@ pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) Pa
             try w.writeAll("  none\n");
             continue;
         }
-        var g: Grid = .{ .a = a, .cols = columns.len };
+        var g: CellGrid = .init(a, columns.len);
         if (columns.len == 0) return error.NotAPanel;
-        for (columns) |cv| try g.addText(stringOf((objectOf(cv) orelse return error.NotAPanel).get("label")) orelse return error.NotAPanel);
+        for (columns) |cv| try g.addEscapedText(stringOf((objectOf(cv) orelse return error.NotAPanel).get("label")) orelse return error.NotAPanel);
         for (rows) |rv| {
             const cells = arrayOf(rv) orelse return error.NotAPanel;
             if (cells.len != columns.len) return error.NotAPanel;
-            for (cells) |cell| try g.add(cell);
+            for (cells) |cell| try g.addPanelValue(cell, null);
         }
-        try g.print(w);
+        try g.printDynamic(w, "  ");
     }
 }
 

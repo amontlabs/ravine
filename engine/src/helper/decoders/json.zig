@@ -53,6 +53,15 @@ pub const Event = union(enum) {
 /// U+FFFD, the character a UTF-16 half alone is read as.
 const replacement = "\u{FFFD}";
 
+pub fn hexValue(c: u8) ?u4 {
+    return switch (c) {
+        '0'...'9' => @intCast(c - '0'),
+        'a'...'f' => @intCast(c - 'a' + 10),
+        'A'...'F' => @intCast(c - 'A' + 10),
+        else => null,
+    };
+}
+
 const State = enum {
     /// Before a value.
     value,
@@ -223,13 +232,12 @@ pub const Tokenizer = struct {
             t.stopped = i;
             switch (t.state) {
                 .failed => return t.failure,
-                .value => {
+                .value, .array_first => |s| {
                     i += 1;
-                    i -= try t.startValue(sink, c, i, false);
-                },
-                .array_first => {
-                    i += 1;
-                    i -= try t.startValue(sink, c, i, true);
+                    i -= try t.startValue(sink, c, i, switch (s) {
+                        .array_first => true,
+                        else => false,
+                    });
                 },
                 .object_first, .object_key => |s| {
                     i += 1;
@@ -274,6 +282,13 @@ pub const Tokenizer = struct {
                 .string => {
                     // As many plain bytes as there are, in one piece.
                     var j = i;
+                    const V = @Vector(16, u8);
+                    while (j + 16 <= bytes.len) : (j += 16) {
+                        const v: V = bytes[j..][0..16].*;
+                        const hit = @intFromBool(v == @as(V, @splat('"'))) | @intFromBool(v == @as(V, @splat('\\'))) |
+                            @intFromBool(v < @as(V, @splat(0x20)));
+                        if (@reduce(.Or, hit) != 0) break;
+                    }
                     while (j < bytes.len) : (j += 1) {
                         const b = bytes[j];
                         if (b == '"' or b == '\\' or b < 0x20) break;
@@ -327,12 +342,7 @@ pub const Tokenizer = struct {
                 },
                 .string_unicode => {
                     i += 1;
-                    const d: u16 = switch (c) {
-                        '0'...'9' => c - '0',
-                        'a'...'f' => c - 'a' + 10,
-                        'A'...'F' => c - 'A' + 10,
-                        else => return t.fail(error.Syntax),
-                    };
+                    const d: u16 = hexValue(c) orelse return t.fail(error.Syntax);
                     t.hex_value = (t.hex_value << 4) | d;
                     t.hex_count += 1;
                     if (t.hex_count < 4) continue;
@@ -425,53 +435,18 @@ pub const Tokenizer = struct {
     }
 
     fn numberStep(t: *const Tokenizer, c: u8) NumberStep {
+        const is_digit = c >= '0' and c <= '9';
         return switch (t.number_state) {
-            .start => switch (c) {
-                '-' => .{ .next = .minus },
-                '0' => .{ .next = .zero },
-                '1'...'9' => .{ .next = .int },
-                else => .refused,
-            },
-            .minus => switch (c) {
-                '0' => .{ .next = .zero },
-                '1'...'9' => .{ .next = .int },
-                else => .refused,
-            },
-            .zero => switch (c) {
-                '.' => .{ .next = .dot },
-                'e', 'E' => .{ .next = .e },
-                // A digit after a leading zero is not a number.
-                '0'...'9' => .refused,
-                else => .ended,
-            },
-            .int => switch (c) {
-                '0'...'9' => .{ .next = .int },
-                '.' => .{ .next = .dot },
-                'e', 'E' => .{ .next = .e },
-                else => .ended,
-            },
-            .dot => switch (c) {
-                '0'...'9' => .{ .next = .frac },
-                else => .refused,
-            },
-            .frac => switch (c) {
-                '0'...'9' => .{ .next = .frac },
-                'e', 'E' => .{ .next = .e },
-                else => .ended,
-            },
-            .e => switch (c) {
-                '+', '-' => .{ .next = .e_sign },
-                '0'...'9' => .{ .next = .exp },
-                else => .refused,
-            },
-            .e_sign => switch (c) {
-                '0'...'9' => .{ .next = .exp },
-                else => .refused,
-            },
-            .exp => switch (c) {
-                '0'...'9' => .{ .next = .exp },
-                else => .ended,
-            },
+            .start => if (c == '-') .{ .next = .minus } else if (c == '0') .{ .next = .zero } else if (is_digit) .{ .next = .int } else .refused,
+            .minus => if (c == '0') .{ .next = .zero } else if (is_digit) .{ .next = .int } else .refused,
+            // A digit after a leading zero is not a number.
+            .zero => if (c == '.') .{ .next = .dot } else if (c == 'e' or c == 'E') .{ .next = .e } else if (is_digit) .refused else .ended,
+            .int => if (is_digit) .{ .next = .int } else if (c == '.') .{ .next = .dot } else if (c == 'e' or c == 'E') .{ .next = .e } else .ended,
+            .dot => if (is_digit) .{ .next = .frac } else .refused,
+            .frac => if (is_digit) .{ .next = .frac } else if (c == 'e' or c == 'E') .{ .next = .e } else .ended,
+            .e => if (c == '+' or c == '-') .{ .next = .e_sign } else if (is_digit) .{ .next = .exp } else .refused,
+            .e_sign => if (is_digit) .{ .next = .exp } else .refused,
+            .exp => if (is_digit) .{ .next = .exp } else .ended,
         };
     }
 
@@ -499,14 +474,6 @@ pub const Tokenizer = struct {
             .value, .array_first, .object_first, .object_key, .colon, .after_value => return t.fail(error.Syntax),
             .string, .string_escape, .string_unicode, .surrogate_backslash, .surrogate_u, .literal => return t.fail(error.Syntax),
         }
-    }
-
-    /// Whether a whole document was read.
-    pub fn complete(t: *const Tokenizer) bool {
-        return switch (t.state) {
-            .done => true,
-            else => false,
-        };
     }
 };
 

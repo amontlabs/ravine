@@ -2103,7 +2103,7 @@ const Rings = struct {
         const ring_drain = daemon.ring_drain;
         const len = ring_drain.data_off_min + 2 * @as(usize, n) * ring_drain.rec_size;
         const mapped_len = std.mem.alignForward(usize, len, std.heap.pageSize());
-        const raw = c.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        const raw = c.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
         if (raw == c.MAP_FAILED) return error.OutOfMemory;
         const mapped: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(raw));
         const buf: []align(8) u8 = mapped[0..len];
@@ -2365,8 +2365,20 @@ test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking se
         try testing.expect(std.mem.indexOf(u8, buf[0..n], "sk-ant-top-secret") == null);
     }
 
+    // B6: rotating an attached secret overwrites its slot in place with a single env update.
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .name = "anthropic-v2", .value = "sk-ant-rotated-999", .placeholder = "ravine-secret-0000000000000005", .env_var = "ANTHROPIC_KEY_V2", .hosts = &.{"api.anthropic.com"}, .epoch = 3 } }));
+    try testing.expectEqual(@as(usize, 1), run.r.attached.secret_count);
+    try testing.expectEqual(@as(u64, 5), run.r.secrets[0].id);
+    {
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var buf: [512]u8 = undefined;
+        const n = try io.socket.recvFull(fd, &buf);
+        try testing.expectEqualStrings("ANTHROPIC_KEY_V2=ravine-secret-0000000000000005\n", buf[0..n]);
+    }
+
     // Detaching clears the placeholder from env.sock.
-    try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 3 } }));
+    try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 4 } }));
     {
         const fd = try io.socket.connect(sock);
         defer sys.close(fd);

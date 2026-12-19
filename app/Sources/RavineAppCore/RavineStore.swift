@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import Observation
 import RavineClient
@@ -80,25 +81,15 @@ enum ReadKey: Hashable, Sendable {
         }
     }
 
-    /// What the read is, as a trace names it: never what it asks for beyond its computer.
     var traceName: String {
         switch self {
-        case .engineStatus: "engineStatus"
-        case .engineRecord: "engineRecord"
-        case .checkpoints: "checkpoints"
-        case .records: "records"
-        case .recordHead: "recordHead"
-        case .recordVerify: "recordVerify"
-        case .opinions: "opinions"
-        case .hosts: "hosts"
-        case .sshInfo: "sshInfo"
-        case .receipts: "receipts"
-        case .receipt: "receipt"
-        case .diff: "diff"
-        case .extensions: "extensions"
-        case .extensionInspect: "extensionInspect"
-        case .trafficPanels: "trafficPanels"
-        case .panel: "panel"
+        case .engineStatus: "engineStatus"; case .engineRecord: "engineRecord"
+        case .checkpoints: "checkpoints"; case .records: "records"
+        case .recordHead: "recordHead"; case .recordVerify: "recordVerify"
+        case .opinions: "opinions"; case .hosts: "hosts"; case .sshInfo: "sshInfo"
+        case .receipts: "receipts"; case .receipt: "receipt"; case .diff: "diff"
+        case .extensions: "extensions"; case .extensionInspect: "extensionInspect"
+        case .trafficPanels: "trafficPanels"; case .panel: "panel"
         }
     }
 }
@@ -300,6 +291,11 @@ public final class RavineStore {
     @ObservationIgnored private let dataDirectory: String?
     @ObservationIgnored private let baseImagePollInterval: Duration
     @ObservationIgnored private var baseImagePollTask: Task<Void, Never>?
+    /// Latest `BaseImageStatus` read off-MainActor (including `.offline`/`.failed` for diagnostics).
+    @ObservationIgnored private var latestBaseImageStatus: BaseImageStatus?
+    @ObservationIgnored private var deferringHistoryRebuild = false
+    @ObservationIgnored private var deferredHistoryRebuildNeeded = false
+    private nonisolated static let baseImageIO = DispatchQueue(label: "dev.ravine.base-image-io", qos: .utility)
     /// Told of every projection the store shows, and of every connection state, in order: for
     /// the tests of the protocol.
     @ObservationIgnored var projectionObserver: ((RavineProjection) -> Void)?
@@ -383,37 +379,26 @@ public final class RavineStore {
     }
 
     private func syncBaseImagePolling() {
-        guard shouldPollBaseImageStatus, let dir = dataDirectory else {
-            stopBaseImagePolling()
-            return
-        }
+        guard shouldPollBaseImageStatus, let dir = dataDirectory else { stopBaseImagePolling(); return }
         guard baseImagePollTask == nil else { return }
         let interval = baseImagePollInterval
         baseImagePollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                let next = await Task.detached(priority: .utility) {
-                    BaseImageStatus.read(dataDirectory: dir)
-                }.value
+                let next: BaseImageStatus? = await withCheckedContinuation { c in
+                    Self.baseImageIO.async { c.resume(returning: BaseImageStatus.read(dataDirectory: dir)) }
+                }
                 guard !Task.isCancelled, let self else { return }
+                self.latestBaseImageStatus = next
                 let active = next?.isActive == true ? next : nil
-                if self.baseImageStatus != active {
-                    self.baseImageStatus = active
-                }
-                do {
-                    try await Task.sleep(for: interval)
-                } catch {
-                    return
-                }
+                if self.baseImageStatus != active { self.baseImageStatus = active }
+                do { try await Task.sleep(for: interval) } catch { return }
             }
         }
     }
 
     private func stopBaseImagePolling() {
-        baseImagePollTask?.cancel()
-        baseImagePollTask = nil
-        if baseImageStatus != nil {
-            baseImageStatus = nil
-        }
+        baseImagePollTask?.cancel(); baseImagePollTask = nil
+        if baseImageStatus != nil { baseImageStatus = nil }
     }
 
     /// Connects again now instead of waiting out the rest of a backoff.
@@ -522,32 +507,27 @@ public final class RavineStore {
     // Tasks
     // -----------------------------------------------------------------------------------------
 
+    private final class ResultBox<T>: @unchecked Sendable { var value: T? }
+
     /// Runs `op` in a task the store waits for in `stop()`, and returns its result.
     private func tracked<T: Sendable>(_ op: @escaping @MainActor () async -> T) async -> T {
-        let task = Task { @MainActor in await op() }
-        let id = register(task)
-        let value = await task.value
-        tasks[id] = nil
-        return value
+        let box = ResultBox<T>()
+        let task = spawn { box.value = await op() }
+        await task.value
+        return box.value!
     }
 
     /// Starts `op` in a task the store waits for in `stop()`, and returns the task.
     @discardableResult
     private func spawn(_ op: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
-        let task = Task { @MainActor in await op() }
-        let id = register(task)
-        Task { @MainActor [weak self] in
-            await task.value
-            self?.tasks[id] = nil
-        }
-        return task
-    }
-
-    private func register<T: Sendable>(_ task: Task<T, Never>) -> UInt64 {
         let id = nextTaskId
         nextTaskId += 1
-        tasks[id] = Task { _ = await task.value }
-        return id
+        let task = Task { @MainActor [weak self] in
+            await op()
+            self?.tasks[id] = nil
+        }
+        tasks[id] = task
+        return task
     }
 
     // -----------------------------------------------------------------------------------------
@@ -589,53 +569,42 @@ public final class RavineStore {
     /// in the same history: what the end said may no longer hold. Runs before the actions are
     /// settled on `next`, so an end `next` itself writes stays.
     private func forgetLastEnds(changedFrom previous: RavineProjection, to next: RavineProjection) {
-        func attached(_ p: RavineProjection, _ s: UInt64, _ c: UInt64) -> Bool {
-            p.attachments.contains { $0.secret == s && $0.computer == c }
-        }
-        func portOpen(_ p: RavineProjection, _ c: UInt64, _ guest: UInt16) -> Bool {
-            p.ports.contains { $0.computer == c && $0.guestPort == guest }
-        }
-        actions.forgetLastEnds { key in
+        guard actions.hasLastEnds else { return }
+        let keys = actions.lastEndsToForget { key in
             switch key {
-            case .computer(let c):
-                previous.computer(c)?.state != next.computer(c)?.state
-            case .networkMode(let c):
-                previous.computer(c)?.networkMode != next.computer(c)?.networkMode
-            case .host(let c, let host):
-                previous.computer(c)?.hosts.contains(host) != next.computer(c)?.hosts.contains(host)
+            case .computer(let c): previous.computer(c)?.state != next.computer(c)?.state
+            case .networkMode(let c): previous.computer(c)?.networkMode != next.computer(c)?.networkMode
+            case .host(let c, let host): previous.computer(c)?.hosts.contains(host) != next.computer(c)?.hosts.contains(host)
             case .attachment(let s, let c):
-                attached(previous, s, c) != attached(next, s, c)
-            case .secret(let s):
-                previous.secrets.contains { $0.id == s } != next.secrets.contains { $0.id == s }
-            case .link(let l):
-                previous.links.contains { $0.id == l } != next.links.contains { $0.id == l }
-            case .port(let p):
-                previous.ports.first { $0.id == p } != next.ports.first { $0.id == p }
+                previous.attachments.contains { $0.secret == s && $0.computer == c }
+                    != next.attachments.contains { $0.secret == s && $0.computer == c }
+            case .secret(let s): previous.secrets.contains { $0.id == s } != next.secrets.contains { $0.id == s }
+            case .link(let l): previous.links.contains { $0.id == l } != next.links.contains { $0.id == l }
+            case .port(let p): previous.ports.first { $0.id == p } != next.ports.first { $0.id == p }
             case .newPort(let c, let guest):
-                portOpen(previous, c, guest) != portOpen(next, c, guest)
+                previous.ports.contains { $0.computer == c && $0.guestPort == guest }
+                    != next.ports.contains { $0.computer == c && $0.guestPort == guest }
             case .portGrant(let c, let first, let last):
                 previous.portGrants.contains(PortRange(computer: c, first: first, last: last))
                     != next.portGrants.contains(PortRange(computer: c, first: first, last: last))
-            case .newComputer(let name):
-                previous.computers.contains { $0.name == name } != next.computers.contains { $0.name == name }
-            case .newSecret(let name):
-                previous.secrets.contains { $0.name == name } != next.secrets.contains { $0.name == name }
-            case .askUnlisted(let c):
-                previous.computer(c)?.askUnlisted != next.computer(c)?.askUnlisted
+            case .newComputer(let name): previous.computers.contains { $0.name == name } != next.computers.contains { $0.name == name }
+            case .newSecret(let name): previous.secrets.contains { $0.name == name } != next.secrets.contains { $0.name == name }
+            case .askUnlisted(let c): previous.computer(c)?.askUnlisted != next.computer(c)?.askUnlisted
             case .askLine(let c, let line):
                 previous.askLines.first { $0.computer == c && $0.line == line }
                     != next.askLines.first { $0.computer == c && $0.line == line }
             case .extensionOn(let c, let id):
                 previous.extensions.first { $0.computer == c && $0.id == id }
                     != next.extensions.first { $0.computer == c && $0.id == id }
-            case .extension(let id):
-                previous.extensions.contains { $0.id == id } != next.extensions.contains { $0.id == id }
+            case .extension(let id): previous.extensions.contains { $0.id == id } != next.extensions.contains { $0.id == id }
             case .service(let c, let port):
                 previous.computer(c)?.services.first { $0.port == port } != next.computer(c)?.services.first { $0.port == port }
             case .serviceRule(let c, let id):
                 previous.rules.first { $0.computer == c && $0.rule.id == id } != next.rules.first { $0.computer == c && $0.rule.id == id }
             }
         }
+        guard !keys.isEmpty else { return }
+        actions.forgetLastEnds(keys)
     }
 
     /// Takes how operations ended from `events` of the history shown.
@@ -648,27 +617,23 @@ public final class RavineStore {
                 if started.kind == .importFiles, let c = started.computer { importsByComputer[c] = .copying(op: started.op) }
             case .filesImported(let e):
                 importsByComputer[e.computer] = .ended(e)
-            case .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState,
-                 .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .hostRead, .hostUnread,
-                 .secretAdded, .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
-                 .portOpening, .portState, .portClosed, .computerEpochs, .ruleAdded, .ruleRemoved, .askUnlisted, .askLine,
-                 .askLineClosed, .extensionRow, .extensionRowRemoved, .serviceGranted, .serviceRevoked, .listenersChanged, .portGranted, .portRevoked:
+            default:
                 break
             }
         }
     }
 
     /// What depends on the projection: names, tabs, navigation, caches, History.
-    private func projectionChanged() {
+    private func projectionChanged(rebuildHistory shouldRebuildHistory: Bool = true) {
         guard let p = projection else { return }
-        for c in p.computers { observedComputerNames[c.id] = c.name }
+        for c in p.computers where observedComputerNames[c.id] != c.name { observedComputerNames[c.id] = c.name }
         syncPeerTabs()
         let present = Set(p.computers.map(\.id))
         if case .computer(let id) = activeView, !present.contains(id) { activeView = .overview }
         pruneComputers(keeping: present)
         syncImports(p)
         updateFleetSummary()
-        rebuildHistory()
+        if shouldRebuildHistory { rebuildHistory() }
         syncBaseImagePolling()
     }
 
@@ -705,34 +670,23 @@ public final class RavineStore {
         let recordsKept = present.union(ancestorsOfPresent(present))
         for id in Array(feeds.keys) where !present.contains(id) {
             feeds[id]?.setVerifyFailure(nil)
-            if !recordsKept.contains(id) {
-                feeds.removeValue(forKey: id)?.clearRecord()
-            }
+            if !recordsKept.contains(id) { feeds.removeValue(forKey: id)?.clearRecord() }
         }
-        drop(&checkpointsByComputer) { !present.contains($0) }
+        let absent: (UInt64) -> Bool = { !present.contains($0) }
+        drop(&checkpointsByComputer, where: absent)
         drop(&recordsByComputer) { !recordsKept.contains($0) }
         keep(&recordVersionByComputer, recordsKept)
-        drop(&recordVerifyByComputer) { !present.contains($0) }
-        drop(&recordHeadByComputer) { !present.contains($0) }
-        drop(&opinionsByComputer) { !present.contains($0) }
-        drop(&hostsByComputer) { !present.contains($0) }
-        drop(&sshInfoByComputer) { !present.contains($0) }
-        keep(&scopeByComputer)
-        keep(&lensByComputer)
-        keep(&importsByComputer)
+        drop(&recordVerifyByComputer, where: absent); drop(&recordHeadByComputer, where: absent)
+        drop(&opinionsByComputer, where: absent); drop(&hostsByComputer, where: absent); drop(&sshInfoByComputer, where: absent)
+        keep(&scopeByComputer); keep(&lensByComputer); keep(&importsByComputer)
         drop(&receiptsByQuery) { !present.contains($0.computer) }
-        drop(&extensionInspects) { key in key.computer.map { !present.contains($0) } ?? false }
+        drop(&extensionInspects) { $0.computer.map(absent) ?? false }
         drop(&panelViews) { !present.contains($0.computer) }
         if diffCache.keys.contains(where: { !present.contains($0.computer) }) {
             retire(diffCache.removeAll { !present.contains($0.computer) })
         }
-        func gone(_ key: ReceiptKey) -> Bool {
-            if case .between(let c, _, _) = key { return !present.contains(c) }
-            return false
-        }
-        if receiptDetailCache.keys.contains(where: gone) {
-            retire(receiptDetailCache.removeAll(where: gone))
-        }
+        let receiptGone: (ReceiptKey) -> Bool = { if case .between(let c, _, _) = $0 { return !present.contains(c) }; return false }
+        if receiptDetailCache.keys.contains(where: receiptGone) { retire(receiptDetailCache.removeAll(where: receiptGone)) }
     }
 
     /// Removes the entries of `d` whose key `gone` names, and drops every read of them.
@@ -771,82 +725,40 @@ public final class RavineStore {
     /// A new history: nothing read in the old one holds in it, and no read of it goes on.
     private func wipeHistory(for history: String) {
         abandonAll()
-        // An action under way in the old history never ends there: its outcome is not known.
-        // The keys of the old history name other things in the new one.
         endEveryAction(newHistory: true)
-        for feed in feeds.values {
-            feed.setVerifyFailure(nil)
-            feed.clearRecord()
-        }
-        // A computer number in the next snapshot can keep its empty feed so its existing
-        // observers also see the first read of the new history. Pruning retires the rest.
+        for feed in feeds.values { feed.setVerifyFailure(nil); feed.clearRecord() }
         fleetRecorderStatus = nil
-        checkpointsByComputer = [:]
-        recordsByComputer = [:]
-        recordVersionByComputer = [:]
-        engineRecord = .idle
-        recordVerifyByComputer = [:]
-        recordHeadByComputer = [:]
-        opinionsByComputer = [:]
-        hostsByComputer = [:]
-        sshInfoByComputer = [:]
-        receiptsByQuery = [:]
-        receiptDetailCache.removeAll()
-        diffCache.removeAll()
-        // Where extensions are installed, and what a panel folds, belong to the old history.
-        extensionList = .idle
-        extensionInspects = [:]
-        trafficPanels = .idle
-        panelViews = [:]
+        checkpointsByComputer = [:]; recordsByComputer = [:]; recordVersionByComputer = [:]
+        engineRecord = .idle; engineStatus = .idle; extensionList = .idle; trafficPanels = .idle
+        recordVerifyByComputer = [:]; recordHeadByComputer = [:]; opinionsByComputer = [:]
+        hostsByComputer = [:]; sshInfoByComputer = [:]; receiptsByQuery = [:]
+        receiptDetailCache.removeAll(); diffCache.removeAll()
+        extensionInspects = [:]; panelViews = [:]
         if extensionImport != .importing { extensionImport = .idle }
-        completedOpsInHistory = CompletedOps()
-        importsByComputer = [:]
-        observedComputerNames = [:]
-        historyComputerNames = [:]
-        historyEntries = []
-        historyGeneration += 1
-        liveEvents = []
-        liveEventsSkipped = false
-        historyLacksEvents = false
-        recordItemsByComputer = [:]
-        engineRecordItems = []
-        engineStatus = .idle
-        scopeByComputer = [:]
-        lensByComputer = [:]
-        historyFilter = nil
-        historyComputers = []
-        activeView = .overview
-        peerTabOrder = savedPeerTabOrder(history)
+        completedOpsInHistory = CompletedOps(); importsByComputer = [:]
+        observedComputerNames = [:]; historyComputerNames = [:]; historyEntries = []
+        historyGeneration += 1; liveEvents = []; liveEventsSkipped = false; historyLacksEvents = false
+        recordItemsByComputer = [:]; engineRecordItems = []
+        scopeByComputer = [:]; lensByComputer = [:]; historyFilter = nil; historyComputers = []
+        latestBaseImageStatus = nil; activeView = .overview; peerTabOrder = savedPeerTabOrder(history)
     }
 
     /// Drops every read under way or asked, of every entry: none of their answers will be
     /// kept, and every one waiting on them is told at once. Values read stay.
     private func abandonAll() {
+        func idle<V>(_ s: inout LoadState<V>) { if s.isLoading { _ = s.abandon() } }
         func idle<K: Hashable, V>(_ d: inout [K: LoadState<V>]) {
             guard d.values.contains(where: \.isLoading) else { return }
             for key in Array(d.keys) { _ = d[key]?.abandon() }
         }
-        if engineStatus.isLoading { _ = engineStatus.abandon() }
-        if engineRecord.isLoading { _ = engineRecord.abandon() }
-        idle(&checkpointsByComputer)
-        idle(&recordsByComputer)
-        idle(&recordVerifyByComputer)
-        idle(&recordHeadByComputer)
-        idle(&opinionsByComputer)
-        idle(&hostsByComputer)
-        idle(&sshInfoByComputer)
-        idle(&receiptsByQuery)
-        if extensionList.isLoading { _ = extensionList.abandon() }
-        idle(&extensionInspects)
-        if trafficPanels.isLoading { _ = trafficPanels.abandon() }
-        idle(&panelViews)
-        if receiptDetailCache.keys.contains(where: { receiptDetailCache.peek($0)?.isLoading == true }) {
-            receiptDetailCache.modifyAll { _ = $0.abandon() }
+        func idle<K: Hashable, V>(_ c: inout LRUCache<K, LoadState<V>>) {
+            if c.keys.contains(where: { c.peek($0)?.isLoading == true }) { c.modifyAll { _ = $0.abandon() } }
         }
-        if diffCache.keys.contains(where: { diffCache.peek($0)?.isLoading == true }) {
-            diffCache.modifyAll { _ = $0.abandon() }
-        }
-        // No read is under way any more: whoever still waits waits on a read dropped.
+        idle(&engineStatus); idle(&engineRecord); idle(&extensionList); idle(&trafficPanels)
+        idle(&checkpointsByComputer); idle(&recordsByComputer); idle(&recordVerifyByComputer); idle(&recordHeadByComputer)
+        idle(&opinionsByComputer); idle(&hostsByComputer); idle(&sshInfoByComputer)
+        idle(&receiptsByQuery); idle(&extensionInspects); idle(&panelViews)
+        idle(&receiptDetailCache); idle(&diffCache)
         let waiting = readWaiters
         readWaiters = [:]
         for continuation in waiting.values.joined() { continuation.resume(returning: false) }
@@ -935,6 +847,7 @@ public final class RavineStore {
         syncBaseImagePolling()
         traceAction("store.action.start", id, kind, key)
         let client = c.client
+        let baseStatusDir = (kind == .setUpComputer) ? dataDirectory : nil
         let call = c.calls.enqueue(.action) { () throws(RavineError) -> ActionAnswer in
             defer { action.discard() }
             // Once the engine has another history than the one the handle opened on, the library
@@ -944,7 +857,8 @@ public final class RavineStore {
             // The engine's event number right after the acceptance, on the same handle: a state
             // at it or later holds what the call did. Nil when it cannot be read.
             let reaching = (try? client.engineStatus())?.eventSeq
-            return ActionAnswer(accepted: accepted, reaching: reaching)
+            let baseStatus = baseStatusDir.flatMap { BaseImageStatus.read(dataDirectory: $0) }
+            return ActionAnswer(accepted: accepted, reaching: reaching, baseImageStatus: baseStatus)
         }
         queued = true
         if let secret, let value = action.secretValue { secretOwners[secret] = (id, value) }
@@ -1090,6 +1004,7 @@ public final class RavineStore {
         let accepted: RavineAcceptedResult
         /// The engine's event number read right after the acceptance; nil when it could not be.
         let reaching: UInt64?
+        let baseImageStatus: BaseImageStatus?
     }
 
     /// The call of action `id`, sent on connection `connection`, returned `answer`.
@@ -1108,6 +1023,7 @@ public final class RavineStore {
         }
         switch answer {
         case .success(let a):
+            if let status = a.baseImageStatus { latestBaseImageStatus = status }
             let accepted = a.accepted
             if let op = accepted.op, !accepted.isUnchanged {
                 actions.move(id, to: .waitingOp(op, accepted: accepted, reaching: a.reaching))
@@ -1241,16 +1157,27 @@ public final class RavineStore {
             let notSent = error.code == .handleClosed || error.code == .historyChanged
             toasts.push(notSent ? .warning : .error, ended.end.text ?? error.userMessage)
         case .failed(let code):
-            let diagnostic: String? = if ended.kind == .setUpComputer,
-                                         code == .driverFailed,
-                                         let dir = dataDirectory,
-                                         let status = BaseImageStatus.read(dataDirectory: dir)
-            {
-                status.failureDiagnostic
+            let fallback = ended.end.text ?? UserText.operationFailed(code)
+            if ended.kind == .setUpComputer, code == .driverFailed {
+                if let diagnostic = latestBaseImageStatus?.failureDiagnostic {
+                    toasts.push(.error, diagnostic)
+                } else if let dir = dataDirectory, !dir.isEmpty, latestBaseImageStatus?.isActive == true {
+                    spawn { [weak self] in
+                        let status: BaseImageStatus? = await withCheckedContinuation { continuation in
+                            Self.baseImageIO.async {
+                                continuation.resume(returning: BaseImageStatus.read(dataDirectory: dir))
+                            }
+                        }
+                        guard let self else { return }
+                        self.latestBaseImageStatus = status
+                        self.toasts.push(.error, status?.failureDiagnostic ?? fallback)
+                    }
+                } else {
+                    toasts.push(.error, fallback)
+                }
             } else {
-                nil
+                toasts.push(.error, fallback)
             }
-            toasts.push(.error, diagnostic ?? ended.end.text ?? UserText.operationFailed(code))
         case .unknown:
             if case .unknownOutcome = phase { return false }
             return true
@@ -1286,78 +1213,41 @@ public final class RavineStore {
         abandonAll()
     }
 
-    /// Whether the call may have been carried out though its answer did not say so: the
-    /// engine's own refusals and the library's refusals made before anything was sent say it
-    /// was not. Every code is named here, so a new one is classed when it is added; a code
-    /// this build does not know may be anything, so it counts as unknown.
+    private enum ErrorDisposition {
+        case connectionLost, historyOrClosed, ambiguousOnly, refusal
+
+        static func classify(_ code: RavineErrorCode) -> Self {
+            switch code {
+            case .outcomeUnknown, .engineUnreachable, .sessionEvicted, .invalidHandle,
+                 .versionUnsupported, .unauthenticated, .socketPathTooLong: .connectionLost
+            case .historyChanged, .handleClosed: .historyOrClosed
+            case .protocolViolation, .outOfMemory, .unknown: .ambiguousOnly
+            case .invalidInput, .numberTooLow, .contentDiffers, .sourceFull, .tableFull, .recordBehind, .notAllowed,
+                 .diskTooSmall, .unknownComputer, .invalidState, .operationUnderWay, .computerRunning, .invalidHost,
+                 .duplicateSecretName, .emptyHosts, .unknownSecret, .unknownCheckpoint, .unknownLink, .portBusy,
+                 .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
+                 .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
+                 .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
+                 .panelRefused, .ruleIdTaken, .sourceUnreadable, .destinationExists, .importTooLarge, .sourceChanged,
+                 .guestDiskFull, .nothingToImport, .invalidPort, .serviceGranted, .unknownService, .onceOnly,
+                 .portGrantOverlaps, .unknownPortGrant, .invalidArgument, .notInitialized, .alreadyInitialized,
+                 .leftOpen, .invalidBuffer: .refusal
+            }
+        }
+    }
+
     nonisolated static func outcomeIsUnknown(_ error: RavineError) -> Bool {
-        switch error {
-        // The answer came and could not be read: what it said is not known.
-        case .decodingFailed, .unsupportedVersion: return true
-        case .failed(let code, _):
-            switch code {
-            // Said by the library once the request may have left whole (`client.zig`,
-            // `noteUnresolved`): sent and not answered, the connection lost after sending,
-            // or the reply not read.
-            case .outcomeUnknown, .engineUnreachable, .sessionEvicted, .invalidHandle, .protocolViolation,
-                 .outOfMemory, .versionUnsupported, .unauthenticated, .socketPathTooLong:
-                return true
-            // The engine's answer to the call: it refused it, and changed nothing. A driver's
-            // failure or a write that failed is a refusal too when it is the call's answer; an
-            // operation that ends with one says so in `operationFinished`.
-            case .invalidInput, .numberTooLow, .contentDiffers, .sourceFull, .tableFull, .recordBehind, .notAllowed,
-                 .diskTooSmall, .unknownComputer, .invalidState, .operationUnderWay, .computerRunning, .invalidHost,
-                 .duplicateSecretName, .emptyHosts, .unknownSecret, .unknownCheckpoint, .unknownLink, .portBusy,
-                 .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
-                 .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
-                 .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
-                 .panelRefused, .ruleIdTaken, .sourceUnreadable, .destinationExists, .importTooLarge, .sourceChanged,
-                 .guestDiskFull, .nothingToImport, .invalidPort, .serviceGranted, .unknownService, .onceOnly, .portGrantOverlaps, .unknownPortGrant:
-                return false
-            // The library refused the call before sending anything.
-            case .handleClosed, .invalidArgument, .notInitialized, .alreadyInitialized, .leftOpen, .invalidBuffer,
-                 .historyChanged:
-                return false
-            case .unknown:
-                return true
-            }
-        }
+        guard case .failed(let code, _) = error else { return true }
+        let d = ErrorDisposition.classify(code)
+        return d == .connectionLost || d == .ambiguousOnly
     }
 
-    /// Whether a read failed because its connection is gone or of another history, not because
-    /// of what it asked: its answer says nothing, and the connection is replaced. Every other
-    /// failure is the read's own answer (`M2`), shown as its error.
     nonisolated static func readLostItsConnection(_ error: RavineError) -> Bool {
-        switch error {
-        case .decodingFailed, .unsupportedVersion: return false
-        case .failed(let code, _):
-            switch code {
-            case .historyChanged, .handleClosed, .engineUnreachable, .sessionEvicted, .invalidHandle, .outcomeUnknown:
-                return true
-            // A read meets these only when its connection dropped and the library could not open
-            // it again (`ReadClient.reconnect` in `engine/src/client/client.zig`): the handle no
-            // longer reaches the engine. The new connection is opened by the session, which waits
-            // out its backoff after an open that fails the same way, so this never spins.
-            case .versionUnsupported, .unauthenticated, .socketPathTooLong:
-                return true
-            // `protocolViolation` and `outOfMemory` end the connection too, but the library opens
-            // it again on the next call of the same handle: they are the read's own answer.
-            case .invalidInput, .numberTooLow, .contentDiffers, .sourceFull, .tableFull, .recordBehind, .notAllowed,
-                 .diskTooSmall, .unknownComputer, .invalidState, .operationUnderWay, .computerRunning, .invalidHost,
-                 .duplicateSecretName, .emptyHosts, .unknownSecret, .unknownCheckpoint, .unknownLink, .portBusy,
-                 .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
-                 .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
-                 .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
-                 .panelRefused, .ruleIdTaken, .sourceUnreadable, .destinationExists, .importTooLarge, .sourceChanged,
-                 .guestDiskFull, .nothingToImport, .invalidPort, .serviceGranted, .unknownService, .onceOnly, .portGrantOverlaps, .unknownPortGrant,
-                 .invalidArgument, .outOfMemory, .notInitialized, .alreadyInitialized,
-                 .leftOpen, .protocolViolation, .invalidBuffer, .unknown:
-                return false
-            }
-        }
+        guard case .failed(let code, _) = error else { return false }
+        let d = ErrorDisposition.classify(code)
+        return d == .connectionLost || d == .historyOrClosed
     }
 
-    /// Why a connection a read found gone is replaced.
     private static func replacementReason(_ error: RavineError) -> ResyncReason {
         switch error.code {
         case .historyChanged: .historyMismatch
@@ -1366,26 +1256,12 @@ public final class RavineStore {
         }
     }
 
-    public func dismissToast(_ id: UInt64) {
-        toasts.dismiss(id)
-    }
+    public func dismissToast(_ id: UInt64) { toasts.dismiss(id) }
 
-    // -----------------------------------------------------------------------------------------
     // Reads
-    // -----------------------------------------------------------------------------------------
-
-    @discardableResult
-    public func loadEngineStatus() async -> Bool { await read(.engineStatus) }
-
-    @discardableResult
-    public func loadCheckpoints(computer c: UInt64) async -> Bool { await read(.checkpoints(c)) }
-
-    /// Reads a computer's record: the lines after the last one held, or all of it when `full`
-    /// or when none is held. Lines are merged and decoded off the main actor. A whole read asked
-    /// while another read of the record is under way is not undone by it: the read after it is
-    /// whole (`FullReadNeverUndone`).
-    @discardableResult
-    public func loadRecords(computer c: UInt64, full: Bool = false) async -> Bool { await read(.records(c), full: full) }
+    @discardableResult public func loadEngineStatus() async -> Bool { await read(.engineStatus) }
+    @discardableResult public func loadCheckpoints(computer c: UInt64) async -> Bool { await read(.checkpoints(c)) }
+    @discardableResult public func loadRecords(computer c: UInt64, full: Bool = false) async -> Bool { await read(.records(c), full: full) }
 
     public func feed(_ computer: UInt64) -> ComputerFeed {
         if let feed = feeds[computer] { return feed }
@@ -1402,8 +1278,8 @@ public final class RavineStore {
     /// One cancellable pass over the fleet. A visible Overview or switcher may ask again.
     public func pollFleetRecords(activeOnly: Bool = true) async {
         guard case .live(let connection) = phase, fleetRecordFollower.begin() else { return }
-        defer { fleetRecordFollower.end() }
         let computers = fleetSummary.computers.filter { !activeOnly || $0.state == .running }.map(\.id)
+        deferringHistoryRebuild = true
         await FleetRecordFollower.poll(computers) { id in
             guard case .live(let current) = phase, current.id == connection.id else { return false }
             guard let row = projection?.computer(id), !activeOnly || row.state == .running,
@@ -1411,6 +1287,13 @@ public final class RavineStore {
             else { return true }
             _ = await loadRecords(computer: id)
             return true
+        }
+        deferringHistoryRebuild = false
+        fleetRecordFollower.end()
+        if deferredHistoryRebuildNeeded {
+            deferredHistoryRebuildNeeded = false
+            rebuildHistory()
+            await historySettled()
         }
     }
 
@@ -1450,48 +1333,21 @@ public final class RavineStore {
     }
 
     /// Reads the engine's own record as `loadRecords` reads a computer's.
-    @discardableResult
-    public func loadEngineRecord(full: Bool = false) async -> Bool { await read(.engineRecord, full: full) }
-
-    @discardableResult
-    public func loadRecordHead(computer c: UInt64) async -> Bool { await read(.recordHead(c)) }
-
-    @discardableResult
-    public func verifyRecord(computer c: UInt64) async -> Bool { await read(.recordVerify(c)) }
-
-    @discardableResult
-    public func loadOpinions(computer c: UInt64) async -> Bool { await read(.opinions(c)) }
-
-    @discardableResult
-    public func loadHosts(computer c: UInt64) async -> Bool { await read(.hosts(c)) }
-
-    @discardableResult
-    public func loadSshInfo(computer c: UInt64) async -> Bool { await read(.sshInfo(c)) }
-
-    @discardableResult
-    public func loadReceipts(_ key: ReceiptQueryKey) async -> Bool { await read(.receipts(key)) }
-
-    @discardableResult
-    public func loadReceipt(_ key: ReceiptKey) async -> Bool { await read(.receipt(key)) }
-
-    @discardableResult
-    public func loadDiff(_ key: DiffKey) async -> Bool { await read(.diff(key)) }
-
-    @discardableResult
-    public func loadExtensions() async -> Bool { await read(.extensions) }
-
-    @discardableResult
-    public func loadExtensionInspect(id: String, computer: UInt64?) async -> Bool {
+    @discardableResult public func loadEngineRecord(full: Bool = false) async -> Bool { await read(.engineRecord, full: full) }
+    @discardableResult public func loadRecordHead(computer c: UInt64) async -> Bool { await read(.recordHead(c)) }
+    @discardableResult public func verifyRecord(computer c: UInt64) async -> Bool { await read(.recordVerify(c)) }
+    @discardableResult public func loadOpinions(computer c: UInt64) async -> Bool { await read(.opinions(c)) }
+    @discardableResult public func loadHosts(computer c: UInt64) async -> Bool { await read(.hosts(c)) }
+    @discardableResult public func loadSshInfo(computer c: UInt64) async -> Bool { await read(.sshInfo(c)) }
+    @discardableResult public func loadReceipts(_ key: ReceiptQueryKey) async -> Bool { await read(.receipts(key)) }
+    @discardableResult public func loadReceipt(_ key: ReceiptKey) async -> Bool { await read(.receipt(key)) }
+    @discardableResult public func loadDiff(_ key: DiffKey) async -> Bool { await read(.diff(key)) }
+    @discardableResult public func loadExtensions() async -> Bool { await read(.extensions) }
+    @discardableResult public func loadExtensionInspect(id: String, computer: UInt64?) async -> Bool {
         await read(.extensionInspect(ExtensionInspectKey(id: id, computer: computer)))
     }
-
-    @discardableResult
-    public func loadTrafficPanels() async -> Bool { await read(.trafficPanels) }
-
-    @discardableResult
-    public func loadPanel(_ key: PanelKey) async -> Bool { await read(.panel(key)) }
-
-    /// The inspection of `id` with what it would change on `computer`, if read.
+    @discardableResult public func loadTrafficPanels() async -> Bool { await read(.trafficPanels) }
+    @discardableResult public func loadPanel(_ key: PanelKey) async -> Bool { await read(.panel(key)) }
     public func extensionInspect(id: String, computer: UInt64?) -> LoadState<ExtensionInspect>? {
         extensionInspects[ExtensionInspectKey(id: id, computer: computer)]
     }
@@ -1509,6 +1365,33 @@ public final class RavineStore {
         }
         guard extensionImport != .importing else { return extensionImport }
         extensionImport = .importing
+        return await performExtensionImport(manifest, on: c)
+    }
+
+    /// Imports the manifest file at `url`, read off the main actor and never past the most the
+    /// engine takes (`ManifestFile`). A file too large is refused as the engine refuses one; a
+    /// file not read says why.
+    @discardableResult
+    public func importExtension(file url: URL) async -> ExtensionImportState {
+        guard extensionImport != .importing else { return extensionImport }
+        extensionImport = .importing
+        switch await ManifestFile.read(url) {
+        case .success(let data):
+            guard case .live(let c) = phase, projection != nil else {
+                extensionImport = .failed(.failed(.engineUnreachable, message: ""))
+                toasts.push(.warning, UserText.notConnectedForAction)
+                return extensionImport
+            }
+            return await performExtensionImport(data, on: c)
+        case .failure(.tooLarge):
+            extensionImport = .refused(ExtensionImportRefusal(code: .manifestRefused, reason: "tooLarge", field: ""))
+        case .failure(.unreadable(let why)):
+            extensionImport = .unreadable(why)
+        }
+        return extensionImport
+    }
+
+    private func performExtensionImport(_ manifest: Data, on c: EngineConnection) async -> ExtensionImportState {
         let client = c.client
         let answer = await tracked {
             await c.calls.submit(.action) { () throws(RavineError) -> ExtensionImportResult in
@@ -1525,23 +1408,6 @@ public final class RavineStore {
         case .failure(let error):
             extensionImport = .failed(error)
             if Self.readLostItsConnection(error) { replaceConnection(c.id, reason: Self.replacementReason(error)) }
-        }
-        return extensionImport
-    }
-
-    /// Imports the manifest file at `url`, read off the main actor and never past the most the
-    /// engine takes (`ManifestFile`). A file too large is refused as the engine refuses one; a
-    /// file not read says why.
-    @discardableResult
-    public func importExtension(file url: URL) async -> ExtensionImportState {
-        guard extensionImport != .importing else { return extensionImport }
-        switch await ManifestFile.read(url) {
-        case .success(let data):
-            return await importExtension(manifest: data)
-        case .failure(.tooLarge):
-            extensionImport = .refused(ExtensionImportRefusal(code: .manifestRefused, reason: "tooLarge", field: ""))
-        case .failure(.unreadable(let why)):
-            extensionImport = .unreadable(why)
         }
         return extensionImport
     }
@@ -1596,33 +1462,17 @@ public final class RavineStore {
         _ = ask(key, full: full)
     }
 
+    private enum ReadAction {
+        case ask(full: Bool, on: EngineConnection)
+        case run(ReadNumber, full: Bool, on: EngineConnection)
+    }
+
     /// Asks for `key` on the connection shown: starts a read now, or, while one is under way,
     /// joins the one asked after it. Returns the number of the read that answers the ask; nil
-    /// when the store reads nothing now: no connection is live, or the computer read is not
-    /// kept. A refused ask leaves no entry behind.
+    /// when the store reads nothing now. A refused ask leaves no entry behind.
     private func ask(_ key: ReadKey, full: Bool) -> ReadNumber? {
         guard case .live(let c) = phase, keeps(key) else { return nil }
-        let asked: ReadAsk
-        switch key {
-        case .engineStatus: asked = ask(slot(\.engineStatus), full)
-        case .engineRecord: asked = ask(recordSlot(nil), full)
-        case .checkpoints(let id): asked = ask(slot(\.checkpointsByComputer, id), full)
-        case .records(let id): asked = ask(recordSlot(id), full)
-        case .recordHead(let id): asked = ask(slot(\.recordHeadByComputer, id), full)
-        case .recordVerify(let id): asked = ask(slot(\.recordVerifyByComputer, id), full)
-        case .opinions(let id): asked = ask(slot(\.opinionsByComputer, id), full)
-        case .hosts(let id): asked = ask(slot(\.hostsByComputer, id), full)
-        case .sshInfo(let id): asked = ask(slot(\.sshInfoByComputer, id), full)
-        case .receipts(let query): asked = ask(slot(\.receiptsByQuery, query), full)
-        case .receipt(let receipt): asked = ask(receiptSlot(receipt), full)
-        case .diff(let diff): asked = ask(diffSlot(diff), full)
-        case .extensions: asked = ask(slot(\.extensionList), full)
-        case .extensionInspect(let k): asked = ask(slot(\.extensionInspects, k), full)
-        case .trafficPanels: asked = ask(slot(\.trafficPanels), full)
-        case .panel(let k): asked = ask(slot(\.panelViews, k), full)
-        }
-        if case .start(let n, let full) = asked { dispatch(key, n, full: full, on: c) }
-        return asked.number
+        return route(key, .ask(full: full, on: c))
     }
 
     private func ask<V>(_ slot: Slot<V>, _ full: Bool) -> ReadAsk {
@@ -1638,9 +1488,7 @@ public final class RavineStore {
     }
 
     /// Whether the store keeps what is read for `key`: a computer's reads only while it is
-    /// present, its record also while a present computer was forked from it, as
-    /// `pruneComputers` keeps them. A read of the engine as a whole is kept while a state is
-    /// shown.
+    /// present, its record also while a present computer was forked from it.
     private func keeps(_ key: ReadKey) -> Bool {
         guard let p = projection else { return false }
         guard let c = key.computer else { return true }
@@ -1649,65 +1497,66 @@ public final class RavineStore {
         return ancestorsOfPresent(Set(p.computers.map(\.id))).contains(c)
     }
 
-    /// Starts read `n` of `key` on connection `c`, in the connection's queue.
-    private func dispatch(_ key: ReadKey, _ n: ReadNumber, full: Bool, on c: EngineConnection) {
+    /// Single source mapping each `ReadKey` to its `Slot`, fetch closure, and post-settle hook,
+    /// serving both `ask` and follow-up `dispatch`.
+    @discardableResult
+    private func route(_ key: ReadKey, _ action: ReadAction) -> ReadNumber? {
+        func step<V: Sendable & Equatable>(
+            _ slot: Slot<V>, kept: @escaping (Result<V, RavineError>) -> Void = { _ in },
+            _ body: @escaping @Sendable (any RavineClientProtocol) throws(RavineError) -> V
+        ) -> ReadNumber? {
+            switch action {
+            case .ask(let full, let c):
+                let asked = ask(slot, full)
+                if case .start(let n, _) = asked { carry(key, n, c, slot, kept: kept, body) }
+                return asked.number
+            case .run(let n, _, let c):
+                carry(key, n, c, slot, kept: kept, body)
+                return nil
+            }
+        }
+        func stepRecord(_ computer: UInt64?) -> ReadNumber? {
+            switch action {
+            case .ask(let full, let c):
+                let asked = ask(recordSlot(computer), full)
+                if case .start(let n, let f) = asked { carryRecord(computer, n, full: f, on: c) }
+                return asked.number
+            case .run(let n, let full, let c):
+                carryRecord(computer, n, full: full, on: c)
+                return nil
+            }
+        }
         switch key {
         case .engineStatus:
-            carry(key, n, c, slot(\.engineStatus), kept: { result in
-                if case .success(let status) = result {
-                    self.fleetRecorderStatus = status
-                    self.updateFleetSummary()
-                }
-            }) { client throws(RavineError) in try client.engineStatus() }
-        case .engineRecord:
-            carryRecord(nil, n, full: full, on: c)
-        case .checkpoints(let id):
-            carry(key, n, c, slot(\.checkpointsByComputer, id)) { client throws(RavineError) in try client.checkpointsList(computer: id) }
-        case .records(let id):
-            carryRecord(id, n, full: full, on: c)
-        case .recordHead(let id):
-            carry(key, n, c, slot(\.recordHeadByComputer, id)) { client throws(RavineError) in try client.recordHead(computer: id) }
+            return step(slot(\.engineStatus), kept: { result in
+                if case .success(let status) = result { self.fleetRecorderStatus = status; self.updateFleetSummary() }
+            }) { c throws(RavineError) in try c.engineStatus() }
+        case .engineRecord: return stepRecord(nil)
+        case .checkpoints(let id): return step(slot(\.checkpointsByComputer, id)) { c throws(RavineError) in try c.checkpointsList(computer: id) }
+        case .records(let id): return stepRecord(id)
+        case .recordHead(let id): return step(slot(\.recordHeadByComputer, id)) { c throws(RavineError) in try c.recordHead(computer: id) }
         case .recordVerify(let id):
-            carry(key, n, c, slot(\.recordVerifyByComputer, id), kept: { result in
-                self.recordVerifySettled(result, computer: id)
-            }) { client throws(RavineError) in try client.recordVerify(computer: id) }
-        case .opinions(let id):
-            carry(key, n, c, slot(\.opinionsByComputer, id)) { client throws(RavineError) in
-                try client.recordOpinions(computer: id, limit: nil, afterLine: nil)
+            return step(slot(\.recordVerifyByComputer, id), kept: { self.recordVerifySettled($0, computer: id) }) {
+                c throws(RavineError) in try c.recordVerify(computer: id)
             }
-        case .hosts(let id):
-            carry(key, n, c, slot(\.hostsByComputer, id)) { client throws(RavineError) in try client.networkListHosts(computer: id) }
+        case .opinions(let id): return step(slot(\.opinionsByComputer, id)) { c throws(RavineError) in try c.recordOpinions(computer: id, limit: nil, afterLine: nil) }
+        case .hosts(let id): return step(slot(\.hostsByComputer, id)) { c throws(RavineError) in try c.networkListHosts(computer: id) }
         case .sshInfo(let id):
-            carry(key, n, c, slot(\.sshInfoByComputer, id), kept: { _ in
-                self.updateFleetSummary()
-            }) { client throws(RavineError) in try client.computersSshInfo(computer: id) }
+            return step(slot(\.sshInfoByComputer, id), kept: { _ in self.updateFleetSummary() }) { c throws(RavineError) in try c.computersSshInfo(computer: id) }
         case .receipts(let q):
-            carry(key, n, c, slot(\.receiptsByQuery, q)) { client throws(RavineError) in
-                try client.receiptsList(computer: q.computer, sinceNs: q.sinceNs, untilNs: q.untilNs)
-            }
+            return step(slot(\.receiptsByQuery, q)) { c throws(RavineError) in try c.receiptsList(computer: q.computer, sinceNs: q.sinceNs, untilNs: q.untilNs) }
         case .receipt(let receipt):
-            carry(key, n, c, receiptSlot(receipt)) { client throws(RavineError) in
+            return step(receiptSlot(receipt)) { c throws(RavineError) in
                 switch receipt {
-                case .receipt(let id): try client.receiptsGet(receipt: id)
-                case .between(let computer, let from, let to): try client.receiptsGetBetween(computer: computer, from: from, to: to)
+                case .receipt(let id): try c.receiptsGet(receipt: id)
+                case .between(let comp, let from, let to): try c.receiptsGetBetween(computer: comp, from: from, to: to)
                 }
             }
-        case .diff(let d):
-            carry(key, n, c, diffSlot(d)) { client throws(RavineError) in
-                try client.checkpointsDiff(computer: d.computer, from: d.from, to: d.to)
-            }
-        case .extensions:
-            carry(key, n, c, slot(\.extensionList)) { client throws(RavineError) in try client.extensionsList() }
-        case .extensionInspect(let k):
-            carry(key, n, c, slot(\.extensionInspects, k)) { client throws(RavineError) in
-                try client.extensionsInspect(id: k.id, computer: k.computer)
-            }
-        case .trafficPanels:
-            carry(key, n, c, slot(\.trafficPanels)) { client throws(RavineError) in try client.panelsList(where: .traffic) }
-        case .panel(let k):
-            carry(key, n, c, slot(\.panelViews, k)) { client throws(RavineError) in
-                try client.panelsShow(computer: k.computer, extension: k.extension, panel: k.panel)
-            }
+        case .diff(let d): return step(diffSlot(d)) { c throws(RavineError) in try c.checkpointsDiff(computer: d.computer, from: d.from, to: d.to) }
+        case .extensions: return step(slot(\.extensionList)) { c throws(RavineError) in try c.extensionsList() }
+        case .extensionInspect(let k): return step(slot(\.extensionInspects, k)) { c throws(RavineError) in try c.extensionsInspect(id: k.id, computer: k.computer) }
+        case .trafficPanels: return step(slot(\.trafficPanels)) { c throws(RavineError) in try c.panelsList(where: .traffic) }
+        case .panel(let k): return step(slot(\.panelViews, k)) { c throws(RavineError) in try c.panelsShow(computer: k.computer, extension: k.extension, panel: k.panel) }
         }
     }
 
@@ -1725,41 +1574,43 @@ public final class RavineStore {
         }
     }
 
-    /// Reads a record, the engine's own when `computer` is nil, past the lines held now: those
-    /// the read before kept, since only one read of an entry is under way at a time. It goes on
-    /// after the last line held by its seq, never by its time, which a wall clock that stepped
-    /// back would put after lines still to read. A whole read starts from nothing.
+    /// Reads a record, the engine's own when `computer` is nil, past the lines held now.
     private func carryRecord(_ computer: UInt64?, _ n: ReadNumber, full: Bool, on c: EngineConnection) {
         let key: ReadKey = computer.map { .records($0) } ?? .engineRecord
         let slot = recordSlot(computer)
         let before = slot.get()?.value
         let base = full ? nil : before
+        let priorItems: [HistoryBuilder.Item] = computer.map { recordItemsByComputer[$0] ?? [] } ?? engineRecordItems
+        let priorUnplacedTime = computer.flatMap { feeds[$0]?.unplacedUnreadableTime }
+        let priorMayLackLines = before?.mayLackLines
         let query = RecordQuery(computer: computer, afterSeq: base?.lastSeq)
-        let client = c.client
-        let calls = c.calls
+        let client = c.client, calls = c.calls
         spawn {
             let answer = await calls.submit(.read) { () throws(RavineError) -> RecordRead in
-                // A line the app cannot read is kept in its place; the lines around it are read.
-                // Each page is merged as it comes, so the log stays within its bounds while the
-                // read runs: no more than one page past them is ever held. A read that fails
-                // drops what it merged.
-                var log = base ?? RecordLog()
-                var merged = false
-                var update = computer.map { _ in
-                    RecordFeedRead(before: before, base: base, observedAt: Self.recordClockNs())
-                }
+                var log = base ?? RecordLog(), merged = false, rewroteExisting = false
+                let isIncremental = base != nil && before != nil
+                let prevFrontier = base?.lastSeq.map { RecordPosition(seq: $0, sub: 0) }
+                var newEngineEvents: [RecordLine] = []
+                var update = computer.map { _ in RecordFeedRead(before: before, base: base, observedAt: Self.recordClockNs()) }
                 try client.recordEntries(query) { page in
+                    if isIncremental, !rewroteExisting {
+                        for entry in page {
+                            if let prevFrontier, entry.position <= prevFrontier { rewroteExisting = true; break }
+                            if case .line(let line) = entry, case .engineEvent = line.source { newEngineEvents.append(line) }
+                        }
+                    }
                     if log.merge(entries: page) { merged = true }
                     update?.append(page)
                 }
-                // Compared byte for byte off the main actor with the lines held when the read
-                // started, which are still those held when it is kept. A read from those lines
-                // compares only the lines it brought; a whole read compares every line, each
-                // with `memcmp`.
                 let changed = base != nil ? merged : !log.sameBytes(as: before)
-                update?.finish(log: log, changed: changed)
-                let items = (changed || before == nil) ? HistoryBuilder.recordItems(log.lines) : nil
-                return RecordRead(log: log, items: items, changed: changed, feed: update)
+                let nowNs = Self.recordClockNs()
+                update?.finish(log: log, changed: changed, computerId: computer,
+                               priorUnplacedUnreadableTime: priorUnplacedTime, apertureNowNs: nowNs)
+                let (items, historyDirty) = Self.nextRecordItems(
+                    log: log, changed: changed, beforeNil: before == nil,
+                    incremental: isIncremental && !rewroteExisting,
+                    priorItems: priorItems, priorMayLackLines: priorMayLackLines, newEngineEvents: newEngineEvents)
+                return RecordRead(log: log, items: items, changed: changed, historyDirty: historyDirty, feed: update, apertureNowNs: nowNs)
             }
             var droppedLines = false
             let settled = self.settle(key, n, c, slot, answer.map(\.log)) { state in
@@ -1770,32 +1621,45 @@ public final class RavineStore {
                         if let items = read.items { self.recordItemsByComputer[computer] = items }
                         if let update = read.feed {
                             let feed = self.feed(computer)
-                            self.updateApertureAlerts(feed) {
-                                feed.settle(log: read.log, changed: read.changed, update: update, nowNs: Self.recordClockNs())
-                            }
+                            self.updateApertureAlerts(feed) { feed.settle(log: read.log, changed: read.changed, update: update, nowNs: read.apertureNowNs) }
                         }
                     } else if let items = read.items {
                         self.engineRecordItems = items
                     }
-                case .failure:
-                    // An answer that the engine does not support this drops the lines held.
-                    if before != nil, state.value == nil {
-                        droppedLines = true
-                        if let computer {
-                            self.recordLinesChanged(computer)
-                            self.recordItemsByComputer[computer] = nil
-                            if let feed = self.feeds[computer] {
-                                self.updateApertureAlerts(feed) { feed.clearRecord() }
-                            }
-                        } else {
-                            self.engineRecordItems = []
-                        }
+                case .failure where before != nil && state.value == nil:
+                    droppedLines = true
+                    if let computer {
+                        self.recordLinesChanged(computer)
+                        self.recordItemsByComputer[computer] = nil
+                        if let feed = self.feeds[computer] { self.updateApertureAlerts(feed) { feed.clearRecord() } }
+                    } else {
+                        self.engineRecordItems = []
                     }
+                case .failure: break
                 }
             }
-            let readChanged: Bool = if case .success(let read) = answer { read.changed } else { false }
-            if settled && (readChanged || before == nil || droppedLines) { self.rebuildHistory() }
+            let dirty: Bool = if case .success(let read) = answer { read.historyDirty } else { false }
+            if settled && (dirty || droppedLines) { self.rebuildHistory() }
         }
+    }
+
+    private nonisolated static func nextRecordItems(
+        log: RecordLog, changed: Bool, beforeNil: Bool, incremental: Bool,
+        priorItems: [HistoryBuilder.Item], priorMayLackLines: Bool?, newEngineEvents: [RecordLine]
+    ) -> ([HistoryBuilder.Item]?, Bool) {
+        if !changed && !beforeNil { return (nil, false) }
+        if beforeNil || !incremental { return (HistoryBuilder.recordItems(log.lines), true) }
+        let minSeq = log.lines.first?.seq
+        let evicted = priorItems.first?.recordLineSeq.map { seq in minSeq.map { seq < $0 } ?? true } ?? false
+        if newEngineEvents.isEmpty && !evicted { return (nil, log.mayLackLines != priorMayLackLines) }
+        var next = evicted ? priorItems.filter { $0.recordLineSeq.map { s in minSeq.map { s >= $0 } ?? false } ?? true } : priorItems
+        if !newEngineEvents.isEmpty {
+            let decoder = RecordEventDecoder()
+            for line in newEngineEvents where minSeq.map({ line.seq >= $0 }) ?? false {
+                if let item = HistoryBuilder.recordItem(line, using: decoder) { next.append(item) }
+            }
+        }
+        return (next, true)
     }
 
     private struct RecordRead: Sendable {
@@ -1803,7 +1667,10 @@ public final class RavineStore {
         let items: [HistoryBuilder.Item]?
         /// Whether `log` holds other lines than were held when the read started.
         let changed: Bool
+        /// Whether History items or record completeness changed.
+        let historyDirty: Bool
         let feed: RecordFeedRead?
+        let apertureNowNs: Int64
     }
 
     private nonisolated static func recordClockNs() -> Int64 {
@@ -1843,7 +1710,7 @@ public final class RavineStore {
         slot.put(state)
         kept(state)
         resume([n], kept: true)
-        if case .startNext(let m, let full) = settled { dispatch(key, m, full: full, on: c) }
+        if case .startNext(let m, let full) = settled { route(key, .run(m, full: full, on: c)) }
         return true
     }
 
@@ -1868,22 +1735,15 @@ public final class RavineStore {
             case .oneThenAgain(let n, let m, _): [n, m]
             }
         }
-        note("engineStatus", engineStatus)
-        note("engineRecord", engineRecord)
-        for (c, s) in checkpointsByComputer { note("checkpoints:\(c)", s) }
-        for (c, s) in recordsByComputer { note("records:\(c)", s) }
-        for (c, s) in recordVerifyByComputer { note("verify:\(c)", s) }
-        for (c, s) in recordHeadByComputer { note("head:\(c)", s) }
-        for (c, s) in opinionsByComputer { note("opinions:\(c)", s) }
-        for (c, s) in hostsByComputer { note("hosts:\(c)", s) }
-        for (c, s) in sshInfoByComputer { note("ssh:\(c)", s) }
-        for (q, s) in receiptsByQuery { note("receipts:\(q)", s) }
-        for k in receiptDetailCache.keys { note("receipt:\(k)", receiptDetailCache.peek(k)) }
-        for k in diffCache.keys { note("diff:\(k)", diffCache.peek(k)) }
-        note("extensions", extensionList)
-        for (k, s) in extensionInspects { note("extensionInspect:\(k)", s) }
-        note("trafficPanels", trafficPanels)
-        for (k, s) in panelViews { note("panel:\(k)", s) }
+        func noteAll<K, V>(_ prefix: String, _ d: [K: LoadState<V>]) { for (k, s) in d { note("\(prefix):\(k)", s) } }
+        func noteCache<K, V>(_ prefix: String, _ c: LRUCache<K, LoadState<V>>) { for k in c.keys { note("\(prefix):\(k)", c.peek(k)) } }
+        note("engineStatus", engineStatus); note("engineRecord", engineRecord)
+        note("extensions", extensionList); note("trafficPanels", trafficPanels)
+        noteAll("checkpoints", checkpointsByComputer); noteAll("records", recordsByComputer)
+        noteAll("verify", recordVerifyByComputer); noteAll("head", recordHeadByComputer)
+        noteAll("opinions", opinionsByComputer); noteAll("hosts", hostsByComputer); noteAll("ssh", sshInfoByComputer)
+        noteAll("receipts", receiptsByQuery); noteAll("extensionInspect", extensionInspects); noteAll("panel", panelViews)
+        noteCache("receipt", receiptDetailCache); noteCache("diff", diffCache)
         return (byEntry, Set(readWaiters.keys))
     }
 
@@ -1955,31 +1815,18 @@ public final class RavineStore {
         case between(computer: UInt64, from: UInt64, to: UInt64)
     }
 
-    /// Exports a receipt of the history shown. With `destPath`, the engine writes it there; the
-    /// path is checked and its folder's links resolved off the main actor first. `history` names
-    /// the history the receipt was shown in: once the store shows another, whose receipt of the
-    /// same number is another, the export is refused with `otherHistory`. A caller that keeps a
-    /// receipt's numbers past the moment it read them, as a Save panel does, passes it.
     public func exportReceipt(
         _ receipt: UInt64, format: ExportFormat, includeRecord: Bool = true, includeDiffs: Bool = true,
         destPath: String? = nil, history: String? = nil
     ) async -> Result<ExportOutput, ExportFailure> {
-        await tracked {
-            await self.exportNow(.receipt(receipt), format, includeRecord, includeDiffs, destPath, history)
-        }
+        await tracked { await self.exportNow(.receipt(receipt), format, includeRecord, includeDiffs, destPath, history) }
     }
 
-    /// Exports the span from checkpoint `from` to checkpoint `to` of `computer`, as
-    /// `exportReceipt` exports one receipt, `history` included. `from` may be a checkpoint of a
-    /// computer `computer` was forked from.
     public func exportReceiptBetween(
         computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool = true,
         includeDiffs: Bool = true, destPath: String? = nil, history: String? = nil
     ) async -> Result<ExportOutput, ExportFailure> {
-        await tracked {
-            await self.exportNow(
-                .between(computer: computer, from: from, to: to), format, includeRecord, includeDiffs, destPath, history)
-        }
+        await tracked { await self.exportNow(.between(computer: computer, from: from, to: to), format, includeRecord, includeDiffs, destPath, history) }
     }
 
     private func exportNow(
@@ -1987,14 +1834,10 @@ public final class RavineStore {
         _ shownIn: String?
     ) async -> Result<ExportOutput, ExportFailure> {
         guard case .live(let c) = phase, let history = projection?.history else {
-            toasts.push(.warning, ExportFailure.notConnected.userMessage)
-            return .failure(.notConnected)
+            toasts.push(.warning, ExportFailure.notConnected.userMessage); return .failure(.notConnected)
         }
-        // The connection is pinned to the history shown now, so it would export that history's
-        // receipt of the same number.
         if let shownIn, shownIn != history {
-            toasts.push(.error, ExportFailure.otherHistory.userMessage)
-            return .failure(.otherHistory)
+            toasts.push(.error, ExportFailure.otherHistory.userMessage); return .failure(.otherHistory)
         }
         let client = c.client
         let answer = await c.calls.submit(.read) { () throws(RavineError) -> ExportAnswer in
@@ -2005,31 +1848,22 @@ public final class RavineStore {
                 case .success(let p): path = p
                 }
             }
-            // The receipt's numbers are of the history shown, the one the handle is pinned to:
-            // once the engine has another, the export fails with `historyChanged`.
-            let out: ExportOutput
-            switch target {
+            let out: ExportOutput = switch target {
             case .receipt(let receipt):
-                out = try client.receiptsExport(
-                    receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path)
+                try client.receiptsExport(receipt: receipt, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path)
             case .between(let computer, let from, let to):
-                out = try client.receiptsExportBetween(
-                    computer: computer, from: from, to: to, format: format, includeRecord: includeRecord,
-                    includeDiffs: includeDiffs, destPath: path)
+                try client.receiptsExportBetween(computer: computer, from: from, to: to, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs, destPath: path)
             }
             return .done(out)
         }
         let result: Result<ExportOutput, ExportFailure>
         switch answer {
         case .success(.done(.inlineText)) where !(projection?.history == history && phase.connection?.id == c.id):
-            // The connection shown changed while the text was made: it may not be of the receipt
-            // shown.
             result = .failure(.otherHistory)
         case .success(.done(let out)): result = .success(out)
         case .success(.refused(let f)): result = .failure(f)
         case .failure(let e) where e.code == .historyChanged:
-            replaceConnection(c.id, reason: .historyMismatch)
-            result = .failure(.otherHistory)
+            replaceConnection(c.id, reason: .historyMismatch); result = .failure(.otherHistory)
         case .failure(let e): result = .failure(.engine(e))
         }
         switch result {
@@ -2040,101 +1874,58 @@ public final class RavineStore {
         return result
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Reads the store keeps fresh on its own
-    // -----------------------------------------------------------------------------------------
-
-    /// Reads again what `events` made stale, so Overview and History have what they show. The
-    /// state shown holds the rest: each kind of event says here what it refreshes, if anything.
+    /// Reads again what `events` made stale, deduplicating keys across the batch.
     private func refresh(after events: [EventRecord]) {
+        var keys: [ReadKey] = [], seen = Set<ReadKey>()
+        func add(_ key: ReadKey) { if seen.insert(key).inserted { keys.append(key) } }
+        func addInspects(_ c: UInt64) { for k in extensionInspects.keys where k.computer == c { add(.extensionInspect(k)) } }
         for record in events {
             switch record.event {
-            case .computerAdded(let e):
-                refresh(.checkpoints(e.computer))
-                refresh(.records(e.computer))
-            case .computerCheckpoint(let e):
-                refresh(.checkpoints(e.computer))
+            case .computerAdded(let e): add(.checkpoints(e.computer)); add(.records(e.computer))
+            case .computerCheckpoint(let e): add(.checkpoints(e.computer))
             case .hostAllowed(let c, _), .hostRevoked(let c, _), .hostRead(let c, _), .hostUnread(let c, _),
                  .networkMode(let c, _), .ruleRemoved(let c, _):
-                // Only lists a view asked for are kept fresh.
-                if hostsByComputer[c] != nil { refresh(.hosts(c)) }
-                // What installing an extension there would change depends on its hosts and rules.
-                refreshInspects(computer: c)
-            case .secretAdded, .secretDeleted:
-                // Only the engine's own record holds a secret's events.
-                refresh(.engineRecord)
-            case .operationFinished(_, _, let computer):
-                // An operation's lines are in its computer's record once it ended.
-                if let c = computer, projection?.computer(c) != nil { refresh(.records(c)) }
-            case .computerDropped:
-                // What was read of it goes with it (`pruneComputers`).
-                break
-            case .sessionRegistered, .sessionEvicted, .callRefused:
-                // About connections to the engine: nothing the app reads.
-                break
-            case .ruleAdded(let row):
-                // A rule that allows a host lists it.
-                if hostsByComputer[row.computer] != nil { refresh(.hosts(row.computer)) }
-                refreshInspects(computer: row.computer)
+                if hostsByComputer[c] != nil { add(.hosts(c)) }; addInspects(c)
+            case .secretAdded, .secretDeleted: add(.engineRecord)
+            case .operationFinished(_, _, let c): if let c, projection?.computer(c) != nil { add(.records(c)) }
+            case .ruleAdded(let row): if hostsByComputer[row.computer] != nil { add(.hosts(row.computer)) }; addInspects(row.computer)
             case .extensionRow(let row):
-                // Where it is installed is the state shown's; the list and inspections say it too.
-                if extensionList.answer != nil || extensionList.isLoading { refresh(.extensions) }
-                refreshInspects(computer: row.computer)
+                if extensionList.answer != nil || extensionList.isLoading { add(.extensions) }; addInspects(row.computer)
             case .extensionRowRemoved(let c, _):
-                if extensionList.answer != nil || extensionList.isLoading { refresh(.extensions) }
-                refreshInspects(computer: c)
-            case .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
+                if extensionList.answer != nil || extensionList.isLoading { add(.extensions) }; addInspects(c)
+            case .computerDropped, .sessionRegistered, .sessionEvicted, .callRefused,
+                 .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs, .askUnlisted, .askLine,
                  .askLineClosed, .filesImported, .serviceGranted, .serviceRevoked, .listenersChanged, .portGranted, .portRevoked:
-                // The state shown holds them; a computer's record is read again once the
-                // operation that wrote them ends.
                 break
             }
         }
+        for key in keys { refresh(key) }
     }
 
-    /// Reads again the inspections a view asked for with `computer` named: what installing an
-    /// extension there would change.
-    private func refreshInspects(computer c: UInt64) {
-        for key in extensionInspects.keys where key.computer == c { refresh(.extensionInspect(key)) }
-    }
-
-    // -----------------------------------------------------------------------------------------
     // History
-    // -----------------------------------------------------------------------------------------
-
-    /// What History is built from, read on the main actor: each part a value, copied in O(1).
     private struct HistoryInputs: Sendable {
         let itemsByComputer: [UInt64: [HistoryBuilder.Item]]
         let engineItems: [HistoryBuilder.Item]
         let liveEvents: [EventRecord]
         let projection: RavineProjection?
         let names: [UInt64: String]
-        /// The engine's own record is read and holds every line: none cut, none unreadable.
         let engineRecordWhole: Bool
-        /// Computers whose record is read but may lack lines: cut, or holding a line the app
-        /// cannot read, which may be one of their events.
         let lackingComputers: Set<UInt64>
     }
 
     private struct HistoryBuilt: Sendable {
-        let entries: [HistoryEntry]
-        let lacksEvents: Bool
-        let named: [UInt64: String]
+        let entries: [HistoryEntry]; let lacksEvents: Bool; let named: [UInt64: String]
     }
 
-    /// Builds History again from what is read now. The build walks every event of every record
-    /// held, so it runs off the main actor, one at a time: one asked for while another runs
-    /// starts when that one lands, from what is read then. A build lands only in the history it
-    /// was asked in.
     func rebuildHistory() {
+        if deferringHistoryRebuild { deferredHistoryRebuildNeeded = true; return }
         historyAsked += 1
         if historyBuild == nil { startHistoryBuild() }
     }
 
     private func startHistoryBuild() {
-        let asked = historyAsked
-        let generation = historyGeneration
+        let asked = historyAsked, generation = historyGeneration
         let inputs = HistoryInputs(
             itemsByComputer: recordItemsByComputer, engineItems: engineRecordItems, liveEvents: liveEvents,
             projection: projection, names: observedComputerNames,
@@ -2148,13 +1939,11 @@ public final class RavineStore {
                 if built.lacksEvents != self.historyLacksEvents { self.historyLacksEvents = built.lacksEvents }
                 if built.named != self.historyComputerNames { self.historyComputerNames = built.named }
             }
-            self.historyLanded = asked
-            self.historyBuild = nil
+            self.historyLanded = asked; self.historyBuild = nil
             if self.historyAsked > asked { self.startHistoryBuild() }
         }
     }
 
-    /// Waits until History holds what was read, and the state shown, before this call.
     func historySettled() async {
         let asked = historyAsked
         while historyLanded < asked, let build = historyBuild { await build.value }
@@ -2162,58 +1951,35 @@ public final class RavineStore {
 
     @concurrent
     private nonisolated static func buildHistory(_ inputs: HistoryInputs) async -> HistoryBuilt {
-        // An event is kept once, from the first line that holds it: a computer's lines first,
-        // then the engine's own, which hold the same fields for the events of each computer.
         let items = inputs.itemsByComputer.keys.sorted().flatMap { inputs.itemsByComputer[$0] ?? [] } + inputs.engineItems
-        // A record that may lack lines may lack an event that changed what is known of its
-        // computer: what came before it is not carried past it.
         var complete = Set(inputs.itemsByComputer.keys).subtracting(inputs.lackingComputers)
-        // The engine's own record holds every event: read whole, it holds every computer's.
         if inputs.engineRecordWhole { complete.formUnion(inputs.names.keys) }
         let entries = HistoryBuilder.build(
             recordItems: items, liveEvents: inputs.liveEvents, projection: inputs.projection, names: inputs.names,
             completeComputers: complete)
-        var named: [UInt64: String] = [:]
-        var secretsAdded = Set<UInt64>()
-        var computersAdded = Set<UInt64>()
+        var named: [UInt64: String] = [:], secretsAdded = Set<UInt64>(), computersAdded = Set<UInt64>()
         for event in items.lazy.map(\.event) + inputs.liveEvents.lazy.map(\.event) {
             switch event {
             case .secretAdded(let s, _): secretsAdded.insert(s)
-            case .computerAdded(let e):
-                computersAdded.insert(e.computer)
-                named[e.computer] = e.name
+            case .computerAdded(let e): computersAdded.insert(e.computer); named[e.computer] = e.name
             default: break
             }
         }
-        return HistoryBuilt(
-            entries: entries,
-            lacksEvents: lacksEvents(inputs, secretsAdded: secretsAdded, computersAdded: computersAdded),
-            named: named)
+        return HistoryBuilt(entries: entries, lacksEvents: lacksEvents(inputs, secretsAdded: secretsAdded, computersAdded: computersAdded), named: named)
     }
 
-    /// Whether the shown state holds what no event read explains: a secret whose adding is in
-    /// no record line or event read, or a dropped computer whose record was never read and
-    /// whose setup is in none. The engine's own record holds both once it is read.
-    private nonisolated static func lacksEvents(
-        _ inputs: HistoryInputs, secretsAdded: Set<UInt64>, computersAdded: Set<UInt64>
-    ) -> Bool {
+    private nonisolated static func lacksEvents(_ inputs: HistoryInputs, secretsAdded: Set<UInt64>, computersAdded: Set<UInt64>) -> Bool {
         guard let p = inputs.projection else { return false }
         if p.secrets.contains(where: { !secretsAdded.contains($0.id) }) { return true }
         let present = Set(p.computers.map(\.id))
-        return inputs.names.keys.contains {
-            !present.contains($0) && inputs.itemsByComputer[$0] == nil && !computersAdded.contains($0)
-        }
+        return inputs.names.keys.contains { !present.contains($0) && inputs.itemsByComputer[$0] == nil && !computersAdded.contains($0) }
     }
 
-    /// History as shown: every entry, or one computer's when `historyFilter` is set.
     public var visibleHistory: [HistoryEntry] {
         guard let filter = historyFilter else { return historyEntries }
         return historyEntries.filter { $0.computer == filter }
     }
 
-    /// Whether History may lack entries: the engine's own record or a computer's is not read,
-    /// could not be read, holds a line the app cannot read, or was cut to its limit; events went
-    /// by that the store does not hold; or the shown state holds what no event read explains.
     public var historyIsPartial: Bool {
         guard let p = projection else { return true }
         if liveEventsSkipped || historyLacksEvents { return true }
@@ -2221,56 +1987,34 @@ public final class RavineStore {
             guard let state, let log = state.value else { return true }
             return state.error != nil || state.unsupportedReason != nil || log.mayLackLines
         }
-        if partial(engineRecord) { return true }
-        return p.computers.contains { partial(recordsByComputer[$0.id]) }
+        return partial(engineRecord) || p.computers.contains { partial(recordsByComputer[$0.id]) }
     }
 
-    // -----------------------------------------------------------------------------------------
     // Navigation
-    // -----------------------------------------------------------------------------------------
-
-    /// Opens Overview, in `mode` when one is given.
-    public func showOverview(_ mode: OverviewMode? = nil) {
-        if let mode { overviewMode = mode }
-        activeView = .overview
-    }
-
+    public func showOverview(_ mode: OverviewMode? = nil) { if let mode { overviewMode = mode }; activeView = .overview }
     public func openComputer(_ id: UInt64) {
         guard projection?.computer(id) != nil else { return }
-        scopeByComputer[id] = .live
+        if scopeByComputer[id] != .live { scopeByComputer[id] = .live }
         activeView = .computer(id)
     }
-
-    /// Opens a computer scoped to a receipt. A span that names no checkpoint, or the same one
-    /// twice, or a computer that is gone, opens nothing.
     @discardableResult
     public func openReceipt(computer id: UInt64, span: ReceiptSpan) -> Bool {
         guard span.isValid, projection?.computer(id) != nil else { return false }
-        scopeByComputer[id] = .receipt(span)
+        let target = ComputerScope.receipt(span)
+        if scopeByComputer[id] != target { scopeByComputer[id] = target }
         activeView = .computer(id)
         return true
     }
-
-    /// Shows computer `id` live again. A computer the state shown does not hold keeps nothing.
     public func returnToLive(computer id: UInt64) {
         guard projection?.computer(id) != nil else { return }
-        scopeByComputer[id] = .live
+        if scopeByComputer[id] != .live { scopeByComputer[id] = .live }
     }
-
-    public func scope(of id: UInt64) -> ComputerScope {
-        scopeByComputer[id] ?? .live
-    }
-
-    /// Picks the lens computer `id` shows. A computer the state shown does not hold keeps
-    /// nothing.
+    public func scope(of id: UInt64) -> ComputerScope { scopeByComputer[id] ?? .live }
     public func selectLens(_ lens: ComputerLens, computer id: UInt64) {
         guard projection?.computer(id) != nil else { return }
-        lensByComputer[id] = lens
+        if lensByComputer[id] != lens { lensByComputer[id] = lens }
     }
-
-    public func lens(of id: UInt64) -> ComputerLens {
-        lensByComputer[id] ?? .record
-    }
+    public func lens(of id: UInt64) -> ComputerLens { lensByComputer[id] ?? .record }
 
     // -----------------------------------------------------------------------------------------
     // Tabs
@@ -2346,15 +2090,17 @@ extension RavineStore: EngineSessionDelegate {
         let fresh = events.records.filter { $0.seq > p.seq }
         noteOperations(fresh)
         liveEvents.append(contentsOf: fresh)
+        var evictedLive = false
         if liveEvents.count > Self.liveEventsCapacity {
             liveEvents.removeFirst(liveEvents.count - Self.liveEventsCapacity)
             liveEventsSkipped = true
+            evictedLive = true
         }
         forgetLastEnds(changedFrom: p, to: snapshot)
         show(snapshot)
         settleActions()
         refresh(after: fresh)
-        projectionChanged()
+        projectionChanged(rebuildHistory: evictedLive || fresh.contains { $0.event.affectsHistory })
     }
 
     /// The state read again on the same connection: its reads go on (`M5`), and how the

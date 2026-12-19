@@ -131,15 +131,16 @@ public struct MatcherOpinion: Equatable, Hashable, Sendable {
     }
 
     private static func uint32(_ raw: Any?) -> UInt32? {
-        guard let num = raw as? NSNumber else { return nil }
-        let v = num.int64Value
-        guard v >= 0, v <= Int64(UInt32.max) else { return nil }
+        guard let v = uint64(raw), v <= UInt64(UInt32.max) else { return nil }
         return UInt32(v)
     }
 
     private static func uint64(_ raw: Any?) -> UInt64? {
-        guard let num = raw as? NSNumber else { return nil }
-        guard num.int64Value >= 0 else { return nil }
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(num),
+              num.doubleValue >= 0
+        else { return nil }
         return num.uint64Value
     }
 }

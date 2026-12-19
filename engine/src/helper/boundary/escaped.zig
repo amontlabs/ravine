@@ -66,6 +66,19 @@ pub const Detector = struct {
         d.det.deinit(gpa);
     }
 
+    pub fn reset(d: *Detector) void {
+        const opts = d.un.opts;
+        std.crypto.secureZero(u8, d.batch[0..d.batch_len]);
+        std.crypto.secureZero(u8, &d.un.buf);
+        d.un = .{ .opts = opts };
+        d.det.reset();
+        d.escapes = .empty;
+        d.pos = 0;
+        d.batch_len = 0;
+        d.found_escaped = false;
+        d.found_any = false;
+    }
+
     pub fn feed(d: *Detector, bytes: []const u8) void {
         d.un.feed(bytes, d);
         d.flush();
@@ -150,89 +163,161 @@ pub const Detector = struct {
 /// the text it came from are written `*`, line breaks left where they are. The value as it is is
 /// left to `redact.redactWhole`, which runs after.
 pub fn redactWhole(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!void {
-    var v: View = .{ .gpa = gpa };
-    defer v.deinit();
+    _ = try redactWholeRun(gpa, set, text, removals, opts);
+}
+
+const stack_view_max = 8192;
+
+fn redactWholeRun(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!bool {
+    if (text.len <= stack_view_max) return @call(.never_inline, redactWholeStack, .{ gpa, set, text, removals, opts });
+    return redactWholeHeap(gpa, set, text, removals, opts);
+}
+
+fn redactWholeStack(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!bool {
+    var bytes_buf: [stack_view_max]u8 = undefined;
+    var from_buf: [stack_view_max]u16 = undefined;
+    var meta_buf: [stack_view_max]u8 = undefined;
+    return redactWholeWith(u16, gpa, set, text, removals, opts, bytes_buf[0..text.len], from_buf[0..text.len], meta_buf[0..text.len]);
+}
+
+fn redactWholeHeap(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!bool {
+    const bytes_buf = try gpa.alloc(u8, text.len);
+    defer gpa.free(bytes_buf);
+    const from_buf = try gpa.alloc(u32, text.len);
+    defer gpa.free(from_buf);
+    const meta_buf = try gpa.alloc(u8, text.len);
+    defer gpa.free(meta_buf);
+    return redactWholeWith(u32, gpa, set, text, removals, opts, bytes_buf, from_buf, meta_buf);
+}
+
+fn redactWholeWith(
+    comptime From: type,
+    gpa: std.mem.Allocator,
+    set: *const match.Set,
+    text: []u8,
+    removals: *redact.Removals,
+    opts: Options,
+    bytes_buf: []u8,
+    from_buf: []From,
+    meta_buf: []u8,
+) error{OutOfMemory}!bool {
+    var v: BufView(From) = .{ .bytes = bytes_buf, .from = from_buf, .meta = meta_buf };
+    defer std.crypto.secureZero(u8, bytes_buf[0..v.len]);
     var un: Unescaper = .{ .opts = opts };
     un.feed(text, &v);
     un.finish(&v);
-    if (v.failed) return error.OutOfMemory;
-    // Nothing escaped in the text: the view is the text, and the plain search covers it.
-    if (std.mem.findScalar(bool, v.escaped.items, true) == null) return;
-    const verifiers = try gpa.alloc(match.Verifier, set.forms.len);
-    defer gpa.free(verifiers);
+    if (!v.any_escaped) return false;
+    var stack_verifiers: [64]match.Verifier = undefined;
+    const heap_verifiers = if (set.forms.len <= stack_verifiers.len) null else try gpa.alloc(match.Verifier, set.forms.len);
+    defer if (heap_verifiers) |hv| gpa.free(hv);
+    const verifiers = heap_verifiers orelse stack_verifiers[0..set.forms.len];
     var m = match.Matcher.init(set, verifiers);
     var sink: InPlace = .{ .set = set, .gpa = gpa };
-    defer sink.regions.deinit(gpa);
-    m.feed(v.bytes.items, &sink);
+    defer sink.deinit();
+    m.feed(bytes_buf[0..v.len], &sink);
     if (sink.failed) return error.OutOfMemory;
-    // A region of overlapping matches is one value: written `*` whole when any byte of it came
-    // from an escape, or left whole to the plain search when none did.
-    for (sink.regions.items) |reg| {
-        const span = v.escaped.items[@intCast(reg.at)..@intCast(reg.end)];
-        if (std.mem.findScalar(bool, span, true) == null) continue;
-        const from = v.from.items[@intCast(reg.at)];
-        const to = v.to.items[@intCast(reg.end - 1)];
+    for (sink.slice()) |reg| {
+        const start: usize = @intCast(reg.at);
+        const end: usize = @intCast(reg.end);
+        const any = for (meta_buf[start..end]) |mb| {
+            if (mb & 0x80 != 0) break true;
+        } else false;
+        if (!any) continue;
+        const from: u32 = from_buf[start];
+        const to: u32 = @as(u32, from_buf[end - 1]) + (meta_buf[end - 1] & 0x7f);
         for (text[from..to]) |*c| {
             if (c.* != '\r' and c.* != '\n') c.* = '*';
         }
         removals.noteEscaped(reg.secret, from, to - from);
     }
+    return v.nested_trigger;
 }
 
-const View = struct {
-    gpa: std.mem.Allocator,
-    bytes: std.ArrayList(u8) = .empty,
-    from: std.ArrayList(u32) = .empty,
-    to: std.ArrayList(u32) = .empty,
-    escaped: std.ArrayList(bool) = .empty,
-    failed: bool = false,
+fn BufView(comptime From: type) type {
+    return struct {
+        bytes: []u8,
+        from: []From,
+        meta: []u8, // bit 7 = escaped, bits 0..6 = to - from
+        len: usize = 0,
+        any_escaped: bool = false,
+        nested_trigger: bool = false,
 
-    pub fn view(v: *View, b: u8, from: u64, to: u64, escaped: bool) void {
-        v.bytes.append(v.gpa, b) catch {
-            v.failed = true;
-            return;
-        };
-        v.from.append(v.gpa, @intCast(from)) catch {
-            v.failed = true;
-        };
-        v.to.append(v.gpa, @intCast(to)) catch {
-            v.failed = true;
-        };
-        v.escaped.append(v.gpa, escaped) catch {
-            v.failed = true;
-        };
-    }
+        pub fn view(v: *@This(), b: u8, from: u64, to: u64, escaped: bool) void {
+            if (v.len >= v.bytes.len) return;
+            v.bytes[v.len] = b;
+            v.from[v.len] = @intCast(from);
+            v.meta[v.len] = @as(u8, @intCast(to - from)) | (if (escaped) @as(u8, 0x80) else 0);
+            if (escaped) {
+                v.any_escaped = true;
+                if (b == '%' or b == '\\' or b == '&') v.nested_trigger = true;
+            }
+            v.len += 1;
+        }
 
-    fn deinit(v: *View) void {
-        std.crypto.secureZero(u8, v.bytes.items);
-        v.bytes.deinit(v.gpa);
-        v.from.deinit(v.gpa);
-        v.to.deinit(v.gpa);
-        v.escaped.deinit(v.gpa);
-    }
-};
+        pub fn viewRun(v: *@This(), run: []const u8, from: u64, dropped: bool) void {
+            const n = @min(run.len, v.bytes.len - v.len);
+            if (n == 0) return;
+            @memcpy(v.bytes[v.len..][0..n], run[0..n]);
+            const base: From = @intCast(from);
+            for (0..n) |j| {
+                v.from[v.len + j] = base + @as(From, @intCast(j));
+                v.meta[v.len + j] = 1;
+            }
+            if (dropped) {
+                v.meta[v.len] |= 0x80;
+                v.any_escaped = true;
+            }
+            v.len += n;
+        }
+    };
+}
 
 const InPlace = struct {
     set: *const match.Set,
     gpa: std.mem.Allocator,
-    regions: std.ArrayList(Region) = .empty,
+    stack: [32]Region = undefined,
+    stack_len: usize = 0,
+    overflow: std.ArrayList(Region) = .empty,
+    use_overflow: bool = false,
     failed: bool = false,
 
     const Region = struct { secret: u32, at: u64, end: u64 };
+
+    fn deinit(p: *InPlace) void {
+        p.overflow.deinit(p.gpa);
+    }
+
+    fn slice(p: *const InPlace) []const Region {
+        return if (p.use_overflow) p.overflow.items else p.stack[0..p.stack_len];
+    }
 
     pub fn mask(p: *InPlace, at: u64, form: u32, offset: u32, len: u32) void {
         _ = offset;
         const secret = p.set.forms[form].secret;
         const end = at + len;
-        if (p.regions.items.len > 0) {
-            const last = &p.regions.items[p.regions.items.len - 1];
+        const cur: []Region = if (p.use_overflow) p.overflow.items else p.stack[0..p.stack_len];
+        if (cur.len > 0) {
+            const last = &cur[cur.len - 1];
             if (last.secret == secret and at <= last.end and end >= last.at) {
                 last.at = @min(last.at, at);
                 last.end = @max(last.end, end);
                 return;
             }
         }
-        p.regions.append(p.gpa, .{ .secret = secret, .at = at, .end = end }) catch {
+        const reg: Region = .{ .secret = secret, .at = at, .end = end };
+        if (!p.use_overflow) {
+            if (p.stack_len < p.stack.len) {
+                p.stack[p.stack_len] = reg;
+                p.stack_len += 1;
+                return;
+            }
+            p.overflow.appendSlice(p.gpa, p.stack[0..p.stack_len]) catch {
+                p.failed = true;
+                return;
+            };
+            p.use_overflow = true;
+        }
+        p.overflow.append(p.gpa, reg) catch {
             p.failed = true;
         };
     }
@@ -240,20 +325,48 @@ const InPlace = struct {
     pub fn trail(_: *InPlace, _: u64, _: u32) void {}
 };
 
-/// The three searches of text held whole, in the order that keeps it readable: the two views
-/// first, so an escaped value is written `*` whole, then the bytes as they are.
+/// The searches of text held whole, in the order that keeps it readable: the escape and hex views
+/// first (skipped when a single-pass trigger pre-check shows they cannot decode anything), then
+/// the bytes as they are.
 pub fn redactAll(gpa: std.mem.Allocator, set: *const match.Set, text: []u8, removals: *redact.Removals, opts: Options) error{OutOfMemory}!void {
-    var one = opts;
-    one.nest = false;
-    try redactWhole(gpa, set, text, removals, one);
-    var two = opts;
-    two.nest = true;
-    try redactWhole(gpa, set, text, removals, two);
-    var hex = opts;
-    hex.hex = true;
-    try redactWhole(gpa, set, text, removals, hex);
-    hex.hex_odd = true;
-    try redactWhole(gpa, set, text, removals, hex);
+    if (text.len == 0) return;
+    var has_esc = false;
+    var has_hex_pair = false;
+    var prev_hex = false;
+    for (text) |ch| {
+        switch (ch) {
+            '%', '\\', '&', 0 => {
+                has_esc = true;
+                prev_hex = false;
+            },
+            '\r', '\n' => {
+                if (opts.lines) has_esc = true;
+                prev_hex = false;
+            },
+            '0'...'9', 'a'...'f', 'A'...'F' => {
+                if (prev_hex) has_hex_pair = true;
+                prev_hex = true;
+            },
+            else => prev_hex = false,
+        }
+    }
+    if (has_esc) {
+        var one = opts;
+        one.nest = false;
+        const need_nest = try redactWholeRun(gpa, set, text, removals, one);
+        if (need_nest) {
+            var two = opts;
+            two.nest = true;
+            _ = try redactWholeRun(gpa, set, text, removals, two);
+        }
+    }
+    if (has_hex_pair) {
+        var hex = opts;
+        hex.hex = true;
+        _ = try redactWholeRun(gpa, set, text, removals, hex);
+        hex.hex_odd = true;
+        _ = try redactWholeRun(gpa, set, text, removals, hex);
+    }
     try redact.redactWhole(gpa, set, text, removals);
 }
 

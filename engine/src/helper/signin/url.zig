@@ -361,28 +361,32 @@ fn ipv6IsPublic(g: [8]u16) bool {
 
 pub const DecodeError = error{ TooLong, BadPercent };
 
+fn nextDecodedByte(src: []const u8, i: *usize, plus_as_space: bool) DecodeError!u8 {
+    var byte = src[i.*];
+    if (byte == '%') {
+        if (src.len - i.* < 3) return error.BadPercent;
+        const hi = std.fmt.charToDigit(src[i.* + 1], 16) catch return error.BadPercent;
+        const lo = std.fmt.charToDigit(src[i.* + 2], 16) catch return error.BadPercent;
+        byte = hi * 16 + lo;
+        i.* += 3;
+    } else {
+        if (plus_as_space and byte == '+') byte = ' ';
+        i.* += 1;
+    }
+    if (byte < 0x20 or byte == 0x7f) return error.BadPercent;
+    return byte;
+}
+
 /// The bytes of a query's name or value, `%XX` undone and `+` read as a space, as a form is.
 /// Every decoded byte is one the link could have held written plain: none below 0x20 or 0x7f,
 /// which a hostile `%0d%0a` or `%00` would be.
 pub fn decode(dst: []u8, src: []const u8) DecodeError![]u8 {
     var n: usize = 0;
     var i: usize = 0;
-    while (i < src.len) {
-        var byte = src[i];
-        if (byte == '%') {
-            if (src.len - i < 3) return error.BadPercent;
-            const hi = std.fmt.charToDigit(src[i + 1], 16) catch return error.BadPercent;
-            const lo = std.fmt.charToDigit(src[i + 2], 16) catch return error.BadPercent;
-            byte = hi * 16 + lo;
-            i += 3;
-        } else {
-            if (byte == '+') byte = ' ';
-            i += 1;
-        }
-        if (byte < 0x20 or byte == 0x7f) return error.BadPercent;
+    while (i < src.len) : (n += 1) {
+        const byte = try nextDecodedByte(src, &i, true);
         if (n == dst.len) return error.TooLong;
         dst[n] = byte;
-        n += 1;
     }
     return dst[0..n];
 }
@@ -390,18 +394,7 @@ pub fn decode(dst: []u8, src: []const u8) DecodeError![]u8 {
 fn decodedLen(src: []const u8) Error!usize {
     var n: usize = 0;
     var i: usize = 0;
-    while (i < src.len) : (n += 1) {
-        if (src[i] == '%') {
-            if (src.len - i < 3) return error.BadPercent;
-            const hi = std.fmt.charToDigit(src[i + 1], 16) catch return error.BadPercent;
-            const lo = std.fmt.charToDigit(src[i + 2], 16) catch return error.BadPercent;
-            const byte = hi * 16 + lo;
-            if (byte < 0x20 or byte == 0x7f) return error.BadPercent;
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
+    while (i < src.len) : (n += 1) _ = nextDecodedByte(src, &i, false) catch return error.BadPercent;
     return n;
 }
 

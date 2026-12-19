@@ -1,7 +1,7 @@
 // Reads the steps of the plan's history from a git repository: the first-parent chain of HEAD, one
 // step per commit that changed an entry's file or notes.
 
-import { PATHSPECS, entryPath } from './paths.js';
+import { entryPath } from './paths.js';
 
 // At most three git processes start, whatever the number of commits: is-shallow, log, cat-file.
 const BUFFER = 1024 * 1024 * 1024;
@@ -12,6 +12,54 @@ const BUFFER = 1024 * 1024 * 1024;
  * one committed.
  */
 export const HISTORY_ENV = Object.freeze({ GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' });
+
+/** @type {Map<string, string | null>} */
+const EXEC_CACHE = new Map();
+
+/**
+ * Resolves `bin` across `pathEnv`, skipping unreadable directories, and preferring direct
+ * Xcode/CLT git on Darwin when `!process.env.DEVELOPER_DIR` and PATH resolves `/usr/bin/git`.
+ * @param {string} bin @param {string} [pathEnv] @returns {string | null}
+ */
+export function resolveExec(bin, pathEnv = process.env.PATH ?? '') {
+  if (!bin) return null;
+  const cacheKey = `${bin}\0${pathEnv}\0${process.env.DEVELOPER_DIR ?? ''}`;
+  if (EXEC_CACHE.has(cacheKey)) return EXEC_CACHE.get(cacheKey) ?? null;
+  const { accessSync, constants } = process.getBuiltinModule('node:fs');
+  const { delimiter, join } = process.getBuiltinModule('node:path');
+  const canExec = (/** @type {string} */ p) => {
+    try {
+      accessSync(p, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** @type {string | null} */
+  let found = null;
+  if (bin.includes('/')) {
+    found = canExec(bin) ? bin : null;
+  } else {
+    for (const dir of pathEnv.split(delimiter)) {
+      if (!dir) continue;
+      const candidate = join(dir, bin);
+      if (canExec(candidate)) {
+        found = candidate;
+        break;
+      }
+    }
+    if (found === '/usr/bin/git' && bin === 'git' && process.platform === 'darwin' && !process.env.DEVELOPER_DIR) {
+      for (const direct of ['/Applications/Xcode.app/Contents/Developer/usr/bin/git', '/Library/Developer/CommandLineTools/usr/bin/git']) {
+        if (canExec(direct)) {
+          found = direct;
+          break;
+        }
+      }
+    }
+  }
+  EXEC_CACHE.set(cacheKey, found);
+  return found;
+}
 
 /**
  * The steps of the repository at `root`, as of `ref` (HEAD unless given), oldest first, and whether it is a shallow clone. Each step is
@@ -25,16 +73,18 @@ export const HISTORY_ENV = Object.freeze({ GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLAC
 export function readSteps(root, ref = 'HEAD') {
   // Looked up here and not imported, so that nothing that imports this folder has a `node:` import.
   const { execFileSync } = process.getBuiltinModule('node:child_process');
-  const git = (args, input) => execFileSync('git', ['-C', root, ...args], { input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: BUFFER, env: { ...process.env, ...HISTORY_ENV } });
+  const gitBin = resolveExec('git', process.env.PATH);
+  if (!gitBin) return { steps: [], shallow: false };
+  const git = (/** @type {string[]} */ args, /** @type {string | undefined} */ input = undefined) =>
+    execFileSync(gitBin, ['-C', root, ...args], { input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: BUFFER, env: { ...process.env, ...HISTORY_ENV } });
   try {
-    const shallow = git(['rev-parse', '--is-shallow-repository']).toString().trim() === 'true';
+    const shallow = execFileSync(gitBin, ['-C', root, 'rev-parse', '--is-shallow-repository'], { stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: BUFFER, env: { ...process.env, ...HISTORY_ENV } }).toString().trim() === 'true';
     // `-z` keeps a path with a newline or a quote whole; `--no-renames` turns a move into a delete and an add.
-    const log = git(['log', '--first-parent', '-m', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--root', '--format=%x01%H %ct', ref, '--', ...PATHSPECS]).toString('utf8');
+    const log = execFileSync(gitBin, ['-C', root, 'log', '--first-parent', '-m', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--root', '--format=%x01%H %ct', ref, '--', ':(top)plan'], { stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: BUFFER, env: { ...process.env, ...HISTORY_ENV } }).toString('utf8');
     /** @type {{ commit: string, date: string, changes: { path: string, status: string, old: string, now: string }[] }[]} */
     const commits = [];
     const tokens = log.split('\0');
     for (let i = 0; i < tokens.length; i += 1) {
-      // The line the format ends with comes before the first record of a commit.
       const token = tokens[i].replace(/^\n/, '');
       const at = token.indexOf('\x01');
       if (at !== -1) {
@@ -49,7 +99,7 @@ export function readSteps(root, ref = 'HEAD') {
         }
       }
     }
-    const isNone = (oid) => /^0+$/.test(oid);
+    const isNone = (/** @type {string} */ oid) => /^0+$/.test(oid);
     const wanted = [...new Set(commits.flatMap((c) => c.changes.flatMap(({ old, now }) => [old, now])).filter((oid) => !isNone(oid)))];
     /** @type {Map<string, string>} */
     const blobs = new Map();
@@ -62,7 +112,6 @@ export function readSteps(root, ref = 'HEAD') {
         if (end === -1) break;
         const [, type, size] = out.subarray(at, end).toString().split(' ');
         if (type === 'missing') {
-          // An object the clone does not hold reads as an empty file, which is not JSON.
           blobs.set(oid, '');
           at = end + 1;
         } else {
@@ -71,7 +120,7 @@ export function readSteps(root, ref = 'HEAD') {
         }
       }
     }
-    const text = (oid) => (isNone(oid) ? null : (blobs.get(oid) ?? ''));
+    const text = (/** @type {string} */ oid) => (isNone(oid) ? null : (blobs.get(oid) ?? ''));
     const steps = commits.reverse().filter((c) => c.changes.length).map(({ commit, date, changes }) => ({
       commit,
       date,
@@ -94,15 +143,18 @@ export function readSteps(root, ref = 'HEAD') {
  */
 export function readVersions(root, refs, { exclude = [] } = {}) {
   const { execFileSync } = process.getBuiltinModule('node:child_process');
-  const git = (args, input) => execFileSync('git', ['-C', root, ...args], { input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: BUFFER, env: { ...process.env, ...HISTORY_ENV } });
+  const gitBin = resolveExec('git', process.env.PATH);
+  if (!gitBin) return null;
+  const git = (/** @type {string[]} */ args, /** @type {string | undefined} */ input = undefined) =>
+    execFileSync(gitBin, ['-C', root, ...args], { input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: BUFFER, env: { ...process.env, ...HISTORY_ENV } });
   try {
     if (git(['rev-parse', '--is-shallow-repository']).toString().trim() !== 'false') return null;
-    const resolveRef = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString().trim();
-    const commits = refs.map(resolveRef);
-    const excluded = exclude.map((ref) => `^${resolveRef(ref)}`);
-    // Every commit that changed an entry, and a merge compared with each of its parents: each text a
-    // file ever held is the new side of one of these records, wherever the branch that wrote it went.
-    const log = git(['log', '--full-history', '-m', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--root', '--format=%x01%H', ...commits, ...excluded, '--', ...PATHSPECS]).toString('utf8');
+    const resolveRef = (/** @type {string} */ ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString().trim();
+    const excludedShas = new Set(exclude.map(resolveRef));
+    const commits = [...new Set(refs.map(resolveRef))].filter((sha) => !excludedShas.has(sha));
+    if (!commits.length) return [];
+    const excluded = [...excludedShas].map((sha) => `^${sha}`);
+    const log = git(['log', '--full-history', '-m', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--root', '--format=%x01%H', ...commits, ...excluded, '--', ':(top)plan']).toString('utf8');
     /** @type {Map<string, string>} the path each wanted object was found at, by its id */
     const wanted = new Map();
     const tokens = log.split('\0');
@@ -125,7 +177,6 @@ export function readVersions(root, refs, { exclude = [] } = {}) {
       const end = out.indexOf(10, at);
       if (end === -1) return null;
       const [, type, size] = out.subarray(at, end).toString().split(' ');
-      // A partial clone does not hold every object: the history it gives is not whole.
       if (type !== 'blob') return null;
       versions.push({ path: /** @type {string} */ (wanted.get(oid)), text: decoder.decode(out.subarray(end + 1, end + 1 + Number(size))) });
       at = end + 1 + Number(size) + 1;

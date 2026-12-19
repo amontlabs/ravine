@@ -997,3 +997,44 @@ test "a file report under the root disk's other device number is held against th
     try testing.expect(reps[0].body.write.file.eql(facts[0].body.file.fact.file.?));
     try testing.expectEqual(@as(u32, 99), reps[1].body.write.file.dev);
 }
+
+test "B1: adjacent and overlapping in-place writes beyond 1 MiB coalesce without poisoning the commit with a disk gap" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const value = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
+    try r.m.procs.launch(1, "A", value);
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 100, .tid = 1 });
+    r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+
+    // Feed 512 4 KiB blocks (2 MiB, twice in_place_held) out-of-order and overlapping, then commit 5
+    // and a follow-on commit 6 to verify next_line stays aligned with emitted events.
+    var blk: u64 = 1000;
+    while (blk < 1512) : (blk += 2) r.b.onDiskEvent(ev(0, fileFact(.write, 11, blk)));
+    blk = 1001;
+    while (blk < 1512) : (blk += 2) r.b.onDiskEvent(ev(0, fileFact(.write, 11, blk)));
+    // Overlapping re-write of blocks 1200..1210.
+    var overlap = fileFact(.write, 11, 1200);
+    overlap.ranges[0].len = 10;
+    r.b.onDiskEvent(ev(0, overlap));
+
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.b.onDiskEvent(ev(6, fileFact(.change, 11, 1000)));
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.drain();
+    r.b.flushFacts();
+
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 5));
+    try testing.expectEqual(@as(u64, 0), r.b.stats.disk_dropped);
+    const facts = r.m.factsSlice();
+    try testing.expectEqual(@as(usize, 2), facts.len);
+    try testing.expectEqual(@as(u8, 1), facts[0].body.file.fact.range_count);
+    try testing.expectEqual(@as(u64, 1000), facts[0].body.file.fact.ranges[0].start);
+    try testing.expectEqual(@as(u64, 512), facts[0].body.file.fact.ranges[0].len);
+    try testing.expectEqual(@as(u64, 100 + 513), facts[1].line);
+
+    _ = try r.m.decide();
+    const opinion = r.m.opinions.ofFact(0) orelse return error.TestUnexpectedResult;
+    try testing.expect(opinion.eql(.{ .matched = 1 }));
+}

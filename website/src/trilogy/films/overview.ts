@@ -1,5 +1,6 @@
 import { createOverviewSculpture, createOverviewStage } from '../sculpture/overview';
-import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
+import type { FilmModule, SubtitleCue, TimelineData } from '../types';
+import { makeFallbackPoster, makeFallbackScenes } from './fallback';
 
 export const OVERVIEW_TIMELINE: TimelineData = {
   title: 'Ravine · Product overview',
@@ -392,19 +393,6 @@ export const OVERVIEW_SUBTITLES: SubtitleCue[] = [
   },
 ];
 
-// Typographic stand-in used only where no 2D canvas exists (a test runner); browsers draw the sculpture.
-function makeFallbackScene(host: HTMLElement, meta: SceneMeta, E: StageEngineApi) {
-  host.innerHTML = `
-    <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:120px;text-align:center;">
-      <div class="st-mono" style="font-size:20px;letter-spacing:0.12em;text-transform:uppercase;color:var(--st-muted);">${meta.title}</div>
-      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Ravine · Open source · Apache-2.0'}</div>
-    </div>
-  `;
-  return () => {
-    E.setCamera(960, 540, 1);
-  };
-}
-
 export const overviewFilm: FilmModule = {
   id: 'overview',
   timeline: OVERVIEW_TIMELINE,
@@ -416,20 +404,6 @@ export const overviewFilm: FilmModule = {
   idleAnimated: true,
   createStage: createOverviewStage,
   createSculpture: createOverviewSculpture,
-  poster(host: HTMLElement, E: StageEngineApi) {
-    host.innerHTML = `
-      <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">
-        ${E.RAVINE_MARK(76)}
-        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Ravine · Product overview</div>
-      </div>
-    `;
-  },
-  scenes: {
-    hook: makeFallbackScene,
-    flip: makeFallbackScene,
-    boundary: makeFallbackScene,
-    record: makeFallbackScene,
-    scale: makeFallbackScene,
-    close: makeFallbackScene,
-  },
+  poster: makeFallbackPoster('Ravine · Product overview'),
+  scenes: makeFallbackScenes(['hook', 'flip', 'boundary', 'record', 'scale', 'close']),
 };

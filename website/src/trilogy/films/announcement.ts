@@ -1,5 +1,6 @@
 import { createAnnouncementStage } from '../sculpture/announcement';
-import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
+import type { FilmModule, SubtitleCue, TimelineData } from '../types';
+import { makeFallbackPoster, makeFallbackScenes } from './fallback';
 
 export const ANNOUNCEMENT_TIMELINE: TimelineData = {
   title: 'Ravine · Announcement',
@@ -229,19 +230,6 @@ export const ANNOUNCEMENT_SUBTITLES: SubtitleCue[] = [
   },
 ];
 
-// Typographic stand-in used only where no 2D canvas exists (a test runner); browsers draw the sculpture.
-function makeFallbackScene(host: HTMLElement, meta: SceneMeta, E: StageEngineApi) {
-  host.innerHTML = `
-    <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:120px;text-align:center;">
-      <div class="st-mono" style="font-size:20px;letter-spacing:0.12em;text-transform:uppercase;color:var(--st-muted);">${meta.title}</div>
-      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Ravine · Open source · Apache-2.0'}</div>
-    </div>
-  `;
-  return () => {
-    E.setCamera(960, 540, 1);
-  };
-}
-
 export const announcementFilm: FilmModule = {
   id: 'announcement',
   timeline: ANNOUNCEMENT_TIMELINE,
@@ -251,19 +239,6 @@ export const announcementFilm: FilmModule = {
   previewTime: 16.0,
   idleAnimated: true,
   createStage: createAnnouncementStage,
-  poster(host: HTMLElement, E: StageEngineApi) {
-    host.innerHTML = `
-      <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">
-        ${E.RAVINE_MARK(76)}
-        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Ravine · Announcement</div>
-      </div>
-    `;
-  },
-  scenes: {
-    hook: makeFallbackScene,
-    flip: makeFallbackScene,
-    edge: makeFallbackScene,
-    scale: makeFallbackScene,
-    close: makeFallbackScene,
-  },
+  poster: makeFallbackPoster('Ravine · Announcement'),
+  scenes: makeFallbackScenes(['hook', 'flip', 'edge', 'scale', 'close']),
 };

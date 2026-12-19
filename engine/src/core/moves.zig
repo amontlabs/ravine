@@ -193,6 +193,14 @@ pub fn exited(state: api.ComputerState) Exit {
     return exits.get(state);
 }
 
+/// Whether a helper may run in a computer in `state`.
+pub fn mayRun(state: api.ComputerState) bool {
+    return switch (state) {
+        .setting_up, .stopped, .dropping => false,
+        .starting, .running, .stopping, .pausing, .paused, .resuming, .restoring, .not_observed => true,
+    };
+}
+
 /// Whether a program inside a computer in `state` may be asked about a link, or be forwarded
 /// a callback: only while its run goes on. A computer that stops, is restored or exits has its
 /// pending links cancelled and its open ports closed.
