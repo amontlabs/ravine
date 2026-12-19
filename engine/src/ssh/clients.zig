@@ -25,6 +25,7 @@ const std = @import("std");
 const io = @import("io");
 const hostkey = @import("hostkey.zig");
 const keygen = @import("keygen.zig");
+const wire = @import("wire.zig");
 
 const sys = io.sys;
 
@@ -46,28 +47,14 @@ const private_header = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
 
 /// Whether `key` is the base64 of one `ssh-ed25519` public key: its type and its 32 bytes.
 pub fn validKey(key: []const u8) bool {
-    if (key.len != hostkey.b64_len) return false;
-    const decoder = std.base64.standard.Decoder;
-    const size = decoder.calcSizeForSlice(key) catch return false;
-    if (size != hostkey.key_len) return false;
-    var blob: hostkey.Key = undefined;
-    decoder.decode(&blob, key) catch return false;
-    return std.mem.eql(u8, blob[0..hostkey.key_prefix.len], hostkey.key_prefix);
+    return wire.decodeEd25519Blob(key) != null;
 }
 
 /// The base64 of the key the OpenSSH public key line `text` holds (`ssh-ed25519 <base64>`, and
 /// maybe a comment); null when `text` is not one such line, or its key is not one `ssh-ed25519`
 /// key.
 pub fn keyOf(text: []const u8) ?[]const u8 {
-    const line = std.mem.trimEnd(u8, text, "\r\n");
-    for (line) |ch| {
-        if (ch < 0x20 or ch > 0x7e) return null;
-    }
-    var parts = std.mem.splitScalar(u8, line, ' ');
-    const kind = parts.next() orelse return null;
-    const key = parts.next() orelse return null;
-    if (!std.mem.eql(u8, kind, key_type)) return null;
-    return if (validKey(key)) key else null;
+    return if (wire.parseEd25519Line(text)) |p| p.b64 else null;
 }
 
 /// The key of `text` as it is kept, `ssh-ed25519 <base64>`, in `out`; null when `text` holds
@@ -91,49 +78,37 @@ pub const ReadError = error{
 fn readOwn(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) ReadError!?[]u8 {
     var path_buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&path_buf, "{s}/{s}", .{ dir, name }) catch return error.NameTooLong;
-    const fd = sys.open(path, .read) catch |err| switch (err) {
-        error.NotFound => return null,
-        error.NameTooLong => return error.NameTooLong,
-        // Opening refuses a link and anything that is not a regular file.
-        error.AccessDenied => return error.Untrusted,
-        error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-    };
-    defer sys.close(fd);
-    const info = sys.fstat(fd) catch return error.ReadFailed;
-    if (info.uid != sys.geteuid()) return error.Untrusted;
-    if (info.mode & 0o022 != 0) return error.Untrusted;
-    if (info.size > file_max) return error.ReadFailed;
-    const size: usize = @intCast(info.size);
-    const text = try gpa.alloc(u8, size);
-    errdefer gpa.free(text);
-    const n = sys.readFull(fd, text) catch return error.ReadFailed;
-    if (n != size) return error.ReadFailed;
-    return text;
+    const loaded = (sys.readTrustedFile(gpa, path, .{
+        .forbidden_mode = 0o022,
+        .max_bytes = file_max,
+    }) catch |err| return switch (err) {
+        error.NameTooLong => error.NameTooLong,
+        error.NotRegular, error.NotYours, error.ModeForbidden => error.Untrusted,
+        error.TooLarge, error.ReadFailed => error.ReadFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    }) orelse return null;
+    return loaded.bytes;
 }
 
 /// The lock of a base directory, held until `release`. It is never waited for: the preparation
 /// of a base image holds it for minutes.
 const Lock = struct {
-    fd: sys.Fd,
+    inner: sys.FileLock,
 
     fn take(base_dir: []const u8) error{ Busy, WriteFailed, NameTooLong }!Lock {
         var path_buf: sys.PathBuf = undefined;
         const path = sys.pathZ(&path_buf, "{s}/{s}", .{ base_dir, lock_name }) catch return error.NameTooLong;
-        const fd = sys.open(path, .read_write_create) catch |err| switch (err) {
-            error.NameTooLong => return error.NameTooLong,
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        const inner = sys.FileLock.acquire(path, false) catch |err| return switch (err) {
+            error.NameTooLong => error.NameTooLong,
+            error.AlreadyLocked => error.Busy,
+            error.LockFailed => error.WriteFailed,
         };
-        errdefer sys.close(fd);
-        sys.lockExclusive(fd) catch |err| switch (err) {
-            error.AlreadyLocked => return error.Busy,
-            error.LockFailed => return error.WriteFailed,
-        };
-        return .{ .fd = fd };
+        return .{ .inner = inner };
     }
 
     /// Lets go: closing the descriptor releases the lock.
-    fn release(self: *const Lock) void {
-        sys.close(self.fd);
+    fn release(self: *Lock) void {
+        self.inner.release();
     }
 };
 
@@ -211,7 +186,7 @@ pub fn authorize(gpa: std.mem.Allocator, base_dir: []const u8, text: []const u8)
     var line_buf: [line_len]u8 = undefined;
     const line = lineOf(&line_buf, text) orelse return error.BadKey;
     try makeDir(base_dir);
-    const lock = try Lock.take(base_dir);
+    var lock = try Lock.take(base_dir);
     defer lock.release();
     const have = try authorized(gpa, base_dir);
     defer gpa.free(have);
@@ -273,7 +248,7 @@ pub const IdentityError = error{
 pub fn ensureIdentity(gpa: std.mem.Allocator, base_dir: []const u8, out: *[line_len]u8) IdentityError![]const u8 {
     if (try publicOf(gpa, base_dir, out)) |line| return line;
     try makeDir(base_dir);
-    const lock = try Lock.take(base_dir);
+    var lock = try Lock.take(base_dir);
     defer lock.release();
     // The preparation of a base image may have made the pair before the lock was taken.
     if (try publicOf(gpa, base_dir, out)) |line| return line;

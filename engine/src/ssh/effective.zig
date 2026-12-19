@@ -13,7 +13,7 @@ const io = @import("io");
 
 const c = std.c;
 const sys = io.sys;
-const socket = io.socket;
+const proc = io.proc;
 
 /// How long `ssh -G` may take. It reads files and runs no connection: an instant.
 pub const wait_ms = 10_000;
@@ -60,8 +60,6 @@ pub fn run(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []co
     if (c.pipe(&pipe_fds) != 0) return error.SpawnFailed;
     const read_end = pipe_fds[0];
     const write_end = pipe_fds[1];
-    // Neither end is kept by a program started meanwhile by another thread: a copy of the write
-    // end held there would keep the read from ending.
     for (pipe_fds) |end| {
         if (c.fcntl(end, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
             sys.close(read_end);
@@ -69,68 +67,37 @@ pub fn run(gpa: std.mem.Allocator, out: []u8, ssh_path: [:0]const u8, args: []co
             return error.SpawnFailed;
         }
     }
-    const pid = io.remote.forkChild();
-    if (pid < 0) {
+    const pid = proc.spawn(.{
+        .path = ssh_path,
+        .argv = @ptrCast(argv.ptr),
+        .stdin = .dev_null,
+        .stdout = .{ .fd = write_end },
+        .stderr = .dev_null,
+    }) catch |err| {
         sys.close(read_end);
         sys.close(write_end);
-        return error.SpawnFailed;
-    }
-    if (pid == 0) child(read_end, write_end, ssh_path, @ptrCast(argv.ptr));
+        return switch (err) {
+            error.ExecFailed => error.Failed,
+            error.SpawnFailed => error.SpawnFailed,
+        };
+    };
     sys.close(write_end);
     defer sys.close(read_end);
 
-    var filled: usize = 0;
-    const result = collect(read_end, out, &filled);
-    if (result) |_| {} else |_| {
+    const collected = proc.collectFixed(read_end, out, wait_ms);
+    if (collected) |_| {} else |_| {
         _ = c.kill(pid, c.SIG.KILL);
     }
-    var status: c_int = 0;
-    while (c.waitpid(pid, &status, 0) < 0) {
-        switch (c.errno(@as(c_int, -1))) {
-            .INTR => continue,
-            else => return error.Failed,
-        }
-    }
-    try result;
-    const st: u32 = @bitCast(status);
-    if (!c.W.IFEXITED(st) or c.W.EXITSTATUS(st) != 0) return error.Failed;
-    return out[0..filled];
-}
-
-/// In the child: input from `/dev/null`, output to the pipe, errors to `/dev/null`, no other
-/// descriptor, then the program. Only calls that are safe between `fork` and `exec`.
-fn child(read_end: c.fd_t, write_end: c.fd_t, path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) noreturn {
-    const null_in = c.open("/dev/null", .{ .ACCMODE = .RDONLY });
-    const null_out = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-    if (null_in < 0 or null_out < 0) c._exit(126);
-    if (c.dup2(null_in, 0) < 0 or c.dup2(write_end, 1) < 0 or c.dup2(null_out, 2) < 0) c._exit(126);
-    _ = read_end;
-    var fd: c.fd_t = 3;
-    while (fd < 1024) : (fd += 1) _ = c.close(fd);
-    _ = c.execve(path.ptr, argv, c.environ);
-    c._exit(127);
-}
-
-/// Reads the pipe to its end into `out`, within `wait_ms` in all.
-fn collect(fd: c.fd_t, out: []u8, filled: *usize) Error!void {
-    const start = sys.tryAwakeNs() catch return error.SpawnFailed;
-    while (true) {
-        const now = sys.tryAwakeNs() catch return error.SpawnFailed;
-        const spent_ms = (now - start) / std.time.ns_per_ms;
-        if (spent_ms >= wait_ms) return error.TimedOut;
-        var fds = [1]socket.PollFd{.{ .fd = fd, .events = socket.poll_in, .revents = 0 }};
-        const ready = socket.pollMany(&fds, @intCast(wait_ms - spent_ms)) catch return error.SpawnFailed;
-        if (ready == 0) continue;
-        // One more byte than the buffer holds shows that it was too small.
-        if (filled.* == out.len) {
-            var one: [1]u8 = undefined;
-            const n = sys.readSome(fd, &one) catch return error.SpawnFailed;
-            return if (n == 0) {} else error.OutputTooLarge;
-        }
-        const n = sys.readSome(fd, out[filled.*..]) catch return error.SpawnFailed;
-        if (n == 0) return;
-        filled.* += n;
-    }
+    const ended = proc.wait(pid);
+    const slice = collected catch |err| return switch (err) {
+        error.OutputTooLarge => error.OutputTooLarge,
+        error.TimedOut => error.TimedOut,
+        error.ReadFailed => error.SpawnFailed,
+    };
+    return switch (ended) {
+        .exited => |code| if (code == 0) slice else error.Failed,
+        .signalled, .gone => error.Failed,
+    };
 }
 
 const testing = std.testing;

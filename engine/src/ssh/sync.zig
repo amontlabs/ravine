@@ -12,26 +12,13 @@ const include = @import("include.zig");
 const sys = io.sys;
 const hosts = io.hosts;
 const remote = io.remote;
-const socket = io.socket;
-
-fn sendAll(fd: sys.Fd, bytes: []const u8) sys.WriteError!void {
-    if (sys.is_darwin) return sys.writeAll(fd, bytes);
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const rc = std.c.send(fd, bytes[done..].ptr, bytes.len - done, std.c.MSG.NOSIGNAL);
-        if (rc < 0) switch (std.c.errno(rc)) {
-            .INTR => continue,
-            else => return error.WriteFailed,
-        };
-        if (rc == 0) return error.WriteFailed;
-        done += @intCast(rc);
-    }
-}
 
 /// How an SSH session to a host is spawned.
 pub const RunOpts = struct {
     ssh_path: [:0]const u8 = remote.ssh_default,
     connect_timeout_s: u16 = 10,
+    /// Total deadline for the whole SSH command in milliseconds (`null` uses `remote.runBounded` default).
+    total_timeout_ms: ?u32 = null,
 };
 
 /// What a command run on a host printed, and how it ended.
@@ -85,37 +72,19 @@ pub fn runOn(
     input: []const u8,
     max: usize,
 ) error{OutOfMemory}!?Said {
-    const session = remote.spawn(opts.ssh_path, h.ssh_target, command, opts.connect_timeout_s) catch |err| switch (err) {
-        error.BadWord, error.SpawnFailed => return null,
+    const ran = (try remote.runBounded(gpa, opts.ssh_path, h.ssh_target, command, .{
+        .connect_timeout_s = opts.connect_timeout_s,
+        .total_timeout_ms = opts.total_timeout_ms,
+        .input = input,
+        .stdout_max = max,
+    })) orelse return null;
+    gpa.free(ran.stderr);
+    return .{
+        .text = ran.stdout,
+        .cut = ran.cut,
+        .sent = ran.sent and !ran.timed_out,
+        .ended = ran.ended,
     };
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(gpa);
-    var cut = false;
-    // A session that ended before it read its input says so by how it ended.
-    var sent = true;
-    if (input.len > 0) sendAll(session.fd, input) catch |err| switch (err) {
-        error.WriteFailed => sent = false,
-    };
-    _ = std.c.shutdown(session.fd, std.c.SHUT.WR);
-    var buf: [4096]u8 = undefined;
-    while (sent) {
-        const got = sys.readSome(session.fd, &buf) catch |err| switch (err) {
-            error.ReadFailed => break,
-        };
-        if (got == 0) break;
-        const room = max - text.items.len;
-        if (got > room) cut = true;
-        text.appendSlice(gpa, buf[0..@min(got, room)]) catch |err| switch (err) {
-            error.OutOfMemory => {
-                sys.close(session.fd);
-                remote.reap(session.pid);
-                return error.OutOfMemory;
-            },
-        };
-    }
-    sys.close(session.fd);
-    const ended = remote.wait(session.pid);
-    return .{ .text = try text.toOwnedSlice(gpa), .cut = cut, .sent = sent, .ended = ended };
 }
 
 const SaidWithStderr = struct {
@@ -135,92 +104,20 @@ fn runOnWithStderr(
     max: usize,
     stderr_max: usize,
 ) error{OutOfMemory}!?SaidWithStderr {
-    const session = remote.spawnWithStderr(opts.ssh_path, h.ssh_target, command, opts.connect_timeout_s) catch |err| switch (err) {
-        error.BadWord, error.SpawnFailed => return null,
+    const ran = (try remote.runBounded(gpa, opts.ssh_path, h.ssh_target, command, .{
+        .connect_timeout_s = opts.connect_timeout_s,
+        .total_timeout_ms = opts.total_timeout_ms,
+        .input = input,
+        .stdout_max = max,
+        .stderr_max = stderr_max,
+    })) orelse return null;
+    return .{
+        .text = ran.stdout,
+        .stderr = ran.stderr,
+        .cut = ran.cut,
+        .sent = ran.sent and !ran.timed_out,
+        .ended = ran.ended,
     };
-    var out_closed = false;
-    var err_closed = false;
-    var reaped = false;
-    errdefer {
-        if (!out_closed) sys.close(session.fd);
-        if (!err_closed) sys.close(session.stderr_fd);
-        if (!reaped) remote.reap(session.pid);
-    }
-
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(gpa);
-    var err_text: std.ArrayList(u8) = .empty;
-    errdefer err_text.deinit(gpa);
-    var cut = false;
-
-    var sent = true;
-    if (input.len > 0) sendAll(session.fd, input) catch |err| switch (err) {
-        error.WriteFailed => sent = false,
-    };
-    _ = std.c.shutdown(session.fd, std.c.SHUT.WR);
-
-    var out_open = true;
-    var err_open = true;
-    var buf: [4096]u8 = undefined;
-    while (out_open or err_open) {
-        var fds: [2]socket.PollFd = undefined;
-        var n: usize = 0;
-        var out_idx: ?usize = null;
-        var err_idx: ?usize = null;
-        if (out_open) {
-            out_idx = n;
-            fds[n] = .{ .fd = session.fd, .events = socket.poll_in, .revents = 0 };
-            n += 1;
-        }
-        if (err_open) {
-            err_idx = n;
-            fds[n] = .{ .fd = session.stderr_fd, .events = socket.poll_in, .revents = 0 };
-            n += 1;
-        }
-        _ = socket.pollMany(fds[0..n], -1) catch |err| switch (err) {
-            error.PollFailed => break,
-        };
-        if (out_idx) |i| if (fds[i].revents & (socket.poll_readable | std.c.POLL.NVAL) != 0) {
-            const got = sys.readSome(session.fd, &buf) catch |err| switch (err) {
-                error.ReadFailed => blk: {
-                    out_open = false;
-                    break :blk 0;
-                },
-            };
-            if (got == 0) {
-                out_open = false;
-            } else {
-                const room = max - text.items.len;
-                if (got > room) cut = true;
-                try text.appendSlice(gpa, buf[0..@min(got, room)]);
-            }
-        };
-        if (err_idx) |i| if (fds[i].revents & (socket.poll_readable | std.c.POLL.NVAL) != 0) {
-            const got = sys.readSome(session.stderr_fd, &buf) catch |err| switch (err) {
-                error.ReadFailed => blk: {
-                    err_open = false;
-                    break :blk 0;
-                },
-            };
-            if (got == 0) {
-                err_open = false;
-            } else {
-                const room = stderr_max - err_text.items.len;
-                if (room > 0) try err_text.appendSlice(gpa, buf[0..@min(got, room)]);
-            }
-        };
-    }
-
-    sys.close(session.fd);
-    out_closed = true;
-    sys.close(session.stderr_fd);
-    err_closed = true;
-    const ended = remote.wait(session.pid);
-    reaped = true;
-    const out_slice = try text.toOwnedSlice(gpa);
-    errdefer gpa.free(out_slice);
-    const err_slice = try err_text.toOwnedSlice(gpa);
-    return .{ .text = out_slice, .stderr = err_slice, .cut = cut, .sent = sent, .ended = ended };
 }
 
 /// What `uname -sm` answered on a host: the first two words, in lowercase.
@@ -247,25 +144,20 @@ pub const Uname = struct {
 
 /// Runs `uname -sm` on `ssh_target` over ssh. Null when ssh reaches no host or fails.
 pub fn probePlatform(opts: RunOpts, ssh_target: []const u8) ?Uname {
-    const session = remote.spawn(opts.ssh_path, ssh_target, &.{ "uname", "-sm" }, opts.connect_timeout_s) catch |err| switch (err) {
-        error.BadWord, error.SpawnFailed => return null,
-    };
-    var said: [128]u8 = undefined;
-    var filled: usize = 0;
-    while (filled < said.len) {
-        const got = sys.readSome(session.fd, said[filled..]) catch |err| switch (err) {
-            error.ReadFailed => break,
-        };
-        if (got == 0) break;
-        filled += got;
-    }
-    sys.close(session.fd);
-    switch (remote.wait(session.pid)) {
+    var stack_buf: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const ran = (remote.runBounded(fba.allocator(), opts.ssh_path, ssh_target, &.{ "uname", "-sm" }, .{
+        .connect_timeout_s = opts.connect_timeout_s,
+        .total_timeout_ms = opts.total_timeout_ms,
+        .stdout_max = 128,
+    }) catch return null) orelse return null;
+    if (ran.timed_out) return null;
+    switch (ran.ended) {
         .exited => |code| if (code != 0) return null,
         .signalled, .gone => return null,
     }
     var out: Uname = .{};
-    var words = std.mem.tokenizeAny(u8, said[0..filled], " \t\r\n");
+    var words = std.mem.tokenizeAny(u8, ran.stdout, " \t\r\n");
     if (words.next()) |first| out.os_len = Uname.keep(&out.os_buf, first);
     if (words.next()) |second| out.arch_len = Uname.keep(&out.arch_buf, second);
     return out;
@@ -505,53 +397,7 @@ fn writeFixtureFile(dir: [:0]const u8, name: []const u8, bytes: []const u8) !voi
     try sys.writeAll(fd, bytes);
 }
 
-fn runCasesParallel(
-    comptime count: usize,
-    ctx: anytype,
-    comptime func: fn (usize, std.mem.Allocator, @TypeOf(ctx)) anyerror!void,
-) !void {
-    const Worker = struct {
-        idx: usize = 0,
-        ctx: @TypeOf(ctx) = undefined,
-        gpa: std.heap.DebugAllocator(.{}) = .init,
-        err: ?anyerror = null,
-
-        fn run(w: *@This()) void {
-            func(w.idx, w.gpa.allocator(), w.ctx) catch |err| {
-                w.err = err;
-            };
-        }
-    };
-    var workers: [count]Worker = @splat(.{});
-    var threads: [count]std.Thread = undefined;
-    var spawned: usize = 0;
-    var deinited = false;
-    defer {
-        for (0..spawned) |i| threads[i].join();
-        if (!deinited) {
-            for (0..count) |i| _ = workers[i].gpa.deinit();
-        }
-    }
-    for (0..count) |i| {
-        workers[i] = .{ .idx = i, .ctx = ctx };
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&workers[i]});
-        spawned += 1;
-    }
-    for (0..spawned) |i| threads[i].join();
-    spawned = 0;
-    deinited = true;
-    var leaked = false;
-    for (0..count) |i| {
-        switch (workers[i].gpa.deinit()) {
-            .leak => leaked = true,
-            .ok => {},
-        }
-    }
-    for (workers) |w| {
-        if (w.err) |err| return err;
-    }
-    try testing.expect(!leaked);
-}
+const runCasesParallel = testdir.runCasesParallel;
 
 test "commandOn uses configured remote_ravine_path and remote_data_dir when set" {
     var words: [6][]const u8 = undefined;
@@ -958,4 +804,17 @@ test "syncHost removes stale id_ed25519-cert.pub when falling back to host autho
     const conf = try sys.readFileAlloc(gpa, try sys.pathZ(&conf_buf, "{s}/ssh/{s}", .{ mac_data, fleet.conf_name }), 16384);
     defer gpa.free(conf);
     try testing.expect(std.mem.indexOf(u8, conf, "CertificateFile") == null);
+}
+
+test "runOn enforces total_timeout_ms deadline and handles interleaved write/read" {
+    const gpa = testing.allocator;
+    var td = try testdir.make();
+    defer td.remove();
+    var slow_buf: sys.PathBuf = undefined;
+    const slow_ssh = try remote.writeFakeSsh(td.path(), "ssh-slow", "sleep 10", &slow_buf);
+    const h: hosts.Host = .{ .name = "slow", .ssh_target = "me@slow", .added_at_ns = 1 };
+    const said = (try runOn(gpa, .{ .ssh_path = slow_ssh, .total_timeout_ms = 120 }, &h, &.{"ssh-entries"}, "hello", 4096)).?;
+    defer gpa.free(said.text);
+    try testing.expectEqual(Went.failed, wentOf(&said));
+    try testing.expect(!said.sent);
 }

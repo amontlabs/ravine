@@ -79,6 +79,11 @@ const kern_procargs2 = 49;
 
 /// The bytes the system holds of the arguments of `pid`, in `buf`, in the form `parse` reads.
 pub fn fetch(pid: c.pid_t, buf: []u8) FetchError![]const u8 {
+    return fetchWithExe(pid, buf, null);
+}
+
+/// Like `fetch`, reusing `known_exe` on Linux so `/proc/<pid>/exe` is not read again.
+pub fn fetchWithExe(pid: c.pid_t, buf: []u8, known_exe: ?[]const u8) FetchError![]const u8 {
     if (pid <= 0) return error.Unreadable;
     if (sys.is_darwin) {
         const mib = [3]c_int{ c.CTL.KERN, kern_procargs2, @intCast(pid) };
@@ -93,22 +98,18 @@ pub fn fetch(pid: c.pid_t, buf: []u8) FetchError![]const u8 {
         if (size >= buf.len) return error.TooLarge;
         return buf[0..size];
     }
-    return fetchProc(pid, buf);
+    return fetchProc(pid, buf, known_exe);
 }
 
 /// The Linux form: `/proc/<pid>/exe` and `/proc/<pid>/cmdline`, put in the layout of the Mac.
-fn fetchProc(pid: c.pid_t, buf: []u8) FetchError![]const u8 {
+fn fetchProc(pid: c.pid_t, buf: []u8, known_exe: ?[]const u8) FetchError![]const u8 {
     if (buf.len < 8) return error.TooLarge;
-    var exe_buf: sys.PathBuf = undefined;
-    const exe_link = sys.pathZ(&exe_buf, "/proc/{d}/exe", .{pid}) catch return error.Unreadable;
     var path_buf: [sys.path_max]u8 = undefined;
-    const got = c.readlink(exe_link.ptr, &path_buf, path_buf.len);
-    if (got < 0) return error.Unreadable;
-    const exe_len: usize = @intCast(got);
-    if (exe_len >= path_buf.len or exe_len + 6 > buf.len) return error.TooLarge;
-    @memcpy(buf[4 .. 4 + exe_len], path_buf[0..exe_len]);
-    buf[4 + exe_len] = 0;
-    const head = 4 + exe_len + 1;
+    const exe_slice: []const u8 = if (known_exe) |e| e else try exePath(pid, &path_buf);
+    if (exe_slice.len + 6 > buf.len) return error.TooLarge;
+    @memcpy(buf[4 .. 4 + exe_slice.len], exe_slice);
+    buf[4 + exe_slice.len] = 0;
+    const head = 4 + exe_slice.len + 1;
     var cmd_buf: sys.PathBuf = undefined;
     const cmd = sys.pathZ(&cmd_buf, "/proc/{d}/cmdline", .{pid}) catch return error.Unreadable;
     const fd = sys.open(cmd, .read) catch return error.Unreadable;
@@ -179,7 +180,11 @@ pub fn ofParent(buf: []u8, storage: *[args_max][]const u8) Failure!Parsed {
 }
 
 pub fn ofPid(pid: c.pid_t, buf: []u8, storage: *[args_max][]const u8) Failure!Parsed {
-    const raw = try fetch(pid, buf);
+    return ofPidWithExe(pid, buf, storage, null);
+}
+
+pub fn ofPidWithExe(pid: c.pid_t, buf: []u8, storage: *[args_max][]const u8, known_exe: ?[]const u8) Failure!Parsed {
+    const raw = try fetchWithExe(pid, buf, known_exe);
     return parse(raw, storage);
 }
 

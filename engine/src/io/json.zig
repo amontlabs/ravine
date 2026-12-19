@@ -20,20 +20,35 @@ fn isList(comptime T: type) bool {
 }
 
 pub fn writeHex(jw: *Stringify, bytes: []const u8) Error!void {
-    var buf: [128]u8 = undefined;
-    std.debug.assert(bytes.len * 2 <= buf.len);
-    const hex = std.fmt.bufPrint(&buf, "{x}", .{bytes}) catch |err| switch (err) {
-        error.NoSpaceLeft => return error.WriteFailed,
-    };
-    try jw.write(hex);
+    const hex_chars = "0123456789abcdef";
+    var buf: [130]u8 = undefined;
+    std.debug.assert(bytes.len * 2 <= 128);
+    buf[0] = '"';
+    for (bytes, 0..) |b, i| {
+        buf[1 + i * 2] = hex_chars[b >> 4];
+        buf[2 + i * 2] = hex_chars[b & 0x0f];
+    }
+    buf[1 + bytes.len * 2] = '"';
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(buf[0 .. 2 + bytes.len * 2]);
+    jw.endWriteRaw();
 }
 
 pub fn writeHistory(jw: *Stringify, h: api.HistoryId) Error!void {
-    var buf: [32]u8 = undefined;
-    const hex = std.fmt.bufPrint(&buf, "{x:0>32}", .{@backingInt(h)}) catch |err| switch (err) {
-        error.NoSpaceLeft => return error.WriteFailed,
-    };
-    try jw.write(hex);
+    const hex_chars = "0123456789abcdef";
+    var v = @backingInt(h);
+    var buf: [34]u8 = undefined;
+    buf[0] = '"';
+    var i: usize = 32;
+    while (i > 0) {
+        i -= 1;
+        buf[1 + i] = hex_chars[@intCast(v & 0xf)];
+        v >>= 4;
+    }
+    buf[33] = '"';
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(&buf);
+    jw.endWriteRaw();
 }
 
 /// Rewrites the text of string values before they are written, to take out what must never be
@@ -77,19 +92,28 @@ fn writeSafe(jw: *Stringify, text: []const u8) Error!void {
 pub fn writeStringLiteral(w: *std.Io.Writer, text: []const u8) Error!void {
     try w.writeByte('"');
     var it: printable.Iterator = .{ .bytes = text };
-    while (it.next()) |item| switch (item) {
-        .byte => try w.writeAll("\\ufffd"),
-        .char => |c| switch (c.cp) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
-            else => if (printable.isShown(c.cp)) try w.writeAll(c.bytes) else try printable.writeJsonEscape(w, c.cp),
-        },
-    };
+    while (it.at < text.len) {
+        const safe = printable.asciiSafeSpan(text[it.at..], .{ .escape_json_quotes = true });
+        if (safe > 0) {
+            try w.writeAll(text[it.at .. it.at + safe]);
+            it.at += safe;
+            if (it.at >= text.len) break;
+        }
+        const item = it.next() orelse break;
+        switch (item) {
+            .byte => try w.writeAll("\\ufffd"),
+            .char => |c| switch (c.cp) {
+                '"' => try w.writeAll("\\\""),
+                '\\' => try w.writeAll("\\\\"),
+                '\n' => try w.writeAll("\\n"),
+                '\r' => try w.writeAll("\\r"),
+                '\t' => try w.writeAll("\\t"),
+                0x08 => try w.writeAll("\\b"),
+                0x0c => try w.writeAll("\\f"),
+                else => if (printable.isShown(c.cp)) try w.writeAll(c.bytes) else try printable.writeJsonEscape(w, c.cp),
+            },
+        }
+    }
     try w.writeByte('"');
 }
 
@@ -251,12 +275,14 @@ pub fn parseRfc3339(s: []const u8) ?i64 {
     const m: std.time.epoch.Month = @fromBackingInt(@as(u4, @intCast(month)));
     if (mday < 1 or mday > std.time.epoch.getDaysInMonth(y, m)) return null;
     if (hour > 23 or minute > 59 or second > 59 or frac >= std.time.ns_per_s) return null;
-    var days: u128 = 0;
-    var at: std.time.epoch.Year = 1970;
-    while (at < y) : (at += 1) days += std.time.epoch.getDaysInYear(at);
-    var mi: u4 = 1;
-    while (mi < month) : (mi += 1) days += std.time.epoch.getDaysInMonth(y, @fromBackingInt(mi));
-    days += mday - 1;
+    // Howard Hinnant's O(1) civil-from-days formula (year >= 1970, so y_adj >= 1969 >= 0).
+    const y_adj: u64 = year - @intFromBool(month <= 2);
+    const era: u64 = y_adj / 400;
+    const yoe: u64 = y_adj - era * 400;
+    const m_adj: u64 = if (month > 2) month - 3 else month + 9;
+    const doy: u64 = (153 * m_adj + 2) / 5 + mday - 1;
+    const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const days: u128 = era * 146097 + doe - 719468;
     const secs: u128 = ((days * 24 + hour) * 60 + minute) * 60 + second;
     return std.math.cast(i64, secs * std.time.ns_per_s + frac);
 }

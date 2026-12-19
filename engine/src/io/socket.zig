@@ -285,6 +285,30 @@ pub const PollError = error{PollFailed};
 /// has.
 pub const WaitError = PollError || error{InvalidTimeout};
 
+/// Monotonic deadline over `sys.tryAwakeNs()`, for bounding multi-step poll/write/read loops.
+pub const Deadline = struct {
+    end_ns: u64,
+
+    pub fn afterMs(timeout_ms: u32) sys.ClockError!Deadline {
+        const now = try sys.tryAwakeNs();
+        return .{ .end_ns = now +| @as(u64, timeout_ms) * std.time.ns_per_ms };
+    }
+
+    /// Remaining milliseconds (rounded up), `0` once expired, capped to `maxInt(i32)` for `poll`.
+    pub fn remainingMs(self: Deadline) sys.ClockError!i32 {
+        const now = try sys.tryAwakeNs();
+        if (now >= self.end_ns) return 0;
+        const rem_ns = self.end_ns - now;
+        const rem_ms = (rem_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        return @intCast(@min(rem_ms, std.math.maxInt(i32)));
+    }
+
+    pub fn expired(self: Deadline) bool {
+        const now = sys.tryAwakeNs() catch return true;
+        return now >= self.end_ns;
+    }
+};
+
 /// Whether a read of `fd` would not wait, within `timeout_ms` (-1 waits for ever): it has bytes,
 /// its peer closed, or its socket holds an error, which the read then returns. A descriptor that
 /// is not open, and a `poll` that fails, are `PollFailed`, never readable. An interrupted wait

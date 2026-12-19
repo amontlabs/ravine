@@ -16,6 +16,7 @@ pub const proxy = @import("proxy.zig");
 pub const ancestry = @import("ancestry.zig");
 pub const hostkey = @import("hostkey.zig");
 pub const keygen = @import("keygen.zig");
+pub const wire = @import("wire.zig");
 pub const cert = @import("cert.zig");
 pub const clients = @import("clients.zig");
 pub const fleet = @import("fleet.zig");
@@ -191,6 +192,7 @@ test {
     _ = ancestry;
     _ = hostkey;
     _ = keygen;
+    _ = wire;
     _ = cert;
     _ = clients;
     _ = fleet;

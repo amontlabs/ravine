@@ -74,7 +74,7 @@ const system_dirs = [_][]const u8{
     "/usr/sbin",
 };
 
-const ravine_bundle_suffix = ".app/Contents/Helpers/ravine";
+const ravine_helpers_suffix = "/Contents/Helpers/ravine";
 
 const Candidate = struct {
     dir: []const u8,
@@ -82,11 +82,16 @@ const Candidate = struct {
     is_fallback: bool,
 };
 
-/// Whether `target` points to `app_ravine_path` or into a Ravine `.app/Contents/Helpers/ravine` bundle.
+/// Whether `target` points to `app_ravine_path` or into an absolute
+/// `/.../Ravine.app/Contents/Helpers/ravine` bundle (`Ravine.app` matched case-insensitively).
 pub fn isRavineTarget(target: []const u8, app_ravine_path: []const u8) bool {
     if (target.len == 0) return false;
     if (app_ravine_path.len > 0 and std.mem.eql(u8, target, app_ravine_path)) return true;
-    return std.mem.endsWith(u8, target, ravine_bundle_suffix);
+    if (target[0] != '/') return false;
+    if (!std.mem.endsWith(u8, target, ravine_helpers_suffix)) return false;
+    const before = target[0 .. target.len - ravine_helpers_suffix.len];
+    const slash = std.mem.lastIndexOfScalar(u8, before, '/') orelse return false;
+    return std.ascii.eqlIgnoreCase(before[slash + 1 ..], "Ravine.app");
 }
 
 /// Inspects candidate directories and reports whether `ravine` is already linked, absent, or
@@ -505,19 +510,7 @@ fn makeTempDir(buf: *sys.PathBuf, prefix: []const u8) ![:0]const u8 {
 }
 
 fn removeTree(gpa: std.mem.Allocator, dir: [:0]const u8) void {
-    const names = sys.listDir(gpa, dir) catch return;
-    defer sys.freeNames(gpa, names);
-    for (names) |name| {
-        var child_buf: sys.PathBuf = undefined;
-        const child = sys.pathZ(&child_buf, "{s}/{s}", .{ dir, name }) catch continue;
-        const info = sys.stat(child) catch continue;
-        if (info.kind == .directory) {
-            removeTree(gpa, child);
-        } else {
-            sys.unlink(child) catch continue;
-        }
-    }
-    sys.rmdir(dir) catch return;
+    sys.removeTreeQuiet(gpa, dir, 16);
 }
 
 fn makeFakeAppRavine(dir: [:0]const u8, app_name: []const u8, buf: *sys.PathBuf) ![:0]const u8 {
@@ -744,10 +737,23 @@ test "install atomically relinks when an existing symlink points to a moved Ravi
     const bin = try sys.pathZ(&bin_buf, "{s}/bin", .{root});
     try mkdirPublic(bin);
 
+    var old_dir_buf: sys.PathBuf = undefined;
+    const old_dir = try sys.pathZ(&old_dir_buf, "{s}/old", .{root});
+    try mkdirPublic(old_dir);
+    var new_dir_buf: sys.PathBuf = undefined;
+    const new_dir = try sys.pathZ(&new_dir_buf, "{s}/new", .{root});
+    try mkdirPublic(new_dir);
+
     var old_app_buf: sys.PathBuf = undefined;
-    const old_ravine = try makeFakeAppRavine(root, "OldRavine.app", &old_app_buf);
+    const old_ravine = try makeFakeAppRavine(old_dir, "Ravine.app", &old_app_buf);
     var new_app_buf: sys.PathBuf = undefined;
-    const new_ravine = try makeFakeAppRavine(root, "NewRavine.app", &new_app_buf);
+    const new_ravine = try makeFakeAppRavine(new_dir, "Ravine.app", &new_app_buf);
+
+    try testing.expect(isRavineTarget("/Applications/Ravine.app/Contents/Helpers/ravine", ""));
+    try testing.expect(isRavineTarget("/Users/u/Downloads/ravine.app/Contents/Helpers/ravine", ""));
+    try testing.expect(!isRavineTarget("Ravine.app/Contents/Helpers/ravine", ""));
+    try testing.expect(!isRavineTarget("/Applications/Other.app/Contents/Helpers/ravine", ""));
+    try testing.expect(!isRavineTarget("/Applications/OldRavine.app/Contents/Helpers/ravine", ""));
 
     var link_buf: sys.PathBuf = undefined;
     const link = try sys.pathZ(&link_buf, "{s}/ravine", .{bin});

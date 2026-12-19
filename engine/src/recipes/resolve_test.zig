@@ -343,3 +343,42 @@ test "registering and updating a recipe moves latest packages while old locks st
     try testing.expectEqualStrings("0.177.4", old_verified.resolved.value.findPackage("codex").?.version);
     try testing.expect(!std.mem.eql(u8, &old_verified.content_hash, &reg2.content_hash));
 }
+
+test "resolveInVm returns instantly without spawning a VM when previous lock already satisfies all packages" {
+    const recipe = try read(recipe_update_src);
+    defer gpa.destroy(recipe);
+    var report: resolve.Report = .{};
+    var initial = try resolve.parseAndMerge(gpa, recipe, null, .add, .all, initial_guest_json, &report);
+    defer initial.deinit();
+
+    const NeverSpawn = struct {
+        called: bool = false,
+        fn spawn(ctx: *anyopaque, _: *const builder.BuildLaunch) error{RunnerFailed}!builder.BuildChild {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called = true;
+            return error.RunnerFailed;
+        }
+    };
+    var never: NeverSpawn = .{};
+    const cfg: builder.Config = .{
+        .data_dir = "/nonexistent-instant-resolve-dir",
+        .base_disk_path = "/nonexistent-instant-resolve-base.raw",
+        .base_id = "base-1",
+        .runner = .{ .ctx = &never, .spawn_fn = NeverSpawn.spawn },
+    };
+
+    var instant = try resolve.resolveInVm(gpa, &cfg, recipe, &initial.value, .add, .all, &report);
+    defer instant.deinit();
+    try testing.expect(!never.called);
+    try testing.expect(nix.validateResolved(recipe, &instant.value));
+    try testing.expectEqualStrings("26.14.0", instant.value.findPackage("nodejs_26").?.version);
+    try testing.expectEqualStrings("0.24.2", instant.value.findPackage("lychee").?.version);
+
+    // Also verify resolve script batches `path-info --json` and streams `curl` without tmpfile.
+    const script = try resolve.resolveScriptAlloc(gpa, recipe, null, .add, .all, nix.default_nix_version);
+    defer gpa.free(script);
+    try testing.expect(std.mem.indexOf(u8, script, "def batch_cached(") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "\"path-info\", \"--store\", \"https://cache.nixos.org\", \"--json\"") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "subprocess.Popen") != null);
+    try testing.expect(std.mem.indexOf(u8, script, "collectUnfree") != null);
+}

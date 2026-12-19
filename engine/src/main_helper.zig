@@ -227,12 +227,7 @@ fn computerId(text: []const u8) ?u64 {
     return v;
 }
 
-/// Makes the process safe before it opens a file or holds a secret: descriptors 0, 1 and 2 are
-/// open, so no file takes one of their numbers, and it can write no core file.
-fn hardenProcess() error{ OpenFailed, LimitFailed }!void {
-    try sys.openStandardFds();
-    try sys.disableCoreDumps();
-}
+const hardenProcess = sys.hardenProcess;
 
 const usage =
     \\usage: ravine-helper --kernel <path> --cmdline <str> --disk <path> [--seed <iso>] --ssh-sock <path> --ctl-sock <path> [--cpus <n>] [--mem <mib>] [--libkrun <path>]

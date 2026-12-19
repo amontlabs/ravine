@@ -186,35 +186,20 @@ fn readConfig(gpa: std.mem.Allocator, config: [:0]const u8, access: Access) Erro
             break :blk sys.pathZ(&real_buf, "{s}", .{resolved}) catch return error.NameTooLong;
         },
     };
-    const fd = sys.open(path, .read) catch |err| switch (err) {
-        error.NotFound => return null,
-        error.NameTooLong => return error.NameTooLong,
-        // Opening refuses a link and anything that is not a regular file the same way as a file
-        // it may not read: what it is says which.
-        error.AccessDenied, error.OpenFailed, error.AlreadyExists => {
-            const info = sys.stat(path) catch return error.ReadFailed;
-            return switch (info.kind) {
-                .file => error.ReadFailed,
-                .symlink, .directory, .socket, .other => error.NotRegular,
-            };
-        },
-    };
-    defer sys.close(fd);
-    const info = sys.fstat(fd) catch return error.ReadFailed;
-    switch (info.kind) {
-        .file => {},
-        .symlink, .directory, .socket, .other => return error.NotRegular,
-    }
-    const yours = info.uid == sys.geteuid() or (access == .look and info.uid == 0);
-    if (!yours) return error.NotYours;
-    if (info.mode & 0o022 != 0) return error.WritableByOthers;
-    if (info.size > config_max) return error.TooLarge;
-    const size: usize = @intCast(info.size);
-    const text = try gpa.alloc(u8, size);
-    errdefer gpa.free(text);
-    const n = sys.readFull(fd, text) catch return error.ReadFailed;
-    if (n != size) return error.ReadFailed;
-    return .{ .text = text, .mode = info.mode & 0o777 };
+    const loaded = (sys.readTrustedFile(gpa, path, .{
+        .allow_root = access == .look,
+        .forbidden_mode = 0o022,
+        .max_bytes = config_max,
+    }) catch |err| return switch (err) {
+        error.NotRegular => error.NotRegular,
+        error.NotYours => error.NotYours,
+        error.ModeForbidden => error.WritableByOthers,
+        error.TooLarge => error.TooLarge,
+        error.NameTooLong => error.NameTooLong,
+        error.ReadFailed => error.ReadFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    }) orelse return null;
+    return .{ .text = loaded.bytes, .mode = loaded.info.mode & 0o777 };
 }
 
 /// Where the include line of `include_path` stands in the settings file `config`.
@@ -469,32 +454,48 @@ fn criterionTakesArgument(name: []const u8) bool {
     return true;
 }
 
-/// Whether the line of settings `raw` takes the place of `name`: a `Host` line with a pattern
-/// that holds it, or a `Match` line with a `host` or `originalhost` criterion that does.
-fn lineTakesPlaceOf(raw: []const u8, name: []const u8) bool {
-    var line = std.mem.trim(u8, raw, " \t\r");
-    if (line.len == 0 or line[0] == '#') return false;
+/// Earliest index in `aliases` matched by `pattern`, or null.
+fn firstTakenPlace(pattern: []const u8, aliases: []const []const u8) ?usize {
+    for (aliases, 0..) |name, i| {
+        if (takesPlaceOf(pattern, name)) return i;
+    }
+    return null;
+}
+
+/// Earliest index in `aliases` that the single settings line `raw` takes the place of, or null.
+/// Parses the `Host`/`Match` line once and tests each pattern against `aliases`.
+fn lineTakesPlaceOfAny(raw: []const u8, aliases: []const []const u8) ?usize {
+    const line = std.mem.trim(u8, raw, " \t\r");
+    if (line.len == 0 or line[0] == '#') return null;
     var it: LineWords = .{ .rest = line };
-    const keyword = it.next() orelse return false;
+    const keyword = it.next() orelse return null;
+    var best: ?usize = null;
     if (std.ascii.eqlIgnoreCase(keyword, "host")) {
         while (it.next()) |item| {
-            if (takesPlaceOf(item, name)) return true;
+            const limit = best orelse aliases.len;
+            if (firstTakenPlace(item, aliases[0..limit])) |idx| {
+                best = idx;
+                if (idx == 0) return 0;
+            }
         }
-        return false;
+        return best;
     }
-    if (!std.ascii.eqlIgnoreCase(keyword, "match")) return false;
+    if (!std.ascii.eqlIgnoreCase(keyword, "match")) return null;
     while (it.next()) |criterion| {
         if (!criterionTakesArgument(criterion)) continue;
-        const argument = it.next() orelse return false;
+        const argument = it.next() orelse return best;
         const is_host = std.ascii.eqlIgnoreCase(criterion, "host") or std.ascii.eqlIgnoreCase(criterion, "originalhost");
         if (!is_host) continue;
         var patterns = std.mem.splitScalar(u8, argument, ',');
         while (patterns.next()) |item| {
-            if (takesPlaceOf(item, name)) return true;
+            const limit = best orelse aliases.len;
+            if (firstTakenPlace(item, aliases[0..limit])) |idx| {
+                best = idx;
+                if (idx == 0) return 0;
+            }
         }
     }
-    line = "";
-    return false;
+    return best;
 }
 
 /// The place in `aliases` of the first name that a `Host` or `Match host` line of the user's
@@ -502,13 +503,17 @@ fn lineTakesPlaceOf(raw: []const u8, name: []const u8) bool {
 /// place of the host the user has set up under it: it is refused, not shadowed. A file the
 /// settings include is not read.
 pub fn findCollision(text: []const u8, aliases: []const []const u8) ?usize {
-    for (aliases, 0..) |name, i| {
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |raw| {
-            if (lineTakesPlaceOf(raw, name)) return i;
+    if (aliases.len == 0) return null;
+    var best: ?usize = null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const limit = best orelse aliases.len;
+        if (lineTakesPlaceOfAny(raw, aliases[0..limit])) |idx| {
+            best = idx;
+            if (idx == 0) return 0;
         }
     }
-    return null;
+    return best;
 }
 
 /// Refuses when a line of the settings file `config` takes the place of one of `aliases`. A file
@@ -530,26 +535,21 @@ const lock_name = ".ravine-config.lock";
 /// the other's result. The file stays where it is when a run ends: one that was removed while held
 /// would let a run that opened it before, and one that makes it again, each hold a lock.
 const Lock = struct {
-    fd: sys.Fd,
+    inner: sys.FileLock,
 
     fn take(ssh_dir: [:0]const u8) Error!Lock {
         var path_buf: sys.PathBuf = undefined;
         const path = sys.pathZ(&path_buf, "{s}/{s}", .{ ssh_dir, lock_name }) catch return error.NameTooLong;
-        const fd = sys.open(path, .read_write_create) catch |err| switch (err) {
-            error.NameTooLong => return error.NameTooLong,
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        const inner = sys.FileLock.acquire(path, false) catch |err| return switch (err) {
+            error.NameTooLong => error.NameTooLong,
+            error.AlreadyLocked => error.Busy,
+            error.LockFailed => error.WriteFailed,
         };
-        errdefer sys.close(fd);
-        sys.lockExclusive(fd) catch |err| switch (err) {
-            error.AlreadyLocked => return error.Busy,
-            error.LockFailed => return error.WriteFailed,
-        };
-        return .{ .fd = fd };
+        return .{ .inner = inner };
     }
 
-    /// Lets go: closing the descriptor releases the lock.
     fn release(self: *Lock) void {
-        sys.close(self.fd);
+        self.inner.release();
     }
 };
 

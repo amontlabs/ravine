@@ -15,9 +15,14 @@ const io = @import("io");
 const clients = @import("clients.zig");
 const hostkey = @import("hostkey.zig");
 const keygen = @import("keygen.zig");
+const wire = @import("wire.zig");
 
 const sys = io.sys;
 const Ed25519 = std.crypto.sign.Ed25519;
+const putU32 = wire.putU32;
+const putU64 = wire.putU64;
+const putString = wire.putString;
+const Reader = wire.Reader;
 
 pub const ca_private_name = "user_ca";
 pub const ca_public_name = "user_ca.pub";
@@ -136,7 +141,7 @@ pub fn ensureCa(gpa: std.mem.Allocator, data_dir: []const u8) CaError!Ca {
 
     sys.mkdirPrivate(data_z) catch return error.WriteFailed;
     sys.mkdirPrivate(base_z) catch return error.WriteFailed;
-    const lock = try takeBaseLock(base_z);
+    var lock = try takeBaseLock(base_z);
     defer lock.release();
     return ensureCaInBaseLocked(gpa, base_z);
 }
@@ -483,99 +488,33 @@ fn loadCaInBase(gpa: std.mem.Allocator, base_dir: [:0]const u8) CaError!?Ca {
 fn readCaFile(gpa: std.mem.Allocator, dir: [:0]const u8, name: []const u8, private: bool) CaError!?[]u8 {
     var path_buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&path_buf, "{s}/{s}", .{ dir, name }) catch return error.NameTooLong;
-    const fd = sys.open(path, .read) catch |err| switch (err) {
-        error.NotFound => return null,
-        error.NameTooLong => return error.NameTooLong,
-        // `sys.open` uses `O_NOFOLLOW` and checks `IFREG`: symlinks and non-regular files fail here.
-        error.AccessDenied => return error.Untrusted,
-        error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-    };
-    defer sys.close(fd);
-    const info = sys.fstat(fd) catch return error.ReadFailed;
-    if (info.uid != sys.geteuid()) return error.Untrusted;
-    const forbidden_bits: u32 = if (private) 0o077 else 0o022;
-    if (info.mode & forbidden_bits != 0) return error.Untrusted;
-    if (info.size == 0 or info.size > ca_file_max) return error.Damaged;
-    const size: usize = @intCast(info.size);
-    const bytes = try gpa.alloc(u8, size);
-    errdefer {
-        if (private) std.crypto.secureZero(u8, bytes);
-        gpa.free(bytes);
+    const loaded = (sys.readTrustedFile(gpa, path, .{
+        .forbidden_mode = if (private) 0o077 else 0o022,
+        .max_bytes = ca_file_max,
+        .wipe_on_err = private,
+    }) catch |err| return switch (err) {
+        error.NameTooLong => error.NameTooLong,
+        error.NotRegular, error.NotYours, error.ModeForbidden => error.Untrusted,
+        error.TooLarge => error.Damaged,
+        error.ReadFailed => error.ReadFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    }) orelse return null;
+    if (loaded.bytes.len == 0) {
+        gpa.free(loaded.bytes);
+        return error.Damaged;
     }
-    const n = sys.readFull(fd, bytes) catch return error.ReadFailed;
-    if (n != size) return error.ReadFailed;
-    return bytes;
+    return loaded.bytes;
 }
 
-const BaseLock = struct {
-    fd: sys.Fd,
-
-    fn release(self: *const BaseLock) void {
-        sys.close(self.fd);
-    }
-};
-
-fn takeBaseLock(base_dir: [:0]const u8) CaError!BaseLock {
+fn takeBaseLock(base_dir: [:0]const u8) CaError!sys.FileLock {
     var path_buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&path_buf, "{s}/{s}", .{ base_dir, clients.lock_name }) catch return error.NameTooLong;
-    const fd = sys.open(path, .read_write_create) catch |err| switch (err) {
-        error.NameTooLong => return error.NameTooLong,
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    return sys.FileLock.acquire(path, false) catch |err| switch (err) {
+        error.NameTooLong => error.NameTooLong,
+        error.AlreadyLocked => error.Busy,
+        error.LockFailed => error.WriteFailed,
     };
-    errdefer sys.close(fd);
-    sys.lockExclusive(fd) catch |err| switch (err) {
-        error.AlreadyLocked => return error.Busy,
-        error.LockFailed => return error.WriteFailed,
-    };
-    return .{ .fd = fd };
 }
-
-fn putU32(dst: []u8, offset: usize, v: u32) usize {
-    std.mem.writeInt(u32, dst[offset..][0..4], v, .big);
-    return offset + 4;
-}
-
-fn putU64(dst: []u8, offset: usize, v: u64) usize {
-    std.mem.writeInt(u64, dst[offset..][0..8], v, .big);
-    return offset + 8;
-}
-
-fn putString(dst: []u8, offset: usize, bytes: []const u8) usize {
-    std.mem.writeInt(u32, dst[offset..][0..4], @intCast(bytes.len), .big);
-    @memcpy(dst[offset + 4 ..][0..bytes.len], bytes);
-    return offset + 4 + bytes.len;
-}
-
-const Reader = struct {
-    bytes: []const u8,
-    pos: usize = 0,
-
-    fn readU32(self: *Reader) error{Truncated}!u32 {
-        if (self.bytes.len - self.pos < 4) return error.Truncated;
-        const v = std.mem.readInt(u32, self.bytes[self.pos..][0..4], .big);
-        self.pos += 4;
-        return v;
-    }
-
-    fn readU64(self: *Reader) error{Truncated}!u64 {
-        if (self.bytes.len - self.pos < 8) return error.Truncated;
-        const v = std.mem.readInt(u64, self.bytes[self.pos..][0..8], .big);
-        self.pos += 8;
-        return v;
-    }
-
-    fn readString(self: *Reader) error{Truncated}![]const u8 {
-        const n = try self.readU32();
-        if (n > self.bytes.len - self.pos) return error.Truncated;
-        const s = self.bytes[self.pos..][0..n];
-        self.pos += n;
-        return s;
-    }
-
-    fn remaining(self: *const Reader) []const u8 {
-        return self.bytes[self.pos..];
-    }
-};
 
 // ---------------------------------------------------------------------------------------------
 // Tests

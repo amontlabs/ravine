@@ -55,9 +55,10 @@ pub const OpenMode = enum { read, write_create, write_existing, read_write_creat
 
 /// Opens the regular file at `path`. Anything else there, a FIFO, a device, a socket or a
 /// directory, is `AccessDenied`, and never waited on: it is opened without waiting, which a
-/// regular file ignores, and looked at before it is handed out.
+/// regular file ignores, and looked at before it is handed out. `.create_exclusive` can only
+/// succeed by creating a new regular file (`O_CREAT|O_EXCL|O_NOFOLLOW`), so it needs 1 syscall.
 pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
-    var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
+    var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = mode != .create_exclusive };
     switch (mode) {
         .read => flags.ACCMODE = .RDONLY,
         .write_create => {
@@ -89,7 +90,10 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
     }
     while (true) {
         const rc = c.open(path.ptr, flags, @as(c.mode_t, 0o600));
-        if (rc >= 0) return regularFile(rc);
+        if (rc >= 0) {
+            if (mode == .create_exclusive) return rc;
+            return regularFile(rc, mode == .append_create);
+        }
         switch (errnoOf(rc)) {
             .INTR => continue,
             .NOENT => return error.NotFound,
@@ -102,16 +106,15 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
 }
 
 /// `fd` when it is a regular file, set to wait again as a file opened plainly does; else it is
-/// closed and refused.
-fn regularFile(fd: Fd) OpenError!Fd {
+/// closed and refused. Status flags are set directly without a redundant `F_GETFL`.
+fn regularFile(fd: Fd, append: bool) OpenError!Fd {
     errdefer close(fd);
     const st = statAt(fd, null) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.NameTooLong, error.StatFailed => return error.OpenFailed,
     };
     if (st.mode & c.S.IFMT != c.S.IFREG) return error.AccessDenied;
-    const fl = c.fcntl(fd, c.F.GETFL);
-    if (fl < 0) return error.OpenFailed;
-    if (c.fcntl(fd, c.F.SETFL, fl & ~@as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0) return error.OpenFailed;
+    const status_flags: c.O = .{ .APPEND = append };
+    if (c.fcntl(fd, c.F.SETFL, @as(c_int, @bitCast(status_flags))) < 0) return error.OpenFailed;
     return fd;
 }
 
@@ -490,6 +493,288 @@ pub fn lockExclusiveWait(fd: Fd) error{LockFailed}!void {
             else => return error.LockFailed,
         }
     }
+}
+
+pub const FileLockError = error{ AlreadyLocked, NameTooLong, LockFailed };
+
+/// Cross-process exclusive `flock` lock on a regular file, released on `release()`.
+pub const FileLock = struct {
+    fd: Fd = -1,
+
+    pub fn acquire(path: [:0]const u8, blocking: bool) FileLockError!FileLock {
+        const fd = open(path, .read_write_create) catch |err| switch (err) {
+            error.NameTooLong => return error.NameTooLong,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.LockFailed,
+        };
+        errdefer close(fd);
+        if (blocking) {
+            lockExclusiveWait(fd) catch |err| switch (err) {
+                error.LockFailed => return error.LockFailed,
+            };
+        } else {
+            lockExclusive(fd) catch |err| switch (err) {
+                error.AlreadyLocked => return error.AlreadyLocked,
+                error.LockFailed => return error.LockFailed,
+            };
+        }
+        return .{ .fd = fd };
+    }
+
+    pub fn release(self: *FileLock) void {
+        if (self.fd >= 0) {
+            _ = c.flock(self.fd, c.LOCK.UN);
+            close(self.fd);
+            self.fd = -1;
+        }
+    }
+};
+
+extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+
+pub const ShareError = error{
+    Unsupported,
+    NoSpace,
+    NotFound,
+    AlreadyExists,
+    Failed,
+};
+
+/// Block-sharing clone of `from` at `to` (which must not exist): `clonefile(..., CLONE_NOFOLLOW)`
+/// on Darwin, `FICLONE` ioctl on Linux. Returns `Unsupported` across volumes or non-CoW filesystems.
+pub fn sharePath(from: [:0]const u8, to: [:0]const u8) ShareError!void {
+    if (comptime is_darwin) {
+        for (0..64) |_| {
+            // CLONE_NOFOLLOW = 1
+            const rc = clonefile(from.ptr, to.ptr, 1);
+            if (rc == 0) return;
+            switch (errnoOf(rc)) {
+                .INTR => continue,
+                .NOSPC, .DQUOT => return error.NoSpace,
+                .NOENT => return error.NotFound,
+                .EXIST => return error.AlreadyExists,
+                .OPNOTSUPP, .XDEV => return error.Unsupported,
+                else => return error.Failed,
+            }
+        }
+        return error.Failed;
+    } else if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const ficlone: u32 = linux.IOCTL.IOW(0x94, 9, c_int);
+        const src = open(from, .read) catch |err| switch (err) {
+            error.NotFound => return error.NotFound,
+            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.Failed,
+        };
+        defer close(src);
+        const dst = open(to, .create_exclusive) catch |err| switch (err) {
+            error.AlreadyExists => return error.AlreadyExists,
+            error.NotFound => return error.NotFound,
+            error.AccessDenied, error.OpenFailed, error.NameTooLong => return error.Failed,
+        };
+        defer close(dst);
+        errdefer unlink(to) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        for (0..64) |_| {
+            switch (linux.errno(linux.ioctl(dst, ficlone, @intCast(src)))) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .NOSPC, .DQUOT => return error.NoSpace,
+                .OPNOTSUPP, .XDEV, .NOSYS, .NOTTY, .INVAL => return error.Unsupported,
+                else => return error.Failed,
+            }
+        }
+        return error.Failed;
+    }
+    return error.Unsupported;
+}
+
+pub const CloneError = error{ NoSpace, AlreadyExists, OutOfMemory, IoFailed };
+
+/// Copies `from` to `to` (which must not exist): tries a block-sharing clone (`clonefile` on
+/// Darwin, `FICLONE` on Linux) when `s == &real`, else falls back to a 1 MiB buffered copy
+/// through `s` (flushed, unlinking `to` on error). When `mode` is non-null and `s == &real`,
+/// applies `chmod(to, mode.?)`.
+pub fn cloneOrCopy(s: *const Sys, from: [:0]const u8, to: [:0]const u8, mode: ?c.mode_t) CloneError!void {
+    if (s == &real) {
+        if (sharePath(from, to)) |_| {
+            if (mode) |m| chmod(to, m) catch return error.IoFailed;
+            return;
+        } else |err| switch (err) {
+            error.NoSpace => return error.NoSpace,
+            error.AlreadyExists => return error.AlreadyExists,
+            error.Unsupported => {},
+            error.NotFound, error.Failed => {},
+        }
+    }
+    const src = s.open(from, .read) catch return error.IoFailed;
+    defer s.close(src);
+    const dst = s.open(to, .create_exclusive) catch |err| switch (err) {
+        error.AlreadyExists => return error.AlreadyExists,
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong => return error.IoFailed,
+    };
+    var ok = false;
+    defer {
+        s.close(dst);
+        if (!ok) s.unlink(to) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+    }
+    const buf = std.heap.page_allocator.alloc(u8, 1024 * 1024) catch return error.OutOfMemory;
+    defer std.heap.page_allocator.free(buf);
+    while (true) {
+        const n = s.readFull(src, buf) catch return error.IoFailed;
+        if (n == 0) break;
+        if (s == &real) {
+            var done: usize = 0;
+            while (done < n) {
+                const rc = c.write(dst, buf[done..n].ptr, n - done);
+                if (rc < 0) switch (errnoOf(rc)) {
+                    .INTR => continue,
+                    .NOSPC, .DQUOT => return error.NoSpace,
+                    else => return error.IoFailed,
+                };
+                if (rc == 0) return error.IoFailed;
+                done += @intCast(rc);
+            }
+        } else {
+            s.writeAll(dst, buf[0..n]) catch return error.IoFailed;
+        }
+        if (n < buf.len) break;
+    }
+    s.flush(dst) catch return error.IoFailed;
+    if (mode) |m| if (s == &real) {
+        chmod(to, m) catch return error.IoFailed;
+    };
+    ok = true;
+}
+
+pub const RemoveTreeError = error{ WriteFailed, NameTooLong, OutOfMemory };
+
+/// Removes directory `path` and everything under it up to `depth` nested subdirectories.
+/// Missing `path` is not an error; symlinks are unlinked without following.
+pub fn removeTree(gpa: std.mem.Allocator, path: [:0]const u8, depth: u8) RemoveTreeError!void {
+    const names = listDir(gpa, path) catch |err| switch (err) {
+        error.NotFound => return,
+        error.NameTooLong => return error.NameTooLong,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+    };
+    defer freeNames(gpa, names);
+    for (names) |name| {
+        var buf: PathBuf = undefined;
+        const child = try pathZ(&buf, "{s}/{s}", .{ path, name });
+        const info = stat(child) catch |err| switch (err) {
+            error.NotFound => continue,
+            error.NameTooLong => return error.NameTooLong,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        };
+        switch (info.kind) {
+            .directory => {
+                if (depth == 0) return error.WriteFailed;
+                try removeTree(gpa, child, depth - 1);
+            },
+            .file, .socket, .symlink, .other => try unlink(child),
+        }
+    }
+    try rmdir(path);
+}
+
+/// Best-effort recursive removal for cleanup paths that cannot propagate errors.
+pub fn removeTreeQuiet(gpa: std.mem.Allocator, path: [:0]const u8, depth: u8) void {
+    removeTree(gpa, path, depth) catch |err| switch (err) {
+        error.WriteFailed, error.NameTooLong, error.OutOfMemory => {},
+    };
+}
+
+pub const TrustedReadOpts = struct {
+    allow_root: bool = false,
+    forbidden_mode: u32 = 0o022,
+    max_bytes: usize,
+    wipe_on_err: bool = false,
+};
+
+pub const TrustedFile = struct {
+    bytes: []u8,
+    info: Info,
+};
+
+pub const TrustedReadError = error{
+    NotRegular,
+    NotYours,
+    ModeForbidden,
+    TooLarge,
+    NameTooLong,
+    ReadFailed,
+    OutOfMemory,
+};
+
+/// Reads a regular file with `O_NOFOLLOW`, checking ownership (`geteuid()`, optionally root),
+/// mode bits (`info.mode & opts.forbidden_mode == 0`), and `opts.max_bytes`. Returns `null` when
+/// the file does not exist.
+pub fn readTrustedFile(gpa: std.mem.Allocator, path: [:0]const u8, opts: TrustedReadOpts) TrustedReadError!?TrustedFile {
+    const fd = open(path, .read) catch |err| switch (err) {
+        error.NotFound => return null,
+        error.NameTooLong => return error.NameTooLong,
+        error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+        error.AccessDenied => {
+            const info = stat(path) catch return error.ReadFailed;
+            return switch (info.kind) {
+                .file => error.ReadFailed,
+                .symlink, .directory, .socket, .other => error.NotRegular,
+            };
+        },
+    };
+    defer close(fd);
+    const info = fstat(fd) catch return error.ReadFailed;
+    switch (info.kind) {
+        .file => {},
+        .symlink, .directory, .socket, .other => return error.NotRegular,
+    }
+    const yours = info.uid == geteuid() or (opts.allow_root and info.uid == 0);
+    if (!yours) return error.NotYours;
+    if (info.mode & opts.forbidden_mode != 0) return error.ModeForbidden;
+    if (info.size > opts.max_bytes) return error.TooLarge;
+    const size: usize = @intCast(info.size);
+    const bytes = try gpa.alloc(u8, size);
+    errdefer {
+        if (opts.wipe_on_err) std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
+    }
+    const n = readFull(fd, bytes) catch return error.ReadFailed;
+    if (n != size) return error.ReadFailed;
+    return .{ .bytes = bytes, .info = info };
+}
+
+/// Hardens the process before it opens files or holds secrets: ensures descriptors 0, 1, and 2
+/// are open, disables core dumps, and ignores `SIGPIPE`.
+pub fn hardenProcess() error{ OpenFailed, LimitFailed }!void {
+    try openStandardFds();
+    try disableCoreDumps();
+    const ign: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.PIPE, &ign, null);
+}
+
+/// Resolved path of the running executable, or `null` when the OS cannot report it.
+pub fn selfPath(buf: *PathBuf) ?[]const u8 {
+    var raw: PathBuf = undefined;
+    if (comptime is_darwin) {
+        var size: u32 = raw.len;
+        if (c._NSGetExecutablePath(&raw, &size) != 0) return null;
+    } else {
+        const n = c.readlink("/proc/self/exe", &raw, raw.len);
+        if (n <= 0 or @as(usize, @intCast(n)) >= raw.len) return null;
+        raw[@intCast(n)] = 0;
+    }
+    var resolved: [path_max]u8 = undefined;
+    const p = realpath(std.mem.sliceTo(&raw, 0), &resolved) catch return null;
+    if (p.len > path_max) return null;
+    @memcpy(buf[0..p.len], p);
+    buf[p.len] = 0;
+    return buf[0..p.len];
 }
 
 /// Reads a whole file, of at most `max` bytes.

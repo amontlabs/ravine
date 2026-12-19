@@ -11,11 +11,13 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const hosts = @import("hosts.zig");
+const proc = @import("proc.zig");
+const socket = @import("socket.zig");
 
 const c = std.c;
 
 pub const Fd = sys.Fd;
-pub const Pid = c.pid_t;
+pub const Pid = proc.Pid;
 
 /// The ssh a session runs when the caller names no other.
 pub const ssh_default: [:0]const u8 = "/usr/bin/ssh";
@@ -73,22 +75,7 @@ pub fn safeWord(word: []const u8) bool {
     return true;
 }
 
-/// The arguments ssh is run with, each ended by a zero byte, in buffers of the caller.
-const Argv = struct {
-    text: [text_max]u8 = undefined,
-    used: usize = 0,
-    ptrs: [argv_max]?[*:0]const u8 = @splat(null),
-    len: usize = 0,
-
-    fn push(self: *Argv, word: []const u8) error{BadWord}!void {
-        if (self.len + 1 >= self.ptrs.len or self.used + word.len + 1 > self.text.len) return error.BadWord;
-        @memcpy(self.text[self.used .. self.used + word.len], word);
-        self.text[self.used + word.len] = 0;
-        self.ptrs[self.len] = @ptrCast(self.text[self.used..].ptr);
-        self.len += 1;
-        self.used += word.len + 1;
-    }
-};
+const Argv = proc.Argv(argv_max - 1, text_max);
 
 /// Writes into `out` the arguments of the session that runs `command` on `target`, after the
 /// program's own name: for a test to read what `spawn` runs.
@@ -116,54 +103,39 @@ pub fn arguments(out: *[argv_max][]const u8, target: []const u8, command: []cons
     return out[0..n];
 }
 
+fn buildArgv(argv: *Argv, ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) error{BadWord}!void {
+    var words: [argv_max][]const u8 = undefined;
+    var timeout_buf: [32]u8 = undefined;
+    const args = try arguments(&words, target, command, connect_timeout_s, &timeout_buf);
+    argv.push(ssh_path) catch return error.BadWord;
+    for (args) |a| argv.push(a) catch return error.BadWord;
+}
+
 /// Runs `command` on `target` through `ssh_path`, its standard input and output one end of a
 /// socket pair, and returns the other end. Its standard error is this process's, so what ssh
 /// says of a host it cannot reach, or a key it is refused with, reaches the user. The caller
 /// ends the session with `reap`.
 pub fn spawn(ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) SpawnError!Child {
-    var words: [argv_max][]const u8 = undefined;
-    var timeout_buf: [32]u8 = undefined;
-    const args = try arguments(&words, target, command, connect_timeout_s, &timeout_buf);
     var argv: Argv = .{};
-    try argv.push(ssh_path);
-    for (args) |a| try argv.push(a);
-
-    return run(ssh_path, @ptrCast(&argv.ptrs));
+    try buildArgv(&argv, ssh_path, target, command, connect_timeout_s);
+    return run(ssh_path, argv.ptr());
 }
 
 /// Like `spawn`, but redirects the child's standard error to a separate pipe so the caller can
 /// inspect diagnostic output without mixing it into standard output.
 pub fn spawnWithStderr(ssh_path: [:0]const u8, target: []const u8, command: []const []const u8, connect_timeout_s: u16) SpawnError!ChildWithStderr {
-    var words: [argv_max][]const u8 = undefined;
-    var timeout_buf: [32]u8 = undefined;
-    const args = try arguments(&words, target, command, connect_timeout_s, &timeout_buf);
     var argv: Argv = .{};
-    try argv.push(ssh_path);
-    for (args) |a| try argv.push(a);
-
-    return runWithStderr(ssh_path, @ptrCast(&argv.ptrs));
+    try buildArgv(&argv, ssh_path, target, command, connect_timeout_s);
+    return runWithStderr(ssh_path, argv.ptr());
 }
 
-/// Serializes `fork()` against test helpers that hold writable descriptors on newly created
-/// executable scripts: on Linux, a child forked while another thread still has a script open for
-/// writing inherits that descriptor until it closes descriptors or calls `execve`, causing the
-/// sibling thread's `execve` of the script to fail with `ETXTBSY`.
-var fork_lock: sys.Mutex = .{};
-
-/// Forks a child process under `fork_lock` so no sibling thread holds an open writable descriptor
-/// to a newly created test script across `fork()`. The child (`pid == 0`) must only call
-/// async-signal-safe operations (`dup2`, `close`, `execve`, `_exit`) and must never acquire
-/// `fork_lock`.
+/// Forks a child process under the process-wide `fork_lock` so no sibling thread holds an open
+/// writable descriptor to a newly created test script across `fork()`.
 pub fn forkChild() Pid {
-    fork_lock.lock();
-    const pid = c.fork();
-    if (pid != 0) fork_lock.unlock();
-    return pid;
+    return proc.forkChild();
 }
 
-/// Runs the program at `path` with `argv`, its standard input and output one end of a socket
-/// pair, and returns the other end. No shell reads `argv`.
-pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!Child {
+fn makeSocketPair() error{SpawnFailed}![2]Fd {
     var ends: [2]Fd = undefined;
     if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends) != 0) return error.SpawnFailed;
     // Neither end is kept by a program another thread starts meanwhile: a copy of ssh's end held
@@ -180,13 +152,24 @@ pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFa
         const one: c_int = 1;
         _ = c.setsockopt(ends[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     }
-    const pid = forkChild();
-    if (pid < 0) {
+    return ends;
+}
+
+/// Runs the program at `path` with `argv`, its standard input and output one end of a socket
+/// pair, and returns the other end. No shell reads `argv`.
+pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!Child {
+    const ends = try makeSocketPair();
+    const pid = proc.spawn(.{
+        .path = path,
+        .argv = argv,
+        .stdin = .{ .fd = ends[1] },
+        .stdout = .{ .fd = ends[1] },
+        .stderr = .inherit,
+    }) catch {
         sys.close(ends[0]);
         sys.close(ends[1]);
         return error.SpawnFailed;
-    }
-    if (pid == 0) child(ends[1], path, argv);
+    };
     sys.close(ends[1]);
     return .{ .fd = ends[0], .pid = pid };
 }
@@ -194,64 +177,34 @@ pub fn run(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFa
 /// Runs the program at `path` with `argv`, its standard input and output one end of a socket
 /// pair and its standard error on a separate pipe. No shell reads `argv`.
 pub fn runWithStderr(path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) error{SpawnFailed}!ChildWithStderr {
-    var ends: [2]Fd = undefined;
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends) != 0) return error.SpawnFailed;
-    var err_pipe: [2]Fd = undefined;
-    if (c.pipe(&err_pipe) != 0) {
+    const ends = try makeSocketPair();
+    errdefer {
         sys.close(ends[0]);
         sys.close(ends[1]);
-        return error.SpawnFailed;
     }
-    for ([_]Fd{ ends[0], ends[1], err_pipe[0], err_pipe[1] }) |fd| {
+    var err_pipe: [2]Fd = undefined;
+    if (c.pipe(&err_pipe) != 0) return error.SpawnFailed;
+    for (err_pipe) |fd| {
         if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
-            sys.close(ends[0]);
-            sys.close(ends[1]);
             sys.close(err_pipe[0]);
             sys.close(err_pipe[1]);
             return error.SpawnFailed;
         }
     }
-    if (sys.is_darwin) {
-        const one: c_int = 1;
-        _ = c.setsockopt(ends[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-    }
-    const pid = forkChild();
-    if (pid < 0) {
-        sys.close(ends[0]);
-        sys.close(ends[1]);
+    const pid = proc.spawn(.{
+        .path = path,
+        .argv = argv,
+        .stdin = .{ .fd = ends[1] },
+        .stdout = .{ .fd = ends[1] },
+        .stderr = .{ .fd = err_pipe[1] },
+    }) catch {
         sys.close(err_pipe[0]);
         sys.close(err_pipe[1]);
         return error.SpawnFailed;
-    }
-    if (pid == 0) childWithStderr(ends[1], err_pipe[1], path, argv);
+    };
     sys.close(ends[1]);
     sys.close(err_pipe[1]);
     return .{ .fd = ends[0], .stderr_fd = err_pipe[0], .pid = pid };
-}
-
-/// In the child: the socket as input and output, `err_end` as standard error, no other
-/// descriptor, then ssh. Only calls that are safe between `fork` and `exec`.
-fn childWithStderr(end: Fd, err_end: Fd, path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) noreturn {
-    var err_src = err_end;
-    if (err_src == 0 or err_src == 1) {
-        err_src = c.fcntl(err_src, c.F.DUPFD, @as(c_int, 3));
-        if (err_src < 0) c._exit(126);
-    }
-    if (c.dup2(end, 0) < 0 or c.dup2(end, 1) < 0 or c.dup2(err_src, 2) < 0) c._exit(126);
-    var fd: Fd = 3;
-    while (fd < 1024) : (fd += 1) _ = c.close(fd);
-    _ = c.execve(path.ptr, argv, c.environ);
-    c._exit(127);
-}
-
-/// In the child: the socket as input and output, this process's error output kept, no other
-/// descriptor, then ssh. Only calls that are safe between `fork` and `exec`.
-fn child(end: Fd, path: [:0]const u8, argv: [*:null]const ?[*:0]const u8) noreturn {
-    if (c.dup2(end, 0) < 0 or c.dup2(end, 1) < 0) c._exit(126);
-    var fd: Fd = 3;
-    while (fd < 1024) : (fd += 1) _ = c.close(fd);
-    _ = c.execve(path.ptr, argv, c.environ);
-    c._exit(127);
 }
 
 /// How long a session asked to stop is waited for before it is killed.
@@ -259,52 +212,229 @@ const stop_wait_ms = 2000;
 
 /// What a session ended with: its exit code, or none when a signal ended it or it was no child
 /// of this process any more.
-pub const Ended = union(enum) {
-    exited: u8,
-    signalled,
-    gone,
-};
-
-fn endedOf(status: c_int) Ended {
-    const st: u32 = @bitCast(status);
-    if (c.W.IFEXITED(st)) return .{ .exited = c.W.EXITSTATUS(st) };
-    return .signalled;
-}
+pub const Ended = proc.Ended;
 
 /// Waits for the session `pid` to end by itself, as one does once its end of the socket is
 /// closed or its command is done.
 pub fn wait(pid: Pid) Ended {
-    var status: c_int = 0;
-    while (true) {
-        const rc = c.waitpid(pid, &status, 0);
-        if (rc == pid) return endedOf(status);
-        if (rc < 0) switch (c.errno(rc)) {
-            .INTR => continue,
-            // No child of this process: another part of it took its exit already.
-            else => return .gone,
-        };
-    }
+    return proc.wait(pid);
 }
 
 /// Ends the session `pid` and takes its exit, so that no ssh is left behind, running or as a
 /// zombie: it is asked to stop, and killed when it has not within `stop_wait_ms`. The caller
 /// closed its end of the socket first.
 pub fn reap(pid: Pid) void {
-    _ = c.kill(pid, c.SIG.TERM);
-    var waited: u32 = 0;
-    while (waited < stop_wait_ms) {
-        var status: c_int = 0;
-        const rc = c.waitpid(pid, &status, c.W.NOHANG);
-        if (rc == pid) return;
-        if (rc < 0) switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return,
-        };
-        sys.sleepMs(5);
-        waited += 5;
+    proc.reap(pid, stop_wait_ms, false);
+}
+
+/// Options for `runBounded`.
+pub const BoundedOpts = struct {
+    connect_timeout_s: u16 = 10,
+    /// Total wall/awake deadline in ms (`null` derives `(connect_timeout_s + 20) * 1000`).
+    total_timeout_ms: ?u32 = null,
+    input: []const u8 = "",
+    stdout_max: usize = 64 * 1024,
+    /// When non-zero, captures stderr separately up to this many bytes; when 0, inherits stderr.
+    stderr_max: usize = 0,
+};
+
+/// Outcome of `runBounded`: stdout (and optional stderr), truncation/send flags, and exit status.
+pub const BoundedResult = struct {
+    stdout: []u8,
+    stderr: []u8,
+    cut: bool,
+    sent: bool,
+    timed_out: bool,
+    ended: Ended,
+
+    pub fn deinit(self: *const BoundedResult, gpa: std.mem.Allocator) void {
+        gpa.free(self.stdout);
+        gpa.free(self.stderr);
     }
-    _ = c.kill(pid, c.SIG.KILL);
-    _ = wait(pid);
+};
+
+/// Runs `command` on `target` over `ssh_path` using non-blocking interleaved write/read under a
+/// total deadline, bounding stdout (and optional stderr). Returns `null` if spawning fails.
+pub fn runBounded(
+    gpa: std.mem.Allocator,
+    ssh_path: [:0]const u8,
+    target: []const u8,
+    command: []const []const u8,
+    opts: BoundedOpts,
+) error{OutOfMemory}!?BoundedResult {
+    const capture_stderr = opts.stderr_max > 0;
+    var fd: Fd = -1;
+    var stderr_fd: Fd = -1;
+    var pid: Pid = -1;
+    if (capture_stderr) {
+        const s = spawnWithStderr(ssh_path, target, command, opts.connect_timeout_s) catch |err| switch (err) {
+            error.BadWord, error.SpawnFailed => return null,
+        };
+        fd = s.fd;
+        stderr_fd = s.stderr_fd;
+        pid = s.pid;
+    } else {
+        const s = spawn(ssh_path, target, command, opts.connect_timeout_s) catch |err| switch (err) {
+            error.BadWord, error.SpawnFailed => return null,
+        };
+        fd = s.fd;
+        pid = s.pid;
+    }
+    var fd_open = true;
+    var err_fd_open = capture_stderr;
+    var reaped = false;
+    errdefer {
+        if (fd_open) sys.close(fd);
+        if (err_fd_open) sys.close(stderr_fd);
+        if (!reaped) reap(pid);
+    }
+
+    sys.setNonBlocking(fd) catch |err| switch (err) {
+        error.NonBlockingFailed => {},
+    };
+    if (capture_stderr) sys.setNonBlocking(stderr_fd) catch |err| switch (err) {
+        error.NonBlockingFailed => {},
+    };
+
+    const total_ms: u32 = opts.total_timeout_ms orelse (@as(u32, opts.connect_timeout_s) + 20) * 1000;
+    const deadline = socket.Deadline.afterMs(total_ms) catch null;
+
+    var stdout: std.ArrayList(u8) = .empty;
+    errdefer stdout.deinit(gpa);
+    var stderr: std.ArrayList(u8) = .empty;
+    errdefer stderr.deinit(gpa);
+
+    var write_pos: usize = 0;
+    var write_open = opts.input.len > 0;
+    var sent = true;
+    if (!write_open) {
+        _ = c.shutdown(fd, c.SHUT.WR);
+    }
+    var out_open = true;
+    var err_open = capture_stderr;
+    var cut = false;
+    var timed_out = false;
+    var buf: [4096]u8 = undefined;
+
+    while (write_open or out_open or err_open) {
+        var poll_ms: i32 = -1;
+        if (deadline) |dl| {
+            const rem = dl.remainingMs() catch 0;
+            if (rem == 0) {
+                timed_out = true;
+                break;
+            }
+            poll_ms = rem;
+        }
+        var pfds: [2]socket.PollFd = undefined;
+        var n: usize = 0;
+        var main_idx: ?usize = null;
+        var err_idx: ?usize = null;
+        if (write_open or out_open) {
+            var ev: i16 = 0;
+            if (out_open) ev |= socket.poll_in;
+            if (write_open) ev |= socket.poll_out;
+            main_idx = n;
+            pfds[n] = .{ .fd = fd, .events = ev, .revents = 0 };
+            n += 1;
+        }
+        if (err_open) {
+            err_idx = n;
+            pfds[n] = .{ .fd = stderr_fd, .events = socket.poll_in, .revents = 0 };
+            n += 1;
+        }
+        if (n == 0) break;
+        const ready = socket.pollMany(pfds[0..n], poll_ms) catch |err| switch (err) {
+            error.PollFailed => break,
+        };
+        if (ready == 0) continue;
+
+        if (main_idx) |i| {
+            const rev = pfds[i].revents;
+            if (write_open and (rev & (socket.poll_out | socket.poll_err | socket.poll_hup | c.POLL.NVAL) != 0)) {
+                while (write_pos < opts.input.len) {
+                    if (socket.sendSome(fd, opts.input[write_pos..])) |wrote| {
+                        if (wrote == 0) break;
+                        write_pos += wrote;
+                    } else |err| switch (err) {
+                        error.SendFailed => {
+                            sent = false;
+                            write_open = false;
+                            break;
+                        },
+                    }
+                }
+                if (write_open and write_pos == opts.input.len) {
+                    write_open = false;
+                    _ = c.shutdown(fd, c.SHUT.WR);
+                }
+            }
+            if (out_open and (rev & (socket.poll_readable | c.POLL.NVAL) != 0)) {
+                while (true) {
+                    if (socket.recvSome(fd, &buf)) |maybe_got| {
+                        const got = maybe_got orelse break;
+                        if (got == 0) {
+                            out_open = false;
+                            break;
+                        }
+                        const room = opts.stdout_max - stdout.items.len;
+                        if (got > room) cut = true;
+                        if (room > 0) try stdout.appendSlice(gpa, buf[0..@min(got, room)]);
+                    } else |err| switch (err) {
+                        error.RecvFailed => {
+                            out_open = false;
+                            break;
+                        },
+                    }
+                }
+            }
+        }
+        if (err_idx) |i| if (pfds[i].revents & (socket.poll_readable | c.POLL.NVAL) != 0) {
+            while (true) {
+                if (socket.recvSome(stderr_fd, &buf)) |maybe_got| {
+                    const got = maybe_got orelse break;
+                    if (got == 0) {
+                        err_open = false;
+                        break;
+                    }
+                    const room = opts.stderr_max - stderr.items.len;
+                    if (room > 0) try stderr.appendSlice(gpa, buf[0..@min(got, room)]);
+                } else |err| switch (err) {
+                    error.RecvFailed => {
+                        err_open = false;
+                        break;
+                    },
+                }
+            }
+        };
+    }
+
+    sys.close(fd);
+    fd_open = false;
+    if (capture_stderr) {
+        sys.close(stderr_fd);
+        err_fd_open = false;
+    }
+    var ended: Ended = .gone;
+    if (timed_out) {
+        reap(pid);
+        reaped = true;
+        ended = .signalled;
+    } else {
+        ended = wait(pid);
+        reaped = true;
+    }
+    const out_slice = try stdout.toOwnedSlice(gpa);
+    errdefer gpa.free(out_slice);
+    const err_slice = try stderr.toOwnedSlice(gpa);
+    return .{
+        .stdout = out_slice,
+        .stderr = err_slice,
+        .cut = cut,
+        .sent = sent,
+        .timed_out = timed_out,
+        .ended = ended,
+    };
 }
 
 const testing = std.testing;
@@ -416,8 +546,8 @@ const Trampoline = struct {
         const run_path = try sys.pathZ(&run_buf, "{s}/run", .{r});
         errdefer _ = c.unlink(run_path.ptr);
         {
-            fork_lock.lock();
-            defer fork_lock.unlock();
+            proc.fork_lock.lock();
+            defer proc.fork_lock.unlock();
             {
                 const fd = try sys.open(run_path, .write_create);
                 defer sys.close(fd);
@@ -442,45 +572,7 @@ const Trampoline = struct {
 
     fn cleanupAtExit() callconv(.c) void {
         if (root_len == 0 or c.getpid() != owner_pid) return;
-        removeTree(root_buf[0..root_len :0], 0);
-    }
-
-    fn nextChildName(path: [:0]const u8, name_buf: *[256]u8) ?[]const u8 {
-        const dir = c.opendir(path.ptr) orelse return null;
-        defer _ = c.closedir(dir);
-        while (c.readdir(dir)) |entry| {
-            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&entry.name)), 0);
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            if (name.len > name_buf.len) continue;
-            @memcpy(name_buf[0..name.len], name);
-            return name_buf[0..name.len];
-        }
-        return null;
-    }
-
-    fn removeTree(path: [:0]const u8, depth: u8) void {
-        if (depth >= 64) return;
-        while (true) {
-            var name_buf: [256]u8 = undefined;
-            const name = nextChildName(path, &name_buf) orelse break;
-            var child_buf: sys.PathBuf = undefined;
-            const entry_path = sys.pathZ(&child_buf, "{s}/{s}", .{ path, name }) catch break;
-            const info = sys.stat(entry_path) catch |err| switch (err) {
-                error.NotFound => continue,
-                else => break,
-            };
-            if (info.kind == .directory) {
-                removeTree(entry_path, depth + 1);
-            } else {
-                _ = c.unlink(entry_path.ptr);
-            }
-            // Stop if the entry could not be removed so teardown can never loop forever.
-            if (sys.stat(entry_path)) |_| break else |err| switch (err) {
-                error.NotFound => {},
-                else => break,
-            }
-        }
-        _ = c.rmdir(path.ptr);
+        sys.removeTreeQuiet(std.heap.page_allocator, root_buf[0..root_len :0], 64);
     }
 
     fn ensureParentDirs(body_path: [:0]const u8, start: usize) !void {
@@ -511,8 +603,8 @@ fn isPlainShScript(chunks: []const []const u8) bool {
 }
 
 fn writeDirectUnderForkLock(path: [:0]const u8, mode: c.mode_t, chunks: []const []const u8) !void {
-    fork_lock.lock();
-    defer fork_lock.unlock();
+    proc.fork_lock.lock();
+    defer proc.fork_lock.unlock();
     {
         const fd = try sys.open(path, .write_create);
         defer sys.close(fd);

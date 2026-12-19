@@ -45,10 +45,10 @@ const drivers = @import("drivers");
 const sys = io.sys;
 const default_data = io.default_data;
 
-var running: ?*loop.Engine = null;
+var running: std.atomic.Value(?*loop.Engine) = .init(null);
 
 fn onSignal(_: std.posix.SIG) callconv(.c) void {
-    if (running) |e| e.requestStop();
+    if (running.load(.acquire)) |e| e.requestStop();
 }
 
 fn say(comptime fmt: []const u8, args: anytype) void {
@@ -209,20 +209,7 @@ fn bundledKernel(buf: *sys.PathBuf, argv0: []const u8) ?[]const u8 {
     return p;
 }
 
-/// The path of this program as the system names it, links resolved; null when it cannot say.
-fn selfPath(buf: *sys.PathBuf) ?[]const u8 {
-    var raw: sys.PathBuf = undefined;
-    if (sys.is_darwin) {
-        var size: u32 = raw.len;
-        if (std.c._NSGetExecutablePath(&raw, &size) != 0) return null;
-    } else {
-        const n = std.c.readlink("/proc/self/exe", &raw, raw.len);
-        if (n <= 0 or n >= raw.len) return null;
-        raw[@intCast(n)] = 0;
-    }
-    const given = std.mem.sliceTo(&raw, 0);
-    return sys.realpath(raw[0..given.len :0], buf) catch null;
-}
+const selfPath = sys.selfPath;
 
 /// Whether this Linux host lacks what the helper driver needs to run computers from `dir`
 /// (`drivers.linux_host`): said on standard error, by its name and with what puts it right.
@@ -289,13 +276,7 @@ fn launchOf(run: *const Run, on: Host, scopes: bool) Launch {
     };
 }
 
-/// Makes the process safe before it opens a file or holds a secret. Descriptors 0, 1 and 2 are
-/// open, so no file of the engine takes one of their numbers and receives what it says on
-/// standard error. It can write no core file.
-fn hardenProcess() error{ OpenFailed, LimitFailed }!void {
-    try sys.openStandardFds();
-    try sys.disableCoreDumps();
-}
+const hardenProcess = sys.hardenProcess;
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     hardenProcess() catch |err| switch (err) {
@@ -446,7 +427,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         };
         return 1;
     };
-    running = engine;
+    running.store(engine, .release);
     var act: std.posix.Sigaction = .{
         .handler = .{ .handler = onSignal },
         .mask = std.posix.sigemptyset(),
@@ -454,12 +435,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     std.posix.sigaction(.TERM, &act, null);
     std.posix.sigaction(.INT, &act, null);
-    act.handler = .{ .handler = std.posix.SIG.IGN };
-    std.posix.sigaction(.PIPE, &act, null);
 
     say("ravine-engine: running, data at {s}", .{dir});
     const result = engine.run();
-    running = null;
+    act.handler = .{ .handler = std.posix.SIG.IGN };
+    std.posix.sigaction(.TERM, &act, null);
+    std.posix.sigaction(.INT, &act, null);
+    running.store(null, .release);
     if (result) |_| {
         engine.deinit(.clean);
         return 0;

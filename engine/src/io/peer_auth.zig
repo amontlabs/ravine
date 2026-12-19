@@ -312,10 +312,13 @@ pub fn identify(fd: sys.Fd, out: *Identity) void {
         if (programPath(out.pid, &buf)) |p| out.setPath(p);
     };
     // Only what was read whole is kept: a reading Security.framework failed is tried again at
-    // the next connection of the token, never handed out from the cache for good.
+    // the next connection of the token, never handed out from the cache for good. On Linux there
+    // is no code signing, so cache once the executable path was resolved.
     switch (out.signing) {
         .unsigned, .ad_hoc, .signed, .invalid => cache.put(out),
-        .unknown => {},
+        .unknown => if (comptime is_linux) {
+            if (out.path_len > 0) cache.put(out);
+        },
     }
 }
 

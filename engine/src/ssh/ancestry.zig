@@ -45,7 +45,7 @@ pub const Chain = struct {
         self.gpa = gpa;
         self.len = 0;
         errdefer self.free();
-        try self.add(pid);
+        try self.add(pid, null);
         var at = pid;
         var looked: usize = 0;
         while (looked < walk_max) : (looked += 1) {
@@ -54,7 +54,7 @@ pub const Chain = struct {
             var exe_buf: [sys.path_max]u8 = undefined;
             const exe = procargs.exePath(at, &exe_buf) catch break;
             if (!std.mem.eql(u8, procargs.baseName(exe), "ssh")) continue;
-            try self.add(at);
+            try self.add(at, exe);
         }
         var i: usize = 0;
         while (i < self.len) : (i += 1) {
@@ -63,16 +63,22 @@ pub const Chain = struct {
         return self;
     }
 
-    /// Reads the process `pid` as the next of the chain.
-    fn add(self: *Chain, pid: c.pid_t) ReadError!void {
+    /// Reads the process `pid` as the next of the chain, reusing `known_exe` when already read.
+    fn add(self: *Chain, pid: c.pid_t, known_exe: ?[]const u8) ReadError!void {
         if (self.len == proxy.chain_max) return error.TooDeep;
         const level = &self.levels[self.len];
         level.raw = self.gpa.alloc(u8, procargs.buffer_max) catch return error.OutOfMemory;
         errdefer self.gpa.free(level.raw);
-        const parsed = try procargs.ofPid(pid, level.raw, &level.storage);
-        const exe = try procargs.exePath(pid, &level.exe);
-        level.exe_len = exe.len;
-        self.parents[self.len] = .{ .exe_path = level.exe[0..exe.len], .args = parsed.args };
+        const parsed = try procargs.ofPidWithExe(pid, level.raw, &level.storage, known_exe);
+        const exe_slice: []const u8 = if (known_exe) |e| blk: {
+            @memcpy(level.exe[0..e.len], e);
+            break :blk level.exe[0..e.len];
+        } else if (!sys.is_darwin) blk: {
+            // On Linux `fetchProc` already resolved `/proc/<pid>/exe` into `parsed.exec_path`.
+            break :blk parsed.exec_path;
+        } else try procargs.exePath(pid, &level.exe);
+        level.exe_len = exe_slice.len;
+        self.parents[self.len] = .{ .exe_path = exe_slice, .args = parsed.args };
         self.len += 1;
     }
 

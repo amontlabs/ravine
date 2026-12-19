@@ -26,7 +26,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("sys.zig");
-const remote = @import("remote.zig");
+const proc = @import("proc.zig");
 
 const c = std.c;
 const is_linux = builtin.os.tag == .linux;
@@ -169,19 +169,18 @@ fn linuxStatus(path: [:0]const u8) StatusError!Status {
         .free_bytes = std.math.mul(u64, st.bavail, unit) catch return error.Unavailable,
     };
     // Where it is mounted, by the path with every link resolved: the mount whose point is the
-    // longest start of it.
+    // longest start of it. Stream `/proc/self/mountinfo` in 4 KiB chunks to avoid a large stack
+    // buffer or truncating hosts with many mounts.
     var real_buf: [sys.path_max]u8 = undefined;
     const real = sys.realpath(path, &real_buf) catch |err| switch (err) {
         error.NotFound => return error.NotFound,
         error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.Unavailable,
     };
-    var table_buf: [256 * 1024]u8 = undefined;
-    const table = readSmall("/proc/self/mountinfo", &table_buf) orelse return error.Unavailable;
-    const mount = mountOf(table, real) orelse return error.Unavailable;
+    const mount = mountOfFile("/proc/self/mountinfo", real) orelse return error.Unavailable;
     out.mount_point = mount.point;
-    out.source = Text.of(mount.source) orelse return error.Unavailable;
-    out.type_name = Text.of(mount.type_name) orelse return error.Unavailable;
-    if (loopName(mount.source)) |loop| {
+    out.source = mount.source;
+    out.type_name = mount.type_name;
+    if (loopName(mount.source.slice())) |loop| {
         var sys_buf: sys.PathBuf = undefined;
         const backing_path = sys.pathZ(&sys_buf, "/sys/block/{s}/loop/backing_file", .{loop}) catch return error.Unavailable;
         var file_buf: [text_max + 1]u8 = undefined;
@@ -190,6 +189,78 @@ fn linuxStatus(path: [:0]const u8) StatusError!Status {
         }
     }
     return out;
+}
+
+const MountOwned = struct {
+    point: Text,
+    type_name: Text,
+    source: Text,
+};
+
+fn parseMountLine(line: []const u8, path: []const u8) ?Mount {
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    var point_text: []const u8 = "";
+    for (0..5) |i| {
+        const field = fields.next() orelse break;
+        if (i == 4) point_text = field;
+    }
+    if (point_text.len == 0) return null;
+    // Past the tags, whose number varies, to the dash that ends them.
+    while (fields.next()) |field| {
+        if (std.mem.eql(u8, field, "-")) break;
+    } else return null;
+    const type_name = fields.next() orelse return null;
+    const source = fields.next() orelse return null;
+    const point = unescape(point_text) orelse return null;
+    if (!holds(point.slice(), path)) return null;
+    return .{ .point = point, .type_name = type_name, .source = source };
+}
+
+fn mountOfFile(mountinfo_path: [*:0]const u8, path: []const u8) ?MountOwned {
+    const fd = c.open(mountinfo_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+    if (fd < 0) return null;
+    defer sys.close(fd);
+    return mountOfFd(fd, path);
+}
+
+fn mountOfFd(fd: sys.Fd, path: []const u8) ?MountOwned {
+    var best: ?MountOwned = null;
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+    var skipping = false;
+    while (true) {
+        const got = sys.readSome(fd, buf[len..]) catch return null;
+        if (got == 0) {
+            if (!skipping and len > 0) considerMountLine(&best, buf[0..len], path);
+            return best;
+        }
+        len += got;
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, buf[0..len], pos, '\n')) |nl| {
+            if (!skipping) considerMountLine(&best, buf[pos..nl], path);
+            skipping = false;
+            pos = nl + 1;
+        }
+        const rem = len - pos;
+        if (pos > 0) {
+            if (rem > 0) std.mem.copyForwards(u8, buf[0..rem], buf[pos..len]);
+            len = rem;
+        } else if (len == buf.len) {
+            // Line exceeds 4 KiB: skip until next newline.
+            len = 0;
+            skipping = true;
+        }
+    }
+}
+
+fn considerMountLine(best: *?MountOwned, line: []const u8, path: []const u8) void {
+    const m = parseMountLine(line, path) orelse return;
+    if (best.*) |b| {
+        if (m.point.len < b.point.len) return;
+    }
+    const type_text = Text.of(m.type_name) orelse return;
+    const source_text = Text.of(m.source) orelse return;
+    best.* = .{ .point = m.point, .type_name = type_text, .source = source_text };
 }
 
 /// The whole of a small file of `/proc` or `/sys`; null when it does not read or does not fit.
@@ -218,25 +289,11 @@ pub fn mountOf(table: []const u8, path: []const u8) ?Mount {
     var best: ?Mount = null;
     var lines = std.mem.splitScalar(u8, table, '\n');
     while (lines.next()) |line| {
-        var fields = std.mem.tokenizeScalar(u8, line, ' ');
-        var point_text: []const u8 = "";
-        for (0..5) |i| {
-            const field = fields.next() orelse break;
-            if (i == 4) point_text = field;
-        }
-        if (point_text.len == 0) continue;
-        // Past the tags, whose number varies, to the dash that ends them.
-        while (fields.next()) |field| {
-            if (std.mem.eql(u8, field, "-")) break;
-        } else continue;
-        const type_name = fields.next() orelse continue;
-        const source = fields.next() orelse continue;
-        const point = unescape(point_text) orelse continue;
-        if (!holds(point.slice(), path)) continue;
+        const m = parseMountLine(line, path) orelse continue;
         if (best) |b| {
-            if (point.len < b.point.len) continue;
+            if (m.point.len < b.point.len) continue;
         }
-        best = .{ .point = point, .type_name = type_name, .source = source };
+        best = m;
     }
     return best;
 }
@@ -506,29 +563,16 @@ fn runTool(argv: [*:null]const ?[*:0]const u8) error{ ToolMissing, Failed }!u8 {
         const candidate = sys.pathZ(&path_buf, "{s}/{s}", .{ dir, name }) catch return error.Failed;
         if (c.access(candidate.ptr, c.X_OK) == 0) break candidate;
     } else return error.ToolMissing;
-    const env = [_:null]?[*:0]const u8{ "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C" };
-    const pid = remote.forkChild();
-    if (pid < 0) return error.Failed;
-    if (pid == 0) {
-        // Between the fork and the program, system calls alone.
-        const null_fd = c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
-        if (null_fd < 0) c._exit(126);
-        if (c.dup2(null_fd, c.STDIN_FILENO) < 0) c._exit(126);
-        _ = c.execve(path.ptr, argv, &env);
-        c._exit(127);
-    }
-    var raw: c_int = 0;
-    while (true) {
-        const rc = c.waitpid(pid, &raw, 0);
-        if (rc == pid) break;
-        switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return error.Failed,
-        }
-    }
-    const ended: u32 = @bitCast(raw);
-    if (!c.W.IFEXITED(ended)) return error.Failed;
-    return c.W.EXITSTATUS(ended);
+    const pid = proc.spawn(.{
+        .path = path,
+        .argv = argv,
+        .env = &proc.clean_env,
+        .stdin = .dev_null,
+    }) catch return error.Failed;
+    return switch (proc.wait(pid)) {
+        .exited => |code| code,
+        .signalled, .gone => error.Failed,
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -681,4 +725,23 @@ test "a store named by RAVINE_TEST_XFS_STORE refuses whoever is not root and a s
     try testing.expectEqual(before.total_bytes, grown.total_before);
     try testing.expect(grown.total_after > grown.total_before);
     try testing.expectEqual(grown.total_after, (try status(path)).total_bytes);
+}
+
+test "mountOfFd streams mountinfo larger than 4 KiB without truncating later entries" {
+    var pipe_fds: [2]sys.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&pipe_fds));
+    defer sys.close(pipe_fds[0]);
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(fd: sys.Fd) void {
+            defer sys.close(fd);
+            const filler = "30 1 8:6 / /mnt/other rw - ext4 /dev/sda6 rw\n";
+            for (0..150) |_| sys.writeAll(fd, filler) catch return;
+            sys.writeAll(fd, "98 30 7:7 / /home/u/.local/share/ravine rw - xfs /dev/loop7 rw\n") catch return;
+        }
+    }.run, .{pipe_fds[1]});
+    defer writer.join();
+    const m = mountOfFd(pipe_fds[0], "/home/u/.local/share/ravine/data").?;
+    try testing.expectEqualStrings("/home/u/.local/share/ravine", m.point.slice());
+    try testing.expectEqualStrings("xfs", m.type_name.slice());
+    try testing.expectEqualStrings("/dev/loop7", m.source.slice());
 }

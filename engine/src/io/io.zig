@@ -15,6 +15,8 @@ pub const keychain = @import("keychain.zig");
 pub const macos = @import("macos.zig");
 pub const peer_auth = @import("peer_auth.zig");
 pub const hosts = @import("hosts.zig");
+pub const proc = @import("proc.zig");
+pub const tar = @import("tar.zig");
 pub const remote = @import("remote.zig");
 pub const xfs_store = @import("xfs_store.zig");
 pub const server_setup = @import("server_setup.zig");
@@ -32,6 +34,8 @@ test {
     _ = macos;
     _ = peer_auth;
     _ = hosts;
+    _ = proc;
+    _ = tar;
     _ = remote;
     _ = xfs_store;
     _ = server_setup;

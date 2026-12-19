@@ -83,12 +83,16 @@ pub const Keychain = struct {
     }
 };
 
-pub fn freeItems(gpa: std.mem.Allocator, items: []Item) void {
+fn freeItemContents(gpa: std.mem.Allocator, items: []Item) void {
     for (items) |it| {
         std.crypto.secureZero(u8, it.data);
         gpa.free(it.data);
         gpa.free(it.account);
     }
+}
+
+pub fn freeItems(gpa: std.mem.Allocator, items: []Item) void {
+    freeItemContents(gpa, items);
     gpa.free(items);
 }
 
@@ -177,7 +181,10 @@ pub const Memory = struct {
         const copy = m.gpa.dupe(u8, data) catch |err| switch (err) {
             error.OutOfMemory => return error.Unavailable,
         };
-        errdefer m.gpa.free(copy);
+        errdefer {
+            std.crypto.secureZero(u8, copy);
+            m.gpa.free(copy);
+        }
         m.items.ensureUnusedCapacity(m.gpa, 1) catch |err| switch (err) {
             error.OutOfMemory => return error.Unavailable,
         };
@@ -215,7 +222,10 @@ pub const Memory = struct {
         m.lists += 1;
         const out = try gpa.alloc(Item, m.items.count());
         var made: usize = 0;
-        errdefer freeItems(gpa, out[0..made]);
+        errdefer {
+            freeItemContents(gpa, out[0..made]);
+            gpa.free(out);
+        }
         var it = m.items.iterator();
         while (it.next()) |e| {
             const account = try gpa.dupe(u8, e.key_ptr.*);
@@ -640,7 +650,10 @@ pub const File = struct {
         defer f.release(plain);
         const out = try gpa.alloc(Item, std.mem.readInt(u32, plain[0..4], .little));
         var made: usize = 0;
-        errdefer freeItems(gpa, out[0..made]);
+        errdefer {
+            freeItemContents(gpa, out[0..made]);
+            gpa.free(out);
+        }
         var it = Entries.of(plain);
         while (it.next()) |e| {
             const account = try gpa.dupe(u8, e.account);
@@ -1294,4 +1307,20 @@ test "a cloned in-memory Keychain keeps items independent of its source without 
     try copy.keychain().remove("acct-2");
     try testing.expectEqualStrings("secret-1", m.get("acct-1").?);
     try testing.expectEqualStrings("secret-2", m.get("acct-2").?);
+}
+
+test "OOM mid-way through Memory.list frees full slice without allocator length mismatch" {
+    var m: Memory = .init(testing.allocator);
+    defer m.deinit();
+    try m.keychain().put("acct-1", "secret-1");
+    try m.keychain().put("acct-2", "secret-2");
+    try m.keychain().put("acct-3", "secret-3");
+    for (0..8) |fail_idx| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+        if (m.keychain().list(failing.allocator())) |items| {
+            freeItems(failing.allocator(), items);
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }

@@ -274,38 +274,15 @@ fn sweepEntry(cfg: *const Config, gpa: std.mem.Allocator, key: *const store.Cach
 // Copies of a disk
 // ---------------------------------------------------------------------------------------------
 
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
-
 /// Copies the file `from` to `to`, which is not there: a copy that shares the file's blocks
-/// where the volume makes one (APFS), a plain copy elsewhere, flushed.
+/// where the volume makes one (APFS / Linux reflink), a 1 MiB buffered copy elsewhere, flushed.
 fn copyFile(s: *const Sys, from: [:0]const u8, to: [:0]const u8) Error!void {
-    if (sys.is_darwin) {
-        if (clonefile(from.ptr, to.ptr, 0) == 0) return;
-        switch (c.errno(@as(c_int, -1))) {
-            .NOSPC => return error.NoSpace,
-            .EXIST => return error.AlreadyThere,
-            // Another volume, a volume that shares no blocks, or a machine of the tests whose
-            // files are not on this disk: the plain copy is made.
-            else => {},
-        }
-    }
-    const src = s.open(from, .read) catch return error.IoFailed;
-    defer s.close(src);
-    const dst = s.open(to, .create_exclusive) catch |err| switch (err) {
-        error.AlreadyExists => return error.AlreadyThere,
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong => return error.IoFailed,
+    sys.cloneOrCopy(s, from, to, null) catch |err| return switch (err) {
+        error.NoSpace => error.NoSpace,
+        error.AlreadyExists => error.AlreadyThere,
+        error.OutOfMemory => error.OutOfMemory,
+        error.IoFailed => error.IoFailed,
     };
-    defer s.close(dst);
-    errdefer unlinkQuiet(s, to);
-    const buf = std.heap.page_allocator.alloc(u8, 1024 * 1024) catch return error.OutOfMemory;
-    defer std.heap.page_allocator.free(buf);
-    while (true) {
-        const n = s.readFull(src, buf) catch return error.IoFailed;
-        if (n == 0) break;
-        s.writeAll(dst, buf[0..n]) catch return error.IoFailed;
-        if (n < buf.len) break;
-    }
-    s.flush(dst) catch return error.IoFailed;
 }
 
 /// Makes the file at `path` `bytes` long when it is shorter: the new end holds nothing and
@@ -325,31 +302,199 @@ fn flushFile(s: *const Sys, path: [:0]const u8) Error!void {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Whole-disk ext4 reader (parsed once, reused across checks and file reads)
+// ---------------------------------------------------------------------------------------------
+
+const ext4 = storage.ext4;
+
+pub const Ext4Error = error{
+    NotFound,
+    TooLarge,
+    Refused,
+    IoFailed,
+    OutOfMemory,
+};
+
+const FdBlockReader = struct {
+    fd: sys.Fd,
+    size: u64,
+
+    fn reader(self: *FdBlockReader) ext4.Reader {
+        return .{ .ctx = self, .read = readBlock };
+    }
+
+    fn readBlock(ctx: *anyopaque, block: u64, out: *ext4.Block) ext4.Error!void {
+        const self: *FdBlockReader = @ptrCast(@alignCast(ctx));
+        const off = std.math.mul(u64, block, ext4.block_size) catch return error.Unreadable;
+        const end = std.math.add(u64, off, ext4.block_size) catch return error.Unreadable;
+        if (end > self.size) return error.Unreadable;
+        const n = sys.preadFull(self.fd, out, off) catch return error.Unreadable;
+        if (n != out.len) return error.Unreadable;
+    }
+};
+
+/// A validated whole-disk ext4 image whose superblock and block-group descriptors are parsed once.
+pub const Ext4Disk = struct {
+    br: FdBlockReader,
+    geo: ext4.Geo,
+
+    /// Validates that `fd` is a clean whole-disk ext4 filesystem (no MBR/GPT, extents enabled,
+    /// clean journal, no inline data) and parses `ext4.Geo` once.
+    pub fn openClean(gpa: std.mem.Allocator, fd: sys.Fd) Ext4Error!Ext4Disk {
+        const info = sys.fstat(fd) catch return error.IoFailed;
+        if (info.size < 2048) return error.Refused;
+        var head: [2048]u8 = undefined;
+        if ((sys.preadFull(fd, &head, 0) catch return error.IoFailed) != head.len) return error.Refused;
+        if (head[510] == 0x55 and head[511] == 0xAA) return error.Refused;
+        if (std.mem.eql(u8, head[512..520], "EFI PART")) return error.Refused;
+
+        const sb = head[1024..2048];
+        const incompat = ext4.le32(sb, 0x60);
+        if (incompat & ext4.incompat_extents == 0) return error.Refused;
+        if (incompat & ext4.incompat_recover != 0) return error.Refused;
+        if (incompat & ext4.incompat_inline != 0) return error.Refused;
+
+        var br: FdBlockReader = .{ .fd = fd, .size = info.size };
+        var geo = ext4.Geo.parse(gpa, sb, br.reader()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => return error.IoFailed,
+            else => return error.Refused,
+        };
+        errdefer geo.deinit(gpa);
+        const fs_bytes = std.math.mul(u64, geo.blocks_count, ext4.block_size) catch return error.Refused;
+        if (fs_bytes > info.size) return error.Refused;
+        return .{ .br = br, .geo = geo };
+    }
+
+    pub fn deinit(self: *Ext4Disk, gpa: std.mem.Allocator) void {
+        self.geo.deinit(gpa);
+    }
+
+    fn loadInode(self: *Ext4Disk, ino: u32) Ext4Error!ext4.Inode {
+        const loc = self.geo.inodeLoc(ino) catch return error.Refused;
+        var blk: ext4.Block = undefined;
+        self.br.reader().get(loc.block, &blk) catch |err| switch (err) {
+            error.Unreadable => return error.IoFailed,
+            else => return error.Refused,
+        };
+        return ext4.Inode.parse(blk[loc.off .. loc.off + self.geo.inode_size]) catch return error.Refused;
+    }
+
+    pub fn lookupPath(self: *Ext4Disk, path: []const u8) Ext4Error!?u32 {
+        if (path.len == 0 or path[0] != '/') return error.Refused;
+        const r = self.br.reader();
+        var cur: u32 = 2; // ext4 root inode
+        var it = std.mem.splitScalar(u8, path[1..], '/');
+        while (it.next()) |seg| {
+            if (seg.len == 0) continue;
+            const dir = try self.loadInode(cur);
+            switch (dir.kind()) {
+                .dir => {},
+                .file, .link, .other => return null,
+            }
+            var ext_buf: [ext4.extents_max]ext4.Extent = undefined;
+            var tree_buf: [ext4.extents_max]u64 = undefined;
+            const walked = ext4.extents(&self.geo, &dir, r, &ext_buf, &tree_buf) catch |err| switch (err) {
+                error.Unreadable => return error.IoFailed,
+                else => return error.Refused,
+            };
+            var found: ?u32 = null;
+            ext_loop: for (ext_buf[0..walked.extents]) |ex| {
+                var b: u32 = 0;
+                while (b < ex.len) : (b += 1) {
+                    var blk: ext4.Block = undefined;
+                    r.get(ex.pblk + b, &blk) catch |err| switch (err) {
+                        error.Unreadable => return error.IoFailed,
+                        else => return error.Refused,
+                    };
+                    var dirents: ext4.Dirents = .{ .block = &blk };
+                    while (dirents.next() catch return error.Refused) |de| {
+                        if (std.mem.eql(u8, de.name, seg)) {
+                            found = de.ino;
+                            break :ext_loop;
+                        }
+                    }
+                }
+            }
+            cur = found orelse return null;
+        }
+        return cur;
+    }
+
+    pub fn hasRegularFile(self: *Ext4Disk, path: []const u8) Ext4Error!bool {
+        const ino_num = (try self.lookupPath(path)) orelse return false;
+        const node = try self.loadInode(ino_num);
+        return switch (node.kind()) {
+            .file => true,
+            .dir, .link, .other => false,
+        };
+    }
+
+    pub fn readRegularFile(self: *Ext4Disk, gpa: std.mem.Allocator, path: []const u8, max_bytes: usize) Ext4Error![]u8 {
+        const ino_num = (try self.lookupPath(path)) orelse return error.NotFound;
+        const node = try self.loadInode(ino_num);
+        switch (node.kind()) {
+            .file => {},
+            .dir, .link, .other => return error.Refused,
+        }
+        if (node.size > max_bytes) return error.TooLarge;
+        const size: usize = @intCast(node.size);
+        if (size == 0) return gpa.alloc(u8, 0);
+
+        var ext_buf: [ext4.extents_max]ext4.Extent = undefined;
+        var tree_buf: [ext4.extents_max]u64 = undefined;
+        const walked = ext4.extents(&self.geo, &node, self.br.reader(), &ext_buf, &tree_buf) catch |err| switch (err) {
+            error.Unreadable => return error.IoFailed,
+            else => return error.Refused,
+        };
+
+        const data = try gpa.alloc(u8, size);
+        errdefer gpa.free(data);
+        var want: u64 = 0;
+        for (ext_buf[0..walked.extents]) |ex| {
+            const expected_off = std.math.mul(u64, ex.lblk, ext4.block_size) catch return error.Refused;
+            if (expected_off != want) return error.Refused;
+            const max_chunk = std.math.mul(u64, ex.len, ext4.block_size) catch return error.Refused;
+            const rem = size - @as(usize, @intCast(want));
+            if (rem == 0) break;
+            const n: usize = @intCast(@min(max_chunk, rem));
+            const disk_off = std.math.mul(u64, ex.pblk, ext4.block_size) catch return error.Refused;
+            const got = sys.preadFull(self.br.fd, data[@intCast(want)..][0..n], disk_off) catch return error.IoFailed;
+            if (got != n) return error.IoFailed;
+            want += n;
+        }
+        if (want != size) return error.Refused;
+        return data;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
 // The check of a built disk
 // ---------------------------------------------------------------------------------------------
 
 /// Reads the built disk at `disk_path` as ext4, from outside: it was unmounted cleanly, it
 /// holds the marker of `content_hash`, and it holds none of `nix.identity_files`. It reads the
-/// machine's own disk, whatever `Sys` the builder was given.
+/// machine's own disk, whatever `Sys` the builder was given. Parses `ext4.Geo` once.
 pub fn checkDisk(gpa: std.mem.Allocator, disk_path: [:0]const u8, content_hash: *const [nix.hash_hex_len]u8, report: *Report) Error!void {
     const fd = sys.open(disk_path, .read) catch return error.IoFailed;
     defer sys.close(fd);
-    _ = storage.diskprep.checkWholeDiskExt4(gpa, fd) catch |err| switch (err) {
+    var disk = Ext4Disk.openClean(gpa, fd) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoSpace, error.Refused, error.IoFailed => {
+        error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {
             report.failure = .disk_unclean;
             return error.DiskRefused;
         },
     };
+    defer disk.deinit(gpa);
     var marker_buf: [nix.marker_max]u8 = undefined;
     const marker = nix.markerPath(&marker_buf, content_hash);
-    if (!try holdsFile(gpa, fd, marker, report)) {
+    if (!try holdsFile(&disk, marker, report)) {
         report.failure = .disk_unfinished;
         report.refused = nix.guest_dir ++ "/built-<hash>";
         return error.DiskRefused;
     }
     for (nix.identity_files) |path| {
-        if (try holdsFile(gpa, fd, path, report)) {
+        if (try holdsFile(&disk, path, report)) {
             report.failure = .disk_identity;
             report.refused = path;
             return error.DiskRefused;
@@ -357,11 +502,11 @@ pub fn checkDisk(gpa: std.mem.Allocator, disk_path: [:0]const u8, content_hash: 
     }
 }
 
-fn holdsFile(gpa: std.mem.Allocator, fd: sys.Fd, path: []const u8, report: *Report) Error!bool {
-    return storage.diskprep.hasRegularFile(gpa, fd, path) catch |err| switch (err) {
+fn holdsFile(disk: *Ext4Disk, path: []const u8, report: *Report) Error!bool {
+    return disk.hasRegularFile(path) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         // A disk that cannot be read to its end is not one to keep.
-        error.NoSpace, error.Refused, error.IoFailed => {
+        error.NotFound, error.TooLarge, error.Refused, error.IoFailed => {
             report.failure = .disk_unclean;
             return error.DiskRefused;
         },

@@ -172,3 +172,37 @@ test "the build script installs Nix, builds pure, puts ~/.local/bin before the p
     try expectHolds(script, "systemctl poweroff || poweroff || true");
     try testing.expectError(error.FlakeEndsScript, nix.buildScriptAlloc(gpa, "RAVINE_FLAKE_END", nix.default_nix_version, &lock.content_hash));
 }
+
+test "unfree_names emits actual derivation pnames and transitive inputs in allowUnfreePredicate and round-trips through lock" {
+    const recipe = try read(sys_line ++ "[packages]\nclaude-code = \"latest\"\n");
+    defer gpa.destroy(recipe);
+    const unfree_names = [_][]const u8{ "claude-code-bin", "unfree-runtime-dep" };
+    const resolved: nix.Resolved = .{
+        .nix_version = nix.default_nix_version,
+        .nixpkgs = &[_]nix.NixpkgsCommit{fixtures.commit_a},
+        .packages = &[_]nix.ResolvedPackage{.{
+            .name = "claude-code",
+            .version = "1.0.0",
+            .kind = .{ .nixpkgs = .{
+                .nixpkgs_index = 0,
+                .unfree = true,
+                .unfree_names = &unfree_names,
+                .arm64 = .{ .prebuilt = true },
+                .x86_64 = .{ .prebuilt = true },
+            } },
+        }},
+    };
+    try testing.expect(nix.validateResolved(recipe, &resolved));
+    const flake = try nix.flakeAlloc(gpa, recipe, &resolved);
+    defer gpa.free(flake);
+    try expectHolds(flake, "config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs_a.lib.getName pkg) [ \"claude-code-bin\" \"unfree-runtime-dep\" ];");
+
+    var lock = try nix.lockAlloc(gpa, recipe, &resolved);
+    defer lock.deinit(gpa);
+    var verified = try nix.verifyLock(gpa, recipe, lock.text);
+    defer verified.deinit();
+    const pkg = verified.resolved.value.findPackage("claude-code").?;
+    try testing.expectEqual(@as(usize, 2), pkg.kind.nixpkgs.unfree_names.len);
+    try testing.expectEqualStrings("claude-code-bin", pkg.kind.nixpkgs.unfree_names[0]);
+    try testing.expectEqualStrings("unfree-runtime-dep", pkg.kind.nixpkgs.unfree_names[1]);
+}
