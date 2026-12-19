@@ -62,20 +62,12 @@ public final class RavineClientHandle: @unchecked Sendable {
     ) throws(RavineError) -> RavineClientHandle {
         try RavineLibrary.withActiveCall { () throws(RavineError) -> RavineClientHandle in
             var raw: UInt64 = 0
-            let empty = RavineStr(ptr: nil, len: 0)
             let status: RavineStatus = withRavineStr(sshTarget) { target in
-                let withData: (RavineStr) -> RavineStatus = { dir in
-                    if let remoteRavinePath {
-                        return withRavineStr(remoteRavinePath) { ravine in
-                            ravine_client_open_ssh_at(target, dir, ravine, &raw)
-                        }
+                withOptionalRavineStr(remoteDataDir) { dir in
+                    withOptionalRavineStr(remoteRavinePath) { ravine in
+                        ravine_client_open_ssh_at(target, dir, ravine, &raw)
                     }
-                    return ravine_client_open_ssh_at(target, dir, empty, &raw)
                 }
-                if let remoteDataDir {
-                    return withRavineStr(remoteDataDir, withData)
-                }
-                return withData(empty)
             }
             RavineLibrary.afterCall()
             try checkStatus(status)
@@ -195,26 +187,49 @@ public final class RavineClientHandle: @unchecked Sendable {
 /// Calls `body` with `text` as a borrowed `RavineStr`, valid during the call only. Its pointer is
 /// never NULL, even for empty text: `{NULL, 0}` means "none" to some calls.
 func withRavineStr<R>(_ text: String, _ body: (RavineStr) throws -> R) rethrows -> R {
-    try text.utf8CString.withUnsafeBufferPointer { chars in
-        // The last byte is the 0 the C string ends with, which the text does not count.
-        try body(RavineStr(ptr: chars.baseAddress, len: chars.count - 1))
+    if text.isEmpty {
+        var zero: CChar = 0
+        return try withUnsafePointer(to: &zero) { try body(RavineStr(ptr: $0, len: 0)) }
+    }
+    var copy = text
+    return try copy.withUTF8 { buf in
+        guard let base = buf.baseAddress else {
+            var zero: CChar = 0
+            return try withUnsafePointer(to: &zero) { try body(RavineStr(ptr: $0, len: 0)) }
+        }
+        return try base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
+            try body(RavineStr(ptr: ptr, len: buf.count))
+        }
     }
 }
 
 /// Calls `body` with `texts` as borrowed `RavineStr`s, all valid during the call only.
 func withRavineStrs<R>(_ texts: [String], _ body: (UnsafeBufferPointer<RavineStr>) throws -> R) rethrows -> R {
+    let totalBytes = texts.reduce(1) { $0 + $1.utf8.count }
     var bytes: [CChar] = []
+    bytes.reserveCapacity(totalBytes)
     var ranges: [Range<Int>] = []
+    ranges.reserveCapacity(texts.count)
     for t in texts {
         let start = bytes.count
-        bytes.append(contentsOf: t.utf8.map { CChar(bitPattern: $0) })
+        var copy = t
+        copy.withUTF8 { buf in
+            if let base = buf.baseAddress, buf.count > 0 {
+                base.withMemoryRebound(to: CChar.self, capacity: buf.count) { ptr in
+                    bytes.append(contentsOf: UnsafeBufferPointer(start: ptr, count: buf.count))
+                }
+            }
+        }
         ranges.append(start..<bytes.count)
     }
     // One byte more, so the pointer of every text, even an empty one, points into the buffer.
     bytes.append(0)
     return try bytes.withUnsafeBufferPointer { all in
-        let strs = ranges.map { r in
-            RavineStr(ptr: all.baseAddress.map { $0 + r.lowerBound }, len: r.count)
+        var strs: [RavineStr] = []
+        strs.reserveCapacity(ranges.count)
+        let base = all.baseAddress!
+        for r in ranges {
+            strs.append(RavineStr(ptr: base + r.lowerBound, len: r.count))
         }
         return try strs.withUnsafeBufferPointer { try body($0) }
     }

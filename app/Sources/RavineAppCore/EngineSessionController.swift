@@ -1,3 +1,4 @@
+import Dispatch
 import RavineClient
 import Synchronization
 
@@ -145,8 +146,15 @@ public final class EngineSessionController: Sendable {
     public func stop() async {
         let taken = await MainActor.run { self.takeForShutDown() }
         cancel(taken)
-        taken.active?.client.close()
         taken.waiter?.resume()
+        if let client = taken.active?.client {
+            await withCheckedContinuation { continuation in
+                clientIO.async {
+                    client.close()
+                    continuation.resume()
+                }
+            }
+        }
         for loop in taken.retiring { await loop.value }
     }
 
@@ -156,7 +164,9 @@ public final class EngineSessionController: Sendable {
     func shutDown() -> [Task<Void, Never>] {
         let taken = takeForShutDown()
         cancel(taken)
-        taken.active?.client.close()
+        if let client = taken.active?.client {
+            clientIO.async { client.close() }
+        }
         taken.waiter?.resume()
         return taken.retiring
     }
@@ -221,7 +231,9 @@ public final class EngineSessionController: Sendable {
             s.wakeRequested = true
             return a
         }
-        active?.client.close()
+        if let client = active?.client {
+            clientIO.async { client.close() }
+        }
         return active != nil
     }
 

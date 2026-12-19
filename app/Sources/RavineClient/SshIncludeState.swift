@@ -23,17 +23,8 @@ public struct LocalSshIncludeState: Equatable, Sendable, Decodable {
     public let localConfigPath: String
     public let remoteConfigPath: String
 
-    enum CodingKeys: String, CodingKey {
-        case state
-        case isSymlink = "is_symlink"
-        case includeLine = "include_line"
-        case ravineConfPath = "ravine_conf_path"
-        case changed
-        case local
-        case remote
-        case error
-        case localConfigPath = "local_config_path"
-        case remoteConfigPath = "remote_config_path"
+    private enum CodingKeys: String, CodingKey {
+        case state, isSymlink, includeLine, ravineConfPath, changed, local, remote, error, localConfigPath, remoteConfigPath
     }
 
     public init(from decoder: any Decoder) throws {
@@ -97,91 +88,45 @@ public struct LocalSshIncludeState: Equatable, Sendable, Decodable {
     public var isEnabled: Bool { state == .first || (local == .first && remote == .first) }
     public var needsManualEdit: Bool { isSymlink && !isEnabled }
 
-    /// Convenience state representing includes active at the top of `~/.ssh/config`.
     public static func installed(dataDirectory: String) -> LocalSshIncludeState {
-        let base = (dataDirectory as NSString).appendingPathComponent("ssh")
-        let ravineConf = (base as NSString).appendingPathComponent("ravine.conf")
-        return LocalSshIncludeState(
-            state: .first,
-            isSymlink: false,
-            includeLine: "Include \"\(ravineConf)\"",
-            ravineConfPath: ravineConf,
-            changed: nil,
-            local: .first,
-            remote: .first,
-            error: nil,
-            localConfigPath: (base as NSString).appendingPathComponent("config"),
-            remoteConfigPath: (base as NSString).appendingPathComponent("remote.conf"))
+        fixed(dataDirectory: dataDirectory, state: .first, error: nil)
     }
 
-    /// Convenience state representing no include installed yet.
     public static func absent(dataDirectory: String, error: String? = nil) -> LocalSshIncludeState {
+        fixed(dataDirectory: dataDirectory, state: .absent, error: error)
+    }
+
+    private static func fixed(dataDirectory: String, state: SshIncludeEntryState, error: String?) -> LocalSshIncludeState {
         let base = (dataDirectory as NSString).appendingPathComponent("ssh")
         let ravineConf = (base as NSString).appendingPathComponent("ravine.conf")
         return LocalSshIncludeState(
-            state: .absent,
-            isSymlink: false,
-            includeLine: "Include \"\(ravineConf)\"",
-            ravineConfPath: ravineConf,
-            changed: nil,
-            local: .absent,
-            remote: .absent,
-            error: error,
+            state: state, isSymlink: false, includeLine: "Include \"\(ravineConf)\"",
+            ravineConfPath: ravineConf, changed: nil, local: state, remote: state, error: error,
             localConfigPath: (base as NSString).appendingPathComponent("config"),
             remoteConfigPath: (base as NSString).appendingPathComponent("remote.conf"))
     }
 }
 
 /// Reads this Mac's SSH include state through `ravine_ssh_include_state` (`ssh/include.zig`).
-/// Reaches no engine and needs no started library.
-public func readLocalSshIncludeState(
-    dataDirectory: String,
-    userSshConfig: String? = nil
-) throws(RavineError) -> LocalSshIncludeState {
-    try callSshIncludeOp(
-        { ravine_ssh_include_state($0, $1, $2) },
-        dataDirectory: dataDirectory,
-        userSshConfig: userSshConfig)
+public func readLocalSshIncludeState(dataDirectory: String, userSshConfig: String? = nil) throws(RavineError) -> LocalSshIncludeState {
+    try callSshIncludeOp({ ravine_ssh_include_state($0, $1, $2) }, dataDirectory: dataDirectory, userSshConfig: userSshConfig)
 }
 
 /// Installs `Include "{dataDirectory}/ssh/ravine.conf"` at the top of this Mac's SSH settings.
-/// Leaves symlinked configs untouched with `isSymlink == true` and `error == "symlink"`.
-public func installLocalSshInclude(
-    dataDirectory: String,
-    userSshConfig: String? = nil
-) throws(RavineError) -> LocalSshIncludeState {
-    try callSshIncludeOp(
-        { ravine_ssh_include_install($0, $1, $2) },
-        dataDirectory: dataDirectory,
-        userSshConfig: userSshConfig)
+public func installLocalSshInclude(dataDirectory: String, userSshConfig: String? = nil) throws(RavineError) -> LocalSshIncludeState {
+    try callSshIncludeOp({ ravine_ssh_include_install($0, $1, $2) }, dataDirectory: dataDirectory, userSshConfig: userSshConfig)
 }
 
 /// Removes Ravine's `Include` lines from this Mac's SSH settings.
-/// Leaves symlinked configs untouched with `isSymlink == true` and `error == "symlink"`.
-public func uninstallLocalSshInclude(
-    dataDirectory: String,
-    userSshConfig: String? = nil
-) throws(RavineError) -> LocalSshIncludeState {
-    try callSshIncludeOp(
-        { ravine_ssh_include_uninstall($0, $1, $2) },
-        dataDirectory: dataDirectory,
-        userSshConfig: userSshConfig)
+public func uninstallLocalSshInclude(dataDirectory: String, userSshConfig: String? = nil) throws(RavineError) -> LocalSshIncludeState {
+    try callSshIncludeOp({ ravine_ssh_include_uninstall($0, $1, $2) }, dataDirectory: dataDirectory, userSshConfig: userSshConfig)
 }
 
 private func callSshIncludeOp(
     _ op: (RavineStr, RavineStr, UnsafeMutablePointer<RavineBuf>) -> RavineStatus,
-    dataDirectory: String,
-    userSshConfig: String?
+    dataDirectory: String, userSshConfig: String?
 ) throws(RavineError) -> LocalSshIncludeState {
     var out = emptyBuf
-    let status: RavineStatus = withRavineStr(dataDirectory) { dataStr in
-        withOptionalRavineStr(userSshConfig) { cfgStr in
-            op(dataStr, cfgStr, &out)
-        }
-    }
-    return try decodeLooseJSON(
-        LocalSshIncludeState.self,
-        status: status,
-        out: &out,
-        failureMessage: "unreadable ssh include state")
+    let status = withRavineStr(dataDirectory) { d in withOptionalRavineStr(userSshConfig) { op(d, $0, &out) } }
+    return try decodeLooseJSON(LocalSshIncludeState.self, status: status, out: &out, failureMessage: "unreadable ssh include state")
 }

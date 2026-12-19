@@ -87,8 +87,21 @@ enum RavineJSON {
         return d
     }
 
-    private struct Probe: Decodable {
+    private struct VersionMismatch: Error {
         let v: Int
+    }
+
+    private struct Versioned<T: Decodable>: Decodable {
+        let value: T
+
+        private enum VersionKey: String, CodingKey { case v }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: VersionKey.self)
+            let v = try c.decode(Int.self, forKey: .v)
+            guard v == RavineJSON.version else { throw VersionMismatch(v: v) }
+            value = try T(from: decoder)
+        }
     }
 
     /// The deepest nesting of arrays and objects any answer or record line is read with. The
@@ -101,47 +114,46 @@ enum RavineJSON {
     /// since `JSONDecoder` would read such bytes as UTF-16 or UTF-32, whose quotes and brackets
     /// this pass does not see.
     static func checkDepth(_ data: Data) throws(RavineError) {
-        if let first = data.first, first >= 0x80 { throw .decodingFailed("JSON is not UTF-8") }
-        if data.contains(0) { throw .decodingFailed("JSON is not UTF-8") }
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for byte in data {
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if byte == UInt8(ascii: "\\") {
-                    escaped = true
-                } else if byte == UInt8(ascii: "\"") {
-                    inString = false
+        let failure: RavineError? = data.withUnsafeBytes { raw in
+            guard let first = raw.first else { return nil }
+            if first >= 0x80 { return .decodingFailed("JSON is not UTF-8") }
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for byte in raw {
+                if byte == 0 { return .decodingFailed("JSON is not UTF-8") }
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if byte == UInt8(ascii: "\\") {
+                        escaped = true
+                    } else if byte == UInt8(ascii: "\"") {
+                        inString = false
+                    }
+                    continue
                 }
-                continue
+                switch byte {
+                case UInt8(ascii: "\""): inString = true
+                case UInt8(ascii: "{"), UInt8(ascii: "["):
+                    depth += 1
+                    if depth > maxDepth { return .decodingFailed("JSON nesting too deep") }
+                case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+                default: break
+                }
             }
-            switch byte {
-            case UInt8(ascii: "\""): inString = true
-            case UInt8(ascii: "{"), UInt8(ascii: "["):
-                depth += 1
-                if depth > maxDepth { throw .decodingFailed("JSON nesting too deep") }
-            case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
-            default: break
-            }
+            return nil
         }
+        if let failure { throw failure }
     }
 
     /// Decodes an answer after checking its `"v"`. Any failure is `decodingFailed` or
     /// `unsupportedVersion`, never a crash.
     static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws(RavineError) -> T {
         try checkDepth(data)
-        let d = decoder()
-        let probe: Probe
         do {
-            probe = try d.decode(Probe.self, from: data)
-        } catch {
-            throw .decodingFailed("\(T.self): \(describe(error))")
-        }
-        guard probe.v == version else { throw .unsupportedVersion(probe.v) }
-        do {
-            return try d.decode(T.self, from: data)
+            return try decoder().decode(Versioned<T>.self, from: data).value
+        } catch let mismatch as VersionMismatch {
+            throw .unsupportedVersion(mismatch.v)
         } catch {
             throw .decodingFailed("\(T.self): \(describe(error))")
         }
@@ -203,12 +215,27 @@ public struct HistoryId: Hashable, Sendable, CustomStringConvertible {
 
     /// Reads the 32 hex digits the engine writes; nil for anything else.
     public init?(hex: String) {
-        let utf8 = Array(hex.utf8)
-        guard utf8.count == 32, utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }),
-              let hi = UInt64(String(decoding: utf8[0..<16], as: UTF8.self), radix: 16),
-              let lo = UInt64(String(decoding: utf8[16..<32], as: UTF8.self), radix: 16)
-        else { return nil }
+        let parsed: (UInt64, UInt64)? = hex.utf8.withContiguousStorageIfAvailable { Self.parseHex($0) }
+            ?? Self.parseHex(hex.utf8)
+        guard let (hi, lo) = parsed else { return nil }
         self.init(hi: hi, lo: lo)
+    }
+
+    @inline(__always)
+    private static func parseHex<C: Collection>(_ bytes: C) -> (UInt64, UInt64)? where C.Element == UInt8 {
+        guard bytes.count == 32 else { return nil }
+        var hi: UInt64 = 0
+        var lo: UInt64 = 0
+        var idx = 0
+        for b in bytes {
+            let d: UInt64
+            if b >= 0x30 && b <= 0x39 { d = UInt64(b - 0x30) }
+            else if b >= 0x61 && b <= 0x66 { d = UInt64(b - 0x57) }
+            else { return nil }
+            if idx < 16 { hi = (hi << 4) | d } else { lo = (lo << 4) | d }
+            idx += 1
+        }
+        return (hi, lo)
     }
 
     /// As the engine writes it in `Projection.history`.

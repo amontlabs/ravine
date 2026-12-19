@@ -267,12 +267,21 @@ public struct ActionStates: Equatable, Sendable {
         return ended
     }
 
-    /// Forgets how the last action ended on each key `gone` names.
-    mutating func forgetLastEnds(where gone: (ActionKey) -> Bool) {
-        let keys = lastEndOrder.filter(gone)
+    var hasLastEnds: Bool { !lastEnds.isEmpty }
+
+    func lastEndsToForget(where gone: (ActionKey) -> Bool) -> [ActionKey] {
+        lastEndOrder.filter(gone)
+    }
+
+    mutating func forgetLastEnds(_ keys: [ActionKey]) {
         guard !keys.isEmpty else { return }
         for key in keys { lastEnds[key] = nil }
         lastEndOrder.removeAll { lastEnds[$0] == nil }
+    }
+
+    /// Forgets how the last action ended on each key `gone` names.
+    mutating func forgetLastEnds(where gone: (ActionKey) -> Bool) {
+        forgetLastEnds(lastEndsToForget(where: gone))
     }
 
     private mutating func forgetLastEnd(_ key: ActionKey) {

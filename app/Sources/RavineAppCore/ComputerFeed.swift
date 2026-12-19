@@ -25,7 +25,7 @@ public final class ComputerFeed {
     public private(set) var denialToken: Int = 0
     public private(set) var verifyFailure: VerifyPin?
 
-    @ObservationIgnored private var unplacedUnreadableTime: Int64?
+    @ObservationIgnored private(set) var unplacedUnreadableTime: Int64?
     @ObservationIgnored private var lastApertureClock: Int64?
     @ObservationIgnored private var lastArrivalId: UInt64 = 0
 
@@ -66,7 +66,14 @@ public final class ComputerFeed {
         }
         if changed || lastApertureClock.map({ nowNs < $0 }) == true ||
             aperture.nextChangeNs.map({ nowNs >= $0 }) == true {
-            refreshClock(nowNs: nowNs)
+            if let precomputed = update.precomputedAperture,
+               update.precomputedApertureNowNs == nowNs,
+               update.precomputedUnplacedTime == unplacedUnreadableTime {
+                lastApertureClock = nowNs
+                if aperture != precomputed { aperture = precomputed }
+            } else {
+                refreshClock(nowNs: nowNs)
+            }
         }
     }
 
@@ -141,6 +148,9 @@ struct RecordFeedRead: Sendable {
     private(set) var replacesGrain: Bool
     private(set) var grain = GrainSeries()
     private(set) var arrivals = Arrivals()
+    private(set) var precomputedAperture: StratumProfile?
+    private(set) var precomputedApertureNowNs: Int64?
+    private(set) var precomputedUnplacedTime: Int64?
     private var through: RecordPosition?
     private let wasThrough: RecordPosition?
     private var lastReadableTime: Int64?
@@ -180,9 +190,20 @@ struct RecordFeedRead: Sendable {
         }
     }
 
-    mutating func finish(log: RecordLog, changed: Bool) {
+    mutating func finish(
+        log: RecordLog, changed: Bool, computerId: UInt64? = nil,
+        priorUnplacedUnreadableTime: Int64? = nil, apertureNowNs: Int64? = nil
+    ) {
         placeUnreadable(at: observedAt)
         if changed { collectArrivals(in: log) }
+        if changed, let apertureNowNs {
+            let unplaced: Int64? = (log.lines.isEmpty && !log.unreadable.isEmpty)
+                ? (priorUnplacedUnreadableTime ?? observedAt) : nil
+            precomputedAperture = StratumProfile(
+                log: log, nowNs: apertureNowNs, computerId: computerId, unplacedUnreadableTime: unplaced)
+            precomputedApertureNowNs = apertureNowNs
+            precomputedUnplacedTime = unplaced
+        }
         guard overlap else { return }
         // An answer that rewrote a previously read position cannot be applied as a tail.
         grain = GrainSeries()

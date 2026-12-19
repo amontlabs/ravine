@@ -82,6 +82,11 @@ public protocol RemoteHostTransport: AnyObject, Sendable {
     var remotePlatform: RemotePlatform? { get }
     func open() throws(RavineError) -> any RavineClientProtocol
     func shutDown()
+    func updateRemoteRavinePath(_ path: String?)
+}
+
+public extension RemoteHostTransport {
+    func updateRemoteRavinePath(_ path: String?) {}
 }
 
 /// Opens a client over the native Zig SSH stdio relay (`ravine_client_open_ssh`), using no
@@ -161,7 +166,6 @@ public enum SSHRelayCommand {
 /// connects `libravine_client` to it as to a local engine. No port is opened on either side; the
 /// user's SSH key authenticates. When `RavineSSHNative.open` exists it is used instead.
 public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
-    public let endpoint: SSHEndpoint
     public let relayDirectory: String
     private let native: RavineSSHNative.Open?
     private let sshPath: String
@@ -169,20 +173,32 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
 
     // `lock` guards every stored property below it.
     private let lock = NSLock()
+    private var currentEndpoint: SSHEndpoint
     private var process: Process?
     private var probed: (platform: RemotePlatform, dataDir: String)?
     private var probedArch: String?
     private var stopped = false
 
+    public var endpoint: SSHEndpoint { lock.withLock { currentEndpoint } }
+
     public init(
         endpoint: SSHEndpoint, relayDirectory: String, native: RavineSSHNative.Open? = RavineSSHNative.open,
         sshPath: String = "/usr/bin/ssh", connectLimit: Duration = .seconds(8)
     ) {
-        self.endpoint = endpoint
+        self.currentEndpoint = endpoint
         self.relayDirectory = relayDirectory
         self.native = native
         self.sshPath = sshPath
         self.connectLimit = connectLimit
+    }
+
+    public func updateRemoteRavinePath(_ path: String?) {
+        lock.withLock {
+            currentEndpoint = SSHEndpoint(
+                sshTarget: currentEndpoint.sshTarget,
+                remoteDataDir: currentEndpoint.remoteDataDir,
+                remoteRavinePath: path)
+        }
     }
 
     public var remotePlatform: RemotePlatform? {
@@ -196,22 +212,23 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
     var localSocket: String { (relayDirectory as NSString).appendingPathComponent("run/engine.sock") }
 
     public func open() throws(RavineError) -> any RavineClientProtocol {
-        guard SSHEndpoint.validTarget(endpoint.sshTarget) else {
+        let ep = endpoint
+        guard SSHEndpoint.validTarget(ep.sshTarget) else {
             throw .failed(.invalidArgument, message: "ssh target")
         }
-        if let dir = endpoint.remoteDataDir, !SSHEndpoint.validRemoteDataDir(dir) {
+        if let dir = ep.remoteDataDir, !SSHEndpoint.validRemoteDataDir(dir) {
             throw .failed(.invalidArgument, message: "remote data dir")
         }
-        if let path = endpoint.remoteRavinePath, !SSHEndpoint.validRemoteDataDir(path) {
+        if let path = ep.remoteRavinePath, !SSHEndpoint.validRemoteDataDir(path) {
             throw .failed(.invalidArgument, message: "remote ravine path")
         }
         if let native {
-            let client = try native(endpoint)
+            let client = try native(ep)
             if lock.withLock({ probed == nil }) {
-                if let answer = try? probeHostPlatform(sshTarget: endpoint.sshTarget, sshPath: sshPath),
+                if let answer = try? probeHostPlatform(sshTarget: ep.sshTarget, sshPath: sshPath),
                    let platform = answer.platform {
                     lock.withLock {
-                        probed = (platform, endpoint.remoteDataDir ?? "")
+                        probed = (platform, ep.remoteDataDir ?? "")
                         probedArch = answer.arch
                     }
                 }
@@ -221,7 +238,7 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
         guard localSocket.utf8.count <= SSHRelayCommand.socketPathMax else {
             throw .failed(.invalidArgument, message: "relay socket path too long")
         }
-        try ensureRelay()
+        try ensureRelay(ep)
         return try LiveRavineClient.open(dataDirectory: relayDirectory)
     }
 
@@ -236,13 +253,13 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
     }
 
     /// Starts the host's `ssh -L` unless one runs, and waits until its socket is there.
-    private func ensureRelay() throws(RavineError) {
+    private func ensureRelay(_ ep: SSHEndpoint) throws(RavineError) {
         if lock.withLock({ stopped }) { throw .failed(.engineUnreachable, message: "relay stopped") }
         if let running = lock.withLock({ process }), running.isRunning,
            FileManager.default.fileExists(atPath: localSocket) {
             return
         }
-        let remoteDir = try remoteDataDir()
+        let remoteDir = try remoteDataDir(ep)
         let remoteSocket = (remoteDir as NSString).appendingPathComponent("run/engine.sock")
         let runDir = (relayDirectory as NSString).appendingPathComponent("run")
         do {
@@ -256,37 +273,51 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
         let relay = Process()
         relay.executableURL = URL(fileURLWithPath: sshPath)
         relay.arguments = SSHRelayCommand.relayArguments(
-            target: endpoint.sshTarget, localSocket: localSocket, remoteSocket: remoteSocket)
+            target: ep.sshTarget, localSocket: localSocket, remoteSocket: remoteSocket)
         relay.standardInput = FileHandle.nullDevice
         relay.standardOutput = FileHandle.nullDevice
         let errors = Pipe()
         relay.standardError = errors
         do { try relay.run() } catch { throw .failed(.engineUnreachable, message: "ssh did not start") }
-        lock.withLock {
+        let stoppedNow: Bool = lock.withLock {
+            if stopped { return true }
             if let old = process, old.isRunning { old.terminate() }
             process = relay
+            return false
+        }
+        if stoppedNow {
+            if relay.isRunning { relay.terminate() }
+            try? FileManager.default.removeItem(atPath: localSocket)
+            throw .failed(.engineUnreachable, message: "relay stopped")
         }
 
         let clock = ContinuousClock()
         let deadline = clock.now + connectLimit
         while clock.now < deadline {
+            if lock.withLock({ stopped }) {
+                if relay.isRunning { relay.terminate() }
+                lock.withLock { if process === relay { process = nil } }
+                try? FileManager.default.removeItem(atPath: localSocket)
+                throw .failed(.engineUnreachable, message: "relay stopped")
+            }
             if FileManager.default.fileExists(atPath: localSocket) { return }
             if !relay.isRunning { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
         if relay.isRunning { relay.terminate() }
+        lock.withLock { if process === relay { process = nil } }
         let said = String(decoding: errors.fileHandleForReading.availableDataNonBlocking(), as: UTF8.self)
         let last = said.split(separator: "\n").last.map(String.init) ?? "no answer"
-        throw .failed(.engineUnreachable, message: "ssh \(endpoint.sshTarget): \(last)")
+        throw .failed(.engineUnreachable, message: "ssh \(ep.sshTarget): \(last)")
     }
 
     /// The remote data directory: the one given, else the remote engine's default, which the
     /// probe also learns the remote system with. The probe runs once per transport.
-    private func remoteDataDir() throws(RavineError) -> String {
-        if let cached = lock.withLock({ probed }) { return endpoint.remoteDataDir ?? cached.dataDir }
+    private func remoteDataDir(_ ep: SSHEndpoint) throws(RavineError) -> String {
+        if let cached = lock.withLock({ probed }) { return ep.remoteDataDir ?? cached.dataDir }
         let probe = Process()
         probe.executableURL = URL(fileURLWithPath: sshPath)
-        probe.arguments = SSHRelayCommand.probeArguments(target: endpoint.sshTarget)
+        probe.arguments = SSHRelayCommand.probeArguments(target: ep.sshTarget)
         probe.standardInput = FileHandle.nullDevice
         let out = Pipe()
         probe.standardOutput = out
@@ -297,10 +328,10 @@ public final class SSHRelayTransport: RemoteHostTransport, @unchecked Sendable {
         guard probe.terminationStatus == 0,
               let answer = SSHRelayCommand.parseProbe(String(decoding: data, as: UTF8.self))
         else {
-            throw .failed(.engineUnreachable, message: "ssh \(endpoint.sshTarget): unreachable")
+            throw .failed(.engineUnreachable, message: "ssh \(ep.sshTarget): unreachable")
         }
         lock.withLock { probed = answer }
-        return endpoint.remoteDataDir ?? answer.dataDir
+        return ep.remoteDataDir ?? answer.dataDir
     }
 }
 
