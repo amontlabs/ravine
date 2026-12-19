@@ -9,14 +9,28 @@ import { RateLimited, Unavailable } from './errors.js';
 
 const API_VERSION = '2022-11-28';
 
+/** @param {number} ms */
+function finiteDate(ms) {
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  return Number.isFinite(d.getTime()) ? d : null;
+}
+
+/** @param {string} raw */
+function parseRetryAfter(raw) {
+  const s = raw.trim();
+  if (!s) return null;
+  return /^\d+(?:\.\d+)?$/.test(s) ? finiteDate(Date.now() + Number(s) * 1000) : finiteDate(Date.parse(s));
+}
+
 /** @param {Response} response */
 function rateLimitOf(response) {
   if (response.status !== 403 && response.status !== 429) return null;
   const remaining = response.headers.get('x-ratelimit-remaining');
   const retryAfter = response.headers.get('retry-after');
   const reset = response.headers.get('x-ratelimit-reset');
-  if (remaining === '0') return new RateLimited(reset ? new Date(Number(reset) * 1000) : null);
-  if (retryAfter) return new RateLimited(new Date(Date.now() + Number(retryAfter) * 1000));
+  if (remaining === '0') return new RateLimited(reset && /^\d+(?:\.\d+)?$/.test(reset.trim()) ? finiteDate(Number(reset) * 1000) : null);
+  if (retryAfter) return new RateLimited(parseRetryAfter(retryAfter));
   if (response.status === 429) return new RateLimited(null);
   return null;
 }
@@ -56,7 +70,11 @@ export class GitHub {
    */
   async request(method, path, { body, auth = this.token ? `token ${this.token}` : null, allow = [], step } = {}) {
     const url = path.startsWith('http') ? path : `${this.api}${path}`;
-    const where = step ?? `${method} ${new URL(url).pathname}`;
+    const parsedUrl = new URL(url);
+    const where = step ?? `${method} ${parsedUrl.pathname}`;
+    if (auth && parsedUrl.origin !== new URL(this.api).origin) {
+      throw new Unavailable(`refusing cross-origin authenticated request (${where})`);
+    }
     if (method !== 'GET' && this.writeDelayMs > 0) {
       const wait = this.lastWrite + this.writeDelayMs - Date.now();
       if (wait > 0) await this.sleep(wait);
@@ -100,15 +118,30 @@ export class GitHub {
   async paginate(path) {
     /** @type {any[]} */
     const items = [];
+    const apiOrigin = new URL(this.api).origin;
+    const label = path.split('?')[0];
     /** @type {string | null} */
     let next = `${path}${path.includes('?') ? '&' : '?'}per_page=100`;
     while (next) {
       const { data, headers } = await this.request('GET', next);
-      if (!Array.isArray(data)) throw new Unavailable(`GitHub answered GET ${path.split('?')[0]} with something that is not a list`);
+      if (!Array.isArray(data)) throw new Unavailable(`GitHub answered GET ${label} with something that is not a list`);
       items.push(...data);
       const link = headers.get('link') ?? '';
       const match = link.split(',').map((part) => part.match(/<([^>]+)>;\s*rel="next"/)).find(Boolean);
-      next = match ? match[1] : null;
+      if (!match) {
+        next = null;
+        continue;
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(match[1], `${this.api}/`);
+      } catch {
+        throw new Unavailable(`GitHub answered GET ${label} with an invalid Link address`);
+      }
+      if (nextUrl.origin !== apiOrigin) {
+        throw new Unavailable(`refusing cross-origin Link pagination for GET ${label}`);
+      }
+      next = nextUrl.href;
     }
     return items;
   }

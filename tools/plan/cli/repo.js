@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { ruledKeysDiffer } from '../check/index.js';
-import { HISTORY_ENV, decidedVerdicts, ownerVerdicts, readVersions } from '../history/index.js';
+import { HISTORY_ENV, decidedVerdicts, ownerVerdicts, readVersions, resolveExec } from '../history/index.js';
 import { ID_PATTERN } from '../model/names.js';
 import { isHidden, loadDir, loadRef } from '../read/index.js';
 import { verdictSubject } from '../write/index.js';
@@ -40,10 +40,22 @@ const isLink = (path) => {
   }
 };
 
+/** @param {string} root @returns {boolean} whether `.git` exists at `root` (directory, worktree file or link). */
+const hasGitAt = (root) => {
+  try {
+    lstatSync(join(root, '.git'));
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /** @param {string} root @param {string[]} args @returns {string | null} git's output, or null when git fails. */
 export function git(root, args) {
+  const gitBin = resolveExec('git', process.env.PATH);
+  if (!gitBin) return null;
   try {
-    return execFileSync('git', ['-C', root, ...args], { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...HISTORY_ENV } }).toString();
+    return execFileSync(gitBin, ['-C', root, ...args], { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...HISTORY_ENV } }).toString();
   } catch {
     return null;
   }
@@ -58,6 +70,7 @@ export function git(root, args) {
 export function engineFiles(root) {
   const listed = git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'engine']);
   if (listed !== null) return [...new Set(listed.split('\0').filter(Boolean))];
+  if (hasGitAt(root)) throw new Refused(`git could not read ${root}; nothing changed`);
   const out = [];
   const walk = (rel) => {
     let names;
@@ -88,13 +101,20 @@ export const planFiles = (root) => loadDir(join(root, 'plan'));
  */
 export const existsIn = (root) => {
   const top = realpathSync(root);
+  /** @type {Map<string, boolean>} */
+  const memo = new Map();
   return (path) => {
+    const hit = memo.get(path);
+    if (hit !== undefined) return hit;
+    let ok = false;
     try {
       const real = realpathSync(join(top, path));
-      return real.startsWith(top + sep) && statSync(real).isFile();
+      ok = real.startsWith(top + sep) && statSync(real).isFile();
     } catch {
-      return false;
+      ok = false;
     }
+    memo.set(path, ok);
+    return ok;
   };
 };
 
@@ -144,48 +164,69 @@ export function unwatched(root) {
  * `"by": "agents"`, `docs(plan): owner` with no `by`. No such commit, or a difference: no. Rule 11 does not apply to an entry for which it is yes.
  * @param {string} root @param {string} ref the base @returns {(id: string, file: string, verdict?: string) => boolean} file: `plan/…`
  */
-export const ruledByOwner = (root, ref) => (id, file, verdict) => {
-  const kinds = verdict ? [/** @type {'take' | 'drop'} */ (verdict)] : /** @type {const} */ (['take', 'drop']);
-  const subjects = [undefined, /** @type {const} */ ('agents')].flatMap((by) => kinds.map((kind) => verdictSubject(kind, id, by)));
-  const log = git(root, ['log', '-z', '--date-order', '--format=%H %s', `${ref}..HEAD`]);
-  if (log === null) return false;
-  const found = log.split('\0').filter(Boolean).find((record) => subjects.includes(record.slice(record.indexOf(' ') + 1)));
-  if (found === undefined) return false;
-  const commit = found.slice(0, found.indexOf(' '));
-  const byAgents = found.slice(found.indexOf(' ') + 1).startsWith('docs(plan): agents ');
-  const changed = git(root, ['diff-tree', '-r', '--root', '--no-renames', '--diff-filter=d', '--name-only', '-z', '--no-commit-id', commit]);
-  // plan/decisions/<id>.json, plan/<part>/decisions/<id>.json or plan/<part>/features/<id>.json
-  const isEntryFile = (name) => {
-    const parts = name.split('/');
-    return parts[0] === 'plan' && (parts.length === 3 || parts.length === 4) && parts.at(-1) === `${id}.json` && ['decisions', 'features'].includes(parts.at(-2));
+export const ruledByOwner = (root, ref) => {
+  /** @type {{ commit: string, subject: string }[] | null | undefined} */
+  let records;
+  const loadRecords = () => {
+    if (records === undefined) {
+      const log = git(root, ['log', '-z', '--date-order', '--format=%H %s', `${ref}..HEAD`]);
+      records = log === null ? null : log.split('\0').filter(Boolean).map((record) => {
+        const sp = record.indexOf(' ');
+        return { commit: record.slice(0, sp), subject: record.slice(sp + 1) };
+      });
+    }
+    return records;
   };
-  const path = changed?.split('\0').find(isEntryFile);
-  if (path === undefined) return false;
-  let disk;
-  try {
-    disk = readFileSync(join(root, file), 'utf8');
-  } catch {
-    disk = null;
-  }
-  const blob = git(root, ['cat-file', 'blob', `${commit}:${path}`]);
-  let by;
-  try {
-    by = JSON.parse(blob ?? '').by;
-  } catch {
-    by = undefined;
-  }
-  return (by === 'agents') === byAgents && !ruledKeysDiffer(blob, disk);
+  return (id, file, verdict) => {
+    const all = loadRecords();
+    if (all === null) return false;
+    const kinds = verdict ? [/** @type {'take' | 'drop'} */ (verdict)] : /** @type {const} */ (['take', 'drop']);
+    const subjects = [undefined, /** @type {const} */ ('agents')].flatMap((by) => kinds.map((kind) => verdictSubject(kind, id, by)));
+    const found = all.find((r) => subjects.includes(r.subject));
+    if (found === undefined) return false;
+    const { commit, subject } = found;
+    const byAgents = subject.startsWith('docs(plan): agents ');
+    const changed = git(root, ['diff-tree', '-r', '--root', '--no-renames', '--diff-filter=d', '--name-only', '-z', '--no-commit-id', commit]);
+    // plan/decisions/<id>.json, plan/<part>/decisions/<id>.json or plan/<part>/features/<id>.json
+    const isEntryFile = (/** @type {string} */ name) => {
+      const parts = name.split('/');
+      return parts[0] === 'plan' && (parts.length === 3 || parts.length === 4) && parts.at(-1) === `${id}.json` && (parts.at(-2) === 'decisions' || parts.at(-2) === 'features');
+    };
+    const path = changed?.split('\0').find(isEntryFile);
+    if (path === undefined) return false;
+    let disk;
+    try {
+      disk = readFileSync(join(root, file), 'utf8');
+    } catch {
+      disk = null;
+    }
+    const blob = git(root, ['cat-file', 'blob', `${commit}:${path}`]);
+    let by;
+    try {
+      by = JSON.parse(blob ?? '').by;
+    } catch {
+      by = undefined;
+    }
+    return (by === 'agents') === byAgents && !ruledKeysDiffer(blob, disk);
+  };
 };
+
+const JSON_REF_FILTER = { filter: (/** @type {string} */ name) => name.endsWith('.json') };
 
 /**
  * The files of `plan/` in the merged plan (`origin/main`, else `HEAD`), or null outside git or
- * without either ref. A base that exists but does not read (a link under `plan/`) throws.
+ * without either ref. Fails closed when `.git` exists at `root` and git fails. A base that exists
+ * but does not read (a link under `plan/`) throws.
  * @param {string} root @returns {{ ref: string, files: Map<string, string> } | null}
  */
 export function baseFiles(root) {
   for (const ref of ['origin/main', 'HEAD']) {
-    if (git(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]) === null) continue;
-    return { ref, files: loadRef(root, ref) };
+    const sha = git(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+    if (sha === null) continue;
+    return { ref, files: loadRef(root, sha.trim(), 'plan', JSON_REF_FILTER) };
+  }
+  if (hasGitAt(root) && git(root, ['rev-parse', '--show-toplevel']) === null) {
+    throw new Refused(`git could not read ${root}; Rule 11 cannot be skipped`);
   }
   return null;
 }
@@ -238,6 +279,13 @@ export const ownerRuledIn = (root, ref) => {
 export function ownerTakesSince(root, ref) {
   const log = git(root, ['log', '-z', '--reverse', '--topo-order', '--format=%H %P%x09%s', `${ref}..HEAD`]);
   if (log === null) return [];
+  /** @type {Map<string, Map<string, string>>} */
+  const cache = new Map();
+  const readAt = (/** @type {string} */ sha) => {
+    let files = cache.get(sha);
+    if (!files) cache.set(sha, (files = loadRef(root, sha, 'plan', JSON_REF_FILTER)));
+    return files;
+  };
   const takes = [];
   const prefix = 'docs(plan): owner take ';
   for (const record of log.split('\0').filter(Boolean)) {
@@ -246,7 +294,7 @@ export function ownerTakesSince(root, ref) {
     const subject = record.slice(tab + 1);
     if (!subject.startsWith(prefix) || !ID_PATTERN.test(subject.slice(prefix.length))) continue;
     try {
-      takes.push({ commit, before: parent ? loadRef(root, parent) : new Map(), after: loadRef(root, commit) });
+      takes.push({ commit, before: parent ? readAt(parent) : new Map(), after: readAt(commit) });
     } catch {
       return [];
     }

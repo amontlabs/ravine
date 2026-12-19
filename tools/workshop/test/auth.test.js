@@ -3,8 +3,9 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { test } from 'node:test';
 import { appCredentials, credentialsFile, lookup } from '../github/credentials.js';
+import { GitHub } from '../github/client.js';
 import { appJwt } from '../github/jwt.js';
-import { Failure, Unavailable } from '../github/errors.js';
+import { Failure, RateLimited, Unavailable } from '../github/errors.js';
 import { appKeys, verifyJwt } from './fake-github.js';
 import { fakeKeychain, sandbox } from './setup-helpers.js';
 
@@ -64,4 +65,47 @@ test('the file is not read at all when the environment and Keychain have everyth
 test('missing credentials are named without values', (t) => {
   const box = sandbox(t);
   assert.throws(() => appCredentials({ env: {}, home: box.home, keychain: fakeKeychain({ WORKSHOP_APP_ID: '9' }) }), (error) => error instanceof Unavailable && /missing WORKSHOP_PRIVATE_KEY/.test(error.message));
+});
+
+test('GitHub client parses HTTP-date Retry-After safely and refuses cross-origin Link pagination', async () => {
+  const httpDate = 'Wed, 21 Oct 2026 07:28:00 GMT';
+  const gh1 = new GitHub({
+    api: 'https://api.github.com',
+    repo: 'amontlabs/ravine',
+    fetch: async () => new Response('', { status: 429, headers: { 'retry-after': httpDate } }),
+  });
+  await assert.rejects(
+    () => gh1.get('/repos/amontlabs/ravine/issues'),
+    (err) => err instanceof RateLimited && err.resetAt instanceof Date && err.resetAt.toISOString() === '2026-10-21T07:28:00.000Z',
+  );
+
+  const ghBadDate = new GitHub({
+    api: 'https://api.github.com',
+    repo: 'amontlabs/ravine',
+    fetch: async () => new Response('', { status: 429, headers: { 'retry-after': 'not-a-date' } }),
+  });
+  await assert.rejects(
+    () => ghBadDate.get('/repos/amontlabs/ravine/issues'),
+    (err) => err instanceof RateLimited && err.resetAt === null,
+  );
+
+  let calls = 0;
+  const ghCross = new GitHub({
+    api: 'https://api.github.com',
+    repo: 'amontlabs/ravine',
+    fetch: async (url) => {
+      calls += 1;
+      assert.equal(new URL(String(url)).origin, 'https://api.github.com');
+      return new Response('[{"id":1}]', {
+        status: 200,
+        headers: { link: '<https://evil.example/repos/amontlabs/ravine/issues?page=2>; rel="next"' },
+      });
+    },
+  });
+  ghCross.token = 'secret-install-token';
+  await assert.rejects(
+    () => ghCross.paginate('/repos/amontlabs/ravine/issues'),
+    (err) => err instanceof Unavailable && /cross-origin Link pagination/.test(err.message) && !err.message.includes('secret-install-token'),
+  );
+  assert.equal(calls, 1);
 });
