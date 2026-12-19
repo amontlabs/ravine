@@ -40,7 +40,6 @@ enum Metrics {
     /// phase (`EpistemicRailGeometry.dotRects(height:phase:)`).
     static let rowHeight: CGFloat = DesignTokens.Layout.rowHeight
     static let lensHeaderHeight: CGFloat = 30
-    static let historyRowHeight: CGFloat = 30
 
     static let titlebarHeight: CGFloat = DesignTokens.Layout.titlebarHeight
     static let spineHeight: CGFloat = DesignTokens.Layout.spineHeight

@@ -7,22 +7,13 @@ import SwiftUI
 
 enum WorkspaceMetrics {
     static let barHeight: CGFloat = 36
-    /// The strip that names the receipt the computer is open on.
-    static let stripHeight: CGFloat = 28
     static let gutter: CGFloat = 16
-    /// The bar under the workspace bar that holds a lens's own controls.
-    static let subBarHeight: CGFloat = 36
-    static let popoverWidth: CGFloat = 280
-    /// How often the live record is read again while a running computer is shown. Lines written
-    /// from outside the engine (model calls, files, hosts) come with no event, so only a read
-    /// finds them.
     static let recordRefresh: Duration = .seconds(2)
 }
 
 // MARK: - Workspace
 
-/// One computer's 58pt Optical Spine spans the single-bar 36pt workspace lenses and the smooth
-/// sliding Boundary / Secrets dock.
+/// One computer's 58pt Optical Spine spans the single-bar 36pt workspace lenses and the smooth sliding Boundary / Secrets dock.
 struct ComputerWorkspaceView: View {
     let store: RavineStore
     let computerId: UInt64
@@ -37,7 +28,6 @@ struct ComputerWorkspaceView: View {
     @State private var verifyTrigger: UUID?
     @State private var copyReceiptTrigger: UUID?
     @State private var exportReceiptTrigger: UUID?
-    @State private var focusFilterTarget: FocusFilterTarget?
     @State private var filterFocusTrigger: UUID?
     @State private var filterText: String = ""
     @State private var selectedKinds: Set<RecordKindFilter>? = nil
@@ -45,6 +35,7 @@ struct ComputerWorkspaceView: View {
     @State private var recordSelectedSpan: SelectedRecordTimeSpan?
     @State private var lensSelectedSpan: SelectedRecordTimeSpan?
     @State private var lensCounts = LensCounts()
+    @State private var spanCache = WorkspaceSpanCache()
     @State private var fallbackCountCache = WorkspaceLensCountCache()
     @State private var hasRecordCount = false
     @State private var hasDiffCount = false
@@ -113,7 +104,8 @@ struct ComputerWorkspaceView: View {
         let effectiveInspectorOpen = (shell?.isInspectorOpen(computer: computerId, lens: lens) ?? (lens != .record))
             && !(narrowDock && dock != nil)
         let activeSelectedSpan = lens == .record ? recordSelectedSpan : lensSelectedSpan
-        let displayCounts = resolvedLensCounts(scope: scope, lens: lens)
+        let workspaceSpan = spanCache.resolve(store: store, computerId: computerId, scope: scope)
+        let displayCounts = resolvedLensCounts(scope: scope, lens: lens, span: workspaceSpan)
         let receiptKey: ReceiptKey? = if case .receipt(let span) = scope {
             WorkspaceScoping.receiptKey(computer: computerId, span: span)
         } else {
@@ -151,8 +143,10 @@ struct ComputerWorkspaceView: View {
                 ZStack(alignment: .topLeading) {
                     ZStack {
                         FlightRecorderView(
-                            store: store, computerId: computerId, scope: scope, isActive: lens == .record,
-                            navigation: navigation, focusFilterTrigger: focusFilterTarget?.trigger(for: .record),
+                            store: store, computerId: computerId, scope: scope,
+                            sharedSpan: lens == .record ? workspaceSpan : nil,
+                            isActive: lens == .record,
+                            navigation: navigation,
                             externalSearch: filterText, allowedKinds: selectedKinds,
                             showsInspector: effectiveInspectorOpen, foldToggleTrigger: foldToggleTrigger,
                             onSelectionSpanChange: { recordSelectedSpan = $0 },
@@ -174,9 +168,9 @@ struct ComputerWorkspaceView: View {
                                 shell?.setInspectorOpen(true, computer: computerId, lens: .network, narrowDock: narrowDock)
                                 store.selectLens(.network, computer: computerId)
                             },
-                            onJumpToTraffic: { conv, _ in
+                            onJumpToTraffic: { conv, req in
                                 filterText = ""
-                                trafficConvRequest = conv
+                                trafficConvRequest = req.map { "\(conv)|\($0)" } ?? conv
                                 shell?.setInspectorOpen(true, computer: computerId, lens: .traffic, narrowDock: narrowDock)
                                 store.selectLens(.traffic, computer: computerId)
                             },
@@ -193,7 +187,7 @@ struct ComputerWorkspaceView: View {
                         case .diff:
                             DiffPaneView(
                                 store: store, computerId: computerId, scope: scope,
-                                focusFilterTrigger: focusFilterTarget?.trigger(for: .diff),
+                                sharedSpan: scope.isLive ? nil : workspaceSpan,
                                 externalFilter: filterText, showsInspector: effectiveInspectorOpen,
                                 selectedPathRequest: diffPathRequest,
                                 stepEvent: lensStepEvent?.lens == .diff ? lensStepEvent : nil,
@@ -210,8 +204,7 @@ struct ComputerWorkspaceView: View {
                         case .network:
                             NetworkLensView(
                                 store: store, computerId: computerId, scope: scope,
-                                openBoundary: { shell?.openBoundary(for: computerId) },
-                                focusFilterTrigger: focusFilterTarget?.trigger(for: .network),
+                                sharedSpan: workspaceSpan,
                                 externalFilter: filterText, showsInspector: effectiveInspectorOpen,
                                 selectedHostRequest: networkHostRequest,
                                 stepEvent: lensStepEvent?.lens == .network ? lensStepEvent : nil,
@@ -228,6 +221,7 @@ struct ComputerWorkspaceView: View {
                         case .traffic:
                             TrafficLensView(
                                 store: store, computerId: computerId, scope: scope,
+                                sharedSpan: workspaceSpan,
                                 externalFilter: filterText, showsInspector: effectiveInspectorOpen,
                                 selectedConversationRequest: trafficConvRequest,
                                 stepEvent: lensStepEvent?.lens == .traffic ? lensStepEvent : nil,
@@ -342,7 +336,6 @@ struct ComputerWorkspaceView: View {
         }
         .onChange(of: store.epoch) { lastReceipt = nil }
         .onChange(of: lens) { previous, _ in
-            focusFilterTarget = nil
             lensSelectedSpan = nil
             if previous == .diff { diffPathRequest = nil }
             if previous == .network { networkHostRequest = nil }
@@ -376,10 +369,10 @@ struct ComputerWorkspaceView: View {
             lastReceipt: lastReceipt)
     }
 
-    private func resolvedLensCounts(scope: ComputerScope, lens: ComputerLens) -> LensCounts {
-        let fallback = fallbackCountCache.counts(store: store, computerId: computerId, scope: scope)
+    private func resolvedLensCounts(scope: ComputerScope, lens: ComputerLens, span: WorkspaceSpan) -> LensCounts {
+        let fallback = fallbackCountCache.counts(store: store, computerId: computerId, scope: scope, sharedSpan: span)
         var counts = lensCounts
-        if !hasRecordCount { counts.record = fallback.record }
+        if lens != .record || !hasRecordCount { counts.record = fallback.record }
         if !(lens == .diff && hasDiffCount) { counts.diff = fallback.diff }
         if !(lens == .network && hasNetworkCount) { counts.network = fallback.network }
         if !(lens == .traffic && hasTrafficCount) { counts.traffic = fallback.traffic }
@@ -407,7 +400,6 @@ struct ComputerWorkspaceView: View {
             takeCheckpointTrigger = UUID()
         case .focusFilter:
             filterFocusTrigger = UUID()
-            focusFilterTarget = FocusFilterTarget(lens: lens)
         case .newest:
             if lens == .record {
                 navigateRecord(.newest)
@@ -516,9 +508,7 @@ struct ComputerWorkspaceView: View {
         let stopped: Bool
     }
 
-    /// Reads the lines written since the last read: once on appear (and once for a receipt or a
-    /// stopped computer), and every few seconds while a running computer is shown live in a visible
-    /// window. Nothing is read while the engine is not connected; a new connection starts it again.
+    /// Reads the lines written since the last read: once on appear (and once for a receipt or a stopped computer), and every few seconds while a running computer is shown live in a visible window.
     private func followRecord(live: Bool) async {
         guard store.connectionState.isLive else { return }
         await store.loadRecords(computer: computerId)
@@ -534,23 +524,95 @@ struct ComputerWorkspaceView: View {
     }
 }
 
-/// Memoizes single-pass fallback lens counts by `(computerId, scope, logVersion, diffCount)`
-/// so filter keystrokes, row selections, and inspector toggles never rescan every span line.
+/// Memoizes one shared `WorkspaceSpan` per `(computerId, scope, logVersions, checkpoints, receipt)` so `ComputerWorkspaceView`, `WorkspaceLensCountCache`, and the active lens share a single slice.
+@MainActor
+final class WorkspaceSpanCache {
+    struct StateStamp: Equatable {
+        let isLoading: Bool
+        let hasValue: Bool
+        let errorMessage: String?
+        let unsupportedReason: String?
+    }
+
+    struct Key: Equatable {
+        let computerId: UInt64
+        let scope: ComputerScope
+        let epoch: UInt64
+        let isConnected: Bool
+        let chainIds: [UInt64]
+        let recordVersions: [UInt64]
+        let grainVersion: UInt64
+        let unreadableCounts: [Int]
+        let checkpoints: [[CheckpointRow]]
+        let recordStamps: [StateStamp]
+        let checkpointStamps: [StateStamp]
+        let receiptStamp: StateStamp?
+        let receiptFactCount: Int?
+    }
+
+    private var cachedKey: Key?
+    private var cachedSpan: WorkspaceSpan?
+
+    static func stamp<T>(_ state: LoadState<T>?) -> StateStamp {
+        StateStamp(
+            isLoading: state?.isLoading == true,
+            hasValue: state?.value != nil,
+            errorMessage: state?.error?.userMessage,
+            unsupportedReason: state?.unsupportedReason)
+    }
+
+    static func makeKey(store: RavineStore, computerId: UInt64, scope: ComputerScope) -> Key {
+        let chain = scope.isLive
+            ? [computerId]
+            : (ReceiptCut.ancestors(of: computerId, store: store) + [computerId])
+        let rKey: ReceiptKey? = if case .receipt(let s) = scope {
+            WorkspaceScoping.receiptKey(computer: computerId, span: s)
+        } else {
+            nil
+        }
+        return Key(
+            computerId: computerId,
+            scope: scope,
+            epoch: store.epoch,
+            isConnected: store.connectionState.isLive,
+            chainIds: chain,
+            recordVersions: chain.map { store.recordVersion(of: $0) },
+            grainVersion: store.feed(computerId).grainVersion,
+            unreadableCounts: chain.map { store.recordsByComputer[$0]?.value?.unreadable.count ?? 0 },
+            checkpoints: chain.map { store.checkpointsByComputer[$0]?.value ?? [] },
+            recordStamps: chain.map { stamp(store.recordsByComputer[$0]) },
+            checkpointStamps: chain.map { stamp(store.checkpointsByComputer[$0]) },
+            receiptStamp: rKey.map { stamp(store.receiptDetailCache[$0]) },
+            receiptFactCount: rKey.flatMap { store.receiptPresentation($0)?.verifiedFacts.count })
+    }
+
+    func resolve(store: RavineStore, computerId: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
+        let key = Self.makeKey(store: store, computerId: computerId, scope: scope)
+        if cachedKey == key, let cachedSpan { return cachedSpan }
+        let built = WorkspaceScoping.span(store: store, computer: computerId, scope: scope, receiptShown: receiptShown)
+        cachedKey = key
+        cachedSpan = built
+        return built
+    }
+}
+
+/// Memoizes single-pass fallback lens counts by `(computerId, scope, logVersions, diffCount)` BEFORE computing or scanning `WorkspaceSpan` so filter keystrokes and clicks are O(1).
 @MainActor
 private final class WorkspaceLensCountCache {
     private struct Key: Equatable {
-        let computerId: UInt64
-        let scope: ComputerScope
-        let versions: [UInt64]
+        let spanKey: WorkspaceSpanCache.Key
         let diffRowCount: Int?
-        let unreadableCount: Int
     }
 
     private var cachedKey: Key?
     private var cachedCounts = LensCounts()
 
-    func counts(store: RavineStore, computerId: UInt64, scope: ComputerScope) -> LensCounts {
-        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope, receiptShown: false)
+    func counts(
+        store: RavineStore,
+        computerId: UInt64,
+        scope: ComputerScope,
+        sharedSpan: WorkspaceSpan? = nil
+    ) -> LensCounts {
         let pair: (from: UInt64, to: UInt64)? = {
             switch scope {
             case .receipt(let s):
@@ -565,13 +627,11 @@ private final class WorkspaceLensCountCache {
         }()
         let diffRowCount = pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
         let key = Key(
-            computerId: computerId,
-            scope: scope,
-            versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
-            diffRowCount: diffRowCount,
-            unreadableCount: span.unreadable.count)
+            spanKey: WorkspaceSpanCache.makeKey(store: store, computerId: computerId, scope: scope),
+            diffRowCount: diffRowCount)
         if cachedKey == key { return cachedCounts }
 
+        let span = sharedSpan ?? WorkspaceScoping.span(store: store, computer: computerId, scope: scope, receiptShown: false)
         let lines = span.receiptLines
         var paths = Set<String>()
         var hosts = Set<String>()
@@ -605,8 +665,7 @@ private final class WorkspaceLensCountCache {
     }
 }
 
-/// Tags a keyboard `F` filter-focus request with the lens that was active when it fired, so a
-/// mounted background lens (`FlightRecorderView`) never steals focus later on a lens switch.
+/// Tags a keyboard `F` filter-focus request with the lens that was active when it fired, so a mounted background lens (`FlightRecorderView`) never steals focus later on a lens switch.
 struct FocusFilterTarget: Equatable, Sendable {
     let id: UUID
     let lens: ComputerLens
@@ -640,7 +699,7 @@ enum WorkspaceShortcut: Equatable {
 }
 
 /// A local monitor whose host view ties its lifetime and event routing to this workspace.
-struct LensKeyMonitor: NSViewRepresentable {
+struct LensKeyMonitor: View {
     let isOverlayOpen: @MainActor () -> Bool
     let perform: @MainActor (WorkspaceShortcut) -> Bool
 
@@ -709,10 +768,8 @@ struct LensKeyMonitor: NSViewRepresentable {
         }
     }
 
-    func makeNSView(context: Context) -> Host { Host(frame: .zero) }
-
-    func updateNSView(_ host: Host, context: Context) {
-        host.handle = { event, window in
+    var body: some View {
+        WindowKeyEventMonitor { event, window in
             let responder = window.firstResponder
             let isTable = responder is NSTableView
             let isWindowOrContent = responder == nil || responder === window || responder === window.contentView
@@ -720,52 +777,18 @@ struct LensKeyMonitor: NSViewRepresentable {
                 || (KeyboardFocusTracker.shared.isKeyboardNavigating && !isTable && !isWindowOrContent)
             let shortcut = Self.resolve(
                 keyCode: event.keyCode, characters: event.charactersIgnoringModifiers, modifiers: event.modifierFlags,
-                isTextFocused: responder is NSText || responder is NSTextField,
+                isTextFocused: WindowKeyEventMonitor.isTypingInField(window),
                 isOverlayOpen: isOverlayOpen(),
-                hasPresentation: window.attachedSheet != nil || window.childWindows?.contains(where: \.isVisible) == true,
+                hasPresentation: WindowKeyEventMonitor.hasVisiblePopoverOrSheet(on: window),
                 isButtonFocused: isInteractiveFocus,
                 isTableFocused: isTable)
             guard let shortcut else { return false }
             return perform(shortcut)
         }
     }
-
-    static func dismantleNSView(_ host: Host, coordinator: ()) {
-        host.removeMonitor()
-    }
-
-    final class Host: NSView {
-        fileprivate var handle: ((NSEvent, NSWindow) -> Bool)?
-        nonisolated(unsafe) private var monitor: Any?
-
-        deinit {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            removeMonitor()
-            guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.window, window.isKeyWindow, event.window === window,
-                      self.handle?(event, window) == true else { return event }
-                return nil
-            }
-        }
-
-        fileprivate func removeMonitor() {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
-            }
-        }
-    }
 }
 
-/// What a one-shot read is keyed on: the thing read, and the connection it is read on. A read
-/// the store dropped when the state was read again is asked again on the next connection.
+/// What a one-shot read is keyed on: the thing read, and the connection it is read on.
 struct WorkspaceReload<ID: Hashable>: Hashable {
     let id: ID
     let epoch: UInt64
@@ -906,80 +929,40 @@ private struct WorkspaceLensBar: View {
     }
 
     private var filterField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "line.3.horizontal.decrease")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(palette.ink3)
-                .accessibilityHidden(true)
-
-            ZStack(alignment: .leading) {
-                if filterText.isEmpty {
-                    Text("Filter…")
-                        .font(RavineFonts.font(size: 12.5))
-                        .foregroundStyle(palette.ink3)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+        RavineTextField(
+            placeholder: "Filter…",
+            text: $filterText,
+            compact: true,
+            height: 26,
+            fontSize: 12.5,
+            symbol: "line.3.horizontal.decrease",
+            showsClearButton: true,
+            clearAccessibilityLabel: "Clear filter",
+            externalFocus: $filterFocused,
+            focusTrigger: filterFocusTrigger,
+            accessibilityLabel: "Filter",
+            onArrowMove: { delta in
+                guard delta > 0 else { return }
+                filterFocused = false
+                ShellState.releaseDismissedPanelFocus()
+                onFocusList?()
+            },
+            onEscape: {
+                if showsKindsMenu {
+                    showsKindsMenu = false
+                    return true
                 }
-                TextField("", text: $filterText)
-                    .textFieldStyle(.plain)
-                    .font(RavineFonts.font(size: 12.5))
-                    .foregroundStyle(palette.ink)
-                    .tint(palette.ink)
-                    .focused($filterFocused)
-                    .accessibilityLabel("Filter")
-                    .onSubmit {
-                        filterFocused = false
-                        ShellState.releaseDismissedPanelFocus()
-                        onFocusList?()
-                    }
-                    .onKeyPress(.downArrow) {
-                        filterFocused = false
-                        ShellState.releaseDismissedPanelFocus()
-                        onFocusList?()
-                        return .handled
-                    }
-                    .onKeyPress(.escape) {
-                        if showsKindsMenu {
-                            showsKindsMenu = false
-                            return .handled
-                        }
-                        filterFocused = false
-                        ShellState.releaseDismissedPanelFocus()
-                        return .handled
-                    }
+                filterFocused = false
+                ShellState.releaseDismissedPanelFocus()
+                return true
+            },
+            onSubmit: {
+                filterFocused = false
+                ShellState.releaseDismissedPanelFocus()
+                onFocusList?()
             }
-
-            if !filterText.isEmpty {
-                Button {
-                    filterText = ""
-                    filterFocused = true
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.ink3)
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .accessibilityLabel("Clear filter")
-            }
-        }
-        .padding(.horizontal, 8)
-        .frame(width: narrow ? 140 : 180, height: 26)
-        .background {
-            MachinedBackground(fill: palette.e0, layers: palette.shadow(.recess), radius: Metrics.Radius.control)
-        }
-        .overlay {
-            if filterFocused {
-                RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-                    .strokeBorder(palette.clay, lineWidth: Metrics.focusRingWidth)
-                    .allowsHitTesting(false)
-            }
-        }
-        .contentShape(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
-        .onTapGesture { filterFocused = true }
-        .onChange(of: filterFocusTrigger) { _, trigger in
-            if trigger != nil { filterFocused = true }
-        }
+        )
+        .frame(width: narrow ? 140 : 180)
     }
 
     private var inspectorToggleButton: some View {
@@ -1063,10 +1046,7 @@ private struct LensTabButton: View {
     }
 }
 
-/// What the last check of a record's chain of hashes says, as the workspace words it. A check
-/// that failed to answer is said first: its state still holds the answer of an older check,
-/// which no longer stands. The head read beside it is named only when it is the last line the
-/// check covered.
+/// What the last check of a record's chain of hashes says, as the workspace words it.
 enum RecordVerifyStatus: Equatable {
     case intact(text: String, help: String)
     case failed(text: String, help: String)
@@ -1074,8 +1054,7 @@ enum RecordVerifyStatus: Equatable {
     case unsupported(text: String, help: String)
     case unreadable(text: String, help: String)
 
-    /// Tooltips of a check that did not give an answer. Each is at most six words: the engine's
-    /// own message, which can be long, is the line under the row.
+    /// Tooltips of a check that did not give an answer.
     static let unsupportedHelp = "This engine cannot verify records"
     static let unreadableHelp = "The record could not be checked"
 
@@ -1103,9 +1082,7 @@ enum RecordVerifyStatus: Equatable {
 
 // MARK: - The span a lens shows
 
-/// The lines a lens shows: all of them live, or those of a receipt. A receipt holds the lines
-/// after the line of its first checkpoint, up to and with the line of its last, as
-/// `engine/src/receipts/export.zig` cuts them.
+/// The lines a lens shows: all of them live, or those of a receipt.
 struct WorkspaceWindow: Hashable, Sendable {
     /// Exact bounds by line number, when the lines of both checkpoints are held.
     let afterSeq: UInt64?
@@ -1114,11 +1091,9 @@ struct WorkspaceWindow: Hashable, Sendable {
     /// Bounds by time otherwise: after `fromNs`, up to and with `toNs`.
     let fromNs: Int64?
     let toNs: Int64?
-    /// False while the bounds of the receipt are not read yet: nothing is shown as in the
-    /// receipt until they are.
+    /// False while the bounds of the receipt are not read yet: nothing is shown as in the receipt until they are.
     let isResolved: Bool
-    /// For a receipt that starts on a computer this one was forked from: the lines of each
-    /// computer on the way, oldest first, which come before this computer's own.
+    /// For a receipt that starts on a computer this one was forked from: the lines of each computer on the way, oldest first, which come before this computer's own.
     var ancestors: [ReceiptCut.Segment] = []
 
     static let live = WorkspaceWindow(afterSeq: nil, throughSeq: nil, bySeq: false, fromNs: nil, toNs: nil, isResolved: true)
@@ -1128,8 +1103,7 @@ struct WorkspaceWindow: Hashable, Sendable {
         WorkspaceWindow(afterSeq: after, throughSeq: through, bySeq: true, fromNs: nil, toNs: nil, isResolved: true)
     }
 
-    /// The window of a receipt cut from the records held: this computer's segment, and those
-    /// of the computers above it.
+    /// The window of a receipt cut from the records held: this computer's segment, and those of the computers above it.
     static func cut(_ cut: ReceiptCut) -> WorkspaceWindow? {
         guard let own = cut.segments.last else { return nil }
         var window = seq(after: own.afterSeq, through: own.throughSeq)
@@ -1164,14 +1138,12 @@ struct WorkspaceWindow: Hashable, Sendable {
     }
 }
 
-/// Everything a lens needs to say what it shows of a span: the lines in it, whether the record
-/// is read, and whether Ravine knows it misses something there.
+/// Everything a lens needs to say what it shows of a span: the lines in it, whether the record is read, and whether Ravine knows it misses something there.
 struct WorkspaceSpan {
     let window: WorkspaceWindow
     /// This computer's record lines in the window, oldest first.
     let lines: [RecordLine]
-    /// Every line of the span, oldest first: for a receipt that starts on a computer this one
-    /// was forked from, the lines of each computer on the way, then this computer's.
+    /// Every line of the span, oldest first: for a receipt that starts on a computer this one was forked from, the lines of each computer on the way, then this computer's.
     let receiptLines: [RecordLine]
     let state: LoadState<RecordLog>?
     /// Lines of the span lie before the 10,000 the app holds.
@@ -1180,14 +1152,12 @@ struct WorkspaceSpan {
     let gapCount: Int
     /// The lines in the span the app cannot read, oldest first: shown apart from every kind.
     var unreadable: [PresentedUnreadableLine] = []
-    /// How many facts the receipt read left out, when it left any out: the record shown may then
-    /// lack what the receipt holds, so an empty list says nothing about what the record holds.
+    /// How many facts the receipt read left out, when it left any out: the record shown may then lack what the receipt holds, so an empty list says nothing about what the record holds.
     let receiptLeftOut: Int?
     let isConnected: Bool
     /// The receipt shown, when the lens shows one.
     let receiptKey: ReceiptKey?
-    /// The computers whose checkpoints and records bound the receipt: this one, and those it was
-    /// forked from that are still there.
+    /// The computers whose checkpoints and records bound the receipt: this one, and those it was forked from that are still there.
     let boundsComputers: [UInt64]
     /// While the bounds are not known: why, once nothing that could find them is being read.
     let boundsProblem: String?
@@ -1197,8 +1167,7 @@ struct WorkspaceSpan {
     var unsupportedReason: String? { isRead ? nil : state?.unsupportedReason }
 }
 
-/// Reads what a scope covers from what the store holds. Nothing here is made up: a time not read
-/// yet leaves the window unresolved.
+/// Reads what a scope covers from what the store holds.
 @MainActor
 enum WorkspaceScoping {
     static func receiptKey(computer: UInt64, span: ReceiptSpan) -> ReceiptKey {
@@ -1219,17 +1188,14 @@ enum WorkspaceScoping {
         return nil
     }
 
-    /// The checkpoint before `id` on this computer, or the checkpoint a fork was made from when
-    /// `id` is its first.
+    /// The checkpoint before `id` on this computer, or the checkpoint a fork was made from when `id` is its first.
     static func previousCheckpoint(before id: UInt64, store: RavineStore, computer: UInt64) -> UInt64? {
         let list = sortedCheckpoints(store: store, computer: computer)
         if let index = list.firstIndex(where: { $0.id == id }), index > 0 { return list[index - 1].id }
         return store.projection?.computer(computer)?.parentCheckpoint
     }
 
-    /// The bounds of a receipt: from the lines of its checkpoints when they are held, as the
-    /// engine cuts it, across the computers it was forked from; else from the engine's own times
-    /// for it; else from its checkpoints' times.
+    /// The bounds of a receipt: from the lines of its checkpoints when they are held, as the engine cuts it, across the computers it was forked from; else from the engine's own times for it; else from its checkpoints' times.
     static func window(store: RavineStore, computer: UInt64, scope: ComputerScope) -> WorkspaceWindow {
         guard case .receipt(let span) = scope else { return .live }
         if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer, store: store), let window = WorkspaceWindow.cut(cut) {
@@ -1246,9 +1212,7 @@ enum WorkspaceScoping {
         return .time(from: from.createdAtNs, to: to.createdAtNs)
     }
 
-    /// Reads the records a receipt's cut needs and does not hold: those of the computers it was
-    /// forked from, for a span that starts on one of them, dropped ones too, whose records the
-    /// engine keeps. Each is asked for once: one that fails leaves the cut to the receipt's times.
+    /// Reads the records a receipt's cut needs and does not hold: those of the computers it was forked from, for a span that starts on one of them, dropped ones too, whose records the engine keeps.
     static func loadRecordsOfCut(store: RavineStore, computer: UInt64, span: ReceiptSpan) async {
         var asked = Set<UInt64>()
         while !Task.isCancelled, store.connectionState.isLive,
@@ -1258,15 +1222,27 @@ enum WorkspaceScoping {
         }
     }
 
-    /// `receiptShown`: the receipt strip is on screen and reads the receipt of `scope`. The Diff
-    /// lens in Live bounds its two checkpoints the same way without one.
+    /// `receiptShown`: the receipt strip is on screen and reads the receipt of `scope`.
     static func span(store: RavineStore, computer: UInt64, scope: ComputerScope, receiptShown: Bool = true) -> WorkspaceSpan {
         let state = store.recordsByComputer[computer]
         let window = window(store: store, computer: computer, scope: scope)
-        let all = state?.value?.lines ?? []
-        let own = window.isLive ? all : all.filter(window.contains)
-        let receiptLines = lines(store: store, computer: computer, window: window)
-        var gaps = receiptLines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
+        let own = slice(state?.value, window: window)
+        let receiptLines: [RecordLine]
+        if window.isLive {
+            receiptLines = own
+        } else {
+            let above = window.ancestors.flatMap { segment in
+                sliceSegment(store.recordsByComputer[segment.computer]?.value, segment: segment)
+            }
+            receiptLines = above.isEmpty ? own : (above + own)
+        }
+        let feed = store.feed(computer)
+        var gaps: Int
+        if window.isLive, feed.grainVersion > 0 {
+            gaps = feed.grain.gapTimes.count
+        } else {
+            gaps = receiptLines.reduce(0) { $0 + (EpistemicClassifier.classify(recordLine: $1) == .gap ? 1 : 0) }
+        }
         var leftOut: Int?
         if case .receipt(let span) = scope,
            let presentation = store.receiptPresentation(receiptKey(computer: computer, span: span)) {
@@ -1298,8 +1274,7 @@ enum WorkspaceScoping {
         return span
     }
 
-    /// The lines of the window the app cannot read, oldest first, those of the computers on the
-    /// way first, as `lines` orders the lines read.
+    /// The lines of the window the app cannot read, oldest first, those of the computers on the way first, as `lines` orders the lines read.
     static func unreadable(store: RavineStore, computer: UInt64, window: WorkspaceWindow) -> [PresentedUnreadableLine] {
         guard window.isResolved else { return [] }
         func held(_ c: UInt64) -> RecordLog? { store.recordsByComputer[c]?.value }
@@ -1317,9 +1292,7 @@ enum WorkspaceScoping {
         return above + shown(mine, computer)
     }
 
-    /// Whether lines of the window may lie before the oldest line held, in this computer's
-    /// record or in that of a computer on the way. A record cut to its bounds that holds no line
-    /// the app can read, as when one line past 64 MiB took the place of all, may miss any line.
+    /// Whether lines of the window may lie before the oldest line held, in this computer's record or in that of a computer on the way.
     static func isCut(
         own: RecordLog?, window: WorkspaceWindow, ancestors: [(segment: ReceiptCut.Segment, log: RecordLog?)]
     ) -> Bool {
@@ -1335,8 +1308,7 @@ enum WorkspaceScoping {
         return false
     }
 
-    /// Why a receipt's bounds are not known, or nil while something that could give them is
-    /// still being read: the receipt, the record, or the checkpoints of its computers.
+    /// Why a receipt's bounds are not known, or nil while something that could give them is still being read: the receipt, the record, or the checkpoints of its computers.
     private static func boundsProblem(
         store: RavineStore, key: ReceiptKey, computers: [UInt64], record: LoadState<RecordLog>?, receiptShown: Bool
     ) -> String? {
@@ -1355,16 +1327,8 @@ enum WorkspaceScoping {
         return "The bounds of this receipt are not known: Ravine has not read the checkpoints it names."
     }
 
-    /// A read under way with no answer and no failure before it.
     private static func isFirstRead<Value>(_ state: LoadState<Value>) -> Bool {
         state.isLoading && state.value == nil && state.error == nil && state.unsupportedReason == nil
-    }
-
-    /// "From <computer>" for a line of another computer's record than `shown`, as a receipt that
-    /// starts on a computer `shown` was forked from holds; nil for a line of `shown`'s own.
-    static func otherComputer(_ line: RecordLine, shown: UInt64, store: RavineStore) -> String? {
-        guard case .computer(let id) = line.computer, id != shown else { return nil }
-        return "From \(store.observedComputerNames[id] ?? "computer \(id)")"
     }
 
     /// What the engine's refusal of a receipt means.
@@ -1372,19 +1336,86 @@ enum WorkspaceScoping {
         error.userMessage
     }
 
-    /// The record lines the window holds, oldest first: for a receipt that starts on a computer
-    /// this one was forked from, the lines of each computer on the way come first.
-    static func lines(store: RavineStore, computer: UInt64, window: WorkspaceWindow) -> [RecordLine] {
-        let all = store.recordsByComputer[computer]?.value?.lines ?? []
-        if window.isLive { return all }
-        let above = window.ancestors.flatMap { segment in
-            (store.recordsByComputer[segment.computer]?.value?.lines ?? []).filter(segment.contains)
+    private static var monotonicTimeCache: [RecordScope: (lastSeq: UInt64?, count: Int, mono: Bool)] = [:]
+
+    private static func isTimeMonotonic(_ lines: [RecordLine]) -> Bool {
+        guard lines.count > 1 else { return true }
+        let scope = lines[0].computer
+        let lastSeq = lines.last?.seq
+        if let cached = monotonicTimeCache[scope], cached.lastSeq == lastSeq, cached.count == lines.count {
+            return cached.mono
         }
-        return above + all.filter(window.contains)
+        var mono = true
+        var prev = lines[0].timeNs
+        for idx in 1..<lines.count {
+            let t = lines[idx].timeNs
+            if t < prev {
+                mono = false
+                break
+            }
+            prev = t
+        }
+        monotonicTimeCache[scope] = (lastSeq, lines.count, mono)
+        return mono
     }
 
-    /// The versions of the records `lines` reads for the same window, in the same order: they
-    /// change whenever those lines may, and reading them costs nothing per line.
+    /// Slices `log.lines` to `window` in O(log N + K) when bounded by `seq` or monotonic `timeNs`.
+    private static func slice(_ log: RecordLog?, window: WorkspaceWindow) -> [RecordLine] {
+        guard let log else { return [] }
+        let lines = log.lines
+        if window.isLive { return lines }
+        guard window.isResolved, !lines.isEmpty else { return [] }
+        if window.bySeq {
+            let lo = window.afterSeq.map { upperBoundSeq(lines, after: $0) } ?? 0
+            let hi = window.throughSeq.map { upperBoundSeq(lines, after: $0) } ?? lines.count
+            return lo < hi ? Array(lines[lo..<hi]) : []
+        }
+        if isTimeMonotonic(lines) {
+            let lo = window.fromNs.map { upperBoundTime(lines, after: $0) } ?? 0
+            let hi = window.toNs.map { upperBoundTime(lines, after: $0) } ?? lines.count
+            return lo < hi ? Array(lines[lo..<hi]) : []
+        }
+        return lines.filter(window.contains)
+    }
+
+    private static func sliceSegment(_ log: RecordLog?, segment: ReceiptCut.Segment) -> [RecordLine] {
+        guard let lines = log?.lines, !lines.isEmpty else { return [] }
+        let lo = segment.afterSeq.map { upperBoundSeq(lines, after: $0) } ?? 0
+        let hi = upperBoundSeq(lines, after: segment.throughSeq)
+        return lo < hi ? Array(lines[lo..<hi]) : []
+    }
+
+    private static func upperBoundSeq(_ lines: [RecordLine], after target: UInt64) -> Int {
+        var lo = 0
+        var hi = lines.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if lines[mid].seq <= target { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    private static func upperBoundTime(_ lines: [RecordLine], after target: Int64) -> Int {
+        var lo = 0
+        var hi = lines.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if lines[mid].timeNs <= target { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    /// The record lines the window holds, oldest first: for a receipt that starts on a computer this one was forked from, the lines of each computer on the way come first.
+    static func lines(store: RavineStore, computer: UInt64, window: WorkspaceWindow) -> [RecordLine] {
+        let own = slice(store.recordsByComputer[computer]?.value, window: window)
+        if window.isLive { return own }
+        let above = window.ancestors.flatMap { segment in
+            sliceSegment(store.recordsByComputer[segment.computer]?.value, segment: segment)
+        }
+        return above.isEmpty ? own : (above + own)
+    }
+
+    /// The versions of the records `lines` reads for the same window, in the same order: they change whenever those lines may, and reading them costs nothing per line.
     static func recordVersions(store: RavineStore, computer: UInt64, window: WorkspaceWindow) -> [UInt64] {
         let own = store.recordVersion(of: computer)
         if window.isLive { return [own] }
@@ -1392,9 +1423,7 @@ enum WorkspaceScoping {
     }
 }
 
-/// What a lens shows next to a span total when lines may be missing: `gap` only when Ravine
-/// recorded a gap, and `partial` when lines are missing for another reason (older lines past the
-/// app's limit, unreadable lines, or receipt facts left out).
+/// What a lens shows next to a span total when lines may be missing: `gap` only when Ravine recorded a gap, and `partial` when lines are missing for another reason (older lines past the app's limit, unreadable lines, or receipt facts left out).
 enum SpanWholenessBadge: Equatable, Sendable {
     case gap
     case partial
@@ -1431,8 +1460,7 @@ enum SpanWholenessBadge: Equatable, Sendable {
     }
 }
 
-/// The chip beside a span total: amber `gap` only for a recorded gap, neutral `partial` for any
-/// other incompleteness.
+/// The chip beside a span total: amber `gap` only for a recorded gap, neutral `partial` for any other incompleteness.
 struct SpanWholenessChip: View {
     let whole: SpanWholeness
 
@@ -1507,8 +1535,7 @@ struct WorkspaceSpanNotices: View {
     }
 }
 
-/// The lines of a span the app cannot read, apart from every kind: how many there are, and when
-/// opened, each one's number and its bytes, escaped.
+/// The lines of a span the app cannot read, apart from every kind: how many there are, and when opened, each one's number and its bytes, escaped.
 struct UnreadableLinesNotice: View {
     let lines: [PresentedUnreadableLine]
     var reveal: RecordLineID?
@@ -1616,8 +1643,7 @@ struct UnreadableLinesNotice: View {
     }
 }
 
-/// The record's own state, when it is not read: reading, not connected, unsupported, or failed
-/// with a way to read it again. Nil when the record is read.
+/// The record's own state, when it is not read: reading, not connected, unsupported, or failed with a way to read it again.
 struct WorkspaceRecordState: View {
     let store: RavineStore
     let computerId: UInt64
@@ -1662,283 +1688,16 @@ struct WorkspaceRecordState: View {
     }
 }
 
-// MARK: - Actions
-
-@MainActor
-enum WorkspacePasteboard {
-    static func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
-}
-
-@MainActor
-enum WorkspaceFormat {
-    private static let clockFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss.SSS"
-        return f
-    }()
-
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("d MMM HH:mm")
-        return f
-    }()
-
-    private static let dayOnlyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("d MMM")
-        return f
-    }()
-
-    /// `14:02:11.204`, in the Mac's time zone.
-    static func clock(_ date: Date) -> String { clockFormatter.string(from: date) }
-
-    static func date(ns: Int64) -> Date { Date(timeIntervalSince1970: Double(ns) / 1_000_000_000) }
-
-    static func day(ns: Int64) -> String { dayFormatter.string(from: date(ns: ns)) }
-
-    /// Local date and wall-clock time to the millisecond (`7 Dec · 14:02:11.204`), matching the
-    /// record list's local clock.
-    static func localTimestamp(ns: Int64) -> String {
-        "\(dayOnlyFormatter.string(from: date(ns: ns))) · \(RecorderModel.clock(ns: ns))"
-    }
-
-    static func bytes(_ n: UInt64) -> String { ByteText.of(n) }
-
-    /// `#12 · before restore · 4 Dec 14:02`, with the checkpoint's name when it has one.
-    static func checkpointLine(_ row: CheckpointRow) -> String {
-        var parts = ["#\(row.id)"]
-        if let name = row.label, !name.isEmpty { parts.append(name) }
-        parts.append(row.trigger.workspaceTitle.lowercased())
-        parts.append(day(ns: row.createdAtNs))
-        return parts.joined(separator: " · ")
-    }
-}
-
 // MARK: - Controls of the workspace
 
-/// An opaque raised surface for the workspace's menus.
-struct WorkspacePopover<Content: View>: View {
-    var width: CGFloat = WorkspaceMetrics.popoverWidth
-    @ViewBuilder var content: Content
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) { content }
-            .padding(8)
-            .frame(width: width, alignment: .leading)
-            .machinedPopover()
-            .presentationBackground(palette.e3)
-    }
-}
-
-/// A compact filter field for the lenses that can be focused on demand when the `F` shortcut
-/// fires. Shares `FieldShell` and visuals with `RavineTextField`.
-struct WorkspaceFilterField: View {
-    let placeholder: String
-    @Binding var text: String
-    var monospaced: Bool = false
-    var symbol: String? = "magnifyingglass"
-    var focusTrigger: UUID? = nil
-
-    @FocusState private var focused: Bool
-    @Environment(\.palette) private var palette
-
-    private var font: Font {
-        let size = Metrics.controlTextSize(compact: true)
-        return monospaced ? .ravineMono(size) : .ravine(size)
-    }
-
-    var body: some View {
-        FieldShell(compact: true, symbol: symbol, isFocused: focused) {
-            ZStack(alignment: .leading) {
-                if text.isEmpty {
-                    Text(placeholder)
-                        .foregroundStyle(palette.ink3)
-                        .lineLimit(1)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                TextField("", text: $text)
-                    .textFieldStyle(.plain)
-                    .foregroundStyle(palette.ink)
-                    .tint(palette.ink)
-                    .focused($focused)
-                    .accessibilityLabel(placeholder)
-            }
-            .font(font)
-            if !text.isEmpty {
-                IconButton(symbol: "xmark.circle.fill", title: "Clear", compact: true) {
-                    text = ""
-                    focused = true
-                }
-            }
-        }
-        .onTapGesture { focused = true }
-        .onChange(of: focusTrigger) { _, trigger in
-            if trigger != nil { focused = true }
-        }
-    }
-}
-
 extension View {
-    /// The same raised surface used by the workspace menus.
-    func workspaceSheetSurface() -> some View {
-        modifier(WorkspaceSheetSurface())
-    }
-
-    /// On macOS 26, a hard top edge for a scroll view that runs under an opaque bar or hairline,
-    /// in place of the soft fade, which would blur rows into the bar.
+    /// On macOS 26, a hard top edge for a scroll view that runs under an opaque bar or hairline, in place of the soft fade, which would blur rows into the bar.
     @ViewBuilder
     func workspaceHardScrollTop() -> some View {
         if #available(macOS 26, *) {
             scrollEdgeEffectStyle(.hard, for: .top)
         } else {
             self
-        }
-    }
-}
-
-private struct WorkspaceSheetSurface: ViewModifier {
-    @Environment(\.palette) private var palette
-
-    func body(content: Content) -> some View {
-        content.presentationBackground(palette.e3)
-    }
-}
-
-/// The title at the top of a workspace popover. It lines up with the text of the rows under it,
-/// stands clear of the popover's top corners, and a long name loses its middle, never its ends.
-struct WorkspacePopoverHeader: View {
-    let title: String
-
-    init(_ title: String) {
-        self.title = title
-    }
-
-    var body: some View {
-        SectionHeader(title)
-            .truncationMode(.middle)
-            .padding(.horizontal, 6)
-            .padding(.top, 4)
-            .padding(.bottom, 2)
-    }
-}
-
-extension View {
-    /// A row of a workspace popover, with the family's hover, press and focus ring.
-    func workspaceMenuRow(height: CGFloat = 26) -> some View {
-        buttonStyle(WorkspaceMenuRowStyle(height: height)).focusEffectDisabled()
-    }
-}
-
-/// A row of a workspace popover: full width, hover fill, one line.
-struct WorkspaceMenuRowStyle: ButtonStyle {
-    var height: CGFloat = 26
-
-    func makeBody(configuration: Configuration) -> some View {
-        WorkspaceMenuRowBody(configuration: configuration, height: height)
-    }
-}
-
-private struct WorkspaceMenuRowBody: View {
-    let configuration: ButtonStyleConfiguration
-    let height: CGFloat
-
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.palette) private var palette
-
-    /// On macOS 26 the corners follow the popover's own, so a row at the top or the bottom keeps
-    /// an even margin to the glass edge.
-    private var rowShape: AnyShape {
-        if #available(macOS 26, *) {
-            return AnyShape(ConcentricRectangle(corners: .concentric(minimum: .fixed(Metrics.Radius.control)), isUniform: true))
-        }
-        return AnyShape(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
-    }
-
-    var body: some View {
-        let shape = rowShape
-        configuration.label
-            .font(.ravine(.body))
-            .foregroundStyle(palette.ink)
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 6)
-            .frame(minHeight: height)
-            .background(shape.fill(configuration.isPressed ? palette.activeFill : (hovering && isEnabled ? palette.hover : .clear)))
-            .overlay { FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control) }
-            .contentShape(shape)
-            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
-            .onHover { hovering = $0 }
-            .ravineAnimation(Motion.hover, value: hovering)
-    }
-}
-
-struct WorkspaceMenuRowLabel: View {
-    let title: String
-    let symbol: String
-    let busy: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .medium))
-                .frame(width: 14)
-                .accessibilityHidden(true)
-            Text(title)
-            Spacer(minLength: 8)
-            if busy { BusySpinner(size: 10) }
-        }
-    }
-}
-
-struct WorkspaceMenuDivider: View {
-    var body: some View {
-        Hairline().padding(.vertical, 3).padding(.horizontal, 6)
-    }
-}
-
-/// One checkpoint on one line: number, name, how it was taken and when.
-struct WorkspaceCheckpointLine: View {
-    let row: CheckpointRow
-    var selected: Bool = false
-    var mark: String?
-    var markTone: StatusBadge.Tone = .attention
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(selected ? palette.ink : palette.ink3)
-                .accessibilityHidden(true)
-            Text(verbatim: "#\(row.id)")
-                .font(.ravineMono(.body, weight: .medium))
-                .foregroundStyle(palette.ink)
-            if let name = row.label, !name.isEmpty {
-                Text(name)
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Text(row.trigger.workspaceTitle)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink2)
-            Spacer(minLength: 8)
-            if let mark {
-                StatusBadge(text: mark, tone: markTone, mono: false)
-            }
-            Text(WorkspaceFormat.day(ns: row.createdAtNs))
-                .font(.ravine(.small))
-                .monospacedDigit()
-                .foregroundStyle(palette.ink2)
         }
     }
 }
@@ -1995,116 +1754,72 @@ struct WorkspaceLoadingLine: View {
     }
 }
 
-/// Names and values in two aligned columns.
-struct WorkspaceFactGrid: View {
-    struct Row {
-        let key: String
-        let value: String
-        var help: String? = nil
-    }
-
-    let items: [Row]
-
-    init(rows: [(String, String)]) {
-        self.items = rows.map { Row(key: $0.0, value: $0.1) }
-    }
-
-    init(items: [Row]) {
-        self.items = items
-    }
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, row in
-                GridRow {
-                    Text(row.key)
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.ink2)
-                    if let help = row.help {
-                        valueText(row.value).help(help)
-                    } else {
-                        valueText(row.value)
-                    }
-                }
-            }
-        }
-    }
-
-    private func valueText(_ value: String) -> some View {
-        Text(value)
-            .font(.ravineMono(.body))
-            .foregroundStyle(palette.ink)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .textSelection(.enabled)
-    }
-}
-
-/// A record line as stored, pretty-printed and colored as JSON. The colored lines are made once
-/// for each line and palette and kept, so a redraw of the view around it, such as a Copy button
-/// turning to Copied, never parses or colors the JSON again.
+/// A record line as stored, pretty-printed and lazily colored as JSON.
 struct WorkspaceRecordedJSON: View {
     let line: RecordLine
     var font: Font = .ravineMono(.body)
+    var scrollable: Bool = false
 
     @State private var cache = WorkspaceJSONCache()
     @Environment(\.palette) private var palette
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(cache.lines(of: line, palette: palette).enumerated()), id: \.offset) { _, text in
-                Text(text)
-                    .font(font)
-                    .fixedSize(horizontal: false, vertical: true)
+        let count = cache.prepare(line, palette: palette)
+        if scrollable || count > 40 {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(0..<count, id: \.self) { index in
+                    Text(cache.highlighted(index, palette: palette))
+                        .font(font)
+                        .fixedSize(horizontal: scrollable, vertical: true)
+                        .frame(minHeight: scrollable ? 17 : nil, alignment: .leading)
+                }
+            }
+            .frame(minWidth: scrollable ? cache.contentWidth : nil, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(0..<count, id: \.self) { index in
+                    Text(cache.highlighted(index, palette: palette))
+                        .font(font)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
 }
 
-/// The colored lines of the last record line shown. A class, so that filling it while the body
-/// is read changes no state of the view.
 final class WorkspaceJSONCache {
+    private static let advance: CGFloat = ("0" as NSString).size(withAttributes: [.font: NSFont.ravineMono(.caption)]).width
+    private var id: RecordLineID?
     private var raw: String?
     private var palette: Palette?
-    private var rendered: [AttributedString] = []
+    private var rawLines: [String] = []
+    private var rendered: [AttributedString?] = []
+    private(set) var contentWidth: CGFloat = 0
 
     @MainActor
-    func lines(of line: RecordLine, palette: Palette) -> [AttributedString] {
-        if raw != line.raw || self.palette != palette {
-            rendered = WorkspaceRecordText.prettyLines(line).map { CodeSyntax.render($0, language: .json, palette: palette) }
+    func prepare(_ line: RecordLine, palette: Palette) -> Int {
+        let lineID = RecordLineID(scope: line.computer, seq: line.seq)
+        if id != lineID || self.palette != palette || raw.map({ !RecordLog.sameBytes($0, line.raw) }) ?? true {
+            rawLines = WorkspaceRecordText.prettyLines(line)
+            rendered = Array(repeating: nil, count: rawLines.count)
+            contentWidth = WorkspaceRecordText.width(of: rawLines, advance: Self.advance)
+            id = lineID
             raw = line.raw
             self.palette = palette
         }
-        return rendered
+        return rawLines.count
+    }
+
+    @MainActor
+    func highlighted(_ index: Int, palette: Palette) -> AttributedString {
+        if let cached = rendered[index] { return cached }
+        let value = CodeSyntax.render(rawLines[index], language: .json, palette: palette)
+        rendered[index] = value
+        return value
     }
 }
 
 // MARK: - Words
-
-extension CheckpointTrigger {
-    var workspaceTitle: String {
-        switch self {
-        case .asked: "Asked"
-        case .scheduled: "Scheduled"
-        case .beforeRestore: "Before restore"
-        case .beforeDrop: "Before drop"
-        }
-    }
-}
-
-extension ReceiptFactKind {
-    var workspaceTitle: String {
-        switch self {
-        case .modelCall: "Model"
-        case .toolCall: "Tool"
-        case .fileChange: "File"
-        case .hostReached: "Host"
-        case .gap: "Gap"
-        }
-    }
-}
 
 extension OperationKind {
     var workspaceBusyTitle: String {

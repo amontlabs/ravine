@@ -389,9 +389,9 @@ public struct RavineAppScenes: Scene {
         }
 
         MenuBarExtra {
-            MenuBarDeck(store: store, shell: shell)
+            MenuBarDeck(store: store, fleet: fleet, shell: shell)
         } label: {
-            MenuBarLabel(store: store, icon: appDelegate.menuBarIcon)
+            MenuBarLabel(store: store, fleet: fleet, icon: appDelegate.menuBarIcon)
         }
         .menuBarExtraStyle(.window)
     }
@@ -401,10 +401,18 @@ public struct RavineAppScenes: Scene {
 /// one waits.
 private struct MenuBarLabel: View {
     let store: RavineStore
+    var fleet: FleetStore? = nil
     let icon: NSImage
 
+    private var previewKeeps: [PreviewKeep] {
+        if let fleet {
+            return fleet.hosts.map { PreviewKeep(host: $0, projection: fleet.store(for: $0)?.projection) }
+        }
+        return [PreviewKeep(host: .local, projection: store.projection)]
+    }
+
     var body: some View {
-        let waiting = store.fleetSummary.totalWaitingLinks
+        let waiting = fleet?.pendingAsks.count ?? store.fleetSummary.totalWaitingLinks
         HStack(spacing: 4) {
             Image(nsImage: icon)
             if waiting > 0 {
@@ -412,18 +420,26 @@ private struct MenuBarLabel: View {
             }
         }
         .accessibilityLabel(waiting > 0 ? "Ravine, \(waiting) waiting" : "Ravine")
-        // The menu bar item lives as long as the app: previews follow the state shown from here.
-        .onChange(of: PreviewKeep(store.projection), initial: true) { PreviewWindows.shared.sync(store.projection) }
+        // The menu bar item lives as long as the app: previews follow every host's state from here.
+        .onChange(of: previewKeeps, initial: true) {
+            if let fleet {
+                PreviewWindows.shared.sync(fleet: fleet)
+            } else {
+                PreviewWindows.shared.sync(stores: [store])
+            }
+        }
     }
 }
 
-/// What the preview windows follow: the computers and their preview proxies.
+/// What the preview windows follow on one host: its computers and their preview proxies.
 private struct PreviewKeep: Equatable {
+    let host: HostID
     let history: String?
     let computers: [UInt64]
     let proxies: [PortRow]
 
-    init(_ p: RavineProjection?) {
+    init(host: HostID, projection p: RavineProjection?) {
+        self.host = host
         history = p?.history
         computers = p?.computers.map(\.id) ?? []
         proxies = p?.ports.filter { $0.kind == .preview } ?? []

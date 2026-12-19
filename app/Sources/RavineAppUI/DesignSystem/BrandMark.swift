@@ -6,19 +6,28 @@ import SwiftUI
 /// (`DesignGeometry.BrandMark`), the ones the HTML workbench draws, so the SwiftUI view, the menu
 /// bar image and the app icon are the same shape as every other drawing of the mark.
 enum RavineLogoGeometry {
-    /// Clay, the brand accent of the inner core, distinct from the achromatic chrome and states.
-    static let clayLight = DesignTokens.Light.clay
     static let clayDark = DesignTokens.Dark.clay
+
+    nonisolated(unsafe) private static let unitOuterPath: CGPath = {
+        let p = SVGPathParser.path(DesignGeometry.BrandMark.hoodPath)
+        return p.copy() ?? p
+    }()
+    nonisolated(unsafe) private static let unitInnerPath: CGPath = {
+        let p = SVGPathParser.path(DesignGeometry.BrandMark.corePath)
+        return p.copy() ?? p
+    }()
 
     /// The outer `r` hood, scaled from its square view box into the largest square centered in
     /// `rect`. y runs down, as in the view box.
     static func outerPath(in rect: CGRect) -> CGPath {
-        SVGPathParser.path(DesignGeometry.BrandMark.hoodPath, transform: viewBoxTransform(into: rect))
+        var transform = viewBoxTransform(into: rect)
+        return unitOuterPath.copy(using: &transform) ?? unitOuterPath
     }
 
     /// The inner isolated core, in the same square as `outerPath(in:)`.
     static func innerPath(in rect: CGRect) -> CGPath {
-        SVGPathParser.path(DesignGeometry.BrandMark.corePath, transform: viewBoxTransform(into: rect))
+        var transform = viewBoxTransform(into: rect)
+        return unitInnerPath.copy(using: &transform) ?? unitInnerPath
     }
 
     /// Maps the view box onto the largest square centered in `rect`.
@@ -159,7 +168,7 @@ enum RavineIconRenderer {
     static func menuBarTemplateImage(side: CGFloat = 18) -> NSImage {
         let image = NSImage(size: NSSize(width: side, height: side), flipped: true) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            fillMark(in: context, rect: rect.insetBy(dx: 0.5, dy: 0.5), primary: NSColor.black, accent: NSColor.black)
+            fillMark(in: context, rect: rect.insetBy(dx: 0.5, dy: 0.5), primary: NSColor.black.cgColor, accent: NSColor.black.cgColor)
             return true
         }
         image.isTemplate = true
@@ -198,8 +207,8 @@ enum RavineIconRenderer {
             fillMark(
                 in: context,
                 rect: tile.insetBy(dx: 104 * unit, dy: 104 * unit),
-                primary: Swatch(hex: 0xF0ECE2),
-                accent: RavineLogoGeometry.clayDark
+                primary: Swatch(hex: 0xF0ECE2).cgColor,
+                accent: RavineLogoGeometry.clayDark.cgColor
             )
             return true
         }
@@ -207,24 +216,13 @@ enum RavineIconRenderer {
         return image
     }
 
-    private static func fillMark(in context: CGContext, rect: CGRect, primary: Swatch, accent: Swatch) {
+    private static func fillMark(in context: CGContext, rect: CGRect, primary: CGColor, accent: CGColor) {
         context.saveGState()
         context.addPath(RavineLogoGeometry.outerPath(in: rect))
-        context.setFillColor(primary.cgColor)
+        context.setFillColor(primary)
         context.fillPath()
         context.addPath(RavineLogoGeometry.innerPath(in: rect))
-        context.setFillColor(accent.cgColor)
-        context.fillPath()
-        context.restoreGState()
-    }
-
-    private static func fillMark(in context: CGContext, rect: CGRect, primary: NSColor, accent: NSColor) {
-        context.saveGState()
-        context.addPath(RavineLogoGeometry.outerPath(in: rect))
-        context.setFillColor(primary.cgColor)
-        context.fillPath()
-        context.addPath(RavineLogoGeometry.innerPath(in: rect))
-        context.setFillColor(accent.cgColor)
+        context.setFillColor(accent)
         context.fillPath()
         context.restoreGState()
     }

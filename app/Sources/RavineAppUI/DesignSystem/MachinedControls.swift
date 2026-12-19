@@ -152,10 +152,6 @@ extension View {
     func machinedPopover(radius: CGFloat = Metrics.Radius.popover) -> some View {
         machined(.popover, radius: radius)
     }
-
-    func machinedPrimaryButton(radius: CGFloat = Metrics.Radius.control) -> some View {
-        machined(.primary, radius: radius)
-    }
 }
 
 // MARK: - Menu picker

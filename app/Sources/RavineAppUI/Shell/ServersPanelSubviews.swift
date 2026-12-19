@@ -140,11 +140,7 @@ struct OnboardingCmdBox: View {
         .padding(.trailing, 6)
         .padding(.vertical, 6)
         .machinedRecess(radius: Metrics.Radius.control)
-        .task(id: copyToken) {
-            guard copied else { return }
-            do { try await Task.sleep(for: .milliseconds(1300)) } catch { return }
-            copied = false
-        }
+        .resetCopyFlash($copied, token: copyToken, after: .milliseconds(1300))
     }
 }
 
@@ -944,20 +940,12 @@ struct AddServerView: View {
         switch fleet.addServerStage {
         case .target:
             VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(DesignCopy.Onboarding.targetField)
-                        .font(.ravine(.caption))
-                        .foregroundStyle(palette.ink3)
-                    RavineTextField(
-                        placeholder: DesignCopy.Onboarding.targetPlaceholder,
-                        text: $fleet.addServerTarget,
-                        monospaced: true,
-                        focusOnAppear: true,
-                        accessibilityIdentifier: RavineAccessibilityID.panelHostsTargetField
-                    ) {
-                        startCheck()
-                    }
-                }
+                targetFieldRow(
+                    DesignCopy.Onboarding.targetField,
+                    placeholder: DesignCopy.Onboarding.targetPlaceholder,
+                    text: $fleet.addServerTarget,
+                    id: RavineAccessibilityID.panelHostsTargetField,
+                    focusOnAppear: true)
 
                 HStack(spacing: 8) {
                     Button {
@@ -991,34 +979,17 @@ struct AddServerView: View {
                 .frame(minHeight: 22)
 
                 if fleet.addServerShowOptions {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(DesignCopy.Onboarding.nameField)
-                            .font(.ravine(.caption))
-                            .foregroundStyle(palette.ink3)
-                        let inferred = HostRegistry.inferName(from: trimmedTarget)
-                        RavineTextField(
-                            placeholder: inferred.isEmpty ? "name" : inferred,
-                            text: $fleet.addServerName,
-                            monospaced: true,
-                            accessibilityIdentifier: RavineAccessibilityID.panelHostsNameField
-                        ) {
-                            startCheck()
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(DesignCopy.Onboarding.dataFolderField)
-                            .font(.ravine(.caption))
-                            .foregroundStyle(palette.ink3)
-                        RavineTextField(
-                            placeholder: DesignCopy.Onboarding.dataFolderPlaceholder,
-                            text: $fleet.addServerDataDir,
-                            monospaced: true,
-                            accessibilityIdentifier: RavineAccessibilityID.panelHostsDataDirField
-                        ) {
-                            startCheck()
-                        }
-                    }
+                    let inferred = HostRegistry.inferName(from: trimmedTarget)
+                    targetFieldRow(
+                        DesignCopy.Onboarding.nameField,
+                        placeholder: inferred.isEmpty ? "name" : inferred,
+                        text: $fleet.addServerName,
+                        id: RavineAccessibilityID.panelHostsNameField)
+                    targetFieldRow(
+                        DesignCopy.Onboarding.dataFolderField,
+                        placeholder: DesignCopy.Onboarding.dataFolderPlaceholder,
+                        text: $fleet.addServerDataDir,
+                        id: RavineAccessibilityID.panelHostsDataDirField)
                 }
             }
 
@@ -1188,70 +1159,38 @@ struct AddServerView: View {
             }
 
         case .planReady(let check):
-            HStack(spacing: 8) {
-                backToTargetButton
-                    .disabled(fleet.addServerSubmitting)
-                Spacer(minLength: 4)
-                ActionButton(title: DesignCopy.Onboarding.installAndAdd, role: .primary, size: .compact) {
-                    startInstall(check: check)
-                }
-                .disabled(fleet.addServerSubmitting)
-                .accessibilityIdentifier(RavineAccessibilityID.panelHostsInstallAndAdd)
-            }
+            planFooter(
+                title: DesignCopy.Onboarding.installAndAdd,
+                disabled: fleet.addServerSubmitting,
+                id: RavineAccessibilityID.panelHostsInstallAndAdd
+            ) { startInstall(check: check) }
 
-        case .planRoot:
-            HStack(spacing: 8) {
-                backToTargetButton
-                Spacer(minLength: 4)
-                ActionButton(title: DesignCopy.Onboarding.checkAgain, role: .primary, size: .compact) {
-                    startCheck()
-                }
-                .accessibilityIdentifier(RavineAccessibilityID.panelHostsCheckAgain)
-            }
+        case .planRoot, .unreachable, .failStart, .failInstall:
+            planFooter(
+                title: DesignCopy.Onboarding.checkAgain,
+                id: RavineAccessibilityID.panelHostsCheckAgain
+            ) { startCheck() }
 
         case .planInstalled(let check):
-            HStack(spacing: 8) {
-                backToTargetButton
-                    .disabled(fleet.addServerSubmitting)
-                Spacer(minLength: 4)
-                ActionButton(title: DesignCopy.Onboarding.addHostOnly, role: .primary, size: .compact) {
-                    startInstall(check: check)
-                }
-                .disabled(fleet.addServerSubmitting)
-                .accessibilityIdentifier(RavineAccessibilityID.panelHostsInstallAndAdd)
-            }
+            planFooter(
+                title: DesignCopy.Onboarding.addHostOnly,
+                disabled: fleet.addServerSubmitting,
+                id: RavineAccessibilityID.panelHostsInstallAndAdd
+            ) { startInstall(check: check) }
 
         case .versionMismatch(let check):
-            HStack(spacing: 8) {
-                backToTargetButton
-                    .disabled(fleet.addServerSubmitting)
-                Spacer(minLength: 4)
-                ActionButton(title: DesignCopy.Onboarding.updateAndAdd, role: .primary, size: .compact) {
-                    startInstall(check: check)
-                }
-                .disabled(fleet.addServerSubmitting)
-                .accessibilityIdentifier(RavineAccessibilityID.panelHostsInstallAndAdd)
-            }
+            planFooter(
+                title: DesignCopy.Onboarding.updateAndAdd,
+                disabled: fleet.addServerSubmitting,
+                id: RavineAccessibilityID.panelHostsInstallAndAdd
+            ) { startInstall(check: check) }
 
         case .serverNewer, .unsupportedPlatform:
-            HStack(spacing: 8) {
-                backToTargetButton
-                Spacer(minLength: 4)
-                ActionButton(title: DesignCopy.Onboarding.checkAgain, role: .secondary, size: .compact) {
-                    startCheck()
-                }
-                .accessibilityIdentifier(RavineAccessibilityID.panelHostsCheckAgain)
-            }
-
-        case .unreachable, .failStart, .failInstall:
-            HStack(spacing: 8) {
-                backToTargetButton
-                Spacer(minLength: 4)
-                ActionButton(title: DesignCopy.Onboarding.checkAgain, role: .primary, size: .compact) {
-                    startCheck()
-                }
-                .accessibilityIdentifier(RavineAccessibilityID.panelHostsCheckAgain)
-            }
+            planFooter(
+                title: DesignCopy.Onboarding.checkAgain,
+                role: .secondary,
+                id: RavineAccessibilityID.panelHostsCheckAgain
+            ) { startCheck() }
 
         case .sending:
             HStack(spacing: 8) {
@@ -1262,17 +1201,16 @@ struct AddServerView: View {
             }
 
         case .failHash:
-            HStack(spacing: 8) {
-                backToTargetButton
-                Spacer(minLength: 4)
-                ActionButton(title: DesignCopy.Onboarding.tryAgain, role: .primary, size: .compact) {
-                    if let lastCheck = fleet.addServerLastCheck {
-                        startInstall(check: lastCheck)
-                    } else {
-                        fleet.resetAddServer(clearDraft: false)
-                    }
+            planFooter(
+                title: DesignCopy.Onboarding.tryAgain,
+                backDisabled: false,
+                disabled: fleet.addServerSubmitting
+            ) {
+                if let lastCheck = fleet.addServerLastCheck {
+                    startInstall(check: lastCheck)
+                } else {
+                    fleet.resetAddServer(clearDraft: false)
                 }
-                .disabled(fleet.addServerSubmitting)
             }
 
         case .live(let serverName):
@@ -1295,9 +1233,32 @@ struct AddServerView: View {
         }
     }
 
-    private var backToTargetButton: some View {
-        ActionButton(title: DesignCopy.Onboarding.editAddress, role: .ghost, size: .compact) {
-            fleet.resetAddServer(clearDraft: false)
+    private func targetFieldRow(
+        _ label: String, placeholder: String, text: Binding<String>, id: String, focusOnAppear: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label).font(.ravine(.caption)).foregroundStyle(palette.ink3)
+            RavineTextField(
+                placeholder: placeholder, text: text, monospaced: true,
+                focusOnAppear: focusOnAppear, accessibilityIdentifier: id
+            ) { startCheck() }
+        }
+    }
+
+    private func planFooter(
+        title: String, role: ActionButton.Role = .primary,
+        backDisabled: Bool? = nil, disabled: Bool = false, id: String? = nil,
+        action: @escaping @MainActor () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            ActionButton(title: DesignCopy.Onboarding.editAddress, role: .ghost, size: .compact) {
+                fleet.resetAddServer(clearDraft: false)
+            }
+            .disabled(backDisabled ?? disabled)
+            Spacer(minLength: 4)
+            ActionButton(title: title, role: role, size: .compact, action: action)
+                .disabled(disabled)
+                .accessibilityIdentifier(ifSet: id)
         }
     }
 
@@ -1619,14 +1580,17 @@ struct ThisMacView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         SectionHeader(DesignCopy.Onboarding.cliTitle)
                         switch cli.status {
-                        case .absent:
-                            OnboardingStateRow(tone: .neutral, text: DesignCopy.Onboarding.cliAbsent) {
+                        case .absent, .fileInWay:
+                            let inWay = cli.status == .fileInWay
+                            OnboardingStateRow(tone: inWay ? .amber : .neutral, text: DesignCopy.Onboarding.cliAbsent) {
                                 ActionButton(title: DesignCopy.Onboarding.installCli, role: .secondary, size: .compact) {
                                     fleet.installCliLink()
                                 }
                                 .accessibilityIdentifier(RavineAccessibilityID.panelHostsInstallCli)
                             }
-                            Text(verbatim: OnboardingCopy.cliText(DesignCopy.Onboarding.cliWhy, linkPath: cli.linkPath))
+                            Text(verbatim: OnboardingCopy.cliText(
+                                inWay ? DesignCopy.Onboarding.cliFileInWay : DesignCopy.Onboarding.cliWhy,
+                                linkPath: cli.linkPath))
                                 .font(.ravine(.small))
                                 .foregroundStyle(palette.ink2)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1641,18 +1605,6 @@ struct ThisMacView: View {
                                 }
                                 .accessibilityIdentifier(RavineAccessibilityID.panelHostsRemoveCli)
                             }
-
-                        case .fileInWay:
-                            OnboardingStateRow(tone: .amber, text: DesignCopy.Onboarding.cliAbsent) {
-                                ActionButton(title: DesignCopy.Onboarding.installCli, role: .secondary, size: .compact) {
-                                    fleet.installCliLink()
-                                }
-                                .accessibilityIdentifier(RavineAccessibilityID.panelHostsInstallCli)
-                            }
-                            Text(verbatim: OnboardingCopy.cliText(DesignCopy.Onboarding.cliFileInWay, linkPath: cli.linkPath))
-                                .font(.ravine(.small))
-                                .foregroundStyle(palette.ink2)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
 
                         if let setupError = fleet.localSetupError {

@@ -8,6 +8,7 @@ import SwiftUI
 /// window, and the way to the window.
 struct MenuBarDeck: View {
     let store: RavineStore
+    var fleet: FleetStore? = nil
     let shell: ShellState
 
     @Environment(\.openWindow) private var openWindow
@@ -106,6 +107,7 @@ struct MenuBarDeck: View {
                     .foregroundStyle(palette.ink2)
                 Spacer(minLength: 8)
                 ActionButton(title: "New computer", symbol: "plus", size: .compact) {
+                    fleet?.select(host: .local)
                     RavineMainWindow.bringForward(openWindow)
                     shell.open(.newComputer)
                 }
@@ -116,6 +118,7 @@ struct MenuBarDeck: View {
                 ForEach(peers.prefix(Self.computerLimit), id: \.id) { computer in
                     DeckComputerRow(store: store, computer: computer) {
                         shell.close()
+                        fleet?.select(host: .local)
                         store.openComputer(computer.id)
                         RavineMainWindow.bringForward(openWindow)
                     }
@@ -136,6 +139,7 @@ struct MenuBarDeck: View {
 
     private func openOverview() {
         shell.close()
+        fleet?.select(host: .local)
         store.showOverview()
         RavineMainWindow.bringForward(openWindow)
     }

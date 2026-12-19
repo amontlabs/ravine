@@ -62,6 +62,13 @@ struct BoundaryServicesSection: View {
             formProblem = nil
             expanded = nil
         }
+        .onChange(of: confirming) { oldValue, newValue in
+            if oldValue == nil, newValue != nil {
+                ShellState.releaseDismissedPanelFocus()
+                ShellState.releaseOrphanedResponder()
+                Task { @MainActor in ShellState.releaseOrphanedResponder() }
+            }
+        }
     }
 
     // MARK: The form
@@ -110,6 +117,7 @@ struct BoundaryServicesSection: View {
                 .disabled(!live || portText.isEmpty || nameText.isEmpty)
                 .accessibilityIdentifier(RavineAccessibilityID.boundaryServiceAdd)
             }
+            .onDisappear { ShellState.releaseOrphanedResponder() }
             .onChange(of: portText) { formProblem = nil }
             .onChange(of: nameText) { formProblem = nil }
             if let formProblem {

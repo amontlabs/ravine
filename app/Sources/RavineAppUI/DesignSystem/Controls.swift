@@ -23,8 +23,7 @@ struct Hairline: View {
 
 /// A fill and its one-pixel border, drawn with the same continuous shape.
 struct Surface<Content: View>: View {
-    /// How far a surface sits from the window: `canvas` is the window itself, `plane` a region
-    /// of it and `elevated` a card or a control on either.
+    /// How far a surface sits from the window: `canvas` is the window itself, `plane` a region of it and `elevated` a card or a control on either.
     enum Level: Sendable { case canvas, plane, elevated }
 
     var level: Level = .elevated
@@ -58,9 +57,6 @@ struct Surface<Content: View>: View {
     }
 }
 
-/// Whether a surface is drawn as Liquid Glass: only on macOS 26, and only while the Mac asks for
-/// neither less transparency nor more contrast. Under either setting a backdrop that can be
-/// anything would undo it, so the surface is opaque.
 enum RavineGlass {
     static func isEnabled(reduceTransparency: Bool, highContrast: Bool) -> Bool {
         if #available(macOS 26, *) { return !reduceTransparency && !highContrast }
@@ -68,70 +64,9 @@ enum RavineGlass {
     }
 }
 
-/// The role of a floating panel, which chooses its Liquid Glass tint.
-enum FloatingPanelRole {
-    case panel
-    case toast
-}
-
-/// A panel that floats over the window: a sheet, a jump panel, a toast. On macOS 26 it is
-/// Liquid Glass with a neutral tint; the glass draws its own rim and depth, so no border or
-/// shadow is added over it. Before macOS 26, and under Reduce Transparency or Increase Contrast,
-/// it is an opaque elevated surface with a one-pixel border and a shadow.
-private struct FloatingPanelModifier: ViewModifier {
-    let role: FloatingPanelRole
-
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    private var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: Metrics.Radius.floating, style: .continuous)
-    }
-
-    private var glassTint: Color {
-        switch role {
-        case .panel: palette.glassPanelTint
-        case .toast: palette.glassToastTint
-        }
-    }
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(macOS 26, *) {
-            if !RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
-                opaque(content)
-            } else {
-                content
-                    .clipShape(shape)
-                    .glassEffect(.regular.tint(glassTint), in: shape)
-                    .containerShape(.rect(cornerRadius: Metrics.Radius.floating, style: .continuous))
-            }
-        } else {
-            opaque(content)
-        }
-    }
-
-    private func opaque(_ content: Content) -> some View {
-        content
-            .background(shape.fill(palette.elevated))
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1)))
-            .shadow(color: .black.opacity(palette.isDark ? 0.45 : 0.14), radius: 24, y: 10)
-    }
-}
-
-extension View {
-    func ravineFloatingPanel(_ role: FloatingPanelRole = .panel) -> some View {
-        modifier(FloatingPanelModifier(role: role))
-    }
-}
-
 // MARK: - Focus ring
 
-/// Whether the person is moving through the app with the keyboard. A click on a control gives it
-/// focus as Tab does, but only Tab and the arrow keys should show where that focus is: a mouse
-/// press turns the rings off and one of those keys turns them back on.
+/// Whether the person is moving through the app with the keyboard.
 @MainActor @Observable
 final class KeyboardFocusTracker {
     static let shared = KeyboardFocusTracker()
@@ -150,8 +85,7 @@ final class KeyboardFocusTracker {
 
     private init() {}
 
-    /// Starts watching events. The root view calls it as the window opens, so the first Tab of
-    /// a fresh window already counts; calling it again does nothing.
+    /// Starts watching events.
     func install() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(
@@ -167,15 +101,13 @@ final class KeyboardFocusTracker {
         }
     }
 
-    /// The type of an event and, for a key event only, its key. `keyCode` exists only on a key
-    /// event: AppKit raises an exception when it is read on a mouse event.
+    /// The type of an event and, for a key event only, its key.
     nonisolated static func values(of event: NSEvent) -> (NSEvent.EventType, UInt16?) {
         let type = event.type
         return (type, type == .keyDown ? event.keyCode : nil)
     }
 
     /// Takes one event: a mouse press turns the rings off, Tab or an arrow key turns them on.
-    /// `keyCode` is the key of a key event and nil for any other event.
     func note(type: NSEvent.EventType, keyCode: UInt16?) {
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
@@ -193,9 +125,7 @@ final class KeyboardFocusTracker {
     static let navigationKeys: Set<UInt16> = [48, 123, 124, 125, 126]
 }
 
-/// The keyboard focus ring of the family: 1.5pt, 1pt outside the control it rings. By default
-/// it shows only while the person moves with the keyboard, never after a click; a text field
-/// sets `keyboardOnly` to false so its ring shows while typing in it, however it got focus.
+/// The keyboard focus ring of the family: 1.5pt, 1pt outside the control it rings.
 struct FocusRing: View {
     let visible: Bool
     let radius: CGFloat
@@ -218,9 +148,7 @@ struct FocusRing: View {
 
 // MARK: - Busy spinner
 
-/// A thin arc that turns once a second. Under Reduce Motion it stands still: the arc is still
-/// there to say that work is under way, it just does not move. The turn is one repeating
-/// animation that the render server plays, so the view's body is not evaluated on every frame.
+/// A thin arc that turns once a second.
 struct BusySpinner: View {
     var size: CGFloat = 12
     /// Without a color the arc takes the foreground style it sits in.
@@ -245,9 +173,7 @@ struct BusySpinner: View {
     }
 }
 
-/// Something under way that waits on the engine: the spinner while the app is connected. While
-/// it is not, nothing is being read, so the same place holds a still ellipsis instead of a
-/// spinner that would turn until the app connects again.
+/// Something under way that waits on the engine: the spinner while the app is connected.
 struct EngineBusyMark: View {
     let connected: Bool
     var size: CGFloat = 12
@@ -269,16 +195,6 @@ struct EngineBusyMark: View {
 // MARK: - Buttons
 
 /// The one button of the app.
-///
-/// - `amber`: only for a decision that waits for the owner, like Allow.
-/// - `primary`: an ordinary confirm, like Save, Fork or Export.
-/// - `secondary`: the default, a bordered button on a surface.
-/// - `destructive`: only for an action that cannot be undone: it ends or erases something.
-/// - `ghost`: no fill until hovered. Toolbars and rows.
-///
-/// While `isBusy` the button shows a spinner over its own title, which keeps its width, and is
-/// disabled for VoiceOver and the keyboard, so an action in flight is seen at once. The spinner means "sent", never "done": the caller turns `isBusy` off when the
-/// engine's answer arrives, and only then shows the result.
 struct ActionButton: View {
     enum Role: Sendable { case primary, secondary, destructive, ghost, amber }
     enum Size: Sendable { case regular, compact }
@@ -424,8 +340,7 @@ private struct ActionButtonBody: View {
         }
     }
 
-    /// The machined surface of each role: a raised `e3` button, the inverted primary, the danger
-    /// fill, and a ghost that only takes a surface when hovered or held.
+    /// The machined surface of each role: a raised `e3` button, the inverted primary, the danger fill, and a ghost that only takes a surface when hovered or held.
     private var baseFill: Color {
         switch role {
         case .amber: palette.amber
@@ -445,8 +360,7 @@ private struct ActionButtonBody: View {
         }
     }
 
-    /// Laid over the base fill while hovered or pressed. On the two solid fills the hover moves
-    /// away from the text color, so the text never loses contrast.
+    /// Laid over the base fill while hovered or pressed.
     private var stateFill: Color {
         guard hovered || pressed else { return .clear }
         switch role {
@@ -466,141 +380,16 @@ private struct ActionButtonBody: View {
     }
 }
 
-// MARK: - Sliding control
-
-/// A segmented choice whose thumb slides. 28pt tall, or 22pt when compact. The whole surface is
-/// clickable and a segment keeps its width whether selected or not. It is one stop of the Tab
-/// key: the arrow keys move the choice.
-struct SlidingControl<Option: Hashable & Identifiable>: View {
-    let options: [Option]
-    @Binding var selection: Option
-    let title: (Option) -> String
-    var compact: Bool = false
-
-    @Namespace private var thumbSpace
-    @FocusState private var focused: Bool
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.layoutDirection) private var layoutDirection
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(options) { option in
-                Button {
-                    selection = option
-                } label: {
-                    Text(title(option))
-                }
-                .buttonStyle(SlidingSegmentStyle(compact: compact, active: option == selection, thumbSpace: thumbSpace))
-                .focusable(false)
-                .accessibilityAddTraits(option == selection ? .isSelected : [])
-            }
-        }
-        .frame(height: Metrics.controlHeight(compact: compact))
-        .machinedRecess(radius: SlidingControlMetrics.trackRadius)
-        .overlay {
-            FocusRing(visible: isEnabled && focused, radius: SlidingControlMetrics.trackRadius)
-        }
-        .fixedSize()
-        .focusable()
-        .focusEffectDisabled()
-        .focused($focused)
-        // The arrows follow the screen: in a right-to-left layout the left arrow goes forward.
-        .onKeyPress(.leftArrow) { move(by: layoutDirection == .rightToLeft ? 1 : -1) }
-        .onKeyPress(.rightArrow) { move(by: layoutDirection == .rightToLeft ? -1 : 1) }
-        .ravineAnimation(Motion.select, value: selection)
-        .accessibilityElement(children: .contain)
-    }
-
-    private func move(by step: Int) -> KeyPress.Result {
-        guard !options.isEmpty else { return .ignored }
-        // A selection that is not among the options goes to the end the arrow points at.
-        guard let index = options.firstIndex(of: selection) else {
-            selection = step > 0 ? options[options.startIndex] : options[options.index(before: options.endIndex)]
-            return .handled
-        }
-        let next = index + step
-        guard options.indices.contains(next) else { return .handled }
-        selection = options[next]
-        return .handled
-    }
-}
-
-/// Nested radii: the track's radius is the thumb's radius plus the padding between them.
-private enum SlidingControlMetrics {
-    static let padding: CGFloat = 2
-    static let thumbRadius: CGFloat = Metrics.Radius.control
-    static let trackRadius: CGFloat = thumbRadius + padding
-}
-
-private struct SlidingSegmentStyle: ButtonStyle {
-    let compact: Bool
-    let active: Bool
-    let thumbSpace: Namespace.ID
-
-    func makeBody(configuration: Configuration) -> some View {
-        SlidingSegmentBody(configuration: configuration, compact: compact, active: active, thumbSpace: thumbSpace)
-    }
-}
-
-private struct SlidingSegmentBody: View {
-    let configuration: ButtonStyleConfiguration
-    let compact: Bool
-    let active: Bool
-    let thumbSpace: Namespace.ID
-
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    private var hovered: Bool { isEnabled && hovering }
-    private var pressed: Bool { isEnabled && configuration.isPressed }
-
-    var body: some View {
-        let thumb = RoundedRectangle(cornerRadius: SlidingControlMetrics.thumbRadius, style: .continuous)
-
-        configuration.label
-            .font(.ravine(Metrics.controlTextSize(compact: compact), weight: .medium))
-            .lineLimit(1)
-            .fixedSize()
-            .foregroundStyle(active || hovered ? palette.ink : palette.ink2)
-            .padding(.horizontal, compact ? 10 : 12)
-            .frame(maxHeight: .infinity)
-            .background {
-                ZStack {
-                    if active {
-                        MachinedBackground(
-                            fill: palette.e3,
-                            layers: palette.shadow(.spec) + palette.shadow(.lip),
-                            radius: SlidingControlMetrics.thumbRadius
-                        )
-                        .overlay(thumb.strokeBorder(palette.thumbEdge.opacity(palette.highContrast ? 1 : 0), lineWidth: 1 / max(displayScale, 1)))
-                        .matchedGeometryEffect(id: "thumb", in: thumbSpace)
-                    } else if hovered || pressed {
-                        thumb.fill(pressed ? palette.activeFill : palette.hover)
-                    }
-                }
-                .padding(SlidingControlMetrics.padding)
-            }
-            .contentShape(Rectangle())
-            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
-            .onHover { hovering = $0 }
-            .ravineAnimation(Motion.hover, value: hovered)
-    }
-}
-
 // MARK: - Text field
 
-/// The shell every field shares: height, fill, border and focus ring. The text itself is drawn
-/// by whoever fills it, so a plain field and a secret field look the same.
+/// The shell every field shares: height, fill, border and focus ring.
 struct FieldShell<Content: View>: View {
     var compact: Bool = false
+    var height: CGFloat? = nil
     /// An SF Symbol shown before the text, like `magnifyingglass`.
     var symbol: String?
     var isFocused: Bool
-    /// True for a shell that is a button, which rings only while the person moves with the
-    /// keyboard; a text field's rings while it is typed in, however it got focus.
+    /// True for a shell that is a button, which rings only while the person moves with the keyboard; a text field's rings while it is typed in, however it got focus.
     var keyboardOnly: Bool = false
     @ViewBuilder var content: Content
 
@@ -621,7 +410,7 @@ struct FieldShell<Content: View>: View {
             content
         }
         .padding(.horizontal, compact ? 7 : 9)
-        .frame(height: Metrics.controlHeight(compact: compact))
+        .frame(height: height ?? Metrics.controlHeight(compact: compact))
         .machinedRecess()
         .overlay(shape.strokeBorder(palette.highContrast ? palette.lineStrong : .clear, lineWidth: 1 / max(displayScale, 1)))
         .overlay {
@@ -633,34 +422,60 @@ struct FieldShell<Content: View>: View {
     }
 }
 
-/// The one single-line text field of the app. 28pt tall, or 22pt when compact. The placeholder
-/// is drawn here, not by the system, so its color is the same in every state. For a value that
-/// must not be shown, use `SecureSecretField`, never this one.
+/// The one single-line text field of the app.
 struct RavineTextField: View {
     let placeholder: String
     @Binding var text: String
     var compact: Bool = false
+    var height: CGFloat? = nil
+    var fontSize: CGFloat? = nil
     var monospaced: Bool = false
     var symbol: String?
+    var leadingPrefix: String? = nil
     /// Shows a button that empties the field while it has text.
     var clearable: Bool = false
+    var showsClearButton: Bool = false
+    var clearAccessibilityLabel: String = "Clear"
+    var trailingBadge: String? = nil
+    var chromeless: Bool = false
     var focusOnAppear: Bool = false
+    var externalFocus: FocusState<Bool>.Binding? = nil
+    var focusTrigger: UUID? = nil
     /// When true, Escape blurs this field without closing the enclosing dock (`index.html:3705-3707`).
     var blurOnEscape: Bool = false
+    var accessibilityLabel: String? = nil
     /// Set on the text field alone, not on its Clear button.
     var accessibilityIdentifier: String?
+    var onDeleteWhenEmpty: (@MainActor () -> Void)? = nil
+    var onArrowMove: (@MainActor (Int) -> Void)? = nil
+    var onEscape: (@MainActor () -> Bool)? = nil
     var onSubmit: (@MainActor () -> Void)?
 
-    @FocusState private var focused: Bool
+    @FocusState private var internalFocused: Bool
     @Environment(\.palette) private var palette
 
-    private var font: Font {
+    private var focusBinding: FocusState<Bool>.Binding { externalFocus ?? $internalFocused }
+    private var isFocused: Bool { focusBinding.wrappedValue }
+
+    private func setFocused(_ value: Bool) {
+        focusBinding.wrappedValue = value
+    }
+
+    private var resolvedFont: Font {
+        if let fontSize {
+            return monospaced ? RavineFonts.monoFont(size: fontSize) : RavineFonts.font(size: fontSize)
+        }
         let size = Metrics.controlTextSize(compact: compact)
         return monospaced ? .ravineMono(size) : .ravine(size)
     }
 
-    var body: some View {
-        FieldShell(compact: compact, symbol: symbol, isFocused: focused) {
+    @ViewBuilder
+    private var innerContent: some View {
+        HStack(spacing: 0) {
+            if let leadingPrefix {
+                Text(leadingPrefix)
+                    .foregroundStyle(palette.ink3)
+            }
             ZStack(alignment: .leading) {
                 if text.isEmpty {
                     Text(placeholder)
@@ -673,36 +488,126 @@ struct RavineTextField: View {
                     .textFieldStyle(.plain)
                     .foregroundStyle(palette.ink)
                     .tint(palette.ink)
-                    .focused($focused)
+                    .focused(focusBinding)
                     .onSubmit { onSubmit?() }
+                    .onKeyPress(.delete) {
+                        guard text.isEmpty, let onDeleteWhenEmpty else { return .ignored }
+                        onDeleteWhenEmpty()
+                        return .handled
+                    }
+                    .onKeyPress(.downArrow) {
+                        guard let onArrowMove else { return .ignored }
+                        onArrowMove(1)
+                        return .handled
+                    }
+                    .onKeyPress(.upArrow) {
+                        guard let onArrowMove else { return .ignored }
+                        onArrowMove(-1)
+                        return .handled
+                    }
                     .onKeyPress(.escape) {
+                        if let onEscape, onEscape() { return .handled }
                         guard blurOnEscape else { return .ignored }
-                        focused = false
+                        setFocused(false)
                         ShellState.releaseDismissedPanelFocus()
                         return .handled
                     }
-                    .accessibilityLabel(placeholder)
+                    .accessibilityLabel(accessibilityLabel ?? placeholder)
                     .accessibilityIdentifier(ifSet: accessibilityIdentifier)
             }
-            .font(font)
-            if clearable, !text.isEmpty {
-                IconButton(symbol: "xmark.circle.fill", title: "Clear", compact: true) {
-                    text = ""
-                    focused = true
+        }
+        .font(resolvedFont)
+        if (clearable || showsClearButton), !text.isEmpty {
+            IconButton(symbol: "xmark.circle.fill", title: clearAccessibilityLabel, compact: true) {
+                text = ""
+                setFocused(true)
+            }
+        }
+        if let trailingBadge {
+            Keycap(text: trailingBadge)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if chromeless {
+                HStack(spacing: 10) {
+                    if let symbol {
+                        Image(systemName: symbol)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(palette.ink3)
+                            .accessibilityHidden(true)
+                    }
+                    innerContent
+                }
+            } else {
+                FieldShell(compact: compact, height: height, symbol: symbol, isFocused: isFocused) {
+                    innerContent
                 }
             }
         }
-        .onTapGesture { focused = true }
+        .onTapGesture { setFocused(true) }
         .onAppear {
-            if focusOnAppear { focused = true }
+            if focusOnAppear { setFocused(true) }
+        }
+        .onChange(of: focusTrigger) { _, trigger in
+            if trigger != nil { setFocused(true) }
         }
     }
 }
 
 // MARK: - Small texts
 
-/// A section title in capitals. Write the text in sentence case; it is set in capitals and
-/// VoiceOver reads the original. It is a heading for VoiceOver.
+/// A workbench `.sh` uppercase tracked section title (`10.5pt medium, 0.95 tracking`) shared across inspectors, docks, and panels, with optional mono count/detail and trailing controls.
+struct WorkbenchSectionTitle<Trailing: View>: View {
+    let title: String
+    var count: Int? = nil
+    var detail: String? = nil
+    @ViewBuilder var trailing: Trailing
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(RavineFonts.font(size: 10.5, weight: .medium))
+                .textCase(.uppercase)
+                .tracking(0.95)
+                .foregroundStyle(palette.ink3)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            if let count {
+                Text(verbatim: WorkbenchFormat.number(count))
+                    .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.ink3)
+                    .lineLimit(1)
+            }
+            if let detail {
+                Text(detail)
+                    .font(.ravineMono(.caption))
+                    .foregroundStyle(palette.ink3)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if Trailing.self != EmptyView.self {
+                Spacer(minLength: 0)
+                trailing
+            }
+        }
+    }
+}
+
+extension WorkbenchSectionTitle where Trailing == EmptyView {
+    init(_ title: String, count: Int? = nil, detail: String? = nil) {
+        self.init(title: title, count: count, detail: detail) { EmptyView() }
+    }
+
+    init(title: String, count: Int? = nil, detail: String? = nil) {
+        self.init(title: title, count: count, detail: detail) { EmptyView() }
+    }
+}
+
+/// A section title in capitals.
 struct SectionHeader<Trailing: View>: View {
     let title: String
     var color: Color?
@@ -800,86 +705,5 @@ struct StatusBadge: View {
 
     private var stroke: Color {
         tone == .neutral && !filled ? palette.line : .clear
-    }
-}
-
-/// A toggle that narrows a list: a computer, a kind of line. 22pt tall, with an optional count.
-struct FilterPill: View {
-    let title: String
-    var count: Int?
-    var isSelected: Bool
-    /// Shortens the title in the middle when the pill is offered less than its width, instead of
-    /// keeping its width whatever it is offered.
-    var truncates = false
-    let action: @MainActor () -> Void
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Text(title)
-                if let count {
-                    Text("\(count)")
-                        .font(.ravineMono(.small))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.ink2)
-                }
-            }
-        }
-        .buttonStyle(FilterPillStyle(isSelected: isSelected, truncates: truncates))
-        .focusEffectDisabled()
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-private struct FilterPillStyle: ButtonStyle {
-    let isSelected: Bool
-    let truncates: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        FilterPillBody(configuration: configuration, isSelected: isSelected, truncates: truncates)
-    }
-}
-
-private struct FilterPillBody: View {
-    let configuration: ButtonStyleConfiguration
-    let isSelected: Bool
-    let truncates: Bool
-
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    private var hovered: Bool { isEnabled && hovering }
-    private var pressed: Bool { isEnabled && configuration.isPressed }
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-
-        configuration.label
-            .font(.ravine(.small, weight: .medium))
-            .foregroundStyle(isSelected || hovered ? palette.ink : palette.ink2)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .fixedSize(horizontal: !truncates, vertical: true)
-            .padding(.horizontal, 8)
-            .frame(height: Metrics.compactHeight)
-            .background(shape.fill(fill))
-            .overlay(shape.strokeBorder(isSelected ? palette.lineStrong : palette.line, lineWidth: 1 / max(displayScale, 1)))
-            .overlay {
-                FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control)
-            }
-            .contentShape(shape)
-            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
-            .onHover { hovering = $0 }
-            .ravineAnimation(Motion.hover, value: hovered)
-    }
-
-    private var fill: Color {
-        if pressed || isSelected { return palette.activeFill }
-        return hovered ? palette.hover : .clear
     }
 }

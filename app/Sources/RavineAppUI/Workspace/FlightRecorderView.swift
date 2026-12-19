@@ -32,20 +32,6 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .all: "All"
-        case .model: "Model"
-        case .tool: "Tool"
-        case .files: "Files"
-        case .network: "Network"
-        case .control: "Control"
-        case .reports: "Reports"
-        case .gaps: "Gaps"
-        case .unreadable: "Unreadable"
-        }
-    }
-
     init(particle: ApertureParticleKind) {
         switch particle {
         case .model: self = .model
@@ -91,8 +77,7 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
 
 /// What a line says, as one line of text, from its own fields only.
 enum WorkspaceRecordText {
-    /// The width of the widest of `lines` at `advance` per character, rounded up. A character
-    /// that takes two columns, as in Chinese, counts twice.
+    /// The width of the widest of `lines` at `advance` per character, rounded up.
     static func width(of lines: [String], advance: CGFloat) -> CGFloat {
         var widest = 0
         for line in lines {
@@ -105,8 +90,7 @@ enum WorkspaceRecordText {
         return ceil(CGFloat(widest) * advance) + 1
     }
 
-    /// Whether a character takes two columns of a monospaced font: Hangul, the Chinese and
-    /// Japanese blocks, full-width forms and pictographs.
+    /// Whether a character takes two columns of a monospaced font: Hangul, the Chinese and Japanese blocks, full-width forms and pictographs.
     private static func isWide(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
         case 0x1100...0x115F, 0x2E80...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFF60,
@@ -188,8 +172,7 @@ enum WorkspaceRecordText {
         return false
     }
 
-    /// The stored line, indented, one string per text line. A line too long to lay out is shown
-    /// as stored.
+    /// The stored line, indented, one string per text line.
     static func prettyLines(_ line: RecordLine) -> [String] {
         guard line.raw.utf8.count <= 256 * 1024,
               let object = try? JSONSerialization.jsonObject(with: Data(line.raw.utf8)),
@@ -198,20 +181,11 @@ enum WorkspaceRecordText {
         else { return [line.raw] }
         return text.components(separatedBy: "\n")
     }
-
-    static func source(_ line: RecordLine) -> String {
-        switch line.source {
-        case .engineEvent(let seq, _): "Engine event \(seq)"
-        case .outside(let name): "Outside: \(name)"
-        case .inside(let name): "Inside, unverified: \(name)"
-        }
-    }
 }
 
 // MARK: - Workbench Record Line Formatting
 
-/// Formats record lines to match `ctlText`, `lineText`, `lineHTML`, and `fieldsOf` in
-/// `design/workbench/index.html`, supporting both workbench-shaped records and live engine events.
+/// Formats record lines to match `ctlText`, `lineText`, `lineHTML`, and `fieldsOf` in `design/workbench/index.html`, supporting both workbench-shaped records and live engine events.
 enum WorkbenchRecordFormatter {
     struct InspectorField: Equatable, Sendable {
         let key: String
@@ -630,8 +604,8 @@ enum WorkbenchRecordFormatter {
             var items: [InspectorField] = []
             let side = f["side"]?.stringValue ?? ""
             if !side.isEmpty { items.append(InspectorField(key: "side", value: side)) }
-            if let conv = f["conversation_id"]?.stringValue {
-                let req = f["request"].map(WorkspaceRecordText.scalar) ?? ""
+            if let conv = TrafficFactParser.conversation(in: f) {
+                let req = TrafficFactParser.requestIndex(in: f) ?? ""
                 items.append(InspectorField(key: "id·request", value: req.isEmpty ? conv : "\(conv) · \(req)"))
             }
             if side == "request" {
@@ -657,11 +631,11 @@ enum WorkbenchRecordFormatter {
             var items: [InspectorField] = []
             let side = f["side"]?.stringValue ?? ""
             if !side.isEmpty { items.append(InspectorField(key: "side", value: side)) }
-            if let conv = f["conversation_id"]?.stringValue {
-                let req = f["request"].map(WorkspaceRecordText.scalar) ?? ""
+            if let conv = TrafficFactParser.conversation(in: f) {
+                let req = TrafficFactParser.requestIndex(in: f) ?? ""
                 items.append(InspectorField(key: "id·request", value: req.isEmpty ? conv : "\(conv) · \(req)"))
             }
-            let tool = f["tool"]?.stringValue ?? ""
+            let tool = TrafficFactParser.tool(in: f) ?? ""
             let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
             if side == "reply" || f["exit"] != nil {
                 var parts: [String] = []
@@ -697,9 +671,7 @@ enum WorkbenchRecordFormatter {
         }
     }
 
-    /// Formats matcher opinions stored apart in `opinions.jsonl` for one inspected record line
-    /// (`reports-matched-to-facts`, `never-shown-as-a-fact`). Always labeled as an opinion; never
-    /// promotes an inside report into a fact.
+    /// Formats matcher opinions stored apart in `opinions.jsonl` for one inspected record line (`reports-matched-to-facts`, `never-shown-as-a-fact`).
     static func opinionFields(for row: PresentedRecordLine, opinions: [MatcherOpinion]) -> [InspectorField] {
         guard !opinions.isEmpty else { return [] }
         let line = row.line
@@ -751,11 +723,7 @@ enum WorkbenchRecordFormatter {
 
 // MARK: - Record lens
 
-/// A computer's record, scoped to live or to the receipt open: for a receipt that starts on a
-/// computer this one was forked from, the lines of each computer on the way come first, each
-/// named by the record it is of. Lines are an AppKit table, which
-/// stays smooth over the 10,000 lines the store keeps. Pills and search are worked out off the
-/// main actor, the search after a short pause in typing.
+/// A computer's record, scoped to live or to the receipt open: for a receipt that starts on a computer this one was forked from, the lines of each computer on the way come first, each named by the record it is of.
 struct RecorderNavigation: Equatable {
     enum Action: Equatable {
         case jump(UInt64)
@@ -777,9 +745,9 @@ struct FlightRecorderView: View {
     let store: RavineStore
     let computerId: UInt64
     let scope: ComputerScope
+    var sharedSpan: WorkspaceSpan? = nil
     var isActive: Bool = true
     var navigation: RecorderNavigation? = nil
-    var focusFilterTrigger: UUID? = nil
     var externalSearch: String? = nil
     var allowedKinds: Set<RecordKindFilter>? = nil
     var showsInspector: Bool = true
@@ -790,14 +758,15 @@ struct FlightRecorderView: View {
     var onCloseInspector: (@MainActor () -> Void)? = nil
     var onJumpToDiff: (@MainActor (String) -> Void)? = nil
     var onJumpToNetwork: (@MainActor (String) -> Void)? = nil
-    var onJumpToTraffic: (@MainActor (String, Int?) -> Void)? = nil
+    var onJumpToTraffic: (@MainActor (String, String?) -> Void)? = nil
     var onClearFilters: (@MainActor () -> Void)? = nil
 
     @State private var pill: RecordPill = .all
-    @State private var search = ""
     @State private var selection: RecordLineID?
     @State private var unfoldedKeys: Set<String> = []
     @State private var model = RecorderModel.empty
+    @State private var frozenSpan: WorkspaceSpan?
+    @State private var frozenKey: RecorderKey?
     @State private var pendingNavigation: RecorderNavigation?
     @State private var reveal: UUID?
     @State private var unreadableReveal: RecordLineID?
@@ -806,10 +775,8 @@ struct FlightRecorderView: View {
     @Environment(\.shellEscape) private var shellEscape
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
 
-    private var usesExternalControls: Bool { externalSearch != nil }
-
     private var effectiveSearch: String {
-        (externalSearch ?? search).trimmingCharacters(in: .whitespaces)
+        (externalSearch ?? "").trimmingCharacters(in: .whitespaces)
     }
 
     private var effectiveAllowedKinds: Set<RecordKindFilter>? {
@@ -819,16 +786,23 @@ struct FlightRecorderView: View {
     }
 
     var body: some View {
-        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
+        let span: WorkspaceSpan = if !isActive, let frozenSpan {
+            frozenSpan
+        } else {
+            sharedSpan ?? WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
+        }
         let log = span.state?.value
-        let segments = segmentMetadata(for: span.window)
-        let key = RecorderKey(
-            count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
-            shown: span.receiptLines.count,
-            versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window), epoch: store.epoch,
-            window: span.window, pill: pill, search: effectiveSearch,
-            allowedKinds: effectiveAllowedKinds, unfoldedKeys: unfoldedKeys,
-            foldEnabled: true, segments: segments)
+        let key: RecorderKey = if !isActive, let frozenKey {
+            frozenKey
+        } else {
+            RecorderKey(
+                count: log?.lines.count ?? 0, firstSeq: log?.lines.first?.seq, lastSeq: log?.lines.last?.seq,
+                shown: span.receiptLines.count,
+                versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window), epoch: store.epoch,
+                window: span.window, pill: pill, search: effectiveSearch,
+                allowedKinds: effectiveAllowedKinds, unfoldedKeys: unfoldedKeys,
+                foldEnabled: true, segments: segmentMetadata(for: span.window))
+        }
         let failure = store.feed(computerId).verifyFailure
         let isCurrent = model.key == key
         let showingUnreadable: Bool = {
@@ -842,12 +816,6 @@ struct FlightRecorderView: View {
 
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                if !usesExternalControls {
-                    RecorderSubBar(
-                        store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts,
-                        unreadableCount: span.unreadable.count, state: span.state, focusFilterTrigger: focusFilterTrigger)
-                    Hairline()
-                }
                 if log != nil, let error = span.state?.error {
                     RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
                         Task { await store.loadRecords(computer: computerId, full: true) }
@@ -878,7 +846,7 @@ struct FlightRecorderView: View {
                 .opacity(showingUnreadable ? 0 : 1)
                 .allowsHitTesting(!showingUnreadable)
             }
-            .padding(.top, usesExternalControls ? Metrics.lensbarHeight : 0)
+            .padding(.top, Metrics.lensbarHeight)
             SlidingSidePanel(
                 isOpen: showsInspector && !suppressesInspector,
                 width: Metrics.inspectorWidth,
@@ -931,7 +899,6 @@ struct FlightRecorderView: View {
             if case .filter(let kind) = navigation.action {
                 pendingNavigation = nil
                 selection = nil
-                search = ""
                 if effectiveAllowedKinds == nil {
                     pill = RecordPill(particle: kind)
                 }
@@ -953,6 +920,9 @@ struct FlightRecorderView: View {
             navigate(pendingNavigation, span: span)
         }
         .task(id: key) {
+            frozenSpan = span
+            frozenKey = key
+            guard isActive || model.key == nil else { return }
             await refilter(key, lines: span.receiptLines, typed: key.search != model.key?.search && !key.search.isEmpty)
         }
     }
@@ -1063,8 +1033,7 @@ struct FlightRecorderView: View {
                 selection = nil
             }
         case .clearSearch:
-            search = ""
-            if usesExternalControls { onClearFilters?() }
+            onClearFilters?()
         }
     }
 
@@ -1084,7 +1053,6 @@ struct FlightRecorderView: View {
                 return
             } else if pill != .all || !effectiveSearch.isEmpty || effectiveAllowedKinds != nil {
                 pill = .all
-                search = ""
                 onClearFilters?()
                 return
             } else if let line = span.unreadable.first(where: { $0.line.seq == seq }) {
@@ -1119,8 +1087,7 @@ struct FlightRecorderView: View {
         }
     }
 
-    /// Works out the rows for `key` off the main actor. A new search waits for typing to pause;
-    /// a newer key cancels it.
+    /// Works out the rows for `key` off the main actor.
     private func refilter(_ key: RecorderKey, lines: [RecordLine], typed: Bool) async {
         if typed {
             try? await Task.sleep(for: .milliseconds(120))
@@ -1155,7 +1122,6 @@ struct FlightRecorderView: View {
                             .foregroundStyle(palette.ink2)
                         ActionButton(title: "Show every line", role: .secondary, size: .compact) {
                             pill = .all
-                            search = ""
                             onClearFilters?()
                         }
                     }
@@ -1176,8 +1142,7 @@ struct FlightRecorderView: View {
     }
 }
 
-/// Escape unwind order inside the Record lens: floating overlays and open docks always unwind
-/// through the shell first, then Inspector selection, then search text, then Receipt → Live.
+/// Escape unwind order inside the Record lens: floating overlays and open docks always unwind through the shell first, then Inspector selection, then search text, then Receipt → Live.
 enum RecorderEscapeAction: Equatable, Sendable {
     case shell
     case clearSelection
@@ -1208,9 +1173,7 @@ struct RecorderKey: Hashable, Sendable {
     let lastSeq: UInt64?
     /// How many lines the span holds, those of the computers above this one too.
     let shown: Int
-    /// The versions of the records the span reads (`WorkspaceScoping.recordVersions`), so a line
-    /// read again with other content at the same number counts as a change without the main
-    /// actor reading every line.
+    /// The versions of the records the span reads (`WorkspaceScoping.recordVersions`), so a line read again with other content at the same number counts as a change without the main actor reading every line.
     let versions: [UInt64]
     let epoch: UInt64
     let window: WorkspaceWindow
@@ -1245,8 +1208,7 @@ struct RecorderKey: Hashable, Sendable {
         self.segments = segments
     }
 
-    /// What the rows are chosen by, apart from the lines: rows added at the end under the same
-    /// context are only more of the same list.
+    /// What the rows are chosen by, apart from the lines: rows added at the end under the same context are only more of the same list.
     var context: RecorderContext {
         RecorderContext(epoch: epoch, window: window, pill: pill, search: search, allowedKinds: allowedKinds)
     }
@@ -1266,20 +1228,16 @@ struct RecorderModel: Sendable {
         case top, mid, bot
     }
 
-    /// The table formats only rows it draws. Building a snapshot chooses their order and
-    /// keeps the original bytes available for the inspector.
+    /// The table formats only rows it draws.
     struct DisplayRow: Sendable, Identifiable, Equatable {
         let row: PresentedRecordLine
 
         var id: RecordLineID { row.id }
         var kind: EpistemicKind { row.kind }
         var line: RecordLine { row.line }
-        var clock: String { RecorderModel.clock(ns: line.timeNs) }
         var tag: String { RecordLineTag.of(line) }
         var summary: String { WorkspaceRecordText.summary(line) }
         var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
-        var seqText: String { String(line.seq) }
-        var truncatesMiddle: Bool { line.kind == .fileChange }
 
         func isTampered(failedFrom: UInt64?, computerId: UInt64) -> Bool {
             id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
@@ -1377,8 +1335,7 @@ struct RecorderModel: Sendable {
         }
     }
 
-    /// Oldest first: by `seq` within each record, the records of the computers above this one
-    /// first.
+    /// Oldest first: by `seq` within each record, the records of the computers above this one first.
     let rows: [DisplayRow]
     /// Newest first display rows with ≥3 consecutive-run folding and cross-fork segment headers.
     let entries: [DisplayEntry]
@@ -1392,9 +1349,7 @@ struct RecorderModel: Sendable {
     let totalInWindow: Int
     let version: Int
     let key: RecorderKey?
-    /// Every row worked out for the lines of the last build, by its line, whether or not the
-    /// pill and search show it: the next build takes a line whose text has not changed from
-    /// here instead of working it out again.
+    /// Every row worked out for the lines of the last build, by its line, whether or not the pill and search show it: the next build takes a line whose text has not changed from here instead of working it out again.
     let built: [RecordLineID: DisplayRow]
 
     static let empty = RecorderModel(
@@ -1475,45 +1430,23 @@ struct RecorderModel: Sendable {
         }
     }
 
-    /// `14:02:11.204` in the Mac's time zone, like `WorkspaceFormat.clock`, which belongs to the
-    /// main actor. The milliseconds are cut from the nanoseconds in whole numbers: through a
-    /// `Double` of seconds since 1970, `.123` can come out as `.122`.
+    /// `14:02:11.204` in the Mac's time zone, cutting milliseconds directly from integer nanoseconds.
     nonisolated static func clock(ns: Int64) -> String {
-        // Rounded down, also before 1970.
-        let totalMs = ns >= 0 ? ns / 1_000_000 : -((-ns + 999_999) / 1_000_000)
-        let ms = Int(((totalMs % 1000) + 1000) % 1000)
-        var t = time_t((totalMs - Int64(ms)) / 1000)
-        var broken = tm()
-        localtime_r(&t, &broken)
-        let h = Int(broken.tm_hour)
-        let m = Int(broken.tm_min)
-        let s = Int(broken.tm_sec)
-        let zero: UInt8 = 48
-        let bytes: [UInt8] = [
-            zero &+ UInt8(h / 10), zero &+ UInt8(h % 10), 58,
-            zero &+ UInt8(m / 10), zero &+ UInt8(m % 10), 58,
-            zero &+ UInt8(s / 10), zero &+ UInt8(s % 10), 46,
-            zero &+ UInt8(ms / 100), zero &+ UInt8((ms / 10) % 10), zero &+ UInt8(ms % 10),
-        ]
-        return String(decoding: bytes, as: UTF8.self)
+        WorkbenchFormat.clockWithMillis(ns: ns)
     }
 
-    /// Whether `new` is `old` with rows added at the end: every row of `old` in its place, with
-    /// the same text.
+    /// Whether `new` is `old` with rows added at the end: every row of `old` in its place, with the same text.
     nonisolated static func isAppend(old: [DisplayRow], new: [DisplayRow]) -> Bool {
         guard !old.isEmpty, new.count > old.count else { return false }
         return old.indices.allSatisfy { new[$0].id == old[$0].id && sameBytes(new[$0].line.raw, old[$0].line.raw) }
     }
 
-    /// Whether two texts are the same bytes. `String`'s `==` takes texts that differ only in how
-    /// an accent is written (`é` as one character, or `e` and a combining accent) as equal; a
-    /// line whose bytes changed must still be worked out again.
+    /// Whether two texts are the same bytes.
     nonisolated static func sameBytes(_ lhs: String, _ rhs: String) -> Bool {
         RecordLog.sameBytes(lhs, rhs)
     }
 
-    /// A snapshot can share its revision with the preceding one only if the rows that
-    /// survived eviction still have the same identities and bytes.
+    /// A snapshot can share its revision with the preceding one only if the rows that survived eviction still have the same identities and bytes.
     private func revision(after previous: RecorderModel, index: LatestFirstRecordIndex, version: Int) -> LatestFirstRevision {
         guard key?.context == previous.key?.context, let first = rows.first,
               let oldDisplay = previous.displayRow(first.id), let last = previous.rows.last,
@@ -1667,12 +1600,7 @@ struct RecorderModel: Sendable {
         }
     }
 
-    /// The rows of `lines` (already those of the window) for a pill and a search. Off the main
-    /// actor; nil once cancelled. The search ignores case and accents, as Finder does: `resume`
-    /// finds `résumé.txt`.
-    ///
-    /// A row of `reusing` whose line has the same text is taken as it is, so one line added to
-    /// 10,000 works out one row.
+    /// The rows of `lines` (already those of the window) for a pill and a search.
     @concurrent
     nonisolated static func build(
         lines: [RecordLine], key: RecorderKey, version: Int, reusing previous: RecorderModel = .empty
@@ -1740,9 +1668,7 @@ struct RecorderModel: Sendable {
 
 // MARK: Sub-bar
 
-/// The band under the sub-bar when reading the record again failed and the lines kept are from
-/// the last read that worked: it says so, gives the error in full, and offers to read again
-/// while the engine is connected.
+/// The band under the sub-bar when reading the record again failed and the lines kept are from the last read that worked: it says so, gives the error in full, and offers to read again while the engine is connected.
 private struct RecordStaleBand: View {
     let error: RavineError
     /// A read is under way, so Try again waits for it.
@@ -1784,65 +1710,9 @@ private struct RecordStaleBand: View {
     }
 }
 
-private struct RecorderSubBar: View {
-    let store: RavineStore
-    let computerId: UInt64
-    @Binding var pill: RecordPill
-    @Binding var search: String
-    let counts: [RecordPill: Int]
-    let unreadableCount: Int
-    let state: LoadState<RecordLog>?
-    var focusFilterTrigger: UUID? = nil
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                pills(withCounts: true)
-                pills(withCounts: false)
-                ScrollView(.horizontal, showsIndicators: false) { pills(withCounts: false) }
-                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            }
-            .layoutPriority(1)
-            Spacer(minLength: 0)
-            if state?.value?.isTruncated == true {
-                Image(systemName: "scissors")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.ink3)
-                    .help("Showing \(RecordLog.limitText)")
-                    .accessibilityLabel("Showing \(RecordLog.limitText)")
-            }
-            WorkspaceFilterField(placeholder: "Search", text: $search, focusTrigger: focusFilterTrigger)
-                .frame(minWidth: 112, maxWidth: 168)
-            IconButton(symbol: "arrow.clockwise", title: "Read the whole record again", compact: true) {
-                Task { await store.loadRecords(computer: computerId, full: true) }
-            }
-        }
-        .padding(.horizontal, WorkspaceMetrics.gutter)
-        .frame(height: WorkspaceMetrics.subBarHeight)
-        .background(palette.canvas, ignoresSafeAreaEdges: [])
-    }
-
-    private func pills(withCounts: Bool) -> some View {
-        HStack(spacing: 4) {
-            ForEach(RecordPill.allCases.filter { $0 != .unreadable || unreadableCount > 0 || pill == .unreadable }) { option in
-                let count = option == .unreadable ? unreadableCount : counts[option] ?? 0
-                FilterPill(title: option.title, count: withCounts ? count : nil, isSelected: pill == option) {
-                    pill = option
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-}
-
 // MARK: Inspector
 
-/// The 340pt sliding workbench Inspector for the Record lens (`e1` surface):
-/// folded run overview + member list, or single-line tags, metadata, structured fields,
-/// same-request siblings, chain prev hash, cross-lens jump buttons, and collapsible raw JSON.
+/// The 340pt sliding workbench Inspector for the Record lens (`e1` surface): folded run overview + member list, or single-line tags, metadata, structured fields, same-request siblings, chain prev hash, cross-lens jump buttons, and collapsible raw JSON.
 private struct RecordInspector: View {
     let store: RavineStore
     let computerId: UInt64
@@ -1855,39 +1725,37 @@ private struct RecordInspector: View {
     var onJumpToDiff: (@MainActor (String) -> Void)?
     var onJumpToNetwork: (@MainActor (String) -> Void)?
     var onOpenBoundaryHost: (@MainActor (String) -> Void)?
-    var onJumpToTraffic: (@MainActor (String, Int?) -> Void)?
+    var onJumpToTraffic: (@MainActor (String, String?) -> Void)?
 
     @State private var rawOpen = false
     @State private var copiedJSON = false
     @State private var copiedHash = false
     @Environment(\.palette) private var palette
 
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-                .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    switch entry {
-                    case nil, .segment:
-                        Text("No line selected")
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.ink3)
-                    case .folded(let run):
-                        foldedBody(run)
-                    case .line(let item, _, let foldKey, let foldCount):
-                        singleBody(item, foldKey: foldKey, foldCount: foldCount)
-                    }
-                }
-                .padding(.top, 12)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .workspaceHardScrollTop()
+    private var hasSelection: Bool {
+        switch entry {
+        case nil, .segment: false
+        case .folded, .line: true
         }
-        .background(palette.e1, ignoresSafeAreaEdges: [])
-        .accessibilityElement(children: .contain)
+    }
+
+    var body: some View {
+        WorkbenchInspectorShell(
+            hasSelection: hasSelection,
+            emptyText: "No line selected",
+            onClose: onClose
+        ) {
+            headerTitle
+        } content: {
+            switch entry {
+            case nil, .segment:
+                EmptyView()
+            case .folded(let run):
+                foldedBody(run)
+            case .line(let item, _, let foldKey, let foldCount):
+                singleBody(item, foldKey: foldKey, foldCount: foldCount)
+            }
+        }
         .onChange(of: entry?.primaryLineID) {
             copiedJSON = false
             copiedHash = false
@@ -1895,73 +1763,53 @@ private struct RecordInspector: View {
         .task(id: computerId) {
             _ = await store.loadOpinions(computer: computerId)
         }
-        .task(id: copiedJSON) {
-            guard copiedJSON else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            copiedJSON = false
-        }
-        .task(id: copiedHash) {
-            guard copiedHash else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            copiedHash = false
-        }
+        .resetCopyFlash($copiedJSON)
+        .resetCopyFlash($copiedHash)
     }
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            switch entry {
-            case nil, .segment:
-                Text("Inspector")
+    @ViewBuilder
+    private var headerTitle: some View {
+        switch entry {
+        case nil, .segment:
+            Text("Inspector")
+                .font(.ravine(.body, weight: .semibold))
+                .foregroundStyle(palette.ink)
+        case .folded(let run):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(WorkbenchRecordFormatter.kindColumnTitle(run.newest.row))
                     .font(.ravine(.body, weight: .semibold))
                     .foregroundStyle(palette.ink)
-            case .folded(let run):
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(WorkbenchRecordFormatter.kindColumnTitle(run.newest.row))
-                        .font(.ravine(.body, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                    Text(verbatim: "×\(run.count) folded")
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink3)
-                }
-                .lineLimit(1)
-            case .line(let item, _, _, _):
-                let otherName = otherComputerName(item.line)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.kind == .unreadable ? "Unreadable" : WorkbenchRecordFormatter.kindColumnTitle(item.row))
-                        .font(.ravine(.body, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                    Text(verbatim: "\(WorkbenchFormat.number(item.line.seq))\(otherName.map { " · \($0)" } ?? "")")
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink3)
-                }
-                .lineLimit(1)
+                Text(verbatim: "×\(run.count) folded")
+                    .font(.ravineMono(.small))
+                    .foregroundStyle(palette.ink3)
             }
-            Spacer(minLength: 8)
-            IconButton(symbol: "xmark", title: "Close inspector (⌘I)", compact: true, action: onClose)
+            .lineLimit(1)
+        case .line(let item, _, _, _):
+            let otherName = otherComputerName(item.line)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(item.kind == .unreadable ? "Unreadable" : WorkbenchRecordFormatter.kindColumnTitle(item.row))
+                    .font(.ravine(.body, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                Text(verbatim: "\(WorkbenchFormat.number(item.line.seq))\(otherName.map { " · \($0)" } ?? "")")
+                    .font(.ravineMono(.small))
+                    .foregroundStyle(palette.ink3)
+            }
+            .lineLimit(1)
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .frame(height: 36)
     }
 
     @ViewBuilder
     private func foldedBody(_ run: RecorderModel.FoldedRun) -> some View {
         let members = Array(run.rows.suffix(60).reversed())
-        kvGrid([
-            ("lines", "\(WorkbenchFormat.number(run.oldest.line.seq)) – \(WorkbenchFormat.number(run.newest.line.seq))", false, false, nil),
-            ("from", RecorderModel.clock(ns: run.oldest.line.timeNs), false, false, run.oldest.line.timeString),
-            ("to", RecorderModel.clock(ns: run.newest.line.timeNs), false, false, run.newest.line.timeString),
-            ("same", WorkbenchRecordFormatter.plainText(run.newest.row), false, false, nil),
+        WorkbenchKeyValueGrid(items: [
+            .init(key: "lines", value: "\(WorkbenchFormat.number(run.oldest.line.seq)) – \(WorkbenchFormat.number(run.newest.line.seq))"),
+            .init(key: "from", value: RecorderModel.clock(ns: run.oldest.line.timeNs), help: run.oldest.line.timeString),
+            .init(key: "to", value: RecorderModel.clock(ns: run.newest.line.timeNs), help: run.newest.line.timeString),
+            .init(key: "same", value: WorkbenchRecordFormatter.plainText(run.newest.row)),
         ])
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("LINES")
-                    .font(RavineFonts.font(size: 10.5, weight: .medium))
-                    .tracking(0.95)
-                    .foregroundStyle(palette.ink3)
-                Text(verbatim: "\(run.count)")
-                    .font(.ravineMono(.caption))
-                    .foregroundStyle(palette.ink3)
+                WorkbenchSectionTitle(title: "LINES", detail: "\(run.count)")
                 Spacer(minLength: 0)
                 Button {
                     onToggleFold(run.foldKey, run.newest.id)
@@ -1977,14 +1825,11 @@ private struct RecordInspector: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(members) { member in
                     let metric = WorkbenchFormat.recordMetric(for: member.line)
-                    inspectorLinkRow(
+                    WorkbenchInspectorLinkRow(
                         seq: member.line.seq,
                         text: WorkbenchRecordFormatter.plainText(member.row),
                         trailing: metric.isEmpty ? WorkbenchFormat.clock(ns: member.line.timeNs) : metric,
-                        isCurrent: false
-                    ) {
-                        onSelectLine(member.id, run.foldKey)
-                    }
+                        action: { onSelectLine(member.id, run.foldKey) })
                 }
             }
         }
@@ -2006,17 +1851,19 @@ private struct RecordInspector: View {
         }
 
         let compName = computerName(for: line.computer)
-        kvGrid([
-            ("time", RecorderModel.clock(ns: line.timeNs), false, false, line.timeString),
-            ("computer", compName, false, false, nil),
-            ("is", line.is.rawValue, false, false, nil),
+        WorkbenchKeyValueGrid(items: [
+            .init(key: "time", value: RecorderModel.clock(ns: line.timeNs), help: line.timeString),
+            .init(key: "computer", value: compName),
+            .init(key: "is", value: line.is.rawValue),
         ])
 
         let fields = WorkbenchRecordFormatter.inspectorFields(item.row)
         if !fields.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                inspectorSectionHeader("Fields")
-                kvGrid(fields.map { ($0.key, $0.value, $0.isAlert, $0.isSans, nil) })
+                WorkbenchSectionTitle(title: "Fields")
+                WorkbenchKeyValueGrid(items: fields.map {
+                    .init(key: $0.key, value: $0.value, isAlert: $0.isAlert, isSans: $0.isSans)
+                })
             }
         }
 
@@ -2024,29 +1871,30 @@ private struct RecordInspector: View {
         let opinionFields = WorkbenchRecordFormatter.opinionFields(for: item.row, opinions: opinions)
         if !opinionFields.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                inspectorSectionHeader("Opinion · unverified")
-                kvGrid(opinionFields.map { ($0.key, $0.value, $0.isAlert, $0.isSans, nil) })
+                WorkbenchSectionTitle(title: "Opinion · unverified")
+                WorkbenchKeyValueGrid(items: opinionFields.map {
+                    .init(key: $0.key, value: $0.value, isAlert: $0.isAlert, isSans: $0.isSans)
+                })
             }
         }
 
         let siblings = sameRequestSiblings(for: item)
-        if !siblings.isEmpty, let conv = line.fields["conversation_id"]?.stringValue {
-            let req = line.fields["request"].map(WorkspaceRecordText.scalar) ?? ""
+        if !siblings.isEmpty, let conv = TrafficFactParser.conversation(in: line.fields) {
+            let req = TrafficFactParser.requestIndex(in: line.fields) ?? ""
             VStack(alignment: .leading, spacing: 8) {
-                inspectorSectionHeader("Same request", detail: req.isEmpty ? conv : "\(conv) · \(req)")
+                WorkbenchSectionTitle(title: "Same request", detail: req.isEmpty ? conv : "\(conv) · \(req)")
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(siblings) { sibling in
                         let side = sibling.line.fields["side"]?.stringValue ?? ""
-                        let toolPart = sibling.line.kind == .toolCall ? (sibling.line.fields["tool"]?.stringValue.map { " · \($0)" } ?? "") : ""
+                        let toolPart = sibling.line.kind == .toolCall
+                            ? (TrafficFactParser.tool(in: sibling.line.fields).map { " · \($0)" } ?? "") : ""
                         let metric = WorkbenchFormat.recordMetric(for: sibling.line)
-                        inspectorLinkRow(
+                        WorkbenchInspectorLinkRow(
                             seq: sibling.line.seq,
                             text: "\(WorkbenchRecordFormatter.kindColumnTitle(sibling.row))\(side.isEmpty ? "" : " · \(side)")\(toolPart)",
                             trailing: metric.isEmpty ? WorkbenchFormat.clock(ns: sibling.line.timeNs) : metric,
-                            isCurrent: sibling.id == item.id
-                        ) {
-                            onSelectLine(sibling.id, nil)
-                        }
+                            isCurrent: sibling.id == item.id,
+                            action: { onSelectLine(sibling.id, nil) })
                     }
                 }
             }
@@ -2054,7 +1902,7 @@ private struct RecordInspector: View {
 
         if !line.prev.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                inspectorSectionHeader("Chain")
+                WorkbenchSectionTitle(title: "Chain")
                 HStack(spacing: 8) {
                     Text("prev")
                         .font(.ravineMono(.small))
@@ -2072,7 +1920,7 @@ private struct RecordInspector: View {
                         title: copiedHash ? "Copied" : "Copy prev hash",
                         compact: true
                     ) {
-                        WorkspacePasteboard.copy(line.prev)
+                        Clipboard.copy(line.prev)
                         copiedHash = true
                     }
                 }
@@ -2101,7 +1949,7 @@ private struct RecordInspector: View {
                 .buttonStyle(.plain)
                 Spacer(minLength: 0)
                 WidthLockedCopyButton(copied: copiedJSON, help: "Copy JSON") {
-                    WorkspacePasteboard.copy(line.raw)
+                    Clipboard.copy(line.raw)
                     copiedJSON = true
                 } idleContent: {
                     HStack(spacing: 5) {
@@ -2123,8 +1971,9 @@ private struct RecordInspector: View {
         let diffPath = line.kind == .fileChange ? line.fields["path"]?.stringValue : nil
         let netHost = line.kind == .hostReached ? line.fields["host"]?.stringValue : nil
         let trafficConv: String? = (line.kind == .modelCall || line.kind == .toolCall)
-            ? line.fields["conversation_id"]?.stringValue : nil
-        let trafficReq: Int? = line.fields["request"]?.int64Value.map(Int.init)
+            ? TrafficFactParser.conversation(in: line.fields) : nil
+        let trafficReq: String? = (line.kind == .modelCall || line.kind == .toolCall)
+            ? TrafficFactParser.requestIndex(in: line.fields) : nil
         let hasAny = diffPath != nil || netHost != nil || trafficConv != nil || (foldKey != nil && foldCount != nil)
 
         if hasAny {
@@ -2187,8 +2036,8 @@ private struct RecordInspector: View {
     private func sameRequestSiblings(for item: RecorderModel.DisplayRow) -> [RecorderModel.DisplayRow] {
         let line = item.line
         guard line.kind == .modelCall || line.kind == .toolCall,
-              let conv = line.fields["conversation_id"]?.stringValue,
-              let req = line.fields["request"]
+              let conv = TrafficFactParser.conversation(in: line.fields),
+              let req = TrafficFactParser.requestIndex(in: line.fields)
         else { return [] }
         guard let displayIdx = model.displayRow(item.id) else { return [] }
         let storageIdx = LatestFirstIndex.storageIndex(forDisplayRow: displayIdx, count: model.rows.count, base: 0)
@@ -2199,75 +2048,22 @@ private struct RecordInspector: View {
             let candidate = model.rows[idx]
             guard candidate.id.scope == item.id.scope,
                   candidate.line.kind == .modelCall || candidate.line.kind == .toolCall,
-                  candidate.line.fields["conversation_id"]?.stringValue == conv,
-                  candidate.line.fields["request"] == req
+                  TrafficFactParser.conversation(in: candidate.line.fields) == conv,
+                  TrafficFactParser.requestIndex(in: candidate.line.fields) == req
             else { continue }
             found.append(candidate)
         }
         return found
     }
 
-    private func inspectorSectionHeader(_ title: String, detail: String? = nil) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(RavineFonts.font(size: 10.5, weight: .medium))
-                .textCase(.uppercase)
-                .tracking(0.95)
-                .foregroundStyle(palette.ink3)
-            if let detail {
-                Text(detail)
-                    .font(.ravineMono(.caption))
-                    .foregroundStyle(palette.ink3)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        }
-    }
-
-    private func kvGrid(_ items: [(String, String, Bool, Bool, String?)]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, row in
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(row.0)
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.ink3)
-                        .frame(width: 86, alignment: .leading)
-                        .lineLimit(1)
-                    let valueText = Text(row.1)
-                        .font(row.3 ? .ravine(.small) : .ravineMono(.small))
-                        .foregroundStyle(row.2 ? palette.carmine : palette.ink)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let help = row.4 {
-                        valueText.help(help)
-                    } else {
-                        valueText
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-    }
-
-    private func inspectorLinkRow(
-        seq: UInt64, text: String, trailing: String, isCurrent: Bool, action: @escaping @MainActor () -> Void
-    ) -> some View {
-        WorkbenchInspectorLinkRow(seq: seq, text: text, trailing: trailing, isCurrent: isCurrent, action: action)
-    }
-
     private func rawJSONBox(_ row: PresentedRecordLine) -> some View {
-        let cache = InspectorRenderCache.of(row, palette: palette)
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
         return ScrollView(.horizontal) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(cache.lines.indices, id: \.self) { index in
-                    Text(cache.highlighted(index))
-                        .font(.ravineMono(.caption, italic: row.visual.usesItalicText))
-                        .fixedSize()
-                        .frame(minHeight: 17, alignment: .leading)
-                }
-            }
-            .frame(minWidth: cache.contentWidth, alignment: .leading)
+            WorkspaceRecordedJSON(
+                line: row.line,
+                font: .ravineMono(.caption, italic: row.visual.usesItalicText),
+                scrollable: true
+            )
             .textSelection(.enabled)
         }
         .padding(.vertical, 8)
@@ -2292,112 +2088,15 @@ private struct RecordInspector: View {
     }
 }
 
-/// Clickable 26pt row shared by Record, Diff, Network, and Traffic inspectors (`.lk`).
-struct WorkbenchInspectorLinkRow: View {
-    let seq: UInt64
-    let text: String
-    var textColor: Color? = nil
-    let trailing: String
-    var isCurrent: Bool = false
-    var railKind: EpistemicKind? = nil
-    var railAlert: Bool = false
-    var railTampered: Bool = false
-    let action: @MainActor () -> Void
-
-    @State private var hovering = false
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                if let railKind {
-                    EpistemicRail(kind: railKind, alert: railAlert, tampered: railTampered)
-                }
-                Text(WorkbenchFormat.number(seq))
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink3)
-                    .frame(width: 52, alignment: .trailing)
-                Text(text)
-                    .font(.ravine(.small))
-                    .foregroundStyle(textColor ?? palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                Text(trailing)
-                    .font(.ravineMono(.caption))
-                    .foregroundStyle(palette.ink3)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 26)
-            .background {
-                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-                    .fill(isCurrent || hovering ? palette.e3 : .clear)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, -6)
-        .onHover { hovering = $0 }
-    }
-}
-
 enum RecordIntegrity {
     static func isTampered(seq: UInt64, failedFrom: UInt64?) -> Bool {
         failedFrom.map { seq >= $0 } ?? false
     }
 }
 
-/// The text lines of the open line and their highlighting, kept for as long as that line and
-/// palette stay open so that a state change of the inspector, such as Copy, does not parse and
-/// color the line again. Each line is colored the first time it is shown.
-@MainActor
-private final class InspectorRenderCache {
-    private static var current: InspectorRenderCache?
-
-    private let id: RecordLineID
-    private let raw: String
-    private let palette: Palette
-    let lines: [String]
-    /// The width of the widest line in the inspector's monospaced font.
-    let contentWidth: CGFloat
-    private var rendered: [AttributedString?]
-
-    private init(_ row: PresentedRecordLine, palette: Palette) {
-        id = row.id
-        raw = row.line.raw
-        self.palette = palette
-        lines = WorkspaceRecordText.prettyLines(row.line)
-        contentWidth = WorkspaceRecordText.width(of: lines, advance: Self.advance)
-        rendered = Array(repeating: nil, count: lines.count)
-    }
-
-    /// The advance of one character of the inspector's font.
-    private static let advance: CGFloat = ("0" as NSString).size(withAttributes: [.font: NSFont.ravineMono(.caption)]).width
-
-    static func of(_ row: PresentedRecordLine, palette: Palette) -> InspectorRenderCache {
-        if let current, current.id == row.id, current.palette == palette, RecorderModel.sameBytes(current.raw, row.line.raw) {
-            return current
-        }
-        let next = InspectorRenderCache(row, palette: palette)
-        current = next
-        return next
-    }
-
-    func highlighted(_ index: Int) -> AttributedString {
-        if let text = rendered[index] { return text }
-        let text = CodeSyntax.render(lines[index], language: .json, palette: palette)
-        rendered[index] = text
-        return text
-    }
-}
-
 // MARK: - Table
 
-/// Adds what an AppKit table lacks: a hovered row, Esc to clear the selection, Space and fold-pill
-/// clicks to toggle consecutive-run folds, a click that selects even when it also brings the window
-/// forward, and a redraw of the selected row when the table takes or loses the keyboard focus.
+/// Adds what an AppKit table lacks: a hovered row, Esc to clear the selection, Space and fold-pill clicks to toggle consecutive-run folds, a click that selects even when it also brings the window forward, and a redraw of the selected row when the table takes or loses the keyboard focus.
 final class RecorderTableView: NSTableView {
     private static let escapeKeyCode: UInt16 = 53
     private static let spaceKeyCode: UInt16 = 49
@@ -2428,7 +2127,6 @@ final class RecorderTableView: NSTableView {
     }
 
     /// Called when the user clicks a fold pill/bracket or presses Space on a foldable row.
-    /// Returns true when the row toggled a fold.
     var onToggleFoldRow: (@MainActor (Int) -> Bool)?
 
     override var acceptsFirstResponder: Bool { isInteractive }
@@ -2483,8 +2181,7 @@ final class RecorderTableView: NSTableView {
         isFocused && !hasSelection && isKeyboardNavigating
     }
 
-    /// Called when Escape is pressed with no row selected, or when a shell dock/overlay takes
-    /// Escape before clearing table selection.
+    /// Called when Escape is pressed with no row selected, or when a shell dock/overlay takes Escape before clearing table selection.
     var escapeToShellFirst = false
     var onEscape: (@MainActor @Sendable () -> Void)?
 
@@ -2646,8 +2343,7 @@ final class RecorderTableView: NSTableView {
     }
 }
 
-/// Draws workbench elevation fills (`e0` segment header, `e2` hover, `e3` selection with `line2`
-/// focus inset) across the full 28pt row.
+/// Draws workbench elevation fills (`e0` segment header, `e2` hover, `e3` selection with `line2` focus inset) across the full 28pt row.
 final class RecorderRowView: NSTableRowView {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("RecorderRow")
 
@@ -2817,33 +2513,58 @@ final class FlightRecorderRowView: NSView {
             cached = nil
             cachedSegment = nil
         }
-        guard entryChanged || paletteChanged || self.phase != phase || verifyChanged else { return }
-        self.palette = palette
+        let phaseChanged: Bool = {
+            guard self.phase != phase else { return false }
+            switch entry {
+            case .segment:
+                return false
+            case .folded(let run):
+                return run.newest.kind == .report || run.newest.kind == .gap
+                    || run.newest.isTampered(failedFrom: failedFrom, computerId: computerId)
+            case .line(let item, _, _, _):
+                return item.kind == .report || item.kind == .gap
+                    || item.isTampered(failedFrom: failedFrom, computerId: computerId)
+            }
+        }()
         self.phase = phase
+        guard entryChanged || paletteChanged || phaseChanged || verifyChanged else { return }
+        self.palette = palette
         self.failedFrom = failedFrom
         self.computerId = computerId
         if entryChanged || verifyChanged {
-            updateAccessibility(for: entry)
+            updateToolTip(for: entry)
         }
         needsDisplay = true
     }
 
-    private func updateAccessibility(for entry: RecorderModel.DisplayEntry) {
+    private func updateToolTip(for entry: RecorderModel.DisplayEntry) {
+        switch entry {
+        case .segment:
+            toolTip = nil
+        case .folded(let run):
+            let item = run.newest
+            let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
+            toolTip = (tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : "") + item.row.visual.accessibilityPrefix
+        case .line(let item, _, _, _):
+            let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
+            toolTip = (tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : "") + item.row.visual.accessibilityPrefix
+        }
+    }
+
+    override func accessibilityLabel() -> String? {
+        guard let entry else { return nil }
         switch entry {
         case .segment(_, let name, let detail):
-            toolTip = nil
-            setAccessibilityLabel("\(name) \(detail)")
+            return "\(name) \(detail)"
         case .folded(let run):
             let item = run.newest
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
             let prefix = tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
-            toolTip = prefix + item.row.visual.accessibilityPrefix
-            setAccessibilityLabel("\(prefix)\(item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row)), folded \(run.count) lines"))")
+            return "\(prefix)\(item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row)), folded \(run.count) lines"))"
         case .line(let item, _, _, _):
             let tampered = item.isTampered(failedFrom: failedFrom, computerId: computerId)
             let prefix = tampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
-            toolTip = prefix + item.row.visual.accessibilityPrefix
-            setAccessibilityLabel(prefix + item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row))"))
+            return prefix + item.row.visual.accessibilityText("\(WorkbenchRecordFormatter.kindColumnTitle(item.row)), \(WorkbenchRecordFormatter.plainText(item.row))")
         }
     }
 

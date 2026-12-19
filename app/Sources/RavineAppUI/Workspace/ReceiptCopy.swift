@@ -84,11 +84,6 @@ struct ReceiptExport: Equatable {
     /// Whether an export is being chosen or written: the Export controls show it and start none.
     var isBusy: Bool { phase != .idle }
 
-    var isExporting: Bool {
-        if case .exporting = phase { return true }
-        return false
-    }
-
     /// Opens the save panel for `key`, unless an export is under way. Returns its round.
     mutating func choose(_ key: ReceiptKey) -> UInt64? {
         guard !isBusy else { return nil }
@@ -171,19 +166,7 @@ struct SpanWholeness: Equatable {
 /// Byte sizes as the lenses write them, in steps of 1000 as Finder counts: `0 B`, `420 B`,
 /// `1.2 KB`, `48 KB`, `3.4 MB`.
 enum ByteText {
-    static func of(_ n: UInt64) -> String {
-        guard n >= 1000 else { return "\(n) B" }
-        let units = ["KB", "MB", "GB", "TB", "PB", "EB"]
-        var value = Double(n) / 1000
-        var unit = 0
-        while value >= 999.95, unit < units.count - 1 {
-            value /= 1000
-            unit += 1
-        }
-        let digits = value < 99.95 ? String(format: "%.1f", value) : String(format: "%.0f", value)
-        let trimmed = digits.hasSuffix(".0") ? String(digits.dropLast(2)) : digits
-        return "\(trimmed) \(units[unit])"
-    }
+    static func of(_ n: UInt64) -> String { WorkbenchFormat.formatBytes(n, trimZero: true) }
 
     /// The change from `before` to `after`: `+1.2 KB`, `−420 B`, or `0 B` when it is none.
     static func delta(from before: UInt64, to after: UInt64) -> String {

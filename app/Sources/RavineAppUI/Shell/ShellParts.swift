@@ -1,3 +1,4 @@
+import AppKit
 import RavineAppCore
 import SwiftUI
 
@@ -364,107 +365,72 @@ struct TitlebarMachinedButtonStyle: ButtonStyle {
     }
 }
 
-struct ShellPillStyle: ButtonStyle {
-    var active = false
-    var resting: MachinedStyle = .button
+// MARK: - Window key event monitor
 
-    func makeBody(configuration: Configuration) -> some View {
-        Pill(configuration: configuration, active: active, resting: resting)
+/// Shared AppKit local `.keyDown` monitor tied to its enclosing `NSWindow`'s key lifecycle,
+/// replacing per-screen `NSViewRepresentable` monitor boilerplate.
+struct WindowKeyEventMonitor: NSViewRepresentable {
+    var isEnabled: Bool = true
+    let handle: @MainActor (NSEvent, NSWindow) -> Bool
+
+    @MainActor
+    static func hasVisiblePopoverOrSheet(on window: NSWindow) -> Bool {
+        if window.attachedSheet != nil { return true }
+        return window.childWindows?.contains { child in
+            child.isVisible && (child is NSPanel || NSStringFromClass(type(of: child)).contains("Popover"))
+        } == true
     }
 
-    private struct Pill: View {
-        let configuration: Configuration
-        let active: Bool
-        let resting: MachinedStyle
+    @MainActor
+    static func isTypingInField(_ window: NSWindow) -> Bool {
+        let responder = window.firstResponder
+        return responder is NSText || responder is NSTextField
+    }
 
-        @Environment(\.palette) private var palette
-        @Environment(\.displayScale) private var displayScale
-        @Environment(\.isEnabled) private var isEnabled
-        @Environment(\.isFocused) private var isFocused
-        @State private var hovering = false
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView(frame: .zero)
+        view.isActive = isEnabled
+        view.handle = handle
+        return view
+    }
 
-        private var hovered: Bool { isEnabled && hovering && !active && !configuration.isPressed }
+    func updateNSView(_ view: MonitorView, context: Context) {
+        view.isActive = isEnabled
+        view.handle = handle
+    }
 
-        var body: some View {
-            let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-            configuration.label
-                .font(.ravine(.small, weight: .medium))
-                .foregroundStyle(active || hovered ? palette.ink : palette.ink2)
-                .padding(.horizontal, 8)
-                .frame(minWidth: 26)
-                .frame(height: 26)
-                .machined(active || configuration.isPressed ? .pressed : resting)
-                .overlay {
-                    if hovered {
-                        shape
-                            .fill(palette.hover)
-                            .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1)))
-                            .allowsHitTesting(false)
-                    }
-                }
-                .overlay { FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control) }
-                .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
-                .contentShape(Rectangle())
-                .onHover { hovering = $0 }
-                .ravineAnimation(Motion.hover, value: hovered)
+    static func dismantleNSView(_ view: MonitorView, coordinator: ()) {
+        view.removeMonitor()
+    }
+
+    final class MonitorView: NSView {
+        var isActive = true
+        var handle: (@MainActor (NSEvent, NSWindow) -> Bool)?
+        nonisolated(unsafe) private var monitor: Any?
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
         }
-    }
-}
 
-/// Keeps the button's width while it confirms the copy.
-struct ShellCopyPill: View {
-    let text: String
-    let symbol: String
-    let title: String
-    var maxWidth: CGFloat = 216
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    @State private var copiedAt: ContinuousClock.Instant?
-    @Environment(\.palette) private var palette
-
-    private var showsLeadingSymbol: Bool {
-        !symbol.isEmpty && symbol != "doc.on.doc"
-    }
-
-    var body: some View {
-        Button {
-            Clipboard.copy(text)
-            copiedAt = .now
-        } label: {
-            HStack(spacing: 5) {
-                if showsLeadingSymbol {
-                    Image(systemName: symbol)
-                        .accessibilityHidden(true)
-                }
-                WidthCap(max: maxWidth) {
-                    Text(text)
-                        .font(.ravineMono(.small))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Image(systemName: copiedAt == nil ? "doc.on.doc" : "checkmark")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(copiedAt == nil ? palette.ink3 : palette.ink)
-                    .accessibilityHidden(true)
-            }
-            .opacity(copiedAt == nil ? 1 : 0)
-            .overlay {
-                if copiedAt != nil {
-                    HStack(spacing: 5) {
-                        Image(systemName: "checkmark")
-                        Text("Copied").lineLimit(1)
-                    }
-                }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.isActive, let window = self.window, window.isKeyWindow, event.window === window,
+                      self.handle?(event, window) == true
+                else { return event }
+                return nil
             }
         }
-        .buttonStyle(ShellPillStyle(active: copiedAt != nil))
-        .help(title)
-        .accessibilityLabel("\(title), \(text)")
-        .accessibilityValue(copiedAt == nil ? "" : "Copied")
-        .task(id: copiedAt) {
-            guard copiedAt != nil else { return }
-            do { try await Task.sleep(for: .seconds(1.2)) }
-            catch { return }
-            copiedAt = nil
+
+        fileprivate func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
         }
     }
 }

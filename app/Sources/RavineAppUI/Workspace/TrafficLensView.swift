@@ -10,6 +10,7 @@ struct TrafficLensView: View {
     let store: RavineStore
     let computerId: UInt64
     let scope: ComputerScope
+    var sharedSpan: WorkspaceSpan? = nil
     var externalFilter: String? = nil
     var showsInspector: Bool = true
     var selectedConversationRequest: String? = nil
@@ -22,24 +23,22 @@ struct TrafficLensView: View {
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectionId: String?
+    @State private var cache = TrafficLensCache()
     @Environment(\.palette) private var palette
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
-
-    private var usesExternalControls: Bool { externalFilter != nil }
 
     private var effectiveFilter: String {
         (externalFilter ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
-        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
+        let span = sharedSpan ?? WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
         let whole = SpanWholeness(span)
-        let calls = span.receiptLines
-            .filter { $0.kind == .modelCall || $0.kind == .toolCall }
-            .map(PresentedRecordLine.init)
-        let allConversations = TrafficConversation.build(calls)
+        let versions = WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window)
+        let cached = cache.resolve(computerId: computerId, window: span.window, versions: versions, lines: span.receiptLines)
+        let allConversations = cached.conversations
         let filteredConversations = TrafficConversation.filter(allConversations, query: effectiveFilter)
-        let allRequestsCount = allConversations.reduce(0) { $0 + $1.requests.count }
+        let allRequestsCount = cached.requestCount
         let selectedRequest = resolveSelected(in: filteredConversations)
         let pin = store.feed(computerId).verifyFailure
         let selectionSpan = computeSelectionSpan(selectedRequest)
@@ -54,7 +53,7 @@ struct TrafficLensView: View {
                 Group {
                     if WorkspaceRecordState.blocks(span) {
                         centered(WorkspaceRecordState(store: store, computerId: computerId, span: span))
-                    } else if calls.isEmpty {
+                    } else if !cached.hasCalls {
                         if !whole.mayLackLines {
                             centered(
                                 Text("No calls recorded")
@@ -96,7 +95,7 @@ struct TrafficLensView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(.top, usesExternalControls ? Metrics.lensbarHeight : 0)
+            .padding(.top, Metrics.lensbarHeight)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             SlidingSidePanel(
@@ -184,6 +183,44 @@ struct TrafficLensView: View {
     }
 }
 
+@MainActor
+private final class TrafficLensCache {
+    struct Key: Equatable {
+        let computerId: UInt64
+        let window: WorkspaceWindow
+        let versions: [UInt64]
+        let lineCount: Int
+    }
+
+    struct Snapshot {
+        let hasCalls: Bool
+        let conversations: [TrafficConversation]
+        let requestCount: Int
+    }
+
+    private var cachedKey: Key?
+    private var cached = Snapshot(hasCalls: false, conversations: [], requestCount: 0)
+
+    func resolve(
+        computerId: UInt64,
+        window: WorkspaceWindow,
+        versions: [UInt64],
+        lines: [RecordLine]
+    ) -> Snapshot {
+        let key = Key(computerId: computerId, window: window, versions: versions, lineCount: lines.count)
+        if cachedKey == key { return cached }
+        let calls = lines
+            .filter { $0.kind == .modelCall || $0.kind == .toolCall }
+            .map(PresentedRecordLine.init)
+        let conversations = TrafficConversation.build(calls)
+        let count = conversations.reduce(0) { $0 + $1.requests.count }
+        let next = Snapshot(hasCalls: !calls.isEmpty, conversations: conversations, requestCount: count)
+        cachedKey = key
+        cached = next
+        return next
+    }
+}
+
 // MARK: - Grouping
 
 /// The calls of one conversation, as the lines name it, or the calls that name none.
@@ -259,6 +296,16 @@ enum TrafficFactParser {
         guard let fact = fields["fact"]?.stringValue else { return nil }
         return stringValue(prefix: "conversation=", in: fact)
             ?? stringValue(prefix: "reply_id=", in: fact)
+    }
+
+    static func requestIndex(in fields: [String: JSONValue]) -> String? {
+        if let direct = fields["request"] {
+            let s = WorkspaceRecordText.scalar(direct)
+            if !s.isEmpty { return s }
+        }
+        guard let fact = fields["fact"]?.stringValue else { return nil }
+        return stringValue(prefix: "request=", in: fact)
+            ?? stringValue(prefix: "request_id=", in: fact)
     }
 
     static func model(in fields: [String: JSONValue]) -> String? {
@@ -349,8 +396,8 @@ struct TrafficConversation: Identifiable {
 
             let reqText: String
             let reqKey: String
-            if let reqVal = f["request"] {
-                reqText = WorkspaceRecordText.scalar(reqVal)
+            if let reqIdx = TrafficFactParser.requestIndex(in: f) {
+                reqText = reqIdx
                 reqKey = "r:\(reqText)"
             } else {
                 reqText = "\(line.seq)"
@@ -421,7 +468,7 @@ struct TrafficConversation: Identifiable {
                 if "request \(req.requestText)".lowercased().contains(q) { return true }
                 return req.toolLines.contains { tool in
                     let f = tool.line.fields
-                    let name = f["tool"]?.stringValue ?? ""
+                    let name = TrafficFactParser.tool(in: f) ?? ""
                     let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
                     return name.lowercased().contains(q) || target.lowercased().contains(q)
                 }
@@ -623,64 +670,47 @@ private struct TrafficRequestInspector: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if let request {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(verbatim: "Request \(request.requestText)")
-                            .font(.ravine(.body, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                        Text(request.conversation)
-                            .font(.ravineMono(.small))
-                            .foregroundStyle(palette.ink3)
-                    }
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                } else {
-                    Text("Inspector")
+        WorkbenchInspectorShell(
+            hasSelection: request != nil,
+            onClose: onClose
+        ) {
+            if let request {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: "Request \(request.requestText)")
                         .font(.ravine(.body, weight: .semibold))
                         .foregroundStyle(palette.ink)
+                    Text(request.conversation)
+                        .font(.ravineMono(.small))
+                        .foregroundStyle(palette.ink3)
                 }
-                Spacer(minLength: 8)
-                IconButton(symbol: "xmark", title: "Close inspector (⌘I)", compact: true, action: onClose)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            } else {
+                Text("Inspector")
+                    .font(.ravine(.body, weight: .semibold))
+                    .foregroundStyle(palette.ink)
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 8)
-            .frame(height: Metrics.lensbarHeight)
-            .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let request {
-                        inspectorBody(request)
-                    } else {
-                        Text("Nothing selected")
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.ink3)
-                    }
-                }
-                .padding(.top, 12)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        } content: {
+            if let request {
+                inspectorBody(request)
             }
-            .workspaceHardScrollTop()
         }
-        .background(palette.e1, ignoresSafeAreaEdges: [])
-        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder
     private func inspectorBody(_ request: TrafficRequestEntry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionTitle("Request side")
+            WorkbenchSectionTitle(title: "Request side")
             if let rq = request.reqLine {
                 let f = rq.line.fields
                 VStack(alignment: .leading, spacing: 5) {
                     seqLinkRow("seq", seq: rq.line.seq)
-                    kvRow("provider", request.provider ?? f["provider"]?.stringValue ?? "—")
-                    kvRow("model", request.model ?? f["model"]?.stringValue ?? "—")
-                    kvRow("↑ out", f["bytes_out"]?.uint64Value.map(WorkbenchFormat.bytes) ?? "—")
-                    kvRow("time", RecorderModel.clock(ns: rq.line.timeNs), help: rq.line.timeString)
+                    WorkbenchKeyValueGrid(items: [
+                        .init(key: "provider", value: request.provider ?? f["provider"]?.stringValue ?? "—"),
+                        .init(key: "model", value: request.model ?? f["model"]?.stringValue ?? "—"),
+                        .init(key: "↑ out", value: f["bytes_out"]?.uint64Value.map(WorkbenchFormat.bytes) ?? "—"),
+                        .init(key: "time", value: RecorderModel.clock(ns: rq.line.timeNs), help: rq.line.timeString),
+                    ])
                 }
             } else {
                 Text("No request line in this span.")
@@ -690,15 +720,17 @@ private struct TrafficRequestInspector: View {
         }
 
         VStack(alignment: .leading, spacing: 8) {
-            sectionTitle("Reply side")
+            WorkbenchSectionTitle(title: "Reply side")
             if let rp = request.repLine {
                 let f = rp.line.fields
                 VStack(alignment: .leading, spacing: 5) {
                     seqLinkRow("seq", seq: rp.line.seq)
-                    kvRow("status", f["status"].map(WorkspaceRecordText.scalar) ?? "—")
-                    kvRow("tokens in", (request.tokensIn ?? f["tokens_in"]?.uint64Value).map(WorkbenchFormat.number) ?? "—")
-                    kvRow("tokens out", (request.tokensOut ?? f["tokens_out"]?.uint64Value).map(WorkbenchFormat.number) ?? "—")
-                    kvRow("took", (f["ms"]?.uint64Value ?? f["duration_ms"]?.uint64Value).map(WorkbenchFormat.durationMs) ?? "—")
+                    WorkbenchKeyValueGrid(items: [
+                        .init(key: "status", value: f["status"].map(WorkspaceRecordText.scalar) ?? "—"),
+                        .init(key: "tokens in", value: (request.tokensIn ?? f["tokens_in"]?.uint64Value).map(WorkbenchFormat.number) ?? "—"),
+                        .init(key: "tokens out", value: (request.tokensOut ?? f["tokens_out"]?.uint64Value).map(WorkbenchFormat.number) ?? "—"),
+                        .init(key: "took", value: (f["ms"]?.uint64Value ?? f["duration_ms"]?.uint64Value).map(WorkbenchFormat.durationMs) ?? "—"),
+                    ])
                 }
             } else {
                 Text("No reply line in this span.")
@@ -710,12 +742,7 @@ private struct TrafficRequestInspector: View {
         VStack(alignment: .leading, spacing: 8) {
             let totalCalls = request.toolLines.count
             let recentCalls = TrafficGroup.recentRows(Array(request.toolLines.reversed()))
-            HStack(spacing: 8) {
-                sectionTitle("Tool calls")
-                Text(WorkbenchFormat.number(request.toolRequestCount))
-                    .font(.ravineMono(.caption))
-                    .foregroundStyle(palette.ink3)
-            }
+            WorkbenchSectionTitle(title: "Tool calls", detail: WorkbenchFormat.number(request.toolRequestCount))
             if totalCalls > TrafficGroup.inspectorRowLimit {
                 Text(verbatim: "Showing newest \(TrafficGroup.inspectorRowLimit) of \(totalCalls)")
                     .font(.ravine(.caption))
@@ -744,7 +771,7 @@ private struct TrafficRequestInspector: View {
                             WorkbenchFormat.clock(ns: other.line.timeNs)
                         }
                         let alert = other.kind != .opinion && WorkspaceRecordText.isAlert(other.line)
-                        TrafficToolCallLinkRow(
+                        WorkbenchInspectorLinkRow(
                             seq: other.line.seq,
                             text: detail,
                             trailing: trailing,
@@ -791,85 +818,10 @@ private struct TrafficRequestInspector: View {
         }
     }
 
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title)
-            .font(RavineFonts.font(size: 10.5, weight: .medium))
-            .textCase(.uppercase)
-            .tracking(0.95)
-            .foregroundStyle(palette.ink3)
-    }
-
     private func seqLinkRow(_ key: String, seq: UInt64) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(key)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink3)
-                .frame(width: 86, alignment: .leading)
+        WorkbenchKeyValueRow(key: key) {
             SeqJumpButton(seq: seq) { onJumpToLine?(seq) }
-            Spacer(minLength: 0)
         }
-    }
-
-    private func kvRow(_ key: String, _ value: String, help: String? = nil) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(key)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink3)
-                .frame(width: 86, alignment: .leading)
-                .lineLimit(1)
-            let v = Text(value)
-                .font(.ravineMono(.small))
-                .foregroundStyle(palette.ink)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            if let help { v.help(help) } else { v }
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-private struct TrafficToolCallLinkRow<Rail: View>: View {
-    let seq: UInt64
-    let text: String
-    let trailing: String
-    let action: @MainActor () -> Void
-    @ViewBuilder let rail: () -> Rail
-
-    @State private var hovering = false
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                rail()
-                    .frame(height: 18)
-                Text(WorkbenchFormat.number(seq))
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink3)
-                    .frame(width: 52, alignment: .trailing)
-                Text(text)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                Text(trailing)
-                    .font(.ravineMono(.caption))
-                    .foregroundStyle(palette.ink3)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 26)
-            .background {
-                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-                    .fill(hovering ? palette.e3 : .clear)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, -6)
-        .onHover { hovering = $0 }
     }
 }
 

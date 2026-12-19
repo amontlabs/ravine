@@ -22,15 +22,12 @@ struct GrainKnot: Equatable, Sendable {
     let x: CGFloat
 }
 
-/// Where each moment sits across a bench: between two knots time runs evenly, so a bench can
-/// follow an axis that is not linear in time, such as Overview's, whose checkpoints keep a least
-/// step between them, or the spine's, whose checkpoints are evenly spaced.
+/// Where each moment sits across a bench: between two knots time runs evenly, so a bench can follow an axis that is not linear in time, such as Overview's, whose checkpoints keep a least step between them, or the spine's, whose checkpoints are evenly spaced.
 struct GrainAxis: Equatable, Sendable {
     /// Left to right, time never going back.
     let knots: [GrainKnot]
 
-    /// Keeps the knots that move right and forward in time; a knot that would turn time back or
-    /// sit left of the one before is dropped.
+    /// Keeps the knots that move right and forward in time; a knot that would turn time back or sit left of the one before is dropped.
     init(knots: [GrainKnot]) {
         var kept: [GrainKnot] = []
         for knot in knots {
@@ -45,8 +42,7 @@ struct GrainAxis: Equatable, Sendable {
     var startNs: Int64? { knots.first?.timeNs }
     var endNs: Int64? { knots.last?.timeNs }
 
-    /// The axis with the live end moved to `nowNs` at `x`: the last knot is replaced when it
-    /// already sits at `x`, else one is added after it.
+    /// The axis with the live end moved to `nowNs` at `x`: the last knot is replaced when it already sits at `x`, else one is added after it.
     func withLiveEnd(nowNs: Int64, x: CGFloat) -> GrainAxis {
         var list = knots
         if let last = list.last, abs(last.x - x) < 0.5 { list.removeLast() }
@@ -87,8 +83,7 @@ struct GrainAxis: Equatable, Sendable {
         return a.timeNs &+ Int64(bitPattern: delta)
     }
 
-    /// How long the live end takes to move one whole point: the time one point of the last
-    /// interval stands for. Nil when there is no last interval.
+    /// How long the live end takes to move one whole point: the time one point of the last interval stands for.
     var nanosecondsPerPointAtEnd: Double? {
         guard knots.count >= 2 else { return nil }
         let a = knots[knots.count - 2], b = knots[knots.count - 1]
@@ -100,8 +95,7 @@ struct GrainAxis: Equatable, Sendable {
 
 // MARK: - Sources
 
-/// Grain to draw on a bench, between two moments when given: a computer's own record, or the
-/// part of a computer it was forked from that lies on its way, drawn fainter.
+/// Grain to draw on a bench, between two moments when given: a computer's own record, or the part of a computer it was forked from that lies on its way, drawn fainter.
 struct GrainBenchSource: Sendable {
     let series: GrainSeries
     var fromNs: Int64?
@@ -125,6 +119,10 @@ struct GrainBenchStyle: Equatable, Sendable {
     var bandBottom: CGFloat
     /// Draws an amber tick in the Report stratum where the record has a gap.
     var drawsGapTicks = true
+    /// Draws Host refused `=` and Report unreadable/gap overlays inside the stratum bitmap.
+    var drawsStratumAnnotations = true
+    /// Floors column x positions to whole points (used by the 58pt Optical Spine).
+    var roundsColumnXDown = false
     /// How opaque a mark of the computer's own record and one of a computer it was forked from are.
     var ownAlpha: CGFloat = 0.86
     var ancestorAlpha: CGFloat = 0.42
@@ -136,8 +134,13 @@ struct GrainBenchStyle: Equatable, Sendable {
         strataTop: DesignGeometry.GrainBench.strataTop, pitch: DesignGeometry.GrainBench.stratumPitch,
         barHeights: [2, 3, 4], bandBottom: DesignGeometry.GrainBench.scaleTop)
 
-    /// How much of the bench the lens leaves at full strength: all of it for Record, the
-    /// strata it reads for the others.
+    /// Pure density-mark strata for `OpticalSpineCanvasNSView` (annotations live on `chromeLayer`).
+    static let opticalSpine = GrainBenchStyle(
+        strataTop: DesignGeometry.GrainBench.strataTop, pitch: DesignGeometry.GrainBench.stratumPitch,
+        barHeights: [2, 3, 4], bandBottom: DesignGeometry.GrainBench.scaleTop,
+        drawsGapTicks: false, drawsStratumAnnotations: false, roundsColumnXDown: true)
+
+    /// How much of the bench the lens leaves at full strength: all of it for Record, the strata it reads for the others.
     static func emphasizedStrata(for lens: ComputerLens) -> IndexSet? {
         switch lens {
         case .record: nil
@@ -147,8 +150,7 @@ struct GrainBenchStyle: Equatable, Sendable {
         }
     }
 
-    /// The opacity of each stratum's layer with `emphasized` set: every one full when nil, the
-    /// others dimmed as the workbench's `EMPH` dims them.
+    /// The opacity of each stratum's layer with `emphasized` set: every one full when nil, the others dimmed as the workbench's `EMPH` dims them.
     static func opacities(emphasized: IndexSet?) -> [Float] {
         (0..<DesignGeometry.GrainBench.strataCount).map {
             emphasized == nil || emphasized!.contains($0) ? 1 : 0.4
@@ -163,8 +165,7 @@ struct GrainBenchStyle: Equatable, Sendable {
 
 // MARK: - Projection
 
-/// The grain of a bench in columns: for each column its x, the density of each stratum of the
-/// computer's own record and of those it was forked from, and the marks it holds.
+/// The grain of a bench in columns: for each column its x, the density of each stratum of the computer's own record and of those it was forked from, and the marks it holds.
 struct GrainBenchColumns: Equatable, Sendable {
     var xs: [CGFloat] = []
     /// Indexed by stratum, then column.
@@ -177,8 +178,7 @@ struct GrainBenchColumns: Equatable, Sendable {
 
     var count: Int { xs.count }
 
-    /// Projects every source onto `axis`, one column per `columnPitch` points of each interval
-    /// between two knots. A moment on a knot is counted once, in the interval it starts.
+    /// Projects every source onto `axis`, one column per `columnPitch` points of each interval between two knots.
     static func project(sources: [GrainBenchSource], axis: GrainAxis, columnPitch: CGFloat) -> GrainBenchColumns {
         var out = GrainBenchColumns()
         let knots = axis.knots
@@ -263,8 +263,7 @@ enum GrainBenchRaster {
         return count == 1 ? heights[0] : count <= 3 ? heights[1] : heights[2]
     }
 
-    /// The image of stratum `stratum`, `width` points wide at `scale`, or nil when it is empty
-    /// of size. Drawn with the top of the image at the top of the stratum.
+    /// The image of stratum `stratum`, `width` points wide at `scale`, or nil when it is empty of size.
     static func image(
         stratum: Int, columns: GrainBenchColumns, style: GrainBenchStyle, palette: Palette, width: CGFloat, scale: CGFloat
     ) -> CGImage? {
@@ -290,9 +289,11 @@ enum GrainBenchRaster {
         if stratum < 4 {
             for (counts, alpha) in [(columns.ancestor[stratum], style.ancestorAlpha), (columns.own[stratum], style.ownAlpha)] {
                 var rects: [CGRect] = []
+                rects.reserveCapacity(columns.count / 2)
                 for (column, n) in counts.enumerated() where n > 0 {
                     let h = barHeight(n, style: style)
-                    rects.append(CGRect(x: columns.xs[column], y: mid - h / 2, width: 1, height: h))
+                    let x = style.roundsColumnXDown ? columns.xs[column].rounded(.down) : columns.xs[column]
+                    rects.append(CGRect(x: x, y: mid - h / 2, width: 1, height: h))
                 }
                 fill(rects, ink.opacity(Double(alpha)))
             }
@@ -300,11 +301,15 @@ enum GrainBenchRaster {
             // Reports are what a program said and nobody checked: dotted specks.
             var rects: [CGRect] = []
             for column in 0..<columns.count where columns.own[4][column] + columns.ancestor[4][column] > 0 {
-                let x = columns.xs[column]
+                let x = style.roundsColumnXDown ? columns.xs[column].rounded(.down) : columns.xs[column]
                 rects.append(CGRect(x: x, y: mid - 1.5, width: 1, height: 1))
                 rects.append(CGRect(x: x, y: mid + 0.5, width: 1, height: 1))
             }
             fill(rects, ink.opacity(0.9))
+        }
+
+        guard style.drawsStratumAnnotations else {
+            return ctx.makeImage()
         }
 
         if stratum == 3 {
@@ -355,8 +360,7 @@ struct GrainCaliper: Equatable, Sendable {
     var upper: CGFloat { max(a, b) }
 }
 
-/// What a pointer at `x` on a bench takes hold of: a caliper's left or right handle, the span
-/// between them to slide it, or the bench outside them to sweep a new span.
+/// What a pointer at `x` on a bench takes hold of: a caliper's left or right handle, the span between them to slide it, or the bench outside them to sweep a new span.
 enum GrainCaliperHit: Equatable, Sendable {
     case a, b, slide, sweep
 
@@ -381,8 +385,7 @@ enum GrainBenchOverlayGeometry {
         CGRect(x: caliper.lower, y: 0, width: max(0, caliper.upper - caliper.lower), height: style.bandBottom)
     }
 
-    /// Two calipers: a hairline along the top and bottom of the span, a 2pt edge at each end
-    /// and a handle bar standing across the strata.
+    /// Two calipers: a hairline along the top and bottom of the span, a 2pt edge at each end and a handle bar standing across the strata.
     static func caliperPath(_ caliper: GrainCaliper, style: GrainBenchStyle, scale: CGFloat) -> CGPath {
         let path = CGMutablePath()
         let a = crisp(caliper.lower, scale: scale), b = crisp(caliper.upper, scale: scale)
@@ -423,8 +426,7 @@ enum GrainBenchOverlayGeometry {
         return path
     }
 
-    /// A carmine tack at `x` and a broken carmine rail from `x` to `endX`, marking where record
-    /// verification first failed.
+    /// A carmine tack at `x` and a broken carmine rail from `x` to `endX`, marking where record verification first failed.
     static func verifyFailPath(x: CGFloat, endX: CGFloat, style: GrainBenchStyle, scale: CGFloat) -> CGPath {
         let path = CGMutablePath()
         let cx = crisp(x, scale: scale)
@@ -456,8 +458,7 @@ enum GrainBenchOverlayGeometry {
 
 // MARK: - Live end
 
-/// When a live bench draws next: once its live end has moved one whole point, never sooner than
-/// `minimumSeconds` and never later than `maximumSeconds`.
+/// When a live bench draws next: once its live end has moved one whole point, never sooner than `minimumSeconds` and never later than `maximumSeconds`.
 enum GrainBenchClock {
     static let minimumSeconds: Double = 0.5
     static let maximumSeconds: Double = 60
@@ -497,28 +498,6 @@ struct GrainBenchContent {
 
     var resolvedEmphasizedStrata: IndexSet? {
         emphasizedStrata ?? emphasizedStratum.map { IndexSet(integer: $0) }
-    }
-}
-
-/// A grain bench in SwiftUI, drawn by `GrainBenchNSView`. It takes no clicks: the view it sits
-/// under handles the pointer.
-struct GrainBenchLayerView: NSViewRepresentable {
-    let content: GrainBenchContent
-
-    func makeNSView(context: Context) -> GrainBenchNSView {
-        let view = GrainBenchNSView()
-        view.palette = context.environment.palette
-        view.apply(content)
-        return view
-    }
-
-    func updateNSView(_ view: GrainBenchNSView, context: Context) {
-        view.palette = context.environment.palette
-        view.apply(content)
-    }
-
-    static func dismantleNSView(_ view: GrainBenchNSView, coordinator: ()) {
-        view.tearDown()
     }
 }
 
@@ -633,8 +612,7 @@ final class GrainBenchNSView: NSView {
 
     // MARK: Content
 
-    /// Takes what SwiftUI hands over. The grain is drawn again only when what it is drawn from
-    /// changed; a lens moves opacities and an overlay moves shapes.
+    /// Takes what SwiftUI hands over.
     func apply(_ next: GrainBenchContent) {
         let wasInitialized = hasContent
         let old = content
@@ -786,7 +764,6 @@ final class GrainBenchNSView: NSView {
     }
 
     /// Sleeps once until the live end has moved one whole point, then draws and sleeps again.
-    /// Nothing is scheduled for a bench that is not live or not on screen.
     func scheduleRefresh() {
         refreshTask?.cancel()
         refreshTask = nil
@@ -914,9 +891,9 @@ struct OpticalSpineModel {
     let sources: [GrainBenchSource]
     let grainVersion: UInt64
     let gapTimesNs: [Int64]
-    let activeLens: ComputerLens
+    var activeLens: ComputerLens
     let activeSpan: ReceiptSpan?
-    let selectedLineSpan: SelectedRecordTimeSpan?
+    var selectedLineSpan: SelectedRecordTimeSpan?
     let verifyFailTimeNs: Int64?
     let verifyFailSeq: UInt64?
     let recorderBehind: Bool
@@ -954,11 +931,6 @@ struct OpticalSpineCanvasView: NSViewRepresentable {
 }
 
 /// Dual-layer CoreGraphics + CALayer 58pt Optical Spine canvas matching `design/workbench/index.html`.
-///
-/// Static layers (`backdropLayer`, 5 `stratumLayers`, `chromeLayer`) rasterize into cached
-/// `CGImage`s only when their inputs change; lens switches adjust only `stratumLayers[i].opacity`,
-/// and 120fps pointer hover, caliper dragging, sweep boxes, and selection timing needles update
-/// solely `CAShapeLayer` paths without re-rasterizing any bitmap.
 @MainActor
 final class OpticalSpineCanvasNSView: NSView {
     var palette: Palette? {
@@ -1009,6 +981,16 @@ final class OpticalSpineCanvasNSView: NSView {
             throughNs = s.throughNs
             isAncestor = s.isAncestor
         }
+    }
+
+    private struct BackdropKey: Equatable {
+        let computerId: UInt64
+        let t0Ns: Int64
+        let t1Ns: Int64
+        let lineage: [OpticalSpineSegment]
+        let width: Int
+        let scale: CGFloat
+        let palette: Palette
     }
 
     private struct StrataKey: Equatable {
@@ -1063,10 +1045,16 @@ final class OpticalSpineCanvasNSView: NSView {
         }
     }
 
+    private var cachedBackdropKey: BackdropKey?
     private var cachedStrataKey: StrataKey?
     private var cachedChromeKey: ChromeKey?
     private var cachedColumns = GrainBenchColumns()
     private var appliedLens: ComputerLens?
+
+    private static let liveTickIntervalNs: Int64 = 1_000_000_000
+    private static func quantizedNowNs() -> Int64 {
+        (GrainBenchClock.nowNs() / liveTickIntervalNs) * liveTickIntervalNs
+    }
 
     private static let padLeft = DesignGeometry.GrainBench.padLeft
     private static let padRight = DesignGeometry.GrainBench.padRight
@@ -1131,9 +1119,6 @@ final class OpticalSpineCanvasNSView: NSView {
     }
 
     /// Converts an AppKit event location into `root`'s top-left coordinate space.
-    /// `OpticalSpineCanvasNSView` keeps the default unflipped backing layer and flips `root` once
-    /// (matching `GrainBenchNSView` and `OverviewTimelineCanvasNSView`) so all `CGImage` strata
-    /// and `CAShapeLayer` overlays share top-left coordinates without double-flipping.
     private func topLeftPoint(for event: NSEvent) -> CGPoint {
         let raw = convert(event.locationInWindow, from: nil)
         return CGPoint(x: raw.x, y: bounds.height - raw.y)
@@ -1157,8 +1142,15 @@ final class OpticalSpineCanvasNSView: NSView {
         if let drag = activeDrag, drag.markSignature != next.marks.map(\.id) {
             cancelActiveDrag()
         }
-        if old?.computerId != next.computerId || old?.isLive != next.isLive || old?.grainVersion != next.grainVersion {
-            liveNowNs = nil
+        if old?.computerId != next.computerId || old?.isLive != next.isLive {
+            liveNowNs = next.isLive ? Self.quantizedNowNs() : nil
+        } else if next.isLive {
+            let quantized = Self.quantizedNowNs()
+            if let cur = liveNowNs {
+                if quantized > cur { liveNowNs = quantized }
+            } else {
+                liveNowNs = quantized
+            }
         }
         if appliedLens != next.activeLens {
             applyLensEmphasis(next.activeLens)
@@ -1178,6 +1170,7 @@ final class OpticalSpineCanvasNSView: NSView {
     }
 
     private func invalidateStatic() {
+        cachedBackdropKey = nil
         cachedStrataKey = nil
         cachedChromeKey = nil
     }
@@ -1188,7 +1181,7 @@ final class OpticalSpineCanvasNSView: NSView {
         let t0 = m.t0Ns
         let baseEnd: Int64
         if m.isLive {
-            let now = liveNowNs ?? GrainBenchClock.nowNs()
+            let now = liveNowNs ?? Self.quantizedNowNs()
             liveNowNs = now
             baseEnd = max(m.t1Ns, now)
         } else {
@@ -1270,6 +1263,9 @@ final class OpticalSpineCanvasNSView: NSView {
         let (t0, t1) = resolvedTimeBounds(for: m)
         let span = effectiveSpan(for: m)
 
+        let backdropKey = BackdropKey(
+            computerId: m.computerId, t0Ns: t0, t1Ns: t1, lineage: m.lineage,
+            width: intWidth, scale: scale, palette: palette)
         let strataKey = StrataKey(
             computerId: m.computerId, grainVersion: m.grainVersion, t0Ns: t0, t1Ns: t1,
             ownStartNs: m.ownStartNs, lineage: m.lineage, sources: m.sources.map(SourceKey.init),
@@ -1279,12 +1275,20 @@ final class OpticalSpineCanvasNSView: NSView {
             verifyFailTimeNs: m.verifyFailTimeNs, verifyFailSeq: m.verifyFailSeq,
             recorderBehind: m.recorderBehind, recorderBehindFromNs: m.recorderBehindFromNs)
 
+        let needsBackdrop = backdropKey != cachedBackdropKey
         let needsStrata = strataKey != cachedStrataKey
         let needsChrome = needsStrata || chromeKey != cachedChromeKey
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         root.frame = bounds
+
+        if needsBackdrop {
+            cachedBackdropKey = backdropKey
+            backdropLayer.frame = CGRect(x: 0, y: 0, width: width, height: Self.benchHeight)
+            backdropLayer.contentsScale = scale
+            backdropLayer.contents = renderBackdrop(m: m, t0: t0, t1: t1, width: width, scale: scale, palette: palette)
+        }
 
         if needsStrata {
             cachedStrataKey = strataKey
@@ -1295,17 +1299,15 @@ final class OpticalSpineCanvasNSView: NSView {
             let columns = GrainBenchColumns.project(sources: m.sources, axis: axis, columnPitch: 2)
             cachedColumns = columns
 
-            backdropLayer.frame = CGRect(x: 0, y: 0, width: width, height: Self.benchHeight)
-            backdropLayer.contentsScale = scale
-            backdropLayer.contents = renderBackdrop(m: m, t0: t0, t1: t1, width: width, scale: scale, palette: palette)
-
             for st in 0..<DesignGeometry.GrainBench.strataCount {
                 let layer = stratumLayers[st]
                 layer.frame = CGRect(
                     x: 0, y: Self.strataTop + CGFloat(st) * Self.stratumPitch,
                     width: width, height: Self.stratumPitch)
                 layer.contentsScale = scale
-                layer.contents = renderStratum(st: st, columns: columns, width: width, scale: scale, palette: palette)
+                layer.contents = GrainBenchRaster.image(
+                    stratum: st, columns: columns, style: .opticalSpine,
+                    palette: palette, width: width, scale: scale)
             }
             applyLensEmphasis(m.activeLens)
         }
@@ -1350,43 +1352,6 @@ final class OpticalSpineCanvasNSView: NSView {
         }
         ctx.setFillColor(palette.swatch(.e0).cgColor)
         ctx.fill(CGRect(x: 0, y: Self.scaleTop, width: width, height: Self.benchHeight - Self.scaleTop))
-        return ctx.makeImage()
-    }
-
-    private func renderStratum(
-        st: Int, columns: GrainBenchColumns, width: CGFloat, scale: CGFloat, palette: Palette
-    ) -> CGImage? {
-        guard let ctx = makeBitmapContext(width: width, height: Self.stratumPitch, scale: scale) else { return nil }
-        let mid = Self.stratumPitch / 2
-        let ink = palette.swatch(.ink)
-
-        if st < 4 {
-            for (counts, alpha) in [(columns.ancestor[st], 0.42), (columns.own[st], 0.86)] {
-                var rects: [CGRect] = []
-                rects.reserveCapacity(columns.count / 2)
-                for col in 0..<columns.count {
-                    let n = counts[col]
-                    guard n > 0 else { continue }
-                    let h: CGFloat = n == 1 ? 2 : (n <= 3 ? 3 : 4)
-                    rects.append(CGRect(x: columns.xs[col].rounded(.down), y: mid - h / 2, width: 1, height: h))
-                }
-                if !rects.isEmpty {
-                    ctx.setFillColor(ink.opacity(alpha).cgColor)
-                    ctx.fill(rects)
-                }
-            }
-        } else {
-            var rects: [CGRect] = []
-            for col in 0..<columns.count where columns.own[4][col] + columns.ancestor[4][col] > 0 {
-                let cx = columns.xs[col].rounded(.down)
-                rects.append(CGRect(x: cx, y: mid - 1.5, width: 1, height: 1))
-                rects.append(CGRect(x: cx, y: mid + 0.5, width: 1, height: 1))
-            }
-            if !rects.isEmpty {
-                ctx.setFillColor(ink.opacity(0.9).cgColor)
-                ctx.fill(rects)
-            }
-        }
         return ctx.makeImage()
     }
 
@@ -2125,7 +2090,7 @@ final class OpticalSpineCanvasNSView: NSView {
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, !Task.isCancelled else { return }
             self.refreshTask = nil
-            self.liveNowNs = GrainBenchClock.nowNs()
+            self.liveNowNs = Self.quantizedNowNs()
             self.updateAllLayers()
             self.scheduleLiveRefresh()
         }
@@ -2177,7 +2142,7 @@ final class OpticalSpineCanvasNSView: NSView {
 
     @objc private func windowOcclusionChanged(_ note: Notification) {
         if isVisibleOnScreen, model?.isLive == true {
-            liveNowNs = GrainBenchClock.nowNs()
+            liveNowNs = Self.quantizedNowNs()
             updateAllLayers()
         }
         scheduleLiveRefresh()

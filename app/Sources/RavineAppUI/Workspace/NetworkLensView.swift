@@ -10,8 +10,7 @@ struct NetworkLensView: View {
     let store: RavineStore
     let computerId: UInt64
     let scope: ComputerScope
-    var openBoundary: (@MainActor () -> Void)? = nil
-    var focusFilterTrigger: UUID? = nil
+    var sharedSpan: WorkspaceSpan? = nil
     var externalFilter: String? = nil
     var showsInspector: Bool = true
     var selectedHostRequest: String? = nil
@@ -24,18 +23,18 @@ struct NetworkLensView: View {
     var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectedHost: String?
-    @State private var query = ""
+    @State private var cache = NetworkLensCache()
     @Environment(\.palette) private var palette
     @Environment(\.shellState) private var shell
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
 
-    private var usesExternalControls: Bool { externalFilter != nil }
-    private var effectiveQuery: String { externalFilter ?? query }
+    private var effectiveQuery: String { externalFilter ?? "" }
 
     var body: some View {
-        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
+        let span = sharedSpan ?? WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
         let whole = SpanWholeness(span)
-        let all = NetworkHostTally.of(span.receiptLines)
+        let versions = WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window)
+        let all = cache.resolve(computerId: computerId, window: span.window, versions: versions, lines: span.receiptLines)
         let shown = NetworkHostTally.filter(all, query: effectiveQuery)
         let selected = shown.first { $0.host == selectedHost } ?? shown.first
         let selectionSpan = computeSelectionSpan(selected)
@@ -44,10 +43,6 @@ struct NetworkLensView: View {
             if store.projection?.computer(computerId) != nil {
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        if !usesExternalControls {
-                            toolbar(hasHosts: !all.isEmpty)
-                            Hairline()
-                        }
                         WorkspaceSpanNotices(span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)
                         if WorkspaceRecordState.blocks(span) {
                             WorkspaceRecordState(store: store, computerId: computerId, span: span)
@@ -84,13 +79,12 @@ struct NetworkLensView: View {
                                     onOpenInspector?()
                                 },
                                 onClearFilter: {
-                                    query = ""
                                     onClearFilter?()
                                 })
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }
-                    .padding(.top, usesExternalControls ? Metrics.lensbarHeight : 0)
+                    .padding(.top, Metrics.lensbarHeight)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     SlidingSidePanel(
@@ -105,11 +99,7 @@ struct NetworkLensView: View {
                             entry: selected,
                             whole: whole,
                             onOpenBoundary: { host in
-                                if let shell {
-                                    shell.openBoundary(for: computerId, highlightingHost: host)
-                                } else {
-                                    openBoundary?()
-                                }
+                                shell?.openBoundary(for: computerId, highlightingHost: host)
                             },
                             onClose: {
                                 if let onCloseInspector {
@@ -162,28 +152,32 @@ struct NetworkLensView: View {
         let cid: UInt64 = if case .computer(let c) = line.computer { c } else { computerId }
         return SelectedRecordTimeSpan(computerId: cid, startNs: line.timeNs, endNs: line.timeNs)
     }
+}
 
-    private func toolbar(hasHosts: Bool) -> some View {
-        HStack(spacing: 8) {
-            Text(scope.isLive ? "Hosts reached" : "Hosts reached in this receipt")
-                .font(.ravine(.small, weight: .semibold))
-                .foregroundStyle(palette.ink2)
-            if hasHosts {
-                WorkspaceFilterField(placeholder: "Filter hosts", text: $query, monospaced: true, focusTrigger: focusFilterTrigger)
-                    .frame(maxWidth: 220)
-            }
-            Spacer(minLength: 8)
-            ActionButton(title: "Open boundary", symbol: "network", role: .secondary, size: .compact) {
-                if let shell {
-                    shell.openBoundary(for: computerId, highlightingHost: selectedHost)
-                } else {
-                    openBoundary?()
-                }
-            }
-            .help("Network mode, hosts, ports and secrets")
-        }
-        .padding(.horizontal, WorkspaceMetrics.gutter)
-        .frame(height: WorkspaceMetrics.subBarHeight)
+@MainActor
+private final class NetworkLensCache {
+    struct Key: Equatable {
+        let computerId: UInt64
+        let window: WorkspaceWindow
+        let versions: [UInt64]
+        let lineCount: Int
+    }
+
+    private var cachedKey: Key?
+    private var cachedEntries: [NetworkHostTally.Entry] = []
+
+    func resolve(
+        computerId: UInt64,
+        window: WorkspaceWindow,
+        versions: [UInt64],
+        lines: [RecordLine]
+    ) -> [NetworkHostTally.Entry] {
+        let key = Key(computerId: computerId, window: window, versions: versions, lineCount: lines.count)
+        if cachedKey == key { return cachedEntries }
+        let built = NetworkHostTally.of(lines)
+        cachedKey = key
+        cachedEntries = built
+        return built
     }
 }
 
@@ -422,45 +416,27 @@ private struct NetworkHostInspector: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if let entry {
-                    Text(entry.host)
-                        .font(RavineFonts.monoFont(size: 12.5, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                } else {
-                    Text("Inspector")
-                        .font(.ravine(.body, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                }
-                Spacer(minLength: 8)
-                IconButton(symbol: "xmark", title: "Close inspector (⌘I)", compact: true, action: onClose)
+        WorkbenchInspectorShell(
+            hasSelection: entry != nil,
+            onClose: onClose
+        ) {
+            if let entry {
+                Text(entry.host)
+                    .font(RavineFonts.monoFont(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            } else {
+                Text("Inspector")
+                    .font(.ravine(.body, weight: .semibold))
+                    .foregroundStyle(palette.ink)
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 8)
-            .frame(height: Metrics.lensbarHeight)
-            .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let entry {
-                        inspectorBody(entry)
-                    } else {
-                        Text("Nothing selected")
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.ink3)
-                    }
-                }
-                .padding(.top, 12)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        } content: {
+            if let entry {
+                inspectorBody(entry)
             }
-            .workspaceHardScrollTop()
         }
-        .background(palette.e1, ignoresSafeAreaEdges: [])
     }
 
     @ViewBuilder
@@ -496,13 +472,7 @@ private struct NetworkHostInspector: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("CONNECTIONS")
-                    .font(RavineFonts.font(size: 10.5, weight: .medium))
-                    .tracking(0.95)
-                    .foregroundStyle(palette.ink3)
-                Text(WorkbenchFormat.number(totalLines))
-                    .font(.ravineMono(.caption))
-                    .foregroundStyle(palette.ink3)
+                WorkbenchSectionTitle(title: "CONNECTIONS", detail: WorkbenchFormat.number(totalLines))
                 if totalLines > NetworkHostTally.inspectorLineLimit {
                     Text(verbatim: "· last \(NetworkHostTally.inspectorLineLimit)")
                         .font(RavineFonts.font(size: 10.5))
@@ -510,8 +480,6 @@ private struct NetworkHostInspector: View {
                 }
             }
             LazyVStack(alignment: .leading, spacing: 0) {
-                // Keyed by RecordLineID(scope: computer, seq: seq) via PresentedRecordLine so
-                // cross-computer fork receipts never collide on seq.
                 ForEach(recentLines) { presented in
                     let line = presented.line
                     let refused = line.fields["denied"]?.boolValue == true
@@ -581,26 +549,6 @@ enum SettingsFreshness: Equatable {
         case .now: "As the engine has it now"
         case .reading: "Reading the engine's state again"
         case .offline: "Last read from the engine"
-        }
-    }
-}
-
-extension PortKind {
-    var workspaceTitle: String {
-        switch self {
-        case .forward: "Forward"
-        case .oneshotCallback: "One-shot callback"
-        case .preview: "Preview"
-        }
-    }
-}
-
-extension PortState {
-    var workspaceTitle: String {
-        switch self {
-        case .opening: "Opening"
-        case .open: "Open"
-        case .closing: "Closing"
         }
     }
 }

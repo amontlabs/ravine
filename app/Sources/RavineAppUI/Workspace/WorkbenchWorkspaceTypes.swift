@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import RavineAppCore
 import RavineClient
+import SwiftUI
 
 /// The eight line kinds in the workbench Kinds menu (`design/copy.json`).
 enum RecordKindFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
@@ -117,13 +118,25 @@ enum WorkbenchFormat {
         return out
     }
 
-    static func bytes(_ value: UInt64) -> String {
-        if value < 1_000 { return "\(value) B" }
-        if value < 1_000_000 {
-            let kb = Double(value) / 1_000
-            return kb < 10 ? String(format: "%.1f KB", kb) : String(format: "%.0f KB", kb)
+    private static let units = ["KB", "MB", "GB", "TB", "PB", "EB"]
+    private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    static func formatBytes(_ value: UInt64, trimZero: Bool) -> String {
+        guard value >= 1_000 else { return "\(value) B" }
+        var scaled = Double(value) / 1_000
+        var unit = 0
+        while scaled >= 999.95, unit < units.count - 1 {
+            scaled /= 1_000
+            unit += 1
         }
-        return String(format: "%.1f MB", Double(value) / 1_000_000)
+        let threshold: Double = trimZero ? 99.95 : (unit == 0 ? 10 : 99.95)
+        let formatted = scaled < threshold ? String(format: "%.1f", scaled) : String(format: "%.0f", scaled)
+        let out = (trimZero && formatted.hasSuffix(".0")) ? String(formatted.dropLast(2)) : formatted
+        return "\(out) \(units[unit])"
+    }
+
+    static func bytes(_ value: UInt64) -> String {
+        formatBytes(value, trimZero: false)
     }
 
     static func signedBytes(_ delta: Int64) -> String {
@@ -148,36 +161,59 @@ enum WorkbenchFormat {
         gapPrefixed(number(value), count: value > 0 ? 1 : 0, hasGap: hasGap)
     }
 
-    /// Local `HH:MM:SS.mmm` using lock-free `localtime_r`.
+    private static func localParts(ns: Int64) -> (tm: Darwin.tm, ms: Int) {
+        let totalMs = ns >= 0 ? ns / 1_000_000 : -((-ns + 999_999) / 1_000_000)
+        let ms = Int(((totalMs % 1_000) + 1_000) % 1_000)
+        var secs = time_t((totalMs - Int64(ms)) / 1_000)
+        var broken = Darwin.tm()
+        localtime_r(&secs, &broken)
+        return (broken, ms)
+    }
+
+    /// Local `HH:MM:SS.mmm` using lock-free `localtime_r` and whole-number millisecond math.
     static func clockWithMillis(ns: Int64) -> String {
-        var secs = time_t(ns / 1_000_000_000)
-        var rem = ns % 1_000_000_000
-        if rem < 0 {
-            secs -= 1
-            rem += 1_000_000_000
-        }
-        let ms = Int(rem / 1_000_000)
-        var tm = Darwin.tm()
-        localtime_r(&secs, &tm)
-        return String(format: "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec, ms)
+        let (tm, ms) = localParts(ns: ns)
+        let h = Int(tm.tm_hour), m = Int(tm.tm_min), s = Int(tm.tm_sec)
+        let z: UInt8 = 48
+        let utf8: [UInt8] = [
+            z &+ UInt8(h / 10), z &+ UInt8(h % 10), 58,
+            z &+ UInt8(m / 10), z &+ UInt8(m % 10), 58,
+            z &+ UInt8(s / 10), z &+ UInt8(s % 10), 46,
+            z &+ UInt8(ms / 100), z &+ UInt8((ms / 10) % 10), z &+ UInt8(ms % 10),
+        ]
+        return String(decoding: utf8, as: UTF8.self)
     }
 
     /// Local `HH:MM:SS`.
     static func clock(ns: Int64) -> String {
-        var secs = time_t(ns / 1_000_000_000)
-        if ns % 1_000_000_000 < 0 { secs -= 1 }
-        var tm = Darwin.tm()
-        localtime_r(&secs, &tm)
-        return String(format: "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec)
+        let (tm, _) = localParts(ns: ns)
+        let h = Int(tm.tm_hour), m = Int(tm.tm_min), s = Int(tm.tm_sec)
+        let z: UInt8 = 48
+        let utf8: [UInt8] = [
+            z &+ UInt8(h / 10), z &+ UInt8(h % 10), 58,
+            z &+ UInt8(m / 10), z &+ UInt8(m % 10), 58,
+            z &+ UInt8(s / 10), z &+ UInt8(s % 10),
+        ]
+        return String(decoding: utf8, as: UTF8.self)
     }
 
     /// Local `HH:MM`.
     static func hourMinute(ns: Int64) -> String {
-        var secs = time_t(ns / 1_000_000_000)
-        if ns % 1_000_000_000 < 0 { secs -= 1 }
-        var tm = Darwin.tm()
-        localtime_r(&secs, &tm)
-        return String(format: "%02d:%02d", tm.tm_hour, tm.tm_min)
+        let (tm, _) = localParts(ns: ns)
+        let h = Int(tm.tm_hour), m = Int(tm.tm_min)
+        let z: UInt8 = 48
+        let utf8: [UInt8] = [
+            z &+ UInt8(h / 10), z &+ UInt8(h % 10), 58,
+            z &+ UInt8(m / 10), z &+ UInt8(m % 10),
+        ]
+        return String(decoding: utf8, as: UTF8.self)
+    }
+
+    /// Local `4 Dec 14:02` using lock-free `localtime_r`.
+    static func day(ns: Int64) -> String {
+        let (tm, _) = localParts(ns: ns)
+        let month = months[max(0, min(11, Int(tm.tm_mon)))]
+        return "\(tm.tm_mday) \(month) \(hourMinute(ns: ns))"
     }
 
     /// Right-aligned per-line metric matching `lineMetric(l)` in `design/workbench/index.html`.
@@ -249,5 +285,174 @@ private extension JSONValue {
         case .double(let d) where d >= 0: UInt64(d)
         default: nil
         }
+    }
+}
+
+// MARK: - Shared Workbench Inspector Primitives
+
+/// Shared 340pt sliding Inspector shell (`e1` surface, 36pt header with bottom hairline and close
+/// button, hard-top-edge scroll body, and empty placeholder) used across Record, Diff, Network, and Traffic.
+struct WorkbenchInspectorShell<Header: View, Content: View>: View {
+    let hasSelection: Bool
+    var emptyText: String = "Nothing selected"
+    let onClose: @MainActor () -> Void
+    @ViewBuilder var header: Header
+    @ViewBuilder var content: Content
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if hasSelection {
+                    header
+                } else {
+                    Text("Inspector")
+                        .font(.ravine(.body, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                }
+                Spacer(minLength: 8)
+                IconButton(symbol: "xmark", title: "Close inspector (⌘I)", compact: true, action: onClose)
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .frame(height: Metrics.lensbarHeight)
+            .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if hasSelection {
+                        content
+                    } else {
+                        Text(emptyText)
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.ink3)
+                    }
+                }
+                .padding(.top, 12)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .workspaceHardScrollTop()
+        }
+        .background(palette.e1, ignoresSafeAreaEdges: [])
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Shared 86pt-label key-value row and grid used across all 4 lens inspectors.
+struct WorkbenchKeyValueRow<Value: View>: View {
+    let key: String
+    @ViewBuilder var value: Value
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(key)
+                .font(.ravine(.small))
+                .foregroundStyle(palette.ink3)
+                .frame(width: 86, alignment: .leading)
+                .lineLimit(1)
+            value
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+struct WorkbenchKeyValueGrid: View {
+    struct Item {
+        let key: String
+        let value: String
+        var isAlert: Bool = false
+        var isSans: Bool = false
+        var help: String? = nil
+    }
+
+    let items: [Item]
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, row in
+                WorkbenchKeyValueRow(key: row.key) {
+                    let text = Text(row.value)
+                        .font(row.isSans ? .ravine(.small) : .ravineMono(.small))
+                        .foregroundStyle(row.isAlert ? palette.carmine : palette.ink)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let help = row.help {
+                        text.help(help)
+                    } else {
+                        text
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Clickable 26pt row shared by Record, Diff, Network, and Traffic inspectors (`.lk`).
+struct WorkbenchInspectorLinkRow<Leading: View>: View {
+    let seq: UInt64
+    let text: String
+    var textColor: Color? = nil
+    let trailing: String
+    var isCurrent: Bool = false
+    let action: @MainActor () -> Void
+    @ViewBuilder var leading: Leading
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                leading
+                Text(WorkbenchFormat.number(seq))
+                    .font(.ravineMono(.small))
+                    .foregroundStyle(palette.ink3)
+                    .frame(width: 52, alignment: .trailing)
+                Text(text)
+                    .font(.ravine(.small))
+                    .foregroundStyle(textColor ?? palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Text(trailing)
+                    .font(.ravineMono(.caption))
+                    .foregroundStyle(palette.ink3)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 26)
+            .background {
+                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                    .fill(isCurrent || hovering ? palette.e3 : .clear)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, -6)
+        .onHover { hovering = $0 }
+    }
+}
+
+extension WorkbenchInspectorLinkRow where Leading == EmptyView {
+    init(
+        seq: UInt64,
+        text: String,
+        textColor: Color? = nil,
+        trailing: String,
+        isCurrent: Bool = false,
+        action: @escaping @MainActor () -> Void
+    ) {
+        self.init(
+            seq: seq, text: text, textColor: textColor, trailing: trailing,
+            isCurrent: isCurrent, action: action
+        ) { EmptyView() }
     }
 }

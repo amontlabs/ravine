@@ -125,6 +125,13 @@ final class AppKitTracerBridge {
         dumperNames = ["window", "shell"]
     }
 
+    /// Switches the store whose active view and computer docks `"shell"` dumps and checks when
+    /// the window changes selected host, without re-registering state dumpers or monitors.
+    func setActiveStore(_ store: RavineStore?) {
+        guard tracer != nil else { return }
+        self.store = store
+    }
+
     /// Removes every monitor, observer, signal source and dumper the bridge added. With
     /// `restoreSignal` false, `SIGUSR1` stays ignored: the app calls it so while it quits, so a
     /// late `kill -USR1` cannot end it before it has finished.

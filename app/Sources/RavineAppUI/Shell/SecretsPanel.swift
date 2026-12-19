@@ -113,6 +113,13 @@ struct SecretsDockContent: View {
         .onChange(of: hosts) { if !sendingOwn { mine = nil } }
         .onChange(of: hostDraft) { if !sendingOwn { mine = nil } }
         .onChange(of: secretHandle.characterCount) { if !sendingOwn { mine = nil } }
+        .onChange(of: mode) { oldMode, newMode in
+            if (oldMode.isAdding && !newMode.isAdding) || (oldMode.confirmingDelete == nil && newMode.confirmingDelete != nil) {
+                ShellState.releaseDismissedPanelFocus()
+                ShellState.releaseOrphanedResponder()
+                Task { @MainActor in ShellState.releaseOrphanedResponder() }
+            }
+        }
         .ravineAnimation(Motion.select, value: mode.isAdding)
     }
 
@@ -202,14 +209,7 @@ struct SecretsDockContent: View {
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
         let options = ExtensionPresets.secretOptions(store.extensionList.value)
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("Add secret")
-                    .font(RavineFonts.font(size: 10.5, weight: .medium))
-                    .textCase(.uppercase)
-                    .tracking(0.95)
-                    .foregroundStyle(palette.ink3)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 4)
+            WorkbenchSectionTitle(title: "Add secret") {
                 PresetChooser(
                     options: options.map { .init(value: $0.id, title: $0.template.template, detail: $0.extensionName) },
                     loading: store.extensionList.value == nil && store.extensionList.isLoading,
@@ -223,27 +223,16 @@ struct SecretsDockContent: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 formRow("Name") {
-                    FieldShell(compact: false, isFocused: addNameFocused) {
-                        ZStack(alignment: .leading) {
-                            if newName.isEmpty {
-                                Text("github")
-                                    .foregroundStyle(palette.ink3)
-                                    .lineLimit(1)
-                                    .allowsHitTesting(false)
-                                    .accessibilityHidden(true)
-                            }
-                            TextField("", text: $newName)
-                                .textFieldStyle(.plain)
-                                .foregroundStyle(palette.ink)
-                                .tint(palette.ink)
-                                .focused($addNameFocused)
-                                .onSubmit { hostsFieldFocused = true }
-                                .accessibilityLabel("github")
-                                .accessibilityIdentifier(RavineAccessibilityID.panelSecretsNameField)
-                        }
-                        .font(RavineFonts.monoFont(size: 12))
+                    RavineTextField(
+                        placeholder: "github",
+                        text: $newName,
+                        fontSize: 12,
+                        monospaced: true,
+                        externalFocus: $addNameFocused,
+                        accessibilityIdentifier: RavineAccessibilityID.panelSecretsNameField
+                    ) {
+                        hostsFieldFocused = true
                     }
-                    .onTapGesture { addNameFocused = true }
                 }
 
                 formRow("Allowed hosts", alignment: .top) {
@@ -366,6 +355,9 @@ struct SecretsDockContent: View {
         .background(palette.e1)
         .onAppear {
             addNameFocused = true
+        }
+        .onDisappear {
+            ShellState.releaseOrphanedResponder()
         }
         .task {
             await Task.yield()
@@ -612,7 +604,8 @@ private struct SecretRowView: View {
     @State private var readTicked = false
     /// The steps the attach row sent, until another computer is picked.
     @State private var sequence: SequenceID?
-    @State private var copiedPlaceholderAt: ContinuousClock.Instant?
+    @State private var copiedPlaceholder = false
+    @State private var copyToken: UInt64 = 0
 
     @Environment(\.palette) private var palette
 
@@ -687,13 +680,14 @@ private struct SecretRowView: View {
                     .truncationMode(.middle)
                 Spacer(minLength: 6)
                 WidthLockedCopyButton(
-                    copied: copiedPlaceholderAt != nil,
+                    copied: copiedPlaceholder,
                     help: "Copy placeholder",
                     accessibilityTitle: "Copy placeholder, \(placeholder)",
                     style: .recessedPlaceholder
                 ) {
                     Clipboard.copy(placeholder)
-                    copiedPlaceholderAt = .now
+                    copiedPlaceholder = true
+                    copyToken &+= 1
                 } idleContent: {
                     HStack(spacing: 5) {
                         Text(placeholder)
@@ -759,6 +753,7 @@ private struct SecretRowView: View {
 
             if !free.isEmpty, !isConfirmingDelete {
                 attachRow(free, history: history)
+                    .onDisappear { ShellState.releaseOrphanedResponder() }
                 if let computer = attachTo.value(in: history).flatMap({ id in free.first { $0.id == id } }) {
                     AttachNeedsBlock(
                         needs: AttachNeeds(secret: secret, computer: computer), allow: $allowTicked, read: $readTicked)
@@ -780,12 +775,7 @@ private struct SecretRowView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .ravineAnimation(Motion.select, value: isConfirmingDelete)
-        .task(id: copiedPlaceholderAt) {
-            guard copiedPlaceholderAt != nil else { return }
-            do { try await Task.sleep(for: .seconds(1.5)) }
-            catch { return }
-            copiedPlaceholderAt = nil
-        }
+        .resetCopyFlash($copiedPlaceholder, token: copyToken, after: .seconds(1.5))
         .onChange(of: history) {
             attachTo.set(nil, in: history)
             envVar = ""
