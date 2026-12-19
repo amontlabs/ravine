@@ -125,22 +125,518 @@ pub const LineHead = struct {
     source: LineSource = .{},
     is: []const u8,
     kind: []const u8,
+    /// Whether `source` is strictly an engine event source (`io.json.isEngineSource`).
+    source_is_engine: bool = false,
+    /// True when the line is a flat canonical JSON object with unique keys, no escapes, depth <= 2,
+    /// `seq <= maxInt(i64)`, valid `is`, and (for engine `computer_checkpoint`) positive `checkpoint`.
+    clean_json: bool = false,
 };
 
 pub const LineError = error{ Damaged, VersionUnsupported, OutOfMemory };
 
-/// Reads the fields every line carries. The caller frees the result with `arena`.
-pub fn parseLineHead(arena: std.mem.Allocator, line: []const u8) LineError!LineHead {
-    const Loose = struct { v: ?u16 = null };
-    const loose = std.json.parseFromSliceLeaky(Loose, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+fn isHistoryHex(text: []const u8) bool {
+    if (text.len != 32) return false;
+    for (text) |c| {
+        const digit = c >= '0' and c <= '9';
+        const letter = c >= 'a' and c <= 'f';
+        if (!digit and !letter) return false;
+    }
+    return true;
+}
+
+fn nextToken(scanner: *std.json.Scanner, arena: std.mem.Allocator) LineError!std.json.Token {
+    return scanner.nextAlloc(arena, .alloc_if_needed) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Damaged,
     };
-    const v = loose.v orelse return error.Damaged;
-    if (std.mem.indexOfScalar(u16, &line_versions_read, v) == null) return error.VersionUnsupported;
-    return std.json.parseFromSliceLeaky(LineHead, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+}
+
+fn skipNextValue(scanner: *std.json.Scanner) LineError!void {
+    scanner.skipValue() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Damaged,
+    };
+}
+
+fn skipAfterToken(scanner: *std.json.Scanner, tok: std.json.Token) LineError!void {
+    switch (tok) {
+        .object_begin, .array_begin => {
+            var depth: usize = 1;
+            while (depth > 0) {
+                const t = scanner.next() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.Damaged,
+                };
+                switch (t) {
+                    .object_begin, .array_begin => depth += 1,
+                    .object_end, .array_end => depth -= 1,
+                    .end_of_document => return error.Damaged,
+                    .true, .false, .null, .number, .allocated_number, .string, .allocated_string, .partial_number, .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => {},
+                }
+            }
+        },
+        .true, .false, .null, .number, .allocated_number, .string, .allocated_string => {},
+        .object_end, .array_end, .end_of_document, .partial_number, .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => return error.Damaged,
+    }
+}
+
+fn parseUint(comptime T: type, tok: std.json.Token) ?T {
+    const s = switch (tok) {
+        .number, .allocated_number => |n| n,
+        else => return null,
+    };
+    return std.fmt.parseInt(T, s, 10) catch |err| switch (err) {
+        error.Overflow, error.InvalidCharacter => null,
+    };
+}
+
+fn parseStr(tok: std.json.Token) ?[]const u8 {
+    return switch (tok) {
+        .string, .allocated_string => |s| s,
+        else => null,
+    };
+}
+
+fn scanSimpleJsonStr(s: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    const Vec = @Vector(16, u8);
+    const v_lo: Vec = @splat(0x20);
+    const v_hi: Vec = @splat(0x80);
+    const v_quote: Vec = @splat('"');
+    const v_bs: Vec = @splat('\\');
+    while (i + 16 <= s.len) {
+        const chunk: Vec = s[i..][0..16].*;
+        const bad = (chunk < v_lo) | (chunk >= v_hi) | (chunk == v_quote) | (chunk == v_bs);
+        if (@reduce(.Or, bad)) break;
+        i += 16;
+    }
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '"') return s[0..i];
+        if (c < 0x20 or c >= 0x80 or c == '\\') return null;
+    }
+    return null;
+}
+
+fn scanSimpleUint(s: []const u8) ?struct { val: u64, len: usize } {
+    if (s.len == 0) return null;
+    if (s[0] == '0') {
+        if (s.len > 1 and ((s[1] >= '0' and s[1] <= '9') or s[1] == '.' or s[1] == 'e' or s[1] == 'E')) return null;
+        return .{ .val = 0, .len = 1 };
+    }
+    if (s[0] < '1' or s[0] > '9') return null;
+    var val: u64 = 0;
+    var i: usize = 0;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+        if (i >= 18) return null;
+        val = val * 10 + (s[i] - '0');
+    }
+    if (i < s.len and (s[i] == '.' or s[i] == 'e' or s[i] == 'E')) return null;
+    return .{ .val = val, .len = i };
+}
+
+fn consumeLiteral(s: []const u8, pos: *usize, lit: []const u8) bool {
+    if (s.len - pos.* < lit.len) return false;
+    if (!std.mem.eql(u8, s[pos.*..][0..lit.len], lit)) return false;
+    pos.* += lit.len;
+    return true;
+}
+
+fn isEnvelopeKey(k: []const u8) bool {
+    return std.mem.eql(u8, k, "v") or
+        std.mem.eql(u8, k, "seq") or
+        std.mem.eql(u8, k, "prev") or
+        std.mem.eql(u8, k, "time") or
+        std.mem.eql(u8, k, "computer") or
+        std.mem.eql(u8, k, "source") or
+        std.mem.eql(u8, k, "is") or
+        std.mem.eql(u8, k, "kind");
+}
+
+/// Fast path for canonical recorder lines (`{"v":1|2,"seq":...}` with no escapes, whitespace,
+/// or nested non-`source` values). Returns null on any deviation so `parseLineHead` falls back
+/// to the full streaming `std.json.Scanner`.
+fn parseLineHeadFast(line: []const u8) ?LineHead {
+    var pos: usize = 0;
+    const v_val: u16 = if (consumeLiteral(line, &pos, "{\"v\":1,\"seq\":"))
+        1
+    else if (consumeLiteral(line, &pos, "{\"v\":2,\"seq\":"))
+        2
+    else
+        return null;
+    const seq_parsed = scanSimpleUint(line[pos..]) orelse return null;
+    pos += seq_parsed.len;
+
+    if (!consumeLiteral(line, &pos, ",\"prev\":\"")) return null;
+    const prev_val = scanSimpleJsonStr(line[pos..]) orelse return null;
+    pos += prev_val.len + 1;
+
+    if (!consumeLiteral(line, &pos, ",\"time\":\"")) return null;
+    const time_val = scanSimpleJsonStr(line[pos..]) orelse return null;
+    pos += time_val.len + 1;
+
+    if (!consumeLiteral(line, &pos, ",\"computer\":\"")) return null;
+    const computer_val = scanSimpleJsonStr(line[pos..]) orelse return null;
+    pos += computer_val.len + 1;
+
+    if (!consumeLiteral(line, &pos, ",\"source\":{")) return null;
+    var source_val: LineSource = .{};
+    var source_is_engine = false;
+    if (consumeLiteral(line, &pos, "\"engine_event\":")) {
+        const ee = scanSimpleUint(line[pos..]) orelse return null;
+        pos += ee.len;
+        source_val.engine_event = ee.val;
+        if (consumeLiteral(line, &pos, ",\"history\":\"")) {
+            const hist = scanSimpleJsonStr(line[pos..]) orelse return null;
+            pos += hist.len + 1;
+            if (!isHistoryHex(hist)) return null;
+            source_val.history = hist;
+        }
+        if (!consumeLiteral(line, &pos, "}")) return null;
+        source_is_engine = true;
+    } else if (consumeLiteral(line, &pos, "\"outside\":\"")) {
+        const out_s = scanSimpleJsonStr(line[pos..]) orelse return null;
+        pos += out_s.len + 1;
+        if (!consumeLiteral(line, &pos, "}")) return null;
+        source_val.outside = out_s;
+    } else if (consumeLiteral(line, &pos, "\"inside\":\"")) {
+        const in_s = scanSimpleJsonStr(line[pos..]) orelse return null;
+        pos += in_s.len + 1;
+        if (!consumeLiteral(line, &pos, "}")) return null;
+        source_val.inside = in_s;
+    } else {
+        return null;
+    }
+
+    if (!consumeLiteral(line, &pos, ",\"is\":\"")) return null;
+    const is_val: []const u8 = if (consumeLiteral(line, &pos, "fact\""))
+        "fact"
+    else if (consumeLiteral(line, &pos, "report\""))
+        "report"
+    else
+        return null;
+
+    if (!consumeLiteral(line, &pos, ",\"kind\":\"")) return null;
+    const kind_val = scanSimpleJsonStr(line[pos..]) orelse return null;
+    pos += kind_val.len + 1;
+
+    var extra_keys: [16][]const u8 = undefined;
+    var extra_count: usize = 0;
+    var checkpoint_ok = false;
+
+    while (pos < line.len and line[pos] == ',') {
+        pos += 1;
+        if (pos >= line.len or line[pos] != '"') return null;
+        pos += 1;
+        const k = scanSimpleJsonStr(line[pos..]) orelse return null;
+        pos += k.len + 1;
+        if (pos >= line.len or line[pos] != ':') return null;
+        pos += 1;
+        if (isEnvelopeKey(k)) return null;
+        if (extra_count >= extra_keys.len) return null;
+        for (extra_keys[0..extra_count]) |prev_k| {
+            if (std.mem.eql(u8, prev_k, k)) return null;
+        }
+        extra_keys[extra_count] = k;
+        extra_count += 1;
+
+        if (pos >= line.len) return null;
+        switch (line[pos]) {
+            '"' => {
+                pos += 1;
+                const sv = scanSimpleJsonStr(line[pos..]) orelse return null;
+                pos += sv.len + 1;
+            },
+            '0'...'9' => {
+                const nv = scanSimpleUint(line[pos..]) orelse return null;
+                pos += nv.len;
+                if (nv.val > 0 and std.mem.eql(u8, k, "checkpoint")) checkpoint_ok = true;
+            },
+            '-' => {
+                pos += 1;
+                if (pos >= line.len or line[pos] < '1' or line[pos] > '9') return null;
+                const nv = scanSimpleUint(line[pos..]) orelse return null;
+                pos += nv.len;
+            },
+            't' => if (!consumeLiteral(line, &pos, "true")) return null,
+            'f' => if (!consumeLiteral(line, &pos, "false")) return null,
+            'n' => if (!consumeLiteral(line, &pos, "null")) return null,
+            else => return null,
+        }
+    }
+
+    if (pos + 1 != line.len or line[pos] != '}') return null;
+    if (source_is_engine and is_val.len == 4 and std.mem.eql(u8, kind_val, "computer_checkpoint") and !checkpoint_ok) return null;
+
+    return .{
+        .v = v_val,
+        .seq = seq_parsed.val,
+        .prev = prev_val,
+        .time = time_val,
+        .computer = computer_val,
+        .source = source_val,
+        .is = is_val,
+        .kind = kind_val,
+        .source_is_engine = source_is_engine,
+        .clean_json = true,
+    };
+}
+
+/// Reads the fields every line carries in a single streaming pass, borrowing unescaped strings
+/// directly from `line` and validating JSON syntax to EOL. Any escaped strings are allocated
+/// from `arena`. Version checks take precedence over missing or mistyped non-`v` fields so a
+/// newer line version is always reported as `VersionUnsupported`.
+pub fn parseLineHead(arena: std.mem.Allocator, line: []const u8) LineError!LineHead {
+    if (parseLineHeadFast(line)) |fast| return fast;
+    var scanner: std.json.Scanner = .initCompleteInput(arena, line);
+    defer scanner.deinit();
+
+    switch (try nextToken(&scanner, arena)) {
+        .object_begin => {},
+        else => return error.Damaged,
+    }
+
+    var v_val: ?u16 = null;
+    var v_seen = false;
+    var v_bad = false;
+    var seq_val: ?u64 = null;
+    var prev_val: ?[]const u8 = null;
+    var time_val: ?[]const u8 = null;
+    var computer_val: ?[]const u8 = null;
+    var is_val: ?[]const u8 = null;
+    var kind_val: ?[]const u8 = null;
+    var source_val: LineSource = .{};
+    var source_seen = false;
+    var source_is_engine = false;
+    var bad_field = false;
+
+    while (true) {
+        const key_tok = try nextToken(&scanner, arena);
+        const key = switch (key_tok) {
+            .object_end => break,
+            .string, .allocated_string => |s| s,
+            else => return error.Damaged,
+        };
+        if (std.mem.eql(u8, key, "v")) {
+            const val = try nextToken(&scanner, arena);
+            if (v_seen) {
+                v_bad = true;
+                try skipAfterToken(&scanner, val);
+            } else {
+                v_seen = true;
+                switch (val) {
+                    .null => {},
+                    .number, .allocated_number => {
+                        if (parseUint(u16, val)) |n| {
+                            v_val = n;
+                        } else {
+                            v_bad = true;
+                        }
+                    },
+                    else => {
+                        v_bad = true;
+                        try skipAfterToken(&scanner, val);
+                    },
+                }
+            }
+        } else if (std.mem.eql(u8, key, "seq")) {
+            const val = try nextToken(&scanner, arena);
+            if (seq_val != null) {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            } else if (parseUint(u64, val)) |n| {
+                seq_val = n;
+            } else {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            }
+        } else if (std.mem.eql(u8, key, "prev")) {
+            const val = try nextToken(&scanner, arena);
+            if (prev_val != null) {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            } else if (parseStr(val)) |s| {
+                prev_val = s;
+            } else {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            }
+        } else if (std.mem.eql(u8, key, "time")) {
+            const val = try nextToken(&scanner, arena);
+            if (time_val != null) {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            } else if (parseStr(val)) |s| {
+                time_val = s;
+            } else {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            }
+        } else if (std.mem.eql(u8, key, "computer")) {
+            const val = try nextToken(&scanner, arena);
+            if (computer_val != null) {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            } else if (parseStr(val)) |s| {
+                computer_val = s;
+            } else {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            }
+        } else if (std.mem.eql(u8, key, "is")) {
+            const val = try nextToken(&scanner, arena);
+            if (is_val != null) {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            } else if (parseStr(val)) |s| {
+                is_val = s;
+            } else {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            }
+        } else if (std.mem.eql(u8, key, "kind")) {
+            const val = try nextToken(&scanner, arena);
+            if (kind_val != null) {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            } else if (parseStr(val)) |s| {
+                kind_val = s;
+            } else {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+            }
+        } else if (std.mem.eql(u8, key, "source")) {
+            const val = try nextToken(&scanner, arena);
+            if (source_seen) {
+                bad_field = true;
+                try skipAfterToken(&scanner, val);
+                continue;
+            }
+            source_seen = true;
+            switch (val) {
+                .object_begin => {},
+                else => {
+                    bad_field = true;
+                    try skipAfterToken(&scanner, val);
+                    continue;
+                },
+            }
+            var seen_ee = false;
+            var seen_hist = false;
+            var seen_out = false;
+            var seen_in = false;
+            var other_key = false;
+            while (true) {
+                const sk_tok = try nextToken(&scanner, arena);
+                const sk = switch (sk_tok) {
+                    .object_end => break,
+                    .string, .allocated_string => |s| s,
+                    else => return error.Damaged,
+                };
+                if (std.mem.eql(u8, sk, "engine_event")) {
+                    const sv = try nextToken(&scanner, arena);
+                    if (seen_ee) {
+                        bad_field = true;
+                        try skipAfterToken(&scanner, sv);
+                    } else {
+                        seen_ee = true;
+                        switch (sv) {
+                            .null => {},
+                            .number, .allocated_number => {
+                                if (parseUint(u64, sv)) |n| {
+                                    source_val.engine_event = n;
+                                } else {
+                                    bad_field = true;
+                                }
+                            },
+                            else => {
+                                bad_field = true;
+                                try skipAfterToken(&scanner, sv);
+                            },
+                        }
+                    }
+                } else if (std.mem.eql(u8, sk, "history")) {
+                    const sv = try nextToken(&scanner, arena);
+                    if (seen_hist) {
+                        bad_field = true;
+                        try skipAfterToken(&scanner, sv);
+                    } else {
+                        seen_hist = true;
+                        switch (sv) {
+                            .null => {},
+                            .string, .allocated_string => |s| source_val.history = s,
+                            else => {
+                                bad_field = true;
+                                try skipAfterToken(&scanner, sv);
+                            },
+                        }
+                    }
+                } else if (std.mem.eql(u8, sk, "outside")) {
+                    other_key = true;
+                    const sv = try nextToken(&scanner, arena);
+                    if (seen_out) {
+                        bad_field = true;
+                        try skipAfterToken(&scanner, sv);
+                    } else {
+                        seen_out = true;
+                        switch (sv) {
+                            .null => {},
+                            .string, .allocated_string => |s| source_val.outside = s,
+                            else => {
+                                bad_field = true;
+                                try skipAfterToken(&scanner, sv);
+                            },
+                        }
+                    }
+                } else if (std.mem.eql(u8, sk, "inside")) {
+                    other_key = true;
+                    const sv = try nextToken(&scanner, arena);
+                    if (seen_in) {
+                        bad_field = true;
+                        try skipAfterToken(&scanner, sv);
+                    } else {
+                        seen_in = true;
+                        switch (sv) {
+                            .null => {},
+                            .string, .allocated_string => |s| source_val.inside = s,
+                            else => {
+                                bad_field = true;
+                                try skipAfterToken(&scanner, sv);
+                            },
+                        }
+                    }
+                } else {
+                    other_key = true;
+                    try skipNextValue(&scanner);
+                }
+            }
+            const hist_ok = if (source_val.history) |h| isHistoryHex(h) else !seen_hist;
+            source_is_engine = source_val.engine_event != null and !other_key and hist_ok;
+        } else {
+            try skipNextValue(&scanner);
+        }
+    }
+
+    switch (try nextToken(&scanner, arena)) {
+        .end_of_document => {},
+        else => return error.Damaged,
+    }
+
+    if (v_bad) return error.Damaged;
+    const v = v_val orelse return error.Damaged;
+    if (std.mem.indexOfScalar(u16, &line_versions_read, v) == null) return error.VersionUnsupported;
+    if (bad_field) return error.Damaged;
+
+    return .{
+        .v = v,
+        .seq = seq_val orelse return error.Damaged,
+        .prev = prev_val orelse return error.Damaged,
+        .time = time_val orelse return error.Damaged,
+        .computer = computer_val orelse return error.Damaged,
+        .source = source_val,
+        .is = is_val orelse return error.Damaged,
+        .kind = kind_val orelse return error.Damaged,
+        .source_is_engine = source_is_engine,
     };
 }
 

@@ -145,7 +145,7 @@ pub const Counts = struct {
                 .act => {},
                 .lifecycle => continue,
             }
-            if (g.from < hi and lo < g.from + g.len) return true;
+            if (g.from < hi and lo < g.from +| g.len) return true;
         }
         return false;
     }

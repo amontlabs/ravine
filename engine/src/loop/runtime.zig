@@ -434,8 +434,11 @@ pub const Runtime = struct {
             .register => false,
             .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => false,
         };
-        defer std.crypto.secureZero(u8, rt.body_buf);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(rt.request));
+        defer if (is_request) {
+            const wipe_len = @min(rt.body_buf.len, @max(frame.sealed.len, body.len +| 64));
+            std.crypto.secureZero(u8, rt.body_buf[0..wipe_len]);
+            std.crypto.secureZero(u8, std.mem.asBytes(rt.request));
+        };
         if (is_request) switch (inputs.seal(&rt.seal_key, origin, header, body, rt.body_buf, rt.request, staged)) {
             .refused => |code| return rt.refuse(code, sink),
             .ok => |sealed| {

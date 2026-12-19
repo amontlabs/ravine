@@ -243,7 +243,7 @@ pub const Entry = union(enum) {
     /// asked.
     open: struct { count: u64, origin: Origin, process: u64, version: u32 },
     /// A line of the source, its number `n`, its fields read from the frame.
-    line: struct { count: u64, n: u64, origin: Origin, kind: []const u8, fields: *const std.json.ObjectMap },
+    line: struct { count: u64, n: u64, origin: Origin, kind: []const u8, fields: *const std.json.ObjectMap, keys_checked: bool = false },
     /// Numbers `first` to `first + missing - 1` are missing: an exact gap.
     gap: struct { count: u64, first: u64, missing: u64 },
     /// The count ends after number `after` with a gap of unknown size.
@@ -401,9 +401,10 @@ pub fn Counts(comptime Log: type) type {
             const fields = readFields(self.fields_fba.allocator(), fields_text) orelse return self.violate(origin, .bad_frame);
             // A name the filter would change holds a secret's value: written changed, it could be
             // the same as another name, and the line would not read.
-            if (@hasDecl(Log, "namesPass") and !self.log.namesPass(&fields)) return self.violate(origin, .bad_frame);
+            const keys_checked = comptime @hasDecl(Log, "namesPass");
+            if (keys_checked and !self.log.namesPass(&fields)) return self.violate(origin, .bad_frame);
             try self.fillTo(o, n - 1);
-            self.log.write(.{ .line = .{ .count = count, .n = n, .origin = origin, .kind = kind, .fields = &fields } }) catch |err| {
+            self.log.write(.{ .line = .{ .count = count, .n = n, .origin = origin, .kind = kind, .fields = &fields, .keys_checked = keys_checked } }) catch |err| {
                 // A line the filter made longer than a line may be is a gap of one: the source
                 // goes on, and the number is accounted for.
                 if (comptime hasError(Log.Error, "LineTooLong")) switch (err) {
@@ -506,8 +507,11 @@ pub fn Counts(comptime Log: type) type {
         pub fn recover(self: *Self, e: Recovered) void {
             switch (e) {
                 .open => |o| {
+                    const next = std.math.add(u64, o.count, 1) catch |err| switch (err) {
+                        error.Overflow => return,
+                    };
                     self.slots[o.origin.index()].open = .{ .count = o.count, .process = o.process, .version = o.version, .quiet_since_ns = 0 };
-                    self.next_count = @max(self.next_count, o.count + 1);
+                    self.next_count = @max(self.next_count, next);
                 },
                 .held => |h| if (self.slotOfCount(h.count)) |s| {
                     s.open.?.held = @max(s.open.?.held, h.last);
@@ -593,44 +597,114 @@ pub const Recovered = union(enum) {
     closed: u64,
 };
 
-/// A line's fields, read from a frame: a JSON object of at most `fields_depth_max` levels, with
-/// no field every line carries and no number that does not fit in 64 bits; null otherwise.
+/// A line's fields, read from a frame in a single streaming pass: a JSON object of at most
+/// `fields_depth_max` levels and `fields_values_max` values, with no duplicate keys, no field
+/// every line carries, and no number that does not fit in 64 bits; null otherwise.
 fn readFields(gpa: std.mem.Allocator, text: []const u8) ?std.json.ObjectMap {
-    if (!valuesWithin(text, fields_values_max)) return null;
-    const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, text, .{ .duplicate_field_behavior = .@"error", .parse_numbers = true }) catch |err| switch (err) {
-        error.OutOfMemory => return null,
+    var depth_buf: [256]u8 = undefined;
+    var depth_fba: std.heap.FixedBufferAllocator = .init(&depth_buf);
+    var scanner: std.json.Scanner = .initCompleteInput(depth_fba.allocator(), text);
+    defer scanner.deinit();
+    var count: usize = 0;
+    const first = scanner.nextAlloc(gpa, .alloc_if_needed) catch return null;
+    switch (first) {
+        .object_begin => {},
         else => return null,
-    };
-    const o = switch (v) {
-        .object => |o| o,
-        .null, .bool, .integer, .float, .number_string, .string, .array => return null,
-    };
-    for (o.keys()) |k| {
-        for (reserved_fields) |r| if (std.mem.eql(u8, k, r)) return null;
     }
-    if (!valueReads(v, 0)) return null;
-    return o;
+    count += 1;
+    if (count > fields_values_max) return null;
+    const obj = parseObject(gpa, &scanner, 0, &count) orelse return null;
+    const end = scanner.next() catch return null;
+    switch (end) {
+        .end_of_document => return obj,
+        else => return null,
+    }
 }
 
-/// Whether `text` holds at most `max` values, names of fields among them, counted by a scan that
-/// allocates nothing but its few bytes of depth: a frame of many small values is refused by its
-/// count, never by the memory its reading would take.
-fn valuesWithin(text: []const u8, max: usize) bool {
-    var depth_buf: [256]u8 = undefined;
-    var fba: std.heap.FixedBufferAllocator = .init(&depth_buf);
-    var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), text);
-    defer scanner.deinit();
-    var n: usize = 0;
+fn parseObject(gpa: std.mem.Allocator, scanner: *std.json.Scanner, depth: usize, count: *usize) ?std.json.ObjectMap {
+    if (depth > fields_depth_max) return null;
+    var map: std.json.ObjectMap = .empty;
     while (true) {
-        const token = scanner.next() catch return false;
-        switch (token) {
-            .end_of_document => return true,
-            .object_begin, .array_begin, .true, .false, .null, .number, .allocated_number, .string, .allocated_string => {
-                n += 1;
-                if (n > max) return false;
-            },
-            else => {},
+        const key_tok = scanner.nextAlloc(gpa, .alloc_if_needed) catch return null;
+        const key = switch (key_tok) {
+            .object_end => return map,
+            .string, .allocated_string => |s| s,
+            else => return null,
+        };
+        count.* += 1;
+        if (count.* > fields_values_max) return null;
+        if (depth == 0) {
+            for (reserved_fields) |r| if (std.mem.eql(u8, key, r)) return null;
         }
+        const val = parseValue(gpa, scanner, depth + 1, count) orelse return null;
+        const gop = map.getOrPut(gpa, key) catch return null;
+        if (gop.found_existing) return null;
+        gop.value_ptr.* = val;
+    }
+}
+
+fn parseValue(gpa: std.mem.Allocator, scanner: *std.json.Scanner, depth: usize, count: *usize) ?std.json.Value {
+    if (depth > fields_depth_max) return null;
+    const tok = scanner.nextAlloc(gpa, .alloc_if_needed) catch return null;
+    switch (tok) {
+        .object_begin => {
+            count.* += 1;
+            if (count.* > fields_values_max) return null;
+            return .{ .object = parseObject(gpa, scanner, depth, count) orelse return null };
+        },
+        .array_begin => {
+            count.* += 1;
+            if (count.* > fields_values_max) return null;
+            var arr = std.json.Array.init(gpa);
+            while (true) {
+                const peek = scanner.peekNextTokenType() catch return null;
+                switch (peek) {
+                    .array_end => {
+                        _ = scanner.next() catch return null;
+                        return .{ .array = arr };
+                    },
+                    else => {
+                        const item = parseValue(gpa, scanner, depth + 1, count) orelse return null;
+                        arr.append(item) catch return null;
+                    },
+                }
+            }
+        },
+        .true => {
+            count.* += 1;
+            if (count.* > fields_values_max) return null;
+            return .{ .bool = true };
+        },
+        .false => {
+            count.* += 1;
+            if (count.* > fields_values_max) return null;
+            return .{ .bool = false };
+        },
+        .null => {
+            count.* += 1;
+            if (count.* > fields_values_max) return null;
+            return .null;
+        },
+        .string, .allocated_string => |s| {
+            count.* += 1;
+            if (count.* > fields_values_max) return null;
+            return .{ .string = s };
+        },
+        .number, .allocated_number => |s| {
+            count.* += 1;
+            if (count.* > fields_values_max) return null;
+            if (std.json.isNumberFormattedLikeAnInteger(s)) {
+                return if (std.fmt.parseInt(i64, s, 10)) |i|
+                    .{ .integer = i }
+                else |err| switch (err) {
+                    error.Overflow, error.InvalidCharacter => if (bigUint(s) != null) .{ .number_string = s } else null,
+                };
+            }
+            const f = std.fmt.parseFloat(f64, s) catch return null;
+            if (!std.math.isFinite(f)) return null;
+            return .{ .float = f };
+        },
+        else => return null,
     }
 }
 
@@ -638,21 +712,6 @@ fn valuesWithin(text: []const u8, max: usize) bool {
 fn bigUint(s: []const u8) ?u64 {
     return std.fmt.parseInt(u64, s, 10) catch |err| switch (err) {
         error.Overflow, error.InvalidCharacter => null,
-    };
-}
-
-fn valueReads(v: std.json.Value, depth: usize) bool {
-    if (depth > fields_depth_max) return false;
-    return switch (v) {
-        .null, .bool, .integer, .string => true,
-        .float => |f| std.math.isFinite(f),
-        .number_string => |s| bigUint(s) != null,
-        .array => |a| for (a.items) |item| {
-            if (!valueReads(item, depth + 1)) break false;
-        } else true,
-        .object => |o| for (o.values()) |item| {
-            if (!valueReads(item, depth + 1)) break false;
-        } else true,
     };
 }
 
@@ -765,7 +824,10 @@ fn recoveredOf(arena: std.mem.Allocator, bytes: []const u8) recorder.QueryError!
         const first = uintOf(o.get("first")) orelse return null;
         const m = uintOf(missing) orelse return null;
         if (m == 0) return null;
-        return .{ .held = .{ .count = id, .last = first + m - 1 } };
+        const last = std.math.add(u64, first, m - 1) catch |err| switch (err) {
+            error.Overflow => return null,
+        };
+        return .{ .held = .{ .count = id, .last = last } };
     }
     if (std.mem.eql(u8, kind, "silence")) return null;
     const n = uintOf(count_o.get("n")) orelse return null;
@@ -781,6 +843,15 @@ fn uintOf(v: ?std.json.Value) ?u64 {
     };
 }
 
+/// Writes every field of an anonymous struct literal into a JSON object already begun.
+fn writeObjectFields(jw: *json.Stringify, fields: anytype) json.Error!void {
+    const info = @typeInfo(@TypeOf(fields)).@"struct";
+    inline for (info.field_names) |name| {
+        try jw.objectField(name);
+        try jw.write(@field(fields, name));
+    }
+}
+
 /// The fields of an entry's line, after the ones every line carries.
 const EntryFields = struct {
     entry: Entry,
@@ -789,52 +860,38 @@ const EntryFields = struct {
     pub fn writeFields(self: EntryFields, jw: *json.Stringify) json.Error!void {
         switch (self.entry) {
             .open => |o| {
-                try jw.objectField("mark");
-                try jw.write("count_open");
+                try writeObjectFields(jw, .{ .mark = "count_open" });
                 try jw.objectField("count");
                 try jw.beginObject();
-                try jw.objectField("id");
-                try jw.write(o.count);
+                try writeObjectFields(jw, .{ .id = o.count });
                 try jw.objectField("source");
                 try o.origin.write(jw);
                 try jw.endObject();
-                try jw.objectField("process");
-                try jw.write(o.process);
-                try jw.objectField("source_version");
-                try jw.write(o.version);
+                try writeObjectFields(jw, .{ .process = o.process, .source_version = o.version });
             },
             .end => |e| {
-                try jw.objectField("mark");
-                try jw.write("count_end");
+                try writeObjectFields(jw, .{ .mark = "count_end" });
                 try writeCount(jw, e.count, e.last);
             },
             .gap => |g| {
                 try writeCount(jw, g.count, null);
-                try jw.objectField("first");
-                try jw.write(g.first);
-                try jw.objectField("missing");
-                try jw.write(g.missing);
+                try writeObjectFields(jw, .{ .first = g.first, .missing = g.missing });
             },
             .lost => |l| {
                 try writeCount(jw, l.count, null);
-                try jw.objectField("after");
-                try jw.write(l.after);
-                try jw.objectField("missing");
-                try jw.write(null);
-                try jw.objectField("cause");
-                try jw.write(@tagName(l.cause));
+                try writeObjectFields(jw, .{ .after = l.after, .missing = null, .cause = @tagName(l.cause) });
             },
             .silence => |s| {
                 try writeCount(jw, s.count, null);
-                try jw.objectField("after");
-                try jw.write(s.after);
+                try writeObjectFields(jw, .{ .after = s.after });
             },
             .line => |l| {
                 try writeCount(jw, l.count, l.n);
+                const key_filter = if (l.keys_checked) null else self.filter;
                 var it = l.fields.iterator();
                 while (it.next()) |kv| {
-                    try writeKey(jw, kv.key_ptr.*, self.filter);
-                    try writeValue(jw, kv.value_ptr.*, self.filter);
+                    try writeKey(jw, kv.key_ptr.*, key_filter);
+                    try writeValue(jw, kv.value_ptr.*, self.filter, key_filter);
                 }
             },
         }
@@ -892,8 +949,8 @@ fn writeCount(jw: *json.Stringify, count: u64, n: ?u64) json.Error!void {
 }
 
 /// Writes a value of a source's fields, every string, names of fields among them, through
-/// `filter`.
-fn writeValue(jw: *json.Stringify, v: std.json.Value, filter: ?json.Filter) json.Error!void {
+/// `filter` (keys use `key_filter`, which is null when `namesPass` already verified every key).
+fn writeValue(jw: *json.Stringify, v: std.json.Value, filter: ?json.Filter, key_filter: ?json.Filter) json.Error!void {
     switch (v) {
         .null => try jw.write(null),
         .bool => |b| try jw.write(b),
@@ -904,15 +961,15 @@ fn writeValue(jw: *json.Stringify, v: std.json.Value, filter: ?json.Filter) json
         .string => |s| try json.writeString(jw, s, filter),
         .array => |a| {
             try jw.beginArray();
-            for (a.items) |item| try writeValue(jw, item, filter);
+            for (a.items) |item| try writeValue(jw, item, filter, key_filter);
             try jw.endArray();
         },
         .object => |o| {
             try jw.beginObject();
             var it = o.iterator();
             while (it.next()) |kv| {
-                try writeKey(jw, kv.key_ptr.*, filter);
-                try writeValue(jw, kv.value_ptr.*, filter);
+                try writeKey(jw, kv.key_ptr.*, key_filter);
+                try writeValue(jw, kv.value_ptr.*, filter, key_filter);
             }
             try jw.endObject();
         },

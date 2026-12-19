@@ -56,6 +56,7 @@
 
 const std = @import("std");
 const spec = @import("spec.zig");
+const writeObjectFields = @import("panels.zig").writeObjectFields;
 
 const Panel = spec.Panel;
 const Scalar = spec.Scalar;
@@ -395,6 +396,8 @@ pub const Evaluator = struct {
     kind_field: ?Field,
     host_field: ?Field,
     format_field: ?Field,
+    /// When `panel.rows == .lines` and `from` requires a specific `kind` string, its text.
+    only_kind: ?[]const u8,
     /// The panel's fields of a fact a call gives several times (`repeated_facts`).
     repeated: [spec.fields_max]bool,
     state: [spec.widgets_max]State,
@@ -418,6 +421,7 @@ pub const Evaluator = struct {
         ev.kind_field = null;
         ev.host_field = null;
         ev.format_field = null;
+        ev.only_kind = null;
         for (panel.fields[0..panel.n_fields], 0..) |*f, i| {
             if (std.mem.eql(u8, f.slice(), "kind")) ev.kind_field = @intCast(i);
             if (std.mem.eql(u8, f.slice(), "host")) ev.host_field = @intCast(i);
@@ -425,6 +429,16 @@ pub const Evaluator = struct {
             ev.repeated[i] = for (repeated_facts) |prefix| {
                 if (std.mem.startsWith(u8, f.slice(), prefix)) break true;
             } else false;
+        }
+        if (panel.rows == .lines) {
+            if (ev.kind_field) |kf| {
+                for (panel.from[0..panel.n_from]) |*flt| {
+                    if (flt.field == kf) switch (flt.eq) {
+                        .str => |*s| ev.only_kind = s.slice(),
+                        .null, .num, .bool => {},
+                    };
+                }
+            }
         }
         for (panel.widgets[0..panel.n_widgets], 0..) |*w, i| {
             switch (w.kind) {
@@ -444,14 +458,34 @@ pub const Evaluator = struct {
         }
     }
 
+    /// Whether a line of `kind` can affect this panel's output.
+    pub fn wantsKind(ev: *const Evaluator, kind: []const u8) bool {
+        return switch (ev.panel.rows) {
+            .calls => std.mem.eql(u8, kind, "model_call") or
+                std.mem.eql(u8, kind, "tool_call") or
+                std.mem.eql(u8, kind, "host_reached") or
+                std.mem.eql(u8, kind, "request"),
+            .lines => if (ev.only_kind) |want| std.mem.eql(u8, kind, want) else true,
+        };
+    }
+
     /// Reads one line of the record, with or without its line feed.
     pub fn line(ev: *Evaluator, text_in: []const u8) void {
+        ev.lineWithKind(text_in, null);
+    }
+
+    /// `line`, skipping JSON DOM parsing when the caller already validated the line and extracted
+    /// `known_kind` and this panel ignores that kind.
+    pub fn lineWithKind(ev: *Evaluator, text_in: []const u8, known_kind: ?[]const u8) void {
         const text = std.mem.trimEnd(u8, text_in, "\r\n");
         if (text.len == 0) return;
         ev.read += 1;
         if (text.len > line_max) {
             ev.skipped += 1;
             return;
+        }
+        if (known_kind) |kind| {
+            if (!ev.wantsKind(kind)) return;
         }
         var fba: std.heap.FixedBufferAllocator = .init(&ev.scratch);
         const v = std.json.parseFromSliceLeaky(J, fba.allocator(), text, .{ .duplicate_field_behavior = .@"error" }) catch {
@@ -858,34 +892,23 @@ pub const Evaluator = struct {
 
     fn writeWidget(jw: *std.json.Stringify, w: *const spec.Widget, st: *const State) std.Io.Writer.Error!void {
         try jw.beginObject();
-        try jw.objectField("kind");
-        try jw.write(@tagName(w.kind));
-        if (w.id.len > 0) {
-            try jw.objectField("id");
-            try jw.write(w.id.slice());
-        }
+        try writeObjectFields(jw, .{ .kind = @tagName(w.kind) });
+        if (w.id.len > 0) try writeObjectFields(jw, .{ .id = w.id.slice() });
         switch (st.*) {
             .summary => |*accs| {
                 try jw.objectField("items");
                 try jw.beginArray();
                 for (w.items[0..w.n_items], 0..) |*item, i| {
                     try jw.beginObject();
-                    if (item.id.len > 0) {
-                        try jw.objectField("id");
-                        try jw.write(item.id.slice());
-                    }
-                    try jw.objectField("label");
-                    try jw.write(item.label.slice());
+                    if (item.id.len > 0) try writeObjectFields(jw, .{ .id = item.id.slice() });
+                    try writeObjectFields(jw, .{ .label = item.label.slice() });
                     try jw.objectField("value");
                     try writeScalar(jw, result(&accs[i], &item.value, null));
                     const priced = switch (item.value.op) {
                         .sum => item.value.find != null,
                         .count, .last, .ratio, .count_where, .key, .lookup => false,
                     };
-                    if (priced) {
-                        try jw.objectField("unpriced");
-                        try jw.write(accs[i].misses);
-                    }
+                    if (priced) try writeObjectFields(jw, .{ .unpriced = accs[i].misses });
                     try jw.endObject();
                 }
                 try jw.endArray();
@@ -903,10 +926,7 @@ pub const Evaluator = struct {
                     try jw.endArray();
                 }
                 try jw.endArray();
-                try jw.objectField("groups");
-                try jw.write(g.n);
-                try jw.objectField("truncated");
-                try jw.write(g.overflow or g.n > w.limit);
+                try writeObjectFields(jw, .{ .groups = g.n, .truncated = g.overflow or g.n > w.limit });
             },
             .list => |*r| {
                 try writeColumns(jw, w);
@@ -921,10 +941,7 @@ pub const Evaluator = struct {
                     try jw.endArray();
                 }
                 try jw.endArray();
-                try jw.objectField("seen");
-                try jw.write(r.seen);
-                try jw.objectField("truncated");
-                try jw.write(r.seen > r.n);
+                try writeObjectFields(jw, .{ .seen = r.seen, .truncated = r.seen > r.n });
             },
         }
         try jw.endObject();
@@ -935,12 +952,8 @@ pub const Evaluator = struct {
         try jw.beginArray();
         for (w.items[0..w.n_items]) |*item| {
             try jw.beginObject();
-            if (item.id.len > 0) {
-                try jw.objectField("id");
-                try jw.write(item.id.slice());
-            }
-            try jw.objectField("label");
-            try jw.write(item.label.slice());
+            if (item.id.len > 0) try writeObjectFields(jw, .{ .id = item.id.slice() });
+            try writeObjectFields(jw, .{ .label = item.label.slice() });
             try jw.endObject();
         }
         try jw.endArray();
@@ -951,22 +964,16 @@ pub const Evaluator = struct {
         const p = ev.panel;
         var jw: std.json.Stringify = .{ .writer = w };
         try jw.beginObject();
-        try jw.objectField("id");
-        try jw.write(p.id.slice());
-        try jw.objectField("title");
-        try jw.write(p.title.slice());
-        try jw.objectField("where");
-        try jw.write(@tagName(p.where));
-        try jw.objectField("rows");
-        try jw.write(@tagName(p.rows));
-        try jw.objectField("read");
-        try jw.write(ev.read);
-        try jw.objectField("skipped");
-        try jw.write(ev.skipped);
-        try jw.objectField("counted");
-        try jw.write(ev.rows);
-        try jw.objectField("calls_split");
-        try jw.write(ev.calls_split);
+        try writeObjectFields(&jw, .{
+            .id = p.id.slice(),
+            .title = p.title.slice(),
+            .where = @tagName(p.where),
+            .rows = @tagName(p.rows),
+            .read = ev.read,
+            .skipped = ev.skipped,
+            .counted = ev.rows,
+            .calls_split = ev.calls_split,
+        });
         try jw.objectField("widgets");
         try jw.beginArray();
         for (p.widgets[0..p.n_widgets], 0..) |*wd, i| try writeWidget(&jw, wd, &ev.state[i]);

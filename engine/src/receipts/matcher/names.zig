@@ -56,27 +56,170 @@ pub const NameSet = struct {
     }
 };
 
+/// A directory inode and an interned name index in `Names`'s string pool.
+pub const InternedEntry = struct {
+    parent: u64,
+    name: u16,
+
+    pub fn eql(a: *const InternedEntry, b: *const InternedEntry) bool {
+        return a.parent == b.parent and a.name == b.name;
+    }
+};
+
+pub const InternedNameSet = struct {
+    items: [limits.names_per_file]InternedEntry = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const InternedNameSet) []const InternedEntry {
+        return self.items[0..self.len];
+    }
+
+    pub fn has(self: *const InternedNameSet, e: *const InternedEntry) bool {
+        for (self.slice()) |*x| {
+            if (x.eql(e)) return true;
+        }
+        return false;
+    }
+
+    pub fn add(self: *InternedNameSet, e: InternedEntry) Error!void {
+        if (self.has(&e)) return;
+        if (self.len == limits.names_per_file) return error.TooMany;
+        self.items[self.len] = e;
+        self.len += 1;
+    }
+
+    pub fn remove(self: *InternedNameSet, e: *const InternedEntry) void {
+        var i: u8 = 0;
+        while (i < self.len) {
+            if (self.items[i].eql(e)) {
+                self.items[i] = self.items[self.len - 1];
+                self.len -= 1;
+            } else i += 1;
+        }
+    }
+};
+
+const none_idx: u16 = std.math.maxInt(u16);
+const pool_cap: usize = 8192;
+const pool_hash_cap: usize = 16384;
+const pool_bytes_cap: usize = 512 * 1024;
+const step_bucket_count: usize = 2048;
+const known_bucket_count: usize = 512;
+
 /// What one commit did to one file's names.
-const Step = struct { count: Count, file: FileKey, commit: Tid, removed: NameSet, added: NameSet };
-const Known = struct { file: FileKey, entry: Entry };
+const Step = struct {
+    count: Count,
+    file: FileKey,
+    commit: Tid,
+    next: u16,
+    removed: InternedNameSet,
+    added: InternedNameSet,
+};
+const Known = struct { file: FileKey, entry: InternedEntry, next: u16 };
 
 pub const Names = struct {
     known: [limits.known_names]Known = undefined,
     known_len: u32 = 0,
     steps: [limits.name_steps]Step = undefined,
     step_len: u32 = 0,
+    pool_bytes: [pool_bytes_cap]u8 = undefined,
+    pool_bytes_len: u32 = 0,
+    /// Packed `(off << 8) | len` into `pool_bytes` for each interned name.
+    pool_spans: [pool_cap]u32 = undefined,
+    pool_len: u16 = 0,
+    pool_hash: [pool_hash_cap]u16 = @splat(none_idx),
+    step_heads: [step_bucket_count]u16 = @splat(none_idx),
+    step_tails: [step_bucket_count]u16 = @splat(none_idx),
+    known_heads: [known_bucket_count]u16 = @splat(none_idx),
+
+    /// Resets `self` in place without constructing a large literal on the stack.
+    pub fn reset(self: *Names) void {
+        self.known_len = 0;
+        self.step_len = 0;
+        self.pool_bytes_len = 0;
+        self.pool_len = 0;
+        @memset(&self.pool_hash, none_idx);
+        @memset(&self.step_heads, none_idx);
+        @memset(&self.step_tails, none_idx);
+        @memset(&self.known_heads, none_idx);
+    }
+
+    fn hashName(text: []const u8) usize {
+        var h: u64 = 0xcbf29ce484222325;
+        for (text) |b| h = (h ^ b) *% 0x100000001b3;
+        return @intCast(h & (pool_hash_cap - 1));
+    }
+
+    fn fileHash(file: FileKey) u64 {
+        var h: u64 = file.ino *% 0x9e3779b97f4a7c15;
+        h ^= (@as(u64, file.dev) << 32) | file.gen;
+        h ^= h >> 33;
+        h *%= 0xff51afd7ed558ccd;
+        return h ^ (h >> 33);
+    }
+
+    fn stepBucket(count: Count, file: FileKey) usize {
+        const h = fileHash(file) ^ (@as(u64, count) *% 0x9e3779b97f4a7c15);
+        return @intCast(h & (step_bucket_count - 1));
+    }
+
+    fn knownBucket(file: FileKey) usize {
+        return @intCast(fileHash(file) & (known_bucket_count - 1));
+    }
+
+    fn nameSlice(self: *const Names, id: u16) []const u8 {
+        const span = self.pool_spans[id];
+        const off: usize = span >> 8;
+        const len: usize = span & 0xff;
+        return self.pool_bytes[off .. off + len];
+    }
+
+    fn internName(self: *Names, text: []const u8) Error!u16 {
+        if (text.len > limits.name) return error.TooLong;
+        var slot = hashName(text);
+        while (true) {
+            const idx = self.pool_hash[slot];
+            if (idx == none_idx) break;
+            if (std.mem.eql(u8, self.nameSlice(idx), text)) return idx;
+            slot = (slot + 1) & (pool_hash_cap - 1);
+        }
+        if (self.pool_len == pool_cap) return error.TooMany;
+        if (self.pool_bytes_len + text.len > pool_bytes_cap) return error.TooMany;
+        const id = self.pool_len;
+        const off = self.pool_bytes_len;
+        @memcpy(self.pool_bytes[off .. off + text.len], text);
+        self.pool_spans[id] = (off << 8) | @as(u32, @intCast(text.len));
+        self.pool_bytes_len += @intCast(text.len);
+        self.pool_len += 1;
+        self.pool_hash[slot] = id;
+        return id;
+    }
+
+    fn internEntry(self: *Names, entry: Entry) Error!InternedEntry {
+        return .{ .parent = entry.parent, .name = try self.internName(entry.name.slice()) };
+    }
+
+    fn materializeEntry(self: *const Names, ie: InternedEntry) Entry {
+        const text = self.nameSlice(ie.name);
+        var name: types.Name = .{};
+        @memcpy(name.buf[0..text.len], text);
+        name.len = @intCast(text.len);
+        return .{ .parent = ie.parent, .name = name };
+    }
 
     /// A name the disk showed before the first count's first commit.
     pub fn knownAtStart(self: *Names, file: FileKey, entry: Entry) Error!void {
         if (self.known_len == limits.known_names) return error.TooMany;
-        self.known[self.known_len] = .{ .file = file, .entry = entry };
+        const ie = try self.internEntry(entry);
+        const idx: u16 = @intCast(self.known_len);
+        const b = knownBucket(file);
+        self.known[idx] = .{ .file = file, .entry = ie, .next = self.known_heads[b] };
+        self.known_heads[b] = idx;
         self.known_len += 1;
     }
 
-    /// The file's names once commit `commit` of count `count` was applied: the commits of its
-    /// past replayed in their order, whatever order the disk source delivered them in (the
-    /// comparer gives back late what a crash lost).
-    pub fn at(self: *const Names, counts: *const Counts, count: Count, file: FileKey, commit: Tid) Error!NameSet {
+    /// The file's interned names once commit `commit` of count `count` was applied.
+    pub fn atInterned(self: *const Names, counts: *const Counts, count: Count, file: FileKey, commit: Tid) Error!InternedNameSet {
         const Link = struct { count: Count, limit: Tid };
         var chain: [limits.counts]Link = undefined;
         var chain_len: u32 = 0;
@@ -90,8 +233,11 @@ pub const Names = struct {
             c = p.count;
             limit = p.commit;
         }
-        var set: NameSet = .{};
-        for (self.known[0..self.known_len]) |k| {
+        var set: InternedNameSet = .{};
+        var kcur = self.known_heads[knownBucket(file)];
+        while (kcur != none_idx) {
+            const k = &self.known[kcur];
+            kcur = k.next;
             if (k.file.eql(file)) try set.add(k.entry);
         }
         var link = chain_len;
@@ -99,21 +245,32 @@ pub const Names = struct {
             link -= 1;
             const l = chain[link];
             var after: ?Tid = null;
-            while (true) {
-                // The next commit of this count, in order.
-                var next: ?*const Step = null;
-                for (self.steps[0..self.step_len]) |*st| {
-                    if (st.count != l.count or !st.file.eql(file) or st.commit > l.limit) continue;
-                    if (after) |a| {
-                        if (st.commit <= a) continue;
-                    }
-                    if (next == null or st.commit < next.?.commit) next = st;
+            var cur = self.step_heads[stepBucket(l.count, file)];
+            while (cur != none_idx) {
+                const st = &self.steps[cur];
+                cur = st.next;
+                if (st.commit > l.limit) break;
+                if (st.count != l.count or !st.file.eql(file)) continue;
+                if (after) |a| {
+                    if (st.commit <= a) continue;
                 }
-                const st = next orelse break;
                 for (st.removed.slice()) |*e| set.remove(e);
                 for (st.added.slice()) |e| try set.add(e);
                 after = st.commit;
             }
+        }
+        return set;
+    }
+
+    /// The file's names once commit `commit` of count `count` was applied: the commits of its
+    /// past replayed in their order, whatever order the disk source delivered them in (the
+    /// comparer gives back late what a crash lost).
+    pub fn at(self: *const Names, counts: *const Counts, count: Count, file: FileKey, commit: Tid) Error!NameSet {
+        const interned = try self.atInterned(counts, count, file, commit);
+        var set: NameSet = .{};
+        for (interned.slice()) |ie| {
+            set.items[set.len] = self.materializeEntry(ie);
+            set.len += 1;
         }
         return set;
     }
@@ -129,23 +286,61 @@ pub const Names = struct {
                 if (isName(g) and gf.eql(file)) break true;
             } else false;
             if (seen) continue;
-            var step: Step = .{ .count = count, .file = file, .commit = commit, .removed = .{}, .added = .{} };
+            if (self.step_len == limits.name_steps) return error.TooMany;
+            var step: Step = .{
+                .count = count,
+                .file = file,
+                .commit = commit,
+                .next = none_idx,
+                .removed = .{},
+                .added = .{},
+            };
             for (facts) |*g| {
                 const gf = g.file orelse continue;
                 if (!gf.eql(file)) continue;
                 switch (g.op) {
-                    .unlink => if (g.entry) |e| try step.removed.add(e),
-                    .rename => if (g.old) |e| try step.removed.add(e),
+                    .unlink => if (g.entry) |e| try step.removed.add(try self.internEntry(e)),
+                    .rename => if (g.old) |e| try step.removed.add(try self.internEntry(e)),
                     .create, .link, .change, .write, .unowned => {},
                 }
                 switch (g.op) {
-                    .create, .link, .rename => if (g.entry) |e| try step.added.add(e),
+                    .create, .link, .rename => if (g.entry) |e| try step.added.add(try self.internEntry(e)),
                     .unlink, .change, .write, .unowned => {},
                 }
             }
-            if (self.step_len == limits.name_steps) return error.TooMany;
-            self.steps[self.step_len] = step;
+            const idx: u16 = @intCast(self.step_len);
+            self.steps[idx] = step;
             self.step_len += 1;
+            self.insertStep(stepBucket(count, file), idx, commit);
+        }
+    }
+
+    /// Inserts `idx` into bucket `b`, keeping the chain sorted by ascending `commit` and
+    /// preserving insertion order among ties.
+    fn insertStep(self: *Names, b: usize, idx: u16, commit: Tid) void {
+        const head = self.step_heads[b];
+        if (head == none_idx) {
+            self.step_heads[b] = idx;
+            self.step_tails[b] = idx;
+            return;
+        }
+        const tail = self.step_tails[b];
+        if (self.steps[tail].commit <= commit) {
+            self.steps[tail].next = idx;
+            self.step_tails[b] = idx;
+            return;
+        }
+        var prev: u16 = none_idx;
+        var cur = head;
+        while (cur != none_idx and self.steps[cur].commit <= commit) {
+            prev = cur;
+            cur = self.steps[cur].next;
+        }
+        self.steps[idx].next = cur;
+        if (prev == none_idx) {
+            self.step_heads[b] = idx;
+        } else {
+            self.steps[prev].next = idx;
         }
     }
 

@@ -229,6 +229,8 @@ pub const Engine = struct {
     /// What the engine knows of each computer's record to answer reads of its checkpoints and
     /// receipts, by computer: made at the first such read, and kept up to the record's last line.
     indexes: std.AutoHashMapUnmanaged(u64, *receipt_index.Index) = .empty,
+    /// 1-block verified cache reused across sequential `record.query` pages.
+    block_cache: recorder.BlockCache = .{},
     /// The extensions the engine holds: those Ravine ships, and those imported into its store,
     /// `<data>/extensions/`.
     registry: extensions.registry.Registry,
@@ -430,6 +432,7 @@ pub const Engine = struct {
         self.now_ns = 0;
         self.accept_paused_until = null;
         self.indexes = .empty;
+        self.block_cache = .{};
         self.preview_ports = .{};
         self.preview_ports.sync(self.rt.store.state);
         try self.loadExtensions();
@@ -602,6 +605,7 @@ pub const Engine = struct {
         }
         self.indexes.deinit(self.gpa);
         self.indexes = .empty;
+        self.block_cache.deinit(self.gpa);
     }
 
     /// Asks the loop to stop. Any thread may call it.
@@ -1364,7 +1368,7 @@ pub const Engine = struct {
         self.writeExtensionList(&out.writer) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
         };
-        return .{ .extension_text = .{ .text = try out.toOwnedSlice(), .as = .list } };
+        return .{ .chunks = .{ .bytes = try out.toOwnedSlice(), .kind = .extensions_list } };
     }
 
     fn writeExtensionList(self: *Engine, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1373,26 +1377,20 @@ pub const Engine = struct {
         try s.beginObject();
         try s.objectField("store");
         try s.beginObject();
-        try s.objectField("loaded");
-        try s.write(self.store_refused == null);
-        try s.objectField("refused");
-        try s.write(self.store_refused);
+        try panels.writeObjectFields(&s, .{ .loaded = self.store_refused == null, .refused = self.store_refused });
         try s.endObject();
         try s.objectField("extensions");
         try s.beginArray();
         for (self.registry.list()) |*entry| {
             const m = &entry.manifest;
             try s.beginObject();
-            try s.objectField("id");
-            try s.write(m.id);
-            try s.objectField("origin");
-            try s.write(@tagName(entry.origin));
-            try s.objectField("name");
-            try s.write(m.name);
-            try s.objectField("about");
-            try s.write(if (m.about.len == 0) null else m.about);
-            try s.objectField("digest");
-            try s.write(&extensions.manifest.digestHex(m.digest));
+            try panels.writeObjectFields(&s, .{
+                .id = m.id,
+                .origin = @tagName(entry.origin),
+                .name = m.name,
+                .about = if (m.about.len == 0) @as(?[]const u8, null) else m.about,
+                .digest = &extensions.manifest.digestHex(m.digest),
+            });
             try s.objectField("grants");
             try s.beginWriteRaw();
             try m.grants().writeJson(s.writer);
@@ -1409,10 +1407,7 @@ pub const Engine = struct {
             } else true;
             if (!first) continue;
             try s.beginObject();
-            try s.objectField("id");
-            try s.write(row.id.slice());
-            try s.objectField("origin");
-            try s.write("missing");
+            try panels.writeObjectFields(&s, .{ .id = row.id.slice(), .origin = "missing" });
             try s.objectField("installations");
             try writeInstallations(&s, st, row.id.slice());
             try s.endObject();
@@ -1450,28 +1445,7 @@ pub const Engine = struct {
         writeInspect(&out.writer, self.gpa, entry, q.computer, row, if (plan) |*p| p else null) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
         };
-        return .{ .extension_text = .{ .text = try out.toOwnedSlice(), .as = .inspect } };
-    }
-
-    /// Hands an extension's JSON text out in parts, each a reply, as an export's text is.
-    fn sendExtensionChunks(self: *Engine, c: *Conn, msg: *const socket.Message, t: ExtensionText) void {
-        const size = chunk_size;
-        const count = @max(1, (t.text.len + size - 1) / size);
-        if (count > std.math.maxInt(u16)) return self.readRefused(c, msg, .source_full);
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const chunk: api.Chunk = .{
-                .index = @intCast(i),
-                .count = @intCast(count),
-                .bytes = api.ChunkBytes.init(t.text[i * size .. @min(t.text.len, (i + 1) * size)]) catch return self.closeConn(c),
-            };
-            self.reply.* = .{ .read = switch (t.as) {
-                .list => .{ .extensions_list = chunk },
-                .inspect => .{ .extensions_inspect = chunk },
-            } };
-            self.sendReply(c, msg);
-            if (!c.live()) return;
-        }
+        return .{ .chunks = .{ .bytes = try out.toOwnedSlice(), .kind = .extensions_inspect } };
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1752,21 +1726,21 @@ pub const Engine = struct {
     // Reads
     // -----------------------------------------------------------------------------------------
 
+    const ChunkKind = enum {
+        state,
+        export_text,
+        extensions_list,
+        extensions_inspect,
+        panels_list,
+        panels_show,
+    };
+
     /// How a read is answered: one `reply` holding `self.reply`, the whole state in `state`
-    /// messages, an export's text in several replies, or the JSON text of a panels read in
-    /// several replies.
+    /// messages, or a multi-chunk payload handed out in several replies.
     const Answered = union(enum) {
         reply,
         snapshot,
-        text_chunks: []u8,
-        extension_text: ExtensionText,
-        panel_text: PanelText,
-    };
-
-    /// The JSON text of a panels read, and which read it answers.
-    const PanelText = struct {
-        bytes: []u8,
-        read: enum { list, show },
+        chunks: struct { bytes: []u8, kind: ChunkKind },
     };
 
     fn read(self: *Engine, c: *Conn, msg: *const socket.Message) void {
@@ -1785,26 +1759,21 @@ pub const Engine = struct {
             .reply => self.sendReply(c, msg),
             .snapshot => {
                 self.projection.fill(self.rt.store.state);
-                const bytes = (if (c.negotiated_version == 8)
-                    self.encodedProjectionV8(self.projection)
-                else
-                    self.encodedAlloc(core.projection.Projection, self.projection)) catch |err| switch (err) {
+                const buf = self.gpa.alloc(u8, comptime api.maxEncodedSize(core.projection.Projection)) catch |err| switch (err) {
                     error.OutOfMemory => return self.closeOutOfMemory(c),
                 };
-                defer self.gpa.free(bytes);
-                self.sendStateChunks(c, msg, bytes);
+                defer self.gpa.free(buf);
+                const bytes = (if (c.negotiated_version == 8)
+                    core.codec.encodeProjectionV8(self.projection, buf)
+                else
+                    api.encodeToBuffer(core.projection.Projection, self.projection, buf)) catch |err| switch (err) {
+                    error.NoSpace => return self.closeOutOfMemory(c),
+                };
+                self.sendChunked(c, msg, .state, bytes);
             },
-            .text_chunks => |text| {
-                defer self.gpa.free(text);
-                self.sendExportChunks(c, msg, text);
-            },
-            .extension_text => |t| {
-                defer self.gpa.free(t.text);
-                self.sendExtensionChunks(c, msg, t);
-            },
-            .panel_text => |t| {
-                defer self.gpa.free(t.bytes);
-                self.sendPanelChunks(c, msg, t);
+            .chunks => |ch| {
+                defer self.gpa.free(ch.bytes);
+                self.sendChunked(c, msg, ch.kind, ch.bytes);
             },
         }
     }
@@ -1838,89 +1807,44 @@ pub const Engine = struct {
         return .reply;
     }
 
-    fn encodedAlloc(self: *Engine, comptime T: type, value: *const T) error{OutOfMemory}![]u8 {
-        const buf = try self.gpa.alloc(u8, comptime api.maxEncodedSize(T));
-        defer self.gpa.free(buf);
-        const bytes = api.encodeToBuffer(T, value, buf) catch |err| switch (err) {
-            // The buffer holds the largest encoding of `T`.
-            error.NoSpace => return error.OutOfMemory,
-        };
-        return self.gpa.dupe(u8, bytes);
-    }
-
-    fn encodedProjectionV8(self: *Engine, value: *const core.projection.Projection) error{OutOfMemory}![]u8 {
-        const buf = try self.gpa.alloc(u8, comptime api.maxEncodedSize(core.projection.Projection));
-        defer self.gpa.free(buf);
-        const bytes = core.codec.encodeProjectionV8(value, buf) catch |err| switch (err) {
-            error.NoSpace => return error.OutOfMemory,
-        };
-        return self.gpa.dupe(u8, bytes);
-    }
-
-    fn sendStateChunks(self: *Engine, c: *Conn, msg: *const socket.Message, bytes: []const u8) void {
+    fn sendChunked(self: *Engine, c: *Conn, msg: *const socket.Message, kind: ChunkKind, bytes: []const u8) void {
         const size = chunk_size;
         const count = @max(1, (bytes.len + size - 1) / size);
         if (count > std.math.maxInt(u16)) return self.readRefused(c, msg, .source_full);
         var i: usize = 0;
         while (i < count) : (i += 1) {
             const part = bytes[i * size .. @min(bytes.len, (i + 1) * size)];
-            self.chunk.history = self.rt.store.state.history;
-            self.chunk.event_seq = self.rt.store.state.lastEvent();
-            self.chunk.index = @intCast(i);
-            self.chunk.count = @intCast(count);
-            self.chunk.bytes = api.ChunkBytes.init(part) catch |err| switch (err) {
-                // A part is at most one chunk.
+            const chunk_bytes = api.ChunkBytes.init(part) catch |err| switch (err) {
                 error.TooLong => return self.closeConn(c),
             };
-            self.send(c, .state, msg.header.session, msg.header.number, self.chunk);
-            if (!c.live()) return;
-        }
-    }
-
-    fn sendExportChunks(self: *Engine, c: *Conn, msg: *const socket.Message, text: []const u8) void {
-        const size = chunk_size;
-        const count = @max(1, (text.len + size - 1) / size);
-        if (count > std.math.maxInt(u16)) return self.readRefused(c, msg, .source_full);
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const part = text[i * size .. @min(text.len, (i + 1) * size)];
-            self.reply.* = .{ .read = .{ .receipts_export = .{ .text = .{
-                .index = @intCast(i),
-                .count = @intCast(count),
-                .bytes = api.ChunkBytes.init(part) catch |err| switch (err) {
-                    error.TooLong => return self.closeConn(c),
+            switch (kind) {
+                .state => {
+                    self.chunk.history = self.rt.store.state.history;
+                    self.chunk.event_seq = self.rt.store.state.lastEvent();
+                    self.chunk.index = @intCast(i);
+                    self.chunk.count = @intCast(count);
+                    self.chunk.bytes = chunk_bytes;
+                    self.send(c, .state, msg.header.session, msg.header.number, self.chunk);
                 },
-            } } } };
-            self.sendReply(c, msg);
-            if (!c.live()) return;
-        }
-    }
-
-    fn sendPanelChunks(self: *Engine, c: *Conn, msg: *const socket.Message, t: PanelText) void {
-        const size = chunk_size;
-        const count = @max(1, (t.bytes.len + size - 1) / size);
-        if (count > std.math.maxInt(u16)) return self.readRefused(c, msg, .source_full);
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const part: api.Chunk = .{
-                .index = @intCast(i),
-                .count = @intCast(count),
-                .bytes = api.ChunkBytes.init(t.bytes[i * size .. @min(t.bytes.len, (i + 1) * size)]) catch |err| switch (err) {
-                    // A part is at most one chunk.
-                    error.TooLong => return self.closeConn(c),
+                .export_text, .extensions_list, .extensions_inspect, .panels_list, .panels_show => {
+                    const chunk: api.Chunk = .{
+                        .index = @intCast(i),
+                        .count = @intCast(count),
+                        .bytes = chunk_bytes,
+                    };
+                    self.reply.* = .{ .read = switch (kind) {
+                        .export_text => .{ .receipts_export = .{ .text = chunk } },
+                        .extensions_list => .{ .extensions_list = chunk },
+                        .extensions_inspect => .{ .extensions_inspect = chunk },
+                        .panels_list => .{ .panels_list = chunk },
+                        .panels_show => .{ .panels_show = chunk },
+                        .state => unreachable,
+                    } };
+                    self.sendReply(c, msg);
                 },
-            };
-            self.reply.* = switch (t.read) {
-                .list => .{ .read = .{ .panels_list = part } },
-                .show => .{ .read = .{ .panels_show = part } },
-            };
-            self.sendReply(c, msg);
+            }
             if (!c.live()) return;
         }
-    }
-
-    fn answer(self: *Engine, call_value: *const api.ReadCall) error{OutOfMemory}!Answered {
-        return self.answerFor(call_value, api.version);
     }
 
     fn answerFor(self: *Engine, call_value: *const api.ReadCall, negotiated_version: u16) error{OutOfMemory}!Answered {
@@ -2033,25 +1957,9 @@ pub const Engine = struct {
                     if (f.computer) |id| if (indexOf(&st.computers, id) == null) return self.refuse(.unknown_computer);
                     self.reply.* = .{ .read = .{ .ports_list = .{ .rows = .{}, .listeners = .{}, .grants = .{} } } };
                     const list = &self.reply.read.ports_list;
-                    // Each list holds every row its table can.
-                    for (st.ports.constSlice()) |row| {
-                        if (f.computer) |id| if (row.computer != id) continue;
-                        list.rows.append(row) catch |err| switch (err) {
-                            error.Full => break,
-                        };
-                    }
-                    for (st.listeners.constSlice()) |row| {
-                        if (f.computer) |id| if (row.computer != id) continue;
-                        list.listeners.append(row) catch |err| switch (err) {
-                            error.Full => break,
-                        };
-                    }
-                    for (st.port_grants.constSlice()) |row| {
-                        if (f.computer) |id| if (row.computer != id) continue;
-                        list.grants.append(row) catch |err| switch (err) {
-                            error.Full => break,
-                        };
-                    }
+                    appendByComputer(&list.rows, st.ports.constSlice(), f.computer);
+                    appendByComputer(&list.listeners, st.listeners.constSlice(), f.computer);
+                    appendByComputer(&list.grants, st.port_grants.constSlice(), f.computer);
                     return .reply;
                 },
             },
@@ -2116,27 +2024,13 @@ pub const Engine = struct {
         }
     }
 
-    /// The extensions whose panels the engine serves, read into `arena`: the ones Ravine ships.
-    /// This is where the extensions' registry the engine keeps, with the ones the user imported,
-    /// hands its entries (`extensions.registry.Registry.list`) to the panels reads.
-    fn servedExtensions(self: *Engine, arena: std.mem.Allocator) panels_read.CatalogueError![]const extensions.registry.Entry {
-        _ = arena;
-        return self.registry.list();
-    }
-
     fn panelsList(self: *Engine, where: ?api.PanelWhere) error{OutOfMemory}!Answered {
-        var arena: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena.deinit();
-        const entries = self.servedExtensions(arena.allocator()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ShippedRefused => return self.refuse(.panel_refused),
-        };
         var out: std.Io.Writer.Allocating = .init(self.gpa);
         defer out.deinit();
-        panels_read.writeList(self.gpa, entries, where, &out.writer) catch |err| switch (err) {
+        panels_read.writeList(self.gpa, self.registry.list(), where, &out.writer) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         };
-        return .{ .panel_text = .{ .bytes = try out.toOwnedSlice(), .read = .list } };
+        return .{ .chunks = .{ .bytes = try out.toOwnedSlice(), .kind = .panels_list } };
     }
 
     /// Folds a computer's record into a panel, one line at a time as the record is read: no
@@ -2146,16 +2040,12 @@ pub const Engine = struct {
         if (indexOf(&self.rt.store.state.computers, s.computer) == null) return self.refuse(.unknown_computer);
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        const entries = self.servedExtensions(arena.allocator()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ShippedRefused => return self.refuse(.panel_refused),
-        };
         const panel = try self.gpa.create(panels.Panel);
         defer self.gpa.destroy(panel);
         {
             const scratch = try self.gpa.alloc(u8, panels.spec.scratch_min);
             defer self.gpa.free(scratch);
-            switch (try panels_read.find(arena.allocator(), entries, s.extension.slice(), s.panel.slice(), panel, scratch)) {
+            switch (try panels_read.find(arena.allocator(), self.registry.list(), s.extension.slice(), s.panel.slice(), panel, scratch)) {
                 .ok => {},
                 .unknown_panel => return self.refuse(.unknown_panel),
                 .panel_refused => return self.refuse(.panel_refused),
@@ -2165,11 +2055,21 @@ pub const Engine = struct {
         defer self.gpa.destroy(ev);
         ev.init(panel);
         if (self.rt.recording.existingScope(@backingInt(s.computer))) |scope| {
-            scope.walk(self.gpa, 1, .{}, ev, foldLine) catch |err| switch (err) {
+            const calls_sections = recorder.sectionBit(.model_calls) | recorder.sectionBit(.tool_calls) |
+                recorder.sectionBit(.hosts) | recorder.sectionBit(.boundary) | recorder.sectionBit(.reports);
+            const filter: recorder.Filter = switch (panel.rows) {
+                .calls => .{ .sections = calls_sections, .keep_long_lines = true },
+                .lines => .{},
+            };
+            scope.walk(self.gpa, 1, filter, ev, foldLine) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Damaged, error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
                 error.VersionUnsupported => return self.refuse(.version_unsupported),
             };
+            switch (panel.rows) {
+                .calls => ev.read = scope.next_seq - 1,
+                .lines => {},
+            }
         }
         ev.finish();
         var out: std.Io.Writer.Allocating = .init(self.gpa);
@@ -2178,11 +2078,11 @@ pub const Engine = struct {
             error.WriteFailed => return error.OutOfMemory,
         };
         if (try self.panelLeaks(out.written())) return self.refuse(.not_allowed);
-        return .{ .panel_text = .{ .bytes = try out.toOwnedSlice(), .read = .show } };
+        return .{ .chunks = .{ .bytes = try out.toOwnedSlice(), .kind = .panels_show } };
     }
 
     fn foldLine(ev: *panels.Evaluator, line: *const recorder.Line) recorder.QueryError!bool {
-        ev.line(line.bytes);
+        ev.lineWithKind(line.bytes, line.kind_name);
         return true;
     }
 
@@ -2211,15 +2111,335 @@ pub const Engine = struct {
         return receipts.anyString(lines, &self.rt.vault, vaultHolds);
     }
 
-    fn textLeaks(self: *const Engine, text: []const u8) error{OutOfMemory}!bool {
-        var arena: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena.deinit();
-        const lines = receipts.parseLines(arena.allocator(), text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // Lines that do not read are not handed out either.
-            error.Damaged => return true,
+    const LineVerdict = enum { clean, damaged, leaked };
+
+    const ScopedKey = struct { obj_id: u32, key: []const u8 };
+    const ScopedKeyCtx = struct {
+        pub fn hash(_: @This(), k: ScopedKey) u64 {
+            var h = std.hash.Wyhash.init(k.obj_id);
+            h.update(k.key);
+            return h.final();
+        }
+        pub fn eql(_: @This(), a: ScopedKey, b: ScopedKey) bool {
+            return a.obj_id == b.obj_id and std.mem.eql(u8, a.key, b.key);
+        }
+    };
+
+    const LeakScratch = struct {
+        arena: std.heap.ArenaAllocator,
+        keys: std.ArrayList([]const u8) = .empty,
+
+        fn init(gpa: std.mem.Allocator) LeakScratch {
+            return .{ .arena = .init(gpa) };
+        }
+
+        fn deinit(self: *LeakScratch, gpa: std.mem.Allocator) void {
+            self.keys.deinit(gpa);
+            self.arena.deinit();
+        }
+    };
+
+    fn isOutsideTextField(key: []const u8) bool {
+        const fields = [_][]const u8{ "name", "label", "url", "host", "env_var", "text", "summary", "path", "title", "model", "tool", "command" };
+        for (fields) |f| if (std.mem.eql(u8, key, f)) return true;
+        return false;
+    }
+
+    fn isEnvelopeField(key: []const u8) bool {
+        const fields = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
+        for (fields) |f| if (std.mem.eql(u8, key, f)) return true;
+        return false;
+    }
+
+    fn isHistoryHex(text: []const u8) bool {
+        if (text.len != 32) return false;
+        for (text) |c| {
+            const hex = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    fn isJsonNumberString(s: []const u8) bool {
+        if (std.mem.indexOfAny(u8, s, ".eE") == null) {
+            if (std.fmt.parseInt(i64, s, 10)) |_| return false else |err| switch (err) {
+                error.Overflow, error.InvalidCharacter => return true,
+            }
+        }
+        const f = std.fmt.parseFloat(f64, s) catch |err| switch (err) {
+            error.InvalidCharacter => return true,
         };
-        return self.linesLeak(lines);
+        return !std.math.isFinite(f);
+    }
+
+    fn tokStr(tok: std.json.Token) ?[]const u8 {
+        return switch (tok) {
+            .string, .allocated_string => |s| s,
+            else => null,
+        };
+    }
+
+    fn tokNonNegI64(tok: std.json.Token) ?u64 {
+        return switch (tok) {
+            .number, .allocated_number => |s| blk: {
+                const n = std.fmt.parseInt(i64, s, 10) catch |err| switch (err) {
+                    error.Overflow, error.InvalidCharacter => break :blk null,
+                };
+                break :blk if (n >= 0) @intCast(n) else null;
+            },
+            else => null,
+        };
+    }
+
+    /// Zero-DOM streaming equivalent of `receipts.parseLines` + `receipts.anyString`, optionally
+    /// extracting `host_reached` totals in the same token pass for `receiptExport`.
+    fn checkLineStreaming(
+        self: *const Engine,
+        scratch: *LeakScratch,
+        raw: []const u8,
+        page_clean: bool,
+        host_acc: ?*receipts.HostAcc,
+        host_arena: std.mem.Allocator,
+    ) error{OutOfMemory}!LineVerdict {
+        const skip_vault = page_clean or (std.mem.indexOfScalar(u8, raw, '\\') == null and !self.rt.vault.appearsIn(raw));
+        _ = scratch.arena.reset(.retain_capacity);
+        const arena = scratch.arena.allocator();
+        scratch.keys.clearRetainingCapacity();
+
+        var scanner = std.json.Scanner.initCompleteInput(arena, raw);
+        defer scanner.deinit();
+
+        const first_tok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .damaged,
+        };
+        switch (first_tok) {
+            .object_begin => {},
+            else => return .damaged,
+        }
+
+        const Frame = struct {
+            is_object: bool,
+            depth: u8,
+            outside: bool,
+            in_envelope: bool,
+            in_source: bool,
+            key_start: usize,
+            obj_id: u32,
+            used_map: bool,
+        };
+        var stack: [40]Frame = undefined;
+        var sp: usize = 1;
+        stack[0] = .{ .is_object = true, .depth = 1, .outside = false, .in_envelope = false, .in_source = false, .key_start = 0, .obj_id = 0, .used_map = false };
+        var next_obj_id: u32 = 1;
+        var big_keys: std.HashMapUnmanaged(ScopedKey, void, ScopedKeyCtx, 80) = .empty;
+
+        var has_seq = false;
+        var has_time = false;
+        var is_fact: ?bool = null;
+        var kind_slice: ?[]const u8 = null;
+        var has_source = false;
+        var source_has_engine_event = false;
+        var source_valid_engine = true;
+        var checkpoint_ok = false;
+        var out_of_order_non_env = false;
+
+        var host_str: ?[]const u8 = null;
+        var bytes_out: u64 = 0;
+        var bytes_in: u64 = 0;
+
+        while (sp > 0) {
+            const top = &stack[sp - 1];
+            const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .damaged,
+            };
+            var vtok: std.json.Token = tok;
+            const val_depth: u8 = top.depth + 1;
+            var val_outside: bool = top.outside;
+            var val_in_env: bool = top.in_envelope;
+            var child_in_source = false;
+
+            if (top.is_object) {
+                switch (tok) {
+                    .object_end => {
+                        scratch.keys.shrinkRetainingCapacity(top.key_start);
+                        sp -= 1;
+                        continue;
+                    },
+                    else => {},
+                }
+                const key = tokStr(tok) orelse return .damaged;
+                if (!top.used_map) {
+                    const slice = scratch.keys.items[top.key_start..];
+                    for (slice) |prev| if (std.mem.eql(u8, prev, key)) return .damaged;
+                    if (slice.len >= 16) {
+                        for (slice) |prev| try big_keys.put(arena, .{ .obj_id = top.obj_id, .key = prev }, {});
+                        top.used_map = true;
+                        const gop = try big_keys.getOrPut(arena, .{ .obj_id = top.obj_id, .key = key });
+                        if (gop.found_existing) return .damaged;
+                    } else {
+                        try scratch.keys.append(self.gpa, key);
+                    }
+                } else {
+                    const gop = try big_keys.getOrPut(arena, .{ .obj_id = top.obj_id, .key = key });
+                    if (gop.found_existing) return .damaged;
+                }
+
+                val_in_env = top.in_envelope or (top.depth == 1 and isEnvelopeField(key));
+                val_outside = false;
+                if (!val_in_env) {
+                    if (val_depth > 32) return .leaked;
+                    if (!skip_vault and !out_of_order_non_env) {
+                        if (is_fact == null or !has_source) {
+                            out_of_order_non_env = true;
+                        } else {
+                            const every_field = !(is_fact.? and source_has_engine_event and source_valid_engine);
+                            const check_key = top.outside or every_field;
+                            if (check_key and self.rt.vault.appearsIn(key)) return .leaked;
+                            val_outside = check_key or isOutsideTextField(key);
+                        }
+                    }
+                }
+
+                vtok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .damaged,
+                };
+                if (top.in_source) {
+                    if (std.mem.eql(u8, key, "engine_event")) {
+                        switch (vtok) {
+                            .number, .allocated_number => |s| if (std.fmt.parseInt(u64, s, 10)) |_| {
+                                source_has_engine_event = true;
+                            } else |err| switch (err) {
+                                error.Overflow, error.InvalidCharacter => source_valid_engine = false,
+                            },
+                            else => source_valid_engine = false,
+                        }
+                    } else if (std.mem.eql(u8, key, "history")) {
+                        if (tokStr(vtok)) |s| {
+                            if (!isHistoryHex(s)) source_valid_engine = false;
+                        } else source_valid_engine = false;
+                    } else {
+                        source_valid_engine = false;
+                    }
+                } else if (top.depth == 1) {
+                    if (std.mem.eql(u8, key, "seq")) {
+                        if (tokNonNegI64(vtok) != null) has_seq = true;
+                    } else if (std.mem.eql(u8, key, "time")) {
+                        if (tokStr(vtok)) |s| if (json.parseRfc3339(s) != null) {
+                            has_time = true;
+                        };
+                    } else if (std.mem.eql(u8, key, "is")) {
+                        const s = tokStr(vtok) orelse return .damaged;
+                        if (std.mem.eql(u8, s, "fact")) {
+                            is_fact = true;
+                        } else if (std.mem.eql(u8, s, "report")) {
+                            is_fact = false;
+                        } else return .damaged;
+                    } else if (std.mem.eql(u8, key, "kind")) {
+                        kind_slice = tokStr(vtok) orelse return .damaged;
+                    } else if (std.mem.eql(u8, key, "source")) {
+                        has_source = true;
+                        child_in_source = true;
+                        switch (vtok) {
+                            .object_begin => {},
+                            else => source_valid_engine = false,
+                        }
+                    } else if (std.mem.eql(u8, key, "checkpoint")) {
+                        if (tokNonNegI64(vtok)) |n| if (n > 0) {
+                            checkpoint_ok = true;
+                        };
+                    } else if (host_acc != null) {
+                        if (std.mem.eql(u8, key, "host")) {
+                            if (tokStr(vtok)) |s| host_str = s;
+                        } else if (std.mem.eql(u8, key, "bytes_out")) {
+                            if (tokNonNegI64(vtok)) |n| bytes_out = n;
+                        } else if (std.mem.eql(u8, key, "bytes_in")) {
+                            if (tokNonNegI64(vtok)) |n| bytes_in = n;
+                        }
+                    }
+                }
+            } else {
+                switch (tok) {
+                    .array_end => {
+                        sp -= 1;
+                        continue;
+                    },
+                    else => {},
+                }
+                if (!val_in_env and val_depth > 32) return .leaked;
+            }
+
+            switch (vtok) {
+                .object_begin, .array_begin => {
+                    if (!val_in_env and val_depth > 32) return .leaked;
+                    if (sp >= stack.len) return .damaged;
+                    const is_obj = switch (vtok) {
+                        .object_begin => true,
+                        else => false,
+                    };
+                    stack[sp] = .{
+                        .is_object = is_obj,
+                        .depth = val_depth,
+                        .outside = val_outside,
+                        .in_envelope = val_in_env,
+                        .in_source = is_obj and child_in_source,
+                        .key_start = scratch.keys.items.len,
+                        .obj_id = if (is_obj) next_obj_id else 0,
+                        .used_map = false,
+                    };
+                    if (is_obj) next_obj_id += 1;
+                    sp += 1;
+                },
+                .string, .allocated_string => |s| {
+                    if (!val_in_env and val_outside and self.rt.vault.appearsIn(s)) return .leaked;
+                },
+                .number, .allocated_number => |s| {
+                    if (!val_in_env and val_outside and isJsonNumberString(s) and self.rt.vault.appearsIn(s)) return .leaked;
+                },
+                .true, .false, .null => {},
+                else => return .damaged,
+            }
+        }
+
+        const end_tok = scanner.next() catch return .damaged;
+        switch (end_tok) {
+            .end_of_document => {},
+            else => return .damaged,
+        }
+        if (!has_seq or !has_time or is_fact == null or kind_slice == null) return .damaged;
+        const from_engine = is_fact.? and has_source and source_has_engine_event and source_valid_engine;
+        if (from_engine and std.mem.eql(u8, kind_slice.?, "computer_checkpoint") and !checkpoint_ok) return .damaged;
+        if (!skip_vault) {
+            if (!from_engine and self.rt.vault.appearsIn(kind_slice.?)) return .leaked;
+            if (out_of_order_non_env) {
+                const lines = receipts.parseLines(arena, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged => return .damaged,
+                };
+                if (self.linesLeak(lines)) return .leaked;
+            }
+        }
+        if (host_acc) |acc| {
+            if (host_str) |h| try acc.add(host_arena, h, bytes_out, bytes_in);
+        }
+        return .clean;
+    }
+
+    fn textLeaks(self: *const Engine, text: []const u8) error{OutOfMemory}!bool {
+        const page_clean = std.mem.indexOfScalar(u8, text, '\\') == null and !self.rt.vault.appearsIn(text);
+        var scratch = LeakScratch.init(self.gpa);
+        defer scratch.deinit(self.gpa);
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |raw| {
+            if (raw.len == 0) continue;
+            switch (try self.checkLineStreaming(&scratch, raw, page_clean, null, self.gpa)) {
+                .clean => {},
+                .damaged, .leaked => return true,
+            }
+        }
+        return false;
     }
 
     fn recordQuery(self: *Engine, q: *const api.RecordQuery) error{OutOfMemory}!Answered {
@@ -2232,7 +2452,7 @@ pub const Engine = struct {
         defer out.deinit(self.gpa);
         // From the blocks that hold the page, each checked against the hashes the scope's writer
         // holds: never the record from its first line.
-        const page = scope.query(self.gpa, .{
+        const page = scope.queryCached(self.gpa, .{
             .since_ns = q.since_ns,
             .until_ns = q.until_ns,
             .kinds = q.kinds,
@@ -2244,12 +2464,15 @@ pub const Engine = struct {
             .limit = q.limit,
             .after_seq = q.after_seq,
             .byte_budget = api.RecordText.capacity,
-        }, &out) catch |err| switch (err) {
+        }, &self.block_cache, &out) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged, error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
             error.VersionUnsupported => return self.refuse(.version_unsupported),
         };
-        if (try self.textLeaks(out.items)) return self.refuse(.not_allowed);
+        const no_secret = self.rt.vault.isEmpty() or (std.mem.indexOfScalar(u8, out.items, '\\') == null and !self.rt.vault.appearsIn(out.items));
+        if (!(page.all_clean_json and no_secret)) {
+            if (try self.textLeaks(out.items)) return self.refuse(.not_allowed);
+        }
         if (page.lines == 0 and page.next_seq != null) return self.refuse(.source_full);
         self.reply.* = .{
             .read = .{
@@ -2265,28 +2488,28 @@ pub const Engine = struct {
         return .reply;
     }
 
-    fn jsonValueLeaks(self: *const Engine, v: std.json.Value) bool {
+    fn jsonValueLeaks(self: *const Engine, v: std.json.Value, depth: usize) error{Damaged}!bool {
+        if (depth > 32) return error.Damaged;
         return switch (v) {
-            .string => |s| self.rt.vault.appearsIn(s),
+            .string, .number_string => |s| self.rt.vault.appearsIn(s),
             .array => |arr| blk: {
-                for (arr.items) |item| if (self.jsonValueLeaks(item)) break :blk true;
+                for (arr.items) |item| if (try self.jsonValueLeaks(item, depth + 1)) break :blk true;
                 break :blk false;
             },
             .object => |obj| blk: {
                 var it = obj.iterator();
                 while (it.next()) |kv| {
-                    if (self.rt.vault.appearsIn(kv.key_ptr.*) or self.jsonValueLeaks(kv.value_ptr.*)) break :blk true;
+                    if (self.rt.vault.appearsIn(kv.key_ptr.*) or try self.jsonValueLeaks(kv.value_ptr.*, depth + 1)) break :blk true;
                 }
                 break :blk false;
             },
-            .null, .bool, .integer, .float, .number_string => false,
+            .null, .bool, .integer, .float => false,
         };
     }
 
-    fn opinionLineCheck(self: *const Engine, line: []const u8) error{ OutOfMemory, Damaged, Leaked }!void {
-        var arena: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena.deinit();
-        const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), line, .{}) catch |err| switch (err) {
+    fn opinionLineCheck(self: *const Engine, arena: *std.heap.ArenaAllocator, line: []const u8) error{ OutOfMemory, Damaged, Leaked }!void {
+        _ = arena.reset(.retain_capacity);
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.SyntaxError,
             error.UnexpectedEndOfInput,
@@ -2303,11 +2526,11 @@ pub const Engine = struct {
             error.UnexpectedToken,
             => return error.Damaged,
         };
-        switch (parsed.value) {
+        switch (value) {
             .object => {},
             .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
         }
-        if (self.jsonValueLeaks(parsed.value)) return error.Leaked;
+        if (try self.jsonValueLeaks(value, 1)) return error.Leaked;
     }
 
     /// Reads matcher opinions for `q.computer` from `{data}/computers/c-<hex16>/opinions.jsonl`,
@@ -2345,62 +2568,104 @@ pub const Engine = struct {
         defer out.deinit(self.gpa);
         var pending: std.ArrayList(u8) = .empty;
         defer pending.deinit(self.gpa);
+        var opinion_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer opinion_arena.deinit();
 
         var line_no: u64 = 0;
         var emitted: u32 = 0;
         var last_emitted: u64 = 0;
         var more_lines = false;
+        var pending_oversized = false;
         var chunk: [8192]u8 = undefined;
+
+        const LineStep = union(enum) { keep, stop_more, refused: api.ErrorCode };
+        const handleLine = struct {
+            fn f(
+                eng: *const Engine,
+                arena: *std.heap.ArenaAllocator,
+                out_buf: *std.ArrayList(u8),
+                lim_opt: ?u32,
+                after_line: u64,
+                lno: *u64,
+                em: *u32,
+                last_em: *u64,
+                raw_line: []const u8,
+                oversized: bool,
+            ) error{OutOfMemory}!LineStep {
+                lno.* += 1;
+                if (lno.* <= after_line) return .keep;
+                if (oversized) {
+                    if (lim_opt) |lim| if (em.* >= lim) return .stop_more;
+                    if (em.* == 0) return .{ .refused = .source_full };
+                    return .stop_more;
+                }
+                if (raw_line.len == 0) return .keep;
+                if (lim_opt) |lim| if (em.* >= lim) return .stop_more;
+                if (out_buf.items.len + raw_line.len + 1 > api.RecordText.capacity) {
+                    if (em.* == 0) return .{ .refused = .source_full };
+                    return .stop_more;
+                }
+                eng.opinionLineCheck(arena, raw_line) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged => return .{ .refused = .log_damaged },
+                    error.Leaked => return .{ .refused = .not_allowed },
+                };
+                try out_buf.appendSlice(eng.gpa, raw_line);
+                try out_buf.append(eng.gpa, '\n');
+                em.* += 1;
+                last_em.* = lno.*;
+                return .keep;
+            }
+        }.f;
 
         read_loop: while (true) {
             const n = ops.readFull(fd, &chunk) catch |err| switch (err) {
                 error.ReadFailed => return self.refuse(.log_damaged),
             };
-            if (n == 0) break;
+            if (n == 0) {
+                if (pending.items.len > 0 or pending_oversized) {
+                    switch (try handleLine(self, &opinion_arena, &out, q.limit, after, &line_no, &emitted, &last_emitted, pending.items, pending_oversized)) {
+                        .keep => {},
+                        .stop_more => more_lines = true,
+                        .refused => |code| return self.refuse(code),
+                    }
+                }
+                break;
+            }
             var pos: usize = 0;
             while (std.mem.indexOfScalarPos(u8, chunk[0..n], pos, '\n')) |nl| {
                 const seg = chunk[pos..nl];
                 pos = nl + 1;
-                if (pending.items.len + seg.len > api.RecordText.capacity) {
-                    if (line_no + 1 <= after) {
-                        // Skipped oversized line before cursor.
-                        pending.clearRetainingCapacity();
-                        line_no += 1;
-                        continue;
-                    }
-                    return self.refuse(.source_full);
-                }
-                try pending.appendSlice(self.gpa, seg);
-                const line = pending.items;
-                line_no += 1;
-                if (line_no > after and line.len > 0) {
-                    if (q.limit) |lim| {
-                        if (emitted >= lim) {
-                            more_lines = true;
-                            break :read_loop;
-                        }
-                    }
-                    if (out.items.len + line.len + 1 > api.RecordText.capacity) {
-                        if (emitted == 0) return self.refuse(.source_full);
+                const oversized = pending_oversized or (pending.items.len + seg.len > api.RecordText.capacity);
+                const line_bytes: []const u8 = if (oversized)
+                    ""
+                else if (pending.items.len == 0)
+                    seg
+                else blk: {
+                    try pending.appendSlice(self.gpa, seg);
+                    break :blk pending.items;
+                };
+                const step = try handleLine(self, &opinion_arena, &out, q.limit, after, &line_no, &emitted, &last_emitted, line_bytes, oversized);
+                pending.clearRetainingCapacity();
+                pending_oversized = false;
+                switch (step) {
+                    .keep => {},
+                    .stop_more => {
                         more_lines = true;
                         break :read_loop;
-                    }
-                    self.opinionLineCheck(line) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.Damaged => return self.refuse(.log_damaged),
-                        error.Leaked => return self.refuse(.not_allowed),
-                    };
-                    try out.appendSlice(self.gpa, line);
-                    try out.append(self.gpa, '\n');
-                    emitted += 1;
-                    last_emitted = line_no;
+                    },
+                    .refused => |code| return self.refuse(code),
                 }
-                pending.clearRetainingCapacity();
             }
             if (pos < n) {
                 const rem = chunk[pos..n];
-                if (pending.items.len + rem.len <= api.RecordText.capacity + 1) {
-                    try pending.appendSlice(self.gpa, rem);
+                if (!pending_oversized) {
+                    if (pending.items.len + rem.len > api.RecordText.capacity) {
+                        pending_oversized = true;
+                        pending.clearRetainingCapacity();
+                    } else {
+                        try pending.appendSlice(self.gpa, rem);
+                    }
                 }
             }
         }
@@ -2489,12 +2754,16 @@ pub const Engine = struct {
     }
 
     /// The line `at` of the record of `p`, read again and checked against its hash, its text held
-    /// by `loaded`.
+    /// by `loaded`. Reuses `seg_fd` when given so list reads keep the active segment open.
     fn lineAt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, at: recorder.Located) error{OutOfMemory}!LineRead {
+        return self.lineAtWith(arena, loaded, p, at, null);
+    }
+
+    fn lineAtWith(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, at: recorder.Located, seg_fd: ?*recorder.SegmentFd) error{OutOfMemory}!LineRead {
         // Only a record holds a line.
         const scope = p.scope orelse return .{ .refused = .log_damaged };
         try loaded.texts.ensureUnusedCapacity(self.gpa, 1);
-        const text = scope.readLine(self.gpa, at) catch |err| return switch (err) {
+        const text = (if (seg_fd) |fd| scope.readLineWith(self.gpa, fd, at) else scope.readLine(self.gpa, at)) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
             error.VersionUnsupported => .{ .refused = .version_unsupported },
@@ -2517,6 +2786,8 @@ pub const Engine = struct {
             .refused => |code| return self.refuse(code),
             .ok => |p| p,
         };
+        var seg_fd: recorder.SegmentFd = .{};
+        defer seg_fd.close();
         self.reply.* = .{ .read = .{ .checkpoints_list = .{ .rows = .{}, .next = null } } };
         const out = &self.reply.read.checkpoints_list;
         const taken = p.taken();
@@ -2526,8 +2797,8 @@ pub const Engine = struct {
                 out.next = out.rows.items[out.rows.len - 1].id;
                 break;
             }
-            // Only the line of each checkpoint listed is read.
-            const line = switch (try self.lineAt(arena.allocator(), &loaded, &p, m.at)) {
+            // Only the line of each checkpoint listed is read, reusing the open segment fd.
+            const line = switch (try self.lineAtWith(arena.allocator(), &loaded, &p, m.at, &seg_fd)) {
                 .refused => |code| return self.refuse(code),
                 .ok => |l| l,
             };
@@ -2540,14 +2811,14 @@ pub const Engine = struct {
                 .created_at_ns = m.time_ns,
                 .trigger = triggerOf(line),
                 .label = labelOf(line),
-                .parent = switch (parentOf(line) catch |err| switch (err) {
+                .parent = switch (idField(line, "parent") catch |err| switch (err) {
                     error.Damaged => return self.refuse(.log_damaged),
                 }) {
-                    .checkpoint => |parent| @fromBackingInt(parent),
+                    .id => |parent| @fromBackingInt(parent),
                     .none => null,
                     // A line written before lines named their parent: the checkpoint taken
                     // before it, which is its parent unless the computer went back since.
-                    .not_written => if (i == 0) null else @fromBackingInt(taken[i - 1].checkpoint),
+                    .absent => if (i == 0) null else @fromBackingInt(taken[i - 1].checkpoint),
                 },
             }) catch |err| switch (err) {
                 error.Full => break,
@@ -2636,6 +2907,46 @@ pub const Engine = struct {
     };
     const LineageRead = union(enum) { ok: []const LineageNode, refused: api.ErrorCode };
 
+    const ForkStep = union(enum) {
+        none,
+        refused: api.ErrorCode,
+        parent: struct { computer: api.ComputerId, indexed: Indexed, held: u64 },
+    };
+
+    /// Steps one level up a fork lineage: reads `child`'s origin, enforces `through <= fork.checkpoint`,
+    /// checks for parent cycles in `walked`, ensures the parent's scope exists, and indexes it.
+    fn stepForkParent(
+        self: *Engine,
+        arena: std.mem.Allocator,
+        loaded: *Loaded,
+        walked: *std.ArrayList(u64),
+        child_id: api.ComputerId,
+        child: *const Indexed,
+        through: ?u64,
+        through_gt_err: api.ErrorCode,
+    ) error{OutOfMemory}!ForkStep {
+        const fork = switch (try self.originOf(arena, loaded, child_id, child)) {
+            .refused => |code| return .{ .refused = code },
+            .ok => |origin| switch (origin) {
+                .none => return .none,
+                .fork => |f| f,
+            },
+        };
+        const held = if (through) |cp| blk: {
+            if (cp > fork.checkpoint) return .{ .refused = through_gt_err };
+            break :blk cp;
+        } else fork.checkpoint;
+        const parent_id: u64 = @backingInt(fork.computer);
+        for (walked.items) |w| if (w == parent_id) return .{ .refused = .log_damaged };
+        try walked.append(arena, parent_id);
+        if (self.rt.recording.existingScope(parent_id) == null) return .{ .refused = .log_damaged };
+        const parent = switch (try self.indexed(arena, fork.computer)) {
+            .refused => |code| return .{ .refused = code },
+            .ok => |p| p,
+        };
+        return .{ .parent = .{ .computer = fork.computer, .indexed = parent, .held = held } };
+    }
+
     /// Resolves the causal checkpoint chain from the root of `computer`'s lineage down to
     /// `target_cp` (oldest first). `target_cp` may be any checkpoint taken on `computer` itself
     /// (including sibling branches after restores), or a checkpoint on the causal ancestry of a
@@ -2660,28 +2971,13 @@ pub const Engine = struct {
             var child = start_p;
             var through: ?u64 = null;
             while (true) {
-                const fork = switch (try self.originOf(arena, loaded, child_id, &child)) {
+                const step = switch (try self.stepForkParent(arena, loaded, &walked, child_id, &child, through, .unknown_checkpoint)) {
+                    .none => return .{ .refused = .unknown_checkpoint },
                     .refused => |code| return .{ .refused = code },
-                    .ok => |origin| switch (origin) {
-                        .none => return .{ .refused = .unknown_checkpoint },
-                        .fork => |f| f,
-                    },
+                    .parent => |s| s,
                 };
-                const held = if (through) |cp| blk: {
-                    if (cp > fork.checkpoint) return .{ .refused = .unknown_checkpoint };
-                    break :blk cp;
-                } else fork.checkpoint;
-                const parent_id: u64 = @backingInt(fork.computer);
-                for (walked.items) |w| if (w == parent_id) return .{ .refused = .log_damaged };
-                try walked.append(arena, parent_id);
-                if (self.rt.recording.existingScope(parent_id) == null) return .{ .refused = .log_damaged };
-                const parent = switch (try self.indexed(arena, fork.computer)) {
-                    .refused => |code| return .{ .refused = code },
-                    .ok => |p| p,
-                };
-                if (parent.index.takenOf(held)) |fork_at| {
-                    const fork_mark = parent.taken()[fork_at];
-                    var cur: ?receipt_index.Taken = fork_mark;
+                if (step.indexed.index.takenOf(step.held)) |fork_at| {
+                    var cur: ?receipt_index.Taken = step.indexed.taken()[fork_at];
                     var found: ?receipt_index.Taken = null;
                     var steps: usize = 0;
                     while (cur) |m| {
@@ -2690,25 +2986,25 @@ pub const Engine = struct {
                             break;
                         }
                         steps += 1;
-                        if (steps > parent.taken().len) return .{ .refused = .log_damaged };
-                        const prev = parent.parentOfTaken(m);
+                        if (steps > step.indexed.taken().len) return .{ .refused = .log_damaged };
+                        const prev = step.indexed.parentOfTaken(m);
                         if (prev) |pv| if (pv.at.seq >= m.at.seq) return .{ .refused = .log_damaged };
                         cur = prev;
                     }
                     if (found) |m| {
-                        holder_id = fork.computer;
-                        holder_p = parent;
+                        holder_id = step.computer;
+                        holder_p = step.indexed;
                         target_mark = m;
                         break;
                     }
-                    if (parent.index.takenOf(target_cp) != null) return .{ .refused = .unknown_checkpoint };
+                    if (step.indexed.index.takenOf(target_cp) != null) return .{ .refused = .unknown_checkpoint };
                     through = null;
                 } else {
-                    if (parent.index.takenOf(target_cp) != null) return .{ .refused = .unknown_checkpoint };
-                    through = held;
+                    if (step.indexed.index.takenOf(target_cp) != null) return .{ .refused = .unknown_checkpoint };
+                    through = step.held;
                 }
-                child_id = fork.computer;
-                child = parent;
+                child_id = step.computer;
+                child = step.indexed;
             }
         }
 
@@ -2733,35 +3029,19 @@ pub const Engine = struct {
                     m = prev;
                 }
             }
-            const fork = switch (try self.originOf(arena, loaded, cur_id, &cur_p)) {
+            const step = switch (try self.stepForkParent(arena, loaded, &origin_walked, cur_id, &cur_p, through, .log_damaged)) {
+                .none => break,
                 .refused => |code| return .{ .refused = code },
-                .ok => |origin| switch (origin) {
-                    .none => break,
-                    .fork => |f| f,
-                },
+                .parent => |s| s,
             };
-            const held = if (through) |cp| blk: {
-                if (cp > fork.checkpoint) return .{ .refused = .log_damaged };
-                break :blk cp;
-            } else fork.checkpoint;
-            const parent_id: u64 = @backingInt(fork.computer);
-            for (origin_walked.items) |w| if (w == parent_id) return .{ .refused = .log_damaged };
-            try origin_walked.append(arena, parent_id);
-            if (self.rt.recording.existingScope(parent_id) == null) return .{ .refused = .log_damaged };
-            const parent = switch (try self.indexed(arena, fork.computer)) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |p| p,
-            };
-            if (parent.index.takenOf(held)) |fork_at| {
-                cur_id = fork.computer;
-                cur_p = parent;
-                cur_mark = parent.taken()[fork_at];
+            cur_id = step.computer;
+            cur_p = step.indexed;
+            if (step.indexed.index.takenOf(step.held)) |fork_at| {
+                cur_mark = step.indexed.taken()[fork_at];
                 through = null;
             } else {
-                cur_id = fork.computer;
-                cur_p = parent;
                 cur_mark = null;
-                through = held;
+                through = step.held;
             }
         }
 
@@ -2769,7 +3049,7 @@ pub const Engine = struct {
         return .{ .ok = rev.items };
     }
 
-    fn piecesForRange(self: *Engine, arena: std.mem.Allocator, chain: []const LineageNode, lo: usize, hi: usize) error{OutOfMemory}!PiecesRead {
+    fn piecesForRange(arena: std.mem.Allocator, chain: []const LineageNode, lo: usize, hi: usize) error{OutOfMemory}!PiecesRead {
         var pieces: std.ArrayList(Piece) = .empty;
         var idx = lo;
         while (idx < hi) {
@@ -2777,7 +3057,7 @@ pub const Engine = struct {
             var end_idx = idx + 1;
             while (end_idx < hi and chain[end_idx].computer_id == comp) : (end_idx += 1) {}
             const prev_mark: ?receipt_index.Taken = if (idx > 0 and chain[idx - 1].computer_id == comp) chain[idx - 1].mark else null;
-            const part = switch (try self.causalPieces(arena, &chain[idx].p, prev_mark, chain[end_idx - 1].mark)) {
+            const part = switch (try causalPieces(arena, &chain[idx].p, prev_mark, chain[end_idx - 1].mark)) {
                 .refused => |code| return .{ .refused = code },
                 .ok => |pp| pp,
             };
@@ -2863,15 +3143,15 @@ pub const Engine = struct {
             lca_len += 1;
         }
 
-        const base_pieces = switch (try self.piecesForRange(arena, from_chain, 0, lca_len)) {
+        const base_pieces = switch (try piecesForRange(arena, from_chain, 0, lca_len)) {
             .refused => |code| return self.refuse(code),
             .ok => |pieces| pieces,
         };
-        const from_pieces = switch (try self.piecesForRange(arena, from_chain, lca_len, from_chain.len)) {
+        const from_pieces = switch (try piecesForRange(arena, from_chain, lca_len, from_chain.len)) {
             .refused => |code| return self.refuse(code),
             .ok => |pieces| pieces,
         };
-        const to_pieces = switch (try self.piecesForRange(arena, to_chain, lca_len, to_chain.len)) {
+        const to_pieces = switch (try piecesForRange(arena, to_chain, lca_len, to_chain.len)) {
             .refused => |code| return self.refuse(code),
             .ok => |pieces| pieces,
         };
@@ -2879,7 +3159,7 @@ pub const Engine = struct {
         var base_fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
         defer base_fold.deinit();
         {
-            var src: PieceSource = .{ .engine = self, .pieces = base_pieces };
+            var src: PieceSource = .{ .engine = self, .pieces = base_pieces, .section_mask = receipts.sectionBit(.file_diffs) };
             defer src.deinit();
             while (src.next() catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2891,7 +3171,7 @@ pub const Engine = struct {
         }
 
         const rows: []const DiffFold = if (from_pieces.len == 0) blk: {
-            var src: PieceSource = .{ .engine = self, .pieces = to_pieces };
+            var src: PieceSource = .{ .engine = self, .pieces = to_pieces, .section_mask = receipts.sectionBit(.file_diffs) };
             defer src.deinit();
             while (src.next() catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2908,7 +3188,7 @@ pub const Engine = struct {
             var to_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
             defer to_side.deinit();
             for ([_]struct { []const Piece, *DiffFolder }{ .{ from_pieces, &from_side }, .{ to_pieces, &to_side } }) |branch| {
-                var src: PieceSource = .{ .engine = self, .pieces = branch[0] };
+                var src: PieceSource = .{ .engine = self, .pieces = branch[0], .section_mask = receipts.sectionBit(.file_diffs) };
                 defer src.deinit();
                 while (src.next() catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -2952,23 +3232,31 @@ pub const Engine = struct {
             .refused => |code| return self.refuse(code),
             .ok => |p| p,
         };
+        var seg_fd: recorder.SegmentFd = .{};
+        defer seg_fd.close();
         self.reply.* = .{ .read = .{ .receipts_list = .{ .rows = .{}, .next = null } } };
         const out = &self.reply.read.receipts_list;
         const taken = p.taken();
-        for (taken) |m| {
+        var max_cp: u64 = 0;
+        for (taken, 0..) |m, idx| {
+            const strictly_new = m.checkpoint > max_cp;
+            if (strictly_new) max_cp = m.checkpoint;
             if (l.after) |a| if (m.checkpoint <= @backingInt(a)) continue;
-            // The receipt named by a checkpoint ends at its first line and starts at its parent
-            // in this record, if it has one.
-            const at = p.index.takenOf(m.checkpoint).?;
+            // O(1) index on monotonically increasing checkpoint ids; fall back to `takenOf` only
+            // if a crafted record repeated an earlier checkpoint id.
+            const at = if (strictly_new) idx else p.index.takenOf(m.checkpoint).?;
             const to = taken[at];
-            const from: ?receipt_index.Taken = p.parentOfTaken(taken[at]);
+            const from: ?receipt_index.Taken = if (to.parent) |parent|
+                (if (at > 0 and taken[at - 1].checkpoint == parent) taken[at - 1] else p.parentOfTaken(to))
+            else
+                null;
             if (l.since_ns) |since| if (to.time_ns < since) continue;
             if (l.until_ns) |until| if (to.time_ns >= until) continue;
             if (out.rows.isFull()) {
                 out.next = out.rows.items[out.rows.len - 1].id;
                 break;
             }
-            const line = switch (try self.lineAt(arena.allocator(), &loaded, &p, to.at)) {
+            const line = switch (try self.lineAtWith(arena.allocator(), &loaded, &p, to.at, &seg_fd)) {
                 .refused => |code| return self.refuse(code),
                 .ok => |line| line,
             };
@@ -3033,7 +3321,7 @@ pub const Engine = struct {
     }
 
     fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) error{OutOfMemory}!Resolution {
-        const pieces = switch (try self.causalPieces(arena, p, from, to)) {
+        const pieces = switch (try causalPieces(arena, p, from, to)) {
             .refused => |code| return .{ .refused = code },
             .ok => |pieces| pieces,
         };
@@ -3061,7 +3349,7 @@ pub const Engine = struct {
     /// The stretches of `p`'s record on the path from `from` to `to`, oldest first. A restore
     /// begins a new stretch at the line that says so, which names both the checkpoint left and
     /// the one gone back to.
-    fn causalPieces(self: *Engine, arena: std.mem.Allocator, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) error{OutOfMemory}!PiecesRead {
+    fn causalPieces(arena: std.mem.Allocator, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) error{OutOfMemory}!PiecesRead {
         var pieces: std.ArrayList(Piece) = .empty;
         const start_seq = if (from) |f| f.at.seq else 0;
         var end = to;
@@ -3072,18 +3360,10 @@ pub const Engine = struct {
             if (previous_seq >= end.at.seq) return .{ .refused = .log_damaged };
             if (previous_seq < start_seq) return .{ .refused = .unknown_checkpoint };
             const after = @max(previous_seq, end.restored_at -| 1);
-            // The cutoffs of both checkpoints, each line read once and let go: a span of many
-            // checkpoints holds none of their lines.
-            const end_cuts = switch (try self.cutsAt(p, end.at)) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |cuts| cuts,
-            };
-            const from_cuts: receipts.Cutoffs = if (previous) |pv| switch (try self.cutsAt(p, pv.at)) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |cuts| cuts,
-            } else .{};
+            // Skip reading checkpoint lines from disk when neither boundary carries source cutoffs.
+            const has_cut = end.has_cutoffs or (if (previous) |pv| pv.has_cutoffs else false);
             const last = if (pieces.items.len > 0) &pieces.items[pieces.items.len - 1] else null;
-            if (receipts.cutByNumbers(&from_cuts, &end_cuts)) {
+            if (has_cut) {
                 const before_previous = if (previous) |pv| (if (p.parentOfTaken(pv)) |pp| pp.at.seq else 0) else 0;
                 try pieces.append(arena, .{ .p = p.*, .after = after, .upto = end.at.seq, .cut = .{
                     .look_after = @max(before_previous, end.restored_at -| 1),
@@ -3104,18 +3384,18 @@ pub const Engine = struct {
 
     const CutsRead = union(enum) { ok: receipts.Cutoffs, refused: api.ErrorCode };
 
-    /// The cutoffs the checkpoint line `at` of `p`'s record names, its text read, checked and
-    /// let go.
-    fn cutsAt(self: *Engine, p: *const Indexed, at: recorder.Located) error{OutOfMemory}!CutsRead {
-        const scope = p.scope orelse return .{ .refused = .log_damaged };
-        const text = scope.readLine(self.gpa, at) catch |err| return switch (err) {
+    /// The cutoffs the checkpoint line `at` of `scope` names, its text read, checked and let go.
+    fn cutsAtScope(self: *Engine, scope: *const recorder.Scope, at: recorder.Located, seg_fd: ?*recorder.SegmentFd, scratch_opt: ?*std.heap.ArenaAllocator) error{OutOfMemory}!CutsRead {
+        const text = (if (seg_fd) |fd| scope.readLineWith(self.gpa, fd, at) else scope.readLine(self.gpa, at)) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
             error.VersionUnsupported => .{ .refused = .version_unsupported },
         };
         defer self.gpa.free(text);
-        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
-        defer scratch.deinit();
+        var local_scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer local_scratch.deinit();
+        const scratch = scratch_opt orelse &local_scratch;
+        _ = scratch.reset(.retain_capacity);
         const lines = receipts.parseLines(scratch.allocator(), text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged => return .{ .refused = .log_damaged },
@@ -3135,11 +3415,12 @@ pub const Engine = struct {
                 .ok => |lines| lines,
             };
             const lines = if (pc.cut) |c| blk: {
-                const end_cuts = switch (try self.cutsAt(&pc.p, c.end)) {
+                const scope = pc.p.scope orelse return .{ .refused = .log_damaged };
+                const end_cuts = switch (try self.cutsAtScope(scope, c.end, null, null)) {
                     .refused => |code| return .{ .refused = code },
                     .ok => |cuts| cuts,
                 };
-                const from_cuts: receipts.Cutoffs = if (c.from) |f| switch (try self.cutsAt(&pc.p, f)) {
+                const from_cuts: receipts.Cutoffs = if (c.from) |f| switch (try self.cutsAtScope(scope, f, null, null)) {
                     .refused => |code| return .{ .refused = code },
                     .ok => |cuts| cuts,
                 } else .{};
@@ -3229,48 +3510,30 @@ pub const Engine = struct {
         var through: ?u64 = null;
         const First = struct { p: Indexed, mark: receipt_index.Taken };
         const first: First = while (true) {
-            const fork = switch (try self.originOf(arena, loaded, child_id, &child)) {
+            const step = switch (try self.stepForkParent(arena, loaded, &walked, child_id, &child, through, .unknown_checkpoint)) {
+                // The top of the lineage, and `from` was not on the way.
+                .none => return .{ .refused = .unknown_checkpoint },
                 .refused => |code| return .{ .refused = code },
-                .ok => |origin| switch (origin) {
-                    // The top of the lineage, and `from` was not on the way.
-                    .none => return .{ .refused = .unknown_checkpoint },
-                    .fork => |f| f,
-                },
+                .parent => |s| s,
             };
-            // The checkpoint the child holds, which this parent took or holds in turn.
-            const held = if (through) |cp| blk: {
-                if (cp > fork.checkpoint) return .{ .refused = .unknown_checkpoint };
-                break :blk cp;
-            } else fork.checkpoint;
-            const parent_id: u64 = @backingInt(fork.computer);
-            for (walked.items) |c| {
-                if (c == parent_id) return .{ .refused = .log_damaged };
-            }
-            try walked.append(arena, parent_id);
-            // A parent the engine holds no record of: the records do not agree.
-            if (self.rt.recording.existingScope(parent_id) == null) return .{ .refused = .log_damaged };
-            const parent = switch (try self.indexed(arena, fork.computer)) {
-                .refused => |code| return .{ .refused = code },
-                .ok => |p| p,
-            };
-            const from_at = parent.index.takenOf(from);
-            if (parent.index.takenOf(held)) |fork_at| {
-                const fork_mark = parent.taken()[fork_at];
-                if (held == from) break .{ .p = parent, .mark = fork_mark };
+            const from_at = step.indexed.index.takenOf(from);
+            if (step.indexed.index.takenOf(step.held)) |fork_at| {
+                const fork_mark = step.indexed.taken()[fork_at];
+                if (step.held == from) break .{ .p = step.indexed, .mark = fork_mark };
                 if (from_at) |f_at| {
-                    const f = parent.taken()[f_at];
-                    try parts.append(arena, .{ .p = parent, .from = f, .to = fork_mark });
-                    break .{ .p = parent, .mark = f };
+                    const f = step.indexed.taken()[f_at];
+                    try parts.append(arena, .{ .p = step.indexed, .from = f, .to = fork_mark });
+                    break .{ .p = step.indexed, .mark = f };
                 }
-                try parts.append(arena, .{ .p = parent, .from = null, .to = fork_mark });
+                try parts.append(arena, .{ .p = step.indexed, .from = null, .to = fork_mark });
                 through = null;
             } else {
                 // None of the parent's lines is on the way, and a checkpoint it took is after.
                 if (from_at != null) return .{ .refused = .unknown_checkpoint };
-                through = held;
+                through = step.held;
             }
-            child_id = fork.computer;
-            child = parent;
+            child_id = step.computer;
+            child = step.indexed;
         };
         // Each part's stretches, now that the way is known, oldest first.
         var pieces: std.ArrayList(Piece) = .empty;
@@ -3278,7 +3541,7 @@ pub const Engine = struct {
         while (i > 0) {
             i -= 1;
             const part = &parts.items[i];
-            const part_pieces = switch (try self.causalPieces(arena, &part.p, part.from, part.to)) {
+            const part_pieces = switch (try causalPieces(arena, &part.p, part.from, part.to)) {
                 .refused => |code| return .{ .refused = code },
                 .ok => |pp| pp,
             };
@@ -3430,13 +3693,44 @@ pub const Engine = struct {
         };
         var src: PieceSource = .{ .engine = self, .pieces = found.pieces };
         defer src.deinit();
-        // Checked whole before a byte of it is written.
-        while (src.next() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged => return self.refuse(.log_damaged),
-        }) |l| {
-            if (self.linesLeak(l[0..1])) return self.refuse(.not_allowed);
+        // Pass 1: check every line whole before a byte is written, piggybacking `sections_present`
+        // and `hostTotals` so export writers skip empty sections in 0 ns and omit a separate
+        // `hostTotals` scan.
+        var leak_scratch = LeakScratch.init(self.gpa);
+        defer leak_scratch.deinit(self.gpa);
+        var sections_present: u8 = 0;
+        var host_acc: receipts.HostAcc = .{};
+        while (true) {
+            if (src.chunk_pos >= src.chunk.items.len) {
+                const more = src.refill() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged => return self.refuse(.log_damaged),
+                };
+                if (!more) break;
+                if (src.trySkipCleanChunk()) |mask| {
+                    sections_present |= mask;
+                    continue;
+                }
+            }
+            const item = (src.nextRawWithMeta() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Damaged => return self.refuse(.log_damaged),
+            }) orelse break;
+            const is_hosts = switch (item.section) {
+                .hosts => true,
+                .model_calls, .tool_calls, .file_diffs, .gaps, .boundary, .engine, .reports => false,
+            };
+            switch (try self.checkLineStreaming(&leak_scratch, item.raw, false, if (is_hosts) &host_acc else null, arena)) {
+                .clean => {},
+                .damaged => return self.refuse(.log_damaged),
+                .leaked => return self.refuse(.not_allowed),
+            }
+            sections_present |= recorder.sectionBit(item.section);
         }
+        src.precomputed = .{
+            .sections_present = sections_present,
+            .hosts = try host_acc.toSlice(arena),
+        };
         const job: ExportJob = .{ .arena = arena, .r = &found.receipt, .src = &src, .format = e.format, .include_record = e.include_record, .include_diffs = e.include_diffs };
         switch (e.format) {
             .markdown, .jsonl => {
@@ -3451,7 +3745,7 @@ pub const Engine = struct {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.Damaged => return self.refuse(.log_damaged),
                     };
-                    return .{ .text_chunks = try self.gpa.dupe(u8, w.buffered()) };
+                    return .{ .chunks = .{ .bytes = try self.gpa.dupe(u8, w.buffered()), .kind = .export_text } };
                 };
                 var dir_buf: sys.PathBuf = undefined;
                 const dir = sys.pathZ(&dir_buf, "{s}", .{std.fs.path.dirname(path).?}) catch return self.refuse(.write_failed);
@@ -3669,13 +3963,6 @@ fn removeStaging(ops: *const sys.Sys, dir: [:0]const u8) void {
 // Extensions
 // ---------------------------------------------------------------------------------------------
 
-/// An extension's JSON text, handed out in parts as the answer to `extensions.list` or
-/// `extensions.inspect`.
-pub const ExtensionText = struct {
-    text: []u8,
-    as: enum { list, inspect },
-};
-
 /// Whether `number` is the next number of `session`: a call the core has not answered yet. A
 /// repeat is answered by the core from what it kept, and the engine stages nothing for it.
 fn freshNumber(state: *const core.State, session: u64, number: u64) bool {
@@ -3763,12 +4050,11 @@ fn writeInstallations(s: *std.json.Stringify, st: *const core.State, id: []const
     for (st.extensions.constSlice()) |*row| {
         if (!std.mem.eql(u8, row.id.slice(), id)) continue;
         try s.beginObject();
-        try s.objectField("computer");
-        try s.write(@backingInt(row.computer));
-        try s.objectField("digest");
-        try s.write(&extensions.manifest.digestHex(row.digest));
-        try s.objectField("enabled");
-        try s.write(row.enabled);
+        try panels.writeObjectFields(s, .{
+            .computer = @backingInt(row.computer),
+            .digest = &extensions.manifest.digestHex(row.digest),
+            .enabled = row.enabled,
+        });
         try s.endObject();
     }
     try s.endArray();
@@ -3778,12 +4064,11 @@ fn writeInspect(w: *std.Io.Writer, gpa: std.mem.Allocator, entry: *const extensi
     const m = &entry.manifest;
     var s: std.json.Stringify = .{ .writer = w };
     try s.beginObject();
-    try s.objectField("id");
-    try s.write(m.id);
-    try s.objectField("origin");
-    try s.write(@tagName(entry.origin));
-    try s.objectField("digest");
-    try s.write(&extensions.manifest.digestHex(m.digest));
+    try panels.writeObjectFields(&s, .{
+        .id = m.id,
+        .origin = @tagName(entry.origin),
+        .digest = &extensions.manifest.digestHex(m.digest),
+    });
     try s.objectField("manifest");
     try s.beginWriteRaw();
     try m.writeJson(s.writer);
@@ -3803,20 +4088,14 @@ fn writeInspect(w: *std.Io.Writer, gpa: std.mem.Allocator, entry: *const extensi
     try s.objectField("files");
     try s.beginArray();
     try s.beginObject();
-    try s.objectField("name");
-    try s.write("manifest.json");
-    try s.objectField("text");
-    try s.write(m.source);
+    try panels.writeObjectFields(&s, .{ .name = "manifest.json", .text = m.source });
     try s.endObject();
     switch (entry.origin) {
         .shipped => for (extensions.registry.shipped) |sh| {
             if (!std.mem.eql(u8, sh.id, m.id)) continue;
             for (sh.files) |f| {
                 try s.beginObject();
-                try s.objectField("name");
-                try s.write(f.name);
-                try s.objectField("text");
-                try s.write(f.bytes);
+                try panels.writeObjectFields(&s, .{ .name = f.name, .text = f.bytes });
                 try s.endObject();
             }
         },
@@ -3829,27 +4108,19 @@ fn writeInspect(w: *std.Io.Writer, gpa: std.mem.Allocator, entry: *const extensi
         return s.endObject();
     };
     try s.beginObject();
-    try s.objectField("computer");
-    try s.write(if (computer) |id| @backingInt(id) else 0);
-    try s.objectField("installed");
-    try s.write(row != null);
-    try s.objectField("enabled");
-    try s.write(if (row) |r| r.enabled else false);
-    try s.objectField("hosts_to_allow");
-    try s.write(p.hosts_to_allow);
-    try s.objectField("hosts_to_read");
-    try s.write(p.hosts_to_read);
+    try panels.writeObjectFields(&s, .{
+        .computer = if (computer) |id| @backingInt(id) else 0,
+        .installed = row != null,
+        .enabled = if (row) |r| r.enabled else false,
+        .hosts_to_allow = p.hosts_to_allow,
+        .hosts_to_read = p.hosts_to_read,
+    });
     // The services of your Mac it asks to reach: shown, and never granted by enabling.
     try s.objectField("services_to_reach");
     try s.beginArray();
     for (p.services_to_reach) |svc| {
         try s.beginObject();
-        try s.objectField("id");
-        try s.write(svc.id);
-        try s.objectField("name");
-        try s.write(svc.name);
-        try s.objectField("port");
-        try s.write(svc.port);
+        try panels.writeObjectFields(&s, .{ .id = svc.id, .name = svc.name, .port = svc.port });
         try s.endObject();
     }
     try s.endArray();
@@ -3857,14 +4128,7 @@ fn writeInspect(w: *std.Io.Writer, gpa: std.mem.Allocator, entry: *const extensi
     try s.beginArray();
     for (p.rules_to_add) |r| {
         try s.beginObject();
-        try s.objectField("id");
-        try s.write(r.id);
-        try s.objectField("action");
-        try s.write(@tagName(r.action));
-        try s.objectField("host");
-        try s.write(r.host);
-        try s.objectField("service");
-        try s.write(r.service);
+        try panels.writeObjectFields(&s, .{ .id = r.id, .action = @tagName(r.action), .host = r.host, .service = r.service });
         try s.endObject();
     }
     try s.endArray();
@@ -3872,10 +4136,7 @@ fn writeInspect(w: *std.Io.Writer, gpa: std.mem.Allocator, entry: *const extensi
     try s.beginArray();
     for (p.rules_replaced) |r| {
         try s.beginObject();
-        try s.objectField("id");
-        try s.write(r.rule);
-        try s.objectField("action");
-        try s.write(@tagName(r.action));
+        try panels.writeObjectFields(&s, .{ .id = r.rule, .action = @tagName(r.action) });
         try s.endObject();
     }
     try s.endArray();
@@ -4102,26 +4363,6 @@ fn labelOf(l: *const receipts.Line) ?api.Label {
     };
 }
 
-/// The parent a checkpoint's line names, when it names one.
-const LineParent = union(enum) {
-    /// The line was written before lines named their checkpoint's parent.
-    not_written,
-    /// The checkpoint has no parent: the first of a computer that is no fork.
-    none,
-    checkpoint: u64,
-};
-
-/// The parent a checkpoint's line names. A line with no `parent` was written before lines named
-/// one; a `parent` that is there and is neither null nor a checkpoint's number is damage.
-fn parentOf(l: *const receipts.Line) error{Damaged}!LineParent {
-    const v = l.object.get("parent") orelse return .not_written;
-    return switch (v) {
-        .null => .none,
-        .integer => |n| if (n > 0) .{ .checkpoint = @intCast(n) } else error.Damaged,
-        .bool, .float, .number_string, .string, .array, .object => error.Damaged,
-    };
-}
-
 /// The protocol's kind of a fact line, or null for a line that is not one of a receipt's facts.
 fn factKind(l: *const receipts.Line) ?api.FactKind {
     if (!l.is_fact) return null;
@@ -4170,17 +4411,33 @@ const ExportJob = struct {
     }
 };
 
-/// The lines of a receipt's pieces, read from the record a chunk at a time and handed out one
-/// at a time (`receipts.SliceSource` says what a source is): it holds one chunk of text, at most
-/// `chunk_max` bytes or one line, and one line read, whatever the size of the span.
+comptime {
+    const r_fields = std.meta.fieldNames(recorder.Section);
+    const e_fields = std.meta.fieldNames(receipts.Section);
+    if (r_fields.len != e_fields.len) @compileError("recorder.Section and receipts.Section differ");
+    for (r_fields, e_fields) |a, b| {
+        if (!std.mem.eql(u8, a, b)) @compileError("recorder.Section and receipts.Section differ: " ++ a);
+    }
+}
+
+/// The lines of a receipt's pieces, read from the record a block-aligned chunk at a time with a
+/// cached segment fd and optional section filter pushdown (`receipts.SliceSource` says what a
+/// source is): it holds one chunk of text and one parsed line, whatever the size of the span.
 const PieceSource = struct {
     engine: *Engine,
     pieces: []const Engine.Piece,
     piece: usize = 0,
     /// The next line to read of the piece, or null before the piece is begun.
     next_seq: ?u64 = null,
+    section_mask: u8 = receipts.all_sections,
+    precomputed: ?receipts.Summary = null,
+    seg_fd: recorder.SegmentFd = .{},
     chunk: std.ArrayList(u8) = .empty,
+    chunk_secs: std.ArrayList(recorder.Section) = .empty,
     chunk_pos: usize = 0,
+    chunk_line_idx: usize = 0,
+    chunk_all_clean: bool = false,
+    chunk_sections_mask: u8 = 0,
     from_cuts: receipts.Cutoffs = .{},
     end_cuts: receipts.Cutoffs = .{},
     line_arena: ?std.heap.ArenaAllocator = null,
@@ -4188,17 +4445,33 @@ const PieceSource = struct {
 
     const chunk_max = 64 << 10;
     pub const Error = error{ OutOfMemory, Damaged };
+    pub const RawLine = struct { raw: []const u8, section: recorder.Section };
 
     fn deinit(src: *PieceSource) void {
+        src.seg_fd.close();
         src.chunk.deinit(src.engine.gpa);
+        src.chunk_secs.deinit(src.engine.gpa);
         if (src.line_arena) |*a| a.deinit();
     }
 
+    pub fn summary(src: *const PieceSource) ?receipts.Summary {
+        return src.precomputed;
+    }
+
     pub fn rewind(src: *PieceSource) void {
+        src.rewindSection(receipts.all_sections);
+    }
+
+    pub fn rewindSection(src: *PieceSource, mask: u8) void {
+        src.section_mask = mask;
         src.piece = 0;
         src.next_seq = null;
         src.chunk.clearRetainingCapacity();
+        src.chunk_secs.clearRetainingCapacity();
         src.chunk_pos = 0;
+        src.chunk_line_idx = 0;
+        src.chunk_all_clean = false;
+        src.chunk_sections_mask = 0;
     }
 
     pub fn scratch(src: *PieceSource) std.mem.Allocator {
@@ -4210,22 +4483,11 @@ const PieceSource = struct {
         return &src.line_arena.?;
     }
 
-    pub fn next(src: *PieceSource) Error!?*const receipts.Line {
+    /// Fills `src.chunk` with the next block-aligned chunk of lines matching `src.section_mask`.
+    /// Returns false when all pieces have been exhausted.
+    fn refill(src: *PieceSource) Error!bool {
         while (true) {
-            if (src.chunk_pos < src.chunk.items.len) {
-                const text = src.chunk.items;
-                const nl = std.mem.indexOfScalarPos(u8, text, src.chunk_pos, '\n') orelse return error.Damaged;
-                const raw = text[src.chunk_pos..nl];
-                src.chunk_pos = nl + 1;
-                _ = src.arena().reset(.retain_capacity);
-                const parsed = try receipts.parseLines(src.arena().allocator(), raw);
-                if (parsed.len != 1) return error.Damaged;
-                const pc = &src.pieces[src.piece];
-                if (pc.cut != null and !receipts.inStretch(&parsed[0], pc.after, &src.from_cuts, &src.end_cuts)) continue;
-                src.line = parsed[0];
-                return &src.line;
-            }
-            if (src.piece == src.pieces.len) return null;
+            if (src.piece == src.pieces.len) return false;
             const pc = &src.pieces[src.piece];
             const from = src.next_seq orelse blk: {
                 try src.begin(pc);
@@ -4237,15 +4499,104 @@ const PieceSource = struct {
                 continue;
             }
             src.chunk.clearRetainingCapacity();
+            src.chunk_secs.clearRetainingCapacity();
             src.chunk_pos = 0;
-            var reader: ChunkText = .{ .gpa = src.engine.gpa, .text = &src.chunk, .upto = pc.upto };
-            pc.p.scope.?.walk(src.engine.gpa, from, .{}, &reader, ChunkText.take) catch |err| return switch (err) {
+            src.chunk_line_idx = 0;
+            var reader: ChunkText = .{ .gpa = src.engine.gpa, .text = &src.chunk, .secs = &src.chunk_secs, .upto = pc.upto };
+            pc.p.scope.?.walkWith(src.engine.gpa, from, .{ .sections = src.section_mask }, &src.seg_fd, null, &reader, ChunkText.take) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => error.Damaged,
             };
-            // A piece whose lines the record no longer holds is damage, never an end.
-            if (reader.last == null) return error.Damaged;
-            src.next_seq = reader.last.? + 1;
+            if (reader.stopped_early) {
+                src.next_seq = reader.next_seq;
+                src.chunk_all_clean = reader.all_clean;
+                src.chunk_sections_mask = reader.sections_mask;
+                return true;
+            }
+            // Walk reached `upto` or end of scope without hitting chunk cap.
+            if (src.section_mask == receipts.all_sections) {
+                const last_seq = reader.last orelse return error.Damaged;
+                if (last_seq < pc.upto) return error.Damaged;
+            }
+            if (src.chunk.items.len > 0) {
+                src.next_seq = pc.upto + 1;
+                src.chunk_all_clean = reader.all_clean;
+                src.chunk_sections_mask = reader.sections_mask;
+                return true;
+            }
+            src.piece += 1;
+            src.next_seq = null;
+        }
+    }
+
+    fn trySkipCleanChunk(src: *PieceSource) ?u8 {
+        if (src.chunk_pos != 0 or src.chunk.items.len == 0) return null;
+        const pc = &src.pieces[src.piece];
+        if (pc.cut != null or !src.chunk_all_clean) return null;
+        if ((src.chunk_sections_mask & recorder.sectionBit(.hosts)) != 0) return null;
+        const vault = &src.engine.rt.vault;
+        const no_secret = vault.isEmpty() or (std.mem.indexOfScalar(u8, src.chunk.items, '\\') == null and !vault.appearsIn(src.chunk.items));
+        if (!no_secret) return null;
+        src.chunk_pos = src.chunk.items.len;
+        src.chunk_line_idx = src.chunk_secs.items.len;
+        return src.chunk_sections_mask;
+    }
+
+    pub fn nextRawWithMeta(src: *PieceSource) Error!?RawLine {
+        while (true) {
+            if (src.chunk_pos < src.chunk.items.len) {
+                const pc = &src.pieces[src.piece];
+                if (pc.cut != null) {
+                    const l = try src.nextFromChunk() orelse continue;
+                    return .{ .raw = l.raw, .section = @fromBackingInt(@intCast(@backingInt(receipts.sectionOf(l)))) };
+                }
+                const text = src.chunk.items;
+                const nl = std.mem.indexOfScalarPos(u8, text, src.chunk_pos, '\n') orelse return error.Damaged;
+                const raw = text[src.chunk_pos..nl];
+                const sec = src.chunk_secs.items[src.chunk_line_idx];
+                src.chunk_pos = nl + 1;
+                src.chunk_line_idx += 1;
+                return .{ .raw = raw, .section = sec };
+            }
+            if (!try src.refill()) return null;
+        }
+    }
+
+    pub fn nextRaw(src: *PieceSource) Error!?[]const u8 {
+        const item = try src.nextRawWithMeta() orelse return null;
+        return item.raw;
+    }
+
+    pub fn parseRaw(src: *PieceSource, raw: []const u8) Error!*const receipts.Line {
+        _ = src.arena().reset(.retain_capacity);
+        const parsed = try receipts.parseLines(src.arena().allocator(), raw);
+        if (parsed.len != 1) return error.Damaged;
+        src.line = parsed[0];
+        return &src.line;
+    }
+
+    fn nextFromChunk(src: *PieceSource) Error!?*const receipts.Line {
+        const text = src.chunk.items;
+        const nl = std.mem.indexOfScalarPos(u8, text, src.chunk_pos, '\n') orelse return error.Damaged;
+        const raw = text[src.chunk_pos..nl];
+        src.chunk_pos = nl + 1;
+        src.chunk_line_idx += 1;
+        _ = src.arena().reset(.retain_capacity);
+        const parsed = try receipts.parseLines(src.arena().allocator(), raw);
+        if (parsed.len != 1) return error.Damaged;
+        const pc = &src.pieces[src.piece];
+        if (pc.cut != null and !receipts.inStretch(&parsed[0], pc.after, &src.from_cuts, &src.end_cuts)) return null;
+        src.line = parsed[0];
+        return &src.line;
+    }
+
+    pub fn next(src: *PieceSource) Error!?*const receipts.Line {
+        while (true) {
+            if (src.chunk_pos < src.chunk.items.len) {
+                if (try src.nextFromChunk()) |l| return l;
+                continue;
+            }
+            if (!try src.refill()) return null;
         }
     }
 
@@ -4255,38 +4606,47 @@ const PieceSource = struct {
         src.end_cuts = .{};
         const c = pc.cut orelse return;
         const scope = pc.p.scope orelse return error.Damaged;
-        src.end_cuts = try src.cutsAt(scope, c.end);
-        if (c.from) |f| src.from_cuts = try src.cutsAt(scope, f);
-    }
-
-    fn cutsAt(src: *PieceSource, scope: *const recorder.Scope, at: recorder.Located) Error!receipts.Cutoffs {
-        const gpa = src.engine.gpa;
-        const text = scope.readLine(gpa, at) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => error.Damaged,
+        src.end_cuts = switch (try src.engine.cutsAtScope(scope, c.end, &src.seg_fd, src.arena())) {
+            .ok => |cuts| cuts,
+            .refused => return error.Damaged,
         };
-        defer gpa.free(text);
-        _ = src.arena().reset(.retain_capacity);
-        const parsed = try receipts.parseLines(src.arena().allocator(), text);
-        if (parsed.len != 1) return error.Damaged;
-        return .of(&parsed[0]);
+        if (c.from) |f| {
+            src.from_cuts = switch (try src.engine.cutsAtScope(scope, f, &src.seg_fd, src.arena())) {
+                .ok => |cuts| cuts,
+                .refused => return error.Damaged,
+            };
+        }
     }
 };
 
-/// Lines of a record read into a chunk, up to `upto`, until the chunk holds `chunk_max` bytes:
-/// always one line at least.
+/// Lines of a record read into a chunk, up to `upto`, pausing only on a `Block` boundary once
+/// the chunk holds at least `chunk_max` bytes so no block is read or hashed twice.
 const ChunkText = struct {
     gpa: std.mem.Allocator,
     text: *std.ArrayList(u8),
+    secs: *std.ArrayList(recorder.Section),
     upto: u64,
     last: ?u64 = null,
+    stopped_early: bool = false,
+    next_seq: u64 = 0,
+    all_clean: bool = true,
+    sections_mask: u8 = 0,
 
     fn take(c: *ChunkText, line: *const recorder.Line) recorder.QueryError!bool {
         if (line.at.seq > c.upto) return false;
         try c.text.appendSlice(c.gpa, line.bytes);
         try c.text.append(c.gpa, '\n');
+        try c.secs.append(c.gpa, line.section);
+        if (!line.clean_json) c.all_clean = false;
+        c.sections_mask |= recorder.sectionBit(line.section);
         c.last = line.at.seq;
-        return line.at.seq < c.upto and c.text.items.len < PieceSource.chunk_max;
+        if (line.at.seq == c.upto) return false;
+        if (line.block_end and c.text.items.len >= PieceSource.chunk_max) {
+            c.stopped_early = true;
+            c.next_seq = line.block_end_seq + 1;
+            return false;
+        }
+        return true;
     }
 };
 
@@ -4321,6 +4681,16 @@ fn idField(l: *const receipts.Line, name: []const u8) error{Damaged}!IdField {
     };
 }
 
+/// Appends every row of `src` matching `computer` (or all rows when null) to `dst`.
+fn appendByComputer(dst: anytype, src: anytype, computer: ?api.ComputerId) void {
+    for (src) |row| {
+        if (computer) |id| if (row.computer != id) continue;
+        dst.append(row) catch |err| switch (err) {
+            error.Full => break,
+        };
+    }
+}
+
 /// The position of the row whose id is `id`.
 fn indexOf(list: anytype, id: anytype) ?usize {
     for (list.constSlice(), 0..) |*row, i| {
@@ -4352,9 +4722,9 @@ test "a checkpoint's line names its parent, and one that does not falls back" {
         \\
     );
     try std.testing.expectEqual(@as(usize, 3), lines.len);
-    try std.testing.expectEqual(LineParent.none, try parentOf(&lines[0]));
-    try std.testing.expectEqual(LineParent{ .checkpoint = 1 }, try parentOf(&lines[1]));
-    try std.testing.expectEqual(LineParent.not_written, try parentOf(&lines[2]));
+    try std.testing.expectEqual(IdField.none, try idField(&lines[0], "parent"));
+    try std.testing.expectEqual(IdField{ .id = 1 }, try idField(&lines[1], "parent"));
+    try std.testing.expectEqual(IdField.absent, try idField(&lines[2], "parent"));
 }
 
 test "a parent that is there and does not read is damage, never a line written before parents" {
@@ -4369,7 +4739,7 @@ test "a parent that is there and does not read is damage, never a line written b
         , .{value});
         const lines = try receipts.parseLines(arena.allocator(), text);
         try std.testing.expectEqual(@as(usize, 1), lines.len);
-        std.testing.expectError(error.Damaged, parentOf(&lines[0])) catch |err| {
+        std.testing.expectError(error.Damaged, idField(&lines[0], "parent")) catch |err| {
             std.debug.print("parent {s}\n", .{value});
             return err;
         };
@@ -4473,6 +4843,7 @@ fn openForReadsWith(e: *Engine, setup_gpa: std.mem.Allocator, gpa: std.mem.Alloc
     e.now_ns = 0;
     e.accept_paused_until = null;
     e.indexes = .empty;
+    e.block_cache = .{};
     e.preview_ports = .{};
     e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = ops };
     e.reply = try setup_gpa.create(api.ReplyBody);
@@ -4574,11 +4945,9 @@ fn runReadsLifeOn(e: *Engine, gpa: std.mem.Allocator) !void {
         .{ .panels = .{ .show = .{ .computer = main, .extension = try api.ExtensionId.init("anthropic"), .panel = try api.PanelId.init("anthropic-traffic") } } },
     };
     for (&reads) |*read_call| {
-        switch (try e.answer(read_call)) {
+        switch (try e.answerFor(read_call, api.version)) {
             .reply, .snapshot => {},
-            .text_chunks => |text| gpa.free(text),
-            .extension_text => |t| gpa.free(t.text),
-            .panel_text => |t| gpa.free(t.bytes),
+            .chunks => |ch| gpa.free(ch.bytes),
         }
         switch (e.reply.*) {
             .read => |r| switch (r) {
@@ -4627,25 +4996,30 @@ test "the answers to every read and to an export, every allocation failed" {
         }
     };
     try @import("server_test.zig").checkAllAllocationFailuresWithFixture(Fixture, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
             var threads: [16]std.Thread = undefined;
             var spawned: usize = 0;
             defer for (0..spawned) |i| threads[i].join();
             for (0..n) |i| {
                 threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                        f(c, idx);
+                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        f(p, idx);
                     }
-                }.call, .{ step, ctx, i });
+                }.call, .{ s, c, i });
                 spawned += 1;
             }
         }
     }.spawn);
 }
 
-test "a read the engine has no memory to answer closes its connection, and the engine goes on" {
-    const Fixture = struct {
-        pub const item_count = 7;
+fn ReadOomFixture(
+    comptime count: usize,
+    comptime buildReads: fn (*Engine) anyerror![count]api.ReadCall,
+    comptime makePair: fn (*[2]sys.Fd) anyerror!void,
+    comptime closeFd: fn (sys.Fd) void,
+) type {
+    return struct {
+        pub const item_count = count;
 
         setup_gpa: std.mem.Allocator,
         sim: io.sim_sys.SimSys,
@@ -4677,21 +5051,7 @@ test "a read the engine has no memory to answer closes its connection, and the e
             errdefer setup_gpa.destroy(self.e.projection);
             self.e.chunk = try setup_gpa.create(api.StateChunk);
             errdefer setup_gpa.destroy(self.e.chunk);
-            const main = self.e.rt.state().computers.items[0].id;
-            // From `main` through `fork`, dropped, to `grand`.
-            const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
-            // Reads that take memory to answer: the whole state, a list made from the record, an export
-            // of one receipt and of one across forks, the engine's whole record, and the panels, one of
-            // them folded over a computer's record.
-            self.reads = .{
-                .{ .engine = .snapshot },
-                .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
-                .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
-                .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
-                .{ .record = .{ .query = .{ .computer = null, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
-                .{ .panels = .{ .list = .{ .where = null } } },
-                .{ .panels = .{ .show = .{ .computer = main, .extension = try api.ExtensionId.init("anthropic"), .panel = try api.PanelId.init("anthropic-traffic") } } },
-            };
+            self.reads = try buildReads(self.e);
         }
 
         pub fn deinit(self: *@This()) void {
@@ -4710,11 +5070,9 @@ test "a read the engine has no memory to answer closes its connection, and the e
         fn runRead(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, fail_at: ?usize) !bool {
             const read_call = self.reads[item_idx];
             var fds: [2]sys.Fd = undefined;
-            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-            defer sys.close(fds[1]);
+            try makePair(&fds);
+            defer closeFd(fds[1]);
             var c: Conn = .{ .fd = fds[0], .ready = true };
-            // As every connection of the engine: an answer larger than the socket holds waits in
-            // the connection's queue, never in a send.
             errdefer if (c.live()) self.e.closeConn(&c);
             try socket.setNonBlocking(c.fd);
             var body_buf: [256]u8 = undefined;
@@ -4733,8 +5091,6 @@ test "a read the engine has no memory to answer closes its connection, and the e
             self.e.read(&c, &msg);
             failing.fail_index = std.math.maxInt(usize);
             const memory = !failing.has_induced_failure;
-            // Without memory the read is not answered: its connection is closed, and its client
-            // sends it again. With memory, the same engine answers it.
             const live = c.live();
             if (live) self.e.closeConn(&c);
             if (live != memory) {
@@ -4759,131 +5115,76 @@ test "a read the engine has no memory to answer closes its connection, and the e
             }
         }
     };
-    try @import("server_test.zig").runIndexedOomSweepParallel(Fixture, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+}
+
+test "a read the engine has no memory to answer closes its connection, and the engine goes on" {
+    const H = struct {
+        fn build(e: *Engine) ![7]api.ReadCall {
+            const main = e.rt.state().computers.items[0].id;
+            const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
+            return .{
+                .{ .engine = .snapshot },
+                .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
+                .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
+                .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
+                .{ .record = .{ .query = .{ .computer = null, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
+                .{ .panels = .{ .list = .{ .where = null } } },
+                .{ .panels = .{ .show = .{ .computer = main, .extension = try api.ExtensionId.init("anthropic"), .panel = try api.PanelId.init("anthropic-traffic") } } },
+            };
+        }
+        fn pair(fds: *[2]sys.Fd) !void {
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, fds));
+        }
+        fn closeFd(fd: sys.Fd) void {
+            sys.close(fd);
+        }
+        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
             var threads: [16]std.Thread = undefined;
             var spawned: usize = 0;
             defer for (0..spawned) |i| threads[i].join();
             for (0..n) |i| {
                 threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                        f(c, idx);
+                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        f(p, idx);
                     }
-                }.call, .{ step, ctx, i });
+                }.call, .{ s, c, i });
                 spawned += 1;
             }
         }
-    }.spawn);
+    };
+    try @import("server_test.zig").runIndexedOomSweepParallel(ReadOomFixture(7, H.build, H.pair, H.closeFd), std.Thread.getCpuCount() catch 4, H.spawn);
 }
 
 test "an extension's list or inspection the engine has no memory to answer closes its connection, and the engine goes on" {
-    const Fixture = struct {
-        pub const item_count = 2;
-
-        setup_gpa: std.mem.Allocator,
-        sim: io.sim_sys.SimSys,
-        ops: sys.Sys,
-        e: *Engine,
-        reads: [item_count]api.ReadCall,
-
-        pub fn init(self: *@This(), setup_gpa: std.mem.Allocator) !void {
-            self.setup_gpa = setup_gpa;
-            self.sim = .init(setup_gpa, .{});
-            errdefer self.sim.deinit();
-            self.ops = self.sim.ops();
-            self.e = try setup_gpa.create(Engine);
-            errdefer setup_gpa.destroy(self.e);
-            try readyForReadsWith(self.e, setup_gpa, setup_gpa, &self.ops);
-            errdefer {
-                self.e.dropIndexes();
-                self.e.rt.close(.crash);
-                setup_gpa.destroy(self.e.reply);
-            }
-            self.e.stats = .{};
-            self.e.registry = .init(setup_gpa);
-            errdefer self.e.registry.deinit();
-            try self.e.registry.loadShipped();
-            self.e.store_refused = null;
-            self.e.disk_store = .{};
-            self.e.out_buf = try setup_gpa.create(socket.FrameBuf);
-            errdefer setup_gpa.destroy(self.e.out_buf);
-            self.e.read_request = try setup_gpa.create(api.Read);
-            errdefer setup_gpa.destroy(self.e.read_request);
-            const main = self.e.rt.state().computers.items[0].id;
-            self.reads = .{
+    const H = struct {
+        fn build(e: *Engine) ![2]api.ReadCall {
+            const main = e.rt.state().computers.items[0].id;
+            return .{
                 .{ .extensions = .list },
                 .{ .extensions = .{ .inspect = .{ .id = try api.ExtensionId.init("anthropic"), .computer = main } } },
             };
         }
-
-        pub fn deinit(self: *@This()) void {
-            self.e.dropIndexes();
-            self.setup_gpa.destroy(self.e.read_request);
-            self.setup_gpa.destroy(self.e.out_buf);
-            self.e.registry.deinit();
-            self.e.rt.close(.crash);
-            self.setup_gpa.destroy(self.e.reply);
-            self.setup_gpa.destroy(self.e);
-            self.sim.deinit();
+        fn pair(fds: *[2]sys.Fd) !void {
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, fds));
         }
-
-        fn runRead(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, fail_at: ?usize) !bool {
-            const read_call = self.reads[item_idx];
-            var fds: [2]sys.Fd = undefined;
-            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-            defer sys.close(fds[1]);
-            var c: Conn = .{ .fd = fds[0], .ready = true };
-            errdefer if (c.live()) self.e.closeConn(&c);
-            try socket.setNonBlocking(c.fd);
-            var body_buf: [256]u8 = undefined;
-            const request: api.Read = .{ .history = self.e.rt.state().history, .call = read_call };
-            const body = try api.encodeToBuffer(api.Read, &request, &body_buf);
-            const msg: socket.Message = .{
-                .header = .{ .version = api.version, .kind = .read, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = 0, .number = 0 },
-                .body = body,
-            };
-            self.e.gpa = failing.allocator();
-            defer self.e.gpa = self.setup_gpa;
-            defer self.e.dropIndexes();
-            failing.fail_index = if (fail_at) |at| failing.alloc_index + at else std.math.maxInt(usize);
-            failing.has_induced_failure = false;
-            const closed = self.e.stats.load(.closed_out_of_memory);
-            self.e.read(&c, &msg);
-            failing.fail_index = std.math.maxInt(usize);
-            const memory = !failing.has_induced_failure;
-            const live = c.live();
-            if (live) self.e.closeConn(&c);
-            try std.testing.expectEqual(memory, live);
-            try std.testing.expectEqual(closed + @intFromBool(!memory), self.e.stats.load(.closed_out_of_memory));
-            return memory;
+        fn closeFd(fd: sys.Fd) void {
+            sys.close(fd);
         }
-
-        pub fn probeItem(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator) !usize {
-            try std.testing.expect(try self.runRead(item_idx, failing, null));
-            try std.testing.expect(failing.alloc_index > 0);
-            return failing.alloc_index;
-        }
-
-        pub fn checkAt(self: *@This(), item_idx: usize, failing: *std.testing.FailingAllocator, at: usize, is_final: bool) !void {
-            const memory = try self.runRead(item_idx, failing, at);
-            try std.testing.expectEqual(is_final, memory);
-        }
-    };
-    try @import("server_test.zig").runIndexedOomSweepParallel(Fixture, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
             var threads: [16]std.Thread = undefined;
             var spawned: usize = 0;
             defer for (0..spawned) |i| threads[i].join();
             for (0..n) |i| {
                 threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                        f(c, idx);
+                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        f(p, idx);
                     }
-                }.call, .{ step, ctx, i });
+                }.call, .{ s, c, i });
                 spawned += 1;
             }
         }
-    }.spawn);
+    };
+    try @import("server_test.zig").runIndexedOomSweepParallel(ReadOomFixture(2, H.build, H.pair, H.closeFd), std.Thread.getCpuCount() catch 4, H.spawn);
 }
 
 test "a follower that takes its events is active, and one that stopped reading is closed first to make room" {
@@ -5099,16 +5400,8 @@ fn expectReply(a: Engine.Answered) !void {
     switch (a) {
         .reply => {},
         .snapshot => return error.TestUnexpectedResult,
-        .extension_text => |t| {
-            std.testing.allocator.free(t.text);
-            return error.TestUnexpectedResult;
-        },
-        .text_chunks => |text| {
-            std.testing.allocator.free(text);
-            return error.TestUnexpectedResult;
-        },
-        .panel_text => |t| {
-            std.testing.allocator.free(t.bytes);
+        .chunks => |ch| {
+            std.testing.allocator.free(ch.bytes);
             return error.TestUnexpectedResult;
         },
     }
@@ -5251,15 +5544,15 @@ test "a receipt runs from a checkpoint of an ancestor to one of a fork, through 
         .{ .receipts = .{ .@"export" = .{ .target = spanOf(3, 1, 4), .format = .jsonl, .include_record = false, .include_diffs = false, .dest_path = null } } },
     };
     for (&leaks) |*call| {
-        try expectReply(try e.answer(call));
+        try expectReply(try e.answerFor(call, api.version));
         try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
     }
-    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(3, 2, 4) } }));
+    try expectReply(try e.answerFor(&.{ .receipts = .{ .get = spanOf(3, 2, 4) } }, api.version));
     try std.testing.expectEqual(@as(u64, 2), @backingInt(e.reply.read.receipts_get.summary.from.?));
     // `main`'s line labelled `two` is in the inherited span from 1, and not in the one from 2.
-    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(6, 1, 11) } }));
+    try expectReply(try e.answerFor(&.{ .receipts = .{ .get = spanOf(6, 1, 11) } }, api.version));
     try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
-    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(6, 2, 11) } }));
+    try expectReply(try e.answerFor(&.{ .receipts = .{ .get = spanOf(6, 2, 11) } }, api.version));
     try std.testing.expectEqual(@as(u64, 11), @backingInt(e.reply.read.receipts_get.summary.to.?));
 }
 
@@ -5278,14 +5571,9 @@ test "a span across forks exports as the engine renders it" {
     }
     for ([_][3]u64{ .{ 6, 2, 11 }, .{ 6, 1, 11 } }) |span| {
         const call: api.ReadCall = .{ .receipts = .{ .@"export" = .{ .target = spanOf(span[0], span[1], span[2]), .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } };
-        const text = switch (try e.answer(&call)) {
-            .text_chunks => |t| t,
-            .extension_text => |t| t.text,
+        const text = switch (try e.answerFor(&call, api.version)) {
+            .chunks => |ch| ch.bytes,
             .reply, .snapshot => return error.TestUnexpectedResult,
-            .panel_text => |t| {
-                gpa.free(t.bytes);
-                return error.TestUnexpectedResult;
-            },
         };
         defer gpa.free(text);
         var want: [128]u8 = undefined;
@@ -5295,7 +5583,7 @@ test "a span across forks exports as the engine renders it" {
         try std.testing.expect(std.mem.indexOf(u8, text, "\"computer\":\"c5\"") == null);
     }
     for ([_]u64{ 3, 6, 10 }) |from| {
-        try expectReply(try e.answer(&.{ .receipts = .{ .@"export" = .{ .target = spanOf(6, from, 11), .format = .markdown, .include_record = false, .include_diffs = false, .dest_path = null } } }));
+        try expectReply(try e.answerFor(&.{ .receipts = .{ .@"export" = .{ .target = spanOf(6, from, 11), .format = .markdown, .include_record = false, .include_diffs = false, .dest_path = null } } }, api.version));
         try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, e.reply.read.refused);
     }
 }
@@ -5462,16 +5750,16 @@ test "lineages read across records the test wrote, every allocation failed" {
         }
     };
     try @import("server_test.zig").checkAllAllocationFailuresWithFixture(Fixture, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
             var threads: [16]std.Thread = undefined;
             var spawned: usize = 0;
             defer for (0..spawned) |i| threads[i].join();
             for (0..n) |i| {
                 threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                        f(c, idx);
+                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        f(p, idx);
                     }
-                }.call, .{ step, ctx, i });
+                }.call, .{ s, c, i });
                 spawned += 1;
             }
         }
@@ -5645,11 +5933,14 @@ test "a receipt read that would hand out a secret's value is refused before any 
 /// The answer to `call` as the engine hands it out: its reply encoded, or the text of an export.
 /// The caller frees it with the engine's allocator.
 fn answerBytes(e: *Engine, call: *const api.ReadCall) ![]u8 {
-    return switch (try e.answer(call)) {
-        .reply => try e.encodedAlloc(api.ReplyBody, e.reply),
-        .text_chunks => |text| text,
-        .extension_text => |t| t.text,
-        .panel_text => |t| t.bytes,
+    return switch (try e.answerFor(call, api.version)) {
+        .reply => blk: {
+            const buf = try e.gpa.alloc(u8, comptime api.maxEncodedSize(api.ReplyBody));
+            defer e.gpa.free(buf);
+            const bytes = api.encodeToBuffer(api.ReplyBody, e.reply, buf) catch return error.OutOfMemory;
+            break :blk try e.gpa.dupe(u8, bytes);
+        },
+        .chunks => |ch| ch.bytes,
         .snapshot => error.TestUnexpectedResult,
     };
 }
@@ -5837,10 +6128,8 @@ test "an index whose making ran out of memory part way is finished by the next r
             self.e.gpa = failing.allocator();
             defer self.e.gpa = self.setup_gpa;
             defer self.e.dropIndexes();
-            switch (try self.e.answer(call)) {
-                .text_chunks => |text| self.e.gpa.free(text),
-                .extension_text => |t| self.e.gpa.free(t.text),
-                .panel_text => |t| self.e.gpa.free(t.bytes),
+            switch (try self.e.answerFor(call, api.version)) {
+                .chunks => |ch| self.e.gpa.free(ch.bytes),
                 .reply, .snapshot => {},
             }
             return failing.alloc_index;
@@ -5855,13 +6144,11 @@ test "an index whose making ran out of memory part way is finished by the next r
             // engine, with whatever it kept, reads again with memory.
             failing.fail_index = failing.alloc_index + at;
             failing.has_induced_failure = false;
-            const first = self.e.answer(call);
+            const first = self.e.answerFor(call, api.version);
             failing.fail_index = std.math.maxInt(usize);
             const struck = failing.has_induced_failure;
             if (first) |a| switch (a) {
-                .text_chunks => |text| self.e.gpa.free(text),
-                .extension_text => |t| self.e.gpa.free(t.text),
-                .panel_text => |t| self.e.gpa.free(t.bytes),
+                .chunks => |ch| self.e.gpa.free(ch.bytes),
                 .reply, .snapshot => {},
             } else |err| switch (err) {
                 error.OutOfMemory => try std.testing.expect(struck),
@@ -5876,16 +6163,16 @@ test "an index whose making ran out of memory part way is finished by the next r
         }
     };
     try @import("server_test.zig").runIndexedOomSweepParallel(Fixture, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, ctx: *anyopaque, step: @import("server_test.zig").WorkerStep) !void {
+        fn spawn(n: usize, c: *anyopaque, s: @import("server_test.zig").WorkerStep) !void {
             var threads: [16]std.Thread = undefined;
             var spawned: usize = 0;
             defer for (0..spawned) |i| threads[i].join();
             for (0..n) |i| {
                 threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                        f(c, idx);
+                    fn call(f: @import("server_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        f(p, idx);
                     }
-                }.call, .{ step, ctx, i });
+                }.call, .{ s, c, i });
                 spawned += 1;
             }
         }
@@ -6155,7 +6442,7 @@ test "across a restore: the receipt a click on a checkpoint opens starts at the 
     try withAcrossRestore(struct {
         fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
             // `checkpoints.list`: 4 was taken after going back to 1.
-            try expectReply(try e.answer(&.{ .checkpoints = .{ .list = .{ .computer = @fromBackingInt(1), .after = null } } }));
+            try expectReply(try e.answerFor(&.{ .checkpoints = .{ .list = .{ .computer = @fromBackingInt(1), .after = null } } }, api.version));
             const rows = e.reply.read.checkpoints_list.rows.constSlice();
             try std.testing.expectEqual(@as(?u64, 1), if (rows[3].parent) |p| @backingInt(p) else null);
             const ending = try receiptFor(e, arena, loaded, .{ .by_id = @fromBackingInt(4) });
@@ -6434,7 +6721,7 @@ test "with a secret whose value the vault does not hold, the hosts seen and the 
     };
     // With every value held, both are answered.
     for (&reads) |*call| {
-        try expectReply(try e.answer(call));
+        try expectReply(try e.answerFor(call, api.version));
         switch (e.reply.read) {
             .refused => return error.TestUnexpectedResult,
             else => {},
@@ -6444,7 +6731,7 @@ test "with a secret whose value the vault does not hold, the hosts seen and the 
     e.rt.vault.remove(secret);
     try std.testing.expect(!e.rt.vaultComplete());
     for (&reads) |*call| {
-        try expectReply(try e.answer(call));
+        try expectReply(try e.answerFor(call, api.version));
         switch (e.reply.read) {
             .refused => |code| try std.testing.expectEqual(api.ErrorCode.not_allowed, code),
             else => return error.TestUnexpectedResult,
@@ -6521,18 +6808,16 @@ fn panelShow(computer: u64, extension: []const u8, panel: []const u8) !api.ReadC
 /// The JSON text a panels read answers with, which the caller frees; null for a refusal, which
 /// `e.reply` holds.
 fn panelAnswer(e: *Engine, call: *const api.ReadCall) !?[]u8 {
-    return switch (try e.answer(call)) {
-        .panel_text => |t| t.bytes,
+    return switch (try e.answerFor(call, api.version)) {
+        .chunks => |ch| switch (ch.kind) {
+            .panels_list, .panels_show => ch.bytes,
+            else => {
+                e.gpa.free(ch.bytes);
+                return error.TestUnexpectedResult;
+            },
+        },
         .reply => null,
         .snapshot => error.TestUnexpectedResult,
-        .extension_text => |t| {
-            e.gpa.free(t.text);
-            return error.TestUnexpectedResult;
-        },
-        .text_chunks => |text| {
-            e.gpa.free(text);
-            return error.TestUnexpectedResult;
-        },
     };
 }
 
@@ -6895,4 +7180,72 @@ test "hello frames post-negotiation error_msg with chosen protocol version for v
     var em: api.ErrorMsg = undefined;
     try socket.decodeBody(.error_msg, &got.message, &em);
     try std.testing.expectEqual(api.ErrorCode.engine_unreachable, em.code);
+}
+
+test "B1 and B2: recordOpinions rejects duplicate fields, deep nesting, number_string leaks, oversized splicing, and handles EOF" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var host = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try host.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main: api.ComputerId = @fromBackingInt(1);
+    const num_secret = "99999999999999999999999999999999";
+    try e.rt.vault.put(@fromBackingInt(91), num_secret);
+    defer e.rt.vault.remove(@fromBackingInt(91));
+    const op_path = "/data/computers/c-0000000000000001/opinions.jsonl";
+
+    // B1a: duplicate keys rejected as log_damaged.
+    sim.writeDurable(op_path, "{\"a\":\"ok\",\"a\":\"dup\"}\n");
+    try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = null, .limit = null } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.log_damaged, e.reply.read.refused);
+
+    // B1b: nesting depth > 32 rejected as log_damaged (no stack overflow).
+    var deep_buf: [512]u8 = undefined;
+    var dp: usize = 0;
+    @memcpy(deep_buf[dp..][0..5], "{\"a\":");
+    dp += 5;
+    for (0..40) |_| {
+        deep_buf[dp] = '[';
+        dp += 1;
+    }
+    deep_buf[dp] = '1';
+    dp += 1;
+    for (0..40) |_| {
+        deep_buf[dp] = ']';
+        dp += 1;
+    }
+    @memcpy(deep_buf[dp..][0..2], "}\n");
+    dp += 2;
+    sim.writeDurable(op_path, deep_buf[0..dp]);
+    try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = null, .limit = null } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.log_damaged, e.reply.read.refused);
+
+    // B1c: huge number_string secret rejected as not_allowed.
+    sim.writeDurable(op_path, "{\"n\":" ++ num_secret ++ "}\n");
+    try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = null, .limit = null } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
+
+    // B2a: oversized line spanning multiple 8 KiB chunks before cursor is skipped cleanly without
+    // splicing into the following line; B2b: final line without trailing newline is still returned.
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(gpa);
+    try big.appendSlice(gpa, "{\"k\":\"");
+    try big.appendNTimes(gpa, 'x', @as(usize, api.RecordText.capacity) + 20_000);
+    try big.appendSlice(gpa, "\"}\n{\"line\":2}");
+    sim.writeDurable(op_path, big.items);
+    // Asking from line 1 refuses oversized line 1 as source_full.
+    try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = null, .limit = null } } }, api.version));
+    try std.testing.expectEqual(api.ErrorCode.source_full, e.reply.read.refused);
+    // Skipping past oversized line 1 returns the unterminated EOF line 2 intact.
+    try expectReply(try e.answerFor(&.{ .record = .{ .opinions = .{ .computer = main, .after_line = 1, .limit = null } } }, api.version));
+    try std.testing.expectEqualStrings("{\"line\":2}\n", e.reply.read.record_opinions.lines.slice());
+    try std.testing.expectEqual(@as(?u64, null), e.reply.read.record_opinions.next_seq);
 }

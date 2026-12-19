@@ -150,31 +150,26 @@ pub fn writeList(gpa: std.mem.Allocator, entries: []const registry.Entry, where:
                 .refused => if (where != null) continue,
             }
             try jw.beginObject();
-            try jw.objectField("extension");
-            try jw.write(e.manifest.id);
             switch (checked) {
-                .ok => {
-                    try jw.objectField("panel");
-                    try jw.write(panel.id.slice());
-                    try jw.objectField("title");
-                    try jw.write(panel.title.slice());
-                    try jw.objectField("where");
-                    try jw.write(@tagName(panel.where));
-                    try jw.objectField("refused");
-                    try jw.write(null);
-                },
+                .ok => try panels.writeObjectFields(&jw, .{
+                    .extension = e.manifest.id,
+                    .panel = panel.id.slice(),
+                    .title = panel.title.slice(),
+                    .where = @tagName(panel.where),
+                    .refused = null,
+                }),
                 .refused => |why| {
-                    try jw.objectField("panel");
-                    try jw.write(p.name());
-                    try jw.objectField("title");
-                    switch (p) {
-                        .spec => |s| try jw.write(s.title),
-                        .file => try jw.write(null),
-                    }
-                    try jw.objectField("where");
-                    try jw.write(null);
-                    try jw.objectField("refused");
-                    try jw.write(why);
+                    const title: ?[]const u8 = switch (p) {
+                        .spec => |s| s.title,
+                        .file => null,
+                    };
+                    try panels.writeObjectFields(&jw, .{
+                        .extension = e.manifest.id,
+                        .panel = p.name(),
+                        .title = title,
+                        .where = null,
+                        .refused = why,
+                    });
                 },
             }
             try jw.endObject();

@@ -80,15 +80,83 @@ pub const AppendError = error{ WriteFailed, OutOfMemory, LineTooLong };
 
 const ChainError = error{ Damaged, VersionUnsupported, OutOfMemory };
 
+/// The receipt section a line belongs to, matching `receipts/export.zig:sectionOf`.
+pub const Section = enum(u3) {
+    model_calls = 0,
+    tool_calls = 1,
+    file_diffs = 2,
+    hosts = 3,
+    gaps = 4,
+    boundary = 5,
+    engine = 6,
+    reports = 7,
+};
+
+pub const all_sections: u8 = 0xff;
+pub const is_fact_bit: u8 = 1 << 0;
+pub const is_report_bit: u8 = 1 << 1;
+pub const all_is: u8 = is_fact_bit | is_report_bit;
+
+pub fn sectionBit(s: Section) u8 {
+    return @as(u8, 1) << @backingInt(s);
+}
+
+pub fn isBit(is_report: bool) u8 {
+    return if (is_report) is_report_bit else is_fact_bit;
+}
+
+pub fn sectionOf(is_report: bool, from_engine: bool, kind: []const u8) Section {
+    const k = api.StoredKind.of(kind);
+    return switch (k.shown(is_report, from_engine)) {
+        .report => .reports,
+        .gap => .gaps,
+        .fact => switch (k) {
+            .model_call => .model_calls,
+            .tool_call => .tool_calls,
+            .file_change => .file_diffs,
+            .host_reached => .hosts,
+            .gap, .disk_gap, .silence => .gaps,
+            .report, .other => .reports,
+            .control, .event, .mark, .caller, .keychain_store => .engine,
+            .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
+            .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
+            .reply, .reply_rewritten, .websocket, .network => .boundary,
+            .held, .hold_ended, .yes_spent, .host_reconnected => .boundary,
+            .service, .service_call, .header_set, .header_removed => .boundary,
+        },
+    };
+}
+
 /// Walks a scope's segments in order, checking that each header follows the segment before and
 /// that each line follows the line before.
 const Chain = struct {
     computer: u64,
+    scope_buf: [24]u8 = undefined,
+    scope_len: u8 = 0,
     prev: [32]u8 = zero_hash,
     next_seq: u64 = 1,
     lines: u64 = 0,
     /// The last line whose source is an engine event.
     last_engine_event: u64 = 0,
+
+    fn init(computer: u64) Chain {
+        var c: Chain = .{ .computer = computer };
+        const s = scopeName(&c.scope_buf, computer);
+        if (s.ptr != &c.scope_buf) @memcpy(c.scope_buf[0..s.len], s);
+        c.scope_len = @intCast(s.len);
+        return c;
+    }
+
+    fn initAt(computer: u64, prev: [32]u8, next_seq: u64) Chain {
+        var c = init(computer);
+        c.prev = prev;
+        c.next_seq = next_seq;
+        return c;
+    }
+
+    fn name(c: *const Chain) []const u8 {
+        return c.scope_buf[0..c.scope_len];
+    }
 
     fn header(c: *Chain, n: u32, bytes: []const u8) ChainError!void {
         if (bytes.len < segment.header_size) return error.Damaged;
@@ -99,7 +167,14 @@ const Chain = struct {
         if (h.segment != n or h.computer != c.computer or h.first_seq != c.next_seq or !std.mem.eql(u8, &h.prev, &c.prev)) return error.Damaged;
     }
 
-    const Read = struct { head: segment.LineHead, time_ns: i64, kind: KindIndex };
+    const Read = struct {
+        head: segment.LineHead,
+        time_ns: i64,
+        kind: KindIndex,
+        section: Section,
+        is_report: bool,
+        is_valid_class: bool,
+    };
 
     /// A line whose time is not one `json.rfc3339` writes, a real instant between 1970 and the
     /// year 2262, is damage like a wrong link: every reader refuses it the same way.
@@ -110,8 +185,7 @@ const Chain = struct {
             error.OutOfMemory => return error.OutOfMemory,
         };
         const prev_hex = segment.hexOf(&c.prev);
-        var cbuf: [24]u8 = undefined;
-        if (lh.seq != c.next_seq or !std.mem.eql(u8, lh.prev, &prev_hex) or !std.mem.eql(u8, lh.computer, scopeName(&cbuf, c.computer))) {
+        if (lh.seq != c.next_seq or !std.mem.eql(u8, lh.prev, &prev_hex) or !std.mem.eql(u8, lh.computer, c.name())) {
             return error.Damaged;
         }
         const time_ns = json.parseRfc3339(lh.time) orelse return error.Damaged;
@@ -119,9 +193,196 @@ const Chain = struct {
         c.next_seq += 1;
         c.lines += 1;
         if (lh.source.engine_event) |e| c.last_engine_event = e;
-        return .{ .head = lh, .time_ns = time_ns, .kind = kindIndex(std.mem.eql(u8, lh.is, "report"), lh.kind) };
+        const is_rep = std.mem.eql(u8, lh.is, "report");
+        const is_valid = is_rep or std.mem.eql(u8, lh.is, "fact");
+        return .{
+            .head = lh,
+            .time_ns = time_ns,
+            .kind = kindIndex(is_rep, lh.kind),
+            .section = sectionOf(is_rep, !is_rep and lh.source_is_engine, lh.kind),
+            .is_report = is_rep,
+            .is_valid_class = is_valid,
+        };
     }
 };
+
+/// Options for `Scope.openWithSysOptions`.
+pub const OpenOptions = struct {
+    /// Flush the parent directory after creating/finding the scope directory. Set to `false` when
+    /// opening many sibling scopes under one parent directory and flushing that parent once after.
+    flush_parent: bool = true,
+};
+
+/// Reusable open read descriptor for a segment file, closed when switching segments or on `close`.
+pub const SegmentFd = struct {
+    ops: ?*const sys.Sys = null,
+    fd: sys.Fd = -1,
+    segment: u32 = 0,
+    computer: u64 = 0,
+    dir: sys.PathBuf = undefined,
+    dir_len: usize = 0,
+
+    pub fn close(self: *SegmentFd) void {
+        if (self.fd >= 0) {
+            if (self.ops) |ops| ops.close(self.fd);
+            self.fd = -1;
+            self.segment = 0;
+            self.dir_len = 0;
+        }
+    }
+
+    fn ensure(self: *SegmentFd, scope: *const Scope, n: u32) error{ ReadFailed, NameTooLong }!sys.Fd {
+        if (self.fd >= 0 and self.segment == n and self.computer == scope.computer and self.ops == scope.ops and
+            self.dir_len == scope.dir_len and std.mem.eql(u8, self.dir[0..self.dir_len], scope.dir[0..scope.dir_len]))
+        {
+            return self.fd;
+        }
+        self.close();
+        const fd = try scope.openReadSegment(n);
+        self.ops = scope.ops;
+        self.fd = fd;
+        self.segment = n;
+        self.computer = scope.computer;
+        @memcpy(self.dir[0..scope.dir_len], scope.dir[0..scope.dir_len]);
+        self.dir_len = scope.dir_len;
+        return fd;
+    }
+};
+
+/// 1-block verified cache for sequential `Scope.query` / `Scope.walk` paging. Still reads the
+/// block bytes from disk and checks them byte-for-byte against the cached verified block before
+/// reusing the parsed `Line` table, skipping CRC-32C, SHA-256, JSON, and RFC 3339 re-verification
+/// while detecting any on-disk tampering or truncation.
+pub const BlockCache = struct {
+    valid: bool = false,
+    dir: sys.PathBuf = undefined,
+    dir_len: usize = 0,
+    computer: u64 = 0,
+    segment: u32 = 0,
+    offset: u64 = 0,
+    len: u64 = 0,
+    prev: [32]u8 = zero_hash,
+    hash_after: [32]u8 = zero_hash,
+    bytes: std.ArrayList(u8) = .empty,
+    check_buf: std.ArrayList(u8) = .empty,
+    lines: std.ArrayList(Line) = .empty,
+    arena: ?std.heap.ArenaAllocator = null,
+
+    pub fn deinit(self: *BlockCache, gpa: std.mem.Allocator) void {
+        self.bytes.deinit(gpa);
+        self.check_buf.deinit(gpa);
+        self.lines.deinit(gpa);
+        if (self.arena) |*a| a.deinit();
+        self.* = .{};
+    }
+
+    fn matches(self: *const BlockCache, scope: *const Scope, b: *const Block, hash_after: [32]u8) bool {
+        if (!self.valid) return false;
+        if (self.computer != scope.computer or self.segment != b.segment or self.offset != b.offset or self.len != b.len) return false;
+        if (self.dir_len != scope.dir_len or !std.mem.eql(u8, self.dir[0..self.dir_len], scope.dir[0..scope.dir_len])) return false;
+        return std.mem.eql(u8, &self.prev, &b.prev) and std.mem.eql(u8, &self.hash_after, &hash_after);
+    }
+};
+
+const stream_buf_cap: usize = 256 << 10;
+
+/// Streams frames sequentially from an open segment fd using a reusable bounded buffer.
+const SegmentStream = struct {
+    ops: *const sys.Sys,
+    fd: sys.Fd,
+    buf: *std.ArrayList(u8),
+    filled: usize,
+    pos: usize,
+    eof: bool,
+    file_offset: u64,
+
+    const Next = union(enum) {
+        line: struct { offset: u64, bytes: []const u8 },
+        end,
+        torn: u64,
+        damaged: u64,
+    };
+
+    fn begin(gpa: std.mem.Allocator, ops: *const sys.Sys, fd: sys.Fd, buf: *std.ArrayList(u8)) error{ OutOfMemory, ReadFailed }!SegmentStream {
+        const info = ops.fstat(fd) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const capped: usize = @intCast(@min(info.size, stream_buf_cap));
+        const want = @max(segment.header_size + 1, @min(stream_buf_cap, capped + 1));
+        if (buf.items.len < want) try buf.resize(gpa, want);
+        const read_len = @min(buf.items.len, want);
+        const got = ops.readFull(fd, buf.items[0..read_len]) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        return .{
+            .ops = ops,
+            .fd = fd,
+            .buf = buf,
+            .filled = got,
+            .pos = segment.header_size,
+            .eof = got < read_len,
+            .file_offset = 0,
+        };
+    }
+
+    fn headerBytes(self: *const SegmentStream) []const u8 {
+        return self.buf.items[0..@min(self.filled, segment.header_size)];
+    }
+
+    fn refill(self: *SegmentStream, gpa: std.mem.Allocator, min_need: usize) error{ OutOfMemory, ReadFailed }!void {
+        const rem = self.filled - self.pos;
+        if (rem >= min_need or self.eof) return;
+        if (self.pos > 0) {
+            if (rem > 0) std.mem.copyForwards(u8, self.buf.items[0..rem], self.buf.items[self.pos..self.filled]);
+            self.file_offset += self.pos;
+            self.filled = rem;
+            self.pos = 0;
+        }
+        if (min_need > self.buf.items.len) {
+            try self.buf.resize(gpa, min_need);
+        }
+        const room = self.buf.items[self.filled..];
+        const got = self.ops.readFull(self.fd, room) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+        };
+        self.filled += got;
+        if (got < room.len) self.eof = true;
+    }
+
+    fn next(self: *SegmentStream, gpa: std.mem.Allocator) error{ OutOfMemory, ReadFailed }!Next {
+        if (self.pos > self.filled) return .{ .torn = 0 };
+        try self.refill(gpa, segment.frame_header_size);
+        const rem = self.filled - self.pos;
+        if (rem == 0) return .end;
+        const at = self.file_offset + self.pos;
+        if (rem < segment.frame_header_size) return .{ .torn = at };
+        const hdr = self.buf.items[self.pos..][0..segment.frame_header_size];
+        const len = std.mem.readInt(u32, hdr[0..4], .little);
+        const crc = std.mem.readInt(u32, hdr[4..8], .little);
+        if (len == 0) return .{ .torn = at };
+        if (len > segment.line_size_max) return .{ .damaged = at };
+        const need = segment.frame_header_size + @as(usize, len);
+        try self.refill(gpa, need);
+        if (self.filled - self.pos < need) return .{ .torn = at };
+        const line = self.buf.items[self.pos + segment.frame_header_size .. self.pos + need];
+        if (api.crc32c(line) != crc) return .{ .damaged = at };
+        self.pos += need;
+        return .{ .line = .{ .offset = at, .bytes = line } };
+    }
+};
+
+fn isNewFileName(name: []const u8) bool {
+    const prefix = ".new-";
+    if (!std.mem.startsWith(u8, name, prefix)) return false;
+    const hex = name[prefix.len..];
+    if (hex.len == 0 or hex.len > 16) return false;
+    for (hex) |ch| {
+        const digit = ch >= '0' and ch <= '9';
+        const letter = ch >= 'a' and ch <= 'f';
+        if (!digit and !letter) return false;
+    }
+    return true;
+}
 
 /// The writer of one scope.
 pub const Scope = struct {
@@ -168,6 +429,11 @@ pub const Scope = struct {
 
     /// `open`, on the machine `ops`.
     pub fn openWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: []const u8, computer: u64) OpenError!Scope {
+        return openWithSysOptions(gpa, ops, dir, computer, .{});
+    }
+
+    /// `openWithSys`, with options controlling parent-directory flushing when opening many scopes.
+    pub fn openWithSysOptions(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: []const u8, computer: u64, opts: OpenOptions) OpenError!Scope {
         var scope: Scope = .{
             .gpa = gpa,
             .ops = ops,
@@ -184,24 +450,36 @@ pub const Scope = struct {
             error.NameTooLong => return error.NameTooLong,
         };
         if (!found) try ops.mkdirPrivate(dz);
-        // The directory's entry is flushed into its parent whether it was made now or found: an
-        // entry that a run before this one made, and stopped before it flushed, reads from the
-        // system's cache as if it were durable, and a crash would take it with every line in it.
-        const parent = std.fs.path.dirname(dz) orelse ".";
-        var pbuf: sys.PathBuf = undefined;
-        try flushNewDir(ops, try sys.pathZ(&pbuf, "{s}", .{parent}), dz, !found);
-        // A new `head` or segment a stop left before its rename is never read: it goes before
-        // the scope is read, or it stays for good, a copy of what it was to replace.
-        ops.removeNewFiles(gpa, dz) catch |err| switch (err) {
+        if (opts.flush_parent) {
+            // The directory's entry is flushed into its parent whether it was made now or found: an
+            // entry that a run before this one made, and stopped before it flushed, reads from the
+            // system's cache as if it were durable, and a crash would take it with every line in it.
+            const parent = std.fs.path.dirname(dz) orelse ".";
+            var pbuf: sys.PathBuf = undefined;
+            try flushNewDir(ops, try sys.pathZ(&pbuf, "{s}", .{parent}), dz, !found);
+        }
+        // One directory listing cleans up any unfinished `.new-*` files and collects segment numbers.
+        const names = ops.listDir(gpa, dz) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
             error.OutOfMemory => return error.OutOfMemory,
-            error.WriteFailed => return error.WriteFailed,
         };
+        defer sys.freeNames(gpa, names);
+        var segs: std.ArrayList(u32) = .empty;
+        defer segs.deinit(gpa);
+        for (names) |name| {
+            if (isNewFileName(name)) {
+                var ubuf: sys.PathBuf = undefined;
+                try ops.unlink(try sys.pathZ(&ubuf, "{s}/{s}", .{ dz, name }));
+            } else if (segment.segmentNumber(name)) |num| {
+                try segs.append(gpa, num);
+            }
+        }
+        std.mem.sort(u32, segs.items, {}, std.sort.asc(u32));
         errdefer scope.close();
-        try scope.recover();
+        try scope.recover(segs.items);
         // Room for the next blocks is made at the start, so that no line written allocates.
-        try scope.blocks.ensureUnusedCapacity(gpa, blocks_reserve);
+        try scope.blocks.ensureUnusedCapacity(gpa, blocks_reserve_init);
         return scope;
     }
 
@@ -230,19 +508,13 @@ pub const Scope = struct {
         };
     }
 
-    fn recover(self: *Scope) OpenError!void {
+    fn recover(self: *Scope, segments: []const u32) OpenError!void {
         const ops = self.ops;
         const head_file = readHeadFileWithSys(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged, error.NameTooLong => return error.Damaged,
             error.ReadFailed => return error.ReadFailed,
         };
-        const segments = listSegments(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // The directory was made before: gone now, it cannot be read.
-            error.NotFound, error.ReadFailed => return error.ReadFailed,
-        };
-        defer self.gpa.free(segments);
         if (segments.len == 0) {
             if (head_file != null) return error.Damaged;
             return;
@@ -251,29 +523,82 @@ pub const Scope = struct {
             if (n != expected) return error.Damaged;
         }
         const committed: u64 = if (head_file) |h| h.seq else 0;
-        var chain: Chain = .{ .computer = self.computer };
+        var chain = Chain.init(self.computer);
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
+        var stream_buf: std.ArrayList(u8) = .empty;
+        defer stream_buf.deinit(self.gpa);
         var last_time_ns: ?i64 = null;
         // Where the segment read last ends: a segment begun after it and never finished is
         // removed, and the next line goes on at this end, never over its header.
         var prev_end: u64 = 0;
         var last_line_segment: u32 = 0;
-        // The segment that holds the line the head names, 0 when there is no head.
+        // The segment and hash of the line the head names, 0/null when there is no head.
         var committed_segment: u32 = 0;
+        var committed_hash: ?[32]u8 = null;
         for (segments, 0..) |n, i| {
             const is_last = i + 1 == segments.len;
             var pbuf: sys.PathBuf = undefined;
             const p = try self.segmentPath(&pbuf, n);
-            const bytes = ops.readFileAlloc(self.gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
-                error.NotFound, error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
-                error.NameTooLong => return error.NameTooLong,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            defer self.gpa.free(bytes);
-            // A segment begun and not finished: its header never made it to disk whole, so no
-            // line of it was ever committed.
-            const header_torn = bytes.len < segment.header_size or (bytes.len == segment.header_size and headerDamaged(bytes));
+            var header_torn = false;
+            var good_end: u64 = segment.header_size;
+            var cut_at: ?u64 = null;
+            {
+                const fd = ops.open(p, .read) catch |err| switch (err) {
+                    error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+                    error.NameTooLong => return error.NameTooLong,
+                };
+                defer ops.close(fd);
+                var stream = SegmentStream.begin(self.gpa, ops, fd, &stream_buf) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ReadFailed => return error.ReadFailed,
+                };
+                // A segment begun and not finished: its header never made it to disk whole, so no
+                // line of it was ever committed.
+                const hbytes = stream.headerBytes();
+                header_torn = stream.filled < segment.header_size or (stream.eof and stream.filled == segment.header_size and headerDamaged(hbytes));
+                if (!header_torn) {
+                    chain.header(n, hbytes) catch |err| switch (err) {
+                        error.Damaged => return error.Damaged,
+                        error.VersionUnsupported => return error.VersionUnsupported,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    cut_at = walk: while (true) {
+                        _ = arena.reset(.retain_capacity);
+                        const next = stream.next(self.gpa) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.ReadFailed => return error.ReadFailed,
+                        };
+                        switch (next) {
+                            .line => |l| {
+                                const prev = chain.prev;
+                                try self.blocks.ensureUnusedCapacity(self.gpa, 1);
+                                const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
+                                    // A whole frame whose checksum holds was written whole: a wrong
+                                    // number or link in it is damage, never a write cut short.
+                                    error.Damaged => return error.Damaged,
+                                    error.VersionUnsupported => return error.VersionUnsupported,
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                };
+                                last_time_ns = read.time_ns;
+                                self.noteLine(n, l.offset, segment.frame_header_size + l.bytes.len, prev, read.head.seq, read.time_ns, read.kind, read.section, read.is_report);
+                                good_end = l.offset + segment.frame_header_size + l.bytes.len;
+                                last_line_segment = n;
+                                if (chain.lines == committed) {
+                                    committed_segment = n;
+                                    committed_hash = chain.prev;
+                                }
+                            },
+                            .end => break :walk null,
+                            // A frame that does not read is where the cut goes, whatever bytes follow it:
+                            // nothing was flushed between the lines written after the head, so a stop
+                            // can leave any part of them, in any order. At or before the head it is
+                            // damage, below.
+                            .torn, .damaged => |at| break :walk at,
+                        }
+                    };
+                }
+            }
             if (header_torn) {
                 if (!is_last or chain.lines < committed) return error.Damaged;
                 try ops.unlink(p);
@@ -283,40 +608,6 @@ pub const Scope = struct {
                 self.size = prev_end;
                 break;
             }
-            chain.header(n, bytes) catch |err| switch (err) {
-                error.Damaged => return error.Damaged,
-                error.VersionUnsupported => return error.VersionUnsupported,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            var frames: segment.Frames = .{ .bytes = bytes };
-            var good_end: usize = segment.header_size;
-            const cut_at: ?usize = walk: while (true) {
-                _ = arena.reset(.retain_capacity);
-                switch (frames.next()) {
-                    .line => |l| {
-                        const prev = chain.prev;
-                        try self.blocks.ensureUnusedCapacity(self.gpa, 1);
-                        const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
-                            // A whole frame whose checksum holds was written whole: a wrong
-                            // number or link in it is damage, never a write cut short.
-                            error.Damaged => return error.Damaged,
-                            error.VersionUnsupported => return error.VersionUnsupported,
-                            error.OutOfMemory => return error.OutOfMemory,
-                        };
-                        last_time_ns = read.time_ns;
-                        self.noteLine(n, l.offset, segment.frame_header_size + l.bytes.len, prev, read.head.seq, read.time_ns, read.kind);
-                        good_end = l.offset + segment.frame_header_size + l.bytes.len;
-                        last_line_segment = n;
-                        if (chain.lines == committed) committed_segment = n;
-                    },
-                    .end => break :walk null,
-                    // A frame that does not read is where the cut goes, whatever bytes follow it:
-                    // nothing was flushed between the lines written after the head, so a stop
-                    // can leave any part of them, in any order. At or before the head it is
-                    // damage, below.
-                    .torn, .damaged => |at| break :walk at,
-                }
-            };
             if (cut_at) |at| {
                 // Only the last segment can end in a write cut short, and only after the head.
                 if (!is_last or chain.lines < committed) return error.Damaged;
@@ -335,11 +626,8 @@ pub const Scope = struct {
         // The head names a line the segments must hold, with the same hash.
         if (chain.lines < committed) return error.Damaged;
         if (head_file) |h| {
-            if (chain.lines == committed and !std.mem.eql(u8, &h.hash, &chain.prev)) return error.Damaged;
-            if (chain.lines > committed) {
-                const at = try lineHashAt(self.gpa, ops, self.dirZ(), self.computer, h.seq);
-                if (!std.mem.eql(u8, &at, &h.hash)) return error.Damaged;
-            }
+            const ch = committed_hash orelse return error.Damaged;
+            if (!std.mem.eql(u8, &ch, &h.hash)) return error.Damaged;
         }
         self.next_seq = chain.next_seq;
         self.prev = chain.prev;
@@ -441,28 +729,46 @@ pub const Scope = struct {
     /// memory takes it from `Scratch.allocator`, and a line that does not fit is `LineTooLong`.
     pub fn append(self: *Scope, time_ns: i64, kind: []const u8, source: Source, fields: anytype) AppendError!void {
         const is = source.is();
+        const is_rep = isReport(is);
+        const from_engine = switch (source) {
+            .engine_event => true,
+            .outside_fact, .inside_report => false,
+        };
+        const kind_idx = kindIndex(is_rep, kind);
+        const sec = sectionOf(is_rep, from_engine, kind);
         if (self.scratch) |sc| {
             sc.reset();
-            var w: std.Io.Writer = .fixed(sc.line);
-            defer sc.wipe(w.end);
+            var w: std.Io.Writer = .fixed(sc.line[segment.frame_header_size..]);
+            defer sc.wipe(segment.frame_header_size + w.end);
             var jw: json.Stringify = .{ .writer = &w };
             // A line that does not fit in the buffer, or whose filtered text does not fit in
             // the scratch, is longer than a line may be.
             writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
                 error.WriteFailed => return error.LineTooLong,
             };
-            try self.appendLine(w.buffered(), @max(time_ns, 0), kindIndex(isReport(is), kind));
+            const line_len = w.end;
+            if (line_len > segment.line_size_max) return error.LineTooLong;
+            segment.encodeFrameHeader(sc.line[segment.frame_header_size..][0..line_len], sc.line[0..segment.frame_header_size]);
+            try self.appendFramed(sc.line[0 .. segment.frame_header_size + line_len], @max(time_ns, 0), kind_idx, sec, is_rep);
         } else {
             var aw: std.Io.Writer.Allocating = .init(self.gpa);
             defer {
                 std.crypto.secureZero(u8, aw.writer.buffer);
                 aw.deinit();
             }
+            const zeros: [segment.frame_header_size]u8 = @splat(0);
+            aw.writer.writeAll(&zeros) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+            };
             var jw: json.Stringify = .{ .writer = &aw.writer };
             writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
                 error.WriteFailed => return error.OutOfMemory,
             };
-            try self.appendLine(aw.written(), @max(time_ns, 0), kindIndex(isReport(is), kind));
+            const frame = aw.written();
+            const line = frame[segment.frame_header_size..];
+            if (line.len > segment.line_size_max) return error.LineTooLong;
+            segment.encodeFrameHeader(line, frame[0..segment.frame_header_size]);
+            try self.appendFramed(frame, @max(time_ns, 0), kind_idx, sec, is_rep);
         }
         // The time as the line holds it: `json.rfc3339` writes one before 1970 as 1970.
         self.last_time_ns = @max(time_ns, 0);
@@ -472,11 +778,11 @@ pub const Scope = struct {
         }
     }
 
-    /// Writes one line's frame. It allocates nothing: the room for a block more is made after a
-    /// line, never before it, and a line with no room goes on in the last block.
-    fn appendLine(self: *Scope, line: []const u8, time_ns: i64, kind: KindIndex) AppendError!void {
-        if (line.len > segment.line_size_max) return error.LineTooLong;
-        const frame_len = segment.frame_header_size + line.len;
+    /// Writes one line's complete frame (8-byte frame header + line bytes) in a single syscall.
+    /// It allocates nothing: room for more blocks is reserved after a line, never before it.
+    fn appendFramed(self: *Scope, frame: []const u8, time_ns: i64, kind: KindIndex, section: Section, is_report: bool) AppendError!void {
+        const line = frame[segment.frame_header_size..];
+        const frame_len = frame.len;
         const room = self.blocks.capacity > self.blocks.items.len;
         const full = self.size > segment.header_size and self.size + frame_len > self.segment_size_max;
         if (self.segment == 0 or (full and room)) {
@@ -488,11 +794,8 @@ pub const Scope = struct {
                 error.WriteFailed, error.NameTooLong => return error.WriteFailed,
             };
         }
-        var fh: [segment.frame_header_size]u8 = undefined;
-        segment.encodeFrameHeader(line, &fh);
-        try self.ops.pwriteAll(self.fd, &fh, self.size);
-        try self.ops.pwriteAll(self.fd, line, self.size + fh.len);
-        self.noteLine(self.segment, self.size, frame_len, self.prev, self.next_seq, time_ns, kind);
+        try self.ops.pwriteAll(self.fd, frame, self.size);
+        self.noteLine(self.segment, self.size, frame_len, self.prev, self.next_seq, time_ns, kind, section, is_report);
         self.size += frame_len;
         self.prev = segment.lineHash(line);
         self.head_segment = self.segment;
@@ -501,11 +804,12 @@ pub const Scope = struct {
         self.reserveBlocks();
     }
 
-    /// Makes room for the next blocks once the last one is used, many at a time so that this is
-    /// rare. A failure is counted and the lines go on without it (`appendLine`).
+    /// Makes room for the next blocks once the last one is used, growing smoothly up to
+    /// `blocks_reserve`. A failure is counted and the lines go on without it (`appendFramed`).
     fn reserveBlocks(self: *Scope) void {
         if (self.blocks.capacity > self.blocks.items.len) return;
-        self.blocks.ensureUnusedCapacity(self.gpa, blocks_reserve) catch |err| switch (err) {
+        const grow = @min(blocks_reserve, @max(blocks_reserve_init, self.blocks.items.len));
+        self.blocks.ensureUnusedCapacity(self.gpa, grow) catch |err| switch (err) {
             error.OutOfMemory => self.blocks_unreserved += 1,
         };
     }
@@ -538,8 +842,11 @@ pub const Scope = struct {
     /// Notes where line `seq` is: in the last block, when it follows that block's last line in
     /// the same segment and the block is not full, or else first in a block of its own. Room for
     /// one block more is made before.
-    fn noteLine(self: *Scope, n: u32, offset: u64, frame_len: u64, prev: [32]u8, seq: u64, time_ns: i64, kind: KindIndex) void {
+    fn noteLine(self: *Scope, n: u32, offset: u64, frame_len: u64, prev: [32]u8, seq: u64, time_ns: i64, kind: KindIndex, section: Section, is_report: bool) void {
         const bit = kindBit(kind);
+        const sbit = sectionBit(section);
+        const ibit = isBit(is_report);
+        const fbit: u8 = if (frame_len > segment.frame_header_size + 65536) block_has_long_line else 0;
         if (self.blocks.items.len > 0) {
             const last = &self.blocks.items[self.blocks.items.len - 1];
             const room = self.blocks.capacity > self.blocks.items.len;
@@ -551,6 +858,9 @@ pub const Scope = struct {
                 last.min_time_ns = @min(last.min_time_ns, time_ns);
                 last.max_time_ns = @max(last.max_time_ns, time_ns);
                 last.kinds |= bit;
+                last.sections |= sbit;
+                last.is_mask |= ibit;
+                last.flags |= fbit;
                 return;
             }
         }
@@ -564,6 +874,9 @@ pub const Scope = struct {
             .min_time_ns = time_ns,
             .max_time_ns = time_ns,
             .kinds = bit,
+            .sections = sbit,
+            .is_mask = ibit,
+            .flags = fbit,
         });
     }
 
@@ -598,71 +911,158 @@ pub const Scope = struct {
     /// scope wrote, or read at its start; a block whose bytes changed, or that is shorter, is
     /// `Damaged`. What the record holds past the scope's last line is never read.
     pub fn walk(self: *const Scope, gpa: std.mem.Allocator, from: u64, filter: Filter, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *const Line) QueryError!bool) QueryError!void {
+        return self.walkWith(gpa, from, filter, null, null, ctx, visit);
+    }
+
+    /// `walk`, optionally reusing a caller-owned `SegmentFd` and/or 1-block verified `BlockCache`.
+    pub fn walkWith(
+        self: *const Scope,
+        gpa: std.mem.Allocator,
+        from: u64,
+        filter: Filter,
+        seg_fd_opt: ?*SegmentFd,
+        cache_opt: ?*BlockCache,
+        ctx: anytype,
+        comptime visit: fn (@TypeOf(ctx), *const Line) QueryError!bool,
+    ) QueryError!void {
         if (from == 0 or from >= self.next_seq) return;
         const blocks = self.blocks.items;
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(gpa);
-        var lines: std.ArrayList(Line) = .empty;
-        defer lines.deinit(gpa);
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        var fd: sys.Fd = -1;
-        var fd_segment: u32 = 0;
-        defer if (fd >= 0) self.ops.close(fd);
+        var local_buf: std.ArrayList(u8) = .empty;
+        defer local_buf.deinit(gpa);
+        var local_lines: std.ArrayList(Line) = .empty;
+        defer local_lines.deinit(gpa);
+        var local_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer local_arena.deinit();
+        var local_seg_fd: SegmentFd = .{};
+        defer local_seg_fd.close();
+        const seg_fd = seg_fd_opt orelse &local_seg_fd;
         var i = self.blockOf(from);
         while (i < blocks.len) : (i += 1) {
             const b = &blocks[i];
             if (!filter.mayHold(b)) continue;
-            if (fd < 0 or fd_segment != b.segment) {
-                if (fd >= 0) self.ops.close(fd);
-                fd = -1;
-                fd = try self.openReadSegment(b.segment);
-                fd_segment = b.segment;
-            }
-            try buf.resize(gpa, @intCast(b.len));
-            const got = self.ops.preadFull(fd, buf.items, b.offset) catch |err| switch (err) {
-                error.ReadFailed => return error.ReadFailed,
-            };
-            // A segment cut short: lines it held are gone.
-            if (got != buf.items.len) return error.Damaged;
-            var chain: Chain = .{ .computer = self.computer, .prev = b.prev, .next_seq = b.seq };
-            var frames: segment.Frames = .{ .bytes = buf.items, .pos = 0 };
-            lines.clearRetainingCapacity();
-            try lines.ensureTotalCapacity(gpa, @intCast(b.lines));
-            while (true) {
-                _ = arena.reset(.retain_capacity);
-                switch (frames.next()) {
-                    .line => |l| {
-                        if (lines.items.len == b.lines) return error.Damaged;
-                        const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
-                            error.Damaged => return error.Damaged,
-                            error.VersionUnsupported => return error.VersionUnsupported,
-                            error.OutOfMemory => return error.OutOfMemory,
+            const fd = try seg_fd.ensure(self, b.segment);
+            const expected_after = self.hashAfter(i);
+            const verified_lines: []const Line = blk: {
+                if (cache_opt) |cache| {
+                    if (cache.matches(self, b, expected_after)) {
+                        try cache.check_buf.resize(gpa, @intCast(b.len));
+                        const got = self.ops.preadFull(fd, cache.check_buf.items, b.offset) catch |err| switch (err) {
+                            error.ReadFailed => return error.ReadFailed,
                         };
-                        lines.appendAssumeCapacity(.{
-                            .at = .{ .seq = read.head.seq, .segment = b.segment, .offset = b.offset + l.offset, .len = @intCast(l.bytes.len), .hash = chain.prev },
-                            .time_ns = read.time_ns,
-                            .kind = read.kind,
-                            .bytes = l.bytes,
-                        });
-                    },
-                    .end => break,
-                    .torn, .damaged => return error.Damaged,
+                        if (got != cache.check_buf.items.len) return error.Damaged;
+                        if (std.mem.eql(u8, cache.check_buf.items, cache.bytes.items)) {
+                            break :blk cache.lines.items;
+                        }
+                        // Disk bytes changed: invalidate cache and run full verification to return Damaged.
+                        cache.valid = false;
+                    }
+                    cache.valid = false;
+                    try cache.bytes.resize(gpa, @intCast(b.len));
+                    const got = self.ops.preadFull(fd, cache.bytes.items, b.offset) catch |err| switch (err) {
+                        error.ReadFailed => return error.ReadFailed,
+                    };
+                    if (got != cache.bytes.items.len) return error.Damaged;
+                    if (cache.arena == null) cache.arena = .init(gpa);
+                    const carena = &cache.arena.?;
+                    _ = carena.reset(.retain_capacity);
+                    try self.verifyBlock(gpa, carena.allocator(), b, expected_after, cache.bytes.items, &cache.lines);
+                    @memcpy(cache.dir[0..self.dir_len], self.dir[0..self.dir_len]);
+                    cache.dir_len = self.dir_len;
+                    cache.computer = self.computer;
+                    cache.segment = b.segment;
+                    cache.offset = b.offset;
+                    cache.len = b.len;
+                    cache.prev = b.prev;
+                    cache.hash_after = expected_after;
+                    cache.valid = true;
+                    break :blk cache.lines.items;
+                }
+                try local_buf.resize(gpa, @intCast(b.len));
+                const got = self.ops.preadFull(fd, local_buf.items, b.offset) catch |err| switch (err) {
+                    error.ReadFailed => return error.ReadFailed,
+                };
+                if (got != local_buf.items.len) return error.Damaged;
+                _ = local_arena.reset(.retain_capacity);
+                try self.verifyBlock(gpa, local_arena.allocator(), b, expected_after, local_buf.items, &local_lines);
+                break :blk local_lines.items;
+            };
+            var last_match: usize = verified_lines.len;
+            var j = verified_lines.len;
+            while (j > 0) {
+                j -= 1;
+                const cand = &verified_lines[j];
+                if (cand.at.seq >= from and filter.lets(cand)) {
+                    last_match = j;
+                    break;
                 }
             }
-            if (lines.items.len != b.lines or !std.mem.eql(u8, &chain.prev, &self.hashAfter(i))) return error.Damaged;
-            for (lines.items) |*line| {
+            if (last_match == verified_lines.len) continue;
+            for (verified_lines[0 .. last_match + 1], 0..) |*line, li| {
                 if (line.at.seq < from or !filter.lets(line)) continue;
-                if (!try visit(ctx, line)) return;
+                if (li == last_match) {
+                    var last_line = line.*;
+                    last_line.block_end = true;
+                    if (!try visit(ctx, &last_line)) return;
+                } else {
+                    if (!try visit(ctx, line)) return;
+                }
             }
         }
+    }
+
+    fn verifyBlock(
+        self: *const Scope,
+        gpa: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        b: *const Block,
+        expected_after: [32]u8,
+        raw: []const u8,
+        out_lines: *std.ArrayList(Line),
+    ) QueryError!void {
+        var chain = Chain.initAt(self.computer, b.prev, b.seq);
+        var frames: segment.Frames = .{ .bytes = raw, .pos = 0 };
+        out_lines.clearRetainingCapacity();
+        try out_lines.ensureTotalCapacity(gpa, @intCast(b.lines));
+        while (true) {
+            switch (frames.next()) {
+                .line => |l| {
+                    if (out_lines.items.len == b.lines) return error.Damaged;
+                    const read = chain.line(arena, l.bytes) catch |err| switch (err) {
+                        error.Damaged => return error.Damaged,
+                        error.VersionUnsupported => return error.VersionUnsupported,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    out_lines.appendAssumeCapacity(.{
+                        .at = .{ .seq = read.head.seq, .segment = b.segment, .offset = b.offset + l.offset, .len = @intCast(l.bytes.len), .hash = chain.prev },
+                        .time_ns = read.time_ns,
+                        .kind = read.kind,
+                        .section = read.section,
+                        .is_report = read.is_report,
+                        .is_valid_class = read.is_valid_class,
+                        .clean_json = read.head.clean_json,
+                        .kind_name = read.head.kind,
+                        .block_end_seq = b.seq + b.lines - 1,
+                        .bytes = l.bytes,
+                    });
+                },
+                .end => break,
+                .torn, .damaged => return error.Damaged,
+            }
+        }
+        if (out_lines.items.len != b.lines or !std.mem.eql(u8, &chain.prev, &expected_after)) return error.Damaged;
     }
 
     /// Line `at.seq`, read where `at` says it is and checked against the hash `at` holds, which
     /// a `walk` handed out. The caller frees it.
     pub fn readLine(self: *const Scope, gpa: std.mem.Allocator, at: Located) QueryError![]u8 {
-        const fd = try self.openReadSegment(at.segment);
-        defer self.ops.close(fd);
+        var seg_fd: SegmentFd = .{};
+        defer seg_fd.close();
+        return self.readLineWith(gpa, &seg_fd, at);
+    }
+
+    /// `readLine`, reusing a caller-owned `SegmentFd` across reads from the same segment.
+    pub fn readLineWith(self: *const Scope, gpa: std.mem.Allocator, seg_fd: *SegmentFd, at: Located) QueryError![]u8 {
+        const fd = try seg_fd.ensure(self, at.segment);
         const bytes = try gpa.alloc(u8, segment.frame_header_size + @as(usize, at.len));
         errdefer gpa.free(bytes);
         const got = self.ops.preadFull(fd, bytes, at.offset) catch |err| switch (err) {
@@ -682,10 +1082,19 @@ pub const Scope = struct {
     /// then a newline, as `query` hands them out from the record read whole. Every line read is
     /// checked against the hashes the scope holds (`walk`).
     pub fn query(self: *const Scope, gpa: std.mem.Allocator, q: Query, out: *std.ArrayList(u8)) QueryError!Page {
+        return self.queryCached(gpa, q, null, out);
+    }
+
+    /// `query`, optionally reusing a caller-owned `BlockCache`.
+    pub fn queryCached(self: *const Scope, gpa: std.mem.Allocator, q: Query, cache: ?*BlockCache, out: *std.ArrayList(u8)) QueryError!Page {
         var pager: Pager = .{ .gpa = gpa, .q = q, .out = out };
         if (q.limit) |lim| if (lim == 0) return pager.page;
         const from = if (q.after_seq) |a| std.math.add(u64, a, 1) catch return pager.page else 1;
-        try self.walk(gpa, from, .{ .since_ns = q.since_ns, .until_ns = q.until_ns, .kinds = kindsOf(q) }, &pager, Pager.take);
+        const is_mask: u8 = if (q.is) |want| switch (want) {
+            .fact => is_fact_bit,
+            .report => is_report_bit,
+        } else all_is;
+        try self.walkWith(gpa, from, .{ .since_ns = q.since_ns, .until_ns = q.until_ns, .kinds = kindsOf(q), .is_mask = is_mask }, null, cache, &pager, Pager.take);
         return pager.page;
     }
 
@@ -725,15 +1134,30 @@ pub const Block = struct {
     max_time_ns: i64,
     /// The kinds of its lines, a bit of `KindIndex` each.
     kinds: u8,
+    /// The receipt sections of its lines, a bit of `Section` each (packed in trailing padding).
+    sections: u8 = all_sections,
+    /// Whether its lines include facts (`is_fact_bit`) and/or reports (`is_report_bit`).
+    is_mask: u8 = all_is,
+    /// Per-block flags (`block_has_long_line`), packed in the remaining trailing padding byte.
+    flags: u8 = 0,
 };
 
+pub const block_has_long_line: u8 = 1 << 0;
+
+comptime {
+    std.debug.assert(@sizeOf(Block) == 88);
+}
+
 pub const block_size = 64 << 10;
-/// Blocks a scope makes room for at a time: 64 MiB of lines.
+/// Initial block reservation on open; grows smoothly up to `blocks_reserve`.
+const blocks_reserve_init = 16;
+/// Maximum blocks a scope reserves at a time: 64 MiB of lines.
 const blocks_reserve = 1024;
 
-/// The buffers a line is made in, made once (`Scope.scratch`): the line itself, and the memory a
-/// filter takes for the text it changes. One is enough for every scope of one writer, which
-/// writes one line at a time.
+/// The buffers a line is made in, made once (`Scope.scratch`): the line itself (prefixed with
+/// room for its 8-byte frame header so each append is one `pwrite`), and the memory a filter
+/// takes for the text it changes. One is enough for every scope of one writer, which writes one
+/// line at a time.
 pub const Scratch = struct {
     gpa: std.mem.Allocator,
     line: []u8,
@@ -747,7 +1171,7 @@ pub const Scratch = struct {
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!*Scratch {
         const sc = try gpa.create(Scratch);
         errdefer gpa.destroy(sc);
-        const line = try gpa.alloc(u8, segment.line_size_max + 1);
+        const line = try gpa.alloc(u8, segment.frame_header_size + segment.line_size_max + 1);
         errdefer gpa.free(line);
         const filter_bytes = try gpa.alloc(u8, filter_size);
         sc.* = .{ .gpa = gpa, .line = line, .filter_bytes = filter_bytes, .fba = .init(filter_bytes) };
@@ -797,28 +1221,49 @@ pub const Line = struct {
     at: Located,
     time_ns: i64,
     kind: KindIndex,
+    section: Section = .reports,
+    is_report: bool = false,
+    is_valid_class: bool = true,
+    clean_json: bool = false,
+    kind_name: []const u8 = "",
+    /// True on the last line of this block handed to a `walk` visitor.
+    block_end: bool = false,
+    /// Last `seq` contained in the block that holds this line.
+    block_end_seq: u64 = 0,
     bytes: []const u8,
 };
 
-/// The lines a walk hands out: in a span of time, and of some kinds.
+/// The lines a walk hands out: in a span of time, and of some kinds, sections, or fact/report class.
 pub const Filter = struct {
     since_ns: ?i64 = null,
     until_ns: ?i64 = null,
     /// A bit of `KindIndex` for each kind let through.
     kinds: u8 = all_kinds,
+    /// A bit of `Section` for each receipt section let through.
+    sections: u8 = all_sections,
+    /// `is_fact_bit` and/or `is_report_bit`.
+    is_mask: u8 = all_is,
+    /// When true, never skip a block/line exceeding 64 KiB (used by panel folds for exact `skipped` counts).
+    keep_long_lines: bool = false,
 
     fn lets(f: Filter, l: *const Line) bool {
         if (f.since_ns) |since| if (l.time_ns < since) return false;
         if (f.until_ns) |until| if (l.time_ns >= until) return false;
-        return f.kinds & kindBit(l.kind) != 0;
+        if (f.keep_long_lines and l.bytes.len > 65536) return true;
+        if (f.kinds & kindBit(l.kind) == 0) return false;
+        if (f.sections & sectionBit(l.section) == 0) return false;
+        return f.is_mask & isBit(l.is_report) != 0;
     }
 
-    /// Whether a line of `b` may be let through: a block of none of the kinds, or whose times all
-    /// fall outside the span, holds none.
+    /// Whether a line of `b` may be let through: a block of none of the kinds/sections, or whose
+    /// times all fall outside the span, holds none.
     fn mayHold(f: Filter, b: *const Block) bool {
-        if (f.kinds & b.kinds == 0) return false;
         if (f.since_ns) |since| if (b.max_time_ns < since) return false;
         if (f.until_ns) |until| if (b.min_time_ns >= until) return false;
+        if (f.keep_long_lines and (b.flags & block_has_long_line) != 0) return true;
+        if (f.kinds & b.kinds == 0) return false;
+        if (f.sections & b.sections == 0) return false;
+        if (f.is_mask & b.is_mask == 0) return false;
         return true;
     }
 };
@@ -866,6 +1311,7 @@ const Pager = struct {
         }
         try p.out.appendSlice(p.gpa, line.bytes);
         try p.out.append(p.gpa, '\n');
+        if (!line.clean_json) p.page.all_clean_json = false;
         p.used += line.bytes.len + 1;
         p.page.lines += 1;
         p.last_seq = line.at.seq;
@@ -896,21 +1342,6 @@ fn headerDamaged(bytes: []const u8) bool {
         error.VersionUnsupported => return false,
     };
     return false;
-}
-
-/// The hash of the line numbered `seq`, read back from the segments.
-fn lineHashAt(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64, seq: u64) OpenError![32]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    _ = queryWithSys(gpa, ops, dir, computer, .{ .after_seq = seq - 1, .limit = 1, .check_head = false }, &out) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Damaged => return error.Damaged,
-        error.VersionUnsupported => return error.VersionUnsupported,
-        error.ReadFailed => return error.ReadFailed,
-        error.NameTooLong => return error.NameTooLong,
-    };
-    if (out.items.len == 0) return error.Damaged;
-    return segment.lineHash(out.items[0 .. out.items.len - 1]);
 }
 
 fn writeLine(jw: *json.Stringify, scope: *const Scope, time_ns: i64, is: Is, kind: []const u8, source: Source, fields: anytype) json.Error!void {
@@ -1039,9 +1470,11 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
             return report;
         },
     };
-    var chain: Chain = .{ .computer = computer };
+    var chain = Chain.init(computer);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
+    var stream_buf: std.ArrayList(u8) = .empty;
+    defer stream_buf.deinit(gpa);
     const fail = struct {
         fn at(r: *Report, outcome: Outcome, seg: u32, offset: u64) Report {
             r.outcome = outcome;
@@ -1053,18 +1486,19 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
     for (segments, 1..) |n, expected| {
         report.segments += 1;
         if (n != expected) return fail(&report, .damaged, n, 0);
-        const bytes = try readSegment(gpa, ops, dir, n);
-        defer gpa.free(bytes);
-        if (bytes.len < segment.header_size) return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, 0);
-        chain.header(n, bytes) catch |err| switch (err) {
+        const fd = try openSegmentForRead(ops, dir, n);
+        defer ops.close(fd);
+        var stream = try SegmentStream.begin(gpa, ops, fd, &stream_buf);
+        const hbytes = stream.headerBytes();
+        if (stream.filled < segment.header_size) return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, 0);
+        chain.header(n, hbytes) catch |err| switch (err) {
             error.Damaged => return fail(&report, .damaged, n, 0),
             error.VersionUnsupported => return fail(&report, .version_unsupported, n, 0),
             error.OutOfMemory => return error.OutOfMemory,
         };
-        var frames: segment.Frames = .{ .bytes = bytes };
         while (true) {
             _ = arena.reset(.retain_capacity);
-            switch (frames.next()) {
+            switch (try stream.next(gpa)) {
                 .line => |l| {
                     const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
                         error.Damaged => return fail(&report, .damaged, n, l.offset),
@@ -1093,14 +1527,13 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
     return report;
 }
 
-fn readSegment(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, n: u32) ReadError![]u8 {
+fn openSegmentForRead(ops: *const sys.Sys, dir: [:0]const u8, n: u32) ReadError!sys.Fd {
     var name_buf: [32]u8 = undefined;
     var path_buf: sys.PathBuf = undefined;
     const p = try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, segment.segmentName(&name_buf, n) });
-    return ops.readFileAlloc(gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
+    return ops.open(p, .read) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
-        error.OutOfMemory => return error.OutOfMemory,
     };
 }
 
@@ -1134,6 +1567,9 @@ pub const Page = struct {
     lines: u64,
     /// The last line handed out, when more lines match after it.
     next_seq: ?u64,
+    /// True when every line appended to the page passed `segment.parseLineHead`'s canonical flat
+    /// JSON validator (no escapes, unique keys, depth <= 2, valid envelope & checkpoint).
+    all_clean_json: bool = true,
 };
 
 pub const QueryError = ReadError || error{ Damaged, VersionUnsupported };
@@ -1163,25 +1599,28 @@ pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const 
     defer gpa.free(segments);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var chain: Chain = .{ .computer = computer };
+    var stream_buf: std.ArrayList(u8) = .empty;
+    defer stream_buf.deinit(gpa);
+    var chain = Chain.init(computer);
     var page: Page = .{ .lines = 0, .next_seq = null };
     var last_seq: u64 = 0;
     var used: usize = 0;
     for (segments, 1..) |n, expected| {
         if (n != expected) return error.Damaged;
-        const bytes = try readSegment(gpa, ops, dir, n);
-        defer gpa.free(bytes);
+        const fd = try openSegmentForRead(ops, dir, n);
+        defer ops.close(fd);
+        var stream = try SegmentStream.begin(gpa, ops, fd, &stream_buf);
+        const hbytes = stream.headerBytes();
         // A segment being begun has no header yet, and no line.
-        if (bytes.len < segment.header_size and n == segments.len) break;
-        chain.header(n, bytes) catch |err| switch (err) {
+        if (stream.filled < segment.header_size and n == segments.len) break;
+        chain.header(n, hbytes) catch |err| switch (err) {
             error.Damaged => return error.Damaged,
             error.VersionUnsupported => return error.VersionUnsupported,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        var frames: segment.Frames = .{ .bytes = bytes };
         while (true) {
             _ = arena.reset(.retain_capacity);
-            switch (frames.next()) {
+            switch (try stream.next(gpa)) {
                 .line => |l| {
                     const read = chain.line(arena.allocator(), l.bytes) catch |err| switch (err) {
                         error.Damaged => return error.Damaged,
@@ -1195,13 +1634,13 @@ pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const 
                     const t = read.time_ns;
                     if (q.since_ns) |since| if (t < since) continue;
                     if (q.until_ns) |until| if (t >= until) continue;
-                    const is_report = std.mem.eql(u8, lh.is, "report");
+                    const is_report = read.is_report;
                     if (q.is) |want| switch (want) {
                         .fact => if (is_report) continue,
                         .report => if (!is_report) continue,
                     };
                     if (q.kinds) |mask| {
-                        const bit: u64 = @as(u64, 1) << @backingInt(kindIndex(is_report, lh.kind));
+                        const bit: u64 = @as(u64, 1) << @backingInt(read.kind);
                         if (mask & bit == 0) continue;
                     }
                     const full = if (q.limit) |lim| page.lines >= lim else false;
@@ -1213,6 +1652,7 @@ pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const 
                     }
                     try out.appendSlice(gpa, l.bytes);
                     try out.append(gpa, '\n');
+                    if (!lh.clean_json) page.all_clean_json = false;
                     used += l.bytes.len + 1;
                     page.lines += 1;
                     last_seq = lh.seq;
@@ -1398,16 +1838,73 @@ fn cleanRun() !struct { calls: u64, op_calls: std.EnumArray(io.sim_sys.Op, u64) 
     return .{ .calls = calls, .op_calls = op_calls };
 }
 
+/// Runs `total_tasks` across up to 16 worker threads, each with its own `DebugAllocator` and
+/// `PoolAllocator`, stopping on the earliest failing index.
+fn runFaultWorkers(
+    comptime Worker: type,
+    total_tasks: usize,
+    ctx: anytype,
+    cpus: usize,
+    spawn_workers: @import("recorder_test.zig").ParallelSpawn,
+) !struct { runs: u64, fail: ?Worker } {
+    const workers_max = 16;
+    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
+    const Ctx = @TypeOf(ctx);
+    const State = struct {
+        states: [workers_max]Worker = @splat(.{}),
+        ctx: Ctx,
+        task_count: usize,
+        next: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+
+        fn step(raw: *anyopaque, i: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            const w = &st.states[i];
+            var pool = @import("recorder_test.zig").PoolAllocator.init(w.dbg.allocator());
+            defer pool.deinit();
+            const alloc = pool.allocator();
+            while (true) {
+                const idx = st.next.fetchAdd(1, .monotonic);
+                if (idx >= st.task_count or idx >= st.stop.load(.acquire)) return;
+                w.step(alloc, &pool, st.ctx, idx) catch |err| {
+                    w.err = err;
+                    w.fail_idx = idx;
+                    _ = st.stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                w.local_runs += 1;
+            }
+        }
+    };
+    var st: State = .{ .ctx = ctx, .task_count = total_tasks };
+    try spawn_workers(n_workers, &st, State.step);
+    var leaked = false;
+    for (st.states[0..n_workers]) |*s| {
+        switch (s.dbg.deinit()) {
+            .leak => leaked = true,
+            .ok => {},
+        }
+    }
+    var runs: u64 = 0;
+    var best_idx: usize = std.math.maxInt(usize);
+    var best_worker: ?usize = null;
+    for (st.states[0..n_workers], 0..) |*s, i| {
+        runs += s.local_runs;
+        if (s.err != null and s.fail_idx < best_idx) {
+            best_idx = s.fail_idx;
+            best_worker = i;
+        }
+    }
+    if (best_worker) |bi| return .{ .runs = runs, .fail = st.states[bi] };
+    if (leaked) return error.MemoryLeak;
+    return .{ .runs = runs, .fail = null };
+}
+
 test "a failure or a crash at any call of the recorder never loses a committed line" {
     const total = (try cleanRun()).calls;
     const effects = std.enums.values(io.sim_sys.Effect);
     const seeds = [_]u64{ 1, 2 };
     const total_tasks: usize = @intCast(seeds.len * total * effects.len);
-    const workers_max = 16;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
-    var next_task: std.atomic.Value(usize) = .init(0);
-    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{}) = .init,
@@ -1419,110 +1916,57 @@ test "a failure or a crash at any call of the recorder never loses a committed l
         fail_on_check: bool = false,
         err: ?anyerror = null,
 
-        fn run(self: *@This(), calls_n: u64, task_count: usize, next: *std.atomic.Value(usize), stop: *std.atomic.Value(usize)) void {
-            var pool = @import("recorder_test.zig").PoolAllocator.init(self.dbg.allocator());
-            defer pool.deinit();
-            const alloc = pool.allocator();
-            while (true) {
-                const idx = next.fetchAdd(1, .monotonic);
-                if (idx >= task_count or idx >= stop.load(.acquire)) return;
-                const per_seed: usize = @intCast(calls_n * effects.len);
-                const seed = seeds[idx / per_seed];
-                const rem = idx % per_seed;
-                const k: u64 = @intCast(rem / effects.len + 1);
-                const effect = effects[rem % effects.len];
-                var sim: SimSys = .init(alloc, .{ .seed = seed *% 104_729 +% k });
-                defer sim.deinit();
-                sim.mkdirDurable("/rec");
-                sim.fault = .{ .at = k, .effect = effect };
-                const ops = sim.ops();
-                var w: Writer = .{};
-                if (w.runWith(alloc, &ops)) |_| {} else |err| switch (err) {
-                    error.WriteFailed, error.ReadFailed => {},
-                    else => {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        self.fail_k = k;
-                        self.fail_effect = effect;
-                        _ = stop.fetchMin(idx, .acq_rel);
-                        return;
-                    },
-                }
-                testing.expect(sim.struck) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                testing.expectEqual(@as(usize, 0), sim.openFds()) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                sim.restart();
-                _ = w.checkWith(alloc, &ops) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
+        fn step(self: *@This(), alloc: std.mem.Allocator, _: *@import("recorder_test.zig").PoolAllocator, calls_n: u64, idx: usize) !void {
+            const per_seed: usize = @intCast(calls_n * effects.len);
+            const seed = seeds[idx / per_seed];
+            const rem = idx % per_seed;
+            const k: u64 = @intCast(rem / effects.len + 1);
+            const effect = effects[rem % effects.len];
+            var sim: SimSys = .init(alloc, .{ .seed = seed *% 104_729 +% k });
+            defer sim.deinit();
+            sim.mkdirDurable("/rec");
+            sim.fault = .{ .at = k, .effect = effect };
+            const ops = sim.ops();
+            var w: Writer = .{};
+            if (w.runWith(alloc, &ops)) |_| {} else |err| switch (err) {
+                error.WriteFailed, error.ReadFailed => {},
+                else => {
                     self.fail_k = k;
                     self.fail_effect = effect;
-                    self.fail_committed = w.committed;
-                    self.fail_on_check = true;
-                    _ = stop.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                // The writer goes on from there, and every line reads.
-                w.runWith(alloc, &ops) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                const final_n = w.checkWith(alloc, &ops) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                testing.expectEqual(@as(u64, Writer.lines_total), final_n) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                sim.expectNoLeaks() catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                self.local_runs += 1;
+                    return err;
+                },
             }
+            try testing.expect(sim.struck);
+            try testing.expectEqual(@as(usize, 0), sim.openFds());
+            sim.restart();
+            _ = w.checkWith(alloc, &ops) catch |err| {
+                self.fail_k = k;
+                self.fail_effect = effect;
+                self.fail_committed = w.committed;
+                self.fail_on_check = true;
+                return err;
+            };
+            try w.runWith(alloc, &ops);
+            try testing.expectEqual(@as(u64, Writer.lines_total), try w.checkWith(alloc, &ops));
+            try sim.expectNoLeaks();
         }
     };
-    var states: [workers_max]Worker = @splat(.{});
-    var threads: [workers_max - 1]?std.Thread = @splat(null);
-    for (1..n_workers) |i| {
-        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], total, total_tasks, &next_task, &stop_at }) catch null;
-    }
-    states[0].run(total, total_tasks, &next_task, &stop_at);
-    for (threads) |maybe_t| if (maybe_t) |t| t.join();
-    var leaked = false;
-    for (states[0..n_workers]) |*s| {
-        if (s.dbg.deinit() == .leak) leaked = true;
-    }
-    var runs: u64 = 0;
-    var best_idx: usize = std.math.maxInt(usize);
-    var best_worker: ?usize = null;
-    for (states[0..n_workers], 0..) |*s, i| {
-        runs += s.local_runs;
-        if (s.err != null and s.fail_idx < best_idx) {
-            best_idx = s.fail_idx;
-            best_worker = i;
+    const res = try runFaultWorkers(Worker, total_tasks, total, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        step_fn(p, idx);
+                    }
+                }.call, .{ s, c, i });
+                spawned += 1;
+            }
         }
-    }
-    if (best_worker) |bi| {
-        const s = &states[bi];
+    }.spawn);
+    if (res.fail) |s| {
         if (s.fail_on_check) {
             std.debug.print("call {d} {t}: committed {d}, the scope does not read: {t}\n", .{ s.fail_k, s.fail_effect, s.fail_committed, s.err.? });
         } else if (s.fail_k != 0) {
@@ -1530,11 +1974,7 @@ test "a failure or a crash at any call of the recorder never loses a committed l
         }
         return s.err.?;
     }
-    for (states[0..n_workers]) |*s| {
-        if (s.err) |err| return err;
-    }
-    if (leaked) return error.MemoryLeak;
-    try testing.expectEqual(total * 2 * std.enums.values(io.sim_sys.Effect).len, runs);
+    try testing.expectEqual(total * 2 * effects.len, res.runs);
 }
 
 test "a frame cut short by a crash is cut on start, and the next line follows the last whole one" {
@@ -1637,11 +2077,6 @@ test "a start after a failed call makes what it finds durable before it commits 
     const stops = [_]?u64{ 0, 1, null };
     const per_k = effects.len * crashes.len * stops.len;
     const total_tasks: usize = @intCast(total * per_k);
-    const workers_max = 16;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
-    var next_task: std.atomic.Value(usize) = .init(0);
-    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{}) = .init,
@@ -1655,117 +2090,65 @@ test "a start after a failed call makes what it finds durable before it commits 
         fail_kind: enum { none, start, check } = .none,
         err: ?anyerror = null,
 
-        fn run(self: *@This(), task_count: usize, next: *std.atomic.Value(usize), stop_flag: *std.atomic.Value(usize)) void {
-            var pool = @import("recorder_test.zig").PoolAllocator.init(self.dbg.allocator());
-            defer pool.deinit();
-            const alloc = pool.allocator();
-            while (true) {
-                const idx = next.fetchAdd(1, .monotonic);
-                if (idx >= task_count or idx >= stop_flag.load(.acquire)) return;
-                const k: u64 = @intCast(idx / per_k + 1);
-                var rem = idx % per_k;
-                const stop = stops[rem % stops.len];
-                rem /= stops.len;
-                const how = crashes[rem % crashes.len];
-                rem /= crashes.len;
-                const effect = effects[rem];
-                var sim: SimSys = .init(alloc, .{ .seed = k });
-                defer sim.deinit();
-                sim.mkdirDurable("/rec");
-                sim.fault = .{ .at = k, .effect = effect };
-                const ops = sim.ops();
-                var w: Writer = .{};
-                w.runWith(alloc, &ops) catch |err| switch (err) {
-                    error.WriteFailed, error.ReadFailed => {},
-                    else => {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        _ = stop_flag.fetchMin(idx, .acq_rel);
-                        return;
-                    },
-                };
-                testing.expect(sim.struck and !sim.crashed) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                w.stop_after = stop;
-                w.runWith(alloc, &ops) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    self.fail_k = k;
-                    self.fail_effect = effect;
-                    self.fail_kind = .start;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                sim.crashAs(how);
-                sim.restart();
-                w.stop_after = null;
-                _ = w.checkWith(alloc, &ops) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    self.fail_k = k;
-                    self.fail_effect = effect;
-                    self.fail_how = how;
-                    self.fail_stop = stop;
-                    self.fail_committed = w.committed;
-                    self.fail_kind = .check;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                w.runWith(alloc, &ops) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                const final_n = w.checkWith(alloc, &ops) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                testing.expectEqual(@as(u64, Writer.lines_total), final_n) catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                sim.expectNoLeaks() catch |err| {
-                    self.err = err;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
-                };
-                self.local_runs += 1;
-            }
+        fn step(self: *@This(), alloc: std.mem.Allocator, _: *@import("recorder_test.zig").PoolAllocator, _: void, idx: usize) !void {
+            const k: u64 = @intCast(idx / per_k + 1);
+            var rem = idx % per_k;
+            const stop = stops[rem % stops.len];
+            rem /= stops.len;
+            const how = crashes[rem % crashes.len];
+            rem /= crashes.len;
+            const effect = effects[rem];
+            var sim: SimSys = .init(alloc, .{ .seed = k });
+            defer sim.deinit();
+            sim.mkdirDurable("/rec");
+            sim.fault = .{ .at = k, .effect = effect };
+            const ops = sim.ops();
+            var w: Writer = .{};
+            w.runWith(alloc, &ops) catch |err| switch (err) {
+                error.WriteFailed, error.ReadFailed => {},
+                else => return err,
+            };
+            try testing.expect(sim.struck and !sim.crashed);
+            w.stop_after = stop;
+            w.runWith(alloc, &ops) catch |err| {
+                self.fail_k = k;
+                self.fail_effect = effect;
+                self.fail_kind = .start;
+                return err;
+            };
+            sim.crashAs(how);
+            sim.restart();
+            w.stop_after = null;
+            _ = w.checkWith(alloc, &ops) catch |err| {
+                self.fail_k = k;
+                self.fail_effect = effect;
+                self.fail_how = how;
+                self.fail_stop = stop;
+                self.fail_committed = w.committed;
+                self.fail_kind = .check;
+                return err;
+            };
+            try w.runWith(alloc, &ops);
+            try testing.expectEqual(@as(u64, Writer.lines_total), try w.checkWith(alloc, &ops));
+            try sim.expectNoLeaks();
         }
     };
-    var states: [workers_max]Worker = @splat(.{});
-    var threads: [workers_max - 1]?std.Thread = @splat(null);
-    for (1..n_workers) |i| {
-        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], total_tasks, &next_task, &stop_at }) catch null;
-    }
-    states[0].run(total_tasks, &next_task, &stop_at);
-    for (threads) |maybe_t| if (maybe_t) |t| t.join();
-    var leaked = false;
-    for (states[0..n_workers]) |*s| {
-        if (s.dbg.deinit() == .leak) leaked = true;
-    }
-    var runs: u64 = 0;
-    var best_idx: usize = std.math.maxInt(usize);
-    var best_worker: ?usize = null;
-    for (states[0..n_workers], 0..) |*s, i| {
-        runs += s.local_runs;
-        if (s.err != null and s.fail_idx < best_idx) {
-            best_idx = s.fail_idx;
-            best_worker = i;
+    const res = try runFaultWorkers(Worker, total_tasks, {}, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        step_fn(p, idx);
+                    }
+                }.call, .{ s, c, i });
+                spawned += 1;
+            }
         }
-    }
-    if (best_worker) |bi| {
-        const s = &states[bi];
+    }.spawn);
+    if (res.fail) |s| {
         switch (s.fail_kind) {
             .start => std.debug.print("call {d} {t}: the start after it failed with {t}\n", .{ s.fail_k, s.fail_effect, s.err.? }),
             .check => std.debug.print("call {d} {t}, then {t} after {?d} commits: committed {d}, the scope does not read: {t}\n", .{ s.fail_k, s.fail_effect, s.fail_how, s.fail_stop, s.fail_committed, s.err.? }),
@@ -1773,11 +2156,7 @@ test "a start after a failed call makes what it finds durable before it commits 
         }
         return s.err.?;
     }
-    for (states[0..n_workers]) |*s| {
-        if (s.err) |err| return err;
-    }
-    if (leaked) return error.MemoryLeak;
-    try testing.expectEqual(total * 3 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
+    try testing.expectEqual(total * 3 * crashes.len * 3, res.runs);
 }
 
 test "a flush that fails stops the writer, and a crash after it loses no committed line" {
@@ -1953,63 +2332,36 @@ test "a scope's reads from its blocks are the reads of its whole record, as it w
     const ops = sim.ops();
     var prng: std.Random.DefaultPrng = .init(7);
     const r = prng.random();
+    const spawn = struct {
+        fn f(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        step_fn(p, idx);
+                    }
+                }.call, .{ s, c, i });
+                spawned += 1;
+            }
+        }
+    }.f;
     {
         var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
         defer scope.close();
         // Segments of 200 KiB, of several blocks each.
         scope.segment_size_max = 200 << 10;
         try writePadded(&scope, 1, 1500, r, null);
-        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
-            fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
-                var threads: [16]std.Thread = undefined;
-                var spawned: usize = 0;
-                defer for (0..spawned) |i| threads[i].join();
-                for (0..n) |i| {
-                    threads[i] = try std.Thread.spawn(.{}, struct {
-                        fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                            f(c, idx);
-                        }
-                    }.call, .{ step, ctx, i });
-                    spawned += 1;
-                }
-            }
-        }.spawn);
+        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, spawn);
         try writePadded(&scope, 1501, 3000, r, null);
-        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
-            fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
-                var threads: [16]std.Thread = undefined;
-                var spawned: usize = 0;
-                defer for (0..spawned) |i| threads[i].join();
-                for (0..n) |i| {
-                    threads[i] = try std.Thread.spawn(.{}, struct {
-                        fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                            f(c, idx);
-                        }
-                    }.call, .{ step, ctx, i });
-                    spawned += 1;
-                }
-            }
-        }.spawn);
+        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, spawn);
         try testing.expect(scope.segment > 2 and scope.blocks.items.len > scope.segment);
     }
     // Started again: the blocks are made from the files.
     var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
     defer scope.close();
-    try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
-            var threads: [16]std.Thread = undefined;
-            var spawned: usize = 0;
-            defer for (0..spawned) |i| threads[i].join();
-            for (0..n) |i| {
-                threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                        f(c, idx);
-                    }
-                }.call, .{ step, ctx, i });
-                spawned += 1;
-            }
-        }
-    }.spawn);
+    try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, spawn);
     // A line read where a walk found it is the same line.
     const Last = struct {
         at: ?Located = null,
@@ -2174,41 +2526,42 @@ test "lines longer than a block, up to the longest a line may be, read from the 
         try scope.commit();
         try testing.expect(scope.segment >= 4);
         try expectBlocksWhole(&scope);
-        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
-            fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
+        const spawn_a = struct {
+            fn f(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
                 var threads: [16]std.Thread = undefined;
                 var spawned: usize = 0;
                 defer for (0..spawned) |i| threads[i].join();
                 for (0..n) |i| {
                     threads[i] = try std.Thread.spawn(.{}, struct {
-                        fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                            f(c, idx);
+                        fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                            step_fn(p, idx);
                         }
-                    }.call, .{ step, ctx, i });
+                    }.call, .{ s, c, i });
                     spawned += 1;
                 }
             }
-        }.spawn);
+        }.f;
+        try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, spawn_a);
     }
     // Started again: the blocks made from the files are the blocks written.
     var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
     defer scope.close();
     try expectBlocksWhole(&scope);
     try @import("recorder_test.zig").expectSameReadsParallel(&ops, &scope, r, t0, std.Thread.getCpuCount() catch 4, struct {
-        fn spawn(n: usize, ctx: *anyopaque, step: @import("recorder_test.zig").WorkerStep) !void {
+        fn f(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
             var threads: [16]std.Thread = undefined;
             var spawned: usize = 0;
             defer for (0..spawned) |i| threads[i].join();
             for (0..n) |i| {
                 threads[i] = try std.Thread.spawn(.{}, struct {
-                    fn call(f: *const fn (*anyopaque, usize) void, c: *anyopaque, idx: usize) void {
-                        f(c, idx);
+                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        step_fn(p, idx);
                     }
-                }.call, .{ step, ctx, i });
+                }.call, .{ s, c, i });
                 spawned += 1;
             }
         }
-    }.spawn);
+    }.f);
     try sim.expectNoLeaks();
 }
 
@@ -2271,11 +2624,6 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
     const total = (try cleanRun()).calls;
     const effects = std.enums.values(io.sim_sys.Effect);
     const total_tasks: usize = @intCast(total * effects.len);
-    const workers_max = 16;
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
-    var next_task: std.atomic.Value(usize) = .init(0);
-    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 
     const Worker = struct {
         dbg: std.heap.DebugAllocator(.{}) = .init,
@@ -2286,132 +2634,67 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         fail_phase: enum { none, start, after } = .none,
         err: ?anyerror = null,
 
-        fn run(self: *@This(), task_count: usize, next: *std.atomic.Value(usize), stop_flag: *std.atomic.Value(usize)) void {
-            var pool = @import("recorder_test.zig").PoolAllocator.init(self.dbg.allocator());
-            defer pool.deinit();
-            const gpa = pool.allocator();
-            while (true) {
-                const idx = next.fetchAdd(1, .monotonic);
-                if (idx >= task_count or idx >= stop_flag.load(.acquire)) return;
-                {
-                    const k: u64 = @intCast(idx / effects.len + 1);
-                    const effect = effects[idx % effects.len];
-                    // Independent deterministic per-case seed (idx 0 starts at 17) so parallel workers
-                    // never share PRNG state while each `(k, effect)` stays reproducible.
-                    var prng: std.Random.DefaultPrng = .init(17 +% @as(u64, @intCast(idx)) *% 0x9e3779b97f4a7c15);
-                    const r = prng.random();
-                    var sim: SimSys = .init(gpa, .{ .seed = 3 *% 104_729 +% k });
-                    defer sim.deinit();
-                    sim.mkdirDurable("/rec");
-                    sim.fault = .{ .at = k, .effect = effect };
-                    const ops = sim.ops();
-                    var w: Writer = .{};
-                    if (w.runWith(gpa, &ops)) |_| {} else |err| switch (err) {
-                        error.WriteFailed, error.ReadFailed => {},
-                        else => {
-                            self.err = err;
-                            self.fail_idx = idx;
-                            _ = stop_flag.fetchMin(idx, .acq_rel);
-                            return;
-                        },
-                    }
-                    sim.restart();
-                    var scope = Scope.openWithSys(gpa, &ops, "/rec/c1", 1) catch |err| {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        _ = stop_flag.fetchMin(idx, .acq_rel);
-                        return;
-                    };
-                    defer scope.close();
-                    scope.segment_size_max = Writer.segment_size;
-                    expectBlocksWhole(&scope) catch |err| {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        self.fail_k = k;
-                        self.fail_effect = effect;
-                        self.fail_phase = .start;
-                        _ = stop_flag.fetchMin(idx, .acq_rel);
-                        return;
-                    };
-                    expectSameReadsWith(gpa, &ops, &scope, r) catch |err| {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        _ = stop_flag.fetchMin(idx, .acq_rel);
-                        return;
-                    };
-                    // Lines written after the start follow the last line it kept, in its block or the next,
-                    // across a segment's end.
-                    for (0..4) |_| {
-                        const n = scope.next_seq;
-                        scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n }) catch |err| {
-                            self.err = err;
-                            self.fail_idx = idx;
-                            _ = stop_flag.fetchMin(idx, .acq_rel);
-                            return;
-                        };
-                    }
-                    scope.commit() catch |err| {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        _ = stop_flag.fetchMin(idx, .acq_rel);
-                        return;
-                    };
-                    expectBlocksWhole(&scope) catch |err| {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        self.fail_k = k;
-                        self.fail_effect = effect;
-                        self.fail_phase = .after;
-                        _ = stop_flag.fetchMin(idx, .acq_rel);
-                        return;
-                    };
-                    expectSameReadsWith(gpa, &ops, &scope, r) catch |err| {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        _ = stop_flag.fetchMin(idx, .acq_rel);
-                        return;
-                    };
-                    scope.closeFd();
-                    sim.expectNoLeaks() catch |err| {
-                        self.err = err;
-                        self.fail_idx = idx;
-                        _ = stop_flag.fetchMin(idx, .acq_rel);
-                        return;
-                    };
+        fn step(self: *@This(), gpa: std.mem.Allocator, pool: *@import("recorder_test.zig").PoolAllocator, _: void, idx: usize) !void {
+            {
+                const k: u64 = @intCast(idx / effects.len + 1);
+                const effect = effects[idx % effects.len];
+                var prng: std.Random.DefaultPrng = .init(17 +% @as(u64, @intCast(idx)) *% 0x9e3779b97f4a7c15);
+                const r = prng.random();
+                var sim: SimSys = .init(gpa, .{ .seed = 3 *% 104_729 +% k });
+                defer sim.deinit();
+                sim.mkdirDurable("/rec");
+                sim.fault = .{ .at = k, .effect = effect };
+                const ops = sim.ops();
+                var w: Writer = .{};
+                if (w.runWith(gpa, &ops)) |_| {} else |err| switch (err) {
+                    error.WriteFailed, error.ReadFailed => {},
+                    else => return err,
                 }
-                if (pool.live_allocs != 0) {
-                    self.err = error.MemoryLeak;
-                    self.fail_idx = idx;
-                    _ = stop_flag.fetchMin(idx, .acq_rel);
-                    return;
+                sim.restart();
+                var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+                defer scope.close();
+                scope.segment_size_max = Writer.segment_size;
+                expectBlocksWhole(&scope) catch |err| {
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    self.fail_phase = .start;
+                    return err;
+                };
+                try expectSameReadsWith(gpa, &ops, &scope, r);
+                for (0..4) |_| {
+                    const n = scope.next_seq;
+                    try scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
                 }
-                self.local_runs += 1;
+                try scope.commit();
+                expectBlocksWhole(&scope) catch |err| {
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    self.fail_phase = .after;
+                    return err;
+                };
+                try expectSameReadsWith(gpa, &ops, &scope, r);
+                scope.closeFd();
+                try sim.expectNoLeaks();
             }
+            if (pool.live_allocs != 0) return error.MemoryLeak;
         }
     };
-    var states: [workers_max]Worker = @splat(.{});
-    var threads: [workers_max - 1]?std.Thread = @splat(null);
-    for (1..n_workers) |i| {
-        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], total_tasks, &next_task, &stop_at }) catch null;
-    }
-    states[0].run(total_tasks, &next_task, &stop_at);
-    for (threads) |maybe_t| if (maybe_t) |t| t.join();
-    var leaked = false;
-    for (states[0..n_workers]) |*s| {
-        if (s.dbg.deinit() == .leak) leaked = true;
-    }
-    var runs: u64 = 0;
-    var best_idx: usize = std.math.maxInt(usize);
-    var best_worker: ?usize = null;
-    for (states[0..n_workers], 0..) |*s, i| {
-        runs += s.local_runs;
-        if (s.err != null and s.fail_idx < best_idx) {
-            best_idx = s.fail_idx;
-            best_worker = i;
+    const res = try runFaultWorkers(Worker, total_tasks, {}, std.Thread.getCpuCount() catch 4, struct {
+        fn spawn(n: usize, c: *anyopaque, s: @import("recorder_test.zig").WorkerStep) !void {
+            var threads: [16]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (0..spawned) |i| threads[i].join();
+            for (0..n) |i| {
+                threads[i] = try std.Thread.spawn(.{}, struct {
+                    fn call(step_fn: @import("recorder_test.zig").WorkerStep, p: *anyopaque, idx: usize) void {
+                        step_fn(p, idx);
+                    }
+                }.call, .{ s, c, i });
+                spawned += 1;
+            }
         }
-    }
-    if (best_worker) |bi| {
-        const s = &states[bi];
+    }.spawn);
+    if (res.fail) |s| {
         switch (s.fail_phase) {
             .start => std.debug.print("call {d} {t}: the blocks of a start\n", .{ s.fail_k, s.fail_effect }),
             .after => std.debug.print("call {d} {t}: the blocks of lines written after a start\n", .{ s.fail_k, s.fail_effect }),
@@ -2419,11 +2702,7 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         }
         return s.err.?;
     }
-    for (states[0..n_workers]) |*s| {
-        if (s.err) |err| return err;
-    }
-    if (leaked) return error.MemoryLeak;
-    try testing.expectEqual(total * std.enums.values(io.sim_sys.Effect).len, runs);
+    try testing.expectEqual(total * effects.len, res.runs);
 }
 
 test "the source alone makes a line a fact or a report, and a source inside the computer is written as one" {

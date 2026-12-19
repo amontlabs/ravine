@@ -97,14 +97,13 @@ pub fn validSecretValue(value: []const u8) bool {
 /// never changed. Only a call the core has not answered yet is held to it: a repeat gets its first
 /// reply, as every repeat.
 pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.Input, sealed_body: []const u8, secret_value: ?[]const u8) bool {
+    _ = sealed_body;
     if (!isFreshRequest(state, in)) return false;
-    var req: api.SealedRequest = undefined;
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
-    api.decodeAll(api.SealedRequest, sealed_body, &req) catch |err| switch (err) {
-        // Validation refuses it by name.
-        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return false,
+    const call = switch (in.body) {
+        .request => |*r| &r.call,
+        .register, .driver, .clock, .observation, .extension_part => return false,
     };
-    if (callHoldsSecret(vault, &req.call)) return true;
+    if (callHoldsSecret(vault, call)) return true;
     if (secret_value) |v| if (stateHoldsValue(state, v)) return true;
     return false;
 }
@@ -130,43 +129,29 @@ fn importHolds(vault: *const Vault, spec: *const api.ImportSpec) bool {
 
 /// Whether any text of `call` that the engine keeps holds a value the vault holds. Every call is
 /// named, so a call added later does not compile until it says what text it carries.
-fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
+fn callHoldsSecret(vault: *const Vault, call: *const input.Call) bool {
     return switch (call.*) {
-        .computers => |*c| switch (c.*) {
-            .setup => |*s| textHolds(vault, &s.name) or (if (s.copy_in) |*spec| importHolds(vault, spec) else false),
-            .import => |*i| importHolds(vault, &i.spec),
-            .start, .stop, .pause, .@"resume", .drop => false,
-        },
-        .network => |*n| switch (n.*) {
-            .allow_host, .revoke_host, .read_host, .unread_host => |*h| textHolds(vault, &h.host),
-            .add_rule => |*a| textHolds(vault, &a.rule.id) or textHolds(vault, &a.rule.host) or textHolds(vault, &a.rule.method) or
-                textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason) or toolHolds(vault, &a.rule.tool) or fieldHolds(vault, &a.rule.field),
-            .remove_rule => |*r| textHolds(vault, &r.id),
-            .grant_service => |*g| textHolds(vault, &g.name),
-            .set_mode, .ask_unlisted, .answer_ask, .dismiss_ask, .revoke_service => false,
-        },
-        .secrets => |*sc| switch (sc.*) {
-            .add => |*a| textHolds(vault, &a.name) or hostsHold(vault, &a.allowed_hosts),
-            .attach => |*a| textHolds(vault, &a.env_var),
-            .detach, .delete => false,
-        },
-        .checkpoints => |*cp| switch (cp.*) {
-            .create => |*cr| if (cr.label) |*l| textHolds(vault, l) else false,
-            .fork => |*f| textHolds(vault, &f.name),
-            .restore => false,
-        },
-        .links => |l| switch (l) {
-            .approve, .deny => false,
-        },
-        .ports => |pc| switch (pc) {
-            .open, .close, .grant, .revoke => false,
-        },
+        .computers_setup => |*s| textHolds(vault, &s.name) or (if (s.copy_in) |*spec| importHolds(vault, spec) else false),
+        .computers_import => |*i| importHolds(vault, &i.spec),
+        .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => false,
+        .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => |*h| textHolds(vault, &h.host),
+        .network_add_rule => |*a| textHolds(vault, &a.rule.id) or textHolds(vault, &a.rule.host) or textHolds(vault, &a.rule.method) or
+            textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason) or toolHolds(vault, &a.rule.tool) or fieldHolds(vault, &a.rule.field),
+        .network_remove_rule => |*r| textHolds(vault, &r.id),
+        .network_grant_service => |*g| textHolds(vault, &g.name),
+        .network_set_mode, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask, .network_revoke_service => false,
+        .secrets_add => |*a| textHolds(vault, &a.name) or hostsHold(vault, &a.allowed_hosts),
+        .secrets_attach => |*a| textHolds(vault, &a.env_var),
+        .secrets_detach, .secrets_delete => false,
+        .checkpoints_create => |*cr| if (cr.label) |*l| textHolds(vault, l) else false,
+        .checkpoints_fork => |*f| textHolds(vault, &f.name),
+        .checkpoints_restore => false,
+        .links_approve, .links_deny => false,
+        .ports_open, .ports_close, .ports_grant, .ports_revoke => false,
         // What an extension brings is checked by the engine as it stages it (`partHoldsSecret`).
-        .extensions => |*e| switch (e.*) {
-            .install, .enable => |*x| textHolds(vault, &x.id),
-            .disable => |*x| textHolds(vault, &x.id),
-            .remove => |*x| textHolds(vault, &x.id),
-        },
+        .extensions_install, .extensions_enable => |*x| textHolds(vault, &x.id),
+        .extensions_disable => |*x| textHolds(vault, &x.id),
+        .extensions_remove => |*x| textHolds(vault, &x.id),
     };
 }
 
