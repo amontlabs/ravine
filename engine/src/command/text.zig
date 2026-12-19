@@ -460,11 +460,15 @@ pub fn writeRecordLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, widt
     try writeRecordLineWith(&arena, w, raw, width);
 }
 
-/// Same as `writeRecordLine`, reusing `arena` across calls (reset with `retain_capacity`).
+/// Same as `writeRecordLine`, reusing `arena` across calls (stack-first for normal lines,
+/// freeing overflow nodes without calling `rawAlloc` on reset).
 pub fn writeRecordLineWith(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
-    defer _ = arena.reset(.retain_capacity);
-    var content: Writer.Allocating = .init(arena.allocator());
-    const mark = writeLineContent(arena.allocator(), &content.writer, raw) catch |err| switch (err) {
+    defer _ = arena.reset(.free_all);
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, arena.allocator());
+    const a = bfa.allocator();
+    var content: Writer.Allocating = .init(a);
+    const mark = writeLineContent(a, &content.writer, raw) catch |err| switch (err) {
         // The writer writes into memory: it fails only when there is none.
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
@@ -483,11 +487,15 @@ pub fn writeOpinionLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, wid
     try writeOpinionLineWith(&arena, w, raw, width);
 }
 
-/// Same as `writeOpinionLine`, reusing `arena` across calls (reset with `retain_capacity`).
+/// Same as `writeOpinionLine`, reusing `arena` across calls (stack-first for normal lines,
+/// freeing overflow nodes without calling `rawAlloc` on reset).
 pub fn writeOpinionLineWith(arena: *std.heap.ArenaAllocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
-    defer _ = arena.reset(.retain_capacity);
-    var content: Writer.Allocating = .init(arena.allocator());
-    writeOpinionContent(arena.allocator(), &content.writer, raw) catch |err| switch (err) {
+    defer _ = arena.reset(.free_all);
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, arena.allocator());
+    const a = bfa.allocator();
+    var content: Writer.Allocating = .init(a);
+    writeOpinionContent(a, &content.writer, raw) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
     };
     try writeRows(w, "opinion             ", "opinion             ", content.written(), width);
