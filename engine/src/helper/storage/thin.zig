@@ -98,13 +98,15 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     // the start flushed, and counts.
     _ = try chain_mod.applyOne(s, oidx, odata, store.disk_blocks, &done, .none, store.planted.skip_crc, if (store.hasUnsynced(id)) mergeTag(id) else null);
     try store.addUnsynced(id);
-    var append: chain_mod.Append = .{
-        .data = odata,
-        .idx = oidx,
-        .data_off = std.mem.alignForward(u64, try s.size(odata), index.block_size),
-        .idx_off = std.mem.alignForward(u64, try s.size(oidx), index.entry_size),
-        .batch = mergeTag(id),
-    };
+    const append = try store.gpa.create(chain_mod.Append);
+    defer store.gpa.destroy(append);
+    append.data = odata;
+    append.idx = oidx;
+    append.data_off = std.mem.alignForward(u64, try s.size(odata), index.block_size);
+    append.idx_off = std.mem.alignForward(u64, try s.size(oidx), index.entry_size);
+    append.batch = mergeTag(id);
+    append.data_len = 0;
+    append.idx_len = 0;
     const jdata = s.open(chain_mod.data_name(&nb, id)) catch |err| switch (err) {
         error.NotFound => {
             try s.fullsync(odata);
@@ -117,7 +119,8 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     defer s.close(jdata);
     const jidx = try s.open(chain_mod.idx_name(&nb, id));
     defer s.close(jidx);
-    _ = try chain_mod.applyOne(s, jidx, jdata, store.disk_blocks, &done, .{ .append = &append }, store.planted.skip_crc, null);
+    _ = try chain_mod.applyOne(s, jidx, jdata, store.disk_blocks, &done, .{ .append = append }, store.planted.skip_crc, null);
+    try append.finish(s);
     // Always: a drop run again finds the blocks an earlier run appended, which the page cache may
     // hold alone.
     try s.fullsync(odata);

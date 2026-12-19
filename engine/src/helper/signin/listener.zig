@@ -220,19 +220,31 @@ pub const Listener = struct {
     /// Waits up to `timeout_ms` for something to serve, and serves what is ready: new
     /// connections, requests, and the end of connections that took too long.
     pub fn pump(self: *Listener, timeout_ms: u32) PumpError!void {
+        _ = try self.pumpWake(@intCast(@min(timeout_ms, std.math.maxInt(i32))), -1);
+    }
+
+    /// Like `pump`, with an optional `wake_fd` (`-1` when none) and signed `timeout_ms` (`< 0`
+    /// blocks indefinitely when no partial connection has a read deadline). Returns `true` when
+    /// `wake_fd` became readable.
+    pub fn pumpWake(self: *Listener, timeout_ms: i32, wake_fd: Fd) PumpError!bool {
         if (!self.is_open) return error.NotOpen;
-        var fds: [2 + conn_max]c.pollfd = undefined;
-        var conn_of: [2 + conn_max]usize = undefined;
+        var fds: [3 + conn_max]c.pollfd = undefined;
+        var conn_of: [3 + conn_max]usize = undefined;
         var n: usize = 0;
-        const now = try nowNs();
-        var wait_ms: u64 = timeout_ms;
+        var wait_ms: i32 = timeout_ms;
+        var now: ?u64 = null;
         for (&self.conns, 0..) |*conn, i| {
             if (conn.fd < 0) continue;
+            const t = now orelse blk: {
+                const read_now = try nowNs();
+                now = read_now;
+                break :blk read_now;
+            };
             fds[n] = .{ .fd = conn.fd, .events = c.POLL.IN, .revents = 0 };
             conn_of[n] = i;
             n += 1;
-            const left_ms = (conn.deadline_ns -| now) / std.time.ns_per_ms + 1;
-            wait_ms = @min(wait_ms, left_ms);
+            const left_ms: i32 = @intCast(@min((conn.deadline_ns -| t) / std.time.ns_per_ms + 1, std.math.maxInt(i32)));
+            wait_ms = if (wait_ms < 0) left_ms else @min(wait_ms, left_ms);
         }
         // What is held is served before anything new is taken in: a request whose last bytes are
         // here must not lose its place to a connection that has not said a word.
@@ -242,14 +254,21 @@ pub const Listener = struct {
             conn_of[n] = conn_max;
             n += 1;
         }
+        const wake_slot: ?usize = if (wake_fd >= 0) blk: {
+            fds[n] = .{ .fd = wake_fd, .events = c.POLL.IN, .revents = 0 };
+            conn_of[n] = conn_max + 1;
+            n += 1;
+            break :blk n - 1;
+        } else null;
         std.debug.assert(n <= fds.len);
-        const rc = c.poll(&fds, @intCast(n), @intCast(wait_ms));
+        const rc = c.poll(&fds, @intCast(n), wait_ms);
         if (rc < 0) switch (c.errno(rc)) {
-            .INTR => return,
+            .INTR => return false,
             else => return error.PollFailed,
         };
+        const woken = if (wake_slot) |ws| fds[ws].revents != 0 else false;
         for (fds[0..n], conn_of[0..n]) |pfd, slot| {
-            if (pfd.revents == 0) continue;
+            if (pfd.revents == 0 or slot > conn_max) continue;
             if (slot == conn_max) {
                 try self.acceptAll(pfd.fd);
             } else if (self.conns[slot].fd == pfd.fd) {
@@ -257,6 +276,7 @@ pub const Listener = struct {
             }
         }
         try self.expire();
+        return woken;
     }
 
     fn closeSockets(self: *Listener) void {
@@ -523,7 +543,7 @@ const Sink = struct {
 
     fn write(ctx: *anyopaque, bytes: []const u8) error{WriteFailed}!void {
         const self: *Sink = @ptrCast(@alignCast(ctx));
-        sendAll(self.fd, bytes, self.timeout_ms, &self.written) catch |err| switch (err) {
+        sendAllTimed(self.fd, bytes, self.timeout_ms, &self.written) catch |err| switch (err) {
             error.SendFailed => return error.WriteFailed,
         };
     }
@@ -540,20 +560,47 @@ const Head = struct {
 };
 
 /// A byte that may not be in a line of a head: a control, but a tab where `tab_ok`.
-fn isControl(byte: u8, tab_ok: bool) bool {
+pub fn isHttpControl(byte: u8, tab_ok: bool) bool {
     if (byte == '\t') return !tab_ok;
     return byte < 0x20 or byte == 0x7f;
 }
 
-/// A header's name: one or more of the characters of RFC 9110's `token`, and no space, tab or
-/// control before the colon.
-fn isToken(name: []const u8) bool {
+/// RFC 9110 `tchar`.
+pub fn isHttpTchar(byte: u8) bool {
+    return switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => false,
+    };
+}
+
+/// A header's or method's name: one or more RFC 9110 `tchar`s.
+pub fn isHttpToken(name: []const u8) bool {
     if (name.len == 0) return false;
-    for (name) |byte| {
-        if (std.ascii.isAlphanumeric(byte)) continue;
-        if (std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return false;
-    }
+    for (name) |byte| if (!isHttpTchar(byte)) return false;
     return true;
+}
+
+pub const HttpHeaderLine = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Strictly parses one HTTP/1 header line (`name: value`), rejecting folded lines, invalid token
+/// characters before `:`, or control characters in the value.
+pub fn parseHttpHeaderLine(header: []const u8) ?HttpHeaderLine {
+    if (header.len == 0 or header[0] == ' ' or header[0] == '\t') return null;
+    const colon = std.mem.indexOfScalar(u8, header, ':') orelse return null;
+    const name = header[0..colon];
+    if (!isHttpToken(name)) return null;
+    for (header[colon + 1 ..]) |byte| if (isHttpControl(byte, true)) return null;
+    return .{ .name = name, .value = std.mem.trim(u8, header[colon + 1 ..], " \t") };
+}
+
+/// Parses unsigned decimal digits only (no sign, no `_`).
+pub fn parseHttpDecimal(comptime T: type, text: []const u8) ?T {
+    if (text.len == 0) return null;
+    for (text) |ch| if (ch < '0' or ch > '9') return null;
+    return std.fmt.parseInt(T, text, 10) catch null;
 }
 
 /// Reads a request head, or null when it is not an HTTP/1 request with its lines and the headers
@@ -563,9 +610,7 @@ fn isToken(name: []const u8) bool {
 fn parseHead(head: []const u8) ?Head {
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const line = lines.next() orelse return null;
-    for (line) |byte| {
-        if (isControl(byte, false)) return null;
-    }
+    for (line) |byte| if (isHttpControl(byte, false)) return null;
     var parts = std.mem.splitScalar(u8, line, ' ');
     const method = parts.next() orelse return null;
     const target = parts.next() orelse return null;
@@ -586,30 +631,19 @@ fn parseHead(head: []const u8) ?Head {
     };
     var length_seen = false;
     var host_seen = false;
-    while (lines.next()) |header| {
-        if (header.len == 0) break;
-        // A folded line, or a line with no name and value.
-        if (header[0] == ' ' or header[0] == '\t') return null;
-        const colon = std.mem.indexOfScalar(u8, header, ':') orelse return null;
-        const name = header[0..colon];
-        if (!isToken(name)) return null;
-        for (header[colon + 1 ..]) |byte| {
-            if (isControl(byte, true)) return null;
-        }
-        const value = std.mem.trim(u8, header[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            if (length_seen or value.len == 0 or value.len > 7) return null;
-            for (value) |digit| {
-                if (digit < '0' or digit > '9') return null;
-            }
+    while (lines.next()) |raw_header| {
+        if (raw_header.len == 0) break;
+        const h = parseHttpHeaderLine(raw_header) orelse return null;
+        if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+            if (length_seen or h.value.len > 7) return null;
+            out.content_length = parseHttpDecimal(usize, h.value) orelse return null;
             length_seen = true;
-            out.content_length = std.fmt.parseInt(usize, value, 10) catch return null;
-        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+        } else if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) {
             out.chunked = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
+        } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
             if (host_seen) return null;
             host_seen = true;
-            out.host = value;
+            out.host = h.value;
         }
     }
     if (out.chunked and length_seen) return null;
@@ -634,7 +668,7 @@ fn constantTimeEql(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
-fn nowNs() error{ClockFailed}!u64 {
+pub fn nowNs() error{ClockFailed}!u64 {
     var ts: c.timespec = undefined;
     if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return error.ClockFailed;
     const sec = std.math.cast(u64, ts.sec) orelse return error.ClockFailed;
@@ -676,9 +710,9 @@ fn bindLoopback(v6: bool, port: u16) OpenError!Fd {
     return fd;
 }
 
-/// Writes all of `bytes` within `timeout_ms` in all, adding to `sent` each part that was taken,
-/// also when a later part fails.
-fn sendAll(fd: Fd, bytes: []const u8, timeout_ms: u32, sent: *usize) error{SendFailed}!void {
+/// Writes all of `bytes` within `timeout_ms` in all, adding to `sent` (when given) each part that
+/// was taken, also when a later part fails.
+pub fn sendAllTimed(fd: Fd, bytes: []const u8, timeout_ms: u32, sent: ?*usize) error{SendFailed}!void {
     const start = nowNs() catch return error.SendFailed;
     const deadline = start + @as(u64, timeout_ms) * std.time.ns_per_ms;
     var done: usize = 0;
@@ -691,7 +725,7 @@ fn sendAll(fd: Fd, bytes: []const u8, timeout_ms: u32, sent: *usize) error{SendF
                 if (now >= deadline) return error.SendFailed;
                 var pfd: [1]c.pollfd = .{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
                 const left_ms = (deadline - now) / std.time.ns_per_ms + 1;
-                _ = c.poll(&pfd, 1, @intCast(left_ms));
+                _ = c.poll(&pfd, 1, @intCast(@min(left_ms, std.math.maxInt(i32))));
                 continue;
             },
             else => return error.SendFailed,
@@ -699,14 +733,13 @@ fn sendAll(fd: Fd, bytes: []const u8, timeout_ms: u32, sent: *usize) error{SendF
         if (rc == 0) return error.SendFailed;
         const part: usize = @intCast(rc);
         done += part;
-        sent.* += part;
+        if (sent) |s| s.* += part;
     }
 }
 
 /// A static answer, then the end of the stream: a failure to send it is not another answer.
 fn sendStatic(fd: Fd, response: []const u8, timeout_ms: u32) void {
-    var sent: usize = 0;
-    sendAll(fd, response, timeout_ms, &sent) catch |err| switch (err) {
+    sendAllTimed(fd, response, timeout_ms, null) catch |err| switch (err) {
         error.SendFailed => return,
     };
     _ = c.shutdown(fd, c.SHUT.WR);

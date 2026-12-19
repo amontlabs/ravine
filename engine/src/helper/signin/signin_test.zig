@@ -144,3 +144,17 @@ test "a begin that is refused leaves the sign-in that is running as it was" {
     try testing.expect(session.port.isOpen());
     try testing.expectEqual(@as(usize, 1), browser.calls);
 }
+
+test "B5: ending a sign-in wipes the OAuth state and link from session memory" {
+    var session: signin.Session = .{};
+    var guest: lt.Guest = .{};
+    const port = try lt.freePort();
+    var browser: Browser = .{ .port = port };
+    var buf: [512]u8 = undefined;
+    const secret_state = "STATE-SECRET-9f8e7d6c5b4a";
+    const text = try std.fmt.bufPrint(&buf, "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcb&state={s}", .{ port, secret_state });
+    try session.begin(text, 5, guest.hooks(), browser.runner());
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&session.link), secret_state) != null);
+    session.end();
+    try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&session.link), secret_state) == null);
+}

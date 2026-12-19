@@ -44,21 +44,7 @@ const replay_blocks_max = 1 << 14;
 
 pub const Error = files.Error || error{Journal};
 
-const DiskReader = struct {
-    s: StorageIo,
-    h: io_mod.Handle,
-    blocks: u64,
-
-    fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
-        const self: *DiskReader = @ptrCast(@alignCast(ctx));
-        if (b >= self.blocks) return error.Unreadable;
-        self.s.preadExact(self.h, out, b * block_size) catch return error.Unreadable;
-    }
-
-    fn reader(self: *DiskReader) ext4.Reader {
-        return .{ .ctx = self, .read = read };
-    }
-};
+const DiskReader = ext4.IoBlockReader;
 
 /// The prefixes of the login tokens a fork's disk is scrubbed of (`KScrub`): the tokens of the
 /// programs agents sign in with, which a fork must not carry from its source. A fork of a stopped
@@ -74,70 +60,99 @@ pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []c
     var dr: DiskReader = .{ .s = s, .h = h, .blocks = blocks };
     var b0: ext4.Block = undefined;
     try s.preadExact(h, &b0, 0);
-    var first = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
-    if (first.blocks_count > blocks or first.journal_ino == 0) {
-        first.deinit(gpa);
-        if (first.blocks_count > blocks) return error.Unreadable;
-    } else {
-        defer first.deinit(gpa);
-        try replay(gpa, s, h, &first, &dr);
-    }
-    // The geometry as the replay left it: the replay may have rewritten the descriptors.
-    try s.preadExact(h, &b0, 0);
     var geo = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
     defer geo.deinit(gpa);
     if (geo.blocks_count > blocks) return error.Unreadable;
+    var clean = try std.DynamicBitSetUnmanaged.initEmpty(gpa, @intCast(blocks));
+    defer clean.deinit(gpa);
+    if (geo.journal_ino != 0) {
+        if (try replay(gpa, s, h, &geo, &dr, &clean)) {
+            // Replay wrote committed blocks in place (possibly descriptors or block 0): reload geo.
+            try s.preadExact(h, &b0, 0);
+            var after = try ext4.Geo.parse(gpa, b0[1024..2048], dr.reader());
+            if (after.blocks_count > blocks) {
+                after.deinit(gpa);
+                return error.Unreadable;
+            }
+            geo.deinit(gpa);
+            geo = after;
+        }
+    }
     var fs = try files.Fs.init(gpa, s, h, &geo, dr.reader(), b0[1024..2048]);
     defer fs.deinit();
     // The orphan list first: the removals put more files on it.
     try fs.emptyOrphans();
     try fs.removeSecrets();
-    try fs.fileOrderPass(tokens);
-    try punchFree(s, h, &geo);
-    try overwriteTokens(gpa, s, h, size, tokens);
+    try fs.fileOrderPass(tokens, &clean);
+    try punchFree(s, h, &geo, &clean);
+    try overwriteTokens(gpa, s, h, size, tokens, &clean);
 }
 
-/// The journal's blocks, read when the replay first asks for each and kept until it ends. A log
-/// that asks for more than `replay_blocks_max` fails the replay rather than stop part way: a
-/// transaction left out would leave its bitmap out of the free-block punch.
+/// The journal's blocks, read when the replay first asks for each and kept in non-moving contiguous
+/// slabs until it ends. A log that asks for more than `replay_blocks_max` fails the replay rather
+/// than stop part way: a transaction left out would leave its bitmap out of the free-block punch.
 const Journal = struct {
+    const none = std.math.maxInt(u32);
+    const slab_blocks = 256;
+    const max_slabs = replay_blocks_max / slab_blocks;
+
     gpa: std.mem.Allocator,
     sup: jbd2.Super,
     /// The filesystem block of each journal position.
-    map: []u64,
+    map: []const u64,
     dr: *DiskReader,
-    read: std.AutoHashMapUnmanaged(u32, *jbd2.Block) = .empty,
+    slot: []u32,
+    slabs: [max_slabs]?[]jbd2.Block = @splat(null),
+    used: u32 = 0,
     /// A block could not be read or kept: the replay fails.
     failed: bool = false,
 
+    fn init(gpa: std.mem.Allocator, sup: jbd2.Super, map: []const u64, dr: *DiskReader) error{OutOfMemory}!Journal {
+        const slot = try gpa.alloc(u32, map.len);
+        @memset(slot, none);
+        return .{ .gpa = gpa, .sup = sup, .map = map, .dr = dr, .slot = slot };
+    }
+
     fn deinit(self: *Journal) void {
-        var it = self.read.valueIterator();
-        while (it.next()) |b| self.gpa.destroy(b.*);
-        self.read.deinit(self.gpa);
+        for (self.slabs) |maybe_slab| {
+            if (maybe_slab) |slab| self.gpa.free(slab);
+        }
+        self.gpa.free(self.slot);
     }
 
     fn get(ctx: *anyopaque, pos: u32) ?*const jbd2.Block {
         const self: *Journal = @ptrCast(@alignCast(ctx));
         if (pos >= self.map.len) return null;
-        if (self.read.get(pos)) |b| return b;
-        if (self.read.count() >= replay_blocks_max) {
+        const existing = self.slot[pos];
+        if (existing != none) {
+            const slab = self.slabs[existing / slab_blocks] orelse return null;
+            return &slab[existing % slab_blocks];
+        }
+        if (self.used >= replay_blocks_max) {
             self.failed = true;
             return null;
         }
-        const b = self.gpa.create(jbd2.Block) catch {
+        const si = self.used / slab_blocks;
+        const bi = self.used % slab_blocks;
+        if (self.slabs[si] == null) {
+            const count: usize = @min(slab_blocks, @max(@as(usize, 1), self.map.len));
+            self.slabs[si] = self.gpa.alloc(jbd2.Block, count) catch {
+                self.failed = true;
+                return null;
+            };
+        }
+        const slab = self.slabs[si] orelse return null;
+        if (bi >= slab.len) {
             self.failed = true;
             return null;
-        };
+        }
+        const b = &slab[bi];
         self.dr.reader().get(self.map[pos], b) catch {
-            self.gpa.destroy(b);
             self.failed = true;
             return null;
         };
-        self.read.put(self.gpa, pos, b) catch {
-            self.gpa.destroy(b);
-            self.failed = true;
-            return null;
-        };
+        self.slot[pos] = self.used;
+        self.used += 1;
         return b;
     }
 
@@ -146,18 +161,11 @@ const Journal = struct {
     }
 };
 
-/// Whether transaction `a` comes before `b`, as jbd2 compares its wrapping sequence numbers.
-fn seqBefore(a: u32, b: u32) bool {
-    const d: i32 = @bitCast(a -% b);
-    return d < 0;
-}
+const seqBefore = jbd2.seqBefore;
 
 /// The filesystem blocks of the journal inode, in order.
 fn journalMap(gpa: std.mem.Allocator, geo: *const ext4.Geo, dr: *DiskReader) Error![]u64 {
-    const loc = try geo.inodeLoc(geo.journal_ino);
-    var ib: ext4.Block = undefined;
-    try dr.reader().get(loc.block, &ib);
-    const inode = try ext4.Inode.parse(ib[loc.off..][0..geo.inode_size]);
+    const inode = try ext4.readInode(geo, dr.reader(), geo.journal_ino);
     var exts: [journal_extents_max]ext4.Extent = undefined;
     var tree: [journal_extents_max]u64 = undefined;
     const got = try ext4.extents(geo, &inode, dr.reader(), &exts, &tree);
@@ -178,15 +186,23 @@ fn journalMap(gpa: std.mem.Allocator, geo: *const ext4.Geo, dr: *DiskReader) Err
     return map;
 }
 
-fn replay(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, dr: *DiskReader) Error!void {
+fn replay(
+    gpa: std.mem.Allocator,
+    s: StorageIo,
+    h: io_mod.Handle,
+    geo: *const ext4.Geo,
+    dr: *DiskReader,
+    clean: *std.DynamicBitSetUnmanaged,
+) Error!bool {
     const map = try journalMap(gpa, geo, dr);
     defer gpa.free(map);
     var jsb: ext4.Block = undefined;
     try dr.reader().get(map[0], &jsb);
     const sup = jbd2.Super.parse(&jsb) orelse return error.Journal;
     if (sup.maxlen > map.len) return error.Journal;
-    if (sup.start != 0) {
-        var j: Journal = .{ .gpa = gpa, .sup = sup, .map = map[0..sup.maxlen], .dr = dr };
+    const replayed = sup.start != 0;
+    if (replayed) {
+        var j = try Journal.init(gpa, sup, map[0..sup.maxlen], dr);
         defer j.deinit();
         const next = try replayLog(gpa, s, h, geo, &j);
         if (j.failed) return error.Journal;
@@ -203,7 +219,8 @@ fn replay(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ex
         try s.pwrite(h, &sb, 1024);
     }
     // Every block of the journal inode but its superblock, past `maxlen` too.
-    try punchRuns(s, h, map[1..]);
+    try punchRuns(s, h, map[1..], clean);
+    return replayed;
 }
 
 /// Replays every committed transaction in place; returns the sequence after the last.
@@ -212,14 +229,19 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
     // The newest transaction that revokes each block.
     var revoked: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     defer revoked.deinit(gpa);
-    const t = try gpa.create(jbd2.Txn);
-    defer gpa.destroy(t);
+    const tag_cap: usize = @min(@as(usize, sup.maxlen), replay_blocks_max);
+    const rev_cap: usize = @min(@as(usize, sup.maxlen) * (block_size / 4), jbd2.revokes_max);
+    const tags_buf = try gpa.alloc(jbd2.Tag, tag_cap);
+    defer gpa.free(tags_buf);
+    const rev_buf = try gpa.alloc(u64, rev_cap);
+    defer gpa.free(rev_buf);
+    var t: jbd2.TxnView = .{};
     // Pass one: the revokes, and where the log ends.
     var pos = sup.start;
     var seq = sup.sequence;
     var count: u32 = 0;
     for (0..sup.maxlen) |_| {
-        switch (jbd2.parseTxn(&sup, j.source(), pos, seq, t)) {
+        switch (jbd2.parseTxnInto(&sup, j.source(), pos, seq, tags_buf, rev_buf, &t)) {
             .done => {},
             .missing, .not_here, .bad => break,
         }
@@ -237,7 +259,7 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
     seq = sup.sequence;
     var data: jbd2.Block = undefined;
     for (0..count) |_| {
-        switch (jbd2.parseTxn(&sup, j.source(), pos, seq, t)) {
+        switch (jbd2.parseTxnInto(&sup, j.source(), pos, seq, tags_buf, rev_buf, &t)) {
             .done => {},
             .missing, .not_here, .bad => return error.Journal,
         }
@@ -247,7 +269,7 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
             }
             if (!geo.within(tag.fs_block, 1)) return error.Journal;
             const copy = Journal.get(j, tag.pos) orelse return error.Journal;
-            jbd2.Txn.dataOf(tag, copy, &data);
+            jbd2.TxnView.dataOf(tag, copy, &data);
             try s.pwrite(h, &data, tag.fs_block * block_size);
         }
         pos = t.end;
@@ -256,8 +278,21 @@ fn replayLog(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const
     return seq;
 }
 
+fn markCleanRange(clean: *std.DynamicBitSetUnmanaged, start: u64, len: u64) void {
+    if (start >= clean.bit_length) return;
+    const end = @min(clean.bit_length, @as(usize, @intCast(start + len)));
+    clean.setRangeValue(.{ .start = @intCast(start), .end = end }, true);
+}
+
+fn flushPunchRun(s: StorageIo, h: io_mod.Handle, clean: *std.DynamicBitSetUnmanaged, run_start: u64, run_len: *u64) Error!void {
+    if (run_len.* == 0) return;
+    try s.punch(h, run_start * block_size, run_len.* * block_size);
+    markCleanRange(clean, run_start, run_len.*);
+    run_len.* = 0;
+}
+
 /// Punches the blocks `blocks`, a run of neighbours at a time.
-fn punchRuns(s: StorageIo, h: io_mod.Handle, blocks: []const u64) Error!void {
+fn punchRuns(s: StorageIo, h: io_mod.Handle, blocks: []const u64, clean: *std.DynamicBitSetUnmanaged) Error!void {
     var run_start: u64 = 0;
     var run_len: u64 = 0;
     for (blocks) |b| {
@@ -265,14 +300,14 @@ fn punchRuns(s: StorageIo, h: io_mod.Handle, blocks: []const u64) Error!void {
             run_len += 1;
             continue;
         }
-        if (run_len > 0) try s.punch(h, run_start * block_size, run_len * block_size);
+        try flushPunchRun(s, h, clean, run_start, &run_len);
         run_start = b;
         run_len = 1;
     }
-    if (run_len > 0) try s.punch(h, run_start * block_size, run_len * block_size);
+    try flushPunchRun(s, h, clean, run_start, &run_len);
 }
 
-fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo) Error!void {
+fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, clean: *std.DynamicBitSetUnmanaged) Error!void {
     var bitmap: ext4.Block = undefined;
     for (geo.groups, 0..) |g, gi| {
         if (g.flags & ext4.bg_block_uninit != 0) continue;
@@ -288,35 +323,84 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo) Error!void {
                 run_len += 1;
                 continue;
             }
-            if (run_len > 0) try s.punch(h, run_start * block_size, run_len * block_size);
-            run_len = 0;
+            try flushPunchRun(s, h, clean, run_start, &run_len);
             if (free) {
                 run_start = b;
                 run_len = 1;
             }
         }
-        if (run_len > 0) try s.punch(h, run_start * block_size, run_len * block_size);
+        try flushPunchRun(s, h, clean, run_start, &run_len);
     }
 }
 
 /// The pass over the whole disk in its own order: what the file-order pass cannot reach, free
-/// blocks before their punch, metadata, and blocks no file names.
-fn overwriteTokens(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, size: u64, tokens: []const []const u8) Error!void {
-    // 1 MiB a read: the bytes read twice for what runs past a chunk are 1.5% of the disk.
-    const chunk = 256 * block_size;
+/// blocks before their punch, metadata, and blocks no file names. Skips sparse holes (`nextData`)
+/// and interior file/punched blocks already proven clean (`clean`).
+fn overwriteTokens(
+    gpa: std.mem.Allocator,
+    s: StorageIo,
+    h: io_mod.Handle,
+    size: u64,
+    tokens: []const []const u8,
+    clean: ?*const std.DynamicBitSetUnmanaged,
+) Error!void {
+    const chunk_blocks = 256;
+    const chunk = chunk_blocks * block_size;
     const buf = try gpa.alloc(u8, chunk + pem_max);
     defer gpa.free(buf);
     var dirty: [(chunk + pem_max) / block_size]bool = undefined;
     var carry: files.Carry = .{};
     var at: u64 = 0;
-    while (at < size) : (at += chunk) {
-        const got = try s.pread(h, buf, at);
-        @memset(&dirty, false);
+    while (at < size) {
+        if (!carry.active) {
+            if (clean) |c| {
+                var b: usize = @intCast(at / block_size);
+                while (b < c.bit_length and c.isSet(b)) b += 1;
+                const skipped = @as(u64, b) * block_size;
+                if (skipped > at) {
+                    at = @min(size, skipped);
+                    continue;
+                }
+            }
+            const next_off = (try s.nextData(h, at)) orelse break;
+            const aligned = (next_off / block_size) * block_size;
+            if (aligned > at) {
+                at = aligned;
+                continue;
+            }
+        }
+        var span: u64 = @min(chunk, size - at);
+        if (!carry.active) if (clean) |c| {
+            const start_b: usize = @intCast(at / block_size);
+            const max_b: usize = @intCast(@min(@as(u64, c.bit_length), (at + span) / block_size));
+            var b = start_b;
+            var clean_run: usize = 0;
+            while (b < max_b) : (b += 1) {
+                if (c.isSet(b)) {
+                    clean_run += 1;
+                    if (clean_run == 8) {
+                        span = @as(u64, b + 1 - clean_run - start_b) * block_size;
+                        break;
+                    }
+                } else {
+                    clean_run = 0;
+                }
+            }
+        };
+        const want_len: usize = @intCast(@min(@as(u64, buf.len), @min(size - at, span + pem_max)));
+        const got = try s.pread(h, buf[0..want_len], at);
+        if (got == 0) break;
+        const starts: usize = @intCast(@min(@as(u64, got), span));
+        const dirty_blocks = (got + block_size - 1) / block_size;
+        @memset(dirty[0..dirty_blocks], false);
         const final = at + got >= size;
         // A token or key is found where it starts: in this chunk, read whole with what follows.
-        if (try files.scrubWindow(buf[0..got], @min(got, chunk), tokens, &dirty, &carry, final)) try writeDirty(s, h, buf[0..got], at, &dirty);
-        // A key that runs on goes on in the next window, `chunk` bytes later.
-        if (carry.active) carry.at -= chunk;
+        if (try files.scrubWindow(buf[0..got], starts, tokens, dirty[0..dirty_blocks], &carry, final)) {
+            try writeDirty(s, h, buf[0..got], at, dirty[0..dirty_blocks]);
+        }
+        // A key that runs on goes on in the next window, `starts` bytes later.
+        if (carry.active) carry.at -= starts;
+        at += starts;
     }
 }
 
@@ -1119,7 +1203,7 @@ test "the pass over the disk writes back only the blocks it changed" {
     @memcpy(bytes[size - 30 ..][0..21], "ghp_fedcba9876543210 ");
     try s.pwrite(h, bytes, 0);
     try s.fullsync(h);
-    try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"});
+    try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"}, null);
     var written: usize = 0;
     for (sim.pending.items) |ch| switch (ch) {
         .write => |w| {

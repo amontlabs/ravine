@@ -196,7 +196,7 @@ pub const Server = struct {
             .{ .fd = s.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
         };
         while (!s.stopping.load(.acquire)) {
-            const ready = io.socket.pollMany(&fds, 1000) catch |err| switch (err) {
+            const ready = io.socket.pollMany(&fds, -1) catch |err| switch (err) {
                 // A poll that fails would fail again at once: the loop waits a turn instead.
                 error.PollFailed => {
                     sys.sleepMs(100);
@@ -294,4 +294,116 @@ fn sendNow(fd: Fd, bytes: []const u8) bool {
 const nosignal: u32 = switch (@import("builtin").os.tag) {
     .linux => std.os.linux.MSG.NOSIGNAL,
     else => 0,
+};
+
+pub const Waited = enum { ready, stopping, timed_out };
+
+/// Waits until `fd` is ready for `events`, `stopping` is set (its `wake` signalled), or the
+/// awake time reaches `until_ns`. A clock or a wait that fails is a time run out.
+pub fn waitReady(fd: Fd, events: i16, wake: *sys.Wake, stopping: *const std.atomic.Value(bool), until_ns: u64) Waited {
+    while (true) {
+        if (stopping.load(.acquire)) return .stopping;
+        const now = sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => return .timed_out,
+        };
+        if (now >= until_ns) return .timed_out;
+        const ms: i32 = @intCast(@min((until_ns - now) / std.time.ns_per_ms + 1, std.math.maxInt(i32)));
+        var fds = [_]io.socket.PollFd{
+            .{ .fd = fd, .events = events, .revents = 0 },
+            .{ .fd = wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
+        };
+        _ = io.socket.pollMany(&fds, ms) catch |err| switch (err) {
+            error.PollFailed => return .timed_out,
+        };
+        if (fds[1].revents != 0) wake.drain();
+        if (stopping.load(.acquire)) return .stopping;
+        if (fds[0].revents != 0) return .ready;
+    }
+}
+
+/// Sends `payload` on `fd` within `timeout_ms`, half-closes the writing side so libkrun forwards
+/// EOF rather than a reset, and waits for the reader to close its end.
+pub fn sendAndWaitClose(fd: Fd, payload: []const u8, timeout_ms: u32, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) bool {
+    io.socket.setNonBlocking(fd) catch |err| switch (err) {
+        error.NonBlockingFailed => return false,
+    };
+    const began = sys.tryAwakeNs() catch |err| switch (err) {
+        error.ClockFailed => return false,
+    };
+    const until = began + @as(u64, timeout_ms) * std.time.ns_per_ms;
+    var done: usize = 0;
+    while (done < payload.len) {
+        const n = io.socket.sendSome(fd, payload[done..]) catch |err| switch (err) {
+            error.SendFailed => return false,
+        };
+        done += n;
+        if (done == payload.len) break;
+        switch (waitReady(fd, io.socket.poll_out, wake, stopping, until)) {
+            .ready => {},
+            .stopping, .timed_out => return false,
+        }
+    }
+    if (c.shutdown(fd, c.SHUT.WR) != 0) return false;
+    var discard: [64]u8 = undefined;
+    while (true) {
+        switch (waitReady(fd, io.socket.poll_in, wake, stopping, until)) {
+            .ready => {},
+            .stopping, .timed_out => break,
+        }
+        const n = io.socket.recvSome(fd, &discard) catch break;
+        if (n != null) break;
+    }
+    return true;
+}
+
+/// Single-threaded Unix-socket accept loop with `-1` idle poll and `Wake`-driven stop.
+pub const UnixSocketWorker = struct {
+    listener: control.Listener,
+    wake: sys.Wake = undefined,
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    pub const ServeFn = *const fn (ctx: *anyopaque, fd: Fd, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) void;
+
+    pub fn start(w: *UnixSocketWorker, ctx: *anyopaque, serve_fn: ServeFn) StartError!void {
+        w.wake = sys.Wake.init() catch return error.NoWake;
+        w.thread = std.Thread.spawn(.{}, loop, .{ w, ctx, serve_fn }) catch {
+            w.wake.deinit();
+            return error.ThreadFailed;
+        };
+    }
+
+    pub fn stop(w: *UnixSocketWorker) void {
+        w.stopping.store(true, .release);
+        w.wake.signal();
+        if (w.thread) |t| t.join();
+        w.thread = null;
+        w.listener.close();
+        w.wake.deinit();
+    }
+
+    fn loop(w: *UnixSocketWorker, ctx: *anyopaque, serve_fn: ServeFn) void {
+        var fds = [_]io.socket.PollFd{
+            .{ .fd = w.listener.fd, .events = io.socket.poll_in, .revents = 0 },
+            .{ .fd = w.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
+        };
+        while (!w.stopping.load(.acquire)) {
+            const ready = io.socket.pollMany(&fds, -1) catch |err| switch (err) {
+                error.PollFailed => {
+                    sys.sleepMs(100);
+                    continue;
+                },
+            };
+            if (fds[1].revents != 0) w.wake.drain();
+            if (ready == 0 or fds[0].revents == 0) continue;
+            while (!w.stopping.load(.acquire)) {
+                const next = w.listener.accept() catch |err| switch (err) {
+                    error.TooManyOpen, error.AcceptFailed => break,
+                };
+                const fd = next orelse break;
+                defer sys.close(fd);
+                serve_fn(ctx, fd, &w.wake, &w.stopping);
+            }
+        }
+    }
 };

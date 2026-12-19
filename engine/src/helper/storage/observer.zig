@@ -435,12 +435,10 @@ pub const Observer = struct {
     tail_base: [block_size - 2048]u8,
     reader: ext4.Reader,
     sup: ?jbd2.Super,
-    /// The filesystem block of each journal position, `sup.maxlen` of them.
-    jmap: []u64,
     /// The journal's runs, sorted by filesystem block.
     jruns: []JRun,
-    /// Kept journal blocks, by position: an index into `jcache`, or none.
-    jslot: []?u32,
+    /// Kept journal blocks, by position: an index into `jcache`, or `none` (`maxInt(u32)`).
+    jslot: []u32,
     jcache: []Slot,
     jfree: std.ArrayList(u32) = .empty,
     next_start: u32 = 0,
@@ -468,7 +466,9 @@ pub const Observer = struct {
     /// The filesystem's own blocks, sorted and merged.
     meta: []ext4.Range,
     itables: []ITable,
-    txn: *jbd2.Txn,
+    txn: jbd2.TxnView = .{},
+    txn_tags: []jbd2.Tag = &.{},
+    txn_revoked: []u64 = &.{},
     /// The tag of each block of the transaction being applied.
     txn_at: Table(u64, u32),
     exts: []ext4.Extent,
@@ -498,7 +498,6 @@ pub const Observer = struct {
             .tail_base = b0[2048..block_size].*,
             .reader = reader,
             .sup = null,
-            .jmap = &.{},
             .jruns = &.{},
             .jslot = &.{},
             .jcache = &.{},
@@ -510,12 +509,10 @@ pub const Observer = struct {
             .name_at = .{},
             .meta = &.{},
             .itables = &.{},
-            .txn = undefined,
             .txn_at = .{},
             .exts = &.{},
             .tree = &.{},
         };
-        self.txn = try gpa.create(jbd2.Txn);
         errdefer self.deinitTables();
         try self.allocTables(limits);
         try self.layout();
@@ -543,6 +540,8 @@ pub const Observer = struct {
         try self.name_free.ensureTotalCapacityPrecise(gpa, limits.names);
         for (0..limits.names) |i| self.name_free.appendAssumeCapacity(@intCast(limits.names - 1 - i));
         self.name_at = try Table(u32, u32).init(gpa, limits.names);
+        self.txn_tags = try gpa.alloc(jbd2.Tag, limits.journal_blocks);
+        self.txn_revoked = try gpa.alloc(u64, limits.journal_blocks);
         self.txn_at = try Table(u64, u32).init(gpa, limits.journal_blocks);
         self.exts = try gpa.alloc(ext4.Extent, ext4.extents_max);
         self.tree = try gpa.alloc(u64, tree_max);
@@ -572,7 +571,6 @@ pub const Observer = struct {
 
     fn deinitTables(self: *Observer) void {
         const gpa = self.gpa;
-        gpa.free(self.jmap);
         gpa.free(self.jruns);
         gpa.free(self.jslot);
         gpa.free(self.jcache);
@@ -587,10 +585,11 @@ pub const Observer = struct {
         self.name_at.deinit(gpa);
         gpa.free(self.meta);
         gpa.free(self.itables);
+        gpa.free(self.txn_tags);
+        gpa.free(self.txn_revoked);
         self.txn_at.deinit(gpa);
         gpa.free(self.exts);
         gpa.free(self.tree);
-        gpa.destroy(self.txn);
     }
 
     pub fn deinit(self: *Observer) void {
@@ -625,7 +624,6 @@ pub const Observer = struct {
         if (sup.maxlen > total) return error.Superblock;
         // Only the superblock's length is the journal: root inside may say less than the inode
         // holds, and the blocks past it are blocks like any other.
-        self.jmap = try self.gpa.alloc(u64, sup.maxlen);
         var runs: [64]JRun = undefined;
         var nruns: usize = 0;
         var at: u32 = 0;
@@ -634,7 +632,6 @@ pub const Observer = struct {
             const len: u32 = @intCast(@min(e.len, sup.maxlen - at));
             runs[nruns] = .{ .pblk = e.pblk, .len = len, .pos = at };
             nruns += 1;
-            for (0..len) |k| self.jmap[at + k] = e.pblk + k;
             at += len;
         }
         std.mem.sort(JRun, runs[0..nruns], {}, jrunLess);
@@ -643,8 +640,8 @@ pub const Observer = struct {
             if (runs[i - 1].pblk + runs[i - 1].len > runs[i].pblk) return error.Extent;
         }
         self.jruns = try self.gpa.dupe(JRun, runs[0..nruns]);
-        self.jslot = try self.gpa.alloc(?u32, sup.maxlen);
-        @memset(self.jslot, null);
+        self.jslot = try self.gpa.alloc(u32, sup.maxlen);
+        @memset(self.jslot, none);
         self.sup = sup;
         self.next_start = if (sup.start != 0) sup.start else sup.first;
         self.next_seq = sup.sequence;
@@ -657,6 +654,14 @@ pub const Observer = struct {
     fn fact(self: *Observer, commit: types.Tid, f: FileFact) void {
         const unchecked = if (self.sup) |s| !s.checksummed() else true;
         self.sink.emit(self.sink.ctx, .{ .fact = .{ .commit = commit, .fact = f, .checksum_unchecked = unchecked } });
+    }
+
+    /// The filesystem block of journal position `pos`, computed from `jruns`.
+    fn fsBlockOf(self: *const Observer, pos: u32) u64 {
+        for (self.jruns) |r| {
+            if (pos >= r.pos and pos - r.pos < r.len) return r.pblk + (pos - r.pos);
+        }
+        return 0;
     }
 
     /// The journal position of filesystem block `b`, if it is one.
@@ -686,20 +691,26 @@ pub const Observer = struct {
     // --- The hook.
 
     /// A write the guest landed: `bytes` from filesystem block `first`. A tail that is not a whole
-    /// block is a gap.
+    /// block is a gap. Contiguous `data=ordered` blocks for the same target coalesce into one fact.
     pub fn written(self: *Observer, first: u64, bytes: []const u8) void {
         const n = bytes.len / block_size;
         if (bytes.len % block_size != 0) self.gap(.{ .reason = .partial_block, .block = first + n });
         var commit_seen = false;
+        var pending: ?FileFact = null;
         for (0..n) |i| {
             const b = first + i;
             const data: *const Block = bytes[i * block_size ..][0..block_size];
             if (self.journalPos(b)) |pos| {
+                if (pending) |p| {
+                    self.fact(0, p);
+                    pending = null;
+                }
                 if (self.keepJournal(pos, data)) commit_seen = true;
                 continue;
             }
-            self.inPlace(b, data);
+            self.inPlace(b, data, &pending);
         }
+        if (pending) |p| self.fact(0, p);
         if (commit_seen) self.drain();
     }
 
@@ -714,7 +725,7 @@ pub const Observer = struct {
             // A transaction older than the next one is applied already: a block of it now is a
             // rewrite the kernel never makes.
             if (seqBefore(seq, self.next_seq)) {
-                self.gap(.{ .reason = .replayed_transaction, .block = self.jmap[pos], .commit = seq });
+                self.gap(.{ .reason = .replayed_transaction, .block = self.fsBlockOf(pos), .commit = seq });
                 return false;
             }
             if (self.skipping) {
@@ -738,10 +749,10 @@ pub const Observer = struct {
     /// full the transactions in flight do not fit in it: they are given up as a gap, and blocks
     /// up to `seq` are dropped until a descriptor of a later transaction comes.
     fn slotFor(self: *Observer, pos: u32, seq: u32) ?u32 {
-        if (self.jslot[pos]) |s| return s;
+        if (self.jslot[pos] != none) return self.jslot[pos];
         const s = self.jfree.pop() orelse blk: {
             if (!self.skipping) {
-                self.gap(.{ .reason = .table_full, .block = self.jmap[pos], .commit = seq });
+                self.gap(.{ .reason = .table_full, .block = self.fsBlockOf(pos), .commit = seq });
                 self.skipping = true;
                 self.stalled = false;
                 self.fresh = false;
@@ -759,13 +770,13 @@ pub const Observer = struct {
     fn superWritten(self: *Observer, data: *const Block) bool {
         const cur = self.sup orelse return false;
         const s = jbd2.Super.parse(data) orelse {
-            self.gap(.{ .reason = .journal, .block = self.jmap[0] });
+            self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
             return false;
         };
         // The kernel never changes the journal's shape while it is mounted: the shape read at the
         // start is kept, and the change is a gap.
         if (s.maxlen != cur.maxlen or s.first != cur.first or s.is64 != cur.is64 or s.csum_v2 != cur.csum_v2 or s.csum_v3 != cur.csum_v3 or s.seed != cur.seed) {
-            self.gap(.{ .reason = .journal, .block = self.jmap[0] });
+            self.gap(.{ .reason = .journal, .block = self.fsBlockOf(0) });
             return false;
         }
         if (self.fresh) {
@@ -807,7 +818,8 @@ pub const Observer = struct {
     fn get(ctx: *anyopaque, pos: u32) ?*const Block {
         const self: *Observer = @ptrCast(@alignCast(ctx));
         if (pos >= self.jslot.len) return null;
-        const s = self.jslot[pos] orelse return null;
+        const s = self.jslot[pos];
+        if (s == none) return null;
         return &self.jcache[s].data;
     }
 
@@ -817,8 +829,9 @@ pub const Observer = struct {
 
     fn forget(self: *Observer, pos: u32) void {
         if (pos >= self.jslot.len) return;
-        const s = self.jslot[pos] orelse return;
-        self.jslot[pos] = null;
+        const s = self.jslot[pos];
+        if (s == none) return;
+        self.jslot[pos] = none;
         self.jcache[s].live = false;
         self.jfree.appendAssumeCapacity(s);
     }
@@ -875,9 +888,9 @@ pub const Observer = struct {
                 if (resyncs == resyncs_max or !self.resync()) return;
                 resyncs += 1;
             }
-            switch (jbd2.parseTxn(&sup, self.source(), self.next_start, self.next_seq, self.txn)) {
+            switch (jbd2.parseTxnInto(&sup, self.source(), self.next_start, self.next_seq, self.txn_tags, self.txn_revoked, &self.txn)) {
                 .done => {
-                    self.apply(self.txn);
+                    self.apply(&self.txn);
                     self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
                     self.forgetTxn(&sup, self.txn.start, self.txn.blocks_read);
                     self.next_start = self.txn.end;
@@ -898,7 +911,7 @@ pub const Observer = struct {
     fn tryClean(self: *Observer, sup: *const jbd2.Super) bool {
         const tries = [_][2]u32{ .{ self.next_start, self.next_seq +% 1 }, .{ sup.first, self.next_seq }, .{ sup.first, self.next_seq +% 1 } };
         for (tries) |t| {
-            switch (jbd2.parseTxn(sup, self.source(), t[0], t[1], self.txn)) {
+            switch (jbd2.parseTxnInto(sup, self.source(), t[0], t[1], self.txn_tags, self.txn_revoked, &self.txn)) {
                 .done => {
                     self.next_start = t[0];
                     self.next_seq = t[1];
@@ -947,37 +960,79 @@ pub const Observer = struct {
         return true;
     }
 
-    fn seqBefore(a: u32, b: u32) bool {
-        const d: i32 = @bitCast(a -% b);
-        return d < 0;
-    }
+    const seqBefore = jbd2.seqBefore;
 
     // --- Writes in place.
 
-    fn inPlace(self: *Observer, b: u64, data: *const Block) void {
+    fn sameInPlaceTarget(a_op: types.FileOp, a_file: ?types.FileKey, b_op: types.FileOp, b_file: ?types.FileKey) bool {
+        const op_eq = switch (a_op) {
+            .write => switch (b_op) {
+                .write => true,
+                .create, .change, .unowned, .link, .unlink, .rename => false,
+            },
+            .unowned => switch (b_op) {
+                .unowned => true,
+                .create, .write, .change, .link, .unlink, .rename => false,
+            },
+            .create, .change, .link, .unlink, .rename => false,
+        };
+        if (!op_eq) return false;
+        if (a_file) |af| {
+            const bf = b_file orelse return false;
+            return af.eql(bf);
+        }
+        return b_file == null;
+    }
+
+    fn inPlace(self: *Observer, b: u64, data: *const Block, pending: *?FileFact) void {
         // A block with a committed copy is the checkpoint writing it, whatever table holds it:
         // the copy is let go once the disk holds the same bytes.
         if (self.shadow_at.get(b)) |s| {
             // Bytes no commit holds: the committed copy stays, for every later read of the block.
             if (!std.mem.eql(u8, &self.shadows[s].data, data)) {
-                if (!self.superWrite(b, data)) self.gap(.{ .reason = .metadata_outside_journal, .block = b });
+                if (!self.superWrite(b, data)) {
+                    if (pending.*) |p| {
+                        self.fact(0, p);
+                        pending.* = null;
+                    }
+                    self.gap(.{ .reason = .metadata_outside_journal, .block = b });
+                }
                 return;
             }
             self.dropShadow(b);
             return;
         }
         if (self.isMetadata(b)) {
-            if (!self.superWrite(b, data)) self.gap(.{ .reason = .metadata_outside_journal, .block = b });
+            if (!self.superWrite(b, data)) {
+                if (pending.*) |p| {
+                    self.fact(0, p);
+                    pending.* = null;
+                }
+                self.gap(.{ .reason = .metadata_outside_journal, .block = b });
+            }
             return;
         }
-        var f: FileFact = .{ .op = .unowned };
-        if (self.owners.lookup(b)) |o| {
-            f.op = .write;
-            f.file = .{ .dev = self.dev, .ino = o.ino, .gen = o.gen };
+        const owner: ?types.FileKey = if (self.owners.lookup(b)) |o| .{ .dev = self.dev, .ino = o.ino, .gen = o.gen } else null;
+        const op: types.FileOp = if (owner != null) .write else .unowned;
+        if (pending.*) |*p| {
+            if (sameInPlaceTarget(p.op, p.file, op, owner)) {
+                const last = &p.ranges[p.range_count - 1];
+                if (last.start + last.len == b) {
+                    last.len += 1;
+                    return;
+                }
+                if (p.range_count < p.ranges.len) {
+                    p.ranges[p.range_count] = .{ .start = b, .len = 1 };
+                    p.range_count += 1;
+                    return;
+                }
+            }
+            self.fact(0, p.*);
         }
+        var f: FileFact = .{ .op = op, .file = owner };
         f.ranges[0] = .{ .start = b, .len = 1 };
         f.range_count = 1;
-        self.fact(0, f);
+        pending.* = f;
     }
 
     /// Whether `data`, written in place at `b`, is the kernel's own write of the primary
@@ -1064,7 +1119,7 @@ pub const Observer = struct {
 
     // --- Transactions.
 
-    fn apply(self: *Observer, t: *const jbd2.Txn) void {
+    fn apply(self: *Observer, t: *const jbd2.TxnView) void {
         self.created_count = 0;
         // A block revoked was freed: its committed copy is no longer the filesystem's.
         for (t.revokeSlice()) |r| self.dropShadow(r);
@@ -1109,10 +1164,7 @@ pub const Observer = struct {
 
     /// Inode `ino` as the transaction being applied leaves it.
     fn inode(self: *Observer, ino: u32) Error!ext4.Inode {
-        const loc = try self.geo.inodeLoc(ino);
-        var b: Block = undefined;
-        try self.layered().get(loc.block, &b);
-        return ext4.Inode.parse(b[loc.off..][0..self.geo.inode_size]);
+        return ext4.readInode(&self.geo, self.layered(), ino);
     }
 
     fn inodeBlock(self: *Observer, seq: u32, b: u64, first: u32, old: *const Block, new: *const Block) void {
@@ -2118,4 +2170,33 @@ test "a name of 200 bytes is said whole, with no gap" {
     try testing.expectEqual(@as(usize, 0), r.gapsOf(.name_too_long));
     const f = r.rec.find(.create) orelse return error.TestUnexpectedResult;
     try testing.expectEqualSlices(u8, &long, f.entry.?.name.slice());
+}
+
+test "B1: contiguous data=ordered write larger than 1 MiB coalesces into one fact" {
+    const blocks = 400;
+    const r = try Rig.init(blocks, true);
+    defer r.deinit();
+    var obs = try r.observer(.{});
+    defer obs.deinit();
+    // Create file 11 owning 300 contiguous blocks starting at block 40 (>1 MiB).
+    image.writeInodeExtents(r.logical, 11, 0x81A4, 300 * block_size, 1, &.{.{ 40, 300 }}, 5);
+    image.setInodeUsed(r.logical, 11, true);
+    for (40..340) |b| image.setBlockUsed(r.logical, b, true);
+    try image.addEntry(r.logical, image.root_block, 11, "big.bin", 1);
+    var j: image.Journal = .{};
+    try j.commit(r.logical, r.disk, &.{ image.inodeBlock(11), image.root_block }, &r.touched, testing.allocator);
+    r.feed(&obs, &.{});
+    r.rec.events.clearRetainingCapacity();
+
+    const payload = try testing.allocator.alloc(u8, 300 * block_size);
+    defer testing.allocator.free(payload);
+    @memset(payload, 0xAB);
+    obs.written(40, payload);
+
+    try testing.expectEqual(@as(usize, 0), r.rec.gaps());
+    try testing.expectEqual(@as(usize, 1), r.facts(.write));
+    const w = r.rec.find(.write) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u8, 1), w.range_count);
+    try testing.expectEqual(@as(u64, 40), w.ranges[0].start);
+    try testing.expectEqual(@as(u64, 300), w.ranges[0].len);
 }

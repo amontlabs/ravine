@@ -163,18 +163,7 @@ pub const Fs = struct {
 
     /// The inode named `name` in directory `dir`, or null.
     pub fn lookup(self: *Fs, dir: u32, name: []const u8) Error!?u32 {
-        const Find = struct {
-            name: []const u8,
-            found: ?u32 = null,
-            fn visit(f: *@This(), _: u64, e: ext4.Dirent) Error!bool {
-                if (!std.mem.eql(u8, e.name, f.name)) return false;
-                f.found = e.ino;
-                return true;
-            }
-        };
-        var f: Find = .{ .name = name };
-        try self.entries(dir, &f, Find.visit);
-        return f.found;
+        return try ext4.lookupDir(self.geo, self.reader, dir, name, dir_blocks_max);
     }
 
     /// The inode at `path` under `dir`, or null when a part is missing.
@@ -423,10 +412,12 @@ pub const Fs = struct {
     /// Reads every regular file in the order of its blocks and overwrites each token and private
     /// key in it, also those that run from one block into another wherever on the disk the two
     /// lie. It runs before the pass over the disk in its own order, which would cut a token at the
-    /// end of a block and leave its rest in the file's next block.
-    pub fn fileOrderPass(self: *Fs, tokens: []const []const u8) Error!void {
+    /// end of a block and leave its rest in the file's next block. Interior blocks of contiguous
+    /// extents (`len > look_blocks`) are marked in `clean` so the physical pass can skip them.
+    pub fn fileOrderPass(self: *Fs, tokens: []const []const u8, clean: ?*std.DynamicBitSetUnmanaged) Error!void {
         var bitmap: Block = undefined;
         var raw: Block = undefined;
+        var cached_blk: ?u64 = null;
         const stream = try self.gpa.create(Stream);
         defer self.gpa.destroy(stream);
         for (self.geo.groups, 0..) |g, gi| {
@@ -438,21 +429,36 @@ pub const Fs = struct {
                 // The orphan file, once checked whole, holds inode numbers under a checksum and no
                 // token: its blocks are not rewritten.
                 if (ino == self.orphan_file) continue;
-                const f = try self.load(ino, &raw);
-                switch (f.inode.kind()) {
+                const loc = try self.geo.inodeLoc(ino);
+                if (cached_blk != loc.block) {
+                    try self.reader.get(loc.block, &raw);
+                    cached_blk = loc.block;
+                }
+                const inode = try ext4.Inode.parse(raw[loc.off..][0..self.geo.inode_size]);
+                switch (inode.kind()) {
                     .file => {},
                     .dir, .link, .other => continue,
                 }
-                if (!f.inode.inUse()) continue;
+                if (!inode.inUse()) continue;
                 stream.n = 0;
                 stream.carry = .{};
                 stream.next = 0;
-                if (f.inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
-                    try self.blockMapPass(stream, tokens, &f.inode.iblock);
+                if (inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
+                    try self.blockMapPass(stream, tokens, &inode.iblock);
+                    try self.flush(stream, tokens, true);
                 } else {
-                    for (try self.extentsOf(&f.inode)) |e| try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
+                    const exts = try self.extentsOf(&inode);
+                    for (exts) |e| try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
+                    try self.flush(stream, tokens, true);
+                    if (clean) |c| {
+                        for (exts) |e| {
+                            if (e.len <= look_blocks) continue;
+                            if (e.pblk >= c.bit_length) continue;
+                            const end = @min(c.bit_length, @as(usize, @intCast(e.pblk + (e.len - look_blocks))));
+                            c.setRangeValue(.{ .start = @intCast(e.pblk), .end = end }, true);
+                        }
+                    }
                 }
-                try self.flush(stream, tokens, true);
             }
         }
     }
@@ -730,38 +736,86 @@ fn pemStart(window: []const u8, i: usize) bool {
     return printed;
 }
 
-/// Whether any of `tokens` starts in `window[0..starts]`, read through to the window's end. One
-/// pass for them all: 16 bytes at a time are held against the tokens' first bytes, and only where
-/// one matches are the tokens that start with it compared.
-fn anyTokenStarts(window: []const u8, starts: usize, tokens: []const []const u8) bool {
-    var first: [256]bool = @splat(false);
-    var bytes: [8]u8 = undefined;
-    var n: usize = 0;
+/// Single-pass 2-byte SIMD scan over `window[0..starts]`, returning the earliest position where
+/// any of `tokens` matches and the earliest position `>= pem_from` where `"-----BEGIN "` matches.
+fn scanFirst(window: []const u8, starts: usize, pem_from: usize, tokens: []const []const u8) struct { tok: ?usize, pem: ?usize } {
+    const begin = "-----BEGIN ";
+    var pairs: [8][2]u8 = undefined;
+    var npairs: usize = 0;
+    var can_pair_simd = true;
     for (tokens) |t| {
-        if (t.len == 0 or first[t[0]]) continue;
-        first[t[0]] = true;
-        if (n < bytes.len) bytes[n] = t[0];
-        n += 1;
+        if (t.len == 0) continue;
+        if (t.len < 2) {
+            can_pair_simd = false;
+            break;
+        }
+        const p = [2]u8{ t[0], t[1] };
+        const seen = for (pairs[0..npairs]) |q| {
+            if (q[0] == p[0] and q[1] == p[1]) break true;
+        } else false;
+        if (seen) continue;
+        if (npairs == pairs.len) {
+            can_pair_simd = false;
+            break;
+        }
+        pairs[npairs] = p;
+        npairs += 1;
     }
-    if (n == 0) return false;
+    if (!can_pair_simd) {
+        return .{
+            .tok = if (tokens.len > 0 and starts > 0) 0 else null,
+            .pem = if (pem_from < starts) pem_from else null,
+        };
+    }
+
+    var first_tok: ?usize = null;
+    var first_pem: ?usize = null;
+    const want_tok = npairs > 0;
+    const want_pem = pem_from < starts;
+    if (!want_tok and !want_pem) return .{ .tok = null, .pem = null };
+
     const lanes = 16;
     const V = @Vector(lanes, u8);
-    var i: usize = 0;
-    if (n <= bytes.len) {
-        while (i + lanes <= starts) : (i += lanes) {
-            const v: V = window[i..][0..lanes].*;
-            var hit: V = @splat(0);
-            for (bytes[0..n]) |b| hit |= @select(u8, v == @as(V, @splat(b)), @as(V, @splat(1)), @as(V, @splat(0)));
-            if (@reduce(.Or, hit) == 0) continue;
-            for (i..i + lanes) |k| {
-                if (first[window[k]] and tokenAt(window, k, tokens)) return true;
+    const VB = @Vector(lanes, bool);
+    const dash_v: V = @splat('-');
+    var i: usize = if (want_tok) 0 else pem_from;
+    while (i + lanes <= starts and i + lanes + 1 <= window.len) : (i += lanes) {
+        const need_tok = want_tok and first_tok == null;
+        const need_pem = want_pem and first_pem == null and i + lanes > pem_from;
+        if (!need_tok and !need_pem) break;
+        const v0: V = window[i..][0..lanes].*;
+        const v1: V = window[i + 1 ..][0..lanes].*;
+        if (need_tok) {
+            var hit: VB = @splat(false);
+            for (pairs[0..npairs]) |p| {
+                hit = hit | ((v0 == @as(V, @splat(p[0]))) & (v1 == @as(V, @splat(p[1]))));
+            }
+            var bits: u16 = @bitCast(hit);
+            while (bits != 0) : (bits &= bits - 1) {
+                const k = i + @ctz(bits);
+                if (tokenAt(window, k, tokens)) {
+                    first_tok = k;
+                    break;
+                }
+            }
+        }
+        if (need_pem) {
+            const phit: VB = (v0 == dash_v) & (v1 == dash_v);
+            var pbits: u16 = @bitCast(phit);
+            while (pbits != 0) : (pbits &= pbits - 1) {
+                const k = i + @ctz(pbits);
+                if (k >= pem_from and std.mem.startsWith(u8, window[k..], begin)) {
+                    first_pem = k;
+                    break;
+                }
             }
         }
     }
     while (i < starts) : (i += 1) {
-        if (first[window[i]] and tokenAt(window, i, tokens)) return true;
+        if (want_tok and first_tok == null and tokenAt(window, i, tokens)) first_tok = i;
+        if (want_pem and first_pem == null and i >= pem_from and std.mem.startsWith(u8, window[i..], begin)) first_pem = i;
     }
-    return false;
+    return .{ .tok = first_tok, .pem = first_pem };
 }
 
 fn tokenAt(window: []const u8, i: usize, tokens: []const []const u8) bool {
@@ -771,22 +825,10 @@ fn tokenAt(window: []const u8, i: usize, tokens: []const []const u8) bool {
     return false;
 }
 
-/// Overwrites every token and private key that starts in `window[0..starts]`, reading what
-/// follows up to the window's end, and first the rest of a key `carry` says runs on into it.
-/// `final` says no window follows. Marks the blocks it changed in `dirty`; returns whether any.
-pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
-    // Nothing starts in bytes that are all zero, and most of a disk is.
-    if (!carry.active and std.mem.allEqual(u8, window[0..starts], 0)) return false;
+fn wipeTokensFrom(window: []u8, starts: usize, from: usize, tokens: []const []const u8, dirty: []bool) bool {
     var any = false;
-    var from: usize = 0;
-    if (carry.active) {
-        from = try wipePem(window, carry.at, final, dirty, carry);
-        any = true;
-    }
-    // A token's bytes are never zero and a wipe writes only zeros: where no token starts in the
-    // window as read, none starts after any wipe, and the scan of each token in turn is skipped.
-    if (anyTokenStarts(window, starts, tokens)) for (tokens) |t| {
-        var at: usize = 0;
+    for (tokens) |t| {
+        var at: usize = from;
         while (at < starts) {
             const i = std.mem.indexOfPos(u8, window, at, t) orelse break;
             if (i >= starts) break;
@@ -796,17 +838,17 @@ pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirt
             any = true;
             at = end;
         }
-    };
+    }
+    return any;
+}
+
+fn wipePemsFrom(window: []u8, starts: usize, pem_at: usize, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
     const begin = "-----BEGIN ";
+    var any = false;
+    var from = pem_at;
     while (from < starts and !carry.active) {
-        // The next "-----BEGIN " from `from`: each dash in turn, found a vector at a time.
-        const i = blk: {
-            var d = from;
-            while (std.mem.indexOfScalarPos(u8, window[0..starts], d, '-')) |dash| : (d = dash + 1) {
-                if (std.mem.startsWith(u8, window[dash..], begin)) break :blk dash;
-            }
-            break;
-        };
+        const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
+        if (i >= starts) break;
         if (!pemStart(window, i)) {
             from = i + begin.len;
             continue;
@@ -814,6 +856,26 @@ pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirt
         carry.wiped = 0;
         from = try wipePem(window, i, final, dirty, carry);
         any = true;
+    }
+    return any;
+}
+
+/// Overwrites every token and private key that starts in `window[0..starts]`, reading what
+/// follows up to the window's end, and first the rest of a key `carry` says runs on into it.
+/// `final` says no window follows. Marks the blocks it changed in `dirty`; returns whether any.
+pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
+    var any = false;
+    var from: usize = 0;
+    if (carry.active) {
+        from = try wipePem(window, carry.at, final, dirty, carry);
+        any = true;
+    }
+    const first = scanFirst(window, starts, if (carry.active) starts else from, tokens);
+    if (first.tok) |tok_from| {
+        if (wipeTokensFrom(window, starts, tok_from, tokens, dirty)) any = true;
+    }
+    if (first.pem) |pem_at| {
+        if (try wipePemsFrom(window, starts, pem_at, dirty, carry, final)) any = true;
     }
     return any;
 }
@@ -834,30 +896,8 @@ fn scrubWindowRef(window: []u8, starts: usize, tokens: []const []const u8, dirty
         from = try wipePem(window, carry.at, final, dirty, carry);
         any = true;
     }
-    for (tokens) |t| {
-        var at: usize = 0;
-        while (at < starts) {
-            const i = std.mem.indexOfPos(u8, window, at, t) orelse break;
-            if (i >= starts) break;
-            var end = i + t.len;
-            while (end < window.len and end - i < t.len + token_span_max and tokenChar(window[end])) end += 1;
-            wipe(window, i, end, dirty);
-            any = true;
-            at = end;
-        }
-    }
-    const begin = "-----BEGIN ";
-    while (from < starts and !carry.active) {
-        const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
-        if (i >= starts) break;
-        if (!pemStart(window, i)) {
-            from = i + begin.len;
-            continue;
-        }
-        carry.wiped = 0;
-        from = try wipePem(window, i, final, dirty, carry);
-        any = true;
-    }
+    if (wipeTokensFrom(window, starts, 0, tokens, dirty)) any = true;
+    if (try wipePemsFrom(window, starts, from, dirty, carry, final)) any = true;
     return any;
 }
 

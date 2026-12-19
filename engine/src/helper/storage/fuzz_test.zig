@@ -110,13 +110,16 @@ fn fuzzJournal(_: void, smith: *Smith) anyerror!void {
     if (in.data.len < bs) return;
     const sup = jbd2.Super.parse(in.data[0..bs]) orelse return;
     var src: JournalSrc = .{ .blocks = in.data };
-    const t = try gpa.create(jbd2.Txn);
-    defer gpa.destroy(t);
+    var tags: [24]jbd2.Tag = undefined;
+    const rev_cap = @min(@as(usize, sup.maxlen) * (bs / 4), 24 * (bs / 4));
+    const revoked = try gpa.alloc(u64, rev_cap);
+    defer gpa.free(revoked);
+    var t: jbd2.TxnView = .{};
     const start: u32 = @intCast(in.knob % sup.maxlen);
-    const r = jbd2.parseTxn(&sup, .{ .ctx = &src, .get = JournalSrc.get }, start, sup.sequence, t);
+    const r = jbd2.parseTxnInto(&sup, .{ .ctx = &src, .get = JournalSrc.get }, start, sup.sequence, &tags, revoked, &t);
     switch (r) {
         .done => {
-            try testing.expect(t.tag_count <= jbd2.tags_max and t.revoke_count <= jbd2.revokes_max);
+            try testing.expect(t.tag_count <= tags.len and t.revoke_count <= revoked.len);
             try testing.expect(t.blocks_read <= sup.maxlen);
             for (t.tagSlice()) |tag| try testing.expect(tag.pos < sup.maxlen);
         },
@@ -323,7 +326,7 @@ fn runDeltaModelSeed(alloc: std.mem.Allocator, seed: usize) !void {
                             // Released: every block it changes has its copy on the drive.
                             if (store.open) |o| {
                                 for (q.off / bs..(q.off + q.len) / bs) |b| {
-                                    try testing.expect(o.copied.isSet(b) and !o.unflushed.isSet(b));
+                                    try testing.expect(o.copied.isSet(b) and !o.isUnflushed(b));
                                 }
                             }
                             try store.land(q.id, q.bytes);

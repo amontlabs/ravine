@@ -346,67 +346,10 @@ threadlocal var account_buf: [account_max]u8 = undefined;
 /// The claim of OpenAI's access tokens that holds the ChatGPT account.
 const auth_claim = "https://api.openai.com/auth";
 
-const ClaimKey = enum {
-    unknown,
-    @"https://api.openai.com/auth",
-    chatgpt_account_id,
-};
-
 comptime {
     // The walker drops a key longer than it keeps: the claim's name must fit.
     std.debug.assert(auth_claim.len <= walk.key_max);
 }
-
-/// Reads the one account id a token's payload names, and refuses any doubt about which.
-const ClaimReader = struct {
-    w: Walker = undefined,
-    id: [account_max]u8 = undefined,
-    len: usize = 0,
-    /// A string's pieces are being taken.
-    taking: bool = false,
-    found: u32 = 0,
-    /// The id was long, not a string, or written twice: no account.
-    refused: bool = false,
-
-    const Walker = walk.Walker(ClaimKey, ClaimReader);
-
-    pub fn value(self: *ClaimReader, w: *Walker, v: walk.Value) void {
-        if (!walk.is(ClaimKey, w.path(), &.{ .@"https://api.openai.com/auth", .chatgpt_account_id })) return;
-        // Arrays are left out of a path: the claim and the id are each an object's member, so
-        // two containers are open, the root and the claim.
-        if (w.depth != 2) {
-            if (v.carries()) self.refused = true;
-            return;
-        }
-        switch (v) {
-            .string => |piece| {
-                if (!self.taking) {
-                    self.taking = true;
-                    self.found += 1;
-                    self.len = 0;
-                }
-                if (piece.bytes.len > account_max - self.len) {
-                    self.refused = true;
-                } else {
-                    @memcpy(self.id[self.len..][0..piece.bytes.len], piece.bytes);
-                    self.len += piece.bytes.len;
-                }
-                if (piece.last) self.taking = false;
-            },
-            .begin, .number, .bool => self.refused = true,
-            .end, .null => {},
-        }
-    }
-
-    pub fn raw(_: *ClaimReader, _: []const u8) void {}
-
-    pub fn twice(self: *ClaimReader, key: ClaimKey) void {
-        switch (key) {
-            .unknown => {},
-            .@"https://api.openai.com/auth", .chatgpt_account_id => self.refused = true,
-        }
-    }
-};
 
 /// The token a credential carries: the whole value, or what follows `Bearer ` (one space, the
 /// scheme in any case). The relay hands the value trimmed; any other space is in no token.
@@ -464,256 +407,138 @@ pub fn canonicalB64(seg: []const u8) bool {
     };
 }
 
-/// Decodes a canonical base64url segment into `buf`.
-fn decodeSegment(seg: []const u8, buf: []u8) ?[]const u8 {
-    if (!canonicalB64(seg)) return null;
-    const b64 = std.base64.url_safe_no_pad.Decoder;
-    const size = b64.calcSizeForSlice(seg) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return null,
+fn StringClaim(comptime max_len: usize) type {
+    return struct {
+        buf: [max_len]u8 = undefined,
+        len: usize = 0,
+        taking: bool = false,
+        found: u32 = 0,
+        refused: bool = false,
+
+        fn take(self: *@This(), depth: usize, want_depth: usize, v: walk.Value) void {
+            if (depth != want_depth) {
+                if (v.carries()) self.refused = true;
+                return;
+            }
+            switch (v) {
+                .string => |piece| {
+                    if (!self.taking) {
+                        self.taking = true;
+                        self.found += 1;
+                        self.len = 0;
+                    }
+                    if (piece.bytes.len > max_len - self.len) {
+                        self.refused = true;
+                    } else {
+                        @memcpy(self.buf[self.len..][0..piece.bytes.len], piece.bytes);
+                        self.len += piece.bytes.len;
+                    }
+                    if (piece.last) self.taking = false;
+                },
+                .begin, .number, .bool => self.refused = true,
+                .end, .null => {},
+            }
+        }
+
+        fn slice(self: *const @This()) ?[]const u8 {
+            if (self.refused or self.found != 1 or self.taking or self.len == 0) return null;
+            return self.buf[0..self.len];
+        }
     };
-    if (size > buf.len) return null;
-    b64.decode(buf[0..size], seg) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return null,
-    };
-    return buf[0..size];
 }
 
-const HeaderKey = enum { unknown, alg };
+/// Reads `header.alg` and the one account id `Spec.paths` names from a streaming JWT reader,
+/// refusing duplicate keys, array wrappers, non-strings, empty values, or values past `account_max`.
+fn ClaimSink(comptime Spec: type) type {
+    return struct {
+        const Self = @This();
+        const Key = Spec.Key;
+        const Walker = walk.Walker(Key, Self);
 
-/// Reads the one `alg` a token's header names, as `ClaimReader` reads the account.
-const HeaderReader = struct {
-    w: Walker = undefined,
-    alg: [32]u8 = undefined,
-    len: usize = 0,
-    taking: bool = false,
-    found: u32 = 0,
-    refused: bool = false,
+        w: Walker = undefined,
+        alg: StringClaim(32) = .{},
+        claim: StringClaim(account_max) = .{},
 
-    const Walker = walk.Walker(HeaderKey, HeaderReader);
-
-    pub fn value(self: *HeaderReader, w: *Walker, v: walk.Value) void {
-        if (!walk.is(HeaderKey, w.path(), &.{.alg})) return;
-        if (w.depth != 1) {
-            if (v.carries()) self.refused = true;
-            return;
-        }
-        switch (v) {
-            .string => |piece| {
-                if (!self.taking) {
-                    self.taking = true;
-                    self.found += 1;
-                    self.len = 0;
+        pub fn value(self: *Self, w: *Walker, v: walk.Value) void {
+            const p = w.path();
+            if (walk.is(Key, p, &.{ .header, .alg })) {
+                self.alg.take(w.depth, 2, v);
+                return;
+            }
+            inline for (Spec.paths) |target| {
+                if (walk.is(Key, p, target)) {
+                    self.claim.take(w.depth, target.len, v);
+                    return;
                 }
-                if (piece.bytes.len > self.alg.len - self.len) {
-                    self.refused = true;
-                } else {
-                    @memcpy(self.alg[self.len..][0..piece.bytes.len], piece.bytes);
-                    self.len += piece.bytes.len;
-                }
-                if (piece.last) self.taking = false;
-            },
-            .begin, .number, .bool, .null => self.refused = true,
-            .end => {},
+            }
         }
-    }
 
-    pub fn raw(_: *HeaderReader, _: []const u8) void {}
+        pub fn raw(_: *Self, _: []const u8) void {}
 
-    pub fn twice(self: *HeaderReader, key: HeaderKey) void {
-        switch (key) {
-            .unknown => {},
-            .alg => self.refused = true,
+        pub fn twice(self: *Self, key: Key) void {
+            if (self.w.n_keys == 0) return;
+            switch (self.w.keys[0]) {
+                .header => switch (key) {
+                    .alg => self.alg.refused = true,
+                    else => {},
+                },
+                .payload => switch (key) {
+                    .unknown, .header, .payload, .alg => {},
+                    else => self.claim.refused = true,
+                },
+                else => {},
+            }
         }
-    }
-};
-
-/// Whether a token's header names one signing algorithm, and not `none`.
-fn signedHeader(json_text: []const u8) bool {
-    var h: HeaderReader = .{};
-    h.w = HeaderReader.Walker.init(&h);
-    h.w.feed(json_text) catch |err| switch (err) {
-        error.Syntax, error.TooDeep, error.NumberTooLong => return false,
     };
-    h.w.finish() catch |err| switch (err) {
-        error.Syntax, error.TooDeep, error.NumberTooLong => return false,
-    };
-    if (h.refused or h.found != 1 or h.taking or h.len == 0 or h.w.loneHalves() > 0) return false;
-    return !std.ascii.eqlIgnoreCase(h.alg[0..h.len], "none");
 }
 
-/// The ChatGPT account id an access token (a JWT) names, copied into `out`; null when the
-/// credential is no such token, names none, or names one in a way two readers could read apart.
-///
-/// The token is read strictly: three segments of canonical base64url, a header that names a
-/// signing algorithm other than `none`, and a payload of valid UTF-8 JSON with no UTF-16 half
-/// alone. Its signature is not checked here, and need not be for what this answer decides,
-/// which is only whether a request may carry the token to OpenAI's hosts: OpenAI checks it. A
-/// token made up or changed inside the computer to name this computer's account fails there
-/// (401) and carries nothing out, and a real token of another account carries that account's
-/// id, signed, which matches no sign-in of this computer and is refused at the boundary.
-/// Decodes and validates a signed JWT's payload into `json_buf` under the strict rules shared
-/// across all providers (three canonical base64url segments, signed `alg != none`, valid UTF-8).
-fn jwtPayload(credential: []const u8, json_buf: *[token_max]u8) ?[]const u8 {
+/// Extracts `Spec`'s account id from a strictly formatted signed JWT (`alg != none`, three
+/// canonical base64url segments, valid UTF-8 JSON objects with no lone UTF-16 surrogates).
+fn extractJwtClaims(comptime Spec: type, credential: []const u8, out: *[account_max]u8) ?[]const u8 {
     const token = tokenOf(credential);
     if (token.len == 0 or token.len > token_max) return null;
-    if (std.mem.count(u8, token, ".") != 2) return null;
-    var parts = std.mem.splitScalar(u8, token, '.');
-    const header_seg = parts.next() orelse return null;
-    const payload_seg = parts.next() orelse return null;
-    const signature_seg = parts.next() orelse return null;
-    if (!canonicalB64(signature_seg)) return null;
-    const header = decodeSegment(header_seg, json_buf) orelse return null;
-    if (!std.unicode.utf8ValidateSlice(header) or !signedHeader(header)) return null;
-    const payload = decodeSegment(payload_seg, json_buf) orelse return null;
-    if (!std.unicode.utf8ValidateSlice(payload)) return null;
-    return payload;
+    var sink: ClaimSink(Spec) = .{};
+    sink.w = ClaimSink(Spec).Walker.init(&sink);
+    var jwt: dec.jwt_claim.Reader = .{};
+    jwt.feed(token, &sink.w) catch |err| switch (err) {
+        error.Malformed, error.TooLong, error.Syntax, error.TooDeep, error.NumberTooLong => return null,
+    };
+    jwt.finish(&sink.w) catch |err| switch (err) {
+        error.Malformed, error.TooLong, error.Syntax, error.TooDeep, error.NumberTooLong => return null,
+    };
+    if (jwt.loneHalves() > 0 or sink.w.loneHalves() > 0) return null;
+    const alg = sink.alg.slice() orelse return null;
+    if (std.ascii.eqlIgnoreCase(alg, "none")) return null;
+    const id = sink.claim.slice() orelse return null;
+    @memcpy(out[0..id.len], id);
+    return out[0..id.len];
 }
 
-const AnthropicClaimKey = enum { unknown, org_uuid, account_uuid };
-
-const AnthropicClaimReader = struct {
-    w: Walker = undefined,
-    id: [account_max]u8 = undefined,
-    len: usize = 0,
-    taking: bool = false,
-    found: u32 = 0,
-    refused: bool = false,
-
-    const Walker = walk.Walker(AnthropicClaimKey, AnthropicClaimReader);
-
-    pub fn value(self: *AnthropicClaimReader, w: *Walker, v: walk.Value) void {
-        if (!walk.is(AnthropicClaimKey, w.path(), &.{.org_uuid}) and !walk.is(AnthropicClaimKey, w.path(), &.{.account_uuid})) return;
-        if (w.depth != 1) {
-            if (v.carries()) self.refused = true;
-            return;
-        }
-        switch (v) {
-            .string => |piece| {
-                if (!self.taking) {
-                    self.taking = true;
-                    self.found += 1;
-                    self.len = 0;
-                }
-                if (piece.bytes.len > account_max - self.len) {
-                    self.refused = true;
-                } else {
-                    @memcpy(self.id[self.len..][0..piece.bytes.len], piece.bytes);
-                    self.len += piece.bytes.len;
-                }
-                if (piece.last) self.taking = false;
-            },
-            .begin, .number, .bool => self.refused = true,
-            .end, .null => {},
-        }
-    }
-
-    pub fn raw(_: *AnthropicClaimReader, _: []const u8) void {}
-
-    pub fn twice(self: *AnthropicClaimReader, key: AnthropicClaimKey) void {
-        switch (key) {
-            .unknown => {},
-            .org_uuid, .account_uuid => self.refused = true,
-        }
-    }
+const ChatgptSpec = struct {
+    const Key = enum { unknown, header, payload, alg, @"https://api.openai.com/auth", chatgpt_account_id };
+    const paths = &[_][]const Key{&.{ .payload, .@"https://api.openai.com/auth", .chatgpt_account_id }};
 };
 
-const GeminiClaimKey = enum { unknown, sub };
+const AnthropicSpec = struct {
+    const Key = enum { unknown, header, payload, alg, org_uuid, account_uuid };
+    const paths = &[_][]const Key{ &.{ .payload, .org_uuid }, &.{ .payload, .account_uuid } };
+};
 
-const GeminiClaimReader = struct {
-    w: Walker = undefined,
-    id: [account_max]u8 = undefined,
-    len: usize = 0,
-    taking: bool = false,
-    found: u32 = 0,
-    refused: bool = false,
-
-    const Walker = walk.Walker(GeminiClaimKey, GeminiClaimReader);
-
-    pub fn value(self: *GeminiClaimReader, w: *Walker, v: walk.Value) void {
-        if (!walk.is(GeminiClaimKey, w.path(), &.{.sub})) return;
-        if (w.depth != 1) {
-            if (v.carries()) self.refused = true;
-            return;
-        }
-        switch (v) {
-            .string => |piece| {
-                if (!self.taking) {
-                    self.taking = true;
-                    self.found += 1;
-                    self.len = 0;
-                }
-                if (piece.bytes.len > account_max - self.len) {
-                    self.refused = true;
-                } else {
-                    @memcpy(self.id[self.len..][0..piece.bytes.len], piece.bytes);
-                    self.len += piece.bytes.len;
-                }
-                if (piece.last) self.taking = false;
-            },
-            .begin, .number, .bool => self.refused = true,
-            .end, .null => {},
-        }
-    }
-
-    pub fn raw(_: *GeminiClaimReader, _: []const u8) void {}
-
-    pub fn twice(self: *GeminiClaimReader, key: GeminiClaimKey) void {
-        switch (key) {
-            .unknown => {},
-            .sub => self.refused = true,
-        }
-    }
+const GeminiSpec = struct {
+    const Key = enum { unknown, header, payload, alg, sub };
+    const paths = &[_][]const Key{&.{ .payload, .sub }};
 };
 
 pub fn chatgptAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8 {
-    var json_buf: [token_max]u8 = undefined;
-    const payload = jwtPayload(credential, &json_buf) orelse return null;
-    var claims: ClaimReader = .{};
-    claims.w = ClaimReader.Walker.init(&claims);
-    claims.w.feed(payload) catch |err| switch (err) {
-        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
-    };
-    claims.w.finish() catch |err| switch (err) {
-        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
-    };
-    if (claims.refused or claims.found != 1 or claims.taking or claims.len == 0) return null;
-    if (claims.w.loneHalves() > 0) return null;
-    @memcpy(out[0..claims.len], claims.id[0..claims.len]);
-    return out[0..claims.len];
+    return extractJwtClaims(ChatgptSpec, credential, out);
 }
 
 pub fn anthropicAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8 {
-    var json_buf: [token_max]u8 = undefined;
-    const payload = jwtPayload(credential, &json_buf) orelse return null;
-    var claims: AnthropicClaimReader = .{};
-    claims.w = AnthropicClaimReader.Walker.init(&claims);
-    claims.w.feed(payload) catch |err| switch (err) {
-        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
-    };
-    claims.w.finish() catch |err| switch (err) {
-        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
-    };
-    if (claims.refused or claims.found != 1 or claims.taking or claims.len == 0) return null;
-    if (claims.w.loneHalves() > 0) return null;
-    @memcpy(out[0..claims.len], claims.id[0..claims.len]);
-    return out[0..claims.len];
+    return extractJwtClaims(AnthropicSpec, credential, out);
 }
 
 pub fn geminiAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8 {
-    var json_buf: [token_max]u8 = undefined;
-    const payload = jwtPayload(credential, &json_buf) orelse return null;
-    var claims: GeminiClaimReader = .{};
-    claims.w = GeminiClaimReader.Walker.init(&claims);
-    claims.w.feed(payload) catch |err| switch (err) {
-        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
-    };
-    claims.w.finish() catch |err| switch (err) {
-        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
-    };
-    if (claims.refused or claims.found != 1 or claims.taking or claims.len == 0) return null;
-    if (claims.w.loneHalves() > 0) return null;
-    @memcpy(out[0..claims.len], claims.id[0..claims.len]);
-    return out[0..claims.len];
+    return extractJwtClaims(GeminiSpec, credential, out);
 }
 
 // ---------------------------------------------------------------------------------------------

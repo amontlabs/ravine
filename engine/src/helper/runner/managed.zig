@@ -91,20 +91,8 @@ const linux_roots_candidates = [_][:0]const u8{
     "/etc/ssl/cert.pem",
 };
 
-fn rootsFileAt(path: [:0]const u8) bool {
-    const info = sys.stat(path) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
-    };
-    return switch (info.kind) {
-        .file, .symlink => true,
-        .directory, .socket, .other => false,
-    };
-}
-
-/// The system's default CA bundle path: `/etc/ssl/cert.pem` on macOS, or the first standard Linux
-/// CA bundle present on disk (falling back to `/etc/ssl/certs/ca-certificates.crt`).
 pub fn defaultRoots() []const u8 {
-    return defaultRootsWith(rootsFileAt);
+    return defaultRootsWith(process.libraryAt);
 }
 
 fn defaultRootsWith(there: *const fn ([:0]const u8) bool) []const u8 {
@@ -182,22 +170,11 @@ const Secret = struct {
         while (i < s.hosts.len) : (i += 1) s.host_list[i] = s.hosts.get(i);
         return s.host_list[0..s.hosts.len];
     }
-};
 
-/// What reads the disk for the observer: `disk.raw` as libkrun left it.
-const DiskReader = struct {
-    fd: Fd,
-    blocks: u64,
-
-    fn read(ctx: *anyopaque, b: u64, out: *ext4.Block) ext4.Error!void {
-        const self: *DiskReader = @ptrCast(@alignCast(ctx));
-        if (b >= self.blocks) return error.Unreadable;
-        const n = sys.preadFull(self.fd, out, b * ext4.block_size) catch return error.Unreadable;
-        if (n != out.len) return error.Unreadable;
-    }
-
-    fn reader(self: *DiskReader) ext4.Reader {
-        return .{ .ctx = self, .read = read };
+    fn wipe(s: *Secret) void {
+        std.crypto.secureZero(u8, s.name_buf[0..s.name_len]);
+        std.crypto.secureZero(u8, s.placeholder_buf[0..s.placeholder_len]);
+        std.crypto.secureZero(u8, s.env_var_buf[0..s.env_var_len]);
     }
 };
 
@@ -223,7 +200,7 @@ pub const Runner = struct {
     sio: ?storage.io.PosixStorageIo = null,
     store: ?storage.Store = null,
     disk_bytes: u64 = 0,
-    disk: DiskReader = .{ .fd = -1, .blocks = 0 },
+    disk: ext4.FdBlockReader = .{ .fd = -1, .size = 0 },
     obs: ?*observer.Observer = null,
     matcher: ?*matcher_mod.Matcher = null,
     bridge: ring_matcher.Bridge = undefined,
@@ -290,6 +267,7 @@ pub const Runner = struct {
     ports_ready: bool = false,
     /// The forwards, the preview and the listeners of `ports-reached-from-your-mac`.
     reached: ports_mod.Ports = undefined,
+    reached_ready: bool = false,
     threads: [4]?std.Thread = @splat(null),
 
     /// A runner for computer `opts.computer` of `opts.data`, nothing opened yet.
@@ -389,7 +367,7 @@ pub const Runner = struct {
         const disk_path = try r.pathIn(&buf, storage.chain.disk_name);
         const info = try sys.stat(disk_path);
         r.disk_bytes = info.size;
-        r.disk = .{ .fd = try sys.open(disk_path, .read), .blocks = info.size / ext4.block_size };
+        r.disk = .{ .fd = try sys.open(disk_path, .read), .size = info.size };
         const m = try r.gpa.create(matcher_mod.Matcher);
         r.matcher = m;
         try m.init(root_devs[0], 0);
@@ -427,10 +405,10 @@ pub const Runner = struct {
             .commit, .gap => {
                 r.drainRingsLocked();
                 r.bridge.flushFacts();
+                r.noteOpinions();
             },
             .fact => {},
         }
-        r.noteOpinions();
     }
 
     fn onBoundaryConnection(ctx: *anyopaque, conn: matcher_mod.types.Connection, line_n: u64) void {
@@ -577,10 +555,11 @@ pub const Runner = struct {
             error.WriteFailed => {},
         };
         try r.ports.init(r.gpa, &r.server, r.dir());
+        r.ports_ready = true;
         r.ports.pump_ms = r.opts.callback_pump_ms;
         try r.reached.init(r.gpa, &r.server, r.dir(), r.opts.computer);
+        r.reached_ready = true;
         r.reached.boundary = .{ .ctx = r, .connect_fn = previewConnect, .refuse_fn = previewRefuse };
-        r.ports_ready = true;
         r.server = .{
             .gpa = r.gpa,
             .listener = try control.Listener.open(r.socketPath()),
@@ -653,7 +632,7 @@ pub const Runner = struct {
         };
         // libkrun has unmapped the guest's memory, and the rings in it. The helper's own mapping
         // stays until its end; with none, nothing reads the rings again.
-        if (!ring_map.owned) {
+        if (r.ring_alias == null) {
             r.bridge_mutex.lock();
             r.region = null;
             r.reader = null;
@@ -693,11 +672,10 @@ pub const Runner = struct {
         r.links_running = false;
         if (r.env_running) r.env_server.stop();
         r.env_running = false;
-        if (r.ports_ready) {
-            r.ports.closeAll();
-            r.reached.closeAll();
-        }
+        if (r.ports_ready) r.ports.closeAll();
         r.ports_ready = false;
+        if (r.reached_ready) r.reached.closeAll();
+        r.reached_ready = false;
         if (r.serving) r.server.stop();
         r.serving = false;
         for (&r.threads) |*t| {
@@ -742,11 +720,7 @@ pub const Runner = struct {
         r.matcher = null;
         if (r.disk.fd >= 0) sys.close(r.disk.fd);
         r.vault.wipeAll();
-        for (&r.secrets) |*s| {
-            std.crypto.secureZero(u8, &s.name_buf);
-            std.crypto.secureZero(u8, &s.placeholder_buf);
-            std.crypto.secureZero(u8, &s.env_var_buf);
-        }
+        for (&r.secrets) |*s| s.wipe();
         if (r.pty) |*p| p.close();
         for ([_]Fd{ r.console_log, r.krun_log }) |fd| {
             if (fd >= 0) sys.close(fd);
@@ -896,7 +870,7 @@ pub const Runner = struct {
             .{ .fd = w.read_fd, .events = io.socket.poll_in, .revents = 0 },
         };
         while (!r.stopping.load(.acquire)) {
-            const ready = io.socket.pollMany(&fds, 500) catch |err| switch (err) {
+            const ready = io.socket.pollMany(&fds, -1) catch |err| switch (err) {
                 error.PollFailed => {
                     sys.sleepMs(100);
                     continue;
@@ -925,7 +899,7 @@ pub const Runner = struct {
         const w = if (r.signals) |*x| x else return;
         var fds = [_]io.socket.PollFd{.{ .fd = w.read_fd, .events = io.socket.poll_in, .revents = 0 }};
         while (!r.stopping.load(.acquire)) {
-            const ready = io.socket.pollMany(&fds, 500) catch |err| switch (err) {
+            const ready = io.socket.pollMany(&fds, -1) catch |err| switch (err) {
                 error.PollFailed => {
                     sys.sleepMs(100);
                     continue;
@@ -1211,16 +1185,13 @@ pub const Runner = struct {
     }
 
     /// A secret attached, or its value replaced: the boundary takes it first, and only then does
-    /// the helper keep it, in place of what it held. A refusal leaves both as they were.
+    /// the helper overwrite the slot in place (wiping its old bytes) with a single `syncEnv`.
     fn attachSecret(r: *Runner, a: *const control.AttachSecret) control.Reply {
-        const held = r.findSecret(a.id);
-        if (held == null and (r.findSecret(0) == null or r.attached.secret_count >= lease.secrets_max)) return refused;
+        const slot = r.findSecret(a.id) orelse r.findSecret(0) orelse return refused;
+        const replacing = slot.id != 0;
+        if (!replacing and r.attached.secret_count >= lease.secrets_max) return refused;
         var s: Secret = .{ .id = a.id, .epoch = a.epoch };
-        defer {
-            std.crypto.secureZero(u8, &s.name_buf);
-            std.crypto.secureZero(u8, &s.placeholder_buf);
-            std.crypto.secureZero(u8, &s.env_var_buf);
-        }
+        defer s.wipe();
         for (a.hosts) |h| s.hosts.add(h) catch return .{ .err = .{ .code = .bad_command } };
         @memcpy(s.name_buf[0..a.name.len], a.name);
         s.name_len = a.name.len;
@@ -1232,7 +1203,6 @@ pub const Runner = struct {
             @memcpy(s.placeholder_buf[0..a.placeholder.len], a.placeholder);
             s.placeholder_len = a.placeholder.len;
         } else {
-            // One width for every id: no placeholder is part of another.
             var hex: [16]u8 = undefined;
             lease.hex16(&hex, a.id);
             const ph = std.fmt.bufPrint(&s.placeholder_buf, "ravine-secret-{s}", .{hex}) catch return failed;
@@ -1241,19 +1211,20 @@ pub const Runner = struct {
         var list: [lease.secrets_max]net_mod.Secret = undefined;
         const extra: net_mod.Secret = .{ .id = a.id, .name = s.name(), .placeholder = s.placeholder(), .value = a.value, .hosts = s.hostSlice() };
         r.applySecrets(r.secretList(&list, a.id, extra)) catch |err| return r.boundaryFailed(err);
-        // The boundary holds the new value: the helper keeps it, and wipes the one before.
-        _ = r.forget(a.id);
-        const slot = r.findSecret(0) orelse return failed;
-        r.attached.secrets[r.attached.secret_count] = a.id;
-        r.attached.secret_count += 1;
+        if (!replacing) {
+            r.attached.secrets[r.attached.secret_count] = a.id;
+            r.attached.secret_count += 1;
+        }
         r.vault.put(&r.attached, a.id, a.value, daemon.secrets.digestOf(a.value)) catch {
-            // The vault took every value it was asked for before: the boundary goes back to
-            // the secrets the helper holds.
-            _ = r.forget(a.id);
+            if (!replacing) {
+                r.attached.secret_count -= 1;
+                r.attached.secrets[r.attached.secret_count] = 0;
+            }
             var again: [lease.secrets_max]net_mod.Secret = undefined;
             r.applySecrets(r.secretList(&again, null, null)) catch |err| return r.boundaryFailed(err);
             return failed;
         };
+        slot.wipe();
         slot.* = s;
         r.syncEnv();
         return .ok;
@@ -1289,9 +1260,7 @@ pub const Runner = struct {
         }
         _ = r.vault.retain(&r.attached);
         if (r.findSecret(id)) |s| {
-            std.crypto.secureZero(u8, &s.name_buf);
-            std.crypto.secureZero(u8, &s.placeholder_buf);
-            std.crypto.secureZero(u8, &s.env_var_buf);
+            s.wipe();
             s.* = .{};
         }
         r.syncEnv();
@@ -1492,7 +1461,7 @@ test "defaultRoots resolves to a readable system CA bundle on this host and resp
     const path = defaultRoots();
     var buf: sys.PathBuf = undefined;
     const z = try sys.pathZ(&buf, "{s}", .{path});
-    try testing.expect(rootsFileAt(z));
+    try testing.expect(process.libraryAt(z));
     if (!sys.is_darwin) {
         try testing.expectEqualStrings("/etc/pki/tls/certs/ca-bundle.crt", defaultRootsWith(struct {
             fn onlyRhel(p: [:0]const u8) bool {

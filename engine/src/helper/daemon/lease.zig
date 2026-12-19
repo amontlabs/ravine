@@ -674,29 +674,7 @@ pub fn supportsPolicyVersion(p: *const Policy, target_version: u16) bool {
 
 /// Encodes `l` into `buf`, which holds `encoded_max` bytes, in the current lease format.
 pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
-    var w: usize = 0;
-    put(buf, &w, &magic);
-    putInt(u16, buf, &w, version);
-    putInt(u16, buf, &w, @as(u16, @intFromBool(l.run)) | (@as(u16, @intFromBool(l.policy.ask_unlisted)) << 1));
-    putInt(u64, buf, &w, l.computer);
-    putInt(u64, buf, &w, l.generation);
-    putInt(u64, buf, &w, l.effect);
-    putInt(u64, buf, &w, l.fence_effect);
-    putInt(u64, buf, &w, l.disk);
-    putInt(u64, buf, &w, l.policy.epoch);
-    putInt(u8, buf, &w, @backingInt(l.policy.mode));
-    putInt(u8, buf, &w, l.policy.hosts.len);
-    putInt(u8, buf, &w, l.secret_count);
-    putInt(u8, buf, &w, l.policy.read_hosts.len);
-    putHosts(buf, &w, &l.policy.hosts);
-    putHosts(buf, &w, &l.policy.read_hosts);
-    putInt(u8, buf, &w, l.policy.rules.len);
-    for (l.policy.rules.slice()) |*r| putRule(buf, &w, r);
-    putInt(u8, buf, &w, l.policy.services.len);
-    for (l.policy.services.slice()) |*sv| putService(buf, &w, sv);
-    for (l.secrets[0..l.secret_count]) |s| putInt(u64, buf, &w, s);
-    putInt(u32, buf, &w, std.hash.Crc32.hash(buf[0..w]));
-    return buf[0..w];
+    return encodeRaw(l, buf, version);
 }
 
 /// Encodes `l` into `buf` in lease format `target_version`. Returns `error.HelperUpgradeRequired`
@@ -704,17 +682,16 @@ pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
 /// on a version 4 helper), and `error.BadVersion` for any unsupported version.
 pub fn encodeForVersion(l: *const Lease, buf: *[encoded_max]u8, target_version: u16) EncodeVersionError![]const u8 {
     return switch (target_version) {
-        version => encode(l, buf),
-        4 => encodeV4(l, buf),
+        version => encodeRaw(l, buf, version),
+        4 => if (supportsPolicyVersion(&l.policy, 4)) encodeRaw(l, buf, 4) else error.HelperUpgradeRequired,
         else => error.BadVersion,
     };
 }
 
-fn encodeV4(l: *const Lease, buf: *[encoded_max]u8) EncodeVersionError![]const u8 {
-    if (!supportsPolicyVersion(&l.policy, 4)) return error.HelperUpgradeRequired;
+fn encodeRaw(l: *const Lease, buf: *[encoded_max]u8, target_version: u16) []const u8 {
     var w: usize = 0;
     put(buf, &w, &magic);
-    putInt(u16, buf, &w, 4);
+    putInt(u16, buf, &w, target_version);
     putInt(u16, buf, &w, @as(u16, @intFromBool(l.run)) | (@as(u16, @intFromBool(l.policy.ask_unlisted)) << 1));
     putInt(u64, buf, &w, l.computer);
     putInt(u64, buf, &w, l.generation);
@@ -729,15 +706,17 @@ fn encodeV4(l: *const Lease, buf: *[encoded_max]u8) EncodeVersionError![]const u
     putHosts(buf, &w, &l.policy.hosts);
     putHosts(buf, &w, &l.policy.read_hosts);
     putInt(u8, buf, &w, l.policy.rules.len);
-    for (l.policy.rules.slice()) |*r| putRuleV4(buf, &w, r);
+    for (l.policy.rules.slice()) |*r| putRuleVersion(buf, &w, r, target_version);
+    if (target_version >= 5) {
+        putInt(u8, buf, &w, l.policy.services.len);
+        for (l.policy.services.slice()) |*sv| putService(buf, &w, sv);
+    }
     for (l.secrets[0..l.secret_count]) |s| putInt(u64, buf, &w, s);
     putInt(u32, buf, &w, std.hash.Crc32.hash(buf[0..w]));
     return buf[0..w];
 }
 
-/// A version 4 rule: action, id, host, method, path, reason, tool match, and tool kind (no
-/// service port or body-field match).
-fn putRuleV4(buf: []u8, w: *usize, r: *const Rule) void {
+fn putRuleCommon(buf: []u8, w: *usize, r: *const Rule) void {
     putInt(u8, buf, w, @backingInt(r.action));
     putInt(u8, buf, w, r.id_len);
     put(buf, w, r.id());
@@ -754,7 +733,18 @@ fn putRuleV4(buf: []u8, w: *usize, r: *const Rule) void {
     put(buf, w, r.toolKind());
 }
 
-fn takeRuleV4(r: *Reader) DecodeError!Rule {
+const RuleCommon = struct {
+    action: RuleAction,
+    id_text: []const u8,
+    host_text: []const u8,
+    method_text: []const u8,
+    path_text: []const u8,
+    reason_text: []const u8,
+    tool: ToolMatch,
+    kind_text: []const u8,
+};
+
+fn takeRuleCommon(r: *Reader) DecodeError!RuleCommon {
     const action: RuleAction = switch (try r.int(u8)) {
         1 => .allow,
         2 => .hold,
@@ -774,11 +764,15 @@ fn takeRuleV4(r: *Reader) DecodeError!Rule {
         else => return error.BadField,
     };
     const kind_text = try r.take(try r.int(u8));
-    const plain = Rule.init(action, id_text, host_text, method_text, path_text, reason_text) catch |err| switch (err) {
-        error.BadRule => return error.BadField,
-    };
-    return plain.withTool(tool, kind_text) catch |err| switch (err) {
-        error.BadRule => error.BadField,
+    return .{
+        .action = action,
+        .id_text = id_text,
+        .host_text = host_text,
+        .method_text = method_text,
+        .path_text = path_text,
+        .reason_text = reason_text,
+        .tool = tool,
+        .kind_text = kind_text,
     };
 }
 
@@ -805,21 +799,9 @@ fn takeService(r: *Reader) DecodeError!Service {
 /// comparison of the field it matches (u8, 0 for none), and when it names one, the field's key
 /// and its values' count (u8) and each value, as its length (u8) and bytes. An empty host,
 /// method, path or kind names none.
-fn putRule(buf: []u8, w: *usize, r: *const Rule) void {
-    putInt(u8, buf, w, @backingInt(r.action));
-    putInt(u8, buf, w, r.id_len);
-    put(buf, w, r.id());
-    putInt(u8, buf, w, r.host_len);
-    put(buf, w, r.host());
-    putInt(u8, buf, w, r.method_len);
-    put(buf, w, r.method());
-    putInt(u16, buf, w, r.path_len);
-    put(buf, w, r.path());
-    putInt(u8, buf, w, r.reason_len);
-    put(buf, w, r.reason());
-    putInt(u8, buf, w, @backingInt(r.tool));
-    putInt(u8, buf, w, r.tool_kind_len);
-    put(buf, w, r.toolKind());
+fn putRuleVersion(buf: []u8, w: *usize, r: *const Rule, target_version: u16) void {
+    putRuleCommon(buf, w, r);
+    if (target_version < 5) return;
     putInt(u16, buf, w, r.service);
     const op = r.field_op orelse {
         putInt(u8, buf, w, 0);
@@ -835,39 +817,22 @@ fn putRule(buf: []u8, w: *usize, r: *const Rule) void {
     }
 }
 
-fn takeRule(r: *Reader) DecodeError!Rule {
-    const action: RuleAction = switch (try r.int(u8)) {
-        1 => .allow,
-        2 => .hold,
-        3 => .deny,
-        else => return error.BadField,
-    };
-    const id_text = try r.take(try r.int(u8));
-    const host_text = try r.take(try r.int(u8));
-    const method_text = try r.take(try r.int(u8));
-    const path_text = try r.take(try r.int(u16));
-    const reason_text = try r.take(try r.int(u8));
-    const tool: ToolMatch = switch (try r.int(u8)) {
-        1 => .none,
-        2 => .any,
-        3 => .equals,
-        4 => .versioned_prefix,
-        else => return error.BadField,
-    };
-    const kind_text = try r.take(try r.int(u8));
-    const service = try r.int(u16);
+fn takeRuleVersion(r: *Reader, lease_ver: u16) DecodeError!Rule {
+    const cmn = try takeRuleCommon(r);
+    const service: u16 = if (lease_ver >= 5) try r.int(u16) else 0;
     const made = if (service == 0)
-        Rule.init(action, id_text, host_text, method_text, path_text, reason_text)
-    else if (host_text.len != 0)
+        Rule.init(cmn.action, cmn.id_text, cmn.host_text, cmn.method_text, cmn.path_text, cmn.reason_text)
+    else if (cmn.host_text.len != 0)
         error.BadRule
     else
-        Rule.initService(action, id_text, service, method_text, path_text, reason_text);
+        Rule.initService(cmn.action, cmn.id_text, service, cmn.method_text, cmn.path_text, cmn.reason_text);
     const plain = made catch |err| switch (err) {
         error.BadRule => return error.BadField,
     };
-    const tooled = plain.withTool(tool, kind_text) catch |err| switch (err) {
+    const tooled = plain.withTool(cmn.tool, cmn.kind_text) catch |err| switch (err) {
         error.BadRule => return error.BadField,
     };
+    if (lease_ver < 5) return tooled;
     const op: FieldOp = switch (try r.int(u8)) {
         0 => return tooled,
         1 => .equals,
@@ -963,7 +928,7 @@ pub fn decode(bytes: []const u8) DecodeError!Lease {
     const max_rules: u8 = if (lease_ver == 4) rules_max_v4 else rules_max;
     if (rule_count > max_rules) return error.BadField;
     for (0..rule_count) |_| {
-        const rule = if (lease_ver == 4) try takeRuleV4(&r) else try takeRule(&r);
+        const rule = try takeRuleVersion(&r, lease_ver);
         // A rule given twice is a lease the engine never writes.
         if (l.policy.rules.has(&rule)) return error.BadField;
         l.policy.rules.add(rule) catch return error.BadField;

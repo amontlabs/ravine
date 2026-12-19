@@ -74,7 +74,7 @@ const libkrun_system: []const []const u8 = if (is_darwin) &.{} else &.{
 const libkrun_last = if (is_darwin) "@executable_path/../Frameworks/libkrun.dylib" else "libkrun.so.1";
 
 /// Whether a library is at `path`: a file, or a link to one.
-fn libraryAt(path: [:0]const u8) bool {
+pub fn libraryAt(path: [:0]const u8) bool {
     const info = sys.stat(path) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
     };

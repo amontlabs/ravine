@@ -1,9 +1,9 @@
-//! The report rings as the helper reads them, in memory of its own. libkrun lays the rings in the
-//! guest's memory and unmaps it when its loop ends, while the helper's loops may still be reading
-//! them. On macOS the helper maps the same pages a second time, shared (`mach_vm_remap` with no
-//! copy): what the guest writes shows there at once, the mapping stays when libkrun's goes, and
-//! the helper unmaps it once nothing reads it. Elsewhere there is no second mapping, and the
-//! helper stops reading the rings when libkrun's loop returns.
+//! The report rings as the helper reads them, in memory of its own. libkrun lays the rings in
+//! shared guest memory and unmaps it when its loop ends, while the helper's loops may still read
+//! them. On macOS (`mach_vm_remap`) and Linux (`mremap` with `old_size = 0` on `MAP_SHARED` pages)
+//! the helper maps the same pages a second time, shared, read-only and not inherited across fork:
+//! what the guest writes shows there at once, the mapping stays when libkrun's goes, and the
+//! helper unmaps it once nothing reads it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,7 +13,7 @@ const Region = daemon.ring_drain.Region;
 
 /// Whether the helper keeps the rings mapped itself, past the end of libkrun's loop.
 pub const owned = switch (builtin.os.tag) {
-    .macos => true,
+    .macos, .linux => true,
     else => false,
 };
 
@@ -44,6 +44,8 @@ extern "c" fn mach_vm_remap(
 ) c_int;
 extern "c" fn mach_vm_deallocate(target: std.c.mach_port_t, address: u64, size: u64) c_int;
 
+const madv_dontfork: u32 = 10;
+
 /// Maps the pages holding `ring` a second time, shared, readable and not inherited by a child
 /// process; null when the system refuses, and the helper then reads no ring.
 pub fn alias(ring: Region) ?Alias {
@@ -53,30 +55,56 @@ pub fn alias(ring: Region) ?Alias {
     const base = start - start % page;
     const end = std.math.add(u64, start, ring.len) catch return null;
     const len = std.mem.alignForward(u64, end, page) - base;
-    var at: u64 = 0;
-    var cur: c_int = 0;
-    var max: c_int = 0;
-    const task = std.c.mach_task_self();
-    if (mach_vm_remap(task, &at, len, 0, vm_flags_anywhere, task, base, 0, &cur, &max, vm_inherit_none) != kern_success) return null;
-    if (cur & vm_prot_read == 0) {
-        _ = mach_vm_deallocate(task, at, len);
-        return null;
+    switch (builtin.os.tag) {
+        .macos => {
+            var at: u64 = 0;
+            var cur: c_int = 0;
+            var max: c_int = 0;
+            const task = std.c.mach_task_self();
+            if (mach_vm_remap(task, &at, len, 0, vm_flags_anywhere, task, base, 0, &cur, &max, vm_inherit_none) != kern_success) return null;
+            if (cur & vm_prot_read == 0) {
+                _ = mach_vm_deallocate(task, at, len);
+                return null;
+            }
+            const ptr: [*]align(8) u8 = @ptrFromInt(at + (start - base));
+            return .{ .base = at, .len = len, .region = ptr[0..ring.len] };
+        },
+        .linux => {
+            const linux = std.os.linux;
+            const base_usize = std.math.cast(usize, base) orelse return null;
+            const len_usize = std.math.cast(usize, len) orelse return null;
+            const rc = linux.mremap(@ptrFromInt(base_usize), 0, len_usize, .{ .MAYMOVE = true }, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                else => return null,
+            }
+            _ = linux.mprotect(@ptrFromInt(rc), len_usize, linux.PROT.READ);
+            _ = linux.madvise(@ptrFromInt(rc), len_usize, madv_dontfork);
+            const ptr: [*]align(8) u8 = @ptrFromInt(rc + @as(usize, @intCast(start - base)));
+            return .{ .base = rc, .len = len, .region = ptr[0..ring.len] };
+        },
+        else => return null,
     }
-    const ptr: [*]align(8) u8 = @ptrFromInt(at + (start - base));
-    return .{ .base = at, .len = len, .region = ptr[0..ring.len] };
 }
 
 /// Unmaps an alias; once, when nothing reads it.
 pub fn unmap(a: Alias) void {
-    if (!owned) return;
-    _ = mach_vm_deallocate(std.c.mach_task_self(), a.base, a.len);
+    switch (builtin.os.tag) {
+        .macos => _ = mach_vm_deallocate(std.c.mach_task_self(), a.base, a.len),
+        .linux => {
+            const base = std.math.cast(usize, a.base) orelse return;
+            const len = std.math.cast(usize, a.len) orelse return;
+            _ = std.c.munmap(@ptrFromInt(base), len);
+        },
+        else => {},
+    }
 }
 
 test "the alias shows what is written to the rings and outlives their own mapping" {
     if (!owned) return;
     const page = std.heap.pageSize();
     const len = 4 * page;
-    const raw = std.c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    const raw = std.c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
     try std.testing.expect(raw != std.c.MAP_FAILED);
     const mem: [*]align(8) u8 = @ptrCast(@alignCast(raw));
     // A ring that does not start on a page, as libkrun's need not.

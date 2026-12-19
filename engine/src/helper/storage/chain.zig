@@ -179,23 +179,53 @@ pub const Sink = union(enum) {
     }
 };
 
-/// The end of a delta that blocks are appended to.
+/// The end of a delta that blocks are appended to, buffered into contiguous data and entry writes.
 pub const Append = struct {
+    pub const data_cap = 64;
+    pub const idx_cap = 128;
+
     data: io_mod.Handle,
     idx: io_mod.Handle,
     data_off: u64,
     idx_off: u64,
     batch: u32,
+    data_len: usize = 0,
+    idx_len: usize = 0,
+    data_buf: [data_cap * block_size]u8 = undefined,
+    idx_buf: [idx_cap * index.entry_size]u8 = undefined,
 
     fn put(self: *Append, s: StorageIo, block: u64, bytes: []const u8) Error!void {
-        const off = if (index.isZero(bytes)) index.zero else blk: {
-            try s.pwrite(self.data, bytes, self.data_off);
-            self.data_off += block_size;
-            break :blk self.data_off - block_size;
-        };
-        const e: index.Entry = .{ .batch = self.batch, .block = block, .off = off, .data_crc = crc.of(bytes) };
-        try s.pwrite(self.idx, &e.encode(), self.idx_off);
-        self.idx_off += index.entry_size;
+        const zero_blk = index.isZero(bytes);
+        if (self.idx_len == idx_cap or (!zero_blk and self.data_len == data_cap)) {
+            try self.finish(s);
+        }
+        var off: u64 = index.zero;
+        var dcrc: u32 = index.zero_crc;
+        if (!zero_blk) {
+            off = self.data_off + self.data_len * block_size;
+            dcrc = crc.of(bytes);
+            @memcpy(self.data_buf[self.data_len * block_size ..][0..block_size], bytes);
+            self.data_len += 1;
+        }
+        const e: index.Entry = .{ .batch = self.batch, .block = block, .off = off, .data_crc = dcrc };
+        self.idx_buf[self.idx_len * index.entry_size ..][0..index.entry_size].* = e.encode();
+        self.idx_len += 1;
+    }
+
+    /// Flushes any buffered data blocks first, then buffered index entries.
+    pub fn finish(self: *Append, s: StorageIo) Error!void {
+        if (self.data_len > 0) {
+            const bytes = self.data_len * block_size;
+            try s.pwrite(self.data, self.data_buf[0..bytes], self.data_off);
+            self.data_off += bytes;
+            self.data_len = 0;
+        }
+        if (self.idx_len > 0) {
+            const bytes = self.idx_len * index.entry_size;
+            try s.pwrite(self.idx, self.idx_buf[0..bytes], self.idx_off);
+            self.idx_off += bytes;
+            self.idx_len = 0;
+        }
     }
 };
 
@@ -279,6 +309,10 @@ pub fn applyOne(
             written += 1;
         }
         at += n;
+    }
+    switch (sink) {
+        .append => |a| try a.finish(s),
+        .file, .buffer, .none => {},
     }
     return written;
 }

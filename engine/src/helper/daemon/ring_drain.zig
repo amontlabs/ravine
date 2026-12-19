@@ -314,7 +314,12 @@ const Pins = struct {
     first: usize = 0,
     len: usize = 0,
 
-    fn oldest(p: *Pins) ?*Pin {
+    fn oldest(p: *const Pins) ?*const Pin {
+        if (p.len == 0) return null;
+        return &p.items[p.first];
+    }
+
+    fn oldestMut(p: *Pins) ?*Pin {
         if (p.len == 0) return null;
         return &p.items[p.first];
     }
@@ -344,7 +349,8 @@ pub const Reader = struct {
     /// The host's generation now.
     generation: u8 = 0,
     stats: Stats = .{},
-    staged: [rings]?Staged = .{ null, null },
+    has_staged: [rings]bool = @splat(false),
+    staged: [rings]Staged = undefined,
     pins: [rings]Pins = .{ .{}, .{} },
     /// Slots passed over since the last record handed on, by ring.
     passed_over: [rings]u64 = .{ 0, 0 },
@@ -436,23 +442,24 @@ pub const Reader = struct {
         var used: usize = 0;
         defer used_out.* = used;
         while (used < budget) {
-            const next = if (r.staged[ri]) |st| st.seq + 1 + st.have else r.cursor[ri];
+            const next = if (r.has_staged[ri]) r.staged[ri].seq + 1 + r.staged[ri].have else r.cursor[ri];
             used += 1;
             r.stats.probes += 1;
             const slot_bytes = r.committed(region, ri, next) orelse {
-                if (r.staged[ri] == null and !r.reserved(region, ri, next)) {
+                if (!r.has_staged[ri] and !r.reserved(region, ri, next)) {
                     r.stalls[ri] = 0;
                     return .empty;
                 }
                 r.stalls[ri] += 1;
                 if (r.stalls[ri] < stall_drains_max) {
-                    return if (r.staged[ri] != null) .pieces_pending else .empty;
+                    return if (r.has_staged[ri]) .pieces_pending else .empty;
                 }
                 if (!r.passOver(ri)) return .pieces_pending;
                 continue;
             };
             r.stalls[ri] = 0;
-            if (r.staged[ri]) |*st| {
+            if (r.has_staged[ri]) {
+                const st = &r.staged[ri];
                 if (st.whole) {
                     const p_kind = rd(u16, &slot_bytes, 8);
                     const p_flags = rd(u16, &slot_bytes, 10);
@@ -470,7 +477,7 @@ pub const Reader = struct {
                 if (st.have == st.pieces) {
                     r.emit(ring, st, sink);
                     r.cursor[ri] = st.seq + 1 + st.pieces;
-                    r.staged[ri] = null;
+                    r.has_staged[ri] = false;
                 }
                 continue;
             }
@@ -484,20 +491,26 @@ pub const Reader = struct {
                 r.cursor[ri] = next + 1;
                 continue;
             }
-            r.staged[ri] = .{ .seq = next, .rec = slot_bytes, .pieces = n_pieces };
             if (n_pieces == 0) {
-                if (r.staged[ri]) |*st| r.emit(ring, st, sink);
+                r.emitRaw(ring, next, &slot_bytes, "", true, sink);
                 r.cursor[ri] = next + 1;
-                r.staged[ri] = null;
+                continue;
             }
+            const st = &r.staged[ri];
+            st.seq = next;
+            st.rec = slot_bytes;
+            st.pieces = n_pieces;
+            st.have = 0;
+            st.text_len = 0;
+            st.whole = true;
+            r.has_staged[ri] = true;
         }
         return .budget;
     }
 
     /// Publishes the tail: up to the oldest pinned range, or the cursor when none is pinned.
     fn publish(r: *Reader, region: Region, ri: usize) void {
-        var pins = r.pins[ri];
-        const pinned = if (pins.oldest()) |pin| pin.from else r.cursor[ri];
+        const pinned = if (r.pins[ri].oldest()) |pin| pin.from else r.cursor[ri];
         r.tail[ri] = if (r.overflow_pin[ri]) |o| @min(pinned, o) else pinned;
         storeRelease(region, ring_ctl_off + ri * ring_ctl_size + tail_off, r.tail[ri]);
     }
@@ -508,7 +521,7 @@ pub const Reader = struct {
     fn retirePins(r: *Reader, region: Region, ri: usize, budget: usize) usize {
         var used: usize = 0;
         while (used < budget) {
-            const pin = r.pins[ri].oldest() orelse break;
+            const pin = r.pins[ri].oldestMut() orelse break;
             const q = pin.from + pin.committed;
             if (q >= pin.end) {
                 r.pins[ri].pop();
@@ -558,13 +571,13 @@ pub const Reader = struct {
     /// `passOver` with no pin left, while every vCPU is stopped: the slot's range is kept before
     /// the tail by `overflow_pin` instead, and its late header, if it ever comes, is not read.
     fn passOverUnpinned(r: *Reader, ri: usize) void {
-        const staged = r.staged[ri];
-        const slots: u64 = if (staged) |st| 1 + st.pieces else 1;
-        const from: u64 = if (staged) |st| st.seq else r.cursor[ri];
+        const has = r.has_staged[ri];
+        const slots: u64 = if (has) 1 + r.staged[ri].pieces else 1;
+        const from: u64 = if (has) r.staged[ri].seq else r.cursor[ri];
         r.overflow_pin[ri] = if (r.overflow_pin[ri]) |o| @min(o, from) else from;
         r.overflow_end[ri] = @max(r.overflow_end[ri], from + slots);
-        if (staged) |st| {
-            r.carryDrops(ri, &st.rec, @fromBackingInt(@intCast(ri)));
+        if (has) {
+            r.carryDrops(ri, &r.staged[ri].rec, @fromBackingInt(@intCast(ri)));
         } else {
             // A header never read, whose drops no pin will recover: at least one more.
             r.carried_more[ri] = true;
@@ -574,7 +587,7 @@ pub const Reader = struct {
         r.stats.evicted_slots += slots;
         r.passed_over[ri] += slots;
         r.cursor[ri] = from + slots;
-        r.staged[ri] = null;
+        r.has_staged[ri] = false;
         r.stalls[ri] = 0;
     }
 
@@ -582,26 +595,29 @@ pub const Reader = struct {
     /// its whole reservation, or the one slot. The range stays pinned; false when no pin is left,
     /// and then the cursor waits.
     fn passOver(r: *Reader, ri: usize) bool {
-        const staged = r.staged[ri];
-        const slots: u64 = if (staged) |st| 1 + st.pieces else 1;
-        const from: u64 = if (staged) |st| st.seq else r.cursor[ri];
+        const has = r.has_staged[ri];
+        const slots: u64 = if (has) 1 + r.staged[ri].pieces else 1;
+        const from: u64 = if (has) r.staged[ri].seq else r.cursor[ri];
         // The pieces read so far were committed: only the rest needs its late write.
-        const have: u64 = if (staged) |st| 1 + st.have else 0;
-        if (!r.pins[ri].push(.{ .from = from, .end = from + slots, .committed = have, .header_unseen = staged == null })) return false;
-        if (staged) |st| r.carryDrops(ri, &st.rec, @fromBackingInt(@intCast(ri)));
+        const have: u64 = if (has) 1 + r.staged[ri].have else 0;
+        if (!r.pins[ri].push(.{ .from = from, .end = from + slots, .committed = have, .header_unseen = !has })) return false;
+        if (has) r.carryDrops(ri, &r.staged[ri].rec, @fromBackingInt(@intCast(ri)));
         r.stats.evicted += 1;
         r.stats.evicted_slots += slots;
         r.passed_over[ri] += slots;
         r.cursor[ri] = from + slots;
-        r.staged[ri] = null;
+        r.has_staged[ri] = false;
         r.stalls[ri] = 0;
         return true;
     }
 
     fn emit(r: *Reader, ring: Ring, st: *const Staged, sink: Sink) void {
+        r.emitRaw(ring, st.seq, &st.rec, st.text[0..st.text_len], st.whole, sink);
+    }
+
+    fn emitRaw(r: *Reader, ring: Ring, seq: u64, rec: *const [rec_size]u8, text: []const u8, whole: bool, sink: Sink) void {
         const ri: usize = @backingInt(ring);
-        const rec = &st.rec;
-        if (!st.whole) r.stats.bad_text += 1;
+        if (!whole) r.stats.bad_text += 1;
         const flags = rd(u16, rec, 10);
         const drops = rd(u32, rec, 12);
         const own_gap = drops & drops_max;
@@ -611,7 +627,7 @@ pub const Reader = struct {
         const stale = generation != r.generation;
         const record: Record = .{
             .ring = ring,
-            .seq = st.seq,
+            .seq = seq,
             .kind = @fromBackingInt(@intCast(rd(u16, rec, 8))),
             .flags = flags,
             .gap_before = @intCast(@min(total, drops_max)),
@@ -627,8 +643,8 @@ pub const Reader = struct {
             .dev = rd(u32, rec, 48),
             .aux32 = rd(u32, rec, 52),
             .aux = rd(u64, rec, 56),
-            .text = st.text[0..st.text_len],
-            .text_whole = st.whole,
+            .text = text,
+            .text_whole = whole,
             .passed_over_before = r.passed_over[ri],
         };
         r.passed_over[ri] = 0;
@@ -674,13 +690,13 @@ pub const Reader = struct {
             var steps: u64 = 0;
             // Each step reads one committed slot or passes one reservation over.
             while (steps < 2 * nslots) : (steps += 1) {
-                const next = if (r.staged[ri]) |st| st.seq + 1 + st.have else r.cursor[ri];
+                const next = if (r.has_staged[ri]) r.staged[ri].seq + 1 + r.staged[ri].have else r.cursor[ri];
                 if (r.committed(region, ri, next) != null) {
                     var used: usize = 0;
                     _ = r.read(region, ring, 1, &used, sink);
                     continue;
                 }
-                if (r.staged[ri] == null and !r.reserved(region, ri, next)) break;
+                if (!r.has_staged[ri] and !r.reserved(region, ri, next)) break;
                 if (r.passOver(ri)) continue;
                 // No pin is left: the slot is passed over all the same, and the tail is kept
                 // before the first such slot by `overflow_pin`.

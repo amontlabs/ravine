@@ -45,64 +45,22 @@ pub const Links = struct {
     server: *serve.Server,
     listener: control.Listener,
     frame_timeout_ms: u32 = frame_timeout_ms,
-    wake: sys.Wake = undefined,
-    stopping: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-    /// Frames that did not read as a link a Mac opens.
+    worker: serve.UnixSocketWorker = undefined,
     refused: u64 = 0,
-    /// Senders that did not finish their frame in `frame_timeout_ms`.
     timed_out: u64 = 0,
     sent: u64 = 0,
 
-    pub fn start(l: *Links) error{ NoWake, ThreadFailed }!void {
-        l.wake = sys.Wake.init() catch return error.NoWake;
-        l.thread = std.Thread.spawn(.{}, loop, .{l}) catch {
-            l.wake.deinit();
-            return error.ThreadFailed;
-        };
+    pub fn start(l: *Links) serve.StartError!void {
+        l.worker = .{ .listener = l.listener };
+        try l.worker.start(l, onConn);
     }
 
     pub fn stop(l: *Links) void {
-        l.stopping.store(true, .release);
-        l.wake.signal();
-        if (l.thread) |t| t.join();
-        l.thread = null;
-        l.listener.close();
-        l.wake.deinit();
+        l.worker.stop();
     }
 
-    fn loop(l: *Links) void {
-        var fds = [_]io.socket.PollFd{
-            .{ .fd = l.listener.fd, .events = io.socket.poll_in, .revents = 0 },
-            .{ .fd = l.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
-        };
-        while (!l.stopping.load(.acquire)) {
-            const ready = io.socket.pollMany(&fds, 1000) catch |err| switch (err) {
-                error.PollFailed => {
-                    sys.sleepMs(100);
-                    continue;
-                },
-            };
-            if (fds[1].revents != 0) l.wake.drain();
-            if (ready == 0 or fds[0].revents == 0) continue;
-            // A stop is heard between two connections: no flood of them holds it up.
-            while (!l.stopping.load(.acquire)) {
-                const next = l.listener.accept() catch |err| switch (err) {
-                    error.TooManyOpen, error.AcceptFailed => break,
-                };
-                const fd = next orelse break;
-                defer sys.close(fd);
-                l.readOne(fd);
-            }
-        }
-    }
-
-    /// Reads one frame from `fd`, and sends its link to the monitors when it reads. The frame has
-    /// `frame_timeout_ms` in all, however its bytes are spread, and a stop ends the wait for it:
-    /// a sender that writes a byte at a time never holds the links, nor their stop.
-    fn readOne(l: *Links, fd: Fd) void {
-        // macOS gives an accepted socket the listener's O_NONBLOCK and Linux does not: it is
-        // set, so a read takes what is there and the waits are `waitReady`'s.
+    fn onConn(ctx: *anyopaque, fd: Fd, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) void {
+        const l: *Links = @ptrCast(@alignCast(ctx));
         io.socket.setNonBlocking(fd) catch |err| switch (err) {
             error.NonBlockingFailed => {
                 l.refused += 1;
@@ -128,7 +86,7 @@ pub const Links = struct {
                     return;
                 },
             }
-            switch (waitReady(fd, io.socket.poll_in, &l.wake, &l.stopping, until)) {
+            switch (waitReady(fd, io.socket.poll_in, wake, stopping, until)) {
                 .ready => {},
                 .stopping => return,
                 .timed_out => {
@@ -136,7 +94,6 @@ pub const Links = struct {
                     return;
                 },
             }
-            // The socket the listener gave does not wait: what is there is read.
             const n = io.socket.recvSome(fd, buf[got..]) catch return;
             const more = n orelse continue;
             if (more == 0) break;
@@ -151,38 +108,15 @@ pub const Links = struct {
     }
 };
 
-pub const Waited = enum { ready, stopping, timed_out };
-
-/// Waits until `fd` is ready for `events`, `stopping` is set (its `wake` signalled), or the
-/// awake time reaches `until_ns`. A clock or a wait that fails is a time run out.
-pub fn waitReady(fd: Fd, events: i16, wake: *sys.Wake, stopping: *const std.atomic.Value(bool), until_ns: u64) Waited {
-    while (true) {
-        if (stopping.load(.acquire)) return .stopping;
-        const now = sys.tryAwakeNs() catch |err| switch (err) {
-            error.ClockFailed => return .timed_out,
-        };
-        if (now >= until_ns) return .timed_out;
-        const ms: i32 = @intCast(@min((until_ns - now) / std.time.ns_per_ms + 1, 1000));
-        var fds = [_]io.socket.PollFd{
-            .{ .fd = fd, .events = events, .revents = 0 },
-            .{ .fd = wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
-        };
-        _ = io.socket.pollMany(&fds, ms) catch |err| switch (err) {
-            error.PollFailed => return .timed_out,
-        };
-        // A stop comes first, even when the socket is ready too. The wake is drained here;
-        // `stopping`, set before it was signalled, says why.
-        if (fds[1].revents != 0) wake.drain();
-        if (stopping.load(.acquire)) return .stopping;
-        if (fds[0].revents != 0) return .ready;
-    }
-}
+pub const Waited = serve.Waited;
+pub const waitReady = serve.waitReady;
 
 /// One callback port, served on its own thread.
 pub const Port = struct {
     ports: *Ports,
     id: u64,
     port: listener.Listener = .{},
+    wake: sys.Wake = undefined,
     thread: std.Thread = undefined,
     closing: std.atomic.Value(bool) = .init(false),
     /// `port_finished` was sent for it.
@@ -194,7 +128,7 @@ pub const Port = struct {
 
     fn run(p: *Port) void {
         while (!p.closing.load(.acquire)) {
-            p.port.pump(p.ports.pump_ms) catch break;
+            if (p.port.pumpWake(-1, p.wake.read_fd) catch break) p.wake.drain();
         }
         p.port.close();
     }
@@ -228,8 +162,10 @@ pub const Port = struct {
         while (true) {
             const now = sys.tryAwakeNs() catch return error.UpstreamFailed;
             if (now >= deadline_ns) return error.UpstreamFailed;
-            const left_ms: u32 = @intCast(@min((deadline_ns - now) / std.time.ns_per_ms + 1, exchange_timeout_ms));
-            io.socket.setTimeouts(fd, left_ms);
+            const rem_ns = deadline_ns - now;
+            if (rem_ns < exchange_timeout_ms * std.time.ns_per_ms) {
+                if (!(io.socket.pollReadable(fd, @intCast(rem_ns / std.time.ns_per_ms + 1)) catch false)) return error.UpstreamFailed;
+            }
             const n = io.socket.recvSome(fd, &buf) catch return error.UpstreamFailed;
             const got = n orelse return error.UpstreamFailed;
             if (got == 0) break;
@@ -282,13 +218,19 @@ pub const Ports = struct {
         }
         const at = free orelse return error.Full;
         const port = try p.gpa.create(Port);
-        port.* = .{ .ports = p, .id = id };
+        const wake = sys.Wake.init() catch {
+            p.gpa.destroy(port);
+            return error.OpenFailed;
+        };
+        port.* = .{ .ports = p, .id = id, .wake = wake };
         port.port.open(listener.Config.of(&link, id32), port.hooks()) catch {
+            port.wake.deinit();
             p.gpa.destroy(port);
             return error.OpenFailed;
         };
         port.thread = std.Thread.spawn(.{}, Port.run, .{port}) catch {
             port.port.close();
+            port.wake.deinit();
             p.gpa.destroy(port);
             return error.ThreadFailed;
         };
@@ -314,7 +256,9 @@ pub const Ports = struct {
 
     fn end(p: *Ports, port: *Port) void {
         port.closing.store(true, .release);
+        port.wake.signal();
         port.thread.join();
+        port.wake.deinit();
         port.finish();
         p.gpa.destroy(port);
     }

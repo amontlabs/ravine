@@ -22,7 +22,7 @@ const io = @import("io");
 const daemon = @import("helper_daemon");
 const boundary = @import("boundary");
 const adapters = @import("helper_adapters");
-const signin_mod = @import("managed_signin.zig");
+const serve = @import("serve.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -188,15 +188,15 @@ pub const Net = struct {
         n.record_open = true;
         n.epoch += 1;
         n.in_force = policy.*;
+        var seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
+        authoritySeed(dir, &seed) catch return error.BoundaryFailed;
         var sub_buf: [subscriptions_max]Subscription = undefined;
         const subs = n.subscriptionViews(&sub_buf);
         const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets, subs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadConfig, error.BadPlace, error.BadAddress, error.BadRule => return error.BoundaryFailed,
         };
-        var seed: [32]u8 = undefined;
-        defer std.crypto.secureZero(u8, &seed);
-        authoritySeed(dir, &seed) catch return error.BoundaryFailed;
         n.shared = relay.Shared.init(n.gpa, cfg, &n.record, seed) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TlsSetupFailed, error.BadSecrets, error.KeyFailed, error.TooLong, error.BadHost => return error.BoundaryFailed,
@@ -511,136 +511,49 @@ pub const Net = struct {
     }
 };
 
-/// Serves the authority's PEM text on `{computer}/ca.sock`, on a thread of its own: each
-/// connection gets the whole text and the end of it, and is closed once the guest closes its end.
-/// What the guest sends is dropped unread, so nothing it sends reaches the helper this way.
+/// Serves the authority's PEM text on `{computer}/ca.sock` using `serve.UnixSocketWorker`.
 pub const CaServer = struct {
     pem: []const u8,
     listener: daemon.control.Listener,
     send_timeout_ms: u32 = ca_send_timeout_ms,
-    wake: sys.Wake = undefined,
-    stopping: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-    /// Connections given the whole text.
+    worker: serve.UnixSocketWorker = undefined,
     served: std.atomic.Value(u64) = .init(0),
 
-    pub fn start(s: *CaServer) error{ NoWake, ThreadFailed }!void {
-        s.wake = sys.Wake.init() catch return error.NoWake;
-        s.thread = std.Thread.spawn(.{}, loop, .{s}) catch {
-            s.wake.deinit();
-            return error.ThreadFailed;
-        };
+    pub fn start(s: *CaServer) serve.StartError!void {
+        s.worker = .{ .listener = s.listener };
+        try s.worker.start(s, onConn);
     }
 
     pub fn stop(s: *CaServer) void {
-        s.stopping.store(true, .release);
-        s.wake.signal();
-        if (s.thread) |t| t.join();
-        s.thread = null;
-        s.listener.close();
-        s.wake.deinit();
+        s.worker.stop();
     }
 
-    /// Sends the whole text on `fd`, which does not wait, ends its writing side, and waits for
-    /// the reader to close its end. A reader that does not take the text and close in
-    /// `ca_send_timeout_ms` in all is dropped, and a stop ends the wait: no reader holds the next
-    /// one, nor the stop, longer. True once the whole text was sent and the writing side ended.
-    fn sendOne(s: *CaServer, fd: Fd) bool {
-        // macOS gives an accepted socket the listener's O_NONBLOCK and Linux does not.
-        io.socket.setNonBlocking(fd) catch |err| switch (err) {
-            error.NonBlockingFailed => return false,
-        };
-        const began = sys.tryAwakeNs() catch |err| switch (err) {
-            error.ClockFailed => return false,
-        };
-        const until = began + @as(u64, s.send_timeout_ms) * std.time.ns_per_ms;
-        var done: usize = 0;
-        while (done < s.pem.len) {
-            const n = io.socket.sendSome(fd, s.pem[done..]) catch |err| switch (err) {
-                error.SendFailed => return false,
-            };
-            done += n;
-            if (done == s.pem.len) break;
-            switch (signin_mod.waitReady(fd, io.socket.poll_out, &s.wake, &s.stopping, until)) {
-                .ready => {},
-                .stopping, .timed_out => return false,
-            }
-        }
-        // Only the writing side ends here. On macOS a full close shows libkrun a hang-up on its
-        // write filter at once, and it drops the guest's connection before the guest has read
-        // the text; a shutdown of the writing side shows the guest the end of the text instead.
-        if (c.shutdown(fd, c.SHUT.WR) != 0) return false;
-        // The socket stays open until the guest closes its end, within the same time in all. The
-        // guest has nothing to send: a byte it sends anyway is dropped and ends the wait, so a
-        // guest that writes cannot keep this thread busy.
-        var discard: [64]u8 = undefined;
-        while (true) {
-            switch (signin_mod.waitReady(fd, io.socket.poll_in, &s.wake, &s.stopping, until)) {
-                .ready => {},
-                .stopping, .timed_out => break,
-            }
-            const n = io.socket.recvSome(fd, &discard) catch break;
-            if (n != null) break;
-        }
-        return true;
-    }
-
-    fn loop(s: *CaServer) void {
-        var fds = [_]io.socket.PollFd{
-            .{ .fd = s.listener.fd, .events = io.socket.poll_in, .revents = 0 },
-            .{ .fd = s.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
-        };
-        while (!s.stopping.load(.acquire)) {
-            const ready = io.socket.pollMany(&fds, 1000) catch |err| switch (err) {
-                error.PollFailed => {
-                    sys.sleepMs(100);
-                    continue;
-                },
-            };
-            if (fds[1].revents != 0) s.wake.drain();
-            if (ready == 0 or fds[0].revents == 0) continue;
-            // A stop is heard between two connections: no flood of them holds it up.
-            while (!s.stopping.load(.acquire)) {
-                const next = s.listener.accept() catch |err| switch (err) {
-                    error.TooManyOpen, error.AcceptFailed => break,
-                };
-                const fd = next orelse break;
-                defer sys.close(fd);
-                if (s.sendOne(fd)) _ = s.served.fetchAdd(1, .acq_rel);
-            }
+    fn onConn(ctx: *anyopaque, fd: Fd, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) void {
+        const s: *CaServer = @ptrCast(@alignCast(ctx));
+        if (serve.sendAndWaitClose(fd, s.pem, s.send_timeout_ms, wake, stopping)) {
+            _ = s.served.fetchAdd(1, .acq_rel);
         }
     }
 };
 
 /// Serves the computer's attached placeholder environment variables (`ENV_VAR=ravine-secret-<16hex>\n`)
 /// on `{computer}/env.sock`, connected by libkrun to vsock port `env_port` (`B2`).
-/// Read-only channel: real secret values are never placed in this buffer.
 pub const EnvServer = struct {
     listener: daemon.control.Listener,
     send_timeout_ms: u32 = ca_send_timeout_ms,
     mutex: sys.Mutex = .{},
     buf: [env_text_max]u8 = @splat(0),
     len: usize = 0,
-    wake: sys.Wake = undefined,
-    stopping: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
+    worker: serve.UnixSocketWorker = undefined,
     served: std.atomic.Value(u64) = .init(0),
 
-    pub fn start(s: *EnvServer) error{ NoWake, ThreadFailed }!void {
-        s.wake = sys.Wake.init() catch return error.NoWake;
-        s.thread = std.Thread.spawn(.{}, loop, .{s}) catch {
-            s.wake.deinit();
-            return error.ThreadFailed;
-        };
+    pub fn start(s: *EnvServer) serve.StartError!void {
+        s.worker = .{ .listener = s.listener };
+        try s.worker.start(s, onConn);
     }
 
     pub fn stop(s: *EnvServer) void {
-        s.stopping.store(true, .release);
-        s.wake.signal();
-        if (s.thread) |t| t.join();
-        s.thread = null;
-        s.listener.close();
-        s.wake.deinit();
+        s.worker.stop();
     }
 
     pub fn set(s: *EnvServer, text: []const u8) void {
@@ -651,70 +564,17 @@ pub const EnvServer = struct {
         s.len = n;
     }
 
-    fn sendOne(s: *EnvServer, fd: Fd) bool {
-        io.socket.setNonBlocking(fd) catch |err| switch (err) {
-            error.NonBlockingFailed => return false,
-        };
+    fn onConn(ctx: *anyopaque, fd: Fd, wake: *sys.Wake, stopping: *const std.atomic.Value(bool)) void {
+        const s: *EnvServer = @ptrCast(@alignCast(ctx));
         var copy: [env_text_max]u8 = undefined;
         const copy_len = blk: {
             s.mutex.lock();
             defer s.mutex.unlock();
-            const n = s.len;
-            @memcpy(copy[0..n], s.buf[0..n]);
-            break :blk n;
+            @memcpy(copy[0..s.len], s.buf[0..s.len]);
+            break :blk s.len;
         };
-        const payload = copy[0..copy_len];
-        const began = sys.tryAwakeNs() catch |err| switch (err) {
-            error.ClockFailed => return false,
-        };
-        const until = began + @as(u64, s.send_timeout_ms) * std.time.ns_per_ms;
-        var done: usize = 0;
-        while (done < payload.len) {
-            const n = io.socket.sendSome(fd, payload[done..]) catch |err| switch (err) {
-                error.SendFailed => return false,
-            };
-            done += n;
-            if (done == payload.len) break;
-            switch (signin_mod.waitReady(fd, io.socket.poll_out, &s.wake, &s.stopping, until)) {
-                .ready => {},
-                .stopping, .timed_out => return false,
-            }
-        }
-        if (c.shutdown(fd, c.SHUT.WR) != 0) return false;
-        var discard: [64]u8 = undefined;
-        while (true) {
-            switch (signin_mod.waitReady(fd, io.socket.poll_in, &s.wake, &s.stopping, until)) {
-                .ready => {},
-                .stopping, .timed_out => break,
-            }
-            const n = io.socket.recvSome(fd, &discard) catch break;
-            if (n != null) break;
-        }
-        return true;
-    }
-
-    fn loop(s: *EnvServer) void {
-        var fds = [_]io.socket.PollFd{
-            .{ .fd = s.listener.fd, .events = io.socket.poll_in, .revents = 0 },
-            .{ .fd = s.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
-        };
-        while (!s.stopping.load(.acquire)) {
-            const ready = io.socket.pollMany(&fds, 1000) catch |err| switch (err) {
-                error.PollFailed => {
-                    sys.sleepMs(100);
-                    continue;
-                },
-            };
-            if (fds[1].revents != 0) s.wake.drain();
-            if (ready == 0 or fds[0].revents == 0) continue;
-            while (!s.stopping.load(.acquire)) {
-                const next = s.listener.accept() catch |err| switch (err) {
-                    error.TooManyOpen, error.AcceptFailed => break,
-                };
-                const fd = next orelse break;
-                defer sys.close(fd);
-                if (s.sendOne(fd)) _ = s.served.fetchAdd(1, .acq_rel);
-            }
+        if (serve.sendAndWaitClose(fd, copy[0..copy_len], s.send_timeout_ms, wake, stopping)) {
+            _ = s.served.fetchAdd(1, .acq_rel);
         }
     }
 };
@@ -751,6 +611,8 @@ fn freeShared(gpa: std.mem.Allocator, s: *relay.Shared) void {
     s.authority.deinit(gpa);
     s.deinitLeaves();
     s.deinitHolds();
+    std.crypto.secureZero(u8, std.mem.asBytes(&s.leaf_key));
+    std.crypto.secureZero(u8, &s.leaf_key_der);
     boundary.tls.stls_ctx_free(s.server_ctx);
     boundary.tls.stls_ctx_free(s.client_ctx);
     gpa.destroy(s);
@@ -824,74 +686,52 @@ const Out = struct {
         };
         o.put(t);
     }
+    fn kvStr(o: *Out, prefix_and_key: []const u8, val: []const u8) void {
+        o.put(prefix_and_key);
+        o.str(val);
+    }
+
+    fn kvNum(o: *Out, prefix_and_key: []const u8, val: u64) void {
+        o.put(prefix_and_key);
+        o.number(val);
+    }
 };
 
 fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, policy: *const lease.Policy, secrets: []const Secret, subscriptions: []const Subscription) void {
-    o.put("{\"computer\":");
-    o.str(computer);
-    o.put(",\"epoch\":");
-    o.number(epoch);
-    o.put(",\"mode\":");
-    o.str(switch (policy.mode) {
-        .closed => "closed",
-        .limited => "limited",
-        .open => "open",
-    });
+    o.kvStr("{\"computer\":", computer);
+    o.kvNum(",\"epoch\":", epoch);
+    o.kvStr(",\"mode\":", @tagName(policy.mode));
     o.put(",\"allow\":");
     switch (policy.mode) {
         .limited => o.hosts(&policy.hosts),
         .closed, .open => o.put("[]"),
     }
-    // Only the hosts the policy marks read are read; no provider host is read by default
-    // (`ending-the-encrypted-connection-v3`). A closed computer reads nothing.
     o.put(",\"read\":");
     switch (policy.mode) {
         .limited, .open => o.hosts(&policy.read_hosts),
         .closed => o.put("[]"),
     }
-    // The rules and the version they are issued at: the engine's policy epoch, not the
-    // boundary's own count (`allow-hold-or-deny`).
-    o.put(",\"rule_version\":");
-    o.number(policy.epoch);
-    o.put(",\"ask_unlisted\":");
-    o.put(if (policy.ask_unlisted) "true" else "false");
-    o.put(",\"rules\":[");
+    o.kvNum(",\"rule_version\":", policy.epoch);
+    o.put(if (policy.ask_unlisted) ",\"ask_unlisted\":true,\"rules\":[" else ",\"ask_unlisted\":false,\"rules\":[");
     for (policy.rules.slice(), 0..) |*r, i| {
         if (i > 0) o.put(",");
-        o.put("{\"id\":");
-        o.str(r.id());
-        o.put(",\"action\":");
-        o.str(@tagName(r.action));
-        o.put(",\"host\":");
-        o.str(r.host());
-        if (r.method().len > 0) {
-            o.put(",\"method\":");
-            o.str(r.method());
-        }
-        if (r.path().len > 0) {
-            o.put(",\"path_prefix\":");
-            o.str(r.path());
-        }
-        o.put(",\"reason\":");
-        o.str(r.reason());
+        o.kvStr("{\"id\":", r.id());
+        o.kvStr(",\"action\":", @tagName(r.action));
+        o.kvStr(",\"host\":", r.host());
+        if (r.method().len > 0) o.kvStr(",\"method\":", r.method());
+        if (r.path().len > 0) o.kvStr(",\"path_prefix\":", r.path());
+        o.kvStr(",\"reason\":", r.reason());
         switch (r.tool) {
             .none => {},
             .any, .equals, .versioned_prefix => {
-                o.put(",\"tool\":");
-                o.str(@tagName(r.tool));
-                o.put(",\"tool_kind\":");
-                o.str(r.toolKind());
+                o.kvStr(",\"tool\":", @tagName(r.tool));
+                o.kvStr(",\"tool_kind\":", r.toolKind());
             },
         }
-        if (r.service != 0) {
-            o.put(",\"service\":");
-            o.number(r.service);
-        }
+        if (r.service != 0) o.kvNum(",\"service\":", r.service);
         if (r.field_op) |op| {
-            o.put(",\"field\":{\"key\":");
-            o.str(r.fieldKey());
-            o.put(",\"op\":");
-            o.str(@tagName(op));
+            o.kvStr(",\"field\":{\"key\":", r.fieldKey());
+            o.kvStr(",\"op\":", @tagName(op));
             o.put(",\"values\":[");
             for (0..r.field_values_len) |v| {
                 if (v > 0) o.put(",");
@@ -901,42 +741,29 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
         }
         o.put("}");
     }
-    o.put("]");
-    // The services granted, in every mode: a service's channel is not the network.
-    o.put(",\"services\":[");
+    o.put("],\"services\":[");
     for (policy.services.slice(), 0..) |*sv, i| {
         if (i > 0) o.put(",");
-        o.put("{\"port\":");
-        o.number(sv.port);
-        o.put(",\"name\":");
-        o.str(sv.name());
-        o.put(",\"grant\":");
-        o.number(sv.grant);
+        o.kvNum("{\"port\":", sv.port);
+        o.kvStr(",\"name\":", sv.name());
+        o.kvNum(",\"grant\":", sv.grant);
         o.put("}");
     }
-    o.put("]");
-    o.put(",\"roots\":");
-    o.str(roots);
+    o.kvStr("],\"roots\":", roots);
     o.put(",\"subscriptions\":[");
     for (subscriptions, 0..) |sub, i| {
         if (i > 0) o.put(",");
-        o.put("{\"host\":");
-        o.str(sub.host);
-        o.put(",\"account\":");
-        o.str(sub.account);
+        o.kvStr("{\"host\":", sub.host);
+        o.kvStr(",\"account\":", sub.account);
         o.put("}");
     }
     o.put("],\"secrets\":[");
     for (secrets, 0..) |s, i| {
         if (i > 0) o.put(",");
-        o.put("{\"name\":");
-        o.str(s.name);
-        o.put(",\"computer\":");
-        o.str(computer);
-        o.put(",\"placeholder\":");
-        o.str(s.placeholder);
-        o.put(",\"value\":");
-        o.str(s.value);
+        o.kvStr("{\"name\":", s.name);
+        o.kvStr(",\"computer\":", computer);
+        o.kvStr(",\"placeholder\":", s.placeholder);
+        o.kvStr(",\"value\":", s.value);
         o.put(",\"hosts\":");
         o.strs(s.hosts);
         o.put(",\"places\":");
@@ -1083,6 +910,25 @@ test "the authority's seed is made once and read back on every later start" {
     const info = try sys.stat(p);
     try testing.expect(!info.sharedWithOthers());
     try sys.unlink(p);
+}
+
+test "B3: Net.start does not leak secret config when authoritySeed fails" {
+    const dir = try daemon.lock.TestDir.make();
+    defer dir.remove();
+    var seed_dir_buf: sys.PathBuf = undefined;
+    const seed_dir = try sys.pathZ(&seed_dir_buf, "{s}/authority.seed", .{dir.path()});
+    try sys.mkdirPrivate(seed_dir);
+    defer sys.rmdir(seed_dir) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    var p: lease.Policy = .{ .epoch = 1, .mode = .limited };
+    try p.hosts.add("api.anthropic.com");
+    const hosts = [_][]const u8{"api.anthropic.com"};
+    const secrets = [_]Secret{.{ .id = 1, .name = "k", .placeholder = "ravine-secret-0000000000000001", .value = "sk-ant-secret", .hosts = &hosts }};
+    var applied = p;
+    var net: Net = .{ .gpa = testing.allocator, .computer_text = "0000000000000001".*, .roots = "/etc/ssl/cert.pem" };
+    defer net.stop();
+    try testing.expectError(error.BoundaryFailed, net.start(dir.path(), &p, &secrets, null, null, &p, &applied));
 }
 
 test "a certificate as PEM: its base64 in lines of 64 between the two markers" {

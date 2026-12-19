@@ -155,6 +155,7 @@ pub const Numbered = struct {
     entries: []Entry,
     head: usize = 0,
     len: usize = 0,
+    unsent_at: usize = 0,
     /// Where the oldest line kept starts, and where the next goes, counted from the start: the
     /// place in `bytes` is the rest after dividing by its length.
     byte_lo: u64 = 0,
@@ -285,6 +286,7 @@ pub const Numbered = struct {
             }
             self.head = (self.head + 1) % self.entries.len;
             self.len -= 1;
+            self.unsent_at -|= 1;
         }
         self.byte_lo = if (self.len > 0) self.at(0).off else self.byte_hi;
     }
@@ -297,11 +299,13 @@ pub const Numbered = struct {
         self.next_n -= base;
         self.acked = 0;
         self.sent = 0;
+        self.unsent_at = 0;
     }
 
     /// The first line kept that was not sent yet.
     fn firstUnsent(self: *const Numbered) ?usize {
-        for (0..self.len) |i| {
+        var i = @min(self.unsent_at, self.len);
+        while (i < self.len) : (i += 1) {
             if (self.at(i).n > self.sent) return i;
         }
         return null;
@@ -320,6 +324,7 @@ pub const Numbered = struct {
                 self.forget(w.last_held);
                 self.sent = w.last_held;
                 self.acked = w.last_held;
+                self.unsent_at = 0;
                 self.welcomed = true;
                 self.hello_owed = false;
             },
@@ -423,6 +428,7 @@ pub const Link = struct {
     mutex: sys.Mutex = .{},
     streams: [stream_count]Numbered,
     wake: sys.Wake,
+    wake_armed: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     fd: Fd = -1,
@@ -506,6 +512,10 @@ pub const Link = struct {
         l.gpa.destroy(l);
     }
 
+    fn notify(l: *Link) void {
+        if (!l.wake_armed.swap(true, .acq_rel)) l.wake.signal();
+    }
+
     /// One line of source `s`, whatever the recorder's state: kept, or dropped with its number.
     pub fn put(l: *Link, s: Stream, kind: []const u8, fields: []const u8) void {
         {
@@ -513,7 +523,7 @@ pub const Link = struct {
             defer l.mutex.unlock();
             l.streams[indexOf(s)].put(kind, fields);
         }
-        l.wake.signal();
+        l.notify();
     }
 
     /// `k` lines of source `s` lost before the helper could give them.
@@ -524,7 +534,7 @@ pub const Link = struct {
             defer l.mutex.unlock();
             l.streams[indexOf(s)].skip(k);
         }
-        l.wake.signal();
+        l.notify();
     }
 
     /// A copy of what source `s` holds now, for counters and tests.
@@ -554,7 +564,7 @@ pub const Link = struct {
         if (conn_event) |ev| {
             if (hook) |h| h.on_conn(h.ctx, ev.conn, ev.line_n);
         }
-        if (kept) l.wake.signal();
+        if (kept) l.notify();
     }
 
     fn boundaryLocked(l: *Link, text: []const u8, conn_out: *?ConnEvent) bool {
@@ -598,7 +608,7 @@ pub const Link = struct {
                 .commit => return,
             }
         }
-        l.wake.signal();
+        l.notify();
     }
 
     /// Records a storage fault pause as a `disk_gap` fact so the immutable record shows why the
@@ -610,7 +620,7 @@ pub const Link = struct {
             const s = &l.streams[indexOf(.disk_tap)];
             s.putAs("disk_gap", "{\"reason\":\"paused_by_fault\",\"block\":0,\"commit\":0,\"ino\":0}", .kept);
         }
-        l.wake.signal();
+        l.notify();
     }
 
     /// What reads each record of the report rings before the matcher hears it.
@@ -636,7 +646,7 @@ pub const Link = struct {
             };
             s.putAs(m.kind, m.fields, class);
         }
-        l.wake.signal();
+        l.notify();
     }
 
     // --- The link's thread.
@@ -653,6 +663,7 @@ pub const Link = struct {
 
     fn loop(l: *Link) void {
         while (!l.stopping.load(.acquire)) {
+            l.wake_armed.store(false, .release);
             const t = l.now();
             if (l.fd < 0 and t >= l.next_try_ns) l.connect(t);
             l.pump(t, false);
@@ -661,11 +672,21 @@ pub const Link = struct {
         l.finish();
     }
 
-    /// The time to wait: until a heartbeat is due, the next try of the recorder, or a second.
+    /// The time to wait: until the earliest heartbeat is due, the next try of the recorder, or
+    /// `-1` when nothing is timed.
     fn waitMs(l: *Link, t: u64) i32 {
-        var ms: u64 = 1000;
-        if (l.fd < 0) ms = @min(ms, (l.next_try_ns -| t) / std.time.ns_per_ms + 1);
-        return @intCast(ms);
+        if (l.fd < 0) return @intCast(@min((l.next_try_ns -| t) / std.time.ns_per_ms + 1, std.math.maxInt(i32)));
+        const hb_ns = @as(u64, l.opts.heartbeat_ms) * std.time.ns_per_ms;
+        var earliest: ?u64 = null;
+        l.mutex.lock();
+        defer l.mutex.unlock();
+        for (&l.streams) |*s| {
+            if (s.ended or !s.welcomed or s.count == null) continue;
+            const due = s.last_frame_ns + hb_ns;
+            earliest = if (earliest) |e| @min(e, due) else due;
+        }
+        const due = earliest orelse return -1;
+        return @intCast(@min((due -| t) / std.time.ns_per_ms + 1, std.math.maxInt(i32)));
     }
 
     fn wait(l: *Link, ms: i32) void {
@@ -775,6 +796,7 @@ pub const Link = struct {
                 l.out.int(u64, e.n);
                 l.out.bytes(b);
                 s.sent = e.n;
+                s.unsent_at = i + 1;
                 s.last_frame_ns = t;
             }
         }
@@ -1140,48 +1162,37 @@ pub fn fileChange(out: []u8, commit: types.Tid, fact: *const types.FileFact, che
     return w.buffered();
 }
 
+fn jwField(jw: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Writer.Error!void {
+    try jw.objectField(name);
+    try jw.write(value);
+}
+
 fn writeFileChange(jw: *std.json.Stringify, commit: types.Tid, fact: *const types.FileFact, checksum_unchecked: bool, path: ?[]const u8, old_path: ?[]const u8) std.Io.Writer.Error!void {
     try jw.beginObject();
-    try jw.objectField("op");
-    try jw.write(@tagName(fact.op));
+    try jwField(jw, "op", @tagName(fact.op));
     if (path) |p| {
-        try jw.objectField("path");
-        try jw.write(p);
+        try jwField(jw, "path", p);
     } else if (fact.file) |f| {
-        // A file the observer cannot name: its inode stands for its path.
         var b: [32]u8 = undefined;
-        try jw.objectField("path");
-        try jw.write(std.fmt.bufPrint(&b, "<inode {d}>", .{f.ino}) catch "<inode>");
+        try jwField(jw, "path", std.fmt.bufPrint(&b, "<inode {d}>", .{f.ino}) catch "<inode>");
     }
-    if (old_path) |p| {
-        try jw.objectField("old_path");
-        try jw.write(p);
-    }
+    if (old_path) |p| try jwField(jw, "old_path", p);
     if (fact.file) |f| {
-        try jw.objectField("ino");
-        try jw.write(f.ino);
-        try jw.objectField("gen");
-        try jw.write(f.gen);
+        try jwField(jw, "ino", f.ino);
+        try jwField(jw, "gen", f.gen);
     }
-    try jw.objectField("commit");
-    try jw.write(commit);
-    try jw.objectField("size");
-    try jw.write(fact.size);
-    try jw.objectField("mode");
-    try jw.write(fact.mode);
-    try jw.objectField("metadata");
-    try jw.write(fact.metadata);
-    try jw.objectField("checksum_unchecked");
-    try jw.write(checksum_unchecked);
+    try jwField(jw, "commit", commit);
+    try jwField(jw, "size", fact.size);
+    try jwField(jw, "mode", fact.mode);
+    try jwField(jw, "metadata", fact.metadata);
+    try jwField(jw, "checksum_unchecked", checksum_unchecked);
     if (fact.range_count > 0) {
         try jw.objectField("ranges");
         try jw.beginArray();
         for (fact.blocks()) |rng| {
             try jw.beginObject();
-            try jw.objectField("start");
-            try jw.write(rng.start);
-            try jw.objectField("len");
-            try jw.write(rng.len);
+            try jwField(jw, "start", rng.start);
+            try jwField(jw, "len", rng.len);
             try jw.endObject();
         }
         try jw.endArray();
@@ -1199,14 +1210,10 @@ pub fn diskGap(out: []u8, g: observer.Gap) ?[]const u8 {
 
 fn writeDiskGap(jw: *std.json.Stringify, g: observer.Gap) std.Io.Writer.Error!void {
     try jw.beginObject();
-    try jw.objectField("reason");
-    try jw.write(@tagName(g.reason));
-    try jw.objectField("block");
-    try jw.write(g.block);
-    try jw.objectField("commit");
-    try jw.write(g.commit);
-    try jw.objectField("ino");
-    try jw.write(g.ino);
+    try jwField(jw, "reason", @tagName(g.reason));
+    try jwField(jw, "block", g.block);
+    try jwField(jw, "commit", g.commit);
+    try jwField(jw, "ino", g.ino);
     try jw.endObject();
 }
 
@@ -1233,21 +1240,13 @@ pub fn kernelLine(out: []u8, r: *const ring_drain.Record) ?Mapped {
 
 fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.Record) std.Io.Writer.Error!void {
     try jw.beginObject();
-    try jw.objectField("op");
-    try jw.write(@tagName(r.kind));
-    try jw.objectField("pid");
-    try jw.write(r.pid);
-    try jw.objectField("pser");
-    try jw.write(r.pser);
-    try jw.objectField("thread");
-    try jw.write(r.flags & ring_drain.f_thread != 0);
+    try jwField(jw, "op", @tagName(r.kind));
+    try jwField(jw, "pid", r.pid);
+    try jwField(jw, "pser", r.pser);
+    try jwField(jw, "thread", r.flags & ring_drain.f_thread != 0);
     if (std.mem.eql(u8, kind, "process")) {
         switch (r.kind) {
-            // The kernel writes the parent's serial in `tid` and the child's in `pser`.
-            .fork => {
-                try jw.objectField("parent");
-                try jw.write(r.tid);
-            },
+            .fork => try jwField(jw, "parent", r.tid),
             .exec => {
                 try jw.objectField("argv");
                 try jw.beginArray();
@@ -1255,40 +1254,23 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 while (parts.next()) |a| try jw.write(a);
                 try jw.endArray();
             },
-            .exit => {
-                try jw.objectField("exit_code");
-                try jw.write(r.aux32);
-            },
-            .ptrace, .memwrite => {
-                try jw.objectField("target");
-                try jw.write(r.tid);
-            },
+            .exit => try jwField(jw, "exit_code", r.aux32),
+            .ptrace, .memwrite => try jwField(jw, "target", r.tid),
             else => {},
         }
     } else if (std.mem.eql(u8, kind, "file")) {
-        try jw.objectField("dev");
-        try jw.write(r.dev);
-        try jw.objectField("ino");
-        try jw.write(r.ino);
-        try jw.objectField("gen");
-        try jw.write(r.gen);
-        try jw.objectField("sync_tid");
-        try jw.write(r.tid);
-        try jw.objectField("aux");
-        try jw.write(r.aux);
+        try jwField(jw, "dev", r.dev);
+        try jwField(jw, "ino", r.ino);
+        try jwField(jw, "gen", r.gen);
+        try jwField(jw, "sync_tid", r.tid);
+        try jwField(jw, "aux", r.aux);
         switch (r.kind) {
             .rename => if (ring_matcher.renameOf(r.text, r.text_whole)) |parts| {
-                try jw.objectField("name");
-                try jw.write(parts.new.slice());
-                try jw.objectField("old_name");
-                try jw.write(parts.old.slice());
-                try jw.objectField("old_dir");
-                try jw.write(parts.old_dir);
+                try jwField(jw, "name", parts.new.slice());
+                try jwField(jw, "old_name", parts.old.slice());
+                try jwField(jw, "old_dir", parts.old_dir);
             },
-            else => if (r.text.len > 0) {
-                try jw.objectField("name");
-                try jw.write(r.text);
-            },
+            else => if (r.text.len > 0) try jwField(jw, "name", r.text),
         }
     } else {
         var b: [64]u8 = undefined;
@@ -1296,25 +1278,18 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
         switch (r.kind) {
             .connect => {
                 const dst = if (v6) ring_matcher.v6Of(r.ino, r.aux) else ring_matcher.v4Of(@truncate(r.ino));
-                try jw.objectField("dst");
-                try jw.write(ipText(&b, dst));
-                try jw.objectField("dport");
-                try jw.write(r.aux32 & 0xffff);
+                try jwField(jw, "dst", ipText(&b, dst));
+                try jwField(jw, "dport", r.aux32 & 0xffff);
             },
             else => {
-                try jw.objectField("sport");
-                try jw.write(r.gen & 0xffff);
-                try jw.objectField("dport");
-                try jw.write(r.gen >> 16);
+                try jwField(jw, "sport", r.gen & 0xffff);
+                try jwField(jw, "dport", r.gen >> 16);
                 if (v6) {
-                    try jw.objectField("dst");
-                    try jw.write(ipText(&b, ring_matcher.v6Of(r.ino, r.aux)));
+                    try jwField(jw, "dst", ipText(&b, ring_matcher.v6Of(r.ino, r.aux)));
                 } else {
-                    try jw.objectField("src");
-                    try jw.write(ipText(&b, ring_matcher.v4Of(@truncate(r.ino))));
+                    try jwField(jw, "src", ipText(&b, ring_matcher.v4Of(@truncate(r.ino))));
                     var b2: [64]u8 = undefined;
-                    try jw.objectField("dst");
-                    try jw.write(ipText(&b2, ring_matcher.v4Of(@truncate(r.ino >> 32))));
+                    try jwField(jw, "dst", ipText(&b2, ring_matcher.v4Of(@truncate(r.ino >> 32))));
                 }
             },
         }
@@ -1341,6 +1316,7 @@ pub const Opinions = struct {
     fd: Fd,
     process: u64,
     written: u32 = 0,
+    report_scan_from: u32 = 0,
     reports_written: [(types.limits.reports + 63) / 64]u64 = @splat(0),
 
     fn reportWritten(o: *const Opinions, idx: u32) bool {
@@ -1372,21 +1348,42 @@ pub const Opinions = struct {
             const line: u64 = if (i < m.fact_len) m.facts[i].line else 0;
             var buf: [512]u8 = undefined;
             const text = opinionLine(&buf, o.process, i, line, opinion) orelse return;
-            if (!writeAll(o.fd, text)) return;
+            if (!appendLine(o.fd, text)) return;
             o.written += 1;
         }
-        var ri: u32 = 0;
+        while (o.report_scan_from < m.report_len and o.reportWritten(o.report_scan_from)) {
+            o.report_scan_from += 1;
+        }
+        var ri: u32 = o.report_scan_from;
         while (ri < m.report_len) : (ri += 1) {
             if (o.reportWritten(ri)) continue;
             const rep_opinion = m.opinions.ofReport(ri) orelse continue;
             const rep = m.reports[ri];
             var buf: [512]u8 = undefined;
             const text = reportOpinionLine(&buf, o.process, ri, rep.count, rep.n, rep_opinion) orelse return;
-            if (!writeAll(o.fd, text)) return;
+            if (!appendLine(o.fd, text)) return;
             o.markReportWritten(ri);
+            if (ri == o.report_scan_from) o.report_scan_from += 1;
         }
     }
 };
+
+fn appendLine(fd: Fd, bytes: []const u8) bool {
+    return appendLineWith(fd, bytes, sys.writeAll);
+}
+
+fn appendLineWith(fd: Fd, bytes: []const u8, write_fn: *const fn (Fd, []const u8) sys.WriteError!void) bool {
+    const pos = c.lseek(fd, 0, c.SEEK.END);
+    write_fn(fd, bytes) catch |err| switch (err) {
+        error.WriteFailed => {
+            if (pos >= 0) sys.truncate(fd, @intCast(pos)) catch |terr| switch (terr) {
+                error.WriteFailed => {},
+            };
+            return false;
+        },
+    };
+    return true;
+}
 
 pub fn opinionLine(buf: []u8, process: u64, index: u32, line: u64, opinion: types.FactOpinion) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buf);
@@ -1404,30 +1401,27 @@ pub fn reportOpinionLine(buf: []u8, process: u64, index: u32, count: types.Count
     return w.buffered();
 }
 
-fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: u64, opinion: types.FactOpinion) std.Io.Writer.Error!void {
+fn beginOpinionHeader(jw: *std.json.Stringify, process: u64) std.Io.Writer.Error!void {
     try jw.beginObject();
-    try jw.objectField("classifier");
-    try jw.write("matcher");
-    try jw.objectField("version");
-    try jw.write(1);
-    try jw.objectField("process");
-    try jw.write(process);
-    try jw.objectField("fact_index");
-    try jw.write(index);
-    try jw.objectField("fact_line");
-    try jw.write(line);
+    try jwField(jw, "classifier", "matcher");
+    try jwField(jw, "version", 1);
+    try jwField(jw, "process", process);
+}
+
+fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: u64, opinion: types.FactOpinion) std.Io.Writer.Error!void {
+    try beginOpinionHeader(jw, process);
+    try jwField(jw, "fact_index", index);
+    try jwField(jw, "fact_line", line);
     try jw.objectField("opinion");
     switch (opinion) {
         .matched => |run| {
             try jw.beginObject();
-            try jw.objectField("matched");
-            try jw.write(run);
+            try jwField(jw, "matched", run);
             try jw.endObject();
         },
         .unattributed => |why| {
             try jw.beginObject();
-            try jw.objectField("unattributed");
-            try jw.write(@tagName(why));
+            try jwField(jw, "unattributed", @tagName(why));
             try jw.endObject();
         },
         .unverified_touched => try jw.write("unverified_touched"),
@@ -1436,43 +1430,22 @@ fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: u64, op
 }
 
 fn writeReportOpinion(jw: *std.json.Stringify, process: u64, index: u32, count: types.Count, n: types.Number, opinion: types.ReportOpinion) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("classifier");
-    try jw.write("matcher");
-    try jw.objectField("version");
-    try jw.write(1);
-    try jw.objectField("process");
-    try jw.write(process);
-    try jw.objectField("target");
-    try jw.write("report");
-    try jw.objectField("report_index");
-    try jw.write(index);
-    try jw.objectField("report_count");
-    try jw.write(count);
-    try jw.objectField("report_n");
-    try jw.write(n);
+    try beginOpinionHeader(jw, process);
+    try jwField(jw, "target", "report");
+    try jwField(jw, "report_index", index);
+    try jwField(jw, "report_count", count);
+    try jwField(jw, "report_n", n);
     try jw.objectField("opinion");
     switch (opinion) {
         .matched => try jw.write("matched"),
         .mismatch => try jw.write("mismatch"),
         .none => |why| {
             try jw.beginObject();
-            try jw.objectField("unverified");
-            try jw.write(@tagName(why));
+            try jwField(jw, "unverified", @tagName(why));
             try jw.endObject();
         },
     }
     try jw.endObject();
-}
-
-fn writeAll(fd: Fd, bytes: []const u8) bool {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const rc = c.write(fd, bytes[done..].ptr, bytes.len - done);
-        if (rc <= 0) return false;
-        done += @intCast(rc);
-    }
-    return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1859,4 +1832,16 @@ test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines with
     try testing.expect(std.mem.indexOf(u8, text, "\"opinion\":\"matched\"") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\"report_index\":2") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\"opinion\":\"mismatch\"") != null);
+
+    // B4: a partial/failed write truncates opinions.jsonl back to the prior line offset.
+    const partialFail = struct {
+        fn f(fd: Fd, bytes: []const u8) sys.WriteError!void {
+            _ = c.write(fd, bytes.ptr, @min(bytes.len, 12));
+            return error.WriteFailed;
+        }
+    }.f;
+    try testing.expect(!appendLineWith(op.fd, "{\"partial\":true}\n", partialFail));
+    const after = try sys.readFileAlloc(testing.allocator, op_path, 16384);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(text, after);
 }
