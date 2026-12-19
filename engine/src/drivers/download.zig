@@ -239,8 +239,22 @@ fn fetchOneUrl(
             var transfer_buf: [chunk_size]u8 = undefined;
             const body_reader = response.reader(&transfer_buf);
 
-            var cur_offset = write_offset;
+            // Single-pass streaming SHA-256: on resume (`write_offset > 0`), seed the hasher with
+            // the existing prefix once, then feed every downloaded chunk as it is written.
+            var hasher = Sha256.init(.{});
             var read_buf: [chunk_size]u8 = undefined;
+            if (write_offset > 0) {
+                var off: u64 = 0;
+                while (off < write_offset) {
+                    const take: usize = @intCast(@min(@as(u64, read_buf.len), write_offset - off));
+                    const n = sys.preadFull(fd, read_buf[0..take], off) catch return error.IoFailed;
+                    if (n != take) return error.IoFailed;
+                    hasher.update(read_buf[0..n]);
+                    off += n;
+                }
+            }
+
+            var cur_offset = write_offset;
             while (true) {
                 if (isStopped(opts.stopping)) {
                     // Preserve downloaded prefix durably for resume.
@@ -254,6 +268,7 @@ fn fetchOneUrl(
                 };
                 if (n == 0) break;
                 try pwriteAll(fd, read_buf[0..n], cur_offset);
+                hasher.update(read_buf[0..n]);
                 cur_offset += n;
                 if (opts.on_progress) |cb| cb(opts.progress_ctx, cur_offset, total_size);
             }
@@ -265,11 +280,20 @@ fn fetchOneUrl(
                     return error.Offline;
                 }
             }
+            // Also guard against truncated chunked responses (no Content-Length) when the
+            // pinned expected size is known: preserve `.part` for resume instead of deleting it.
+            if (opts.expected_size) |exp| {
+                if (cur_offset < exp) {
+                    flushQuiet(fd);
+                    return error.Offline;
+                }
+            }
 
             try flushFd(fd);
 
             // Verify SHA-256 of the complete `.part` file. On mismatch, delete `.part` immediately!
-            const actual = try computeFileSha256(fd);
+            var actual: [32]u8 = undefined;
+            hasher.final(&actual);
             if (!std.crypto.timing_safe.eql([32]u8, actual, expected_digest)) {
                 unlinkQuiet(part_path);
                 return error.ChecksumMismatch;
@@ -289,9 +313,9 @@ fn checkUrlPolicy(uri: std.Uri, was_https: bool, allow_http_loopback: bool) Erro
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
         if (was_https or !allow_http_loopback) return error.HttpError;
+        const host_comp = uri.host orelse return error.InvalidConfig;
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host_name = std.Io.net.HostName.fromUri(uri, &host_buf) catch return error.InvalidConfig;
-        const host = host_name.bytes;
+        const host = host_comp.toRaw(&host_buf) catch return error.InvalidConfig;
         if (std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1") or std.mem.eql(u8, host, "[::1]")) {
             return false;
         }
@@ -309,13 +333,17 @@ fn resolveRedirect(gpa: std.mem.Allocator, base: std.Uri, location: []const u8) 
         return gpa.dupe(u8, location);
     }
     if (std.mem.startsWith(u8, location, "/")) {
+        const host_comp = base.host orelse return error.HttpError;
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host_name = std.Io.net.HostName.fromUri(base, &host_buf) catch return error.HttpError;
-        const host = host_name.bytes;
+        const host = host_comp.toRaw(&host_buf) catch return error.HttpError;
+        if (host.len == 0) return error.HttpError;
+        const bracket = std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[';
+        const lb: []const u8 = if (bracket) "[" else "";
+        const rb: []const u8 = if (bracket) "]" else "";
         if (base.port) |port| {
-            return std.fmt.allocPrint(gpa, "{s}://{s}:{d}{s}", .{ base.scheme, host, port, location });
+            return std.fmt.allocPrint(gpa, "{s}://{s}{s}{s}:{d}{s}", .{ base.scheme, lb, host, rb, port, location });
         }
-        return std.fmt.allocPrint(gpa, "{s}://{s}{s}", .{ base.scheme, host, location });
+        return std.fmt.allocPrint(gpa, "{s}://{s}{s}{s}{s}", .{ base.scheme, lb, host, rb, location });
     }
     return error.HttpError;
 }
@@ -406,7 +434,7 @@ fn flushQuiet(fd: sys.Fd) void {
 }
 
 fn flushPath(path: [:0]const u8) Error!void {
-    const fd = sys.open(path, .read) catch return error.IoFailed;
+    const fd = sys.open(path, .read_write_create) catch return error.IoFailed;
     defer sys.close(fd);
     try flushFd(fd);
 }
@@ -469,6 +497,7 @@ const testing = std.testing;
 const TestServerMode = enum {
     full,
     drop_after_first_half_then_resume,
+    drop_without_content_length,
     corrupt_bytes,
     redirect_to_good,
     downgrade_to_http,
@@ -616,6 +645,11 @@ const TestServer = struct {
                         writeQuiet(cfd, h);
                         writeQuiet(cfd, self.payload);
                     }
+                },
+                .drop_without_content_length => {
+                    const half = self.payload.len / 2;
+                    writeQuiet(cfd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    writeQuiet(cfd, self.payload[0..half]);
                 },
                 .full => {
                     if (range_start) |rstart| {
@@ -799,5 +833,48 @@ test "fetchVerified resumes interrupted partial download, falls back on corrupti
             .part_name = "ubuntu.img.part",
             .allow_http_loopback = false,
         }));
+    }
+
+    // 5. IPv6 relative redirects preserve (or add) bracketed literal host syntax.
+    {
+        const v6_base = try std.Uri.parse("https://[::1]:8443/old/path");
+        const resolved = try resolveRedirect(gpa, v6_base, "/new/file.img");
+        defer gpa.free(resolved);
+        try testing.expectEqualStrings("https://[::1]:8443/new/file.img", resolved);
+
+        const v6_noport = try std.Uri.parse("https://[2001:db8::1]/a");
+        const resolved2 = try resolveRedirect(gpa, v6_noport, "/b");
+        defer gpa.free(resolved2);
+        try testing.expectEqualStrings("https://[2001:db8::1]/b", resolved2);
+
+        const v6_raw: std.Uri = .{ .scheme = "https", .host = .{ .raw = "2001:db8::1" }, .port = 8443 };
+        const resolved3 = try resolveRedirect(gpa, v6_raw, "/c");
+        defer gpa.free(resolved3);
+        try testing.expectEqualStrings("https://[2001:db8::1]:8443/c", resolved3);
+    }
+
+    // 6. Truncated EOF without Content-Length when expected_size is known preserves .part as Offline.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try makeTestDir(&dir_buf);
+        defer cleanTestDir(dir);
+
+        const srv = try TestServer.start(payload, .drop_without_content_length, "");
+        defer srv.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port});
+
+        try testing.expectError(error.Offline, fetchVerified(gpa, .{
+            .urls = &.{url},
+            .expected_sha256_hex = &hex,
+            .expected_size = payload.len,
+            .dir_path = dir,
+            .dest_name = "ubuntu.img",
+            .part_name = "ubuntu.img.part",
+            .allow_http_loopback = true,
+        }));
+        var part_buf: sys.PathBuf = undefined;
+        const part_p = try sys.pathZ(&part_buf, "{s}/ubuntu.img.part", .{dir});
+        try testing.expectEqual(@as(u64, payload.len / 2), fileLenIfExists(part_p));
     }
 }

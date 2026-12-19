@@ -24,9 +24,7 @@ const World = calls.World;
 /// Carries out `ravine proxy <computer>`, and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8, computer: parse.ProxyArgs) u8 {
     var data_buf: sys.PathBuf = undefined;
-    const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
-        error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
-    }) orelse return fail(world, "no data directory: give --data, or set RAVINE_DATA or HOME.", .failed);
+    const data = calls.resolveDataDir(world, data_arg, &data_buf, "ravine proxy") orelse return @backingInt(Exit.failed);
 
     // The relay writes to pipes that may close: that is an error to read, not a signal.
     ssh.proxy.ignoreSigpipe();
@@ -84,11 +82,7 @@ fn exitOf(f: Failure) Exit {
 
 /// Says `message` on standard error, as ssh shows what its proxy says, and gives the exit code.
 fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
-    say: {
-        world.err.print("ravine proxy: {s}\n", .{message}) catch break :say;
-        world.err.flush() catch break :say;
-    }
-    return @backingInt(exit);
+    return calls.failMsg(world, "ravine proxy", message, exit);
 }
 
 const testing = std.testing;

@@ -7,10 +7,11 @@
 //! has taken every byte written to it.
 
 const std = @import("std");
+const io = @import("io");
 
 const Writer = std.Io.Writer;
 
-pub const block = 512;
+pub const block = io.tar.block;
 
 pub const Kind = enum { file, directory, symlink };
 
@@ -29,7 +30,7 @@ pub const Entry = struct {
 };
 
 /// The largest value 11 octal digits hold: ustar's size and time fields.
-const octal11_max: u64 = (1 << 33) - 1;
+const octal11_max = io.tar.octal11_max;
 
 /// The permission bits written for `e`.
 pub fn modeOf(e: Entry) u32 {
@@ -83,7 +84,17 @@ pub fn writeHeader(w: *Writer, e: Entry) Writer.Error!void {
         try writePax(w, name, name_pax, e.link, link_pax, e.size, size_pax, e.mtime, time_pax);
     }
 
-    var h: [block]u8 = @splat(0);
+    const typeflag: u8 = switch (e.kind) {
+        .file => '0',
+        .directory => '5',
+        .symlink => '2',
+    };
+    var h = io.tar.initUstarHeader(
+        typeflag,
+        modeOf(e),
+        if (size_pax) 0 else e.size,
+        if (time_pax) 0 else @intCast(e.mtime),
+    );
     if (name_pax) {
         // A plain name readers that know no pax can still show: the path's ASCII bytes, cut.
         var n: usize = 0;
@@ -99,16 +110,6 @@ pub fn writeHeader(w: *Writer, e: Entry) Writer.Error!void {
         @memcpy(h[345..][0..at], name[0..at]);
         @memcpy(h[0 .. name.len - at - 1], name[at + 1 ..]);
     }
-    octal(h[100..108], modeOf(e));
-    octal(h[108..116], 0);
-    octal(h[116..124], 0);
-    octal(h[124..136], if (size_pax) 0 else e.size);
-    octal(h[136..148], if (time_pax) 0 else @intCast(e.mtime));
-    h[156] = switch (e.kind) {
-        .file => '0',
-        .directory => '5',
-        .symlink => '2',
-    };
     if (!link_pax) {
         @memcpy(h[157..][0..e.link.len], e.link);
     } else {
@@ -116,27 +117,20 @@ pub fn writeHeader(w: *Writer, e: Entry) Writer.Error!void {
         // field holds the start of the text, as Python's tarfile writes it.
         for (e.link[0..@min(e.link.len, 100)], 0..) |ch, i| h[157 + i] = if (ch < 0x20 or ch >= 0x7f) '_' else ch;
     }
-    @memcpy(h[257..263], "ustar\x00");
-    @memcpy(h[263..265], "00");
-    octal(h[329..337], 0);
-    octal(h[337..345], 0);
-    seal(&h);
+    io.tar.seal(&h);
     try w.writeAll(&h);
 }
 
 /// Writes the zero bytes that end the data of a file of `size` bytes on a block.
 pub fn pad(w: *Writer, size: u64) Writer.Error!void {
-    const rest: usize = @intCast(size % block);
-    if (rest == 0) return;
-    const zeros: [block]u8 = @splat(0);
-    try w.writeAll(zeros[0 .. block - rest]);
+    const rest = io.tar.padLen(size);
+    if (rest > 0) try w.writeAll(io.tar.pad_zeros[0..rest]);
 }
 
 /// Writes the end of the archive: two zero blocks.
 pub fn finish(w: *Writer) Writer.Error!void {
-    const zeros: [block]u8 = @splat(0);
-    try w.writeAll(&zeros);
-    try w.writeAll(&zeros);
+    try w.writeAll(&io.tar.pad_zeros);
+    try w.writeAll(&io.tar.pad_zeros);
 }
 
 /// How many bytes `writeHeader` writes for `e`.
@@ -187,18 +181,10 @@ fn writePax(w: *Writer, name: []const u8, name_pax: bool, link: []const u8, link
     };
     if (time_pax) len += recordLen("mtime", time_text);
 
-    var h: [block]u8 = @splat(0);
+    var h = io.tar.initUstarHeader('x', 0o644, len, 0);
     const pax_name = "././@PaxHeader";
     @memcpy(h[0..pax_name.len], pax_name);
-    octal(h[100..108], 0o644);
-    octal(h[108..116], 0);
-    octal(h[116..124], 0);
-    octal(h[124..136], len);
-    octal(h[136..148], 0);
-    h[156] = 'x';
-    @memcpy(h[257..263], "ustar\x00");
-    @memcpy(h[263..265], "00");
-    seal(&h);
+    io.tar.seal(&h);
     try w.writeAll(&h);
     if (binary) try putRecord(w, "hdrcharset", "BINARY");
     if (name_pax) try putRecord(w, "path", name);
@@ -206,28 +192,6 @@ fn writePax(w: *Writer, name: []const u8, name_pax: bool, link: []const u8, link
     if (size_pax) try putRecord(w, "size", size_text);
     if (time_pax) try putRecord(w, "mtime", time_text);
     try pad(w, len);
-}
-
-/// Writes `v` in octal, zero-padded, ended by a zero byte, over the whole of `field`.
-fn octal(field: []u8, v: u64) void {
-    const digits = field.len - 1;
-    var x = v;
-    var i = digits;
-    while (i > 0) {
-        i -= 1;
-        field[i] = '0' + @as(u8, @intCast(x & 7));
-        x >>= 3;
-    }
-    field[digits] = 0;
-}
-
-/// Fills the checksum: the sum of the header's bytes with the field read as spaces.
-fn seal(h: *[block]u8) void {
-    @memset(h[148..156], ' ');
-    var sum: u32 = 0;
-    for (h) |b| sum += b;
-    octal(h[148..155], sum);
-    h[155] = ' ';
 }
 
 const testing = std.testing;
@@ -241,7 +205,7 @@ test "ustar fields: split names, octal fields and the checksum" {
     try testing.expect(long.len - at - 1 <= 100);
     try testing.expectEqual(@as(?usize, null), ustarSplit("item/" ++ fixture.rep("x", 200)));
     var f: [8]u8 = undefined;
-    octal(&f, 0o755);
+    io.tar.writeOctal(&f, 0o755);
     try testing.expectEqualStrings("0000755\x00", &f);
     try testing.expectEqual(@as(usize, 20), recordLen("path", "abcdefghijk"));
     try testing.expectEqual(@as(usize, 99), recordLen("path", fixture.rep("x", 90)));

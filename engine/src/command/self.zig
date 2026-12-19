@@ -10,19 +10,7 @@ const sys = io.sys;
 /// The path of this program as the system names it, links resolved, in `buf`; null when the
 /// system cannot say.
 pub fn path(buf: *sys.PathBuf) ?[]const u8 {
-    var raw: sys.PathBuf = undefined;
-    if (sys.is_darwin) {
-        var size: u32 = raw.len;
-        if (std.c._NSGetExecutablePath(&raw, &size) != 0) return null;
-    } else {
-        const n = std.c.readlink("/proc/self/exe", &raw, raw.len);
-        if (n <= 0 or n >= raw.len) return null;
-        raw[@intCast(n)] = 0;
-    }
-    const given = std.mem.sliceTo(&raw, 0);
-    return sys.realpath(raw[0..given.len :0], buf) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => null,
-    };
+    return sys.selfPath(buf);
 }
 
 test "the program that runs has an absolute path" {

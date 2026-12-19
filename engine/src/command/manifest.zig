@@ -34,13 +34,39 @@ pub const version: []const u8 = @import("build_info").version;
 const isText = text.isText;
 const isList = text.isList;
 
+fn kv(jw: *Stringify, name: []const u8, val: anytype) Error!void {
+    try jw.objectField(name);
+    try jw.write(val);
+}
+
+fn typeOnly(jw: *Stringify, t: []const u8) Error!void {
+    try jw.beginObject();
+    try kv(jw, "type", t);
+    try jw.endObject();
+}
+
+fn constObj(jw: *Stringify, val: anytype) Error!void {
+    try jw.beginObject();
+    try kv(jw, "const", val);
+    try jw.endObject();
+}
+
+fn strArray(jw: *Stringify, name: []const u8, items: anytype) Error!void {
+    try jw.objectField(name);
+    try jw.beginArray();
+    switch (comptime @typeInfo(@TypeOf(items))) {
+        .@"struct" => inline for (items) |item| try jw.write(item),
+        .pointer, .array => for (items) |item| try jw.write(item),
+        .type, .void, .bool, .noreturn, .int, .float, .comptime_float, .comptime_int, .undefined, .null, .optional, .error_union, .error_set, .@"enum", .@"union", .@"fn", .@"opaque", .frame, .@"anyframe", .vector, .enum_literal, .spirv => @compileError("strArray expects a tuple, array, or slice"),
+    }
+    try jw.endArray();
+}
+
 fn hexString(jw: *Stringify, digits: usize) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("string");
-    try jw.objectField("pattern");
+    try kv(jw, "type", "string");
     var buf: [32]u8 = undefined;
-    try jw.write(std.fmt.bufPrint(&buf, "^[0-9a-f]{{{d}}}$", .{digits}) catch |err| switch (err) {
+    try kv(jw, "pattern", std.fmt.bufPrint(&buf, "^[0-9a-f]{{{d}}}$", .{digits}) catch |err| switch (err) {
         error.NoSpaceLeft => return error.WriteFailed,
     });
     try jw.endObject();
@@ -51,28 +77,19 @@ fn hexString(jw: *Stringify, digits: usize) Error!void {
 fn timeTextSchema(jw: *Stringify, nullable: bool) Error!void {
     try jw.beginObject();
     if (nullable) {
-        try jw.objectField("type");
-        try jw.beginArray();
-        try jw.write("string");
-        try jw.write("null");
-        try jw.endArray();
+        try strArray(jw, "type", .{ "string", "null" });
     } else {
-        try jw.objectField("type");
-        try jw.write("string");
+        try kv(jw, "type", "string");
     }
-    try jw.objectField("format");
-    try jw.write("date-time");
+    try kv(jw, "format", "date-time");
     try jw.endObject();
 }
 
 fn integer(jw: *Stringify, min: anytype, max: anytype) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("integer");
-    try jw.objectField("minimum");
-    try jw.write(min);
-    try jw.objectField("maximum");
-    try jw.write(max);
+    try kv(jw, "type", "integer");
+    try kv(jw, "minimum", min);
+    try kv(jw, "maximum", max);
     try jw.endObject();
 }
 
@@ -171,8 +188,7 @@ fn defName(comptime T: type) []const u8 {
 
 fn writeRef(jw: *Stringify, comptime name: []const u8) Error!void {
     try jw.beginObject();
-    try jw.objectField("$ref");
-    try jw.write("#/$defs/" ++ name);
+    try kv(jw, "$ref", "#/$defs/" ++ name);
     try jw.endObject();
 }
 
@@ -191,52 +207,30 @@ fn writeSchemaOf(jw: *Stringify, comptime T: type) Error!void {
 pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: bool) Error!void {
     @setEvalBranchQuota(200_000);
     if (T == api.HistoryId) return hexString(jw, 32);
-    if (T == []const u8) {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write("string");
-        return jw.endObject();
-    }
+    if (T == []const u8) return typeOnly(jw, "string");
     if (comptime isText(T)) {
         try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write("string");
-        try jw.objectField("maxLength");
-        try jw.write(T.capacity);
+        try kv(jw, "type", "string");
+        try kv(jw, "maxLength", T.capacity);
         return jw.endObject();
     }
     if (comptime isList(T)) {
         try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write("array");
+        try kv(jw, "type", "array");
         try jw.objectField("items");
         try writeSchemaOf(jw, T.Item);
-        try jw.objectField("maxItems");
-        try jw.write(T.capacity);
+        try kv(jw, "maxItems", T.capacity);
         return jw.endObject();
     }
     switch (@typeInfo(T)) {
-        .void => {
-            try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("null");
-            try jw.endObject();
-        },
-        .bool => {
-            try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("boolean");
-            try jw.endObject();
-        },
+        .void => try typeOnly(jw, "null"),
+        .bool => try typeOnly(jw, "boolean"),
         .int => try integer(jw, std.math.minInt(T), std.math.maxInt(T)),
         .@"enum" => |e| switch (e.mode) {
             .nonexhaustive => try integer(jw, std.math.minInt(e.tag_type), std.math.maxInt(e.tag_type)),
             .exhaustive => {
                 try jw.beginObject();
-                try jw.objectField("enum");
-                try jw.beginArray();
-                inline for (e.field_names) |name| try jw.write(name);
-                try jw.endArray();
+                try strArray(jw, "enum", e.field_names);
                 try jw.endObject();
             },
         },
@@ -245,10 +239,7 @@ pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: boo
             try jw.objectField("anyOf");
             try jw.beginArray();
             try writeSchemaOf(jw, o.child);
-            try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("null");
-            try jw.endObject();
+            try typeOnly(jw, "null");
             try jw.endArray();
             try jw.endObject();
         },
@@ -256,20 +247,16 @@ pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: boo
             try hexString(jw, a.len * 2);
         } else {
             try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("array");
+            try kv(jw, "type", "array");
             try jw.objectField("items");
             try writeSchemaOf(jw, a.child);
-            try jw.objectField("minItems");
-            try jw.write(a.len);
-            try jw.objectField("maxItems");
-            try jw.write(a.len);
+            try kv(jw, "minItems", a.len);
+            try kv(jw, "maxItems", a.len);
             try jw.endObject();
         },
         .@"struct" => |st| {
             try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("object");
+            try kv(jw, "type", "object");
             try jw.objectField("properties");
             try jw.beginObject();
             if (versioned) try writeVersion(jw, json.form_version);
@@ -290,8 +277,7 @@ pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: boo
                 if (comptime jsonl.timeTextField(name, F)) |text_name| try jw.write(text_name);
             }
             try jw.endArray();
-            try jw.objectField("additionalProperties");
-            try jw.write(false);
+            try kv(jw, "additionalProperties", false);
             try jw.endObject();
         },
         .@"union" => |u| {
@@ -299,23 +285,14 @@ pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: boo
             try jw.objectField("oneOf");
             try jw.beginArray();
             inline for (u.field_names, u.field_types) |name, F| {
-                const has_data = switch (@typeInfo(F)) {
-                    .void => false,
-                    .type, .noreturn, .bool, .int, .float, .pointer, .array, .@"struct", .comptime_float, .comptime_int => true,
-                    .undefined, .null, .optional, .error_union, .error_set, .@"enum", .@"union", .@"fn", .@"opaque", .frame => true,
-                    .@"anyframe", .vector, .enum_literal, .spirv => true,
-                };
+                const has_data = comptime F != void;
                 try jw.beginObject();
-                try jw.objectField("type");
-                try jw.write("object");
+                try kv(jw, "type", "object");
                 try jw.objectField("properties");
                 try jw.beginObject();
                 if (versioned) try writeVersion(jw, json.form_version);
                 try jw.objectField("kind");
-                try jw.beginObject();
-                try jw.objectField("const");
-                try jw.write(name);
-                try jw.endObject();
+                try constObj(jw, name);
                 if (has_data) {
                     try jw.objectField("data");
                     try writeSchemaOf(jw, F);
@@ -327,8 +304,7 @@ pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: boo
                 try jw.write("kind");
                 if (has_data) try jw.write("data");
                 try jw.endArray();
-                try jw.objectField("additionalProperties");
-                try jw.write(false);
+                try kv(jw, "additionalProperties", false);
                 try jw.endObject();
             }
             try jw.endArray();
@@ -356,36 +332,24 @@ fn writeDefs(jw: *Stringify) Error!void {
 /// The `v` of an object, which is always `version`.
 fn writeVersion(jw: *Stringify, version_of: u16) Error!void {
     try jw.objectField("v");
-    try jw.beginObject();
-    try jw.objectField("const");
-    try jw.write(version_of);
-    try jw.endObject();
+    try constObj(jw, version_of);
 }
 
 /// The schema of a line of `extensions list` or `extensions inspect`: the engine's own object,
 /// with `v` first.
 fn writeExtensionsLineSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("object");
-    try jw.objectField("description");
-    try jw.write("An extension as the engine describes it: of extensions list, one per extension, with its id, origin (shipped, imported, or missing when the engine holds rows of an extension it no longer keeps), name, about, digest, grants and installations, each a computer with the digest installed and whether it is enabled; of extensions inspect, its id, origin, digest, manifest, grants, grants_text (the lines extensions inspect prints), files and, with --computer, the plan: what an install or an enable would add there.");
+    try kv(jw, "type", "object");
+    try kv(jw, "description", "An extension as the engine describes it: of extensions list, one per extension, with its id, origin (shipped, imported, or missing when the engine holds rows of an extension it no longer keeps), name, about, digest, grants and installations, each a computer with the digest installed and whether it is enabled; of extensions inspect, its id, origin, digest, manifest, grants, grants_text (the lines extensions inspect prints), files and, with --computer, the plan: what an install or an enable would add there.");
     try jw.objectField("properties");
     try jw.beginObject();
     try writeVersion(jw, json.form_version);
     inline for (.{ .{ "id", "string" }, .{ "origin", "string" }, .{ "digest", "string" } }) |f| {
         try jw.objectField(f[0]);
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(f[1]);
-        try jw.endObject();
+        try typeOnly(jw, f[1]);
     }
     try jw.endObject();
-    try jw.objectField("required");
-    try jw.beginArray();
-    try jw.write("v");
-    try jw.write("id");
-    try jw.endArray();
+    try strArray(jw, "required", .{ "v", "id" });
     try jw.endObject();
 }
 
@@ -394,11 +358,7 @@ fn writeExtensionsLineSchema(jw: *Stringify) Error!void {
 fn writeRecordLineVersion(jw: *Stringify) Error!void {
     try jw.objectField("v");
     try jw.beginObject();
-    try jw.objectField("enum");
-    try jw.beginArray();
-    try jw.write(@as(u16, 1));
-    try jw.write(@as(u16, 2));
-    try jw.endArray();
+    try strArray(jw, "enum", .{ @as(u16, 1), @as(u16, 2) });
     try jw.endObject();
 }
 
@@ -406,94 +366,60 @@ fn writeRecordLineVersion(jw: *Stringify) Error!void {
 /// kind, and the recorder writes them.
 fn writeRecordLineSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("object");
-    try jw.objectField("description");
-    try jw.write("A line of the record, as the recorder writes it. is says whether it is a fact, which Ravine saw from outside the computer, or a report, which a program inside told Ravine and which is unverified; a fact of the kind gap, disk_gap or silence is what the record is missing. The fields after kind depend on the kind.");
+    try kv(jw, "type", "object");
+    try kv(jw, "description", "A line of the record, as the recorder writes it. is says whether it is a fact, which Ravine saw from outside the computer, or a report, which a program inside told Ravine and which is unverified; a fact of the kind gap, disk_gap or silence is what the record is missing. The fields after kind depend on the kind.");
     try jw.objectField("properties");
     try jw.beginObject();
     try writeRecordLineVersion(jw);
     inline for (.{ .{ "seq", "integer" }, .{ "prev", "string" }, .{ "time", "string" }, .{ "computer", "string" }, .{ "source", "object" }, .{ "kind", "string" } }) |f| {
         try jw.objectField(f[0]);
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(f[1]);
-        try jw.endObject();
+        try typeOnly(jw, f[1]);
     }
     try jw.objectField("is");
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("string");
-    try jw.objectField("enum");
-    try jw.beginArray();
-    try jw.write("fact");
-    try jw.write("report");
-    try jw.endArray();
+    try kv(jw, "type", "string");
+    try strArray(jw, "enum", .{ "fact", "report" });
     try jw.endObject();
     try jw.endObject();
-    try jw.objectField("required");
-    try jw.beginArray();
-    inline for (.{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" }) |name| try jw.write(name);
-    try jw.endArray();
-    try jw.objectField("additionalProperties");
-    try jw.write(true);
+    try strArray(jw, "required", .{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" });
+    try kv(jw, "additionalProperties", true);
     try jw.endObject();
 }
 
 /// The schema of one matcher opinion line stored in `opinions.jsonl`, apart from the record.
 fn writeOpinionLineSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("object");
-    try jw.objectField("description");
-    try jw.write("One opinion written by the matcher in opinions.jsonl, stored apart from the record. An opinion is never a fact.");
+    try kv(jw, "type", "object");
+    try kv(jw, "description", "One opinion written by the matcher in opinions.jsonl, stored apart from the record. An opinion is never a fact.");
     try jw.objectField("properties");
     try jw.beginObject();
     inline for (.{ .{ "classifier", "string" }, .{ "version", "integer" }, .{ "process", "integer" } }) |f| {
         try jw.objectField(f[0]);
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(f[1]);
-        try jw.endObject();
+        try typeOnly(jw, f[1]);
     }
     try jw.objectField("opinion");
     try jw.beginObject();
     try jw.endObject();
     try jw.endObject();
-    try jw.objectField("required");
-    try jw.beginArray();
-    inline for (.{ "classifier", "version", "process", "opinion" }) |name| try jw.write(name);
-    try jw.endArray();
-    try jw.objectField("additionalProperties");
-    try jw.write(true);
-    try jw.endObject();
-}
-
-fn typeOnly(jw: *Stringify, comptime t: []const u8) Error!void {
-    try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write(t);
+    try strArray(jw, "required", .{ "classifier", "version", "process", "opinion" });
+    try kv(jw, "additionalProperties", true);
     try jw.endObject();
 }
 
 fn nonNegative(jw: *Stringify) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("integer");
-    try jw.objectField("minimum");
-    try jw.write(0);
+    try kv(jw, "type", "integer");
+    try kv(jw, "minimum", 0);
     try jw.endObject();
 }
 
 /// The columns of a table or a list: each a label, and an id when the spec gives one.
 fn writePanelColumnsSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("array");
+    try kv(jw, "type", "array");
     try jw.objectField("items");
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("object");
+    try kv(jw, "type", "object");
     try jw.objectField("properties");
     try jw.beginObject();
     try jw.objectField("id");
@@ -501,12 +427,8 @@ fn writePanelColumnsSchema(jw: *Stringify) Error!void {
     try jw.objectField("label");
     try typeOnly(jw, "string");
     try jw.endObject();
-    try jw.objectField("required");
-    try jw.beginArray();
-    try jw.write("label");
-    try jw.endArray();
-    try jw.objectField("additionalProperties");
-    try jw.write(false);
+    try strArray(jw, "required", .{"label"});
+    try kv(jw, "additionalProperties", false);
     try jw.endObject();
     try jw.endObject();
 }
@@ -514,15 +436,11 @@ fn writePanelColumnsSchema(jw: *Stringify) Error!void {
 /// A widget of one `kind`: its own fields, each of any value where the record gives it.
 fn writePanelWidgetSchema(jw: *Stringify, comptime kind: []const u8, comptime fields: []const [2][]const u8) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("object");
+    try kv(jw, "type", "object");
     try jw.objectField("properties");
     try jw.beginObject();
     try jw.objectField("kind");
-    try jw.beginObject();
-    try jw.objectField("const");
-    try jw.write(kind);
-    try jw.endObject();
+    try constObj(jw, kind);
     try jw.objectField("id");
     try typeOnly(jw, "string");
     inline for (fields) |f| {
@@ -534,19 +452,16 @@ fn writePanelWidgetSchema(jw: *Stringify, comptime kind: []const u8, comptime fi
         } else if (comptime std.mem.eql(u8, f[1], "rows")) {
             // Each row holds a value for each column: a number, a string, a boolean or null.
             try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("array");
+            try kv(jw, "type", "array");
             try jw.objectField("items");
             try typeOnly(jw, "array");
             try jw.endObject();
         } else if (comptime std.mem.eql(u8, f[1], "items")) {
             try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("array");
+            try kv(jw, "type", "array");
             try jw.objectField("items");
             try jw.beginObject();
-            try jw.objectField("type");
-            try jw.write("object");
+            try kv(jw, "type", "object");
             try jw.objectField("properties");
             try jw.beginObject();
             try jw.objectField("id");
@@ -559,13 +474,8 @@ fn writePanelWidgetSchema(jw: *Stringify, comptime kind: []const u8, comptime fi
             try jw.objectField("unpriced");
             try nonNegative(jw);
             try jw.endObject();
-            try jw.objectField("required");
-            try jw.beginArray();
-            try jw.write("label");
-            try jw.write("value");
-            try jw.endArray();
-            try jw.objectField("additionalProperties");
-            try jw.write(false);
+            try strArray(jw, "required", .{ "label", "value" });
+            try kv(jw, "additionalProperties", false);
             try jw.endObject();
             try jw.endObject();
         } else try typeOnly(jw, f[1]);
@@ -576,18 +486,15 @@ fn writePanelWidgetSchema(jw: *Stringify, comptime kind: []const u8, comptime fi
     try jw.write("kind");
     inline for (fields) |f| try jw.write(f[0]);
     try jw.endArray();
-    try jw.objectField("additionalProperties");
-    try jw.write(false);
+    try kv(jw, "additionalProperties", false);
     try jw.endObject();
 }
 
-/// The schema of a line of `panels show`: the engine's JSON of the panel, after `v`.
 /// The schema of a line of `computers setup` and `computers import`: what the engine accepted,
 /// or the line of the import once it ended.
 fn writeImportLineSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
-    try jw.objectField("description");
-    try jw.write("What the engine accepted of the call; then, when there is an import, its line once it ended: files_imported, with where it went, how it ended, and what your Mac sent and left behind.");
+    try kv(jw, "description", "What the engine accepted of the call; then, when there is an import, its line once it ended: files_imported, with where it went, how it ended, and what your Mac sent and left behind.");
     try jw.objectField("anyOf");
     try jw.beginArray();
     try writeTypeSchema(jw, api.Accepted, true);
@@ -598,26 +505,20 @@ fn writeImportLineSchema(jw: *Stringify) Error!void {
 
 fn writePanelLineSchema(jw: *Stringify) Error!void {
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("object");
-    try jw.objectField("description");
-    try jw.write("A panel over a computer's record, as the engine folded it: what it read, skipped and counted, and its widgets, each a summary, a table or a list.");
+    try kv(jw, "type", "object");
+    try kv(jw, "description", "A panel over a computer's record, as the engine folded it: what it read, skipped and counted, and its widgets, each a summary, a table or a list.");
     try jw.objectField("properties");
     try jw.beginObject();
     try writeVersion(jw, json.form_version);
-    try jw.objectField("id");
-    try typeOnly(jw, "string");
-    try jw.objectField("title");
-    try typeOnly(jw, "string");
+    inline for (.{ "id", "title" }) |name| {
+        try jw.objectField(name);
+        try typeOnly(jw, "string");
+    }
     try jw.objectField("where");
     try writeTypeSchema(jw, api.PanelWhere, false);
     try jw.objectField("rows");
     try jw.beginObject();
-    try jw.objectField("enum");
-    try jw.beginArray();
-    try jw.write("calls");
-    try jw.write("lines");
-    try jw.endArray();
+    try strArray(jw, "enum", .{ "calls", "lines" });
     try jw.endObject();
     inline for (.{ "read", "skipped", "counted", "calls_split" }) |name| {
         try jw.objectField(name);
@@ -625,8 +526,7 @@ fn writePanelLineSchema(jw: *Stringify) Error!void {
     }
     try jw.objectField("widgets");
     try jw.beginObject();
-    try jw.objectField("type");
-    try jw.write("array");
+    try kv(jw, "type", "array");
     try jw.objectField("items");
     try jw.beginObject();
     try jw.objectField("oneOf");
@@ -638,12 +538,8 @@ fn writePanelLineSchema(jw: *Stringify) Error!void {
     try jw.endObject();
     try jw.endObject();
     try jw.endObject();
-    try jw.objectField("required");
-    try jw.beginArray();
-    inline for (.{ "v", "id", "title", "where", "rows", "read", "skipped", "counted", "calls_split", "widgets" }) |name| try jw.write(name);
-    try jw.endArray();
-    try jw.objectField("additionalProperties");
-    try jw.write(false);
+    try strArray(jw, "required", .{ "v", "id", "title", "where", "rows", "read", "skipped", "counted", "calls_split", "widgets" });
+    try kv(jw, "additionalProperties", false);
     try jw.endObject();
 }
 
@@ -656,24 +552,15 @@ fn writeLineRef(jw: *Stringify, comptime action: Action) Error!void {
 fn writeValueKeys(jw: *Stringify, p: *const Param) Error!void {
     switch (p.value) {
         .id => {
-            try jw.objectField("type");
-            try jw.write("integer");
-            try jw.objectField("minimum");
-            try jw.write(1);
-            try jw.objectField("maximum");
-            try jw.write(std.math.maxInt(u64));
+            try kv(jw, "type", "integer");
+            try kv(jw, "minimum", 1);
+            try kv(jw, "maximum", std.math.maxInt(u64));
         },
         .text => |max| {
-            try jw.objectField("type");
-            try jw.write("string");
-            try jw.objectField("minLength");
-            try jw.write(1);
-            try jw.objectField("maxLength");
-            try jw.write(max);
-            if (p.rule.pattern()) |pat| {
-                try jw.objectField("pattern");
-                try jw.write(pat);
-            }
+            try kv(jw, "type", "string");
+            try kv(jw, "minLength", 1);
+            try kv(jw, "maxLength", max);
+            if (p.rule.pattern()) |pat| try kv(jw, "pattern", pat);
         },
         .choice => |ws| {
             try jw.objectField("enum");
@@ -682,73 +569,50 @@ fn writeValueKeys(jw: *Stringify, p: *const Param) Error!void {
             try jw.endArray();
         },
         .number => |r| {
-            try jw.objectField("type");
-            try jw.write("integer");
-            try jw.objectField("minimum");
-            try jw.write(r.min);
-            try jw.objectField("maximum");
-            try jw.write(r.max);
+            try kv(jw, "type", "integer");
+            try kv(jw, "minimum", r.min);
+            try kv(jw, "maximum", r.max);
         },
         .time => {
-            try jw.objectField("type");
-            try jw.write("string");
-            try jw.objectField("format");
-            try jw.write("date-time");
+            try kv(jw, "type", "string");
+            try kv(jw, "format", "date-time");
         },
         .path => {
-            try jw.objectField("type");
-            try jw.write("string");
-            try jw.objectField("minLength");
-            try jw.write(1);
-            try jw.objectField("maxLength");
-            try jw.write(api.Path.capacity);
+            try kv(jw, "type", "string");
+            try kv(jw, "minLength", 1);
+            try kv(jw, "maxLength", api.Path.capacity);
         },
         .fd => {
-            try jw.objectField("type");
-            try jw.write("integer");
-            try jw.objectField("minimum");
-            try jw.write(0);
-            try jw.objectField("maximum");
-            try jw.write(std.math.maxInt(i32));
+            try kv(jw, "type", "integer");
+            try kv(jw, "minimum", 0);
+            try kv(jw, "maximum", std.math.maxInt(i32));
         },
-        .on => {
-            try jw.objectField("type");
-            try jw.write("boolean");
-        },
+        .on => try kv(jw, "type", "boolean"),
     }
 }
 
 fn writeParamSchema(jw: *Stringify, p: *const Param, argument_place: usize) Error!void {
     try jw.beginObject();
     if (p.most > 1) {
-        try jw.objectField("type");
-        try jw.write("array");
+        try kv(jw, "type", "array");
         try jw.objectField("items");
         try jw.beginObject();
         try writeValueKeys(jw, p);
         try jw.endObject();
-        try jw.objectField("minItems");
-        try jw.write(@as(u8, if (p.required) 1 else 0));
-        try jw.objectField("maxItems");
-        try jw.write(p.most);
+        try kv(jw, "minItems", @as(u8, if (p.required) 1 else 0));
+        try kv(jw, "maxItems", p.most);
     } else try writeValueKeys(jw, p);
-    try jw.objectField("description");
-    try jw.write(p.about);
-    if (p.default) |d| {
-        try jw.objectField("default");
-        try jw.write(d);
-    }
+    try kv(jw, "description", p.about);
+    if (p.default) |d| try kv(jw, "default", d);
     if (p.flag) {
-        try jw.objectField("x-ravine-flag");
         var name_buf: [64]u8 = undefined;
         var nw: Writer = .fixed(&name_buf);
         help.writeParamName(&nw, p) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
         };
-        try jw.write(nw.buffered());
+        try kv(jw, "x-ravine-flag", nw.buffered());
     } else {
-        try jw.objectField("x-ravine-argument");
-        try jw.write(argument_place);
+        try kv(jw, "x-ravine-argument", argument_place);
     }
     try jw.endObject();
 }
@@ -759,18 +623,14 @@ pub fn writeInputSchema(jw: *Stringify, action: Action, own: bool) Error!void {
     const s = table.specOf(action);
     try jw.beginObject();
     if (own) {
-        try jw.objectField("$schema");
-        try jw.write("https://json-schema.org/draft/2020-12/schema");
-        try jw.objectField("title");
+        try kv(jw, "$schema", "https://json-schema.org/draft/2020-12/schema");
         var title_buf: [64]u8 = undefined;
-        try jw.write(std.fmt.bufPrint(&title_buf, "ravine {s} {s}", .{ @tagName(table.groupOf(action)), table.nameOf(action) }) catch |err| switch (err) {
+        try kv(jw, "title", std.fmt.bufPrint(&title_buf, "ravine {s} {s}", .{ @tagName(table.groupOf(action)), table.nameOf(action) }) catch |err| switch (err) {
             error.NoSpaceLeft => return error.WriteFailed,
         });
-        try jw.objectField("description");
-        try jw.write(s.about);
+        try kv(jw, "description", s.about);
     }
-    try jw.objectField("type");
-    try jw.write("object");
+    try kv(jw, "type", "object");
     try jw.objectField("properties");
     try jw.beginObject();
     var place: usize = 0;
@@ -801,9 +661,7 @@ pub fn writeInputSchema(jw: *Stringify, action: Action, own: bool) Error!void {
                 const mine = for (form) |n| {
                     if (std.mem.eql(u8, n, name)) break true;
                 } else false;
-                if (mine) continue;
-                try jw.objectField(name);
-                try jw.write(false);
+                if (!mine) try kv(jw, name, false);
             };
             try jw.endObject();
             try jw.endObject();
@@ -817,11 +675,7 @@ pub fn writeInputSchema(jw: *Stringify, action: Action, own: bool) Error!void {
         try jw.beginArray();
         for (s.exclusive, 0..) |a, i| for (s.exclusive[i + 1 ..]) |b| {
             try jw.beginObject();
-            try jw.objectField("required");
-            try jw.beginArray();
-            try jw.write(a);
-            try jw.write(b);
-            try jw.endArray();
+            try strArray(jw, "required", .{ a, b });
             try jw.endObject();
         };
         try jw.endArray();
@@ -838,29 +692,19 @@ pub fn writeInputSchema(jw: *Stringify, action: Action, own: bool) Error!void {
             try jw.objectField("properties");
             try jw.beginObject();
             try jw.objectField(n.choice);
-            try jw.beginObject();
-            try jw.objectField("const");
-            try jw.write(n.word);
+            try constObj(jw, n.word);
             try jw.endObject();
-            try jw.endObject();
-            try jw.objectField("required");
-            try jw.beginArray();
-            try jw.write(n.choice);
-            try jw.endArray();
+            try strArray(jw, "required", .{n.choice});
             try jw.endObject();
             try jw.objectField("then");
             try jw.beginObject();
-            try jw.objectField("required");
-            try jw.beginArray();
-            try jw.write(n.needs);
-            try jw.endArray();
+            try strArray(jw, "required", .{n.needs});
             try jw.endObject();
             try jw.endObject();
         }
         try jw.endArray();
     }
-    try jw.objectField("additionalProperties");
-    try jw.write(false);
+    try kv(jw, "additionalProperties", false);
     try jw.endObject();
 }
 
@@ -907,14 +751,10 @@ fn writeErrors(jw: *Stringify) Error!void {
         } else false;
         if (said_already) continue;
         try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(@tagName(code));
-        try jw.objectField("exit");
-        try jw.write(@backingInt(failure.exitOfCode(code)));
-        try jw.objectField("about");
-        try jw.write(failure.aboutCode(code));
-        try jw.objectField("from");
-        try jw.write("engine");
+        try kv(jw, "name", @tagName(code));
+        try kv(jw, "exit", @backingInt(failure.exitOfCode(code)));
+        try kv(jw, "about", failure.aboutCode(code));
+        try kv(jw, "from", "engine");
         try jw.endObject();
     }
     try jw.endArray();
@@ -922,14 +762,10 @@ fn writeErrors(jw: *Stringify) Error!void {
 
 fn writeCommandError(jw: *Stringify, known: failure.Failure) Error!void {
     try jw.beginObject();
-    try jw.objectField("name");
-    try jw.write(failure.nameOf(known));
-    try jw.objectField("exit");
-    try jw.write(@backingInt(failure.exitOf(known)));
-    try jw.objectField("about");
-    try jw.write(failure.about(known));
-    try jw.objectField("from");
-    try jw.write("command");
+    try kv(jw, "name", failure.nameOf(known));
+    try kv(jw, "exit", @backingInt(failure.exitOf(known)));
+    try kv(jw, "about", failure.about(known));
+    try kv(jw, "from", "command");
     try jw.endObject();
 }
 
@@ -937,8 +773,7 @@ fn writeGlobalFlags(jw: *Stringify) Error!void {
     try jw.beginArray();
     for (&table.global_params) |*p| {
         try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(p.name);
+        try kv(jw, "name", p.name);
         try jw.objectField("schema");
         try writeParamSchema(jw, p, 0);
         try jw.endObject();
@@ -949,27 +784,21 @@ fn writeGlobalFlags(jw: *Stringify) Error!void {
 fn writeAction(jw: *Stringify, comptime action: Action) Error!void {
     const s = table.specOf(action);
     try jw.beginObject();
-    try jw.objectField("name");
-    try jw.write(table.nameOf(action));
-    try jw.objectField("about");
-    try jw.write(s.about);
-    try jw.objectField("kind");
-    try jw.write(s.kind);
-    try jw.objectField("usage");
+    try kv(jw, "name", table.nameOf(action));
+    try kv(jw, "about", s.about);
+    try kv(jw, "kind", s.kind);
     var buf: [512]u8 = undefined;
     var w: Writer = .fixed(&buf);
     help.writeUsage(&w, action) catch |err| switch (err) {
         error.WriteFailed => return error.WriteFailed,
     };
-    try jw.write(std.mem.trimEnd(u8, w.buffered(), "\n"));
+    try kv(jw, "usage", std.mem.trimEnd(u8, w.buffered(), "\n"));
     try jw.objectField("input");
     try writeInputSchema(jw, action, false);
     try jw.objectField("output");
     try jw.beginObject();
-    try jw.objectField("shape");
-    try jw.write(@tagName(s.shape));
-    try jw.objectField("about");
-    try jw.write(help.shapeAbout(s.shape));
+    try kv(jw, "shape", @tagName(s.shape));
+    try kv(jw, "about", help.shapeAbout(s.shape));
     try jw.objectField("line");
     try writeLineRef(jw, action);
     try jw.endObject();
@@ -984,21 +813,13 @@ fn writeAction(jw: *Stringify, comptime action: Action) Error!void {
 pub fn writeManifest(w: *Writer) Error!void {
     var jw: Stringify = .{ .writer = w };
     try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("program");
-    try jw.write("ravine");
-    try jw.objectField("version");
-    try jw.write(version);
-    try jw.objectField("protocol");
-    try jw.write(api.version);
-    try jw.objectField("about");
-    try jw.write("ravine calls Ravine's engine on this Mac, through the same API as the Mac app: plain text for a person, and with --json one JSON object per line, each with \"v\":9. A line of the record keeps the record's own \"v\":1.");
-    try jw.objectField("usage");
-    try jw.write("ravine <group> <action> [arguments] [flags]");
-    try jw.objectField("conventions");
-    try jw.beginArray();
-    for ([_][]const u8{
+    try kv(&jw, "v", json.form_version);
+    try kv(&jw, "program", "ravine");
+    try kv(&jw, "version", version);
+    try kv(&jw, "protocol", api.version);
+    try kv(&jw, "about", "ravine calls Ravine's engine on this Mac, through the same API as the Mac app: plain text for a person, and with --json one JSON object per line, each with \"v\":9. A line of the record keeps the record's own \"v\":1.");
+    try kv(&jw, "usage", "ravine <group> <action> [arguments] [flags]");
+    try strArray(&jw, "conventions", .{
         "Groups, actions, flags and the words of a choice are written with _ as the engine's API names them; - is read as _.",
         "A flag is written --name value or --name=value, before or after the arguments. After --, every word is an argument.",
         "An argument's place is its x-ravine-argument in the action's input schema; a flag is written as its x-ravine-flag. A flag of type array is given once for each value.",
@@ -1008,20 +829,16 @@ pub fn writeManifest(w: *Writer) Error!void {
         "A call returns once the engine has accepted it: an operation it starts ends later, and engine follow shows when.",
         "With --json, a field X_ns that holds a time of the wall clock in nanoseconds since 1970 is followed by a field X, the same time as RFC 3339 text in UTC with nine digits of fraction, or null when X_ns is null. A reader that takes numbers as doubles, as jq and JavaScript do, loses the last digits of X_ns past 2^53: X keeps them. A time on the awake clock has no such field.",
         "engine follow, stopped by a signal, exits 0 when every line it printed is whole, and 4 (cut_line) when a reader that did not read held it in a write: what it printed may then end inside a line, which a program that reads the lines drops.",
-    }) |c| try jw.write(c);
-    try jw.endArray();
+    });
     try jw.objectField("flags");
     try writeGlobalFlags(&jw);
     try jw.objectField("exit_codes");
     try jw.beginArray();
     for (std.enums.values(table.Exit)) |e| {
         try jw.beginObject();
-        try jw.objectField("code");
-        try jw.write(@backingInt(e));
-        try jw.objectField("name");
-        try jw.write(@tagName(e));
-        try jw.objectField("about");
-        try jw.write(e.about());
+        try kv(&jw, "code", @backingInt(e));
+        try kv(&jw, "name", @tagName(e));
+        try kv(&jw, "about", e.about());
         try jw.endObject();
     }
     try jw.endArray();
@@ -1037,10 +854,8 @@ pub fn writeManifest(w: *Writer) Error!void {
     try jw.beginArray();
     for (std.enums.values(api.Group)) |g| {
         try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(@tagName(g));
-        try jw.objectField("about");
-        try jw.write(table.groupAbout(g));
+        try kv(&jw, "name", @tagName(g));
+        try kv(&jw, "about", table.groupAbout(g));
         try jw.objectField("actions");
         try jw.beginArray();
         inline for (comptime std.enums.values(Action)) |a| {

@@ -150,8 +150,9 @@ const Global = struct {
     /// handle in the table after it.
     epoch: u64 = 0,
     handles: std.AutoHashMapUnmanaged(u64, *Entry) = .empty,
-    /// Entries closed whose last call has not returned yet.
+    /// Entries closed whose last call has not returned yet, plus in-flight `open` calls.
     draining: u32 = 0,
+    drain_cond: sys.Cond = .{},
     buffers: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 };
 
@@ -178,6 +179,8 @@ var loose: Loose = .{};
 
 /// Makes the next `ravine_client_init` use `a`, for tests that check every byte is freed.
 pub fn useAllocator(a: ?std.mem.Allocator) void {
+    g.mutex.lock();
+    defer g.mutex.unlock();
     allocator_override = a;
 }
 
@@ -250,10 +253,22 @@ fn newBufLocked(bytes: []const u8) error{OutOfMemory}!RavineBuf {
     return .{ .ptr = mem.ptr, .len = bytes.len };
 }
 
-/// Hands `owned`, allocated with the library's allocator, to the caller.
-fn adoptBuf(owned: []u8) error{OutOfMemory}!RavineBuf {
-    defer g.gpa.free(owned);
-    return newBuf(owned);
+/// Transfers ownership of `owned` (an exact-length allocation from `g.gpa`) to the caller without
+/// copying. Empty slices receive a unique 1-byte allocation so `ravine_buf_free`'s invariant holds.
+fn adoptOwnedBuf(owned: []u8) error{OutOfMemory}!RavineBuf {
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    if (!g.initialized or g.shutting_down) {
+        g.gpa.free(owned);
+        return error.OutOfMemory;
+    }
+    if (owned.len == 0) {
+        g.gpa.free(owned);
+        return newBufLocked("");
+    }
+    errdefer g.gpa.free(owned);
+    try g.buffers.put(g.gpa, @intFromPtr(owned.ptr), owned.len);
+    return .{ .ptr = owned.ptr, .len = owned.len };
 }
 
 /// The status of a failure of the library itself, with no message: for a moment when a message
@@ -286,13 +301,9 @@ fn looseAllocator() std.mem.Allocator {
     return allocator_override orelse std.heap.c_allocator;
 }
 
-/// Copies `bytes` into a buffer the caller owns and frees with `ravine_buf_free`, made with
-/// `gpa` and held apart from the library's start and stop (`Loose`).
-fn looseBuf(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!RavineBuf {
-    // A buffer of length 0 still gets one byte, so that every buffer has its own address.
-    const mem = try gpa.alloc(u8, @max(bytes.len, 1));
+/// Registers an already-allocated non-empty slice `mem` (with visible length `len`) in `loose`.
+fn registerLooseBuf(gpa: std.mem.Allocator, mem: []u8, len: usize) error{OutOfMemory}!RavineBuf {
     errdefer gpa.free(mem);
-    @memcpy(mem[0..bytes.len], bytes);
     g.mutex.lock();
     defer g.mutex.unlock();
     if (loose.buffers.count() == 0) loose.gpa = gpa;
@@ -302,7 +313,26 @@ fn looseBuf(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Ravine
             return error.OutOfMemory;
         },
     };
-    return .{ .ptr = mem.ptr, .len = bytes.len };
+    return .{ .ptr = mem.ptr, .len = len };
+}
+
+/// Copies `bytes` into a buffer the caller owns and frees with `ravine_buf_free`, made with
+/// `gpa` and held apart from the library's start and stop (`Loose`).
+fn looseBuf(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!RavineBuf {
+    // A buffer of length 0 still gets one byte, so that every buffer has its own address.
+    const mem = try gpa.alloc(u8, @max(bytes.len, 1));
+    @memcpy(mem[0..bytes.len], bytes);
+    return registerLooseBuf(gpa, mem, bytes.len);
+}
+
+/// Transfers ownership of `owned` (an exact-length allocation from `gpa`) into `loose` without
+/// copying. Empty slices receive a unique 1-byte allocation so `ravine_buf_free`'s invariant holds.
+fn adoptLooseBuf(gpa: std.mem.Allocator, owned: []u8) error{OutOfMemory}!RavineBuf {
+    if (owned.len == 0) {
+        gpa.free(owned);
+        return looseBuf(gpa, "");
+    }
+    return registerLooseBuf(gpa, owned, owned.len);
 }
 
 /// Frees the table of loose buffers once it holds none. Called with `g.mutex` held.
@@ -319,6 +349,32 @@ fn looseFail(gpa: std.mem.Allocator, code: i32, text: []const u8) RavineStatus {
         error.OutOfMemory => empty_buf,
     };
     return .{ .code = code, .message = message };
+}
+
+fn looseArg(gpa: std.mem.Allocator, text: []const u8) RavineStatus {
+    return looseFail(gpa, @backingInt(Code.invalid_argument), text);
+}
+
+fn looseOom(gpa: std.mem.Allocator) RavineStatus {
+    return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory);
+}
+
+/// Serializes `value` as JSON and hands its exact buffer to the caller as a loose buffer without
+/// copying.
+fn looseJsonOut(gpa: std.mem.Allocator, o: *RavineBuf, value: anytype) RavineStatus {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    jw.write(value) catch |err| switch (err) {
+        error.WriteFailed => return looseOom(gpa),
+    };
+    const owned = aw.toOwnedSlice() catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    o.* = adoptLooseBuf(gpa, owned) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    return ok();
 }
 
 fn refused(code: api.ErrorCode) RavineStatus {
@@ -392,13 +448,18 @@ fn unknownHandleLocked(h: u64) RavineStatus {
     return .{ .code = @backingInt(code), .message = message };
 }
 
+fn endDrainLocked() void {
+    g.draining -= 1;
+    if (g.draining == 0) g.drain_cond.broadcast();
+}
+
 fn release(e: *Entry) void {
     g.mutex.lock();
     defer g.mutex.unlock();
     e.refs -= 1;
     if (e.closed and e.refs == 0) {
-        destroyEntry(e);
-        g.draining -= 1;
+        destroyEntry(e, g.gpa);
+        endDrainLocked();
     }
 }
 
@@ -419,21 +480,21 @@ fn interrupt(e: *Entry) void {
 fn closeEntry(e: *Entry) void {
     @atomicStore(bool, &e.closed, true, .release);
     if (e.refs == 0) {
-        destroyEntry(e);
+        destroyEntry(e, g.gpa);
     } else {
         g.draining += 1;
         interrupt(e);
     }
 }
 
-fn destroyEntry(e: *Entry) void {
+fn destroyEntry(e: *Entry, gpa: std.mem.Allocator) void {
     // A call making a follower holds the entry until it returns.
     std.debug.assert(e.connecting == null);
     if (e.follower) |f| f.close();
-    if (e.shown) |p| g.gpa.destroy(p);
+    if (e.shown) |p| gpa.destroy(p);
     e.client.close();
-    e.where.free(g.gpa);
-    g.gpa.destroy(e);
+    e.where.free(gpa);
+    gpa.destroy(e);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -443,7 +504,7 @@ fn destroyEntry(e: *Entry) void {
 pub export fn ravine_client_init() RavineStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
-    if (g.initialized) return .{ .code = @backingInt(Code.already_initialized), .message = empty_buf };
+    if (g.initialized) return bare(.already_initialized);
     g.gpa = allocator_override orelse std.heap.c_allocator;
     g.epoch += 1;
     g.initialized = true;
@@ -457,7 +518,7 @@ pub export fn ravine_client_init() RavineStatus {
 pub export fn ravine_client_deinit() RavineStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
-    if (!g.initialized or g.shutting_down) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    if (!g.initialized or g.shutting_down) return bare(.not_initialized);
     g.shutting_down = true;
     g.epoch += 1;
     const left = g.handles.count() + g.buffers.count();
@@ -465,13 +526,8 @@ pub export fn ravine_client_deinit() RavineStatus {
     while (it.next()) |e| closeEntry(e.*);
     g.handles.deinit(g.gpa);
     g.handles = .empty;
-    // A call still running on another thread holds its entry: it was woken above, and the
-    // library waits for it to return before it frees anything.
-    while (g.draining > 0) {
-        g.mutex.unlock();
-        sys.sleepMs(1);
-        g.mutex.lock();
-    }
+    // Wait on condvar until every woken call and in-flight open returns before freeing buffers.
+    while (g.draining > 0) g.drain_cond.wait(&g.mutex);
     var bit = g.buffers.iterator();
     while (bit.next()) |b| {
         const p: [*]u8 = @ptrFromInt(b.key_ptr.*);
@@ -481,7 +537,7 @@ pub export fn ravine_client_deinit() RavineStatus {
     g.initialized = false;
     g.shutting_down = false;
     // The library is stopped: a message could not be freed, so this status has none.
-    if (left != 0) return .{ .code = @backingInt(Code.left_open), .message = empty_buf };
+    if (left != 0) return bare(.left_open);
     return ok();
 }
 
@@ -529,22 +585,33 @@ pub export fn ravine_buf_free(buf: ?*RavineBuf) RavineStatus {
     return ok();
 }
 
+const OpenCtx = struct { gpa: std.mem.Allocator, epoch: u64 };
+
+fn beginOpen() ?OpenCtx {
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    if (!g.initialized or g.shutting_down) return null;
+    g.draining += 1;
+    return .{ .gpa = g.gpa, .epoch = g.epoch };
+}
+
+fn finishOpen() void {
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    endDrainLocked();
+}
+
 pub export fn ravine_client_open(data_dir: RavineStr, out: ?*RavineClient) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = 0;
     const data = strOf(data_dir) orelse return invalidArg("data_dir");
     if (data.len == 0) return invalidArg("data_dir is empty");
-    g.mutex.lock();
-    const usable = g.initialized and !g.shutting_down;
-    const gpa = g.gpa;
-    const epoch = g.epoch;
-    g.mutex.unlock();
-    if (!usable) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
-
-    const data_copy = gpa.dupe(u8, data) catch |err| switch (err) {
+    const ctx = beginOpen() orelse return bare(.not_initialized);
+    defer finishOpen();
+    const data_copy = ctx.gpa.dupe(u8, data) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
     };
-    return openAt(gpa, epoch, .{ .local = data_copy }, o);
+    return openAt(ctx, .{ .local = data_copy }, o);
 }
 
 pub export fn ravine_client_open_ssh(ssh_target: RavineStr, remote_data_dir: RavineStr, out: ?*RavineClient) RavineStatus {
@@ -555,67 +622,58 @@ pub export fn ravine_client_open_ssh_at(ssh_target: RavineStr, remote_data_dir: 
     const o = out orelse return invalidArg("out is NULL");
     o.* = 0;
     const target = strOf(ssh_target) orelse return invalidArg("ssh_target");
-    // Held to the words ssh and the other machine's shell read as one word each, before
-    // anything is run: nothing is quoted.
     if (!io.hosts.validSshTarget(target)) return invalidArg("ssh_target is not host or user@host");
     const remote_data = strOf(remote_data_dir) orelse return invalidArg("remote_data_dir");
     if (remote_data.len != 0 and !io.hosts.validRemoteData(remote_data)) return invalidArg("remote_data_dir is not a plain absolute path");
     const remote_ravine = strOf(remote_ravine_path) orelse return invalidArg("remote_ravine_path");
     if (remote_ravine.len != 0 and !io.hosts.validRemoteData(remote_ravine)) return invalidArg("remote_ravine_path is not a plain absolute path");
-    g.mutex.lock();
-    const usable = g.initialized and !g.shutting_down;
-    const gpa = g.gpa;
-    const epoch = g.epoch;
-    g.mutex.unlock();
-    if (!usable) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    const ctx = beginOpen() orelse return bare(.not_initialized);
+    defer finishOpen();
 
-    const target_copy = gpa.dupe(u8, target) catch |err| switch (err) {
+    const target_copy = ctx.gpa.dupe(u8, target) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
     };
-    const data_copy: ?[]u8 = if (remote_data.len == 0) null else gpa.dupe(u8, remote_data) catch |err| switch (err) {
+    const data_copy: ?[]u8 = if (remote_data.len == 0) null else ctx.gpa.dupe(u8, remote_data) catch |err| switch (err) {
         error.OutOfMemory => {
-            gpa.free(target_copy);
+            ctx.gpa.free(target_copy);
             return noMemory();
         },
     };
-    const ravine_copy: ?[]u8 = if (remote_ravine.len == 0) null else gpa.dupe(u8, remote_ravine) catch |err| switch (err) {
+    const ravine_copy: ?[]u8 = if (remote_ravine.len == 0) null else ctx.gpa.dupe(u8, remote_ravine) catch |err| switch (err) {
         error.OutOfMemory => {
-            if (data_copy) |d| gpa.free(d);
-            gpa.free(target_copy);
+            if (data_copy) |d| ctx.gpa.free(d);
+            ctx.gpa.free(target_copy);
             return noMemory();
         },
     };
-    return openAt(gpa, epoch, .{ .ssh = .{ .target = target_copy, .remote_data = data_copy, .remote_ravine = ravine_copy } }, o);
+    return openAt(ctx, .{ .ssh = .{ .target = target_copy, .remote_data = data_copy, .remote_ravine = ravine_copy } }, o);
 }
 
-/// Connects to the engine at `where`, whose texts it takes, and hands out its handle in `o`. A
-/// handle whose library was stopped, or stopped and started, since `epoch` is not handed out.
-fn openAt(gpa: std.mem.Allocator, epoch: u64, where: Where, o: *RavineClient) RavineStatus {
-    // The C interface is how the app links the client: its calls carry the app's role.
-    const client = Client.openAt(gpa, where.target(), clientOptions()) catch |err| {
-        where.free(gpa);
+/// Connects to the engine at `where`, whose texts it takes, and hands out its handle in `o`.
+/// Tracked in `g.draining` by `beginOpen`/`finishOpen` so `ravine_client_deinit` waits for it.
+fn openAt(ctx: OpenCtx, where: Where, o: *RavineClient) RavineStatus {
+    const client = Client.openAt(ctx.gpa, where.target(), clientOptions()) catch |err| {
+        where.free(ctx.gpa);
         return fromError(err);
     };
-    const e = gpa.create(Entry) catch |err| switch (err) {
+    const e = ctx.gpa.create(Entry) catch |err| switch (err) {
         error.OutOfMemory => {
             client.close();
-            where.free(gpa);
+            where.free(ctx.gpa);
             return noMemory();
         },
     };
     e.* = .{ .where = where, .client = client };
     g.mutex.lock();
     defer g.mutex.unlock();
-    // A stop, or a stop and a start, that came while the client connected gets no handle from
-    // it: the handle would outlive the library it was opened in.
-    if (!g.initialized or g.shutting_down or g.epoch != epoch) {
-        destroyEntry(e);
-        return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    if (!g.initialized or g.shutting_down or g.epoch != ctx.epoch) {
+        destroyEntry(e, ctx.gpa);
+        return bare(.not_initialized);
     }
     const h = g.next_handle;
     g.handles.put(g.gpa, h, e) catch |err| switch (err) {
         error.OutOfMemory => {
-            destroyEntry(e);
+            destroyEntry(e, ctx.gpa);
             return bare(.out_of_memory);
         },
     };
@@ -627,7 +685,7 @@ fn openAt(gpa: std.mem.Allocator, epoch: u64, where: Where, o: *RavineClient) Ra
 pub export fn ravine_client_close(h: RavineClient) RavineStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
-    if (!g.initialized or g.shutting_down) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+    if (!g.initialized or g.shutting_down) return bare(.not_initialized);
     const kv = g.handles.fetchRemove(h) orelse return unknownHandleLocked(h);
     closeEntry(kv.value);
     return ok();
@@ -661,36 +719,15 @@ fn minProtocolVersion() u16 {
 /// and no `ravine_client_init`: its buffers are loose ones (`Loose`).
 pub export fn ravine_version_info(out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
-
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeVersionInfoJson(&jw) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    return ok();
-}
-
-fn writeVersionInfoJson(jw: *json.Stringify) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("version");
-    try jw.write(build_info.version);
-    try jw.objectField("protocol");
-    try jw.write(api.version);
-    try jw.objectField("min_protocol");
-    try jw.write(minProtocolVersion());
-    try jw.objectField("versions");
-    try jw.beginArray();
-    for (api.versions_read) |v| try jw.write(v);
-    try jw.endArray();
-    try jw.endObject();
+    return looseJsonOut(gpa, o, .{
+        .v = json.form_version,
+        .version = build_info.version,
+        .protocol = api.version,
+        .min_protocol = minProtocolVersion(),
+        .versions = api.versions_read,
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -801,7 +838,7 @@ fn jsonBuf(comptime T: type, v: *const T) error{OutOfMemory}!RavineBuf {
         // The writer writes into memory: it fails only when there is none.
         error.WriteFailed => return error.OutOfMemory,
     };
-    return newBuf(aw.written());
+    return adoptOwnedBuf(try aw.toOwnedSlice());
 }
 
 /// Hands `v` to the caller as JSON.
@@ -812,16 +849,34 @@ fn handOut(o: *RavineBuf, comptime T: type, v: *const T) RavineStatus {
     return ok();
 }
 
-/// Hands `text` to the caller as it is.
-fn handOutText(o: *RavineBuf, text: []const u8) RavineStatus {
-    o.* = newBuf(text) catch |err| switch (err) {
+/// Transfers ownership of an exact `g.gpa` slice to the caller without copying.
+fn handOutOwned(o: *RavineBuf, owned: []u8) RavineStatus {
+    o.* = adoptOwnedBuf(owned) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
     };
     return ok();
 }
 
-/// A read answered with one reply, handed out as the JSON of the reply's value.
-fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineStatus {
+/// Hands the refusal in `r`, or `protocol_violation` for any unexpected single-reply variant.
+fn refusalFromReply(r: *api.ReadReply) RavineStatus {
+    return switch (api.tagOf(api.ReadReply, r)) {
+        .refused => refused(api.caseOf(api.ReadReply, "refused", r).*),
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => failCode(.protocol_violation, "protocol_violation"),
+        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => failCode(.protocol_violation, "protocol_violation"),
+        .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => failCode(.protocol_violation, "protocol_violation"),
+        .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => failCode(.protocol_violation, "protocol_violation"),
+    };
+}
+
+/// A typed read answered with one reply, encoded directly without materializing a 64 KiB
+/// `ReadCall` and decoded in place into the client's reusable reply buffer.
+fn readActionJson(
+    h: RavineClient,
+    out: ?*RavineBuf,
+    comptime group: std.meta.Tag(api.ReadCall),
+    comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+    payload: *const api.ReadActionPayload(group, action),
+) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: RavineStatus = undefined;
@@ -829,41 +884,39 @@ fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineSta
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
-    const r = e.client.readReply(c) catch |err| return fromError(err);
-    defer g.gpa.destroy(r);
-    // The reply's case is read apart, so the reply is never copied onto the caller's stack.
+    const r = e.client.readActionReplyBorrowed(group, action, payload) catch |err| return fromError(err);
     return switch (api.tagOf(api.ReadReply, r)) {
         .refused => refused(api.caseOf(api.ReadReply, "refused", r).*),
         inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => |tag| replyOut(o, r, tag),
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |tag| replyOut(o, r, tag),
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
         inline .extensions_list, .extensions_inspect, .extensions_import => |tag| replyOut(o, r, tag),
-        // The panels' JSON text comes in parts, which `readText` puts together: one part alone
-        // answers no read of one reply.
         .panels_list, .panels_show => failCode(.protocol_violation, "protocol_violation"),
     };
 }
 
-/// The read `action` of `group` with `payload`, carried out by `how`. The read is built on the
-/// heap: an `api.ReadCall` is the size of its largest case, an extension's manifest, more of the
-/// stack of a thread an app starts than a call may take in a debug build.
-fn readOf(
-    comptime how: fn (RavineClient, ?*RavineBuf, *const api.ReadCall) RavineStatus,
+/// A typed read answered with chunked text bytes (panels or extensions), handed out zero-copy.
+fn readActionBytes(
     h: RavineClient,
     out: ?*RavineBuf,
-    comptime group: []const u8,
-    comptime action: []const u8,
-    payload: client_mod.ReadPayload(group, action),
+    comptime out_null_msg: []const u8,
+    comptime group: std.meta.Tag(api.ReadCall),
+    comptime action: std.meta.Tag(@FieldType(api.ReadCall, @tagName(group))),
+    payload: *const api.ReadActionPayload(group, action),
 ) RavineStatus {
-    const c = client_mod.newReadOf(g.gpa, group, action, payload) catch return noMemory();
-    defer g.gpa.destroy(c);
-    return how(h, out, c);
+    const o = out orelse return invalidArg(out_null_msg);
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
+    lockCall(e) catch |err| return fromError(err);
+    defer e.call_mutex.unlock();
+    const got = e.client.readActionBorrowed(group, action, payload) catch |err| return fromError(err);
+    return switch (got) {
+        .bytes => |owned| handOutOwned(o, owned),
+        .reply => |r| refusalFromReply(r),
+    };
 }
-
-/// The reads that carry nothing, built once: never on a caller's stack.
-const engine_status_call: api.ReadCall = .{ .engine = .status };
-const computers_list_call: api.ReadCall = .{ .computers = .list };
-const extensions_list_call: api.ReadCall = .{ .extensions = .list };
 
 /// Hands the value of the reply `r`, of case `tag`, to the caller as JSON.
 fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.ReadReply)) RavineStatus {
@@ -903,17 +956,29 @@ fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
     const stopped = writeAllRows(&e.client.reads, &jw, tag, first) catch |err| switch (err) {
-        // The writer writes into memory: it fails only when there is none.
         error.WriteFailed => return noMemory(),
     };
     if (stopped) |status| return status;
-    return handOutText(o, aw.written());
+    const owned = aw.toOwnedSlice() catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return handOutOwned(o, owned);
 }
 
-fn nameOf(s: RavineStr) ?api.ComputerName {
-    return api.ComputerName.init(strOf(s) orelse return null) catch |err| switch (err) {
+fn textOf(comptime T: type, s: RavineStr) ?T {
+    return T.init(strOf(s) orelse return null) catch |err| switch (err) {
         error.TooLong => null,
     };
+}
+
+fn hex32Of(s: RavineStr) ?[32]u8 {
+    const hex = strOf(s) orelse return null;
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return null,
+    };
+    return out;
 }
 
 fn modeOf(raw: i32) ?api.NetworkMode {
@@ -923,7 +988,7 @@ fn modeOf(raw: i32) ?api.NetworkMode {
 // engine ---------------------------------------------------------------------------------------
 
 pub export fn ravine_engine_status(h: RavineClient, out: ?*RavineBuf) RavineStatus {
-    return readJson(h, out, &engine_status_call);
+    return readActionJson(h, out, .engine, .status, &{});
 }
 
 pub export fn ravine_engine_stop(h: RavineClient, force: bool, app_managed_only: bool) RavineStatus {
@@ -1062,13 +1127,39 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     const polled = f.poll(0);
     e.follow_mutex.lock();
     defer e.follow_mutex.unlock();
-    // What a snapshot hands out from here is what the follower shows: after a poll that failed,
-    // the last whole state it showed.
-    e.shown.?.resetTo(f.view());
+    const shown = e.shown.?;
     const update = polled catch |err| {
+        if (shown.view().history != f.view().history or shown.view().seq != f.view().seq) {
+            shown.resetTo(f.view());
+        }
         e.owes_resync = true;
         return fromError(err);
     };
+    switch (update) {
+        .none => {
+            if (shown.view().history != f.view().history or shown.view().seq != f.view().seq) {
+                shown.resetTo(f.view());
+            }
+        },
+        .resynced => shown.resetTo(f.view()),
+        .events => {
+            const h_cur = f.view().history;
+            var ok_inc = shown.view().history == h_cur;
+            if (ok_inc) {
+                for (f.applied.items) |*rec| {
+                    shown.receive(h_cur, rec) catch |err| switch (err) {
+                        error.HistoryMismatch, error.Gap, error.UnknownRow, error.TableFull => {
+                            ok_inc = false;
+                            break;
+                        },
+                    };
+                }
+            }
+            if (!ok_inc or shown.view().history != h_cur or shown.view().seq != f.view().seq) {
+                shown.resetTo(f.view());
+            }
+        },
+    }
     const history: u128 = @backingInt(f.view().history);
     o.history_hi = @intCast(history >> 64);
     o.history_lo = @truncate(history);
@@ -1087,11 +1178,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
             e.owes_resync = true;
         },
         .events => |n| {
-            var aw: std.Io.Writer.Allocating = .init(g.gpa);
-            defer aw.deinit();
-            var jw: json.Stringify = .{ .writer = &aw.writer };
-            const buf = if (writeRecords(&jw, f.applied.items)) |_| newBuf(aw.written()) else |werr| werr;
-            o.events_json = buf catch |err| switch (err) {
+            o.events_json = recordsBuf(f.applied.items) catch |err| switch (err) {
                 // The events were applied and cannot be handed out: the caller is told to read
                 // the whole state again, never left without them.
                 error.WriteFailed, error.OutOfMemory => {
@@ -1105,6 +1192,14 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
         },
     }
     return ok();
+}
+
+fn recordsBuf(records: []const api.EventRecord) (json.Error || error{OutOfMemory})!RavineBuf {
+    var aw: std.Io.Writer.Allocating = .init(g.gpa);
+    defer aw.deinit();
+    var jw: json.Stringify = .{ .writer = &aw.writer };
+    try writeRecords(&jw, records);
+    return adoptOwnedBuf(try aw.toOwnedSlice());
 }
 
 /// `{"v":9,"events":[...]}`.
@@ -1123,18 +1218,18 @@ fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Erro
 
 pub export fn ravine_computers_setup(h: RavineClient, name: RavineStr, mode: i32, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
-    const n = nameOf(name) orelse return refused(.invalid_input);
+    const n = textOf(api.ComputerName, name) orelse return refused(.invalid_input);
     const m = modeOf(mode) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = n, .network_mode = m } } };
     return mutate(h, out, &c);
 }
 
 pub export fn ravine_computers_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
-    return readJson(h, out, &computers_list_call);
+    return readActionJson(h, out, .computers, .list, &{});
 }
 
 pub export fn ravine_computers_get(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    return readOf(readJson, h, out, "computers", "get", .{ .computer = idOf(api.ComputerId, computer) });
+    return readActionJson(h, out, .computers, .get, &.{ .computer = idOf(api.ComputerId, computer) });
 }
 
 fn importSpecOf(spec: *const RavineImportSpec) ?api.ImportSpec {
@@ -1151,7 +1246,7 @@ fn importSpecOf(spec: *const RavineImportSpec) ?api.ImportSpec {
 /// copy's end is told by a `files_imported` event.
 pub export fn ravine_computers_setup_with_copy_in(h: RavineClient, name: RavineStr, mode: i32, copy_in: ?*const RavineImportSpec, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
-    const n = nameOf(name) orelse return refused(.invalid_input);
+    const n = textOf(api.ComputerName, name) orelse return refused(.invalid_input);
     const m = modeOf(mode) orelse return refused(.invalid_input);
     const spec = importSpecOf(copy_in orelse return invalidArg("copy_in is null")) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .computers = .{ .setup = .{ .name = n, .network_mode = m, .copy_in = spec } } };
@@ -1189,7 +1284,7 @@ pub export fn ravine_computers_drop(h: RavineClient, computer: u64, out: ?*Ravin
 }
 
 pub export fn ravine_computers_ssh_info(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    return readOf(readJson, h, out, "computers", "ssh_info", .{ .computer = idOf(api.ComputerId, computer) });
+    return readActionJson(h, out, .computers, .ssh_info, &.{ .computer = idOf(api.ComputerId, computer) });
 }
 
 // network --------------------------------------------------------------------------------------
@@ -1201,48 +1296,28 @@ pub export fn ravine_network_set_mode(h: RavineClient, computer: u64, mode: i32,
     return mutate(h, out, &c);
 }
 
-fn hostOf(s: RavineStr) ?api.Host {
-    return api.Host.init(strOf(s) orelse return null) catch |err| switch (err) {
-        error.TooLong => null,
-    };
+fn hostCall(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted, comptime action: std.meta.Tag(api.NetworkMutation)) RavineStatus {
+    clearAccepted(out);
+    const hv = textOf(api.Host, host) orelse return refused(.invalid_host);
+    const c: api.MutationCall = .{ .network = @unionInit(api.NetworkMutation, @tagName(action), .{ .computer = idOf(api.ComputerId, computer), .host = hv }) };
+    return mutate(h, out, &c);
 }
 
 pub export fn ravine_network_allow_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
-    clearAccepted(out);
-    const hv = hostOf(host) orelse return refused(.invalid_host);
-    const c: api.MutationCall = .{ .network = .{ .allow_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
-    return mutate(h, out, &c);
+    return hostCall(h, computer, host, out, .allow_host);
 }
-
 pub export fn ravine_network_revoke_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
-    clearAccepted(out);
-    const hv = hostOf(host) orelse return refused(.invalid_host);
-    const c: api.MutationCall = .{ .network = .{ .revoke_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
-    return mutate(h, out, &c);
+    return hostCall(h, computer, host, out, .revoke_host);
 }
-
 pub export fn ravine_network_read_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
-    clearAccepted(out);
-    const hv = hostOf(host) orelse return refused(.invalid_host);
-    const c: api.MutationCall = .{ .network = .{ .read_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
-    return mutate(h, out, &c);
+    return hostCall(h, computer, host, out, .read_host);
 }
-
 pub export fn ravine_network_unread_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
-    clearAccepted(out);
-    const hv = hostOf(host) orelse return refused(.invalid_host);
-    const c: api.MutationCall = .{ .network = .{ .unread_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
-    return mutate(h, out, &c);
+    return hostCall(h, computer, host, out, .unread_host);
 }
 
 pub export fn ravine_network_list_hosts(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    return readOf(readJson, h, out, "network", "list_hosts", .{ .computer = idOf(api.ComputerId, computer) });
-}
-
-fn textOf(comptime T: type, s: RavineStr) ?T {
-    return T.init(strOf(s) orelse return null) catch |err| switch (err) {
-        error.TooLong => null,
-    };
+    return readActionJson(h, out, .network, .list_hosts, &.{ .computer = idOf(api.ComputerId, computer) });
 }
 
 /// Adds a rule to a computer: `action` 1 allows, 2 holds for your answer, 3 denies. `method`,
@@ -1259,7 +1334,7 @@ pub export fn ravine_network_add_rule(
     out: ?*RavineAccepted,
 ) RavineStatus {
     clearAccepted(out);
-    const hv = hostOf(host) orelse return refused(.invalid_host);
+    const hv = textOf(api.Host, host) orelse return refused(.invalid_host);
     const rule: api.Rule = .{
         .id = textOf(api.RuleId, id) orelse return refused(.invalid_input),
         .action = std.enums.fromInt(api.RuleAction, action) orelse return refused(.invalid_input),
@@ -1287,7 +1362,7 @@ pub export fn ravine_network_add_tool_rule(
     out: ?*RavineAccepted,
 ) RavineStatus {
     clearAccepted(out);
-    const hv = hostOf(host) orelse return refused(.invalid_host);
+    const hv = textOf(api.Host, host) orelse return refused(.invalid_host);
     const kv = textOf(api.ToolKind, kind) orelse return refused(.invalid_input);
     const tool: api.ToolMatch = switch (std.enums.fromInt(std.meta.Tag(api.ToolMatch), match) orelse return refused(.invalid_input)) {
         // A rule that matches no tool is added by `ravine_network_add_rule`.
@@ -1392,13 +1467,12 @@ pub export fn ravine_network_ask_unlisted(h: RavineClient, computer: u64, on: bo
 }
 
 pub export fn ravine_network_list_rules(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    return readOf(readJson, h, out, "network", "list_rules", .{ .computer = idOf(api.ComputerId, computer) });
+    return readActionJson(h, out, .network, .list_rules, &.{ .computer = idOf(api.ComputerId, computer) });
 }
 
 /// The open lines of one computer's ask, or of every computer's when `computer` is 0.
 pub export fn ravine_network_list_asks(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    const filter: ?api.ComputerId = if (computer == 0) null else idOf(api.ComputerId, computer);
-    return readOf(readJson, h, out, "network", "list_asks", .{ .computer = filter });
+    return readActionJson(h, out, .network, .list_asks, &.{ .computer = recordOf(computer) });
 }
 
 /// Answers line `line` of the ask line whose fingerprint is `fingerprint`, 64 hex digits, given
@@ -1406,12 +1480,7 @@ pub export fn ravine_network_list_asks(h: RavineClient, computer: u64, out: ?*Ra
 /// always denies.
 pub export fn ravine_network_answer_ask(h: RavineClient, computer: u64, fingerprint: RavineStr, line: u32, action: i32, revision: u64, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
-    const hex = strOf(fingerprint) orelse return refused(.invalid_input);
-    var fp: [32]u8 = undefined;
-    if (hex.len != 64) return refused(.invalid_input);
-    _ = std.fmt.hexToBytes(&fp, hex) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return refused(.invalid_input),
-    };
+    const fp = hex32Of(fingerprint) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .network = .{ .answer_ask = .{
         .computer = idOf(api.ComputerId, computer),
         .fingerprint = fp,
@@ -1426,12 +1495,7 @@ pub export fn ravine_network_answer_ask(h: RavineClient, computer: u64, fingerpr
 /// whose request ended unanswered, or whose answer was never confirmed spent.
 pub export fn ravine_network_dismiss_ask(h: RavineClient, computer: u64, fingerprint: RavineStr, line: u32, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
-    const hex = strOf(fingerprint) orelse return refused(.invalid_input);
-    var fp: [32]u8 = undefined;
-    if (hex.len != 64) return refused(.invalid_input);
-    _ = std.fmt.hexToBytes(&fp, hex) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return refused(.invalid_input),
-    };
+    const fp = hex32Of(fingerprint) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .network = .{ .dismiss_ask = .{ .computer = idOf(api.ComputerId, computer), .fingerprint = fp, .line = line } } };
     return mutate(h, out, &c);
 }
@@ -1465,7 +1529,7 @@ pub export fn ravine_secrets_add(
     if (allowed_hosts_len > 0) {
         const list = (allowed_hosts orelse return invalidArg("allowed_hosts"))[0..allowed_hosts_len];
         for (list) |s| {
-            const hv = hostOf(s) orelse return refused(.invalid_host);
+            const hv = textOf(api.Host, s) orelse return refused(.invalid_host);
             hosts.append(hv) catch |err| switch (err) {
                 error.Full => return refused(.invalid_input),
             };
@@ -1528,7 +1592,7 @@ pub export fn ravine_checkpoints_restore(h: RavineClient, computer: u64, checkpo
 
 pub export fn ravine_checkpoints_fork(h: RavineClient, computer: u64, checkpoint: u64, name: RavineStr, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
-    const n = nameOf(name) orelse return refused(.invalid_input);
+    const n = textOf(api.ComputerName, name) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .checkpoints = .{ .fork = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint), .name = n } } };
     return mutate(h, out, &c);
 }
@@ -1556,8 +1620,7 @@ pub export fn ravine_links_deny(h: RavineClient, link: u64, out: ?*RavineAccepte
 // ports ----------------------------------------------------------------------------------------
 
 pub export fn ravine_ports_list(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    const filter: ?api.ComputerId = if (computer == 0) null else idOf(api.ComputerId, computer);
-    return readOf(readJson, h, out, "ports", "list", .{ .computer = filter });
+    return readActionJson(h, out, .ports, .list, &.{ .computer = recordOf(computer) });
 }
 
 pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {
@@ -1572,18 +1635,18 @@ pub export fn ravine_ports_close(h: RavineClient, port: u64, out: ?*RavineAccept
     return mutate(h, out, &c);
 }
 
-pub export fn ravine_ports_grant(h: RavineClient, computer: u64, first: u16, last: u16) RavineStatus {
-    const c: api.MutationCall = .{ .ports = .{ .grant = .{ .computer = idOf(api.ComputerId, computer), .first = first, .last = last } } };
-    // The range is all it answers: no buffer is handed out.
+fn portAccessCall(h: RavineClient, computer: u64, first: u16, last: u16, comptime action: std.meta.Tag(api.PortsMutation)) RavineStatus {
+    const c: api.MutationCall = .{ .ports = @unionInit(api.PortsMutation, @tagName(action), .{ .computer = idOf(api.ComputerId, computer), .first = first, .last = last }) };
     var accepted: RavineAccepted = undefined;
     return mutate(h, &accepted, &c);
 }
 
+pub export fn ravine_ports_grant(h: RavineClient, computer: u64, first: u16, last: u16) RavineStatus {
+    return portAccessCall(h, computer, first, last, .grant);
+}
+
 pub export fn ravine_ports_revoke(h: RavineClient, computer: u64, first: u16, last: u16) RavineStatus {
-    const c: api.MutationCall = .{ .ports = .{ .revoke = .{ .computer = idOf(api.ComputerId, computer), .first = first, .last = last } } };
-    // The range is all it answers: no buffer is handed out.
-    var accepted: RavineAccepted = undefined;
-    return mutate(h, &accepted, &c);
+    return portAccessCall(h, computer, first, last, .revoke);
 }
 
 // record ---------------------------------------------------------------------------------------
@@ -1597,23 +1660,17 @@ fn optI64(v: RavineOptI64) ?i64 {
     return if (v.present) v.value else null;
 }
 
-/// Every matching line, page after page, as JSON lines. A limit of 0 is asked of the engine
-/// like any other: it answers with no line, and still names a computer it does not hold or a
-/// record that does not read. `after_seq` starts the pages after that line, so a reader that
-/// holds a record up to one line reads only the lines past it, whatever their times say.
-pub export fn ravine_record_query(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, kinds: RavineOptU64, is: i32, limit: RavineOptU32, after_seq: RavineOptU64, out: ?*RavineBuf) RavineStatus {
+fn readAllLines(h: RavineClient, out: ?*RavineBuf, comptime PagesT: type, query: PagesT.QueryType) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
-    const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
     lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(g.gpa);
-    const query = recordQueryOf(computer, since_ns, until_ns, kinds, which, limit, after_seq);
-    var pages = client_mod.RecordPages.init(&e.client.reads, query);
+    var pages = PagesT.init(&e.client.reads, query);
     defer pages.deinit();
     while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
         .ok => |lines| text.appendSlice(g.gpa, lines) catch |err| switch (err) {
@@ -1621,7 +1678,24 @@ pub export fn ravine_record_query(h: RavineClient, computer: u64, since_ns: Ravi
         },
         .refused => |code| return refused(code),
     };
-    return handOutText(o, text.items);
+    const owned = text.toOwnedSlice(g.gpa) catch |err| switch (err) {
+        error.OutOfMemory => return noMemory(),
+    };
+    return handOutOwned(o, owned);
+}
+
+/// Every matching line, page after page, as JSON lines.
+pub export fn ravine_record_query(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, kinds: RavineOptU64, is: i32, limit: RavineOptU32, after_seq: RavineOptU64, out: ?*RavineBuf) RavineStatus {
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    const which = std.enums.fromInt(api.RecordIs, is) orelse {
+        release(e);
+        return refused(.invalid_input);
+    };
+    release(e);
+    return readAllLines(h, o, client_mod.RecordPages, recordQueryOf(computer, since_ns, until_ns, kinds, which, limit, after_seq));
 }
 
 fn recordQueryOf(computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, kinds: RavineOptU64, which: api.RecordIs, limit: RavineOptU32, after_seq: RavineOptU64) api.RecordQuery {
@@ -1640,12 +1714,6 @@ fn recordQueryOf(computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, 
 /// only, and the caller's `ctx`.
 pub const RavineRecordPageFn = *const fn (lines: [*c]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void;
 
-/// `ravine_record_query`, page by page: each page of lines the engine answers is handed to
-/// `on_page` as it comes, and dropped before the next is read, so a caller that keeps only what
-/// it needs holds one page at a time, never the whole record. A page that holds no line is not
-/// handed out. A failure after some pages ends the read with its status: the pages handed out
-/// before it are part of no whole answer. `on_page` runs while the call holds the handle: it
-/// must not call the library with the same handle.
 pub export fn ravine_record_query_pages(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, kinds: RavineOptU64, is: i32, limit: RavineOptU32, after_seq: RavineOptU64, on_page: ?RavineRecordPageFn, ctx: ?*anyopaque) RavineStatus {
     const call_page = on_page orelse return invalidArg("on_page is NULL");
     var st: RavineStatus = undefined;
@@ -1664,37 +1732,19 @@ pub export fn ravine_record_query_pages(h: RavineClient, computer: u64, since_ns
 }
 
 pub export fn ravine_record_head(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    return readOf(readJson, h, out, "record", "head", .{ .computer = recordOf(computer) });
+    return readActionJson(h, out, .record, .head, &.{ .computer = recordOf(computer) });
 }
 
 pub export fn ravine_record_verify(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    return readOf(readJson, h, out, "record", "verify", .{ .computer = recordOf(computer) });
+    return readActionJson(h, out, .record, .verify, &.{ .computer = recordOf(computer) });
 }
 
 pub export fn ravine_record_opinions(h: RavineClient, computer: u64, limit: RavineOptU32, after_line: RavineOptU64, out: ?*RavineBuf) RavineStatus {
-    const o = out orelse return invalidArg("out is NULL");
-    o.* = empty_buf;
-    var st: RavineStatus = undefined;
-    const e = acquire(h, &st) orelse return st;
-    defer release(e);
-    lockCall(e) catch |err| return fromError(err);
-    defer e.call_mutex.unlock();
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(g.gpa);
-    const query: api.OpinionsQuery = .{
+    return readAllLines(h, out, client_mod.OpinionsPages, .{
         .computer = idOf(api.ComputerId, computer),
         .limit = if (limit.present) limit.value else null,
         .after_line = if (after_line.present) after_line.value else null,
-    };
-    var pages = client_mod.OpinionsPages.init(&e.client.reads, query);
-    defer pages.deinit();
-    while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
-        .ok => |lines| text.appendSlice(g.gpa, lines) catch |err| switch (err) {
-            error.OutOfMemory => return noMemory(),
-        },
-        .refused => |code| return refused(code),
-    };
-    return handOutText(o, text.items);
+    });
 }
 
 // receipts -------------------------------------------------------------------------------------
@@ -1704,20 +1754,17 @@ pub export fn ravine_receipts_list(h: RavineClient, computer: u64, since_ns: Rav
 }
 
 pub export fn ravine_receipts_get(h: RavineClient, receipt: u64, out: ?*RavineBuf) RavineStatus {
-    return readOf(readJson, h, out, "receipts", "get", .{ .by_id = idOf(api.ReceiptId, receipt) });
+    return readActionJson(h, out, .receipts, .get, &.{ .by_id = idOf(api.ReceiptId, receipt) });
 }
 
 pub export fn ravine_receipts_get_between(h: RavineClient, computer: u64, from: u64, to: u64, out: ?*RavineBuf) RavineStatus {
-    return readOf(readJson, h, out, "receipts", "get", .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } });
+    return readActionJson(h, out, .receipts, .get, &.{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } });
 }
 
-/// The receipt as the engine renders it: its text in `out`, or, given `dest_path`, written there
-/// by the engine and `out` naming where.
 pub export fn ravine_receipts_export(h: RavineClient, receipt: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: RavineStr, out: ?*RavineBuf) RavineStatus {
     return exportReceipt(h, .{ .by_id = idOf(api.ReceiptId, receipt) }, format, include_record, include_diffs, dest_path, out);
 }
 
-/// `ravine_receipts_export` of the span `ravine_receipts_get_between` reads.
 pub export fn ravine_receipts_export_between(h: RavineClient, computer: u64, from: u64, to: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: RavineStr, out: ?*RavineBuf) RavineStatus {
     return exportReceipt(h, .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } }, format, include_record, include_diffs, dest_path, out);
 }
@@ -1739,44 +1786,32 @@ fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_r
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
-    const c = client_mod.newReadOf(g.gpa, "receipts", "export", .{
+    const payload: api.ReceiptExport = .{
         .target = target,
         .format = f,
         .include_record = include_record,
         .include_diffs = include_diffs,
         .dest_path = dest_text,
-    }) catch return noMemory();
-    defer g.gpa.destroy(c);
-    const got = e.client.read(c) catch |err| return fromError(err);
-    defer got.deinit(g.gpa);
-    switch (got) {
-        .bytes => |text| return handOutText(o, text),
+    };
+    const got = e.client.readActionBorrowed(.receipts, .@"export", &payload) catch |err| return fromError(err);
+    return switch (got) {
+        .bytes => |owned| handOutOwned(o, owned),
         .reply => |r| switch (api.tagOf(api.ReadReply, r)) {
-            .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
-            .receipts_export => return handOut(o, api.ExportResult, api.caseOf(api.ReadReply, "receipts_export", r)),
-            // No other reply answers an export.
-            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
-            .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
-            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
-            .extensions_list, .extensions_inspect, .extensions_import => return failCode(.protocol_violation, "protocol_violation"),
-            .panels_list, .panels_show => return failCode(.protocol_violation, "protocol_violation"),
+            .receipts_export => handOut(o, api.ExportResult, api.caseOf(api.ReadReply, "receipts_export", r)),
+            .refused, .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => refusalFromReply(r),
         },
-    }
+    };
 }
 
 // panels ---------------------------------------------------------------------------------------
 
-/// The panels of every extension the engine knows, as the JSON text the engine writes
-/// (`loop/panels_read.zig`): `where` 0 for every screen, else a `RavinePanelWhere`.
 pub export fn ravine_panels_list(h: RavineClient, where: i32, out_json: ?*RavineBuf) RavineStatus {
     const o = out_json orelse return invalidArg("out_json is NULL");
     o.* = empty_buf;
     const w: ?api.PanelWhere = if (where == 0) null else std.enums.fromInt(api.PanelWhere, where) orelse return refused(.invalid_input);
-    return readOf(readText, h, o, "panels", "list", .{ .where = w });
+    return readActionBytes(h, o, "out_json is NULL", .panels, .list, &.{ .where = w });
 }
 
-/// What panel `panel` of extension `extension` shows of the record of `computer`, as the JSON
-/// text the engine's evaluator writes (`panels.eval`), byte for byte.
 pub export fn ravine_panels_show(h: RavineClient, computer: u64, extension: RavineStr, panel: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const o = out_json orelse return invalidArg("out_json is NULL");
     o.* = empty_buf;
@@ -1786,80 +1821,28 @@ pub export fn ravine_panels_show(h: RavineClient, computer: u64, extension: Ravi
     const id = api.PanelId.init(strOf(panel) orelse return invalidArg("panel")) catch |err| switch (err) {
         error.TooLong => return refused(.unknown_panel),
     };
-    return readOf(readText, h, o, "panels", "show", .{ .computer = idOf(api.ComputerId, computer), .extension = ext, .panel = id });
-}
-
-/// A read answered with text in several replies, handed out as the engine wrote it.
-fn readText(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineStatus {
-    const o = out orelse return invalidArg("out_json is NULL");
-    o.* = empty_buf;
-    var st: RavineStatus = undefined;
-    const e = acquire(h, &st) orelse return st;
-    defer release(e);
-    lockCall(e) catch |err| return fromError(err);
-    defer e.call_mutex.unlock();
-    const got = e.client.read(c) catch |err| return fromError(err);
-    defer got.deinit(g.gpa);
-    switch (got) {
-        .bytes => |text| return handOutText(o, text),
-        .reply => |r| switch (api.tagOf(api.ReadReply, r)) {
-            .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
-            // Text comes in parts: any other reply answers no such read.
-            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
-            .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
-            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => return failCode(.protocol_violation, "protocol_violation"),
-            .panels_list, .panels_show, .extensions_list, .extensions_inspect, .extensions_import => return failCode(.protocol_violation, "protocol_violation"),
-        },
-    }
+    return readActionBytes(h, o, "out_json is NULL", .panels, .show, &.{ .computer = idOf(api.ComputerId, computer), .extension = ext, .panel = id });
 }
 
 // ---------------------------------------------------------------------------------------------
 // Extensions on the engine (`importing-an-extension`)
 // ---------------------------------------------------------------------------------------------
 
-/// A read whose answer is JSON text in parts: an extension's list or inspection.
-fn extensionText(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineStatus {
+pub export fn ravine_extensions_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
+    return readActionBytes(h, out, "out is NULL", .extensions, .list, &{});
+}
+
+pub export fn ravine_extensions_inspect(h: RavineClient, id: RavineStr, computer: u64, out: ?*RavineBuf) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
-    var st: RavineStatus = undefined;
-    const e = acquire(h, &st) orelse return st;
-    defer release(e);
-    lockCall(e) catch |err| return fromError(err);
-    defer e.call_mutex.unlock();
-    const got = e.client.read(c) catch |err| return fromError(err);
-    defer got.deinit(g.gpa);
-    switch (got) {
-        .bytes => |text| return handOutText(o, text),
-        .reply => |r| switch (api.tagOf(api.ReadReply, r)) {
-            .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
-            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
-            .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
-            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => return failCode(.protocol_violation, "protocol_violation"),
-            .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => return failCode(.protocol_violation, "protocol_violation"),
-        },
-    }
-}
-
-/// Every extension the engine holds, shipped and imported, with what each brings and the
-/// computers it is installed on, as JSON.
-pub export fn ravine_extensions_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
-    return extensionText(h, out, &extensions_list_call);
-}
-
-/// An extension's manifest, its grants, as JSON and as the lines a person reads, its digest and
-/// its files; with `computer` not 0, what installing or enabling it there would change.
-pub export fn ravine_extensions_inspect(h: RavineClient, id: RavineStr, computer: u64, out: ?*RavineBuf) RavineStatus {
-    if (out) |o| o.* = empty_buf;
     const ext = textOf(api.ExtensionId, id) orelse return refused(.invalid_input);
-    return readOf(extensionText, h, out, "extensions", "inspect", .{ .id = ext, .computer = if (computer == 0) null else idOf(api.ComputerId, computer) });
+    return readActionBytes(h, o, "out is NULL", .extensions, .inspect, &.{ .id = ext, .computer = recordOf(computer) });
 }
 
 /// What a manifest refused for its size says, as the engine says it of any refused manifest.
 const too_large = "{\"error\":\"tooLarge\",\"field\":\"\"}";
 
-/// Imports a manifest into the engine: it changes no computer. On RAVINE_OK, `out` holds the
-/// extension's id and digest. A refusal is its code with `{"error":"<reason>","field":"<path>"}`
-/// as its message; a refused manifest's code is RAVINE_MANIFEST_REFUSED.
+/// Imports a manifest into the engine directly from raw bytes without materializing `ReadCall`.
 pub export fn ravine_extensions_import(h: RavineClient, manifest_json: RavineStr, out: ?*RavineBuf) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -1870,130 +1853,98 @@ pub export fn ravine_extensions_import(h: RavineClient, manifest_json: RavineStr
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
-    // A manifest is up to a frame's body: it is built in place, never on the stack.
-    const c = client_mod.newRead(g.gpa, "extensions", "import") catch return noMemory();
-    defer g.gpa.destroy(c);
-    const m = &client_mod.readPayload("extensions", "import", c).manifest;
-    m.* = .{};
-    @memcpy(m.bytes[0..bytes.len], bytes);
-    m.len = @intCast(bytes.len);
-    const r = e.client.readReply(c) catch |err| return fromError(err);
-    defer g.gpa.destroy(r);
-    switch (api.tagOf(api.ReadReply, r)) {
-        .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
+    const r = e.client.readExtensionImportBorrowed(bytes) catch |err| switch (err) {
+        error.TooLong => return fail(@intCast(@backingInt(api.ErrorCode.manifest_refused)), too_large),
+        error.EngineUnreachable, error.VersionUnsupported, error.ProtocolViolation, error.OutcomeUnknown, error.OutOfMemory, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => |ce| return fromError(ce),
+    };
+    return switch (api.tagOf(api.ReadReply, r)) {
         .extensions_import => switch (api.constCaseOf(api.ReadReply, "extensions_import", r).*) {
-            .imported => |*x| return handOut(o, api.ExtensionImported, x),
-            .refused => |*x| {
+            .imported => |*x| handOut(o, api.ExtensionImported, x),
+            .refused => |*x| blk: {
                 var aw: std.Io.Writer.Allocating = .init(g.gpa);
                 defer aw.deinit();
                 var jw: json.Stringify = .{ .writer = &aw.writer };
-                writeImportRefusal(&jw, x) catch |err| switch (err) {
-                    error.WriteFailed => return noMemory(),
+                jw.write(.{
+                    .@"error" = if (x.reason.len == 0) @tagName(x.code) else x.reason.slice(),
+                    .field = x.field.slice(),
+                }) catch |err| switch (err) {
+                    error.WriteFailed => break :blk noMemory(),
                 };
-                return fail(@intCast(@backingInt(x.code)), aw.written());
+                const owned = aw.toOwnedSlice() catch |err| switch (err) {
+                    error.OutOfMemory => break :blk noMemory(),
+                };
+                const message = adoptOwnedBuf(owned) catch |err| switch (err) {
+                    error.OutOfMemory => empty_buf,
+                };
+                break :blk .{ .code = @intCast(@backingInt(x.code)), .message = message };
             },
         },
-        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
-        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
-        .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => return failCode(.protocol_violation, "protocol_violation"),
-        .extensions_list, .extensions_inspect, .panels_list, .panels_show => return failCode(.protocol_violation, "protocol_violation"),
-    }
-}
-
-fn writeImportRefusal(jw: *json.Stringify, x: *const api.ImportRefusal) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("error");
-    try jw.write(if (x.reason.len == 0) @tagName(x.code) else x.reason.slice());
-    try jw.objectField("field");
-    try jw.write(x.field.slice());
-    try jw.endObject();
-}
-
-/// The digest an install or an enable confirms: 64 hex digits, as the grants show it.
-fn digestOf(s: RavineStr) ?[32]u8 {
-    const hex = strOf(s) orelse return null;
-    if (hex.len != 64) return null;
-    var out: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return null,
+        .refused, .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export, .extensions_list, .extensions_inspect, .panels_list, .panels_show => refusalFromReply(r),
     };
-    return out;
 }
 
-/// Installs an extension on a computer, confirming the grants shown under `shown_digest`.
+fn extensionIdCall(h: RavineClient, computer: u64, id: RavineStr, shown_digest: ?RavineStr, out: ?*RavineAccepted, comptime action: std.meta.Tag(api.ExtensionsMutation)) RavineStatus {
+    clearAccepted(out);
+    const ext = textOf(api.ExtensionId, id) orelse return refused(.invalid_input);
+    const c: api.MutationCall = .{ .extensions = switch (action) {
+        .install => .{ .install = .{
+            .computer = idOf(api.ComputerId, computer),
+            .id = ext,
+            .shown_digest = hex32Of(shown_digest orelse return refused(.invalid_input)) orelse return refused(.invalid_input),
+        } },
+        .enable => .{ .enable = .{
+            .computer = idOf(api.ComputerId, computer),
+            .id = ext,
+            .shown_digest = hex32Of(shown_digest orelse return refused(.invalid_input)) orelse return refused(.invalid_input),
+        } },
+        .disable => .{ .disable = .{ .computer = idOf(api.ComputerId, computer), .id = ext } },
+        .remove => .{ .remove = .{ .id = ext } },
+    } };
+    return mutate(h, out, &c);
+}
+
 pub export fn ravine_extensions_install(h: RavineClient, computer: u64, id: RavineStr, shown_digest: RavineStr, out: ?*RavineAccepted) RavineStatus {
-    clearAccepted(out);
-    const c: api.MutationCall = .{ .extensions = .{ .install = .{
-        .computer = idOf(api.ComputerId, computer),
-        .id = textOf(api.ExtensionId, id) orelse return refused(.invalid_input),
-        .shown_digest = digestOf(shown_digest) orelse return refused(.invalid_input),
-    } } };
-    return mutate(h, out, &c);
+    return extensionIdCall(h, computer, id, shown_digest, out, .install);
 }
 
-/// Enables an extension installed and disabled on a computer, confirming the grants shown.
 pub export fn ravine_extensions_enable(h: RavineClient, computer: u64, id: RavineStr, shown_digest: RavineStr, out: ?*RavineAccepted) RavineStatus {
-    clearAccepted(out);
-    const c: api.MutationCall = .{ .extensions = .{ .enable = .{
-        .computer = idOf(api.ComputerId, computer),
-        .id = textOf(api.ExtensionId, id) orelse return refused(.invalid_input),
-        .shown_digest = digestOf(shown_digest) orelse return refused(.invalid_input),
-    } } };
-    return mutate(h, out, &c);
+    return extensionIdCall(h, computer, id, shown_digest, out, .enable);
 }
 
-/// Takes an extension's rules out of a computer; its hosts stay.
 pub export fn ravine_extensions_disable(h: RavineClient, computer: u64, id: RavineStr, out: ?*RavineAccepted) RavineStatus {
-    clearAccepted(out);
-    const c: api.MutationCall = .{ .extensions = .{ .disable = .{
-        .computer = idOf(api.ComputerId, computer),
-        .id = textOf(api.ExtensionId, id) orelse return refused(.invalid_input),
-    } } };
-    return mutate(h, out, &c);
+    return extensionIdCall(h, computer, id, null, out, .disable);
 }
 
-/// Removes an imported extension that no computer has enabled.
 pub export fn ravine_extensions_remove(h: RavineClient, id: RavineStr, out: ?*RavineAccepted) RavineStatus {
-    clearAccepted(out);
-    const c: api.MutationCall = .{ .extensions = .{ .remove = .{ .id = textOf(api.ExtensionId, id) orelse return refused(.invalid_input) } } };
-    return mutate(h, out, &c);
+    return extensionIdCall(h, 0, id, null, out, .remove);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Extensions: read with no engine, no handle and no `ravine_client_init`
 // ---------------------------------------------------------------------------------------------
 
-/// Reads `manifest_json` as the engine reads a data-only extension's manifest
-/// (`extensions.manifest.parseAndValidate`) and hands the app the manifest read, as
-/// `Manifest.writeJson` writes it. A refused manifest is `invalid_input`, its message the
-/// refusal as `writeRefusal` writes it. It needs no handle and no started library: its buffers
-/// are loose ones (`Loose`).
 pub export fn ravine_extension_manifest_read(manifest_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
-    const bytes = strOf(manifest_json) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "manifest_json");
+    const bytes = strOf(manifest_json) orelse return looseArg(gpa, "manifest_json");
     const reply = extensions.manifest.answer(gpa, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        error.OutOfMemory => return looseOom(gpa),
     };
-    switch (reply) {
-        .manifest => |text| {
-            defer gpa.free(text);
-            o.* = looseBuf(gpa, text) catch |err| switch (err) {
-                error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    return switch (reply) {
+        .manifest => |text| blk: {
+            o.* = adoptLooseBuf(gpa, text) catch |err| switch (err) {
+                error.OutOfMemory => break :blk looseOom(gpa),
             };
-            return ok();
+            break :blk ok();
         },
-        .refused => |text| {
-            defer gpa.free(text);
-            // A refusal whose reason cannot be handed out is no refusal the app can read: it is
-            // the memory that ran out.
-            const message = looseBuf(gpa, text) catch |err| switch (err) {
-                error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        .refused => |text| blk: {
+            const message = adoptLooseBuf(gpa, text) catch |err| switch (err) {
+                error.OutOfMemory => break :blk looseOom(gpa),
             };
-            return .{ .code = @intCast(@backingInt(api.ErrorCode.invalid_input)), .message = message };
+            break :blk .{ .code = @intCast(@backingInt(api.ErrorCode.invalid_input)), .message = message };
         },
-    }
+    };
 }
 
 const IncludeCheckError = error{
@@ -2007,12 +1958,14 @@ const IncludeCheckError = error{
     ReadFailed,
     WriteFailed,
     NameTooLong,
+    OutOfMemory,
 };
 
-fn includeErrorName(err: IncludeCheckError) []const u8 {
+fn includeErrorName(err: IncludeCheckError, is_symlink: bool) error{OutOfMemory}![]const u8 {
     return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotRegular => if (is_symlink) "symlink" else "not_regular",
         error.BadPath => "bad_path",
-        error.NotRegular => "not_regular",
         error.NotYours => "not_yours",
         error.WritableByOthers => "writable_by_others",
         error.TooLarge => "too_large",
@@ -2024,12 +1977,30 @@ fn includeErrorName(err: IncludeCheckError) []const u8 {
     };
 }
 
-fn sshIncludeStateStr(s: ssh.include.State) []const u8 {
-    return switch (s) {
-        .absent => "absent",
-        .first => "first",
-        .misplaced => "misplaced",
-    };
+/// Strips trailing `/` while preserving root `"/"`.
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    return if (trimmed.len == 0 and path.len > 0) "/" else trimmed;
+}
+
+/// Prefix for joining `"{s}/..."` so `"/"` does not produce `"//..."`.
+fn joinPrefix(path: []const u8) []const u8 {
+    return if (std.mem.eql(u8, path, "/")) "" else path;
+}
+
+const ResolvedData = struct { path: []const u8, trimmed: []const u8, resolved: bool };
+
+/// Resolves `raw_data` into `real_buf` in its own frame so `given_buf` does not sit on the
+/// caller's stack. Falls back to the trimmed path when `realpath` fails (`resolved == false`).
+noinline fn resolveDataPath(raw_data: []const u8, real_buf: *[sys.path_max]u8) error{NameTooLong}!ResolvedData {
+    const trimmed = trimTrailingSlashes(raw_data);
+    var given_buf: sys.PathBuf = undefined;
+    const given = try sys.pathZ(&given_buf, "{s}", .{trimmed});
+    if (sys.realpath(given, real_buf)) |p| {
+        return .{ .path = p, .trimmed = trimmed, .resolved = true };
+    } else |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return .{ .path = trimmed, .trimmed = trimmed, .resolved = false },
+    }
 }
 
 fn isSymlinkPath(path: [:0]const u8) bool {
@@ -2044,51 +2015,38 @@ fn isSymlinkPath(path: [:0]const u8) bool {
 
 const IncludeOp = enum { state, install, uninstall };
 
-/// Shared implementation for `ravine_ssh_include_state`, `ravine_ssh_include_install`, and
-/// `ravine_ssh_include_uninstall`. Needs no engine, no handle and no `ravine_client_init`: its
-/// buffers are loose ones (`Loose`).
+/// Shared implementation for `ravine_ssh_include_{state,install,uninstall}`.
 fn sshIncludeOp(op: IncludeOp, data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
-    const raw_data = strOf(data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir");
-    if (raw_data.len == 0) return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is empty");
-    const raw_cfg = strOf(user_ssh_config) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "user_ssh_config");
+    const raw_data = strOf(data_dir) orelse return looseArg(gpa, "data_dir");
+    if (raw_data.len == 0) return looseArg(gpa, "data_dir is empty");
+    const raw_cfg = strOf(user_ssh_config) orelse return looseArg(gpa, "user_ssh_config");
 
-    const trimmed = std.mem.trimEnd(u8, raw_data, "/");
-    var given_buf: sys.PathBuf = undefined;
     var real_buf: [sys.path_max]u8 = undefined;
-    const data_path: []const u8 = if (sys.pathZ(&given_buf, "{s}", .{trimmed})) |given|
-        sys.realpath(given, &real_buf) catch |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => trimmed,
-        }
-    else |err| switch (err) {
-        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
+    const data = resolveDataPath(raw_data, &real_buf) catch |err| switch (err) {
+        error.NameTooLong => return looseArg(gpa, "data_dir is too long"),
     };
+    const data_path = data.path;
+    const prefix = joinPrefix(data_path);
+    const max_sub = @max("/ssh/config".len, @max("/ssh/".len + ssh.fleet.conf_name.len, "/ssh/".len + ssh.include.ravine_conf_name.len));
+    if (prefix.len + max_sub > sys.path_max) return looseArg(gpa, "data_dir is too long");
 
-    var local_buf: sys.PathBuf = undefined;
-    const local_path = sys.pathZ(&local_buf, "{s}/ssh/config", .{data_path}) catch |err| switch (err) {
-        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
-    };
-    var remote_buf: sys.PathBuf = undefined;
-    const remote_path = sys.pathZ(&remote_buf, "{s}/ssh/{s}", .{ data_path, ssh.fleet.conf_name }) catch |err| switch (err) {
-        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
-    };
-    var ravine_buf: sys.PathBuf = undefined;
-    const ravine_conf_path = sys.pathZ(&ravine_buf, "{s}/ssh/{s}", .{ data_path, ssh.include.ravine_conf_name }) catch |err| switch (err) {
-        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
-    };
+    var scratch: sys.PathBuf = undefined;
     var line_buf: [ssh.include.line_max]u8 = undefined;
     var err_name: ?[]const u8 = null;
-    const include_line: []const u8 = ssh.include.lineOf(&line_buf, ravine_conf_path) catch |err| switch (err) {
+    const ravine_conf_z = sys.pathZ(&scratch, "{s}/ssh/{s}", .{ prefix, ssh.include.ravine_conf_name }) catch |err| switch (err) {
+        error.NameTooLong => return looseArg(gpa, "data_dir is too long"),
+    };
+    const include_line: []const u8 = ssh.include.lineOf(&line_buf, ravine_conf_z) catch |err| switch (err) {
         error.BadPath => blk: {
             err_name = "bad_path";
             break :blk "";
         },
     };
 
-    var cfg_buf: sys.PathBuf = undefined;
-    const cfg_z: ?[:0]const u8 = resolveUserSshConfig(&cfg_buf, raw_cfg) catch |err| switch (err) {
+    const cfg_z: ?[:0]const u8 = resolveUserSshConfig(&scratch, raw_cfg) catch |err| switch (err) {
         error.NameTooLong => blk: {
             err_name = "name_too_long";
             break :blk null;
@@ -2105,40 +2063,18 @@ fn sshIncludeOp(op: IncludeOp, data_dir: RavineStr, user_ssh_config: RavineStr, 
         is_symlink = isSymlinkPath(cfg);
         switch (op) {
             .state => {},
-            .install => {
-                if (ssh.include.installRavine(gpa, cfg, data_path)) |did_change| {
+            .install, .uninstall => {
+                const res = switch (op) {
+                    .install => ssh.include.installRavine(gpa, cfg, data_path),
+                    .uninstall => ssh.include.uninstallRavine(gpa, cfg, data_path),
+                    .state => false,
+                };
+                if (res) |did_change| {
                     changed = did_change;
-                } else |err| switch (err) {
-                    error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-                    error.NotRegular => err_name = if (is_symlink) "symlink" else "not_regular",
-                    error.BadPath,
-                    error.NotYours,
-                    error.WritableByOthers,
-                    error.TooLarge,
-                    error.Busy,
-                    error.AliasCollision,
-                    error.ReadFailed,
-                    error.WriteFailed,
-                    error.NameTooLong,
-                    => |e| err_name = includeErrorName(e),
-                }
-            },
-            .uninstall => {
-                if (ssh.include.uninstallRavine(gpa, cfg, data_path)) |did_change| {
-                    changed = did_change;
-                } else |err| switch (err) {
-                    error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-                    error.NotRegular => err_name = if (is_symlink) "symlink" else "not_regular",
-                    error.BadPath,
-                    error.NotYours,
-                    error.WritableByOthers,
-                    error.TooLarge,
-                    error.Busy,
-                    error.AliasCollision,
-                    error.ReadFailed,
-                    error.WriteFailed,
-                    error.NameTooLong,
-                    => |e| err_name = includeErrorName(e),
+                } else |err| {
+                    err_name = includeErrorName(err, is_symlink) catch |e| switch (e) {
+                        error.OutOfMemory => return looseOom(gpa),
+                    };
                 }
             },
         }
@@ -2155,36 +2091,24 @@ fn sshIncludeOp(op: IncludeOp, data_dir: RavineStr, user_ssh_config: RavineStr, 
                 local_state = rstate.local;
                 remote_state = rstate.remote;
                 is_symlink = rstate.is_symlink;
-                // On macOS, callers may pass a symlinked path (such as /var/... or /tmp/...) that
-                // differs from realpath (/private/...): if not already .first on realpath, also
-                // check the un-resolved path written by `ravine ssh-install --data`.
-                if (!std.mem.eql(u8, data_path, trimmed)) {
-                    if (ssh.include.ravineState(gpa, cfg, trimmed)) |alt_val| {
+                if (!std.mem.eql(u8, data_path, data.trimmed)) {
+                    if (ssh.include.ravineState(gpa, cfg, data.trimmed)) |alt_val| {
                         var alt = alt_val;
                         defer alt.deinit(gpa);
                         overall_state = betterIncludeState(overall_state, alt.state);
                         local_state = betterIncludeState(local_state, alt.local);
                         remote_state = betterIncludeState(remote_state, alt.remote);
-                    } else |err| switch (err) {
-                        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-                        error.BadPath, error.NotRegular, error.NotYours, error.WritableByOthers, error.TooLarge, error.Busy, error.AliasCollision, error.ReadFailed, error.WriteFailed, error.NameTooLong => {},
+                    } else |err| {
+                        _ = includeErrorName(err, false) catch |e| switch (e) {
+                            error.OutOfMemory => return looseOom(gpa),
+                        };
                     }
                 }
-            } else |err| switch (err) {
-                error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-                error.BadPath,
-                error.NotRegular,
-                error.NotYours,
-                error.WritableByOthers,
-                error.TooLarge,
-                error.Busy,
-                error.AliasCollision,
-                error.ReadFailed,
-                error.WriteFailed,
-                error.NameTooLong,
-                => |e| if (err_name == null) {
-                    err_name = includeErrorName(e);
-                },
+            } else |err| {
+                const name = includeErrorName(err, false) catch |e| switch (e) {
+                    error.OutOfMemory => return looseOom(gpa),
+                };
+                if (err_name == null) err_name = name;
             }
         }
     } else switch (op) {
@@ -2194,39 +2118,94 @@ fn sshIncludeOp(op: IncludeOp, data_dir: RavineStr, user_ssh_config: RavineStr, 
         },
     }
 
-    const with_changed: ?bool = switch (op) {
-        .state => null,
-        .install, .uninstall => changed,
-    };
+    return writeSshIncludeOut(gpa, o, op, changed, overall_state, is_symlink, include_line, prefix, local_state, remote_state, err_name);
+}
 
+fn writeSshIncludeBody(
+    jw: *json.Stringify,
+    op: IncludeOp,
+    changed: bool,
+    overall_state: ssh.include.State,
+    is_symlink: bool,
+    include_line: []const u8,
+    prefix: []const u8,
+    local_state: ssh.include.State,
+    remote_state: ssh.include.State,
+    err_name: ?[]const u8,
+) std.Io.Writer.Error!void {
+    var pbuf: sys.PathBuf = undefined;
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    switch (op) {
+        .state => {},
+        .install, .uninstall => {
+            try jw.objectField("changed");
+            try jw.write(changed);
+        },
+    }
+    try jw.objectField("state");
+    try jw.write(@tagName(overall_state));
+    try jw.objectField("is_symlink");
+    try jw.write(is_symlink);
+    try jw.objectField("include_line");
+    try jw.write(include_line);
+    try jw.objectField("ravine_conf_path");
+    try jw.write(std.fmt.bufPrint(&pbuf, "{s}/ssh/{s}", .{ prefix, ssh.include.ravine_conf_name }) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.WriteFailed,
+    });
+    try jw.objectField("local");
+    try jw.write(@tagName(local_state));
+    try jw.objectField("remote");
+    try jw.write(@tagName(remote_state));
+    try jw.objectField("error");
+    try jw.write(err_name);
+    try jw.objectField("local_config_path");
+    try jw.write(std.fmt.bufPrint(&pbuf, "{s}/ssh/config", .{prefix}) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.WriteFailed,
+    });
+    try jw.objectField("remote_config_path");
+    try jw.write(std.fmt.bufPrint(&pbuf, "{s}/ssh/{s}", .{ prefix, ssh.fleet.conf_name }) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.WriteFailed,
+    });
+    try jw.endObject();
+}
+
+/// Formats the three derived SSH paths using a single reusable scratch buffer on the stack.
+noinline fn writeSshIncludeOut(
+    gpa: std.mem.Allocator,
+    o: *RavineBuf,
+    op: IncludeOp,
+    changed: bool,
+    overall_state: ssh.include.State,
+    is_symlink: bool,
+    include_line: []const u8,
+    prefix: []const u8,
+    local_state: ssh.include.State,
+    remote_state: ssh.include.State,
+    err_name: ?[]const u8,
+) RavineStatus {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeSshIncludeJson(&jw, with_changed, overall_state, is_symlink, include_line, ravine_conf_path, local_state, remote_state, err_name, local_path, remote_path) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    writeSshIncludeBody(&jw, op, changed, overall_state, is_symlink, include_line, prefix, local_state, remote_state, err_name) catch |err| switch (err) {
+        error.WriteFailed => return looseOom(gpa),
     };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    const owned = aw.toOwnedSlice() catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+    };
+    o.* = adoptLooseBuf(gpa, owned) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
     };
     return ok();
 }
 
-/// Reports where this machine's SSH settings (`user_ssh_config`, or `$HOME/.ssh/config` when
-/// empty) include `{data_dir}/ssh/ravine.conf` (and legacy `config` + `remote.conf`). Needs no
-/// engine, no handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
 pub export fn ravine_ssh_include_state(data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     return sshIncludeOp(.state, data_dir, user_ssh_config, out_json);
 }
-
-/// Installs `Include "{data_dir}/ssh/ravine.conf"` at the top of `user_ssh_config` (or
-/// `$HOME/.ssh/config` when empty), ensuring `{data_dir}/ssh/ravine.conf` exists. If the config
-/// is a symlink, leaves it untouched and returns `RAVINE_OK` with `"is_symlink":true,"error":"symlink"`.
 pub export fn ravine_ssh_include_install(data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     return sshIncludeOp(.install, data_dir, user_ssh_config, out_json);
 }
-
-/// Removes Ravine's include lines from `user_ssh_config` (or `$HOME/.ssh/config` when empty). If
-/// the config is a symlink, leaves it untouched and returns `RAVINE_OK` with `"is_symlink":true,"error":"symlink"`.
 pub export fn ravine_ssh_include_uninstall(data_dir: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     return sshIncludeOp(.uninstall, data_dir, user_ssh_config, out_json);
 }
@@ -2242,93 +2221,37 @@ fn betterIncludeState(a: ssh.include.State, b: ssh.include.State) ssh.include.St
     };
 }
 
-fn writeSshIncludeJson(
-    jw: *json.Stringify,
-    changed: ?bool,
-    overall_state: ssh.include.State,
-    is_symlink: bool,
-    include_line: []const u8,
-    ravine_conf_path: []const u8,
-    local_state: ssh.include.State,
-    remote_state: ssh.include.State,
-    err_name: ?[]const u8,
-    local_path: []const u8,
-    remote_path: []const u8,
-) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    if (changed) |c| {
-        try jw.objectField("changed");
-        try jw.write(c);
-    }
-    try jw.objectField("state");
-    try jw.write(sshIncludeStateStr(overall_state));
-    try jw.objectField("is_symlink");
-    try jw.write(is_symlink);
-    try jw.objectField("include_line");
-    try jw.write(include_line);
-    try jw.objectField("ravine_conf_path");
-    try jw.write(ravine_conf_path);
-    try jw.objectField("local");
-    try jw.write(sshIncludeStateStr(local_state));
-    try jw.objectField("remote");
-    try jw.write(sshIncludeStateStr(remote_state));
-    try jw.objectField("error");
-    try jw.write(err_name);
-    try jw.objectField("local_config_path");
-    try jw.write(local_path);
-    try jw.objectField("remote_config_path");
-    try jw.write(remote_path);
-    try jw.endObject();
-}
-
 const CliLinkOp = enum { state, install, remove };
-
-fn cliLinkStatusStr(s: io.cli_link.Status) []const u8 {
-    return switch (s) {
-        .absent => "absent",
-        .linked => "linked",
-        .file_in_way => "file_in_way",
-    };
-}
 
 fn failCliLinkError(gpa: std.mem.Allocator, err: io.cli_link.Error) RavineStatus {
     return switch (err) {
-        error.InvalidAppPath => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_app_path"),
-        error.InvalidHomeDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_home_dir"),
+        error.InvalidAppPath => looseArg(gpa, "invalid_app_path"),
+        error.InvalidHomeDir => looseArg(gpa, "invalid_home_dir"),
         error.AccessDenied => looseFail(gpa, @backingInt(api.ErrorCode.not_allowed), "access_denied"),
-        error.NameTooLong => looseFail(gpa, @backingInt(Code.invalid_argument), "name_too_long"),
+        error.NameTooLong => looseArg(gpa, "name_too_long"),
         error.ReadFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "read_failed"),
         error.WriteFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "write_failed"),
-        error.OutOfMemory => looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        error.OutOfMemory => looseOom(gpa),
     };
 }
 
-fn cliLinkOp(
-    op: CliLinkOp,
-    app_ravine_path: RavineStr,
-    path_env: RavineStr,
-    home_dir: RavineStr,
-    include_macos_standard_dirs: bool,
-    out_json: ?*RavineBuf,
-) RavineStatus {
+fn cliLinkOp(op: CliLinkOp, app_ravine_path: RavineStr, path_env: RavineStr, home_dir: RavineStr, include_macos_standard_dirs: bool, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
 
-    const app_path = strOf(app_ravine_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "app_ravine_path");
+    const app_path = strOf(app_ravine_path) orelse return looseArg(gpa, "app_ravine_path");
     const opt_path_env: ?[]const u8 = if (path_env.ptr) |p|
         p[0..path_env.len]
     else if (path_env.len != 0)
-        return looseFail(gpa, @backingInt(Code.invalid_argument), "path_env")
+        return looseArg(gpa, "path_env")
     else
         null;
-    const raw_home = strOf(home_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "home_dir");
+    const raw_home = strOf(home_dir) orelse return looseArg(gpa, "home_dir");
     const resolved_home: []const u8 = if (raw_home.len > 0)
         raw_home
     else
-        sys.getenv("HOME") orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_home_dir");
+        sys.getenv("HOME") orelse return looseArg(gpa, "invalid_home_dir");
 
     const opts: io.cli_link.Options = .{
         .app_ravine_path = app_path,
@@ -2336,75 +2259,28 @@ fn cliLinkOp(
         .home_dir = resolved_home,
         .include_macos_standard_dirs = include_macos_standard_dirs,
     };
-
     var st: io.cli_link.State = switch (op) {
         .state => io.cli_link.state(gpa, opts) catch |err| return failCliLinkError(gpa, err),
         .install => io.cli_link.install(gpa, opts) catch |err| return failCliLinkError(gpa, err),
         .remove => io.cli_link.remove(gpa, opts) catch |err| return failCliLinkError(gpa, err),
     };
     defer st.deinit(gpa);
-
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeCliLinkJson(&jw, &st) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    return ok();
+    return looseJsonOut(gpa, o, .{
+        .v = json.form_version,
+        .status = @tagName(st.status),
+        .link_path = st.link_path,
+        .target_path = st.target_path,
+        .dir_on_path = st.dir_on_path,
+    });
 }
 
-fn writeCliLinkJson(jw: *json.Stringify, st: *const io.cli_link.State) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("status");
-    try jw.write(cliLinkStatusStr(st.status));
-    try jw.objectField("link_path");
-    try jw.write(st.link_path);
-    try jw.objectField("target_path");
-    try jw.write(st.target_path);
-    try jw.objectField("dir_on_path");
-    try jw.write(st.dir_on_path);
-    try jw.endObject();
-}
-
-/// Inspects candidate PATH directories for a `ravine` CLI symlink. Needs no engine, no handle and
-/// no `ravine_client_init`: its buffers are loose ones (`Loose`).
-pub export fn ravine_cli_link_state(
-    app_ravine_path: RavineStr,
-    path_env: RavineStr,
-    home_dir: RavineStr,
-    include_macos_standard_dirs: bool,
-    out_json: ?*RavineBuf,
-) RavineStatus {
+pub export fn ravine_cli_link_state(app_ravine_path: RavineStr, path_env: RavineStr, home_dir: RavineStr, include_macos_standard_dirs: bool, out_json: ?*RavineBuf) RavineStatus {
     return cliLinkOp(.state, app_ravine_path, path_env, home_dir, include_macos_standard_dirs, out_json);
 }
-
-/// Links `ravine` to `app_ravine_path` in the highest-priority user-writable PATH directory (or
-/// `~/.local/bin`), leaving regular files and foreign symlinks untouched. Needs no engine, no
-/// handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
-pub export fn ravine_cli_link_install(
-    app_ravine_path: RavineStr,
-    path_env: RavineStr,
-    home_dir: RavineStr,
-    include_macos_standard_dirs: bool,
-    out_json: ?*RavineBuf,
-) RavineStatus {
+pub export fn ravine_cli_link_install(app_ravine_path: RavineStr, path_env: RavineStr, home_dir: RavineStr, include_macos_standard_dirs: bool, out_json: ?*RavineBuf) RavineStatus {
     return cliLinkOp(.install, app_ravine_path, path_env, home_dir, include_macos_standard_dirs, out_json);
 }
-
-/// Removes a Ravine-owned `ravine` symlink, leaving regular files and foreign symlinks untouched.
-/// Needs no engine, no handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
-pub export fn ravine_cli_link_remove(
-    app_ravine_path: RavineStr,
-    path_env: RavineStr,
-    home_dir: RavineStr,
-    include_macos_standard_dirs: bool,
-    out_json: ?*RavineBuf,
-) RavineStatus {
+pub export fn ravine_cli_link_remove(app_ravine_path: RavineStr, path_env: RavineStr, home_dir: RavineStr, include_macos_standard_dirs: bool, out_json: ?*RavineBuf) RavineStatus {
     return cliLinkOp(.remove, app_ravine_path, path_env, home_dir, include_macos_standard_dirs, out_json);
 }
 
@@ -2440,112 +2316,118 @@ fn writeRemoteConfOutcome(
     return .{ .entries = written.entries };
 }
 
-fn finishSyncJson(
-    gpa: std.mem.Allocator,
+fn finishSyncJson(gpa: std.mem.Allocator, o: *RavineBuf, is_ok: bool, computers: usize, pinned: usize, entries: usize, err_tag: ?[]const u8, message: ?[]const u8, cert_signed: bool) RavineStatus {
+    return looseJsonOut(gpa, o, .{
+        .v = json.form_version,
+        .ok = is_ok,
+        .computers = computers,
+        .pinned = pinned,
+        .entries = entries,
+        .@"error" = err_tag,
+        .message = message,
+        .cert_signed = cert_signed,
+    });
+}
+
+fn finishDropJson(gpa: std.mem.Allocator, o: *RavineBuf, is_ok: bool, entries: usize, err_tag: ?[]const u8, message: ?[]const u8) RavineStatus {
+    return looseJsonOut(gpa, o, .{
+        .v = json.form_version,
+        .ok = is_ok,
+        .entries = entries,
+        .@"error" = err_tag,
+        .message = message,
+    });
+}
+
+fn pathExists(path: [:0]const u8) bool {
+    _ = sys.stat(path) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
+    };
+    return true;
+}
+
+const HostSshArgs = struct {
     o: *RavineBuf,
-    is_ok: bool,
-    computers: usize,
-    pinned: usize,
-    entries: usize,
-    err_tag: ?[]const u8,
-    message: ?[]const u8,
-    cert_signed: bool,
-) RavineStatus {
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeSyncJson(&jw, is_ok, computers, pinned, entries, err_tag, message, cert_signed) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    return ok();
-}
+    raw_data: []const u8,
+    host: []const u8,
+    ravine_p: []const u8,
+    raw_cfg: []const u8,
+};
 
-fn writeSyncJson(
-    jw: *json.Stringify,
-    is_ok: bool,
-    computers: usize,
-    pinned: usize,
-    entries: usize,
-    err_tag: ?[]const u8,
-    message: ?[]const u8,
-    cert_signed: bool,
-) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("ok");
-    try jw.write(is_ok);
-    try jw.objectField("computers");
-    try jw.write(computers);
-    try jw.objectField("pinned");
-    try jw.write(pinned);
-    try jw.objectField("entries");
-    try jw.write(entries);
-    try jw.objectField("error");
-    try jw.write(err_tag);
-    try jw.objectField("message");
-    try jw.write(message);
-    try jw.objectField("cert_signed");
-    try jw.write(cert_signed);
-    try jw.endObject();
-}
-
-pub export fn ravine_host_sync_ssh(
-    data_dir: RavineStr,
-    host_name: RavineStr,
-    ravine_path: RavineStr,
-    user_ssh_config: RavineStr,
-    out_json: ?*RavineBuf,
-) RavineStatus {
-    const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+fn parseHostSshArgs(gpa: std.mem.Allocator, data_dir: RavineStr, host_name: RavineStr, ravine_path: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf, out_err: *RavineStatus) ?HostSshArgs {
+    const o = out_json orelse {
+        out_err.* = looseArg(gpa, "out_json is NULL");
+        return null;
+    };
     o.* = empty_buf;
-    const raw_data = strOf(data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir");
-    if (raw_data.len == 0) return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is empty");
-    const host = strOf(host_name) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "host_name");
-    if (!io.hosts.validName(host)) return looseFail(gpa, @backingInt(Code.invalid_argument), "host_name is invalid");
-    const ravine_p = strOf(ravine_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ravine_path");
-    if (!ssh.names.validPath(ravine_p)) return looseFail(gpa, @backingInt(Code.invalid_argument), "ravine_path is invalid");
-    const raw_cfg = strOf(user_ssh_config) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "user_ssh_config");
+    const raw_data = strOf(data_dir) orelse {
+        out_err.* = looseArg(gpa, "data_dir");
+        return null;
+    };
+    if (raw_data.len == 0) {
+        out_err.* = looseArg(gpa, "data_dir is empty");
+        return null;
+    }
+    const host = strOf(host_name) orelse {
+        out_err.* = looseArg(gpa, "host_name");
+        return null;
+    };
+    if (!io.hosts.validName(host)) {
+        out_err.* = looseArg(gpa, "host_name is invalid");
+        return null;
+    }
+    const ravine_p = strOf(ravine_path) orelse {
+        out_err.* = looseArg(gpa, "ravine_path");
+        return null;
+    };
+    if (!ssh.names.validPath(ravine_p)) {
+        out_err.* = looseArg(gpa, "ravine_path is invalid");
+        return null;
+    }
+    const raw_cfg = strOf(user_ssh_config) orelse {
+        out_err.* = looseArg(gpa, "user_ssh_config");
+        return null;
+    };
+    return .{ .o = o, .raw_data = raw_data, .host = host, .ravine_p = ravine_p, .raw_cfg = raw_cfg };
+}
 
-    const trimmed = std.mem.trimEnd(u8, raw_data, "/");
-    var given_buf: sys.PathBuf = undefined;
-    const given = sys.pathZ(&given_buf, "{s}", .{trimmed}) catch |err| switch (err) {
-        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
-    };
+pub export fn ravine_host_sync_ssh(data_dir: RavineStr, host_name: RavineStr, ravine_path: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    var err_st: RavineStatus = undefined;
+    const a = parseHostSshArgs(gpa, data_dir, host_name, ravine_path, user_ssh_config, out_json, &err_st) orelse return err_st;
+
     var real_buf: [sys.path_max]u8 = undefined;
-    const real_data = sys.realpath(given, &real_buf) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return finishSyncJson(gpa, o, false, 0, 0, 0, "data_dir_unreadable", "The data directory could not be read.", false),
+    const resolved = resolveDataPath(a.raw_data, &real_buf) catch |err| switch (err) {
+        error.NameTooLong => return looseArg(gpa, "data_dir is too long"),
     };
-    if (!ssh.names.validPath(real_data)) return finishSyncJson(gpa, o, false, 0, 0, 0, "bad_path", "The data directory path holds a character SSH settings cannot quote.", false);
+    if (!resolved.resolved) return finishSyncJson(gpa, a.o, false, 0, 0, 0, "data_dir_unreadable", "The data directory could not be read.", false);
+    const real_data = resolved.path;
+    if (!ssh.names.validPath(real_data)) return finishSyncJson(gpa, a.o, false, 0, 0, 0, "bad_path", "The data directory path holds a character SSH settings cannot quote.", false);
 
     var cfg_buf: sys.PathBuf = undefined;
-    const user_cfg = resolveUserSshConfig(&cfg_buf, raw_cfg) catch |err| switch (err) {
-        error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "bad_path", "The path of your SSH settings is too long.", false),
+    const user_cfg = resolveUserSshConfig(&cfg_buf, a.raw_cfg) catch |err| switch (err) {
+        error.NameTooLong => return finishSyncJson(gpa, a.o, false, 0, 0, 0, "bad_path", "The path of your SSH settings is too long.", false),
     };
 
     var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-        error.Damaged, error.ReadFailed, error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "hosts_unreadable", "hosts.json in the data directory could not be read.", false),
+        error.OutOfMemory => return looseOom(gpa),
+        error.Damaged, error.ReadFailed, error.NameTooLong => return finishSyncJson(gpa, a.o, false, 0, 0, 0, "hosts_unreadable", "hosts.json in the data directory could not be read.", false),
     };
     defer registry.deinit();
-    const h = registry.find(host) orelse return finishSyncJson(gpa, o, false, 0, 0, 0, "unknown_host", "No server is registered under this name.", false);
+    const h = registry.find(a.host) orelse return finishSyncJson(gpa, a.o, false, 0, 0, 0, "unknown_host", "No server is registered under this name.", false);
 
     var key_buf: [ssh.clients.line_len + 1]u8 = undefined;
     const key_line = ssh.sync.ensureIdentityLine(gpa, real_data, &key_buf) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-        error.Busy => return finishSyncJson(gpa, o, false, 0, 0, 0, "busy", "This Mac is preparing its base image, which makes its SSH key.", false),
-        error.Damaged => return finishSyncJson(gpa, o, false, 0, 0, 0, "damaged_key", "base/id_ed25519 has no readable public half beside it.", false),
-        error.EntropyFailed => return finishSyncJson(gpa, o, false, 0, 0, 0, "entropy_failed", "The system gave no randomness to make this Mac's SSH key.", false),
-        error.WriteFailed, error.NameTooLong => return finishSyncJson(gpa, o, false, 0, 0, 0, "write_failed", "This Mac's SSH key could not be written in base/.", false),
+        error.OutOfMemory => return looseOom(gpa),
+        error.Busy => return finishSyncJson(gpa, a.o, false, 0, 0, 0, "busy", "This Mac is preparing its base image, which makes its SSH key.", false),
+        error.Damaged => return finishSyncJson(gpa, a.o, false, 0, 0, 0, "damaged_key", "base/id_ed25519 has no readable public half beside it.", false),
+        error.EntropyFailed => return finishSyncJson(gpa, a.o, false, 0, 0, 0, "entropy_failed", "The system gave no randomness to make this Mac's SSH key.", false),
+        error.WriteFailed, error.NameTooLong => return finishSyncJson(gpa, a.o, false, 0, 0, 0, "write_failed", "This Mac's SSH key could not be written in base/.", false),
     };
 
     const opts = clientOptions();
     const synced = ssh.sync.syncHost(gpa, .{ .ssh_path = opts.ssh_path, .connect_timeout_s = opts.ssh_connect_timeout_s }, real_data, h, key_line) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        error.OutOfMemory => return looseOom(gpa),
     };
     var computers: usize = 0;
     var pinned: usize = 0;
@@ -2589,169 +2471,83 @@ pub export fn ravine_host_sync_ssh(
         },
     }
 
-    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, null, ravine_p, user_cfg) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, null, a.ravine_p, user_cfg) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
     };
-    if (conf.err_tag) |tag| {
-        return finishSyncJson(gpa, o, false, computers, pinned, 0, tag, conf.message, cert_signed);
-    }
-    if (host_err) |tag| {
-        return finishSyncJson(gpa, o, false, computers, pinned, conf.entries, tag, host_msg, cert_signed);
-    }
-    return finishSyncJson(gpa, o, true, computers, pinned, conf.entries, null, null, cert_signed);
+    if (conf.err_tag) |tag| return finishSyncJson(gpa, a.o, false, computers, pinned, 0, tag, conf.message, cert_signed);
+    if (host_err) |tag| return finishSyncJson(gpa, a.o, false, computers, pinned, conf.entries, tag, host_msg, cert_signed);
+    return finishSyncJson(gpa, a.o, true, computers, pinned, conf.entries, null, null, cert_signed);
 }
 
-fn finishDropJson(
-    gpa: std.mem.Allocator,
-    o: *RavineBuf,
-    is_ok: bool,
-    entries: usize,
-    err_tag: ?[]const u8,
-    message: ?[]const u8,
-) RavineStatus {
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeDropJson(&jw, is_ok, entries, err_tag, message) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    return ok();
-}
-
-fn writeDropJson(
-    jw: *json.Stringify,
-    is_ok: bool,
-    entries: usize,
-    err_tag: ?[]const u8,
-    message: ?[]const u8,
-) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("ok");
-    try jw.write(is_ok);
-    try jw.objectField("entries");
-    try jw.write(entries);
-    try jw.objectField("error");
-    try jw.write(err_tag);
-    try jw.objectField("message");
-    try jw.write(message);
-    try jw.endObject();
-}
-
-fn pathExists(path: [:0]const u8) bool {
-    _ = sys.stat(path) catch |err| switch (err) {
-        error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
-    };
-    return true;
-}
-
-pub export fn ravine_host_drop_ssh(
-    data_dir: RavineStr,
-    host_name: RavineStr,
-    ravine_path: RavineStr,
-    user_ssh_config: RavineStr,
-    out_json: ?*RavineBuf,
-) RavineStatus {
+pub export fn ravine_host_drop_ssh(data_dir: RavineStr, host_name: RavineStr, ravine_path: RavineStr, user_ssh_config: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
-    o.* = empty_buf;
-    const raw_data = strOf(data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir");
-    if (raw_data.len == 0) return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is empty");
-    const host = strOf(host_name) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "host_name");
-    if (!io.hosts.validName(host)) return looseFail(gpa, @backingInt(Code.invalid_argument), "host_name is invalid");
-    const ravine_p = strOf(ravine_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ravine_path");
-    if (!ssh.names.validPath(ravine_p)) return looseFail(gpa, @backingInt(Code.invalid_argument), "ravine_path is invalid");
-    const raw_cfg = strOf(user_ssh_config) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "user_ssh_config");
+    var err_st: RavineStatus = undefined;
+    const a = parseHostSshArgs(gpa, data_dir, host_name, ravine_path, user_ssh_config, out_json, &err_st) orelse return err_st;
 
-    const trimmed = std.mem.trimEnd(u8, raw_data, "/");
-    var given_buf: sys.PathBuf = undefined;
-    const given = sys.pathZ(&given_buf, "{s}", .{trimmed}) catch |err| switch (err) {
-        error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "data_dir is too long"),
-    };
     var real_buf: [sys.path_max]u8 = undefined;
+    var scratch: sys.PathBuf = undefined;
+    const trimmed = trimTrailingSlashes(a.raw_data);
+    const given = sys.pathZ(&scratch, "{s}", .{trimmed}) catch |err| switch (err) {
+        error.NameTooLong => return looseArg(gpa, "data_dir is too long"),
+    };
     const real_data = sys.realpath(given, &real_buf) catch |err| switch (err) {
-        error.NotFound => return finishDropJson(gpa, o, true, 0, null, null),
-        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return finishDropJson(gpa, o, false, 0, "data_dir_unreadable", "The data directory could not be read."),
+        error.NotFound => return finishDropJson(gpa, a.o, true, 0, null, null),
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return finishDropJson(gpa, a.o, false, 0, "data_dir_unreadable", "The data directory could not be read."),
     };
-    if (!ssh.names.validPath(real_data)) return finishDropJson(gpa, o, false, 0, "bad_path", "The data directory path holds a character SSH settings cannot quote.");
+    if (!ssh.names.validPath(real_data)) return finishDropJson(gpa, a.o, false, 0, "bad_path", "The data directory path holds a character SSH settings cannot quote.");
 
-    var kept_buf: sys.PathBuf = undefined;
-    const had_kept = if (sys.pathZ(&kept_buf, "{s}/ssh/remote/{s}", .{ real_data, host })) |p| pathExists(p) else |err| switch (err) {
+    const prefix = joinPrefix(real_data);
+    const had_kept = if (sys.pathZ(&scratch, "{s}/ssh/remote/{s}", .{ prefix, a.host })) |p| pathExists(p) else |err| switch (err) {
         error.NameTooLong => false,
     };
-    var conf_buf: sys.PathBuf = undefined;
-    const had_conf = if (sys.pathZ(&conf_buf, "{s}/ssh/{s}", .{ real_data, ssh.fleet.conf_name })) |p| pathExists(p) else |err| switch (err) {
+    const had_conf = if (sys.pathZ(&scratch, "{s}/ssh/{s}", .{ prefix, ssh.fleet.conf_name })) |p| pathExists(p) else |err| switch (err) {
         error.NameTooLong => false,
     };
 
-    ssh.fleet.forget(gpa, real_data, host) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-        error.BadHost, error.WriteFailed, error.ReadFailed, error.NameTooLong => return finishDropJson(gpa, o, false, 0, "write_failed", "What was kept of the host in ssh/remote/ could not be removed."),
+    ssh.fleet.forget(gpa, real_data, a.host) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
+        error.BadHost, error.WriteFailed, error.ReadFailed, error.NameTooLong => return finishDropJson(gpa, a.o, false, 0, "write_failed", "What was kept of the host in ssh/remote/ could not be removed."),
     };
-    if (!had_kept and !had_conf) return finishDropJson(gpa, o, true, 0, null, null);
+    if (!had_kept and !had_conf) return finishDropJson(gpa, a.o, true, 0, null, null);
 
-    var cfg_buf: sys.PathBuf = undefined;
-    const user_cfg = resolveUserSshConfig(&cfg_buf, raw_cfg) catch |err| switch (err) {
-        error.NameTooLong => return finishDropJson(gpa, o, false, 0, "bad_path", "The path of your SSH settings is too long."),
+    const user_cfg = resolveUserSshConfig(&scratch, a.raw_cfg) catch |err| switch (err) {
+        error.NameTooLong => return finishDropJson(gpa, a.o, false, 0, "bad_path", "The path of your SSH settings is too long."),
     };
     var registry = io.hosts.Registry.load(gpa, real_data) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-        error.Damaged, error.ReadFailed, error.NameTooLong => return finishDropJson(gpa, o, false, 0, "hosts_unreadable", "hosts.json in the data directory could not be read."),
+        error.OutOfMemory => return looseOom(gpa),
+        error.Damaged, error.ReadFailed, error.NameTooLong => return finishDropJson(gpa, a.o, false, 0, "hosts_unreadable", "hosts.json in the data directory could not be read."),
     };
     defer registry.deinit();
-    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, host, ravine_p, user_cfg) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    const conf = writeRemoteConfOutcome(gpa, real_data, &registry, a.host, a.ravine_p, user_cfg) catch |err| switch (err) {
+        error.OutOfMemory => return looseOom(gpa),
     };
-    if (conf.err_tag) |tag| {
-        return finishDropJson(gpa, o, false, 0, tag, conf.message);
-    }
-    return finishDropJson(gpa, o, true, conf.entries, null, null);
+    if (conf.err_tag) |tag| return finishDropJson(gpa, a.o, false, 0, tag, conf.message);
+    return finishDropJson(gpa, a.o, true, conf.entries, null, null);
 }
 
 pub export fn ravine_host_platform(ssh_target: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
-    const target = strOf(ssh_target) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target");
-    if (!io.hosts.validSshTarget(target)) return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target is not host or user@host");
-    const raw_ssh = strOf(ssh_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path");
+    const target = strOf(ssh_target) orelse return looseArg(gpa, "ssh_target");
+    if (!io.hosts.validSshTarget(target)) return looseArg(gpa, "ssh_target is not host or user@host");
+    const raw_ssh = strOf(ssh_path) orelse return looseArg(gpa, "ssh_path");
 
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_z: [:0]const u8 = if (raw_ssh.len > 0)
         sys.pathZ(&ssh_buf, "{s}", .{raw_ssh}) catch |err| switch (err) {
-            error.NameTooLong => return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path is too long"),
+            error.NameTooLong => return looseArg(gpa, "ssh_path is too long"),
         }
     else
         clientOptions().ssh_path;
 
     const probed = ssh.sync.probePlatform(.{ .ssh_path = ssh_z, .connect_timeout_s = 10 }, target);
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    writePlatformJson(&jw, probed) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    return ok();
-}
-
-fn writePlatformJson(jw: *json.Stringify, probed: ?ssh.sync.Uname) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("ok");
-    try jw.write(probed != null);
-    try jw.objectField("os");
-    try jw.write(if (probed) |*u| u.os() else null);
-    try jw.objectField("arch");
-    try jw.write(if (probed) |*u| u.arch() else null);
-    try jw.endObject();
+    return looseJsonOut(gpa, o, .{
+        .v = json.form_version,
+        .ok = probed != null,
+        .os = if (probed) |*u| u.os() else null,
+        .arch = if (probed) |*u| u.arch() else null,
+    });
 }
 
 pub const RavineProgressCb = *const fn (ctx: ?*anyopaque, phase: [*c]const u8, bytes_sent: u64, bytes_total: u64) callconv(.c) void;
@@ -2762,209 +2558,92 @@ const InstallProgressBridge = struct {
 
     fn onProgress(raw_ctx: ?*anyopaque, phase: io.server_setup.InstallPhase, bytes_sent: u64, bytes_total: u64) void {
         const self: *const InstallProgressBridge = @ptrCast(@alignCast(raw_ctx orelse return));
-        const phase_z: [*:0]const u8 = switch (phase) {
-            .programs => "programs",
-            .runtime => "runtime",
-            .service => "service",
-        };
-        self.cb(self.ctx, phase_z, bytes_sent, bytes_total);
+        self.cb(self.ctx, @tagName(phase).ptr, bytes_sent, bytes_total);
     }
 };
 
-fn serverCheckOutcomeStr(o: io.server_setup.Outcome) []const u8 {
-    return switch (o) {
-        .unreachable_host => "unreachable",
-        .root_needed => "root_needed",
-        .ready => "ready",
-        .installed => "installed",
-        .older_installed => "older_installed",
-        .newer_installed => "newer_installed",
-        .unsupported_platform => "unsupported_platform",
-    };
+/// Wire string for server setup outcomes (`unreachable_host` -> `"unreachable"`, others `@tagName`).
+fn serverOutcomeStr(o: anytype) []const u8 {
+    const tag = @tagName(o);
+    return if (std.mem.eql(u8, tag, "unreachable_host")) "unreachable" else tag;
 }
 
-fn serverPlatformStr(p: io.server_setup.Platform) []const u8 {
-    return switch (p) {
-        .linux => "linux",
-        .mac => "mac",
-        .other => "other",
-    };
-}
+const ServerSetupError = io.server_setup.CheckError || io.server_setup.InstallError || io.server_setup.UninstallError;
 
-fn serverInstallOutcomeStr(o: io.server_setup.InstallOutcome) []const u8 {
-    return switch (o) {
-        .ok => "ok",
-        .hash_mismatch => "hash_mismatch",
-        .service_start_failed => "service_start_failed",
-        .unreachable_host => "unreachable",
-        .failed => "failed",
-    };
-}
-
-fn serverUninstallOutcomeStr(o: io.server_setup.UninstallOutcome) []const u8 {
-    return switch (o) {
-        .ok => "ok",
-        .unreachable_host => "unreachable",
-        .failed => "failed",
-    };
-}
-
-fn failServerCheckError(gpa: std.mem.Allocator, err: io.server_setup.CheckError) RavineStatus {
+fn failServerError(gpa: std.mem.Allocator, err: ServerSetupError) RavineStatus {
     return switch (err) {
-        error.InvalidTarget => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_target"),
-        error.InvalidDataDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_data_dir"),
-        error.InvalidVersion => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_version"),
-        error.NameTooLong => looseFail(gpa, @backingInt(Code.invalid_argument), "name_too_long"),
-        error.OutOfMemory => looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-}
-
-fn failServerInstallError(gpa: std.mem.Allocator, err: io.server_setup.InstallError) RavineStatus {
-    return switch (err) {
-        error.InvalidTarget => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_target"),
-        error.InvalidDataDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_data_dir"),
-        error.InvalidVersion => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_version"),
-        error.InvalidBundle => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_bundle"),
-        error.MissingBundleFile => looseFail(gpa, @backingInt(Code.invalid_argument), "missing_bundle_file"),
+        error.InvalidTarget => looseArg(gpa, "invalid_target"),
+        error.InvalidDataDir => looseArg(gpa, "invalid_data_dir"),
+        error.InvalidVersion => looseArg(gpa, "invalid_version"),
+        error.InvalidBundle => looseArg(gpa, "invalid_bundle"),
+        error.MissingBundleFile => looseArg(gpa, "missing_bundle_file"),
+        error.InvalidHomeDir => looseArg(gpa, "invalid_home_dir"),
+        error.NameTooLong => looseArg(gpa, "name_too_long"),
         error.BundleReadFailed => looseFail(gpa, @backingInt(api.ErrorCode.source_unreadable), "bundle_read_failed"),
-        error.NameTooLong => looseFail(gpa, @backingInt(Code.invalid_argument), "name_too_long"),
-        error.OutOfMemory => looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-}
-
-fn failServerUninstallError(gpa: std.mem.Allocator, err: io.server_setup.UninstallError) RavineStatus {
-    return switch (err) {
-        error.InvalidTarget => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_target"),
-        error.InvalidDataDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_data_dir"),
-        error.InvalidHomeDir => looseFail(gpa, @backingInt(Code.invalid_argument), "invalid_home_dir"),
-        error.NameTooLong => looseFail(gpa, @backingInt(Code.invalid_argument), "name_too_long"),
         error.WriteFailed => looseFail(gpa, @backingInt(api.ErrorCode.write_failed), "write_failed"),
-        error.OutOfMemory => looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+        error.OutOfMemory => looseOom(gpa),
     };
 }
 
-/// Probes a remote server over SSH without writing anything on the host. Needs no engine, no
-/// handle and no `ravine_client_init`: its buffers are loose ones (`Loose`).
-pub export fn ravine_server_check(
-    ssh_target: RavineStr,
-    remote_data_dir: RavineStr,
-    local_version: RavineStr,
-    ssh_path: RavineStr,
-    out_json: ?*RavineBuf,
-) RavineStatus {
+pub export fn ravine_server_check(ssh_target: RavineStr, remote_data_dir: RavineStr, local_version: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
 
-    const target = strOf(ssh_target) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target");
-    const raw_data = strOf(remote_data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "remote_data_dir");
-    const raw_ver = strOf(local_version) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "local_version");
-    const raw_ssh = strOf(ssh_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path");
-
-    const ver = if (raw_ver.len > 0) raw_ver else build_info.version;
-    const ssh_bin: []const u8 = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path;
+    const target = strOf(ssh_target) orelse return looseArg(gpa, "ssh_target");
+    const raw_data = strOf(remote_data_dir) orelse return looseArg(gpa, "remote_data_dir");
+    const raw_ver = strOf(local_version) orelse return looseArg(gpa, "local_version");
+    const raw_ssh = strOf(ssh_path) orelse return looseArg(gpa, "ssh_path");
 
     var res = io.server_setup.checkServer(gpa, .{
         .ssh_target = target,
         .remote_data_dir = if (raw_data.len > 0) raw_data else null,
-        .local_version = ver,
+        .local_version = if (raw_ver.len > 0) raw_ver else build_info.version,
         .local_protocol = api.version,
         .min_protocol = minProtocolVersion(),
-        .ssh_path = ssh_bin,
-    }) catch |err| return failServerCheckError(gpa, err);
+        .ssh_path = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path,
+    }) catch |err| return failServerError(gpa, err);
     defer res.deinit(gpa);
 
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeServerCheckJson(&jw, &res) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    return ok();
+    return looseJsonOut(gpa, o, .{
+        .v = json.form_version,
+        .outcome = serverOutcomeStr(res.outcome),
+        .platform = @tagName(res.platform),
+        .os = res.os_name,
+        .arch = res.arch,
+        .distro = res.distro,
+        .home_dir = res.home_dir,
+        .data_dir = res.data_dir,
+        .kvm_ok = res.kvm_ok,
+        .kvm_detail = res.kvm_detail,
+        .cow_ok = res.cow_ok,
+        .cow_detail = res.cow_detail,
+        .linger_ok = res.linger_ok,
+        .linger_detail = res.linger_detail,
+        .installed_version = res.installed_version,
+        .installed_protocol = res.installed_protocol,
+        .installed_ravine_path = res.installed_ravine_path,
+        .service_active = res.service_active,
+        .lib_dir_exists = res.lib_dir_exists,
+        .root_command = res.root_command,
+        .install_paths = .{
+            .lib_dir = res.install_paths.lib_dir,
+            .bin_link = res.install_paths.bin_link,
+            .service_unit = res.install_paths.service_unit,
+        },
+    });
 }
 
-fn writeServerCheckJson(jw: *json.Stringify, res: *const io.server_setup.CheckResult) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("outcome");
-    try jw.write(serverCheckOutcomeStr(res.outcome));
-    try jw.objectField("platform");
-    try jw.write(serverPlatformStr(res.platform));
-    try jw.objectField("os");
-    try jw.write(res.os_name);
-    try jw.objectField("arch");
-    try jw.write(res.arch);
-    try jw.objectField("distro");
-    try jw.write(res.distro);
-    try jw.objectField("home_dir");
-    try jw.write(res.home_dir);
-    try jw.objectField("data_dir");
-    try jw.write(res.data_dir);
-    try jw.objectField("kvm_ok");
-    try jw.write(res.kvm_ok);
-    try jw.objectField("kvm_detail");
-    try jw.write(res.kvm_detail);
-    try jw.objectField("cow_ok");
-    try jw.write(res.cow_ok);
-    try jw.objectField("cow_detail");
-    try jw.write(res.cow_detail);
-    try jw.objectField("linger_ok");
-    try jw.write(res.linger_ok);
-    try jw.objectField("linger_detail");
-    try jw.write(res.linger_detail);
-    try jw.objectField("installed_version");
-    try jw.write(res.installed_version);
-    try jw.objectField("installed_protocol");
-    try jw.write(res.installed_protocol);
-    try jw.objectField("installed_ravine_path");
-    try jw.write(res.installed_ravine_path);
-    try jw.objectField("service_active");
-    try jw.write(res.service_active);
-    try jw.objectField("lib_dir_exists");
-    try jw.write(res.lib_dir_exists);
-    try jw.objectField("root_command");
-    try jw.write(res.root_command);
-    try jw.objectField("install_paths");
-    try jw.beginObject();
-    try jw.objectField("lib_dir");
-    try jw.write(res.install_paths.lib_dir);
-    try jw.objectField("bin_link");
-    try jw.write(res.install_paths.bin_link);
-    try jw.objectField("service_unit");
-    try jw.write(res.install_paths.service_unit);
-    try jw.endObject();
-    try jw.endObject();
-}
-
-/// Pushes and verifies all 6 bundled server files over SSH, installs into the user-owned fixed
-/// paths, and starts the systemd user service. Needs no engine, no handle and no
-/// `ravine_client_init`: its buffers are loose ones (`Loose`).
-pub export fn ravine_server_install(
-    ssh_target: RavineStr,
-    remote_data_dir: RavineStr,
-    version: RavineStr,
-    bundle_dir: RavineStr,
-    ssh_path: RavineStr,
-    progress_cb: ?RavineProgressCb,
-    progress_ctx: ?*anyopaque,
-    out_json: ?*RavineBuf,
-) RavineStatus {
+pub export fn ravine_server_install(ssh_target: RavineStr, remote_data_dir: RavineStr, version: RavineStr, bundle_dir: RavineStr, ssh_path: RavineStr, progress_cb: ?RavineProgressCb, progress_ctx: ?*anyopaque, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
 
-    const target = strOf(ssh_target) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target");
-    const raw_data = strOf(remote_data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "remote_data_dir");
-    const raw_ver = strOf(version) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "version");
-    const bundle = strOf(bundle_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "bundle_dir");
-    const raw_ssh = strOf(ssh_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path");
-
-    const ver = if (raw_ver.len > 0) raw_ver else build_info.version;
-    const ssh_bin: []const u8 = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path;
+    const target = strOf(ssh_target) orelse return looseArg(gpa, "ssh_target");
+    const raw_data = strOf(remote_data_dir) orelse return looseArg(gpa, "remote_data_dir");
+    const raw_ver = strOf(version) orelse return looseArg(gpa, "version");
+    const bundle = strOf(bundle_dir) orelse return looseArg(gpa, "bundle_dir");
+    const raw_ssh = strOf(ssh_path) orelse return looseArg(gpa, "ssh_path");
 
     var bridge: InstallProgressBridge = undefined;
     var progress_fn: ?io.server_setup.ProgressFn = null;
@@ -2978,97 +2657,49 @@ pub export fn ravine_server_install(
     var res = io.server_setup.installServer(gpa, .{
         .ssh_target = target,
         .remote_data_dir = if (raw_data.len > 0) raw_data else null,
-        .version = ver,
+        .version = if (raw_ver.len > 0) raw_ver else build_info.version,
         .bundle_dir = bundle,
-        .ssh_path = ssh_bin,
+        .ssh_path = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path,
         .progress_fn = progress_fn,
         .progress_ctx = progress_arg,
-    }) catch |err| return failServerInstallError(gpa, err);
+    }) catch |err| return failServerError(gpa, err);
     defer res.deinit(gpa);
 
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeServerInstallJson(&jw, &res) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    return ok();
+    return looseJsonOut(gpa, o, .{
+        .v = json.form_version,
+        .outcome = serverOutcomeStr(res.outcome),
+        .remote_ravine_path = res.remote_ravine_path,
+        .remote_data_dir = res.remote_data_dir,
+        .failed_file = res.failed_file,
+        .journal_command = res.journal_command,
+        .detail = res.detail,
+    });
 }
 
-fn writeServerInstallJson(jw: *json.Stringify, res: *const io.server_setup.InstallResult) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("outcome");
-    try jw.write(serverInstallOutcomeStr(res.outcome));
-    try jw.objectField("remote_ravine_path");
-    try jw.write(res.remote_ravine_path);
-    try jw.objectField("remote_data_dir");
-    try jw.write(res.remote_data_dir);
-    try jw.objectField("failed_file");
-    try jw.write(res.failed_file);
-    try jw.objectField("journal_command");
-    try jw.write(res.journal_command);
-    try jw.objectField("detail");
-    try jw.write(res.detail);
-    try jw.endObject();
-}
-
-/// Removes Ravine's user-owned install paths on a remote Linux server over SSH without sudo,
-/// leaving `remote_data_dir` untouched. Needs no engine, no handle and no `ravine_client_init`:
-/// its buffers are loose ones (`Loose`).
-pub export fn ravine_server_uninstall(
-    ssh_target: RavineStr,
-    remote_data_dir: RavineStr,
-    ssh_path: RavineStr,
-    out_json: ?*RavineBuf,
-) RavineStatus {
+pub export fn ravine_server_uninstall(ssh_target: RavineStr, remote_data_dir: RavineStr, ssh_path: RavineStr, out_json: ?*RavineBuf) RavineStatus {
     const gpa = looseAllocator();
-    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    const o = out_json orelse return looseArg(gpa, "out_json is NULL");
     o.* = empty_buf;
 
-    const target = strOf(ssh_target) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_target");
-    const raw_data = strOf(remote_data_dir) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "remote_data_dir");
-    const raw_ssh = strOf(ssh_path) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "ssh_path");
-    const ssh_bin: []const u8 = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path;
+    const target = strOf(ssh_target) orelse return looseArg(gpa, "ssh_target");
+    const raw_data = strOf(remote_data_dir) orelse return looseArg(gpa, "remote_data_dir");
+    const raw_ssh = strOf(ssh_path) orelse return looseArg(gpa, "ssh_path");
 
     var res = io.server_setup.uninstallServer(gpa, .{
         .ssh_target = target,
         .remote_data_dir = if (raw_data.len > 0) raw_data else null,
-        .ssh_path = ssh_bin,
-    }) catch |err| return failServerUninstallError(gpa, err);
+        .ssh_path = if (raw_ssh.len > 0) raw_ssh else clientOptions().ssh_path,
+    }) catch |err| return failServerError(gpa, err);
     defer res.deinit(gpa);
 
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    var jw: json.Stringify = .{ .writer = &aw.writer };
-    writeServerUninstallJson(&jw, &res) catch |err| switch (err) {
-        error.WriteFailed => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    o.* = looseBuf(gpa, aw.written()) catch |err| switch (err) {
-        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
-    };
-    return ok();
-}
-
-fn writeServerUninstallJson(jw: *json.Stringify, res: *const io.server_setup.UninstallResult) std.Io.Writer.Error!void {
-    try jw.beginObject();
-    try jw.objectField("v");
-    try jw.write(json.form_version);
-    try jw.objectField("outcome");
-    try jw.write(serverUninstallOutcomeStr(res.outcome));
-    try jw.objectField("kept_data_dir");
-    try jw.write(res.kept_data_dir);
-    try jw.objectField("removed_service");
-    try jw.write(res.removed_service);
-    try jw.objectField("removed_bin");
-    try jw.write(res.removed_bin);
-    try jw.objectField("removed_lib");
-    try jw.write(res.removed_lib);
-    try jw.endObject();
+    return looseJsonOut(gpa, o, .{
+        .v = json.form_version,
+        .outcome = serverOutcomeStr(res.outcome),
+        .kept_data_dir = res.kept_data_dir,
+        .removed_service = res.removed_service,
+        .removed_bin = res.removed_bin,
+        .removed_lib = res.removed_lib,
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3248,4 +2879,34 @@ test "a buffer freed with another length stays whole, and is freed once named ri
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);
     try testing.expectEqual(@as(usize, 0), liveBuffers());
     try endForTest();
+}
+
+test "uninitialized read returns NOT_INITIALIZED, inspect checks out before id, and trimTrailingSlashes keeps root" {
+    // Bug #1: read calls before ravine_client_init must never dereference undefined g.gpa.
+    var out: RavineBuf = empty_buf;
+    try testing.expectEqual(@as(i32, @backingInt(Code.not_initialized)), ravine_computers_get(1, 1, &out).code);
+    try testing.expectEqual(@as(i32, @backingInt(Code.not_initialized)), ravine_network_list_hosts(1, 1, &out).code);
+
+    // Bug #8: ravine_extensions_inspect checks out == null before textOf(id).
+    try beginForTest();
+    var st = ravine_extensions_inspect(1, .{ .ptr = null, .len = 1 }, 0, null);
+    try testing.expectEqual(@as(i32, @backingInt(Code.invalid_argument)), st.code);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&st.message).code);
+
+    // Perf 1.3: adoptOwnedBuf handles empty and non-empty slices cleanly.
+    var b0 = try adoptOwnedBuf(try g.gpa.alloc(u8, 0));
+    var b1 = try adoptOwnedBuf(try g.gpa.dupe(u8, "hello"));
+    try testing.expect(b0.ptr != null and b0.len == 0);
+    try testing.expectEqualStrings("hello", b1.ptr.?[0..b1.len]);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&b0).code);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&b1).code);
+    try testing.expectEqual(@as(usize, 0), liveBuffers());
+    try endForTest();
+
+    // Bug #8: trimTrailingSlashes preserves root "/".
+    try testing.expectEqualStrings("/", trimTrailingSlashes("/"));
+    try testing.expectEqualStrings("/", trimTrailingSlashes("///"));
+    try testing.expectEqualStrings("/a/b", trimTrailingSlashes("/a/b///"));
+    try testing.expectEqualStrings("", joinPrefix("/"));
+    try testing.expectEqualStrings("/a/b", joinPrefix("/a/b"));
 }

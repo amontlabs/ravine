@@ -182,6 +182,18 @@ pub const Parsed = struct {
         return if (s.len == 0) null else std.enums.values(E)[s.values[0].word];
     }
 
+    /// Whether any slot holds a computer name not yet resolved to a numeric id.
+    pub fn hasUnresolvedNames(self: *const Parsed) bool {
+        for (0..table.specOf(self.action).params.len) |i| {
+            if (self.slots[i].len == 0) continue;
+            switch (self.slots[i].values[0]) {
+                .name => return true,
+                .text, .number, .time, .word, .on => {},
+            }
+        }
+        return false;
+    }
+
     /// Every word given to a list of the words of `E`, in order.
     pub fn choices(self: *const Parsed, comptime action: Action, comptime name: []const u8, comptime E: type, out: *[most_max]E) []const E {
         comptime requireReader(paramOf(action, name), .word, .list);
@@ -632,23 +644,31 @@ pub fn convert(p: *const Param, raw: []const u8) ?Given {
     }
 }
 
+fn isHelpFlag(a: []const u8) bool {
+    return std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h");
+}
+
+fn takeFlagSlot(args: []const []const u8, i: *usize, comptime name: []const u8, slot: *?[]const u8, bad: *bool) bool {
+    const value = flagValue(args, i, name) orelse return false;
+    if (value.len == 0 or slot.* != null) bad.* = true else slot.* = value;
+    return true;
+}
+
 /// `ravine proxy <computer> [--data <dir>] [--allow-env <pattern>]...`, the arguments after
-/// `proxy`. `--help` is the help of the command as a whole.
+/// `proxy`. `--help` / `-h` is the help of the command as a whole.
 fn parseProxy(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .version };
+    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } } };
     var computer: ?u64 = null;
     var given: ProxyArgs = .{ .computer = 0 };
     var bad = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--help")) return withWhat(req, .{ .help = .{} });
-        if (std.mem.eql(u8, a, "--allow-env") or std.mem.startsWith(u8, a, "--allow-env=")) {
-            const value = if (std.mem.startsWith(u8, a, "--allow-env=")) a["--allow-env=".len..] else blk: {
-                if (i + 1 == args.len) break :blk "";
-                i += 1;
-                break :blk args[i];
-            };
+        if (isHelpFlag(a)) {
+            req.what = .{ .help = .{} };
+            return req;
+        }
+        if (flagValue(args, &i, "--allow-env")) |value| {
             if (!ssh.guard.validEnvPattern(value) or given.allow_env_len == allow_env_max) {
                 bad = true;
             } else {
@@ -657,15 +677,7 @@ fn parseProxy(args: []const []const u8) Request {
             }
             continue;
         }
-        if (std.mem.eql(u8, a, "--data") or std.mem.startsWith(u8, a, "--data=")) {
-            const value = if (std.mem.startsWith(u8, a, "--data=")) a["--data=".len..] else blk: {
-                if (i + 1 == args.len) break :blk "";
-                i += 1;
-                break :blk args[i];
-            };
-            if (value.len == 0 or req.data != null) bad = true else req.data = value;
-            continue;
-        }
+        if (takeFlagSlot(args, &i, "--data", &req.data, &bad)) continue;
         if (flagValue(args, &i, "--server") orelse flagValue(args, &i, "--host")) |value| {
             if (!fleet.validName(value) or given.host != null) bad = true else given.host = value;
             continue;
@@ -676,97 +688,52 @@ fn parseProxy(args: []const []const u8) Request {
         };
         if (n < 1 or computer != null) bad = true else computer = n;
     }
-    const id = computer orelse return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } });
-    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } });
+    const id = computer orelse return req;
+    if (bad) return req;
     given.computer = id;
-    return withWhat(req, .{ .proxy = given });
+    req.what = .{ .proxy = given };
+    return req;
 }
 
-/// `ravine engine relay [--data <dir>]`, the arguments after `engine relay`.
-fn parseRelay(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .version };
+/// A command taking only `--data <dir>` (and `--help` / `-h`): `engine relay` and `ssh-entries`.
+fn parseDataOnly(args: []const []const u8, usage_problem: Problem, ok: What) Request {
+    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = usage_problem } } };
     var bad = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) return withWhat(req, .{ .help = .{} });
-        if (flagValue(args, &i, "--data")) |value| {
-            if (value.len == 0 or req.data != null) bad = true else req.data = value;
-            continue;
+        if (isHelpFlag(args[i])) {
+            req.what = .{ .help = .{} };
+            return req;
         }
+        if (takeFlagSlot(args, &i, "--data", &req.data, &bad)) continue;
         bad = true;
     }
-    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .relay_usage } });
-    return withWhat(req, .relay);
+    if (!bad) req.what = ok;
+    return req;
 }
 
 /// `ravine proxy-vm <computer> [--data <dir>]`, the arguments after `proxy-vm`.
 fn parseProxyVm(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .version };
+    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } } };
     var computer: ?u64 = null;
     var bad = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) return withWhat(req, .{ .help = .{} });
-        if (flagValue(args, &i, "--data")) |value| {
-            if (value.len == 0 or req.data != null) bad = true else req.data = value;
-            continue;
+        if (isHelpFlag(args[i])) {
+            req.what = .{ .help = .{} };
+            return req;
         }
+        if (takeFlagSlot(args, &i, "--data", &req.data, &bad)) continue;
         const n = wholeNumber(args[i]) orelse {
             bad = true;
             continue;
         };
         if (n < 1 or computer != null) bad = true else computer = n;
     }
-    const id = computer orelse return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } });
-    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_vm_usage } });
-    return withWhat(req, .{ .proxy_vm = id });
-}
-
-/// The words of a host command that are no flag, at most three, and its flags.
-const HostWords = struct {
-    words: [3][]const u8 = undefined,
-    len: usize = 0,
-    remote_data: ?[]const u8 = null,
-    host: ?[]const u8 = null,
-    help: bool = false,
-    bad: bool = false,
-};
-
-/// Reads the words and the flags `--data`, `--remote-data` and `--host` of `ravine host` and
-/// `ravine store`, each taken only where `takes` says.
-fn hostWords(args: []const []const u8, req: *Request, comptime takes: struct { remote_data: bool = false, host: bool = false }) HostWords {
-    var out: HostWords = .{};
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
-            out.help = true;
-            continue;
-        }
-        if (flagValue(args, &i, "--data")) |value| {
-            if (value.len == 0 or req.data != null) out.bad = true else req.data = value;
-            continue;
-        }
-        if (takes.remote_data) {
-            if (flagValue(args, &i, "--remote-data")) |value| {
-                if (value.len == 0 or out.remote_data != null) out.bad = true else out.remote_data = value;
-                continue;
-            }
-        }
-        if (takes.host) {
-            if (flagValue(args, &i, "--server") orelse flagValue(args, &i, "--host")) |value| {
-                if (value.len == 0 or out.host != null) out.bad = true else out.host = value;
-                continue;
-            }
-        }
-        if (isFlag(a) or out.len == out.words.len) {
-            out.bad = true;
-            continue;
-        }
-        out.words[out.len] = a;
-        out.len += 1;
-    }
-    return out;
+    const id = computer orelse return req;
+    if (bad) return req;
+    req.what = .{ .proxy_vm = id };
+    return req;
 }
 
 /// The words of a `ravine server` / `ravine host` command and its flags.
@@ -796,32 +763,26 @@ fn serverWords(args: []const []const u8, req: *Request) ServerWords {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+        if (isHelpFlag(a)) {
             out.help = true;
             continue;
         }
         if (isFlag(a)) {
             const name, const inline_value = splitFlag(a);
-            if (sameName(name, "data")) {
-                takeServerFlagValue(args, &i, inline_value, &req.data, &out.bad);
-                continue;
+            var matched = false;
+            inline for (.{
+                .{ "data", &req.data },
+                .{ "remote_data", &out.remote_data },
+                .{ "remote_ravine", &out.remote_ravine },
+                .{ "bundle", &out.bundle },
+                .{ "ssh_path", &out.ssh_path },
+            }) |pair| {
+                if (sameName(name, pair[0])) {
+                    takeServerFlagValue(args, &i, inline_value, pair[1], &out.bad);
+                    matched = true;
+                }
             }
-            if (sameName(name, "remote_data")) {
-                takeServerFlagValue(args, &i, inline_value, &out.remote_data, &out.bad);
-                continue;
-            }
-            if (sameName(name, "remote_ravine")) {
-                takeServerFlagValue(args, &i, inline_value, &out.remote_ravine, &out.bad);
-                continue;
-            }
-            if (sameName(name, "bundle")) {
-                takeServerFlagValue(args, &i, inline_value, &out.bundle, &out.bad);
-                continue;
-            }
-            if (sameName(name, "ssh_path")) {
-                takeServerFlagValue(args, &i, inline_value, &out.ssh_path, &out.bad);
-                continue;
-            }
+            if (matched) continue;
             if (sameName(name, "local")) {
                 if (inline_value != null or out.local) out.bad = true else out.local = true;
                 continue;
@@ -842,106 +803,75 @@ fn serverWords(args: []const []const u8, req: *Request) ServerWords {
 /// `ravine server ...` (alias `ravine host ...`): server management, readiness checks, setup,
 /// in-place updates, uninstall, CA key signing, and SSH sync.
 fn parseHost(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .version };
-    const usage: What = .{ .usage = .{ .scope = .{}, .problem = .host_usage } };
+    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .host_usage } } };
     const got = serverWords(args, &req);
-    if (got.help) return withWhat(req, .{ .help = .{} });
-    if (got.bad or got.len == 0) return withWhat(req, usage);
+    if (got.help) {
+        req.what = .{ .help = .{} };
+        return req;
+    }
+    if (got.bad or got.len == 0) return req;
     const action = got.words[0];
     const rest = got.words[1..got.len];
     if (std.mem.eql(u8, action, "add")) {
-        if (rest.len != 2 or got.bundle != null or got.ssh_path != null or got.local) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .add = .{
+        if (rest.len != 2 or got.bundle != null or got.ssh_path != null or got.local) return req;
+        req.what = .{ .host = .{ .add = .{
             .name = rest[0],
             .ssh_target = rest[1],
             .remote_data = got.remote_data,
             .remote_ravine = got.remote_ravine,
-        } } });
+        } } };
+        return req;
     }
-    if (got.remote_ravine != null) return withWhat(req, usage);
+    if (got.remote_ravine != null) return req;
     if (std.mem.eql(u8, action, "check")) {
-        if (rest.len != 1 or got.bundle != null or got.local) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .check = .{
-            .ssh_target = rest[0],
-            .remote_data = got.remote_data,
-            .ssh_path = got.ssh_path,
-        } } });
+        if (rest.len != 1 or got.bundle != null or got.local) return req;
+        req.what = .{ .host = .{ .check = .{ .ssh_target = rest[0], .remote_data = got.remote_data, .ssh_path = got.ssh_path } } };
+        return req;
     }
     if (std.mem.eql(u8, action, "setup") or std.mem.eql(u8, action, "install")) {
-        const bundle = got.bundle orelse return withWhat(req, usage);
-        if (rest.len != 2 or got.local) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .setup = .{
+        const bundle = got.bundle orelse return req;
+        if (rest.len != 2 or got.local) return req;
+        req.what = .{ .host = .{ .setup = .{
             .name = rest[0],
             .ssh_target = rest[1],
             .bundle = bundle,
             .remote_data = got.remote_data,
             .ssh_path = got.ssh_path,
-        } } });
+        } } };
+        return req;
     }
     if (std.mem.eql(u8, action, "update")) {
-        const bundle = got.bundle orelse return withWhat(req, usage);
-        if (rest.len != 1 or got.remote_data != null or got.local) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .update = .{
-            .name = rest[0],
-            .bundle = bundle,
-            .ssh_path = got.ssh_path,
-        } } });
+        const bundle = got.bundle orelse return req;
+        if (rest.len != 1 or got.remote_data != null or got.local) return req;
+        req.what = .{ .host = .{ .update = .{ .name = rest[0], .bundle = bundle, .ssh_path = got.ssh_path } } };
+        return req;
     }
     if (std.mem.eql(u8, action, "uninstall")) {
-        if (got.bundle != null) return withWhat(req, usage);
+        if (got.bundle != null) return req;
         if (got.local) {
-            if (rest.len != 0 or got.ssh_path != null) return withWhat(req, usage);
-            return withWhat(req, .{ .host = .{ .uninstall = .{ .local = .{ .remote_data = got.remote_data } } } });
+            if (rest.len != 0 or got.ssh_path != null) return req;
+            req.what = .{ .host = .{ .uninstall = .{ .local = .{ .remote_data = got.remote_data } } } };
+            return req;
         }
-        if (rest.len != 1 or got.remote_data != null) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .uninstall = .{ .remote = .{
-            .name = rest[0],
-            .ssh_path = got.ssh_path,
-        } } } });
+        if (rest.len != 1 or got.remote_data != null) return req;
+        req.what = .{ .host = .{ .uninstall = .{ .remote = .{ .name = rest[0], .ssh_path = got.ssh_path } } } };
+        return req;
     }
-    if (got.remote_data != null or got.bundle != null or got.ssh_path != null or got.local) return withWhat(req, usage);
-    if (std.mem.eql(u8, action, "list")) {
-        if (rest.len != 0) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .list });
+    if (got.remote_data != null or got.bundle != null or got.ssh_path != null or got.local) return req;
+    if (std.mem.eql(u8, action, "list") and rest.len == 0) {
+        req.what = .{ .host = .list };
+    } else if (std.mem.eql(u8, action, "remove") and rest.len == 1) {
+        req.what = .{ .host = .{ .remove = rest[0] } };
+    } else if (std.mem.eql(u8, action, "status") and rest.len <= 1) {
+        req.what = .{ .host = .{ .status = if (rest.len == 1) rest[0] else null } };
+    } else if (sameName(action, "sync_ssh") and rest.len <= 1) {
+        req.what = .{ .host = .{ .sync_ssh = if (rest.len == 1) rest[0] else null } };
+    } else if (sameName(action, "sign_key") and rest.len == 0) {
+        req.what = .{ .host = .sign_key };
+    } else if (sameName(action, "authorize_key") and rest.len == 0) {
+        req.what = .{ .host = .authorize_key };
     }
-    if (std.mem.eql(u8, action, "remove")) {
-        if (rest.len != 1) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .remove = rest[0] } });
-    }
-    if (std.mem.eql(u8, action, "status")) {
-        if (rest.len > 1) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .status = if (rest.len == 1) rest[0] else null } });
-    }
-    if (sameName(action, "sync_ssh")) {
-        if (rest.len > 1) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .{ .sync_ssh = if (rest.len == 1) rest[0] else null } });
-    }
-    if (sameName(action, "sign_key")) {
-        if (rest.len != 0) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .sign_key });
-    }
-    if (sameName(action, "authorize_key")) {
-        if (rest.len != 0) return withWhat(req, usage);
-        return withWhat(req, .{ .host = .authorize_key });
-    }
-    return withWhat(req, usage);
-}
-
-/// `ravine ssh-entries [--data <dir>]`, the arguments after `ssh-entries`.
-fn parseSshEntries(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .version };
-    var bad = false;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) return withWhat(req, .{ .help = .{} });
-        if (flagValue(args, &i, "--data")) |value| {
-            if (value.len == 0 or req.data != null) bad = true else req.data = value;
-            continue;
-        }
-        bad = true;
-    }
-    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .ssh_entries_usage } });
-    return withWhat(req, .ssh_entries);
+    return req;
 }
 
 /// The largest store `ravine store grow` asks for, in GiB.
@@ -950,29 +880,53 @@ pub const store_gib_max = 1 << 20;
 /// `ravine store status [--host <name>]` and `ravine store grow <size-gib> [--host <name>]`,
 /// each with or without `--data`: the arguments after `store`.
 fn parseStore(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .version };
-    const usage: What = .{ .usage = .{ .scope = .{}, .problem = .store_usage } };
-    const got = hostWords(args, &req, .{ .host = true });
-    if (got.help) return withWhat(req, .{ .help = .{} });
-    if (got.bad or got.len == 0) return withWhat(req, usage);
+    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .store_usage } } };
+    var words: [2][]const u8 = undefined;
+    var len: usize = 0;
+    var raw_host: ?[]const u8 = null;
+    var help = false;
+    var bad = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isHelpFlag(a)) {
+            help = true;
+            continue;
+        }
+        if (takeFlagSlot(args, &i, "--data", &req.data, &bad)) continue;
+        if (flagValue(args, &i, "--server") orelse flagValue(args, &i, "--host")) |value| {
+            if (value.len == 0 or raw_host != null) bad = true else raw_host = value;
+            continue;
+        }
+        if (isFlag(a) or len == words.len) {
+            bad = true;
+            continue;
+        }
+        words[len] = a;
+        len += 1;
+    }
+    if (help) {
+        req.what = .{ .help = .{} };
+        return req;
+    }
+    if (bad or len == 0) return req;
     // `local` names this machine, as it does in a list of hosts.
-    const host: ?[]const u8 = if (got.host) |h| blk: {
+    const host: ?[]const u8 = if (raw_host) |h| blk: {
         if (std.mem.eql(u8, h, fleet.local_name)) break :blk null;
-        if (!fleet.validName(h)) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .{ .bad_host = h } } });
+        if (!fleet.validName(h)) {
+            req.what = .{ .usage = .{ .scope = .{}, .problem = .{ .bad_host = h } } };
+            return req;
+        }
         break :blk h;
     } else null;
-    const action = got.words[0];
+    const action = words[0];
     if (std.mem.eql(u8, action, "status")) {
-        if (got.len != 1) return withWhat(req, usage);
-        return withWhat(req, .{ .store = .{ .what = .status, .host = host } });
+        if (len == 1) req.what = .{ .store = .{ .what = .status, .host = host } };
+    } else if (std.mem.eql(u8, action, "grow") and len == 2) {
+        const gib = wholeNumber(words[1]) orelse return req;
+        if (gib >= 1 and gib <= store_gib_max) req.what = .{ .store = .{ .what = .{ .grow = gib }, .host = host } };
     }
-    if (std.mem.eql(u8, action, "grow")) {
-        if (got.len != 2) return withWhat(req, usage);
-        const gib = wholeNumber(got.words[1]) orelse return withWhat(req, usage);
-        if (gib < 1 or gib > store_gib_max) return withWhat(req, usage);
-        return withWhat(req, .{ .store = .{ .what = .{ .grow = gib }, .host = host } });
-    }
-    return withWhat(req, usage);
+    return req;
 }
 
 /// Locates the group after any leading data or output flags.
@@ -1058,12 +1012,16 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
         words[len] = word;
         len += 1;
     }
-    if (help) return withWhat(req, .{ .help = .{ .recipe = true } });
+    if (help) {
+        req.what = .{ .help = .{ .recipe = true } };
+        return req;
+    }
     if (len == 0) return req;
     const action = words[0];
     if (sameName(action, "plan")) {
         if (len != 2 or has_paths or req.host != null or disk_mib != null or lock_path != null or yes) return req;
-        return withWhat(req, .{ .recipe = .{ .plan = .{ .source = words[1], .arch = arch } } });
+        req.what = .{ .recipe = .{ .plan = .{ .source = words[1], .arch = arch } } };
+        return req;
     }
     if (req.json or arch != null) return req;
     if (sameName(action, "build")) {
@@ -1073,69 +1031,65 @@ fn parseRecipe(args: []const []const u8, group: usize) Request {
                 req.host = null;
             } else if (!fleet.validName(host)) return req;
         }
-        return withWhat(req, .{ .recipe = .{ .build = .{ .name = words[1], .paths = paths } } });
+        req.what = .{ .recipe = .{ .build = .{ .name = words[1], .paths = paths } } };
+        return req;
     }
     if (req.host != null) return req;
     if (sameName(action, "add")) {
         if (len != 3 or disk_mib != null) return req;
-        return withWhat(req, .{ .recipe = .{ .add = .{ .name = words[1], .file = words[2], .lock = lock_path, .yes = yes, .paths = paths } } });
+        req.what = .{ .recipe = .{ .add = .{ .name = words[1], .file = words[2], .lock = lock_path, .yes = yes, .paths = paths } } };
+        return req;
     }
     if (lock_path != null) return req;
     if (sameName(action, "update")) {
         if ((len != 2 and len != 3) or disk_mib != null) return req;
-        return withWhat(req, .{ .recipe = .{ .update = .{ .name = words[1], .package = if (len == 3) words[2] else null, .yes = yes, .paths = paths } } });
+        req.what = .{ .recipe = .{ .update = .{ .name = words[1], .package = if (len == 3) words[2] else null, .yes = yes, .paths = paths } } };
+        return req;
     }
     if (has_paths or yes) return req;
     if (sameName(action, "stamp")) {
         if (len != 3) return req;
-        return withWhat(req, .{ .recipe = .{ .stamp = .{ .name = words[1], .dir = words[2], .disk_mib = disk_mib } } });
+        req.what = .{ .recipe = .{ .stamp = .{ .name = words[1], .dir = words[2], .disk_mib = disk_mib } } };
+        return req;
     }
     if (disk_mib != null) return req;
-    if (len == 1 and sameName(action, "list")) return withWhat(req, .{ .recipe = .list });
-    if (len == 2 and sameName(action, "show")) return withWhat(req, .{ .recipe = .{ .show = words[1] } });
-    if (len == 2 and sameName(action, "remove")) return withWhat(req, .{ .recipe = .{ .remove = words[1] } });
-    if (len == 2 and sameName(action, "import_and_build")) return withWhat(req, .{ .recipe = .{ .import_and_build = words[1] } });
+    if (len == 1 and sameName(action, "list")) {
+        req.what = .{ .recipe = .list };
+    } else if (len == 2 and sameName(action, "show")) {
+        req.what = .{ .recipe = .{ .show = words[1] } };
+    } else if (len == 2 and sameName(action, "remove")) {
+        req.what = .{ .recipe = .{ .remove = words[1] } };
+    } else if (len == 2 and sameName(action, "import_and_build")) {
+        req.what = .{ .recipe = .{ .import_and_build = words[1] } };
+    }
     return req;
 }
 
 /// `ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]`.
 fn parseSshInstall(args: []const []const u8) Request {
-    var req: Request = .{ .json = false, .data = null, .what = .version };
+    var req: Request = .{ .json = false, .data = null, .what = .{ .usage = .{ .scope = .{}, .problem = .ssh_install_usage } } };
     var given: SshInstallArgs = .{};
     var bad = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return withWhat(req, .{ .help = .{} });
+        if (isHelpFlag(a)) {
+            req.what = .{ .help = .{} };
+            return req;
+        }
         if (std.mem.eql(u8, a, "--uninstall")) {
             if (given.uninstall) bad = true else given.uninstall = true;
             continue;
         }
-        if (std.mem.eql(u8, a, "--data") or std.mem.startsWith(u8, a, "--data=")) {
-            const value = if (std.mem.startsWith(u8, a, "--data=")) a["--data=".len..] else blk: {
-                if (i + 1 == args.len) break :blk "";
-                i += 1;
-                break :blk args[i];
-            };
-            if (value.len == 0 or req.data != null) bad = true else req.data = value;
-            continue;
-        }
-        if (std.mem.eql(u8, a, "--ssh-config") or std.mem.startsWith(u8, a, "--ssh-config=") or
-            std.mem.eql(u8, a, "--ssh_config") or std.mem.startsWith(u8, a, "--ssh_config="))
-        {
-            const eq = std.mem.indexOfScalar(u8, a, '=');
-            const value = if (eq) |pos| a[pos + 1 ..] else blk: {
-                if (i + 1 == args.len) break :blk "";
-                i += 1;
-                break :blk args[i];
-            };
+        if (takeFlagSlot(args, &i, "--data", &req.data, &bad)) continue;
+        if (flagValue(args, &i, "--ssh-config") orelse flagValue(args, &i, "--ssh_config")) |value| {
             if (value.len == 0 or given.ssh_config != null) bad = true else given.ssh_config = value;
             continue;
         }
         bad = true;
     }
-    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .ssh_install_usage } });
-    return withWhat(req, .{ .ssh_install = given });
+    if (!bad) req.what = .{ .ssh_install = given };
+    return req;
 }
 
 /// Reads the command line, without the program's name.
@@ -1144,10 +1098,10 @@ pub fn parse(args: []const []const u8) Request {
     if (args.len > 0 and std.mem.eql(u8, args[0], "proxy")) return parseProxy(args[1..]);
     if (args.len > 0 and sameName(args[0], "ssh_install")) return parseSshInstall(args[1..]);
     if (args.len > 0 and sameName(args[0], "proxy_vm")) return parseProxyVm(args[1..]);
-    if (args.len > 0 and sameName(args[0], "ssh_entries")) return parseSshEntries(args[1..]);
+    if (args.len > 0 and sameName(args[0], "ssh_entries")) return parseDataOnly(args[1..], .ssh_entries_usage, .ssh_entries);
     if (args.len > 0 and (std.mem.eql(u8, args[0], "server") or std.mem.eql(u8, args[0], "host"))) return parseHost(args[1..]);
     if (args.len > 0 and std.mem.eql(u8, args[0], "store")) return parseStore(args[1..]);
-    if (args.len > 1 and std.mem.eql(u8, args[0], "engine") and std.mem.eql(u8, args[1], "relay")) return parseRelay(args[2..]);
+    if (args.len > 1 and std.mem.eql(u8, args[0], "engine") and std.mem.eql(u8, args[1], "relay")) return parseDataOnly(args[2..], .relay_usage, .relay);
     var req: Request = .{ .json = false, .data = null, .what = .version };
     var named: Hosts = .{};
     var help = false;
@@ -1337,18 +1291,29 @@ pub fn parse(args: []const []const u8) Request {
         parsed.slots[at].len = 1;
     }
 
-    if (help) return withWhat(req, .{ .help = scope });
-    if (llms) return withWhat(req, .llms);
-    if (version) return withWhat(req, .version);
-    if (problem) |p| return withWhat(req, .{ .usage = .{ .scope = scope, .problem = p } });
-    if (schema) return withWhat(req, .{ .schema = scope });
-    const s = spec orelse return withWhat(req, .{ .usage = .{ .scope = scope, .problem = if (scope.group == null) .no_group else .no_action } });
-    if (check(s, &parsed)) |p| return withWhat(req, .{ .usage = .{ .scope = scope, .problem = p } });
-    if (refusal) |p| return withWhat(req, .{ .usage = .{ .scope = scope, .problem = p } });
-    req.host = named.settle() catch |err| switch (err) {
-        error.Conflict => return withWhat(req, .{ .usage = .{ .scope = scope, .problem = .host_conflict } }),
-    };
-    return withWhat(req, .{ .run = parsed });
+    if (help) {
+        req.what = .{ .help = scope };
+    } else if (llms) {
+        req.what = .llms;
+    } else if (version) {
+        req.what = .version;
+    } else if (problem) |p| {
+        req.what = .{ .usage = .{ .scope = scope, .problem = p } };
+    } else if (schema) {
+        req.what = .{ .schema = scope };
+    } else if (spec == null) {
+        req.what = .{ .usage = .{ .scope = scope, .problem = if (scope.group == null) .no_group else .no_action } };
+    } else if (check(spec.?, &parsed)) |p| {
+        req.what = .{ .usage = .{ .scope = scope, .problem = p } };
+    } else if (refusal) |p| {
+        req.what = .{ .usage = .{ .scope = scope, .problem = p } };
+    } else if (named.settle()) |h| {
+        req.host = h;
+        req.what = .{ .run = parsed };
+    } else |err| switch (err) {
+        error.Conflict => req.what = .{ .usage = .{ .scope = scope, .problem = .host_conflict } },
+    }
+    return req;
 }
 
 /// A word given to the parameter `p`, without the host it names: for a parameter that names a
@@ -1360,12 +1325,6 @@ fn withoutHost(p: *const Param, raw: []const u8, named: *Hosts) union(enum) { wo
     const host = address.host orelse return .{ .word = raw };
     if (!named.takeWord(host)) return .{ .problem = .host_conflict };
     return .{ .word = address.name };
-}
-
-fn withWhat(req: Request, what: What) Request {
-    var out = req;
-    out.what = what;
-    return out;
 }
 
 /// What the action needs of its parameters as a whole, in this order: each required one given;
@@ -1654,6 +1613,10 @@ test "ravine proxy takes one computer id and the data directory, and nothing els
     try testing.expectEqualStrings("/d", with_data.data.?);
     try testing.expectEqualStrings("/d", parse(&.{ "proxy", "--data=/d", "3" }).data.?);
     switch (parse(&.{ "proxy", "--help" }).what) {
+        .help => |scope| try testing.expectEqual(@as(?api.Group, null), scope.group),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parse(&.{ "proxy", "-h" }).what) {
         .help => |scope| try testing.expectEqual(@as(?api.Group, null), scope.group),
         else => return error.TestUnexpectedResult,
     }

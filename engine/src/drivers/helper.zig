@@ -236,6 +236,92 @@ const PolicyCopy = struct {
     services: api.List(api.ServiceGrant, api.services_max) = .{},
     /// The change did not fit a list of hosts, rules or services.
     overflow: bool = false,
+
+    fn addUnique(p: *PolicyCopy, list: anytype, item: anytype, comptime eq: anytype) void {
+        for (list.constSlice()) |*x| if (eq(x, item)) return;
+        list.append(item) catch |err| switch (err) {
+            error.Full => p.overflow = true,
+        };
+    }
+
+    fn removeWhere(list: anytype, key: anytype, comptime pred: anytype) void {
+        var i: usize = 0;
+        while (i < list.len) {
+            if (pred(&list.items[i], key)) list.orderedRemove(i) else i += 1;
+        }
+    }
+
+    fn hostEq(a: *const api.Host, b: api.Host) bool {
+        return a.eql(&b);
+    }
+
+    fn ruleIdEq(a: *const api.Rule, b: api.Rule) bool {
+        return a.id.eql(&b.id);
+    }
+
+    fn ruleMatchesId(a: *const api.Rule, id: *const api.RuleId) bool {
+        return a.id.eql(id);
+    }
+
+    fn ruleMatchesExt(a: *const api.Rule, id: *const api.ExtensionId) bool {
+        return a.extension.eql(id);
+    }
+
+    fn servicePortEq(a: *const api.ServiceGrant, b: api.ServiceGrant) bool {
+        return a.port == b.port;
+    }
+
+    fn serviceMatchesPort(a: *const api.ServiceGrant, port: u16) bool {
+        return a.port == port;
+    }
+
+    fn addHost(p: *PolicyCopy, host: *const api.Host) void {
+        p.addUnique(&p.hosts, host.*, hostEq);
+    }
+
+    fn removeHost(p: *PolicyCopy, host: *const api.Host) void {
+        removeWhere(&p.hosts, host.*, hostEq);
+    }
+
+    fn addReadHost(p: *PolicyCopy, host: *const api.Host) void {
+        p.addUnique(&p.read_hosts, host.*, hostEq);
+    }
+
+    fn removeReadHost(p: *PolicyCopy, host: *const api.Host) void {
+        removeWhere(&p.read_hosts, host.*, hostEq);
+    }
+
+    fn addService(p: *PolicyCopy, grant: api.ServiceGrant) void {
+        p.addUnique(&p.services, grant, servicePortEq);
+    }
+
+    fn removeService(p: *PolicyCopy, port: u16) void {
+        removeWhere(&p.services, port, serviceMatchesPort);
+    }
+
+    /// Takes a rule edit into a policy copy, whether the row holds it already or not.
+    fn editRules(p: *PolicyCopy, edit: *const api.RuleEdit) void {
+        switch (edit.*) {
+            .add => |*r| p.addUnique(&p.rules, r.*, ruleIdEq),
+            .remove => |*id| removeWhere(&p.rules, id, ruleMatchesId),
+            .ask_unlisted => |on| p.ask_unlisted = on,
+        }
+    }
+
+    /// Takes an extension's change into a policy copy, whether the row holds it already or not.
+    fn applyExtension(p: *PolicyCopy, st: *const core.State, change: *const core.effects.ExtensionChange) void {
+        switch (change.action) {
+            .install, .enable => {
+                const staged = core.stagedOf(st, change) orelse return;
+                for (staged.items.constSlice()) |*item| switch (item.*) {
+                    .host => |*h| p.addHost(h),
+                    .read_host => |*h| p.addReadHost(h),
+                    .rule => |*r| p.editRules(&.{ .add = r.* }),
+                };
+            },
+            .disable => removeWhere(&p.rules, &change.id, ruleMatchesExt),
+        }
+    }
 };
 
 /// A secret as a helper is given it. `value` is wiped when the job ends.
@@ -302,9 +388,13 @@ const Watched = struct {
     /// A helper hands over a fresh one each time it starts gvproxy, after a line that ended, so
     /// one it refused while gvproxy started is asked again.
     lifeline_next_ns: u64 = 0,
-    /// The monitor's connection, opened with `ping`, and what it read of a line so far.
+    /// The monitor's connection, opened with `ping`, its on-demand line buffer, and what it read
+    /// of a line so far.
     fd: ?sys.Fd = null,
+    line_buf: ?*[line_max]u8 = null,
     len: usize = 0,
+    /// Awake time before which `life(computer)` need not be re-probed while `fd` is connected.
+    next_life_ns: u64 = 0,
     /// The latest set of listeners this helper reported: handed to the engine again after the
     /// result of a start or a restore, which a set read before it may have preceded.
     listeners: ?core.input.ListenersSeen = null,
@@ -368,8 +458,14 @@ pub const HelperDriver = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     workers: [workers_max]?std.Thread = @splat(null),
     clients: [workers_max]?*control.Client = @splat(null),
+    /// Importer threads spawned lazily on demand up to `importers_max`. Held under `mutex`.
     importers: [import_threads]?std.Thread = @splat(null),
+    importers_spawned: usize = 0,
+    importers_idle: usize = 0,
+    importers_max: usize = 0,
     monitor: ?std.Thread = null,
+    /// Pipe waking `monitorMain` immediately on watch/stale/lifeline/shutdown changes.
+    monitor_wake: ?sys.Wake = null,
 
     /// The engine's view, on the engine's thread, while it is attached.
     view: ?EngineView = null,
@@ -384,7 +480,6 @@ pub const HelperDriver = struct {
     stale: [core.limits.computers]Stale = @splat(.{}),
     /// The monitor's connection to helpers, through which it stops those of a stale computer.
     monitor_client: ?*control.Client = null,
-    lines: [watch_max][line_max]u8 = undefined,
     scratch: [4 * line_max]u8 align(control_json.scratch_align) = undefined,
 
     stripes: [stripes_len]sys.Mutex = @splat(.{}),
@@ -417,7 +512,7 @@ pub const HelperDriver = struct {
     pub fn deinit(self: *HelperDriver) void {
         self.detach();
         self.watch_mutex.lock();
-        for (&self.watched) |*w| releaseWatched(w);
+        for (&self.watched) |*w| self.releaseWatched(w);
         self.watch_mutex.unlock();
         const gpa = self.gpa;
         gpa.destroy(self);
@@ -551,6 +646,7 @@ pub const HelperDriver = struct {
         self.detach();
         self.stopping.store(false, .release);
         self.sink = sink;
+        self.monitor_wake = sys.Wake.init() catch null;
         const n: usize = @min(@max(self.config.workers, 1), workers_max);
         for (0..n) |i| {
             const client = self.gpa.create(control.Client) catch |err| switch (err) {
@@ -566,14 +662,13 @@ pub const HelperDriver = struct {
                 },
             };
         }
-        // With fewer import threads, imports wait for one; with none, every import gives up at
-        // once (`issue`).
-        const n_imp: usize = @min(@max(self.config.import_workers, 1), import_threads);
-        for (self.importers[0..n_imp]) |*t| {
-            t.* = std.Thread.spawn(.{}, importerMain, .{self}) catch |err| switch (err) {
-                error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => break,
-            };
-        }
+        // Importer threads are spawned lazily on demand up to `importers_max`, so idle engines
+        // never pay for 32 unused threads and stacks.
+        self.mutex.lock();
+        self.importers_max = @min(@max(self.config.import_workers, 1), import_threads);
+        self.importers_spawned = 0;
+        self.importers_idle = 0;
+        self.mutex.unlock();
         const mc = self.gpa.create(control.Client) catch |err| switch (err) {
             // With no client, the monitor does not run: a stale computer's lifelines are still
             // closed as they come, and its helper is stopped once a monitor runs again.
@@ -586,24 +681,33 @@ pub const HelperDriver = struct {
         };
     }
 
+    fn wakeMonitor(self: *HelperDriver) void {
+        if (self.monitor_wake) |*w| w.signal();
+    }
+
     /// Stops every thread and waits for it: once this returns, nothing calls into the sink.
     fn detach(self: *HelperDriver) void {
         self.mutex.lock();
         self.stopping.store(true, .release);
         _ = c.pthread_cond_broadcast(&self.queue.cond);
         _ = c.pthread_cond_broadcast(&self.imports.cond);
+        const n_imp = self.importers_spawned;
+        self.importers_max = 0;
         self.mutex.unlock();
+        self.wakeMonitor();
         for (&self.workers) |*t| if (t.*) |th| {
             th.join();
             t.* = null;
         };
         // An import under way sees `stopping`, kills its ssh and ends.
-        for (&self.importers) |*t| if (t.*) |th| {
+        for (self.importers[0..n_imp]) |*t| if (t.*) |th| {
             th.join();
             t.* = null;
         };
         if (self.monitor) |th| th.join();
         self.monitor = null;
+        if (self.monitor_wake) |*w| w.deinit();
+        self.monitor_wake = null;
         if (self.monitor_client) |mc| self.gpa.destroy(mc);
         self.monitor_client = null;
         for (&self.clients) |*cl| if (cl.*) |client| {
@@ -614,17 +718,15 @@ pub const HelperDriver = struct {
         self.mutex.lock();
         while (self.queue.pop()) |job| job.deinit(self.gpa);
         while (self.imports.pop()) |job| job.deinit(self.gpa);
+        self.importers_spawned = 0;
+        self.importers_idle = 0;
         self.busy = @splat(null);
         self.sink = null;
         self.mutex.unlock();
         // The monitor's connections end with it; its helpers keep their places.
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.fd) |fd| {
-            sys.close(fd);
-            w.fd = null;
-            w.len = 0;
-        };
+        for (&self.watched) |*w| self.closeWatched(w);
     }
 
     /// Takes the engine's view, or lets it go with null. With a view, every computer the engine
@@ -682,8 +784,8 @@ pub const HelperDriver = struct {
         self.mutex.lock();
         const known = self.isBusy(row.id);
         const is_import = isImport(&row.effect);
-        const thread = if (is_import) self.importers[0] != null else self.workers[0] != null;
-        const running = self.sink != null and !self.stopping.load(.acquire) and thread;
+        const has_lane = if (is_import) self.importers_max > 0 else self.workers[0] != null;
+        const running = self.sink != null and !self.stopping.load(.acquire) and has_lane;
         self.mutex.unlock();
         if (known) return;
         if (!running) return self.notIssued(sink, row);
@@ -697,6 +799,19 @@ pub const HelperDriver = struct {
             self.mutex.unlock();
             job.deinit(self.gpa);
             return self.notIssued(sink, row);
+        }
+        if (is_import and self.imports.len + 1 > self.importers_idle and self.importers_spawned < self.importers_max) {
+            if (std.Thread.spawn(.{}, importerMain, .{self})) |th| {
+                self.importers[self.importers_spawned] = th;
+                self.importers_spawned += 1;
+            } else |_| {
+                if (self.importers_spawned == 0) {
+                    self.unmarkBusy(row.id);
+                    self.mutex.unlock();
+                    job.deinit(self.gpa);
+                    return self.notIssued(sink, row);
+                }
+            }
         }
         lane.push(job);
         _ = c.pthread_cond_signal(&lane.cond);
@@ -727,6 +842,7 @@ pub const HelperDriver = struct {
             break :noted true;
         };
         self.cutLifeline(n.computer);
+        self.wakeMonitor();
         if (!noted) {
             _ = self.stale_overflow.fetchAdd(1, .monotonic);
             self.kill(n.computer, self.pidOf(n.computer));
@@ -873,9 +989,7 @@ pub const HelperDriver = struct {
         errdefer job.deinit(self.gpa);
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
-            .import_files, .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
-            .grant_service, .revoke_service => {},
-            .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port, .apply_extension => {},
+            else => {},
         }
         const v = self.view orelse return error.NoView;
         const st = v.state();
@@ -888,42 +1002,21 @@ pub const HelperDriver = struct {
                 job.snap.policy = policyOf(st, e.computer);
                 try self.snapSecrets(job, v, st, e.computer);
             },
-            .update_network_mode => |e| {
+            inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .grant_service, .revoke_service, .apply_extension => |*e, tag| {
                 job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| p.mode = e.change.mode;
-            },
-            .allow_host => |*e| {
-                job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| addHost(p, &e.change.host);
-            },
-            .revoke_host => |*e| {
-                job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| removeHost(p, &e.change.host);
-            },
-            .read_host => |*e| {
-                job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| addReadHost(p, &e.change.host);
-            },
-            .unread_host => |*e| {
-                job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| removeReadHost(p, &e.change.host);
-            },
-            .change_rules => |*e| {
-                job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| editRules(p, &e.change.edit);
-            },
-            // The grant's id is the number of the policy that makes it.
-            .grant_service => |*e| {
-                job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| addService(p, .{ .port = e.change.port, .name = e.change.name, .grant = e.epoch });
-            },
-            .revoke_service => |*e| {
-                job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| removeService(p, e.change.port);
-            },
-            .apply_extension => |*e| {
-                job.snap.policy = policyOf(st, e.change.computer);
-                if (job.snap.policy) |*p| applyExtension(p, st, &e.change);
+                if (job.snap.policy) |*p| switch (tag) {
+                    .update_network_mode => p.mode = e.change.mode,
+                    .allow_host => p.addHost(&e.change.host),
+                    .revoke_host => p.removeHost(&e.change.host),
+                    .read_host => p.addReadHost(&e.change.host),
+                    .unread_host => p.removeReadHost(&e.change.host),
+                    .change_rules => p.editRules(&e.change.edit),
+                    // The grant's id is the number of the policy that makes it.
+                    .grant_service => p.addService(.{ .port = e.change.port, .name = e.change.name, .grant = e.epoch }),
+                    .revoke_service => p.removeService(e.change.port),
+                    .apply_extension => p.applyExtension(st, &e.change),
+                    else => comptime unreachable,
+                };
             },
             .attach_secret => |e| {
                 const one = try self.gpa.alloc(SecretCopy, 1);
@@ -981,14 +1074,14 @@ pub const HelperDriver = struct {
     // -----------------------------------------------------------------------------------------
 
     fn workerMain(self: *HelperDriver, client: *control.Client) void {
-        while (self.next(&self.queue)) |job| self.serve(client, job);
+        while (self.next(&self.queue, null)) |job| self.serve(client, job);
     }
 
     /// An import thread: one import at a time, so that a long copy never holds a worker.
     fn importerMain(self: *HelperDriver) void {
         // An import asks no helper anything: this client is never connected.
         var client: control.Client = .{ .fd = -1 };
-        while (self.next(&self.imports)) |job| self.serve(&client, job);
+        while (self.next(&self.imports, &self.importers_idle)) |job| self.serve(&client, job);
     }
 
     /// Runs `job` and hands its result to the sink, unless the driver is being let go.
@@ -1019,13 +1112,16 @@ pub const HelperDriver = struct {
     }
 
     /// The next job of `lane`, or null once the driver is let go.
-    fn next(self: *HelperDriver, lane: *Lane) ?*Job {
+    fn next(self: *HelperDriver, lane: *Lane, idle: ?*usize) ?*Job {
         self.mutex.lock();
         defer self.mutex.unlock();
         while (true) {
             if (self.stopping.load(.acquire)) return null;
             if (lane.pop()) |job| return job;
-            switch (c.pthread_cond_wait(&lane.cond, &self.mutex.inner)) {
+            if (idle) |c_idle| c_idle.* += 1;
+            const rc = c.pthread_cond_wait(&lane.cond, &self.mutex.inner);
+            if (idle) |c_idle| c_idle.* -= 1;
+            switch (rc) {
                 .SUCCESS => {},
                 // A wait that fails waits a moment instead, then looks again.
                 else => {
@@ -1050,15 +1146,7 @@ pub const HelperDriver = struct {
             .pause_computer => |e| self.simple(client, @backingInt(e.computer), .pause),
             .resume_computer => |e| self.simple(client, @backingInt(e.computer), .@"resume"),
             .drop_computer => |e| self.drop(client, job, @backingInt(e.computer)),
-            .update_network_mode => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
-            .allow_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
-            .revoke_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
-            .read_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
-            .unread_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
-            .change_rules => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
-            .apply_extension => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
-            .grant_service => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
-            .revoke_service => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            inline .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .grant_service, .revoke_service => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .answer_ask => |*e| self.answerAsk(client, e),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
@@ -1368,7 +1456,10 @@ pub const HelperDriver = struct {
                 break :blk try readOptional(self.gpa, p) orelse try self.readBeside(ssh_identity);
             } else try self.readBeside(ssh_identity);
             if (key) |k| {
-                defer self.gpa.free(k);
+                defer {
+                    std.crypto.secureZero(u8, k);
+                    self.gpa.free(k);
+                }
                 _ = sys.writeFileNew(ssh_dir, ssh_identity, k) catch return error.Failed;
             }
         }
@@ -1476,29 +1567,15 @@ pub const HelperDriver = struct {
         switch (self.config.launch_mode) {
             .direct => {},
             .launchd, .systemd_scope => if (!self.ensureLifeline(id, gen)) {
-                const still: ?c.pid_t = switch (try self.stopHelper(client, id)) {
-                    .stopped => null,
-                    .still_running => pid,
-                };
-                return self.giveUp(dir, l, effect, still);
+                return self.stopOrGiveUp(client, dir, l, effect, pid);
             },
         }
         // Every secret attached is handed to it before the start is done.
         for (job.snap.secrets) |*s| {
             if (s.missing) continue;
-            const asked = try self.askSecret(client, id, s, l.policy.epoch);
-            switch (asked) {
+            switch (try self.askSecret(client, id, s, l.policy.epoch)) {
                 .ok => {},
-                .err, .status, .absent, .lost => {
-                    // A computer that runs without a secret it was given is not started: its
-                    // helper is stopped, and the start given up. One that would not stop is
-                    // killed by the give-up.
-                    const still: ?c.pid_t = switch (try self.stopHelper(client, id)) {
-                        .stopped => null,
-                        .still_running => pid,
-                    };
-                    return self.giveUp(dir, l, effect, still);
-                },
+                .err, .status, .absent, .lost => return self.stopOrGiveUp(client, dir, l, effect, pid),
             }
         }
         switch (restart) {
@@ -1509,6 +1586,14 @@ pub const HelperDriver = struct {
             },
         }
         return .ok;
+    }
+
+    fn stopOrGiveUp(self: *HelperDriver, client: *control.Client, dir: [:0]const u8, l: *const Lease, effect: u64, pid: ?c.pid_t) Stopping!Outcome {
+        const still: ?c.pid_t = switch (try self.stopHelper(client, l.computer)) {
+            .stopped => null,
+            .still_running => pid,
+        };
+        return self.giveUp(dir, l, effect, still);
     }
 
     /// A restore of a paused computer whose new helper did not pause: the computer is never left
@@ -1713,15 +1798,7 @@ pub const HelperDriver = struct {
             if (narrowing) self.markStale(.{ .computer = id, .epoch = epoch });
             return failed;
         }
-        const outcome: Outcome = switch (asked) {
-            .ok => .ok,
-            .err, .status => failed,
-            .absent, .lost => switch (self.life(id)) {
-                // A stopped computer reads its lease whole when it starts.
-                .gone => .ok,
-                .alive, .unknown => .gave_up,
-            },
-        };
+        const outcome = self.outcomeOrGone(id, asked);
         switch (outcome) {
             .ok => if (narrowing) return outcome,
             .failed, .gave_up => {
@@ -1750,14 +1827,9 @@ pub const HelperDriver = struct {
         if (!narrowing) return failed;
         var l: Lease = .{ .computer = id };
         const policy: ?*const lease_mod.Policy = if (job.snap.policy == null) null else if (self.leasePolicy(&l, job, epoch)) &l.policy else |_| null;
-        const applied = if (policy) |p| switch (try self.askPolicy(client, id, p, true)) {
+        const applied = if (policy) |p| switch (self.outcomeOrGone(id, try self.askPolicy(client, id, p, true))) {
             .ok => true,
-            .err, .status => false,
-            // No helper runs: the one started next is given a lease written anew.
-            .absent, .lost => switch (self.life(id)) {
-                .gone => true,
-                .alive, .unknown => false,
-            },
+            .failed, .gave_up => false,
         } else false;
         if (!applied) self.markStale(.{ .computer = id, .epoch = epoch });
         return failed;
@@ -1830,15 +1902,7 @@ pub const HelperDriver = struct {
         l.effect = @max(l.effect, @backingInt(job.row.id));
         self.unmarkAttached(id, job.snap.secrets);
         self.writeLease(id, dir, &l) catch return failed;
-        return switch (try self.askSecret(client, id, s, epoch)) {
-            .ok => .ok,
-            .err, .status => failed,
-            .absent, .lost => switch (self.life(id)) {
-                // Handed to the helper when the computer starts.
-                .gone => .ok,
-                .alive, .unknown => .gave_up,
-            },
-        };
+        return self.outcomeOrGone(id, try self.askSecret(client, id, s, epoch));
     }
 
     fn askSecret(self: *HelperDriver, client: *control.Client, id: u64, s: *SecretCopy, epoch: u64) Stopping!Asked {
@@ -1880,14 +1944,7 @@ pub const HelperDriver = struct {
             };
             break :written true;
         };
-        const outcome: Outcome = switch (try self.ask(client, id, .{ .detach_secret = .{ .id = secret, .epoch = epoch } })) {
-            .ok => .ok,
-            .err, .status => failed,
-            .absent, .lost => switch (self.life(id)) {
-                .gone => .ok,
-                .alive, .unknown => .gave_up,
-            },
-        };
+        const outcome = try self.askOrGone(client, id, .{ .detach_secret = .{ .id = secret, .epoch = epoch } });
         const applied = switch (outcome) {
             .ok => true,
             .failed, .gave_up => false,
@@ -1924,14 +1981,7 @@ pub const HelperDriver = struct {
                     error.Damaged, error.VersionNewer => outcome = worse(outcome, failed),
                 }
             }
-            const holder_outcome: Outcome = switch (try self.ask(client, id, .{ .wipe_secret = .{ .id = secret } })) {
-                .ok => .ok,
-                .err, .status => failed,
-                .absent, .lost => switch (self.life(id)) {
-                    .gone => .ok,
-                    .alive, .unknown => .gave_up,
-                },
-            };
+            const holder_outcome = try self.askOrGone(client, id, .{ .wipe_secret = .{ .id = secret } });
             switch (holder_outcome) {
                 .ok => {},
                 .failed, .gave_up => {
@@ -2179,20 +2229,27 @@ pub const HelperDriver = struct {
 
     fn closePort(self: *HelperDriver, client: *control.Client, job: *Job, port: u64) Stopping!Outcome {
         const id = job.snap.port_computer orelse return .ok;
-        return switch (try self.ask(client, id, .{ .close_port = .{ .port_id = port } })) {
+        return self.askOrGone(client, id, .{ .close_port = .{ .port_id = port } });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Talking to a helper
+    // -----------------------------------------------------------------------------------------
+
+    fn outcomeOrGone(self: *HelperDriver, id: u64, asked: Asked) Outcome {
+        return switch (asked) {
             .ok => .ok,
             .err, .status => failed,
             .absent, .lost => switch (self.life(id)) {
-                // The port ended with its helper.
                 .gone => .ok,
                 .alive, .unknown => .gave_up,
             },
         };
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Talking to a helper
-    // -----------------------------------------------------------------------------------------
+    fn askOrGone(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command) Stopping!Outcome {
+        return self.outcomeOrGone(id, try self.ask(client, id, cmd));
+    }
 
     /// Sends `cmd` on a connection of its own and reads its reply. What the helper says unasked
     /// meanwhile reaches the sink.
@@ -2221,17 +2278,19 @@ pub const HelperDriver = struct {
                 .ok => return .ok,
                 .err => |e| return .{ .err = e.code },
                 .status => |s| return .{ .status = .{ .generation = s.generation, .phase = s.phase } },
-                .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => self.unasked(id, r),
+                .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended, .listeners => self.deliverUnasked(id, null, r),
             }
         }
     }
 
-    /// Hands what a helper said unasked to the sink.
-    fn unasked(self: *HelperDriver, id: u64, r: control.Reply) void {
+    /// Hands what a helper said unasked to the sink. When `locked_w` is non-null, the caller holds
+    /// `watch_mutex` and `locked_w` is the watched slot for `id`.
+    fn deliverUnasked(self: *HelperDriver, id: u64, locked_w: ?*Watched, r: control.Reply) void {
         const sink = self.sink orelse return;
+        const gen_opt = if (locked_w) |w| w.generation else null;
         const observation: driver_mod.Observation = switch (r) {
             .link_requested => |l| blk: {
-                const gen = self.watching(id) orelse return self.dropEvent();
+                const gen = gen_opt orelse self.watching(id) orelse return self.dropEvent();
                 const url = api.Url.init(l.url) catch return self.dropEvent();
                 break :blk .{ .link_requested = .{ .computer = @fromBackingInt(id), .helper_gen = gen, .url = url } };
             },
@@ -2241,13 +2300,13 @@ pub const HelperDriver = struct {
                 return;
             },
             .held, .yes_spent, .hold_ended => blk: {
-                const gen = self.watching(id) orelse return self.dropEvent();
+                const gen = gen_opt orelse self.watching(id) orelse return self.dropEvent();
                 break :blk holdObservation(id, gen, r) orelse return self.dropEvent();
             },
             .listeners => |l| blk: {
-                const gen = self.watching(id) orelse return self.dropEvent();
+                const gen = gen_opt orelse self.watching(id) orelse return self.dropEvent();
                 const seen = listenersOf(id, gen, l.ports) orelse return self.dropEvent();
-                self.keepListeners(&seen);
+                if (locked_w) |w| w.listeners = seen else self.keepListeners(&seen);
                 break :blk .{ .listeners_seen = seen };
             },
             .ok, .err, .status => return,
@@ -2397,6 +2456,15 @@ pub const HelperDriver = struct {
         return env;
     }
 
+    fn runControlTool(argv: *const Argv, env: [*:null]const ?[*:0]const u8) ?u8 {
+        const pid = spawn.spawn(.{ .path = argv.ptr(0), .argv = argv.list(), .env = env }) catch return null;
+        const ended = spawn.wait(pid) catch return null;
+        return switch (ended) {
+            .code => |code| code,
+            .signal => null,
+        };
+    }
+
     /// Runs `systemctl` for computer `id`'s scope: its exit code, or null when it did not run.
     fn systemctl(self: *HelperDriver, cmd: systemd.Command, id: u64) ?u8 {
         var unit_buf: [systemd.unit_len]u8 = undefined;
@@ -2407,12 +2475,7 @@ pub const HelperDriver = struct {
         for (list[1..]) |a| argv.add(a) catch return null;
         var env_buf: [sys.path_max + 32]u8 = undefined;
         const env = self.systemdEnv(&env_buf) orelse return null;
-        const pid = spawn.spawn(.{ .path = argv.ptr(0), .argv = argv.list(), .env = &env }) catch return null;
-        const ended = spawn.wait(pid) catch return null;
-        return switch (ended) {
-            .code => |code| code,
-            .signal => null,
-        };
+        return runControlTool(&argv, &env);
     }
 
     /// Runs `launchctl` for computer `id`: its exit code, or null when it did not run.
@@ -2423,12 +2486,7 @@ pub const HelperDriver = struct {
         var argv: Argv = .{};
         argv.add(self.config.launchctl_path) catch return null;
         for (list[1..]) |a| argv.add(a) catch return null;
-        const pid = spawn.spawn(.{ .path = argv.ptr(0), .argv = argv.list(), .env = &spawn.clean_env }) catch return null;
-        const ended = spawn.wait(pid) catch return null;
-        return switch (ended) {
-            .code => |code| code,
-            .signal => null,
-        };
+        return runControlTool(&argv, &spawn.clean_env);
     }
 
     /// Lets go of what started a helper proved gone: its launchd job is unloaded, its scope
@@ -2531,6 +2589,7 @@ pub const HelperDriver = struct {
                 if (self.claimLifeline(id)) |line| sys.close(line);
             },
         }
+        self.wakeMonitor();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2542,6 +2601,7 @@ pub const HelperDriver = struct {
     /// the new helper is asked to stop before it is killed.
     fn watch(self: *HelperDriver, id: u64, gen: u32, pid: ?c.pid_t, lifeline: ?sys.Fd) void {
         if (self.watchLocked(id, gen, pid, lifeline)) self.restartStaleStop(id);
+        self.wakeMonitor();
     }
 
     /// `watch` under `watch_mutex`. Returns whether the helper watched changed: a later
@@ -2560,9 +2620,7 @@ pub const HelperDriver = struct {
                 const changed = w.generation < gen;
                 if (changed) {
                     // The earlier helper's connection and lifeline are of a helper that is gone.
-                    if (w.fd) |fd| sys.close(fd);
-                    w.fd = null;
-                    w.len = 0;
+                    self.closeWatched(w);
                     w.listeners = null;
                     if (w.lifeline) |fd| sys.close(fd);
                     w.lifeline = null;
@@ -2605,8 +2663,8 @@ pub const HelperDriver = struct {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
         for (&self.watched) |*w| if (w.used and w.computer == id) {
+            self.closeWatched(w);
             const held = w.*;
-            if (w.fd) |fd| sys.close(fd);
             w.* = .{};
             return held;
         };
@@ -2615,17 +2673,27 @@ pub const HelperDriver = struct {
 
     /// Who a place of `watched` held when the monitor looked, to act on it with the lock let go
     /// and check, once it is taken again, that the place still holds that helper.
-    const Seen = struct { at: usize, computer: u64, generation: u32, claim: bool };
+    const Seen = struct { at: usize, computer: u64, generation: u32, claim: bool, probe_life: bool };
+
+    fn remainingMs(now_ns: u64, target_ns: u64) u32 {
+        if (now_ns >= target_ns) return 1;
+        const diff = target_ns - now_ns;
+        const ms = (diff + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        return @intCast(@min(ms, 2000));
+    }
 
     fn monitorMain(self: *HelperDriver, client: *control.Client) void {
-        var fds: [watch_max]socket.PollFd = undefined;
+        var fds: [watch_max + 1]socket.PollFd = undefined;
         var at: [watch_max]usize = undefined;
         var places: [watch_max]Seen = undefined;
         var connected: [watch_max]?sys.Fd = undefined;
         var lives: [watch_max]Life = undefined;
+        // Connected helpers are probed on a coarse 2s interval (scaled down for small test
+        // `poll_ms`); socket HUP/EOF and `monitor_wake` trigger immediate exit/connect checks.
+        const life_probe_ns: u64 = @as(u64, @min(@as(u32, 2000), @max(self.config.poll_ms, 1) *| 40)) * std.time.ns_per_ms;
         while (!self.stopped()) {
-            // Who is watched, and who has no connection yet. A clock that does not read asks for
-            // no lifeline this turn.
+            // Drain before reading shared state so any signal posted after snapshotting wakes `poll`.
+            if (self.monitor_wake) |*wake| wake.drain();
             const now: ?u64 = sys.tryAwakeNs() catch null;
             var m: usize = 0;
             self.watch_mutex.lock();
@@ -2639,7 +2707,11 @@ pub const HelperDriver = struct {
                     .launchd, .systemd_scope => if (now) |t| w.lifeline == null and t >= w.lifeline_next_ns else false,
                 };
                 if (claim) w.lifeline_next_ns = (now orelse w.lifeline_next_ns) + @as(u64, self.config.lifeline_retry_ms) * std.time.ns_per_ms;
-                places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation, .claim = claim };
+                const probe_life = w.fd == null or if (now) |t| t >= w.next_life_ns else true;
+                if (probe_life) {
+                    if (now) |t| w.next_life_ns = t + life_probe_ns;
+                }
+                places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation, .claim = claim, .probe_life = probe_life };
                 connected[m] = if (w.fd) |fd| fd else null;
                 m += 1;
             }
@@ -2649,12 +2721,23 @@ pub const HelperDriver = struct {
             for (places[0..m], connected[0..m]) |p, *conn| {
                 conn.* = if (conn.* == null) self.connectTo(p.computer) else null;
             }
-            for (places[0..m], lives[0..m]) |p, *l| l.* = self.life(p.computer);
+            var any_gone = false;
+            for (places[0..m], lives[0..m]) |p, *l| {
+                l.* = if (p.probe_life) self.life(p.computer) else .alive;
+                switch (l.*) {
+                    .gone => any_gone = true,
+                    .alive, .unknown => {},
+                }
+            }
             for (places[0..m]) |p| if (p.claim) {
                 _ = self.ensureLifeline(p.computer, p.generation);
             };
 
+            const has_stale = self.stopStale(client, now) catch return;
+
             var n: usize = 0;
+            var min_wait_ms: ?u32 = if (has_stale) self.config.poll_ms else null;
+            const now_after: ?u64 = sys.tryAwakeNs() catch null;
             self.watch_mutex.lock();
             for (places[0..m], connected[0..m]) |p, conn| {
                 const fresh = conn orelse continue;
@@ -2662,6 +2745,7 @@ pub const HelperDriver = struct {
                 if (w.used and w.computer == p.computer and w.generation == p.generation and w.fd == null) {
                     w.fd = fresh;
                     w.len = 0;
+                    if (now_after) |t| w.next_life_ns = t + life_probe_ns;
                     // The engine reaches the helper again: the answers it has not confirmed are
                     // sent to it now.
                     if (self.sink) |sink| sink.observe(.{ .helper_listening = .{ .computer = @fromBackingInt(w.computer), .helper_gen = w.generation } }) catch |err| switch (err) {
@@ -2671,25 +2755,55 @@ pub const HelperDriver = struct {
             }
 
             for (&self.watched, 0..) |*w, i| {
-                const fd = if (w.used) w.fd orelse continue else continue;
-                fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
-                at[n] = i;
-                n += 1;
+                if (!w.used) continue;
+                if (w.fd) |fd| {
+                    fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
+                    at[n] = i;
+                    n += 1;
+                    const rem = if (now_after) |t| remainingMs(t, w.next_life_ns) else self.config.poll_ms;
+                    min_wait_ms = if (min_wait_ms) |cur| @min(cur, rem) else rem;
+                } else {
+                    min_wait_ms = @min(min_wait_ms orelse self.config.poll_ms, self.config.poll_ms);
+                }
+                switch (self.config.launch_mode) {
+                    .direct => {},
+                    .launchd, .systemd_scope => if (w.lifeline == null) {
+                        const rem = if (now_after) |t| remainingMs(t, w.lifeline_next_ns) else self.config.poll_ms;
+                        min_wait_ms = if (min_wait_ms) |cur| @min(cur, rem) else rem;
+                    },
+                }
             }
             self.watch_mutex.unlock();
 
-            self.stopStale(client, now) catch return;
+            const sock_n = n;
+            const has_wake = if (self.monitor_wake) |wake| blk: {
+                fds[n] = .{ .fd = wake.read_fd, .events = socket.poll_in, .revents = 0 };
+                n += 1;
+                break :blk true;
+            } else false;
 
-            const timeout: c_int = @intCast(@min(self.config.poll_ms, 1000));
-            if (n == 0) sys.sleepMs(self.config.poll_ms) else _ = c.poll(&fds, @intCast(n), timeout);
+            const timeout: c_int = if (any_gone or self.stopped())
+                0
+            else if (min_wait_ms) |ms|
+                @intCast(@min(@max(ms, 1), 2000))
+            else if (has_wake)
+                -1
+            else
+                @intCast(@min(self.config.poll_ms, 1000));
+
+            if (n == 0) {
+                if (timeout > 0) sys.sleepMs(@intCast(timeout));
+            } else {
+                _ = c.poll(&fds, @intCast(n), timeout);
+            }
 
             self.watch_mutex.lock();
-            for (fds[0..n], at[0..n]) |p, i| {
+            for (fds[0..sock_n], at[0..sock_n]) |p, i| {
                 if (p.revents == 0) continue;
                 const w = &self.watched[i];
                 // The place may have been let go and taken again while the monitor waited.
                 if (w.fd == null or w.fd.? != p.fd) continue;
-                self.readWatched(w, i);
+                self.readWatched(w);
             }
             // A helper seen gone before the wait is reported only if its place still holds it:
             // one watched again since, of a later generation, is not taken for gone.
@@ -2705,11 +2819,9 @@ pub const HelperDriver = struct {
     }
 
     /// Stops the helper of each stale computer (`Stale`) that still runs: it is asked to stop,
-    /// and killed once `cmd_timeout_ms` passed since. A computer whose lock a worker holds is
-    /// left to the next turn: the worker may be writing its lease, which lifts its mark. The
-    /// helper's exit reaches the sink as any other.
-    fn stopStale(self: *HelperDriver, client: *control.Client, now: ?u64) Stopping!void {
-        const t = now orelse return;
+    /// and killed once `cmd_timeout_ms` passed since. Returns whether any computer was stale.
+    fn stopStale(self: *HelperDriver, client: *control.Client, now: ?u64) Stopping!bool {
+        const t = now orelse return false;
         var ids: [core.limits.computers]u64 = undefined;
         var n: usize = 0;
         {
@@ -2750,6 +2862,7 @@ pub const HelperDriver = struct {
                 .err, .status, .absent, .lost => self.kill(id, self.pidOf(id)),
             }
         }
+        return n > 0;
     }
 
     /// The process of computer `id`'s helper, when this driver spawned it and watches it.
@@ -2784,17 +2897,22 @@ pub const HelperDriver = struct {
         return fd;
     }
 
-    fn readWatched(self: *HelperDriver, w: *Watched, i: usize) void {
-        const buf = &self.lines[i];
+    fn readWatched(self: *HelperDriver, w: *Watched) void {
         const fd = w.fd orelse return;
+        const buf = w.line_buf orelse blk: {
+            const b = self.gpa.create([line_max]u8) catch return self.closeWatched(w);
+            w.line_buf = b;
+            break :blk b;
+        };
         const got = socket.recvSome(fd, buf[w.len..]) catch return self.closeWatched(w);
         const n = got orelse return;
         if (n == 0) return self.closeWatched(w);
         w.len += n;
         while (std.mem.indexOfScalar(u8, buf[0..w.len], '\n')) |nl| {
-            defer std.crypto.secureZero(u8, &self.scratch);
-            if (control_json.parse(control.Reply, buf[0..nl], &self.scratch)) |r| {
-                self.unaskedLocked(w, r);
+            var used: control_json.Used = .{};
+            defer used.wipe(&self.scratch);
+            if (control_json.parseTracked(control.Reply, buf[0..nl], &self.scratch, &used)) |r| {
+                self.deliverUnasked(w.computer, w, r);
             } else |err| switch (err) {
                 error.Invalid => self.dropEvent(),
             }
@@ -2805,38 +2923,13 @@ pub const HelperDriver = struct {
         if (w.len == buf.len) self.closeWatched(w);
     }
 
-    /// As `unasked`, under the watch lock the monitor holds.
-    fn unaskedLocked(self: *HelperDriver, w: *Watched, r: control.Reply) void {
-        const sink = self.sink orelse return;
-        const observation: driver_mod.Observation = switch (r) {
-            .link_requested => |l| blk: {
-                const url = api.Url.init(l.url) catch return self.dropEvent();
-                break :blk .{ .link_requested = .{ .computer = @fromBackingInt(w.computer), .helper_gen = w.generation, .url = url } };
-            },
-            .port_finished => |p| .{ .port_finished = .{ .port = @fromBackingInt(p.port_id) } },
-            .paused_by_fault => {
-                _ = self.fault_pauses.fetchAdd(1, .monotonic);
-                return;
-            },
-            .held, .yes_spent, .hold_ended => holdObservation(w.computer, w.generation, r) orelse return self.dropEvent(),
-            .listeners => |l| blk: {
-                const seen = listenersOf(w.computer, w.generation, l.ports) orelse return self.dropEvent();
-                // The monitor holds the watch lock: the set is kept in its place directly.
-                w.listeners = seen;
-                break :blk .{ .listeners_seen = seen };
-            },
-            .ok, .err, .status => return,
-        };
-        sink.observe(observation) catch |err| switch (err) {
-            error.Full => self.dropEvent(),
-        };
-    }
-
     fn closeWatched(self: *HelperDriver, w: *Watched) void {
-        _ = self;
         if (w.fd) |fd| sys.close(fd);
         w.fd = null;
+        if (w.line_buf) |b| self.gpa.destroy(b);
+        w.line_buf = null;
         w.len = 0;
+        w.next_life_ns = 0;
     }
 
     /// A watched helper's lock is free: its exit reaches the sink, and its place is let go.
@@ -2845,11 +2938,17 @@ pub const HelperDriver = struct {
             // An exit always has its place.
             error.Full => self.dropEvent(),
         };
-        releaseWatched(w);
+        self.releaseWatched(w);
+    }
+
+    fn releaseWatched(self: *HelperDriver, w: *Watched) void {
+        self.closeWatched(w);
+        if (w.lifeline) |fd| sys.close(fd);
+        if (w.pid) |p| reapQuietly(p);
+        w.* = .{};
     }
 };
 
-/// Closes what a watched place holds and frees it.
 /// What an import sent and left behind, as the protocol tells it: field by field, every field of
 /// the one named in the other.
 fn importSummary(s: import.Summary) api.ImportSummary {
@@ -2857,13 +2956,6 @@ fn importSummary(s: import.Summary) api.ImportSummary {
     inline for (@typeInfo(api.ImportSummary).@"struct".field_names) |name| @field(out, name) = @field(s, name);
     comptime std.debug.assert(@typeInfo(api.ImportSummary).@"struct".field_names.len == @typeInfo(import.Summary).@"struct".field_names.len);
     return out;
-}
-
-fn releaseWatched(w: *Watched) void {
-    if (w.fd) |fd| sys.close(fd);
-    if (w.lifeline) |fd| sys.close(fd);
-    if (w.pid) |p| reapQuietly(p);
-    w.* = .{};
 }
 
 /// The file that names the restore whose swap is out: its effect and its save, until the lease
@@ -3068,49 +3160,6 @@ fn shown(comptime T: type, text: []const u8) T {
     return out;
 }
 
-/// Takes a rule edit into a policy copy, whether the row holds it already or not.
-fn editRules(p: *PolicyCopy, edit: *const api.RuleEdit) void {
-    switch (edit.*) {
-        .add => |*r| {
-            for (p.rules.constSlice()) |*x| if (x.id.eql(&r.id)) return;
-            p.rules.append(r.*) catch |err| switch (err) {
-                error.Full => p.overflow = true,
-            };
-        },
-        .remove => |*id| {
-            var i: usize = 0;
-            while (i < p.rules.len) {
-                if (p.rules.items[i].id.eql(id)) p.rules.orderedRemove(i) else i += 1;
-            }
-        },
-        .ask_unlisted => |on| p.ask_unlisted = on,
-    }
-}
-
-/// Takes an extension's change into a policy copy, whether the row holds it already or not: an
-/// install or an enable adds every host, read host and rule the core staged for it; a disable
-/// takes out every rule of the extension.
-fn applyExtension(p: *PolicyCopy, st: *const core.State, change: *const core.effects.ExtensionChange) void {
-    switch (change.action) {
-        .install, .enable => {
-            // The parts stay staged while the change is under way; a change whose parts are not
-            // there has nothing of its own to add.
-            const staged = core.stagedOf(st, change) orelse return;
-            for (staged.items.constSlice()) |*item| switch (item.*) {
-                .host => |*h| addHost(p, h),
-                .read_host => |*h| addReadHost(p, h),
-                .rule => |*r| editRules(p, &.{ .add = r.* }),
-            };
-        },
-        .disable => {
-            var i: usize = 0;
-            while (i < p.rules.len) {
-                if (p.rules.items[i].extension.eql(&change.id)) p.rules.orderedRemove(i) else i += 1;
-            }
-        },
-    }
-}
-
 /// A rule as the lease holds it: on a host, or, naming a service, on calls to it, with the field
 /// of a body it matches.
 fn leaseRule(r: *const api.Rule) error{BadPolicy}!lease_mod.Rule {
@@ -3138,48 +3187,6 @@ fn leaseRule(r: *const api.Rule) error{BadPolicy}!lease_mod.Rule {
         .suffix => .suffix,
     };
     return ruled.withField(op, f.key.slice(), values[0..f.values.len]) catch error.BadPolicy;
-}
-
-fn addService(p: *PolicyCopy, grant: api.ServiceGrant) void {
-    for (p.services.constSlice()) |*g| if (g.port == grant.port) return;
-    p.services.append(grant) catch |err| switch (err) {
-        error.Full => p.overflow = true,
-    };
-}
-
-fn removeService(p: *PolicyCopy, port: u16) void {
-    var i: usize = 0;
-    while (i < p.services.len) {
-        if (p.services.items[i].port == port) p.services.orderedRemove(i) else i += 1;
-    }
-}
-
-fn addReadHost(p: *PolicyCopy, host: *const api.Host) void {
-    for (p.read_hosts.constSlice()) |*h| if (h.eql(host)) return;
-    p.read_hosts.append(host.*) catch |err| switch (err) {
-        error.Full => p.overflow = true,
-    };
-}
-
-fn removeReadHost(p: *PolicyCopy, host: *const api.Host) void {
-    var i: usize = 0;
-    while (i < p.read_hosts.len) {
-        if (p.read_hosts.items[i].eql(host)) p.read_hosts.orderedRemove(i) else i += 1;
-    }
-}
-
-fn addHost(p: *PolicyCopy, host: *const api.Host) void {
-    for (p.hosts.constSlice()) |*h| if (h.eql(host)) return;
-    p.hosts.append(host.*) catch |err| switch (err) {
-        error.Full => p.overflow = true,
-    };
-}
-
-fn removeHost(p: *PolicyCopy, host: *const api.Host) void {
-    var i: usize = 0;
-    while (i < p.hosts.len) {
-        if (p.hosts.items[i].eql(host)) p.hosts.orderedRemove(i) else i += 1;
-    }
 }
 
 fn fillSecret(out: *SecretCopy, v: EngineView, st: *const core.State, id: core.ids.SecretId, env_var: api.EnvVar) void {
@@ -3277,101 +3284,32 @@ fn readOptional(gpa: std.mem.Allocator, path: [:0]const u8) error{Failed}!?[]u8 
     };
 }
 
-/// The awake time `ms` from now; null when the clock does not read.
-fn deadlineIn(ms: u32) ?u64 {
-    const now = sys.tryAwakeNs() catch return null;
-    return now + @as(u64, ms) * std.time.ns_per_ms;
+/// The awake deadline `ms` from now; null when the clock does not read.
+fn deadlineIn(ms: u32) ?socket.Deadline {
+    return socket.Deadline.afterMs(ms) catch null;
 }
 
 /// Whether the awake clock passed `deadline`; a clock that fails counts as passed, so no wait
 /// is without end.
-fn passed(deadline: ?u64) bool {
+fn passed(deadline: ?socket.Deadline) bool {
     const d = deadline orelse return true;
-    const now = sys.tryAwakeNs() catch return true;
-    return now >= d;
+    return d.expired();
 }
 
 /// Removes `path` and everything under it, `depth` levels down at most.
 pub fn removeTree(gpa: std.mem.Allocator, path: [:0]const u8, depth: u8) error{Failed}!void {
-    const names = sys.listDir(gpa, path) catch |err| switch (err) {
-        error.NotFound => return,
-        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.OutOfMemory => return error.Failed,
-    };
-    defer sys.freeNames(gpa, names);
-    for (names) |name| {
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        var buf: sys.PathBuf = undefined;
-        const child = sys.pathZ(&buf, "{s}/{s}", .{ path, name }) catch return error.Failed;
-        const info = sys.stat(child) catch |err| switch (err) {
-            error.NotFound => continue,
-            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.Failed,
-        };
-        switch (info.kind) {
-            .directory => {
-                if (depth == 0) return error.Failed;
-                try removeTree(gpa, child, depth - 1);
-            },
-            .file, .socket, .symlink, .other => sys.unlink(child) catch return error.Failed,
-        }
-    }
-    sys.rmdir(path) catch return error.Failed;
+    sys.removeTree(gpa, path, depth) catch return error.Failed;
 }
-
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
 /// A copy of `from` at `to`, which must not exist: a block-sharing clone where the volume makes
 /// one (`clonefile` on a Mac, a reflink on Linux), else a copy of every byte, flushed. A full
 /// volume is `NoSpace`.
 fn cloneFile(from: [:0]const u8, to: [:0]const u8) error{ NoSpace, Failed }!void {
     sys.unlink(to) catch return error.Failed;
-    if (sys.is_darwin) {
-        if (clonefile(from.ptr, to.ptr, 0) == 0) {
-            sys.chmod(to, 0o600) catch return error.Failed;
-            return;
-        }
-        switch (c.errno(@as(c_int, -1))) {
-            .NOSPC => return error.NoSpace,
-            // Another volume, or one that makes no clones: copied byte by byte.
-            .XDEV, .OPNOTSUPP => {},
-            else => return error.Failed,
-        }
-    } else if (storage.io.sharePath(from.ptr, to.ptr)) |_| {
-        return;
-    } else |err| switch (err) {
-        error.NoSpace => return error.NoSpace,
-        // A base disk on another volume than the data directory's: copied byte by byte. The
-        // data directory itself shares blocks, or the engine did not start (`linux_host`).
-        error.Unsupported => {},
-        error.NotFound, error.AlreadyExists, error.Failed => return error.Failed,
-    }
-    const src = sys.open(from, .read) catch return error.Failed;
-    defer sys.close(src);
-    const dst = sys.open(to, .create_exclusive) catch return error.Failed;
-    var ok = false;
-    defer {
-        sys.close(dst);
-        if (!ok) sys.unlink(to) catch |err| switch (err) {
-            error.WriteFailed => {},
-        };
-    }
-    var buf: [64 * 1024]u8 = undefined;
-    while (true) {
-        const n = sys.readSome(src, &buf) catch return error.Failed;
-        if (n == 0) break;
-        var done: usize = 0;
-        while (done < n) {
-            const rc = c.write(dst, buf[done..n].ptr, n - done);
-            if (rc < 0) switch (c.errno(rc)) {
-                .INTR => continue,
-                .NOSPC => return error.NoSpace,
-                else => return error.Failed,
-            };
-            if (rc == 0) return error.Failed;
-            done += @intCast(rc);
-        }
-    }
-    sys.flush(dst) catch return error.NoSpace;
-    ok = true;
+    sys.cloneOrCopy(&sys.real, from, to, 0o600) catch |err| return switch (err) {
+        error.NoSpace => error.NoSpace,
+        error.AlreadyExists, error.OutOfMemory, error.IoFailed => error.Failed,
+    };
 }
 
 /// A program's arguments, each ended by a zero byte, for `posix_spawn`.

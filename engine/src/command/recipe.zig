@@ -14,6 +14,7 @@ const recipes = @import("recipes");
 const calls = @import("calls.zig");
 const parse = @import("parse.zig");
 const Failure = @import("failure.zig").Failure;
+const RecipeFailure = @import("failure.zig").RecipeFailure;
 
 const sys = io.sys;
 const socket = io.socket;
@@ -589,36 +590,34 @@ const Transfer = struct {
     }
 };
 
-/// Sends the recipe and its lock to the registered host `name`, which checks them for its own
-/// architecture and keeps the recipe's disk, building it when it is not kept. What the host
-/// prints is written to `out`.
-fn buildOnHost(world: *const World, out: *Writer, data: []const u8, name: []const u8, recipe_name: []const u8, loaded: *const store.Loaded, paths: parse.RecipePaths) Error!?Failure {
-    const transfer: Transfer = .{ .source = loaded.source, .lock = loaded.lock_text, .paths = paths };
-    if (!transfer.valid()) return .{ .recipe = .recipe_transfer_invalid };
-    var hosts = switch (try calls.loadHosts(world.gpa, data)) {
-        .ok => |registry| registry,
-        .failed => |f| return f,
-    };
-    defer hosts.deinit();
-    const host = hosts.find(name) orelse return .unknown_host;
-    const command = [_][]const u8{ "ravine", "recipe", "import-and-build", recipe_name, "--data", host.remote_data_dir orelse "" };
-    const words = if (host.remote_data_dir != null) command[0..] else command[0..4];
+/// Runs `words` on `ssh_target`, optionally sending `send_transfer` to stdin first, streaming
+/// output to `out`, and mapping exit codes to `Failure`.
+fn runRemoteSsh(
+    world: *const World,
+    out: *Writer,
+    ssh_target: []const u8,
+    words: []const []const u8,
+    send_transfer: ?*const Transfer,
+    read_fail: RecipeFailure,
+    refused_fail: RecipeFailure,
+    remote_fail: RecipeFailure,
+) Error!?Failure {
     const opts = calls.optionsFor(world, true);
-    const child = remote.spawn(opts.ssh_path, host.ssh_target, words, opts.ssh_connect_timeout_s) catch return .host_unreachable;
+    const child = remote.spawn(opts.ssh_path, ssh_target, words, opts.ssh_connect_timeout_s) catch return .host_unreachable;
     var reaped = false;
     defer if (!reaped) {
         sys.close(child.fd);
         remote.reap(child.pid);
     };
-    const sent = if (transfer.send(world.gpa, child.fd)) |_| true else |err| switch (err) {
+    const sent = if (send_transfer) |tr| (if (tr.send(world.gpa, child.fd)) |_| true else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SendFailed => false,
-    };
+    }) else true;
     _ = c.shutdown(child.fd, c.SHUT.WR);
     var buf: [4096]u8 = undefined;
     var output_failed = false;
     while (true) {
-        const n = sys.readSome(child.fd, &buf) catch return .{ .recipe = .recipe_transfer_failed };
+        const n = sys.readSome(child.fd, &buf) catch return .{ .recipe = read_fail };
         if (n == 0) break;
         if (!output_failed) {
             out.writeAll(buf[0..n]) catch |err| switch (err) {
@@ -633,21 +632,38 @@ fn buildOnHost(world: *const World, out: *Writer, data: []const u8, name: []cons
     switch (ended) {
         .exited => |code| {
             if (code == 255 or code == 3) return .host_unreachable;
-            if (!sent) return .{ .recipe = .recipe_transfer_failed };
+            if (!sent) return .{ .recipe = read_fail };
             if (code == 0) return null;
-            if (code == 1) return .{ .recipe = .recipe_remote_refused };
+            if (code == 1) return .{ .recipe = refused_fail };
         },
         .signalled, .gone => {},
     }
-    return .{ .recipe = .recipe_remote_failed };
+    return .{ .recipe = remote_fail };
+}
+
+/// Sends the recipe and its lock to the registered host `name`, which checks them for its own
+/// architecture and keeps the recipe's disk, building it when it is not kept. What the host
+/// prints is written to `out`.
+fn buildOnHost(world: *const World, out: *Writer, data: []const u8, name: []const u8, recipe_name: []const u8, loaded: *const store.Loaded, paths: parse.RecipePaths) Error!?Failure {
+    const transfer: Transfer = .{ .source = loaded.source, .lock = loaded.lock_text, .paths = paths };
+    if (!transfer.valid()) return .{ .recipe = .recipe_transfer_invalid };
+    var hosts = switch (try calls.loadHosts(world.gpa, data)) {
+        .ok => |registry| registry,
+        .failed => |f| return f,
+    };
+    defer hosts.deinit();
+    const host = hosts.find(name) orelse return .unknown_host;
+    const command = [_][]const u8{ host.remote_ravine_path orelse "ravine", "recipe", "import-and-build", recipe_name, "--data", host.remote_data_dir orelse "" };
+    const words = if (host.remote_data_dir != null) command[0..] else command[0..4];
+    return runRemoteSsh(world, out, host.ssh_target, words, &transfer, .recipe_transfer_failed, .recipe_remote_refused, .recipe_remote_failed);
 }
 
 /// The words of `ravine computers setup <computer> <mode> --recipe=<recipe>` as a host runs
 /// them: each flag with its value in one word, so the whole is never more than a session takes.
-fn hostSetupWords(out: *[remote.words_max][]const u8, text: *[sys.path_max + store.name_max + 32]u8, computer: []const u8, mode: []const u8, recipe_name: []const u8, remote_data: ?[]const u8, json: bool) error{NameTooLong}![]const []const u8 {
+fn hostSetupWords(out: *[remote.words_max][]const u8, text: *[sys.path_max + store.name_max + 32]u8, computer: []const u8, mode: []const u8, recipe_name: []const u8, remote_data: ?[]const u8, remote_ravine: ?[]const u8, json: bool) error{NameTooLong}![]const []const u8 {
     var used: usize = 0;
     var n: usize = 0;
-    for ([_][]const u8{ "ravine", "computers", "setup", computer, mode }) |word| {
+    for ([_][]const u8{ remote_ravine orelse "ravine", "computers", "setup", computer, mode }) |word| {
         out[n] = word;
         n += 1;
     }
@@ -684,39 +700,8 @@ pub fn setupOnHost(world: *const World, data: []const u8, host_name: []const u8,
     const host = hosts.find(host_name) orelse return .unknown_host;
     var words_buf: [remote.words_max][]const u8 = undefined;
     var text_buf: [sys.path_max + store.name_max + 32]u8 = undefined;
-    const words = hostSetupWords(&words_buf, &text_buf, computer, mode, recipe_name, host.remote_data_dir, json) catch return .{ .recipe = .recipe_host_setup_failed };
-    const opts = calls.optionsFor(world, true);
-    const child = remote.spawn(opts.ssh_path, host.ssh_target, words, opts.ssh_connect_timeout_s) catch return .host_unreachable;
-    var reaped = false;
-    defer if (!reaped) {
-        sys.close(child.fd);
-        remote.reap(child.pid);
-    };
-    _ = c.shutdown(child.fd, c.SHUT.WR);
-    var buf: [4096]u8 = undefined;
-    var output_failed = false;
-    while (true) {
-        const n = sys.readSome(child.fd, &buf) catch return .{ .recipe = .recipe_host_setup_failed };
-        if (n == 0) break;
-        if (!output_failed) {
-            world.out.writeAll(buf[0..n]) catch |err| switch (err) {
-                error.WriteFailed => output_failed = true,
-            };
-        }
-    }
-    sys.close(child.fd);
-    const ended = remote.wait(child.pid);
-    reaped = true;
-    if (output_failed) return .output_failed;
-    switch (ended) {
-        .exited => |code| {
-            if (code == 0) return null;
-            if (code == 255 or code == 3) return .host_unreachable;
-            if (code == 1) return .{ .recipe = .recipe_host_setup_refused };
-        },
-        .signalled, .gone => {},
-    }
-    return .{ .recipe = .recipe_host_setup_failed };
+    const words = hostSetupWords(&words_buf, &text_buf, computer, mode, recipe_name, host.remote_data_dir, host.remote_ravine_path, json) catch return .{ .recipe = .recipe_host_setup_failed };
+    return runRemoteSsh(world, world.out, host.ssh_target, words, null, .recipe_host_setup_failed, .recipe_host_setup_refused, .recipe_host_setup_failed);
 }
 
 fn importAndBuild(world: *const World, registry: *const Registry, name: []const u8) Error!?Failure {
@@ -814,6 +799,42 @@ fn locateLocalVmPaths(arena: std.mem.Allocator, world: *const World, data: []con
     } };
 }
 
+/// Local VM build runner wiring shared by `resolveLocal` and `keep`.
+const LocalVm = struct {
+    delivery: helper_build.SshDeliver,
+    helper: helper_build.HelperBuildRunner,
+
+    fn init(self: *LocalVm, world: *const World, vm: *const LocalVmPaths) void {
+        self.delivery = .{
+            .build_data_dir = vm.build_data,
+            .base_dir = std.fs.path.dirname(vm.base) orelse ".",
+            .ravine_bin = vm.exe,
+            .ssh_path = calls.optionsFor(world, false).ssh_path,
+            .stopping = world.stop,
+        };
+        self.helper = .{
+            .cfg = .{
+                .build_data_dir = vm.build_data,
+                .helper_bin = vm.helper_bin,
+                .kernel_path = vm.kernel_path,
+                .libkrun_path = vm.libkrun_path,
+                .gvproxy_path = vm.gvproxy_path,
+                .deliver = self.delivery.deliver(),
+            },
+        };
+    }
+
+    fn config(self: *LocalVm, data: []const u8, world: *const World, vm: *const LocalVmPaths) builder.Config {
+        return .{
+            .data_dir = data,
+            .base_disk_path = vm.base,
+            .base_id = vm.base_id,
+            .runner = self.helper.runner(),
+            .stopping = world.stop,
+        };
+    }
+};
+
 fn resolveLocal(
     world: *const World,
     data: []const u8,
@@ -832,30 +853,9 @@ fn resolveLocal(
         .ok => |v| v,
         .failed => |f| return .{ .failed = f },
     };
-    var delivery: helper_build.SshDeliver = .{
-        .build_data_dir = vm.build_data,
-        .base_dir = std.fs.path.dirname(vm.base) orelse ".",
-        .ravine_bin = vm.exe,
-        .ssh_path = calls.optionsFor(world, false).ssh_path,
-        .stopping = world.stop,
-    };
-    var helper: helper_build.HelperBuildRunner = .{
-        .cfg = .{
-            .build_data_dir = vm.build_data,
-            .helper_bin = vm.helper_bin,
-            .kernel_path = vm.kernel_path,
-            .libkrun_path = vm.libkrun_path,
-            .gvproxy_path = vm.gvproxy_path,
-            .deliver = delivery.deliver(),
-        },
-    };
-    const cfg: builder.Config = .{
-        .data_dir = data,
-        .base_disk_path = vm.base,
-        .base_id = vm.base_id,
-        .runner = helper.runner(),
-        .stopping = world.stop,
-    };
+    var local_vm: LocalVm = undefined;
+    local_vm.init(world, &vm);
+    const cfg = local_vm.config(data, world, &vm);
     var vm_resolver: resolve.VmResolver = .{ .cfg = &cfg };
     if (world.building_recipe) |building| building.store(true, .release);
     defer if (world.building_recipe) |building| building.store(false, .release);
@@ -899,30 +899,9 @@ fn keep(world: *const World, data: []const u8, planned: *const preflight.Plan, r
         .ok => |v| v,
         .failed => |f| return f,
     };
-    var delivery: helper_build.SshDeliver = .{
-        .build_data_dir = vm.build_data,
-        .base_dir = std.fs.path.dirname(vm.base) orelse ".",
-        .ravine_bin = vm.exe,
-        .ssh_path = calls.optionsFor(world, false).ssh_path,
-        .stopping = world.stop,
-    };
-    var helper: helper_build.HelperBuildRunner = .{
-        .cfg = .{
-            .build_data_dir = vm.build_data,
-            .helper_bin = vm.helper_bin,
-            .kernel_path = vm.kernel_path,
-            .libkrun_path = vm.libkrun_path,
-            .gvproxy_path = vm.gvproxy_path,
-            .deliver = delivery.deliver(),
-        },
-    };
-    const cfg: builder.Config = .{
-        .data_dir = data,
-        .base_disk_path = vm.base,
-        .base_id = vm.base_id,
-        .runner = helper.runner(),
-        .stopping = world.stop,
-    };
+    var local_vm: LocalVm = undefined;
+    local_vm.init(world, &vm);
+    const cfg = local_vm.config(data, world, &vm);
     var report: builder.Report = .{};
     if (world.building_recipe) |building| building.store(true, .release);
     defer if (world.building_recipe) |building| building.store(false, .release);
@@ -1172,4 +1151,18 @@ test "runtimeAsset finds staged Linux VM assets in sibling ravine-vm directory" 
     defer gpa.free(found);
     var want_buf: sys.PathBuf = undefined;
     try std.testing.expectEqualStrings(try sys.pathZ(&want_buf, "{s}/vmlinux", .{vm_dir}), found);
+}
+
+test "hostSetupWords honors configured remote_ravine_path and defaults to ravine" {
+    var words_buf: [remote.words_max][]const u8 = undefined;
+    var text_buf: [sys.path_max + store.name_max + 32]u8 = undefined;
+    const default_words = try hostSetupWords(&words_buf, &text_buf, "api", "limited", "dev", "/srv/ravine", null, true);
+    try std.testing.expectEqualStrings("ravine", default_words[0]);
+    try std.testing.expectEqualStrings("--recipe=dev", default_words[5]);
+    try std.testing.expectEqualStrings("--data=/srv/ravine", default_words[6]);
+    try std.testing.expectEqualStrings("--json", default_words[7]);
+
+    const custom_words = try hostSetupWords(&words_buf, &text_buf, "api", "open", "dev", null, "/opt/bin/ravine", false);
+    try std.testing.expectEqualStrings("/opt/bin/ravine", custom_words[0]);
+    try std.testing.expectEqual(@as(usize, 6), custom_words.len);
 }

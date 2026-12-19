@@ -260,7 +260,7 @@ pub const FdWriter = struct {
     /// reader that does not read holds that write until `onAlarm` ends the process.
     fn put(self: *FdWriter, bytes: []const u8) Writer.Error!void {
         var rest = bytes;
-        if (stop.load(.acquire)) {
+        if (self.is_out and following.load(.acquire) and stop.load(.acquire)) {
             if (!self.mid_line) return;
             if (std.mem.indexOfScalar(u8, rest, '\n')) |end| rest = rest[0 .. end + 1];
         }
@@ -437,6 +437,44 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 test "engine follow ended while its output is inside a line exits 4, else 0" {
     try std.testing.expectEqual(@as(c_int, 4), alarmExit(true));
     try std.testing.expectEqual(@as(c_int, 0), alarmExit(false));
+}
+
+test "FdWriter suppresses new lines on stop only for stdout while following, never stderr" {
+    const testing = std.testing;
+    var fds: [2]sys.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer sys.close(fds[0]);
+    defer sys.close(fds[1]);
+
+    const prev_stop = stop.swap(true, .acq_rel);
+    const prev_following = following.swap(false, .acq_rel);
+    defer {
+        stop.store(prev_stop, .release);
+        following.store(prev_following, .release);
+    }
+
+    // With stop=true and following=false, both stderr and stdout still write normally.
+    var err_buf: [64]u8 = undefined;
+    var err_w: FdWriter = .init(fds[1], &err_buf);
+    try err_w.interface.writeAll("cancelled\n");
+    try err_w.interface.flush();
+
+    var out_buf: [64]u8 = undefined;
+    var out_w: FdWriter = .init(fds[1], &out_buf);
+    out_w.is_out = true;
+    try out_w.interface.writeAll("non-follow\n");
+    try out_w.interface.flush();
+
+    // With stop=true and following=true, stderr still writes while stdout drops new lines.
+    following.store(true, .release);
+    try err_w.interface.writeAll("err-while-follow\n");
+    try err_w.interface.flush();
+    try out_w.interface.writeAll("dropped\n");
+    try out_w.interface.flush();
+
+    var got: [128]u8 = undefined;
+    const n = try sys.readSome(fds[0], &got);
+    try testing.expectEqualStrings("cancelled\nnon-follow\nerr-while-follow\n", got[0..n]);
 }
 
 test "early failures before argument parsing exit 2 in text and JSON" {

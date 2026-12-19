@@ -531,16 +531,16 @@ pub const Root = struct {
 
 /// The name under which `parent` holds the file `child` is, found by device and inode.
 fn nameOf(gpa: std.mem.Allocator, parent: Fd, child: Meta, max: u32) error{ OutOfMemory, NotThere }![]u8 {
-    const names = listNames(gpa, parent, max) catch |err| switch (err) {
+    var slab: NameSlab = .{};
+    defer slab.deinit(gpa);
+    const listed = listInto(&slab, gpa, parent, max, false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SourceUnreadable, error.TooLarge, error.SourceChanged, error.NothingToImport, error.Stopping, error.WriteFailed => return error.NotThere,
     };
-    defer freeNames(gpa, names);
-    var zb: [1024]u8 = undefined;
-    for (names) |name| {
-        const z = std.fmt.bufPrintSentinel(&zb, "{s}", .{name}, 0) catch continue;
+    for (slab.spans.items[listed.start..listed.end]) |span| {
+        const z = slab.nameZ(span);
         const m = statAt(parent, z.ptr) catch continue;
-        if (m.dev == child.dev and m.ino == child.ino) return gpa.dupe(u8, name);
+        if (m.dev == child.dev and m.ino == child.ino) return gpa.dupe(u8, z);
     }
     return error.NotThere;
 }
@@ -893,8 +893,51 @@ fn isGitConfigFile(path: []const u8, fold: bool, limits: Limits) bool {
     return placeOf(fd, m, limits.depth).gitdir;
 }
 
-/// The names in the folder open on `fd`, sorted bytewise.
-fn listNames(gpa: std.mem.Allocator, fd: Fd, max: u32) Error![][]u8 {
+const NameSpan = struct { off: u32, len: u32 };
+
+/// Reusable contiguous buffer of null-terminated directory entry names, shrunk back on directory
+/// exit so deep walks avoid per-entry heap allocations.
+const NameSlab = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    spans: std.ArrayList(NameSpan) = .empty,
+
+    const Mark = struct { bytes: usize, spans: usize };
+
+    fn deinit(self: *NameSlab, gpa: std.mem.Allocator) void {
+        self.bytes.deinit(gpa);
+        self.spans.deinit(gpa);
+    }
+
+    fn mark(self: *const NameSlab) Mark {
+        return .{ .bytes = self.bytes.items.len, .spans = self.spans.items.len };
+    }
+
+    fn popTo(self: *NameSlab, m: Mark) void {
+        self.bytes.shrinkRetainingCapacity(m.bytes);
+        self.spans.shrinkRetainingCapacity(m.spans);
+    }
+
+    fn nameZ(self: *const NameSlab, s: NameSpan) [:0]const u8 {
+        return self.bytes.items[s.off .. s.off + s.len :0];
+    }
+};
+
+/// Special Git-related entry names observed while reading a directory, avoiding speculative
+/// negative `fstatat` probes on ordinary directories.
+const DirPresence = struct {
+    dot_git: bool = false,
+    gitignore: bool = false,
+    head: bool = false,
+    commondir: bool = false,
+    objects: bool = false,
+    refs: bool = false,
+};
+
+const ListedDir = struct { start: usize, end: usize, has: DirPresence };
+
+/// Reads the names in the folder open on `fd` into `slab`, sorted bytewise, recording whether
+/// Git marker entries are present.
+fn listInto(slab: *NameSlab, gpa: std.mem.Allocator, fd: Fd, max: u32, fold: bool) Error!ListedDir {
     const d = c.dup(fd);
     if (d < 0) return error.SourceUnreadable;
     const dir = c.fdopendir(d) orelse {
@@ -905,11 +948,10 @@ fn listNames(gpa: std.mem.Allocator, fd: Fd, max: u32) Error![][]u8 {
     // The copy shares its offset with `fd`: the listing starts at the beginning however often
     // the folder was read before.
     c.rewinddir(dir);
-    var names: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (names.items) |n| gpa.free(n);
-        names.deinit(gpa);
-    }
+    const m = slab.mark();
+    errdefer slab.popTo(m);
+    var has: DirPresence = .{};
+    var count: u32 = 0;
     while (true) {
         // `readdir` returns null both at the end and on a failure; only errno tells them apart.
         c._errno().* = 0;
@@ -921,24 +963,34 @@ fn listNames(gpa: std.mem.Allocator, fd: Fd, max: u32) Error![][]u8 {
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
         // A name never holds a slash: one that does is no name this walk can trust.
         if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return error.SourceUnreadable;
-        if (names.items.len >= max) return error.TooLarge;
-        const copy = try gpa.dupe(u8, name);
-        names.append(gpa, copy) catch |err| {
-            gpa.free(copy);
-            return err;
-        };
+        if (count >= max) return error.TooLarge;
+        count += 1;
+        if (sameName(name, ".git", fold)) {
+            has.dot_git = true;
+        } else if (sameName(name, ".gitignore", fold)) {
+            has.gitignore = true;
+        } else if (sameName(name, "HEAD", fold)) {
+            has.head = true;
+        } else if (sameName(name, "commondir", fold)) {
+            has.commondir = true;
+        } else if (sameName(name, "objects", fold)) {
+            has.objects = true;
+        } else if (sameName(name, "refs", fold)) {
+            has.refs = true;
+        }
+        const off = std.math.cast(u32, slab.bytes.items.len) orelse return error.TooLarge;
+        const len = std.math.cast(u32, name.len) orelse return error.TooLarge;
+        try slab.bytes.ensureUnusedCapacity(gpa, name.len + 1);
+        slab.bytes.appendSliceAssumeCapacity(name);
+        slab.bytes.appendAssumeCapacity(0);
+        try slab.spans.append(gpa, .{ .off = off, .len = len });
     }
-    std.mem.sort([]u8, names.items, {}, struct {
-        fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
+    std.mem.sort(NameSpan, slab.spans.items[m.spans..], slab.bytes.items, struct {
+        fn lt(buf: []const u8, a: NameSpan, b: NameSpan) bool {
+            return std.mem.lessThan(u8, buf[a.off..][0..a.len], buf[b.off..][0..b.len]);
         }
     }.lt);
-    return names.toOwnedSlice(gpa);
-}
-
-fn freeNames(gpa: std.mem.Allocator, names: [][]u8) void {
-    for (names) |n| gpa.free(n);
-    gpa.free(names);
+    return .{ .start = m.spans, .end = slab.spans.items.len, .has = has };
 }
 
 /// Where a folder sits with regard to Git's own files.
@@ -951,10 +1003,11 @@ const Place = struct {
     /// A folder named `git`, as `$XDG_CONFIG_HOME/git`: its `config` is the user's Git config.
     git_named: bool = false,
 
-    /// The place of the folder `name` below this one, open on `fd`.
-    fn child(p: Place, name: []const u8, fold: bool, fd: Fd) Place {
+    /// The place of the folder `name` below this one, before its entries are inspected for
+    /// `isGitDir` inside `walkDir`.
+    fn childPending(p: Place, name: []const u8, fold: bool) Place {
         const is_dot_git = sameName(name, ".git", fold);
-        return .{ .dot_git = p.dot_git or is_dot_git, .gitdir = p.gitdir or is_dot_git or isGitDir(fd), .git_named = sameName(name, "git", fold) };
+        return .{ .dot_git = p.dot_git or is_dot_git, .gitdir = p.gitdir or is_dot_git, .git_named = sameName(name, "git", fold) };
     }
 
     /// Whether the file `name` here is a Git config, sent without its credentials: a Git
@@ -1032,14 +1085,21 @@ const Resolver = struct {
             .symlink => {
                 r.hops += 1;
                 if (r.hops > hops_max) return error.Leaves;
-                const lb = try r.gpa.alloc(u8, 4096);
-                defer r.gpa.free(lb);
-                const n = c.readlinkat(dir, z.ptr, lb.ptr, lb.len);
+                var stack_lb: [1024]u8 = undefined;
+                const n = c.readlinkat(dir, z.ptr, &stack_lb, stack_lb.len);
                 if (n < 0) return error.Leaves;
                 const len: usize = @intCast(n);
-                if (len >= lb.len) return error.Leaves;
-                // Read from the link's own folder, where the walk stands now.
-                return r.follow(lb[0..len]);
+                if (len < stack_lb.len) {
+                    // Read from the link's own folder, where the walk stands now.
+                    return r.follow(stack_lb[0..len]);
+                }
+                const lb = try r.gpa.alloc(u8, 4096);
+                defer r.gpa.free(lb);
+                const n2 = c.readlinkat(dir, z.ptr, lb.ptr, lb.len);
+                if (n2 < 0) return error.Leaves;
+                const len2: usize = @intCast(n2);
+                if (len2 >= lb.len) return error.Leaves;
+                return r.follow(lb[0..len2]);
             },
             .directory => {
                 if (m.dev != r.dev) return r.asText();
@@ -1079,12 +1139,15 @@ const Walker = struct {
     scope_first: usize = 0,
     /// The folders being walked, the root first: where a link's text is read from.
     dirs: std.ArrayList(Fd) = .empty,
+    /// Reusable slab holding null-terminated names across directories.
+    names: NameSlab = .{},
 
     fn deinit(w: *Walker) void {
         w.path.deinit(w.gpa);
         w.full.deinit(w.gpa);
         w.set.deinit();
         w.dirs.deinit(w.gpa);
+        w.names.deinit(w.gpa);
     }
 
     fn checkStop(w: *Walker) Error!void {
@@ -1163,9 +1226,16 @@ const Walker = struct {
         }
         try w.dirs.append(w.gpa, fd);
         defer _ = w.dirs.pop();
-        if (!place.dot_git) {
+        const slab_mark = w.names.mark();
+        defer w.names.popTo(slab_mark);
+        const listed = try listInto(&w.names, w.gpa, fd, w.opts.limits.entries, w.root.fold);
+        var dir_place = place;
+        if (!dir_place.gitdir and listed.has.head and (listed.has.commondir or (listed.has.objects and listed.has.refs))) {
+            if (isGitDir(fd)) dir_place.gitdir = true;
+        }
+        if (!dir_place.dot_git) {
             // The top of a repository starts a scope of its own; above the root, `Root` read it.
-            if (hasEntry(fd, ".git")) {
+            if (listed.has.dot_git) {
                 w.scope_offset = if (w.full.items.len == 0) 0 else w.full.items.len + 1;
                 w.scope_first = w.set.patterns.items.len;
                 if (try readInfoExclude(w.gpa, fd, w.opts.limits.ignore_file)) |bytes| {
@@ -1173,15 +1243,19 @@ const Walker = struct {
                     try w.push("", bytes);
                 }
             }
-            if (try readPatternFile(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file)) |bytes| {
-                defer w.gpa.free(bytes);
-                const base = if (w.full.items.len > w.scope_offset) w.full.items[w.scope_offset..] else "";
-                try w.push(base, bytes);
+            if (listed.has.gitignore) {
+                if (try readPatternFile(w.gpa, fd, ".gitignore", w.opts.limits.ignore_file)) |bytes| {
+                    defer w.gpa.free(bytes);
+                    const base = if (w.full.items.len > w.scope_offset) w.full.items[w.scope_offset..] else "";
+                    try w.push(base, bytes);
+                }
             }
         }
-        const names = try listNames(w.gpa, fd, w.opts.limits.entries);
-        defer freeNames(w.gpa, names);
-        for (names) |name| try w.entry(fd, name, depth, place);
+        var idx = listed.start;
+        while (idx < listed.end) : (idx += 1) {
+            const span = w.names.spans.items[idx];
+            try w.entry(fd, span, depth, dir_place);
+        }
     }
 
     fn push(w: *Walker, base: []const u8, bytes: []const u8) Error!void {
@@ -1191,19 +1265,20 @@ const Walker = struct {
         };
     }
 
-    fn entry(w: *Walker, dir: Fd, name: []const u8, depth: u32, place: Place) Error!void {
+    fn entry(w: *Walker, dir: Fd, span: NameSpan, depth: u32, place: Place) Error!void {
         try w.checkStop();
         switch (w.mode) {
             .stream => if (w.opts.hooks.between) |h| h(w.opts.hooks.ctx),
             .plan => {},
         }
+        const z = w.names.nameZ(span);
+        const name: []const u8 = z;
         const fold = w.root.fold;
         if (!w.opts.include_env and isEnvName(name, fold)) {
             w.summary.skipped_env += 1;
             return;
         }
-        var zb: [1024]u8 = undefined;
-        const z = std.fmt.bufPrintSentinel(&zb, "{s}", .{name}, 0) catch return error.TooLarge;
+        if (name.len >= 1024) return error.TooLarge;
         const meta = statAt(dir, z.ptr) catch |err| switch (err) {
             error.NotFound => return error.SourceChanged,
             error.AccessDenied => {
@@ -1252,7 +1327,8 @@ const Walker = struct {
                 w.summary.dirs += 1;
                 if (!place.dot_git and sameName(name, ".git", fold)) w.summary.repositories +|= 1;
                 try w.header(.{ .path = w.path.items, .kind = .directory, .mode = now.mode, .mtime = mtimeOf(now) });
-                try w.walkDir(sub, depth + 1, place.child(name, fold, sub));
+                const child_place = place.childPending(name, fold);
+                try w.walkDir(sub, depth + 1, child_place);
             },
             .file => try w.sendFile(dir, meta, z, name, place),
             .symlink => {
@@ -1297,8 +1373,9 @@ const Walker = struct {
 
     /// Sends a regular file: `z` named under `dir`, or `dir` itself, open, when `z` is null.
     fn sendFile(w: *Walker, dir: Fd, meta: Meta, z: ?[:0]const u8, name: []const u8, place: Place) Error!void {
+        const git_config = if (z == null) w.root.git_config else place.gitConfig(name, w.root.fold);
         switch (w.mode) {
-            .plan => {
+            .plan => if (!git_config or !w.opts.https_remotes) {
                 try w.count(meta.size);
                 w.summary.files += 1;
                 return;
@@ -1332,7 +1409,6 @@ const Walker = struct {
                 return;
             }
         }
-        const git_config = if (z == null) w.root.git_config else place.gitConfig(name, w.root.fold);
         if (git_config) {
             const bytes = readWhole(w.gpa, fd, before, w.opts.limits.ignore_file) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1347,6 +1423,10 @@ const Walker = struct {
             w.summary.credentials_removed +|= scanned.credentials_removed;
             try w.count(scanned.text.len);
             w.summary.files += 1;
+            switch (w.mode) {
+                .plan => return,
+                .stream => {},
+            }
             try w.header(.{ .path = w.path.items, .kind = .file, .mode = before.mode, .mtime = mtimeOf(before), .size = scanned.text.len });
             try w.data(scanned.text);
             try w.pad(scanned.text.len);
@@ -1446,8 +1526,10 @@ fn walkToWith(gpa: std.mem.Allocator, source: []const u8, opts: *const Options) 
     var out: Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const summary = try stream(gpa, &root, opts, &out.writer);
-    // The plan counts by `fstatat` alone: what the stream sends is never more.
+    // The plan counts by `fstatat` (and rewritten Git configs when `https_remotes` is enabled):
+    // what the stream sends is never more.
     try testing.expect(summary.files + summary.dirs + summary.links <= p.entries);
+    try testing.expect(summary.bytes <= p.bytes);
     try testing.expect(summary.repositories == p.summary.repositories);
     return .{ .summary = summary, .archive = out.toOwnedSlice() catch return error.OutOfMemory, .gpa = gpa };
 }
@@ -1983,6 +2065,19 @@ test "walk FIFO, swap, grow, env, ignore, Git config, repository count and Apple
             var got: std.StringArrayHashMapUnmanaged(Got) = .empty;
             try extract(&tmp, walked.archive, "out", &got);
             try testing.expect(std.mem.indexOf(u8, got.get(".git/config").?.data, "url = https://h/x") != null);
+            // Bug 10: `plan` accounts for `https_remotes` growth (`git@h:o/r` -> `https://h/o/r`
+            // adds 4 bytes per remote) so `plan.bytes` matches `stream` and enforces `limits.bytes`.
+            _ = try tmp.mkdir("grow");
+            _ = try tmp.mkdir("grow/.git");
+            const cfg_raw = "[remote \"origin\"]\n\turl = git@github.com:o/r.git\n";
+            _ = try tmp.writeFile("grow/.git/config", cfg_raw);
+            const grow_opts: Options = .{ .https_remotes = true };
+            var grow_root = try Root.open(testing.allocator, try tmp.path("grow"), &grow_opts);
+            defer grow_root.close();
+            const grow_plan = try plan(testing.allocator, &grow_root, &grow_opts);
+            try testing.expectEqual(@as(u64, cfg_raw.len + 4), grow_plan.bytes);
+            const tight_opts: Options = .{ .https_remotes = true, .limits = .{ .bytes = cfg_raw.len + 2 } };
+            try testing.expectError(error.TooLarge, plan(testing.allocator, &grow_root, &tight_opts));
         }
 
         fn countsGitRepositories() !void {
