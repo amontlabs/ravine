@@ -202,11 +202,36 @@ const Reader = struct {
         halves: bool,
     };
 
+    /// How many bytes at the start of `text` are plain JSON string ASCII (`0x20..0x7f` excluding
+    /// `"` and `\`).
+    fn plainAsciiRun(text: []const u8) usize {
+        const V = @Vector(16, u8);
+        var i: usize = 0;
+        while (i + 16 <= text.len) : (i += 16) {
+            const v: V = text[i..][0..16].*;
+            const special = @intFromBool(v < @as(V, @splat(0x20))) |
+                @intFromBool(v >= @as(V, @splat(0x80))) |
+                @intFromBool(v == @as(V, @splat('"'))) |
+                @intFromBool(v == @as(V, @splat('\\')));
+            if (@reduce(.Or, special) != 0) break;
+        }
+        while (i < text.len) : (i += 1) {
+            const ch = text[i];
+            if (ch < 0x20 or ch >= 0x80 or ch == '"' or ch == '\\') break;
+        }
+        return i;
+    }
+
     /// A string, its escapes resolved into `buf`, as much of it as fits.
     fn string(r: *Reader, buf: []u8) Error!Str {
         try r.take('"');
         var out: Str = .{ .len = 0, .whole = true, .halves = false };
         while (true) {
+            const plain = plainAsciiRun(r.text[r.at..]);
+            if (plain > 0) {
+                put(buf, &out, r.text[r.at..][0..plain]);
+                r.at += plain;
+            }
             const ch = r.peek() orelse return error.NotJson;
             switch (ch) {
                 '"' => {

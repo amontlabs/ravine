@@ -26,32 +26,18 @@ pub const Verdict = enum {
 
 pub const Cut = enum { none, value_found, not_decodable, too_large };
 
-pub const Guard = struct {
-    dec: decode.Decoder,
+/// The six detectors run over any compressed payload (HTTP replies and WebSocket messages):
+/// plain decoded bytes, raw compressed bytes (for stored/metadata fields), and the four decoded
+/// escape/hex views. Reusable across messages via `reset`.
+pub const SecretDetectors = struct {
     det: redact.Detector,
-    /// The same search over the bytes as they came, before decoding. A coding carries bytes its
-    /// decoder steps over (a gzip name, comment or extra field, a zstd skippable frame, brotli
-    /// metadata) and bytes it stores as they are (a zstd raw block or raw literals). A program
-    /// reads them all; none of them reaches `det`.
     raw: redact.Detector,
-    /// The decoded copy as a reader decodes it again: percent, JSON and HTML escapes, and lines
-    /// an event stream cut (`escaped.zig`).
     esc: escaped.Detector,
-    /// The view of a second reader, which reads an escape again inside the first's view: a URL
-    /// in JSON, JSON in JSON or in a URL.
     esc2: escaped.Detector,
-    /// The decoded copy as a reader of hex reads it: a value echoed in hex, in either case.
     hex: escaped.Detector,
-    /// The same, its pairs read one digit later.
     hex_odd: escaped.Detector,
-    scratch: []u8,
-    cut: Cut = .none,
 
-    pub const scratch_len = 64 * 1024;
-
-    pub fn init(gpa: std.mem.Allocator, set: *const redact.Set, coding: decode.Coding, limit: u64) (decode.Error || error{OutOfMemory})!Guard {
-        var dec = try decode.Decoder.init(coding, limit);
-        errdefer dec.deinit();
+    pub fn init(gpa: std.mem.Allocator, set: *const redact.Set) error{OutOfMemory}!SecretDetectors {
         var det = try redact.Detector.init(gpa, set);
         errdefer det.deinit(gpa);
         var raw = try redact.Detector.init(gpa, set);
@@ -62,28 +48,85 @@ pub const Guard = struct {
         errdefer esc2.deinit(gpa);
         var hex = try escaped.Detector.init(gpa, set, .{ .hex = true });
         errdefer hex.deinit(gpa);
-        var hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
-        errdefer hex_odd.deinit(gpa);
+        const hex_odd = try escaped.Detector.init(gpa, set, .{ .hex = true, .hex_odd = true });
+        return .{ .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd };
+    }
+
+    pub fn deinit(d: *SecretDetectors, gpa: std.mem.Allocator) void {
+        d.raw.deinit(gpa);
+        d.esc.deinit(gpa);
+        d.esc2.deinit(gpa);
+        d.hex.deinit(gpa);
+        d.hex_odd.deinit(gpa);
+        d.det.deinit(gpa);
+        d.* = undefined;
+    }
+
+    pub fn reset(d: *SecretDetectors) void {
+        d.det.reset();
+        d.raw.reset();
+        d.esc.reset();
+        d.esc2.reset();
+        d.hex.reset();
+        d.hex_odd.reset();
+    }
+
+    pub fn feedPlain(d: *SecretDetectors, bytes: []const u8) void {
+        d.det.feed(bytes);
+        d.esc.feed(bytes);
+        d.esc2.feed(bytes);
+        d.hex.feed(bytes);
+        d.hex_odd.feed(bytes);
+    }
+
+    pub fn feedRaw(d: *SecretDetectors, bytes: []const u8) void {
+        d.raw.feed(bytes);
+    }
+
+    pub fn finish(d: *SecretDetectors) void {
+        d.esc.finish();
+        d.esc2.finish();
+        d.hex.finish();
+        d.hex_odd.finish();
+    }
+
+    pub fn found(d: *const SecretDetectors) bool {
+        return d.det.found.count() > 0 or d.raw.found.count() > 0 or
+            d.esc.foundAny() or d.esc2.foundAny() or d.hex.foundAny() or d.hex_odd.foundAny();
+    }
+
+    pub fn pending(d: *const SecretDetectors) bool {
+        return d.det.pending() or d.raw.pending() or
+            d.esc.pending() or d.esc2.pending() or d.hex.pending() or d.hex_odd.pending();
+    }
+};
+
+pub const Guard = struct {
+    dec: decode.Decoder,
+    detectors: SecretDetectors,
+    scratch: []u8,
+    cut: Cut = .none,
+
+    pub const scratch_len = 64 * 1024;
+
+    pub fn init(gpa: std.mem.Allocator, set: *const redact.Set, coding: decode.Coding, limit: u64) (decode.Error || error{OutOfMemory})!Guard {
+        var dec = try decode.Decoder.init(coding, limit);
+        errdefer dec.deinit();
+        var detectors = try SecretDetectors.init(gpa, set);
+        errdefer detectors.deinit(gpa);
         const scratch = try gpa.alloc(u8, scratch_len);
-        return .{ .dec = dec, .det = det, .raw = raw, .esc = esc, .esc2 = esc2, .hex = hex, .hex_odd = hex_odd, .scratch = scratch };
+        return .{ .dec = dec, .detectors = detectors, .scratch = scratch };
     }
 
     pub fn deinit(g: *Guard, gpa: std.mem.Allocator) void {
         // The decoded copy may hold a value.
         std.crypto.secureZero(u8, g.scratch);
         gpa.free(g.scratch);
-        g.raw.deinit(gpa);
-        g.esc.deinit(gpa);
-        g.esc2.deinit(gpa);
-        g.hex.deinit(gpa);
-        g.hex_odd.deinit(gpa);
-        g.det.deinit(gpa);
+        g.detectors.deinit(gpa);
         g.dec.deinit();
         g.* = undefined;
     }
 
-    /// Takes the next bytes of the reply's content, as the host sent them. What they decode to
-    /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
     /// Whether the reply is cut, for whatever reason.
     pub fn isCut(g: *const Guard) bool {
         return switch (g.cut) {
@@ -92,9 +135,11 @@ pub const Guard = struct {
         };
     }
 
+    /// Takes the next bytes of the reply's content, as the host sent them. What they decode to
+    /// goes to `sink.plain(bytes)`, for whoever reads the reply's content.
     pub fn content(g: *Guard, bytes: []const u8, sink: anytype) void {
         if (g.isCut()) return;
-        var tee: Tee(@TypeOf(sink)) = .{ .det = &g.det, .esc = &g.esc, .esc2 = &g.esc2, .hex = &g.hex, .hex_odd = &g.hex_odd, .sink = sink };
+        var tee: Tee(@TypeOf(sink)) = .{ .detectors = &g.detectors, .sink = sink };
         g.dec.feed(bytes, g.scratch, &tee) catch |err| {
             g.cut = switch (err) {
                 error.TooLarge => .too_large,
@@ -102,24 +147,16 @@ pub const Guard = struct {
             };
             return;
         };
-        g.raw.feed(bytes);
-        if (g.det.found.count() > 0 or g.esc.foundAny() or g.esc2.foundAny() or g.hex.foundAny() or g.hex_odd.foundAny() or g.raw.found.count() > 0) g.cut = .value_found;
+        g.detectors.feedRaw(bytes);
+        if (g.detectors.found()) g.cut = .value_found;
     }
 
     fn Tee(comptime Sink: type) type {
         return struct {
-            det: *redact.Detector,
-            esc: *escaped.Detector,
-            esc2: *escaped.Detector,
-            hex: *escaped.Detector,
-            hex_odd: *escaped.Detector,
+            detectors: *SecretDetectors,
             sink: Sink,
             pub fn plain(t: *@This(), bytes: []const u8) void {
-                t.det.feed(bytes);
-                t.esc.feed(bytes);
-                t.esc2.feed(bytes);
-                t.hex.feed(bytes);
-                t.hex_odd.feed(bytes);
+                t.detectors.feedPlain(bytes);
                 t.sink.plain(bytes);
             }
         };
@@ -127,7 +164,7 @@ pub const Guard = struct {
 
     pub fn verdict(g: *const Guard) Verdict {
         if (g.isCut()) return .cut;
-        return if (g.det.pending() or g.raw.pending() or g.esc.pending() or g.esc2.pending() or g.hex.pending() or g.hex_odd.pending()) .hold else .forward;
+        return if (g.detectors.pending()) .hold else .forward;
     }
 
     /// The reply's content ended. What was held goes on, unless the reply is cut. A coded stream
@@ -136,11 +173,8 @@ pub const Guard = struct {
     /// literals may hold a value as it is).
     pub fn finish(g: *Guard) Verdict {
         if (!g.isCut()) {
-            g.esc.finish();
-            g.esc2.finish();
-            g.hex.finish();
-            g.hex_odd.finish();
-            if (g.esc.foundAny() or g.esc2.foundAny() or g.hex.foundAny() or g.hex_odd.foundAny()) g.cut = .value_found;
+            g.detectors.finish();
+            if (g.detectors.found()) g.cut = .value_found;
         }
         if (!g.isCut() and !g.dec.atEnd()) g.cut = .not_decodable;
         return if (g.isCut()) .cut else .forward;

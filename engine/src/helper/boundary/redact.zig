@@ -50,6 +50,11 @@ pub const Removals = struct {
         r.note(secret, .escaped, at, len);
     }
 
+    pub fn merge(r: *Removals, other: *const Removals) void {
+        for (other.slice()) |x| r.note(x.secret, x.kind, x.at, x.len);
+        r.more += other.more;
+    }
+
     /// Notes that `len` bytes at `at` were found. Windows that touch or overlap are one removal.
     /// A value in base64 with no `+`, `/`, `-` or `_` in it reads the same in both alphabets:
     /// found as both, it is one removal.
@@ -76,10 +81,13 @@ const Extent = struct { at: u64, off: u32, len: u32 };
 pub const Redactor = struct {
     set: *const Set,
     m: match.Matcher,
-    /// The same search over two readers' views of the content (`escaped.zig`): one reader's, and
-    /// a second one's that reads an escape again inside the first's view. A value written with
-    /// escapes is replaced by `*` over every byte it was written with, escapes included.
+    /// The same search over readers' views of the content (`escaped.zig`): one reader's, a
+    /// second one's that reads an escape again inside the first's view (activated lazily once a
+    /// nested-escape trigger appears), and two hex views.
     views: [view_count]View,
+    /// Whether `views[1]` (nested escapes) has been activated; before activation it is identical
+    /// to `views[0]` and skipped completely.
+    nest_active: bool = false,
     /// The last content bytes before the piece being searched, as they came: to tell whether a
     /// value's public prefix stood before a removal (`match.Set.publicBefore`).
     recent: [32]u8 = undefined,
@@ -104,7 +112,28 @@ pub const Redactor = struct {
         HeldTooMuch,
     };
 
-    const ViewByte = struct { from: u64, to: u64, escaped: bool };
+    const ViewByte = packed struct(u64) {
+        from: u56,
+        len: u7,
+        escaped: bool,
+
+        comptime {
+            std.debug.assert(@sizeOf(ViewByte) == 8);
+            std.debug.assert(unescape.Unescaper.text_per_byte <= std.math.maxInt(u7));
+        }
+
+        fn make(from: u64, to_pos: u64, escaped: bool) ViewByte {
+            return .{
+                .from = @intCast(from),
+                .len = @intCast(to_pos - from),
+                .escaped = escaped,
+            };
+        }
+
+        fn to(b: ViewByte) u64 {
+            return @as(u64, b.from) + b.len;
+        }
+    };
 
     /// The readers whose views are searched: one reader's, a second that reads an escape again
     /// inside the first's view, and a reader of hex.
@@ -113,12 +142,14 @@ pub const Redactor = struct {
 
     /// One reader's view of the content and its search.
     const View = struct {
+        const batch_len = 4096;
+
         un: unescape.Unescaper,
         vm: match.Matcher,
         /// For the last `map.len` bytes of the view: the content they came from.
         map: []ViewByte,
         total: u64 = 0,
-        batch: [512]u8 = undefined,
+        batch: [batch_len]u8 = undefined,
         len: usize = 0,
 
         fn init(set: *const Set, verifiers: []match.Verifier, map: []ViewByte, opts: unescape.Options) View {
@@ -135,22 +166,23 @@ pub const Redactor = struct {
     const ViewFeed = struct {
         r: *Redactor,
         v: *View,
-        pub fn view(f: *ViewFeed, b: u8, from: u64, to: u64, escaped: bool) void {
+        pub fn view(f: *ViewFeed, b: u8, from: u64, to_pos: u64, escaped: bool) void {
             const v = f.v;
-            v.map[@intCast((v.total + v.len) & (v.map.len - 1))] = .{ .from = from, .to = to, .escaped = escaped };
+            v.map[@intCast((v.total + v.len) & (v.map.len - 1))] = ViewByte.make(from, to_pos, escaped);
             v.batch[v.len] = b;
             v.len += 1;
             if (v.len == v.batch.len) f.r.flushView(v);
         }
-        pub fn viewRun(f: *ViewFeed, run: []const u8, from: u64, dropped: bool) void {
+        fn emitSlice(f: *ViewFeed, run: []const u8, from: u64, dropped: bool) void {
             const v = f.v;
             const m = v.map.len - 1;
             var k: usize = 0;
             while (k < run.len) {
                 const n = @min(run.len - k, v.batch.len - v.len);
+                const base_pos = v.total + v.len;
                 for (0..n) |j| {
                     const at = from + k + j;
-                    v.map[@intCast((v.total + v.len + j) & m)] = .{ .from = at, .to = at + 1, .escaped = dropped and k + j == 0 };
+                    v.map[@intCast((base_pos + j) & m)] = ViewByte.make(at, at + 1, dropped and k + j == 0);
                 }
                 @memcpy(v.batch[v.len..][0..n], run[k..][0..n]);
                 v.len += n;
@@ -158,7 +190,68 @@ pub const Redactor = struct {
                 if (v.len == v.batch.len) f.r.flushView(v);
             }
         }
+        pub fn viewRun(f: *ViewFeed, run: []const u8, from: u64, dropped: bool) void {
+            // Any match completely inside `run[1..]` has zero escaped bytes and is ignored by
+            // `ViewSink.mask` (handled directly by `r.m`). Feed only the leading and trailing
+            // `holdMax` boundary margins when a plain run exceeds both margins.
+            const margin = f.r.set.holdMax();
+            if (run.len > 2 * margin + 1) {
+                const v = f.v;
+                f.emitSlice(run[0..margin], from, dropped);
+                f.r.flushView(v);
+                const skip = run.len - (2 * margin + 1);
+                v.total += skip;
+                v.vm.total += skip;
+                v.vm.tail_len = 0;
+                v.vm.trail_len = 0;
+                if (match.isWhole(f.r.set.mode)) {
+                    for (v.vm.verifiers) |*ver| ver.active = false;
+                }
+                const tail_off = run.len - (margin + 1);
+                f.emitSlice(run[tail_off..], from + tail_off, false);
+                return;
+            }
+            f.emitSlice(run, from, dropped);
+        }
     };
+
+    /// Whether `pending ++ bytes` can decode to `%`, `\`, or `&` in `escape1`, which is the only
+    /// case where `views[1]` (`nest = true`) can ever diverge from `views[0]`.
+    fn couldDecodeNestedTrigger(pending: []const u8, bytes: []const u8) bool {
+        if (pending.len > 0 and (pending[0] == '%' or pending[0] == '\\' or pending[0] == '&')) return true;
+        for (bytes, 0..) |ch, i| {
+            const next = if (i + 1 < bytes.len) bytes[i + 1] else 0;
+            const hit = switch (ch) {
+                '%' => next == 0 or next == '2' or next == '5',
+                '\\' => next == 0 or next == '\\' or next == 'x' or next == 'u',
+                '&' => next == 0 or next == '#' or next == 'a' or next == 'A' or next == 'p' or next == 'b',
+                else => false,
+            };
+            if (hit) return true;
+        }
+        return false;
+    }
+
+    fn activateNest(r: *Redactor) void {
+        const v0 = &r.views[0];
+        const v1 = &r.views[1];
+        const v1_verifiers = v1.vm.verifiers;
+        const v1_map = v1.map;
+        v1.un = v0.un;
+        v1.un.opts.nest = true;
+        v1.vm = v0.vm;
+        v1.vm.verifiers = v1_verifiers;
+        @memcpy(v1_verifiers, v0.vm.verifiers);
+        v1.total = v0.total;
+        v1.len = 0;
+        const m = v0.map.len - 1;
+        var pos = v0.vm.holdFrom();
+        while (pos < v0.total) : (pos += 1) {
+            const slot: usize = @intCast(pos & m);
+            v1_map[slot] = v0.map[slot];
+        }
+        r.nest_active = true;
+    }
 
     /// `feed_max` is the most bytes given between two calls of `consume`.
     pub fn init(gpa: std.mem.Allocator, set: *const Set, feed_max: usize) error{OutOfMemory}!Redactor {
@@ -173,7 +266,7 @@ pub const Redactor = struct {
         const n = set.forms.len;
         const verifiers = try gpa.alloc(match.Verifier, (1 + view_count) * n);
         errdefer gpa.free(verifiers);
-        const map_len = std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + 600);
+        const map_len = std.math.ceilPowerOfTwoAssert(usize, set.holdMax() + View.batch_len + 64);
         const maps = try gpa.alloc(ViewByte, view_count * map_len);
         var views: [view_count]View = undefined;
         for (&views, view_options, 0..) |*v, opts, k| v.* = View.init(set, verifiers[(1 + k) * n ..][0..n], maps[k * map_len ..][0..map_len], opts);
@@ -209,6 +302,7 @@ pub const Redactor = struct {
             v.wipe();
             v.* = View.init(r.set, v.vm.verifiers, v.map, opts);
         }
+        r.nest_active = false;
         r.recent_len = 0;
         r.len = 0;
         r.n_ext = 0;
@@ -243,7 +337,11 @@ pub const Redactor = struct {
         r.piece = bytes;
         r.piece_at = at;
         r.m.feed(bytes, r);
-        for (&r.views) |*v| {
+        if (!r.nest_active and couldDecodeNestedTrigger(r.views[0].un.buf[0..r.views[0].un.len], bytes)) {
+            r.activateNest();
+        }
+        for (&r.views, 0..) |*v, vi| {
+            if (vi == 1 and !r.nest_active) continue;
             var f: ViewFeed = .{ .r = r, .v = v };
             v.un.feed(bytes, &f);
             r.flushView(v);
@@ -272,7 +370,8 @@ pub const Redactor = struct {
 
     /// Nothing more comes: everything held is final.
     pub fn finish(r: *Redactor) void {
-        for (&r.views) |*v| {
+        for (&r.views, 0..) |*v, vi| {
+            if (vi == 1 and !r.nest_active) continue;
             var f: ViewFeed = .{ .r = r, .v = v };
             v.un.finish(&f);
             r.flushView(v);
@@ -294,10 +393,11 @@ pub const Redactor = struct {
     /// The first content byte a view's search may still name.
     fn viewFloor(r: *const Redactor) u64 {
         var floor: u64 = std.math.maxInt(u64);
-        for (&r.views) |*v| {
+        for (&r.views, 0..) |*v, vi| {
+            if (vi == 1 and !r.nest_active) continue;
             if (v.un.pending()) floor = @min(floor, v.un.start);
             const vh = v.vm.holdFrom();
-            if (vh < v.total) floor = @min(floor, v.map[@intCast(vh & (v.map.len - 1))].from);
+            if (vh < v.total) floor = @min(floor, @as(u64, v.map[@intCast(vh & (v.map.len - 1))].from));
         }
         return floor;
     }
@@ -397,12 +497,15 @@ pub const Redactor = struct {
                 if (map[@intCast(i & m)].escaped) any = true;
             }
             if (!any) return;
-            const from = map[@intCast(at & m)].from;
-            const to = map[@intCast((at + len - 1) & m)].to;
+            const from: u64 = map[@intCast(at & m)].from;
+            const to: u64 = map[@intCast((at + len - 1) & m)].to();
             var c = from;
             while (c < to) : (c += 1) {
                 // Held: `viewFloor` kept every byte from the first the view could still name.
-                const p = r.locate(c) orelse continue;
+                const p = r.locate(c) orelse {
+                    r.lost = true;
+                    continue;
+                };
                 if (p.* != '\r' and p.* != '\n') p.* = '*';
             }
             r.removals.note(r.set.forms[form].secret, .escaped, from, @intCast(to - from));
@@ -453,13 +556,29 @@ pub const Detector = struct {
 
 /// Replaces every match in `text` in place, as one piece: a reply's headers, read whole.
 pub fn redactWhole(gpa: std.mem.Allocator, set: *const Set, text: []u8, removals: *Removals) error{OutOfMemory}!void {
-    const verifiers = try gpa.alloc(match.Verifier, set.forms.len);
-    defer gpa.free(verifiers);
+    if (text.len == 0) return;
+    var stack_verifiers: [64]match.Verifier = undefined;
+    const heap_verifiers = if (set.forms.len <= stack_verifiers.len) null else try gpa.alloc(match.Verifier, set.forms.len);
+    defer if (heap_verifiers) |hv| gpa.free(hv);
+    const verifiers = heap_verifiers orelse stack_verifiers[0..set.forms.len];
+    if (text.len <= 8192) return @call(.never_inline, redactWholeStack, .{ set, verifiers, text, removals });
     const original = try gpa.dupe(u8, text);
     defer {
         std.crypto.secureZero(u8, original);
         gpa.free(original);
     }
+    redactWholeCopy(set, verifiers, original, text, removals);
+}
+
+fn redactWholeStack(set: *const Set, verifiers: []match.Verifier, text: []u8, removals: *Removals) void {
+    var stack_orig: [8192]u8 = undefined;
+    const original = stack_orig[0..text.len];
+    @memcpy(original, text);
+    defer std.crypto.secureZero(u8, original);
+    redactWholeCopy(set, verifiers, original, text, removals);
+}
+
+fn redactWholeCopy(set: *const Set, verifiers: []match.Verifier, original: []const u8, text: []u8, removals: *Removals) void {
     var m = match.Matcher.init(set, verifiers);
     var sink: InPlace = .{ .set = set, .text = text, .removals = removals };
     m.feed(original, &sink);

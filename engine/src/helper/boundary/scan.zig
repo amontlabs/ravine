@@ -31,7 +31,11 @@ pub const Table = struct {
     grams: []Gram,
     /// Open addressing over the hash of a window: gram index + 1, or 0.
     slots: []u32,
-    /// One bit per hash of a window's last four bytes.
+    /// L1-resident 8 KiB bigram bitset: bit `(b0 | (b1 << 8))` is set iff `(b0, b1)` appears
+    /// at any adjacent position inside any indexed window. A missing bigram at `(i - 1, i)` lets
+    /// `scan` skip `w - 1` bytes losslessly.
+    bigrams: [1024]u64,
+    /// Two-bit bloom filter over the last 8 bytes of each window.
     filter: []u64,
     filter_shift: u6,
 
@@ -55,7 +59,7 @@ pub const Table = struct {
         const slots = try gpa.alloc(u32, slot_count);
         errdefer gpa.free(slots);
         @memset(slots, 0);
-        // About 32 bits per window, so a random position passes the filter about once in 32.
+        // About 32 bits per window with 2 hash bits per window for a low false-positive rate.
         const filter_bits = std.math.ceilPowerOfTwo(usize, std.math.clamp(count * 32, 1 << 12, 1 << 24)) catch return error.TooManyWindows;
         const filter = try gpa.alloc(u64, filter_bits / 64);
         errdefer gpa.free(filter);
@@ -65,8 +69,9 @@ pub const Table = struct {
             .w = @intCast(w),
             .grams = grams,
             .slots = slots,
+            .bigrams = @splat(0),
             .filter = filter,
-            .filter_shift = @intCast(32 - std.math.log2_int(usize, filter_bits)),
+            .filter_shift = @intCast(@as(usize, 64) - std.math.log2_int(usize, filter_bits)),
         };
         var n: u32 = 0;
         for (patterns, 0..) |p, pi| {
@@ -88,14 +93,20 @@ pub const Table = struct {
 
     pub fn deinit(t: *Table, gpa: std.mem.Allocator) void {
         std.crypto.secureZero(Gram, t.grams);
+        std.crypto.secureZero(u64, &t.bigrams);
+        std.crypto.secureZero(u64, t.filter);
         gpa.free(t.grams);
         gpa.free(t.slots);
         gpa.free(t.filter);
         t.* = undefined;
     }
 
-    fn filterIndex(t: *const Table, last4: u32) u32 {
-        return (last4 *% 0x9E3779B1) >> @intCast(t.filter_shift);
+    fn filterHashes(t: *const Table, last8: u64) struct { usize, usize } {
+        const shift: u6 = t.filter_shift;
+        return .{
+            @intCast((last8 *% 0x9E3779B97F4A7C15) >> shift),
+            @intCast((last8 *% 0xBF58476D1CE4E5B9) >> shift),
+        };
     }
 
     fn slotOf(t: *const Table, window: []const u8) usize {
@@ -105,8 +116,14 @@ pub const Table = struct {
     fn insert(t: *Table, index: u32) void {
         const g = &t.grams[index];
         const window = g.bytes[0..t.w];
-        const f = t.filterIndex(std.mem.readInt(u32, window[t.w - 4 ..][0..4], .little));
-        t.filter[f >> 6] |= @as(u64, 1) << @intCast(f & 63);
+        var k: usize = 0;
+        while (k + 1 < t.w) : (k += 1) {
+            const bg = std.mem.readInt(u16, window[k..][0..2], .little);
+            t.bigrams[bg >> 6] |= @as(u64, 1) << @intCast(bg & 63);
+        }
+        const f1, const f2 = t.filterHashes(std.mem.readInt(u64, window[t.w - 8 ..][0..8], .little));
+        t.filter[f1 >> 6] |= @as(u64, 1) << @intCast(f1 & 63);
+        t.filter[f2 >> 6] |= @as(u64, 1) << @intCast(f2 & 63);
         var slot = t.slotOf(window);
         while (true) : (slot = (slot + 1) & (t.slots.len - 1)) {
             const held = t.slots[slot];
@@ -145,15 +162,24 @@ pub const Table = struct {
     pub fn scan(t: *const Table, hay: []const u8, sink: anytype) void {
         const w: usize = t.w;
         if (hay.len < w) return;
-        const shift: u5 = @intCast(t.filter_shift);
+        const shift: u6 = t.filter_shift;
         const filter = t.filter;
+        const bigrams = &t.bigrams;
         var i: usize = w - 1;
-        while (i < hay.len) : (i += 1) {
-            const last4 = std.mem.readInt(u32, hay[i - 3 ..][0..4], .little);
-            const f = (last4 *% 0x9E3779B1) >> shift;
-            if ((filter[f >> 6] >> @intCast(f & 63)) & 1 == 0) continue;
-            // The rare path is kept out of the loop: inlined, it slows every position.
-            @call(.never_inline, check, .{ t, hay, i, sink });
+        while (i < hay.len) {
+            const bg = std.mem.readInt(u16, hay[i - 1 ..][0..2], .little);
+            if ((bigrams[bg >> 6] >> @intCast(bg & 63)) & 1 == 0) {
+                i += w - 1;
+                continue;
+            }
+            const last8 = std.mem.readInt(u64, hay[i - 7 ..][0..8], .little);
+            const f1: usize = @intCast((last8 *% 0x9E3779B97F4A7C15) >> shift);
+            const f2: usize = @intCast((last8 *% 0xBF58476D1CE4E5B9) >> shift);
+            if (((filter[f1 >> 6] >> @intCast(f1 & 63)) & (filter[f2 >> 6] >> @intCast(f2 & 63)) & 1) != 0) {
+                // The rare path is kept out of the loop: inlined, it slows every position.
+                @call(.never_inline, check, .{ t, hay, i, sink });
+            }
+            i += 1;
         }
     }
 };

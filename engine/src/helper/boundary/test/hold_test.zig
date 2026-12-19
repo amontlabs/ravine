@@ -1325,3 +1325,39 @@ test "a request that asks its server for another method or path is another finge
     try testing.expect(seen.asked > 0);
     try testing.expect(seen.overridden.method and !seen.overridden.path);
 }
+
+test "Table.initInPlace owns log_dir across caller buffer overwrite and breaks same-ms ties by sequence" {
+    var dir: TmpDir = .{};
+    try dir.make("owned-dir");
+    defer dir.remove();
+    var stack_dir: [256]u8 = @splat(0);
+    @memcpy(stack_dir[0..dir.path.len], dir.path);
+    const dir_z: [:0]const u8 = stack_dir[0..dir.path.len :0];
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t: Table = undefined;
+    try t.initInPlace(testing.allocator, rules.hooks(), 1, dir_z);
+    defer t.deinit();
+    // Clobber caller stack buffer to prove log_dir was heap-duped.
+    @memset(&stack_dir, 'X');
+    t.compact_bytes = 64;
+    const fp = request("tie.example", "body");
+    var w1: Waiter = .{ .fp = fp };
+    var w2: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&w1, .hold));
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&w2, .hold));
+    // Even admitted in the same millisecond, w2 has higher seq and wins the single yes.
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(hold.Outcome{ .refuse = .other_copy }, w1.outcome.?);
+    const y = switch (w2.outcome.?) {
+        .go => |maybe_y| maybe_y.?,
+        .refuse => return error.TestUnexpectedResult,
+    };
+    try testing.expect(try t.spend(y));
+    // Trigger compaction after clobbering stack_dir; must still succeed using owned log_dir.
+    for (2..8) |g| {
+        const other = request("compact.example", "b");
+        _ = try t.answer(.{ .key = other.key, .gen = @intCast(g), .answer = .deny, .version = 1 });
+    }
+    try testing.expect(t.spentYes(fp.key, 1));
+}

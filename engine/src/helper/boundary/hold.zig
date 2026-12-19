@@ -36,7 +36,10 @@ const c = std.c;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const http1 = @import("http1.zig");
 const model = @import("model.zig");
+const net = @import("net.zig");
 const rules = @import("rules.zig");
+
+pub const monotonicMs = net.monotonicMs;
 
 pub const Key = [32]u8;
 
@@ -453,8 +456,8 @@ pub const Waiter = struct {
     fp: Fingerprint,
     /// Set once the hold ends; read by the parked thread.
     outcome: ?Outcome = null,
-    /// When it was parked, in monotonic milliseconds: the newest copy is the one a yes releases.
-    since_ms: i64 = 0,
+    /// Monotonic admission sequence: the newest copy is the one a yes releases.
+    seq: u64 = 0,
     next: ?*Waiter = null,
     linked: bool = false,
 };
@@ -526,9 +529,10 @@ pub const Table = struct {
     version: u64,
     head: ?*Waiter = null,
     parked_n: usize = 0,
+    next_seq: u64 = 0,
     late: std.ArrayList(Late) = .empty,
     pending: std.ArrayList(Given) = .empty,
-    spent: std.ArrayList(Spent) = .empty,
+    spent: std.AutoArrayHashMapUnmanaged(Spent, void) = .empty,
     /// Yeses a released request carries now: their lines take no other answer until the yes is
     /// spent or given back.
     going: std.ArrayList(Yes) = .empty,
@@ -545,17 +549,29 @@ pub const Table = struct {
     /// Tests only (`Faults`).
     faults: Faults = .{},
 
-    /// A table at rule version `version`, with what `dir/answers.log` holds read back. `dir`
-    /// null keeps nothing on disk.
-    pub fn init(gpa: std.mem.Allocator, hooks: Hooks, version: u64, dir: ?[:0]const u8) Error!Table {
-        var t: Table = .{ .gpa = gpa, .hooks = hooks, .version = version, .log_dir = dir };
+    /// Initializes `t` in place at rule version `version`, with what `dir/answers.log` holds read
+    /// back. `dir` null keeps nothing on disk. Preferred over `init` whenever `t` is already at
+    /// its final address, so `pthread_cond_t` is initialized in place.
+    pub fn initInPlace(t: *Table, gpa: std.mem.Allocator, hooks: Hooks, version: u64, dir: ?[:0]const u8) Error!void {
+        t.* = .{ .gpa = gpa, .hooks = hooks, .version = version };
         errdefer t.deinit();
-        monotonicCond(&t.changed);
-        if (dir) |d| try t.load(d);
+        net.monotonicCond(&t.changed);
+        if (dir) |d| {
+            const owned = gpa.dupeSentinel(u8, d, 0) catch return error.Full;
+            t.log_dir = owned;
+            try t.load(owned);
+        }
         // Answers read back that the version in force already covers are applied now: nothing
         // is parked yet, so a yes becomes a late yes and an Allow & add is spent. No other
         // thread holds the table yet, so its lock is not taken (and never copied while held).
         try t.applyReady();
+    }
+
+    /// A table at rule version `version`, with what `dir/answers.log` holds read back. `dir`
+    /// null keeps nothing on disk.
+    pub fn init(gpa: std.mem.Allocator, hooks: Hooks, version: u64, dir: ?[:0]const u8) Error!Table {
+        var t: Table = undefined;
+        try t.initInPlace(gpa, hooks, version, dir);
         return t;
     }
 
@@ -578,8 +594,14 @@ pub const Table = struct {
         t.spent.deinit(t.gpa);
         t.going.deinit(t.gpa);
         t.seen.deinit(t.gpa);
+        if (t.log_dir) |d| {
+            t.gpa.free(d);
+            t.log_dir = null;
+        }
         if (t.log_fd >= 0) _ = c.close(t.log_fd);
         t.log_fd = -1;
+        _ = c.pthread_cond_destroy(&t.changed);
+        _ = c.pthread_mutex_destroy(&t.mutex);
     }
 
     fn lock(t: *Table) void {
@@ -694,9 +716,9 @@ pub const Table = struct {
         const dir = t.log_dir orelse return;
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(t.gpa);
-        for (t.spent.items) |sp| try t.addLine(&text, "S {x} {d}", .{ sp.key, sp.gen });
+        for (t.spent.keys()) |sp| try t.addLine(&text, "S {x} {d}", .{ sp.key, sp.gen });
         var fp_buf: [fp_text_max]u8 = undefined;
-        for (t.late.items) |l| try t.addLine(&text, "L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(l.fp, &fp_buf) });
+        for (t.late.items) |*l| try t.addLine(&text, "L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(if (l.fp) |*f| f else null, &fp_buf) });
         // A yes a released request carries comes back as a late yes if the helper crashes
         // before it is spent: the answer that gave it is not written again.
         for (t.going.items) |y| try t.addLine(&text, "L {x} {d} {d}{s}", .{ y.key, y.gen, y.version, fpText(t.seenFp(y.key), &fp_buf) });
@@ -724,13 +746,11 @@ pub const Table = struct {
     // --- the sets
 
     fn isSpent(t: *const Table, key: Key, gen: u32) bool {
-        for (t.spent.items) |s| if (s.gen == gen and std.mem.eql(u8, &s.key, &key)) return true;
-        return false;
+        return t.spent.contains(.{ .key = key, .gen = gen });
     }
 
     fn markSpent(t: *Table, key: Key, gen: u32) error{OutOfMemory}!void {
-        if (t.isSpent(key, gen)) return;
-        try t.spent.append(t.gpa, .{ .key = key, .gen = gen });
+        try t.spent.put(t.gpa, .{ .key = key, .gen = gen }, {});
     }
 
     fn findGoing(t: *const Table, key: Key, gen: u32) ?usize {
@@ -739,8 +759,8 @@ pub const Table = struct {
     }
 
     /// The fingerprint of a request with this key held lately, if any.
-    fn seenFp(t: *const Table, key: Key) ?Fingerprint {
-        for (t.seen.items) |*f| if (std.mem.eql(u8, &f.key, &key)) return f.*;
+    fn seenFp(t: *const Table, key: Key) ?*const Fingerprint {
+        for (t.seen.items) |*f| if (std.mem.eql(u8, &f.key, &key)) return f;
         return null;
     }
 
@@ -755,13 +775,19 @@ pub const Table = struct {
     }
 
     /// Keeps a yes for the next exact copy, written durably first.
-    fn keepLate(t: *Table, key: Key, gen: u32, version: u64, fp: ?Fingerprint) Error!void {
+    fn keepLate(t: *Table, key: Key, gen: u32, version: u64, fp: ?*const Fingerprint) Error!void {
         if (t.isSpent(key, gen) or t.findLate(key, gen) != null) return;
         if (builtin.is_test and t.faults.forget_late) return;
         if (t.late.items.len == late_max) return error.Full;
         var fp_buf: [fp_text_max]u8 = undefined;
         try t.append("L {x} {d} {d}{s}", .{ key, gen, version, fpText(fp, &fp_buf) });
-        t.late.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = fp }) catch return error.Full;
+        t.late.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = if (fp) |f| f.* else null }) catch return error.Full;
+    }
+
+    fn spendLateAt(t: *Table, idx: usize) Error!void {
+        const l = t.late.items[idx];
+        try t.spendLocked(l.key, l.gen);
+        _ = t.late.orderedRemove(idx);
     }
 
     /// Whether the rules in force decide a request with this fingerprint without holding it: a
@@ -803,23 +829,14 @@ pub const Table = struct {
         defer t.unlock();
         const late = t.lateFor(w.fp.key);
         if (action) |a| switch (a) {
-            .allow => {
-                // The rule lets this copy through: a late yes for it is spent, and its line ends.
-                if (late) |i| {
-                    const l = t.late.items[i];
-                    try t.spendLocked(l.key, l.gen);
-                    _ = t.late.orderedRemove(i);
-                }
-                return .{ .go = null };
-            },
-            .deny => {
-                // A late yes a denied request matches is used up (`hold-sentence`).
-                if (late) |i| {
-                    const l = t.late.items[i];
-                    try t.spendLocked(l.key, l.gen);
-                    _ = t.late.orderedRemove(i);
-                }
-                return .{ .refuse = .rule };
+            .allow, .deny => {
+                // An allow lets this copy through and a deny uses any late yes up (`hold-sentence`).
+                if (late) |i| try t.spendLateAt(i);
+                return switch (a) {
+                    .allow => .{ .go = null },
+                    .deny => .{ .refuse = .rule },
+                    .hold => .{ .go = null },
+                };
             },
             .hold => {},
         };
@@ -834,7 +851,8 @@ pub const Table = struct {
         if (action == null) return .{ .refuse = .rule };
         if (t.parked_n >= parked_max) return .{ .refuse = .full };
         w.outcome = null;
-        w.since_ms = monotonicMs();
+        t.next_seq += 1;
+        w.seq = t.next_seq;
         w.next = t.head;
         w.linked = true;
         t.head = w;
@@ -907,7 +925,7 @@ pub const Table = struct {
                 t.unlock();
                 return .{ .refuse = .limit };
             }
-            timedWait(&t.changed, &t.mutex, @min(deadline_ms - now, slice_ms));
+            net.condTimedWait(&t.changed, &t.mutex, @min(deadline_ms - now, slice_ms));
             const o = w.outcome;
             t.unlock();
             if (o) |out| return out;
@@ -921,6 +939,16 @@ pub const Table = struct {
                 return .{ .refuse = .closed };
             }
         }
+    }
+
+    /// Admits `w` with `action` and, if parked, waits until `deadline_ms` or `gone(gone_ctx)`
+    /// reports the program left.
+    pub fn admitAndWait(t: *Table, w: *Waiter, action: ?Action, deadline_ms: i64, gone_ctx: anytype, comptime gone: fn (@TypeOf(gone_ctx)) bool, slice_ms: i64) Error!Outcome {
+        return switch (try t.admit(w, action)) {
+            .go => |y| .{ .go = y },
+            .refuse => |why| .{ .refuse = why },
+            .parked => t.wait(w, deadline_ms, gone_ctx, gone, slice_ms),
+        };
     }
 
     /// Ends every parked request: the computer is paused, stopped or dropped.
@@ -937,7 +965,8 @@ pub const Table = struct {
         // The yeses spent last are told first: an answer whose confirmation was lost closes its
         // line, and is never sent for a yes that cannot be given twice. A request still held is
         // told after, so it opens a line of its own rather than joining one about to close.
-        const told = t.spent.items[t.spent.items.len -| reraised_spent_max..];
+        const keys = t.spent.keys();
+        const told = keys[keys.len -| reraised_spent_max..];
         for (told) |sp| t.hooks.spent(t.hooks.ctx, sp.key, sp.gen);
         var it = t.head;
         while (it) |w| : (it = w.next) t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
@@ -987,7 +1016,7 @@ pub const Table = struct {
             t.dropGoing(y);
             return t.release(w, y);
         }
-        try t.keepLate(y.key, y.gen, y.version, fp.*);
+        try t.keepLate(y.key, y.gen, y.version, fp);
         t.dropGoing(y);
     }
 
@@ -1023,10 +1052,7 @@ pub const Table = struct {
         // A Deny on a line whose yes is kept for the next copy, or waits for its version, uses
         // that yes up: the same line answered again is never let through by the earlier answer.
         if (t.findLate(g.key, g.gen)) |i| {
-            if (!g.answer.yes()) {
-                try t.spendLocked(g.key, g.gen);
-                _ = t.late.orderedRemove(i);
-            }
+            if (!g.answer.yes()) try t.spendLateAt(i);
             return .applied;
         }
         // The line's yes is on its way with a released request: the same yes again changes
@@ -1072,7 +1098,7 @@ pub const Table = struct {
                     // rules in force let that copy through (an Allow & add whose rule is in
                     // force) or deny it, when it is spent now.
                     const fp = t.seenFp(g.key);
-                    if (fp) |*f| if (t.rulesDecide(f)) return t.spendLocked(g.key, g.gen);
+                    if (fp) |f| if (t.rulesDecide(f)) return t.spendLocked(g.key, g.gen);
                     return t.keepLate(g.key, g.gen, g.version, fp);
                 };
                 // Decided again at release: a deny in force, or no rule that matches any more,
@@ -1097,8 +1123,8 @@ pub const Table = struct {
         var it = t.head;
         while (it) |w| : (it = w.next) {
             if (!std.mem.eql(u8, &w.fp.key, &key)) continue;
-            const older = if (newest) |n| w.since_ms < n.since_ms else false;
-            if (!older) newest = w;
+            const newer = if (newest) |n| w.seq > n.seq else true;
+            if (newer) newest = w;
         }
         return newest;
     }
@@ -1144,10 +1170,8 @@ pub const Table = struct {
         // decided when that copy comes.
         var i: usize = 0;
         while (i < t.late.items.len) {
-            const l = t.late.items[i];
-            if (l.fp) |*f| if (t.rulesDecide(f)) {
-                try t.spendLocked(l.key, l.gen);
-                _ = t.late.orderedRemove(i);
+            if (t.late.items[i].fp) |*f| if (t.rulesDecide(f)) {
+                try t.spendLateAt(i);
                 continue;
             };
             i += 1;
@@ -1159,7 +1183,7 @@ pub const Table = struct {
     pub fn counts(t: *Table) struct { parked: usize, late: usize, pending: usize, spent: usize } {
         t.lock();
         defer t.unlock();
-        return .{ .parked = t.parked_n, .late = t.late.items.len, .pending = t.pending.items.len, .spent = t.spent.items.len };
+        return .{ .parked = t.parked_n, .late = t.late.items.len, .pending = t.pending.items.len, .spent = t.spent.count() };
     }
 
     /// Whether `key`, `gen` is spent.
@@ -1186,7 +1210,7 @@ const tools_text_max = 3 + model.tools_max * (2 + 2 * model.tool_kind_max);
 /// match cleared of secrets (`logRulePath`), each in hex after an `x` (`-` for a path too long
 /// to keep), then, when the tool rules decide it, its tools (`toolsText`). Empty when not
 /// known.
-fn fpText(fp: ?Fingerprint, buf: *[fp_text_max]u8) []const u8 {
+fn fpText(fp: ?*const Fingerprint, buf: *[fp_text_max]u8) []const u8 {
     const f = fp orelse return "";
     const plain = std.fmt.bufPrint(buf, " {s} x{x} x{x} {s}{x}", .{
         if (f.read) "R" else "C", f.host(), f.method(), if (f.logged_cut) "-" else "x", f.logged_buf[0..f.logged_len],
@@ -1198,7 +1222,7 @@ fn fpText(fp: ?Fingerprint, buf: *[fp_text_max]u8) []const u8 {
     const override = if (!f.overridden.any()) "" else std.fmt.bufPrint(buf[at..], " O{s}{s}", .{ if (f.overridden.method) "m" else "", if (f.overridden.path) "p" else "" }) catch return "";
     const head = buf[0 .. at + override.len];
     if (!f.tools_ruled) return head;
-    const tools = toolsText(&f, buf[head.len..]) catch return "";
+    const tools = toolsText(f, buf[head.len..]) catch return "";
     return buf[0 .. head.len + tools.len];
 }
 
@@ -1307,54 +1331,6 @@ fn flush(fd: c.fd_t) bool {
         if (c.fcntl(fd, c.F.FULLFSYNC) != -1) return true;
     }
     return c.fsync(fd) == 0;
-}
-
-pub fn monotonicMs() i64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
-}
-
-const darwin_cond = struct {
-    extern "c" fn pthread_cond_timedwait_relative_np(cond: *c.pthread_cond_t, mutex: *c.pthread_mutex_t, reltime: *const c.timespec) c_int;
-};
-const linux_cond = struct {
-    /// `pthread_condattr_t`: 4 bytes in glibc and musl, kept larger here.
-    const Attr = extern struct { bytes: [16]u8 align(8) = @splat(0) };
-    extern "c" fn pthread_condattr_init(attr: *Attr) c_int;
-    extern "c" fn pthread_condattr_setclock(attr: *Attr, clock: c.clockid_t) c_int;
-    extern "c" fn pthread_cond_init(cond: *c.pthread_cond_t, attr: *const Attr) c_int;
-};
-
-/// Makes `cond`'s timed waits count on the monotonic clock: a wall clock set back must not
-/// stretch a hold past Ravine's limit. macOS waits by a relative time instead (`timedWait`).
-fn monotonicCond(cond: *c.pthread_cond_t) void {
-    switch (builtin.os.tag) {
-        .linux => {},
-        else => return,
-    }
-    var attr: linux_cond.Attr = .{};
-    if (linux_cond.pthread_condattr_init(&attr) != 0) return;
-    if (linux_cond.pthread_condattr_setclock(&attr, c.CLOCK.MONOTONIC) != 0) return;
-    _ = linux_cond.pthread_cond_init(cond, &attr);
-}
-
-fn timedWait(cond: *c.pthread_cond_t, mutex: *c.pthread_mutex_t, ms: i64) void {
-    const wait_ms = @max(ms, 1);
-    if (builtin.os.tag.isDarwin()) {
-        const rel: c.timespec = .{ .sec = @intCast(@divTrunc(wait_ms, 1000)), .nsec = @intCast(@mod(wait_ms, 1000) * 1_000_000) };
-        _ = darwin_cond.pthread_cond_timedwait_relative_np(cond, mutex, &rel);
-        return;
-    }
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
-    var nsec = @as(i64, ts.nsec) + wait_ms * 1_000_000;
-    var sec = @as(i64, ts.sec);
-    sec += @divTrunc(nsec, 1_000_000_000);
-    nsec = @mod(nsec, 1_000_000_000);
-    ts.sec = @intCast(sec);
-    ts.nsec = @intCast(nsec);
-    _ = c.pthread_cond_timedwait(cond, mutex, &ts);
 }
 
 test {

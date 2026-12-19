@@ -92,6 +92,8 @@ pub const Result = struct {
     seen_more: u32 = 0,
     /// The head to send, in the caller's `out`.
     head: []const u8 = &.{},
+    /// High-water mark of `scratch` bytes written during `swap` (for partial zeroing).
+    scratch_used: usize = 0,
 
     pub fn swaps(r: *const Result) []const Edit {
         return r.edits[0..r.n_edits];
@@ -165,11 +167,13 @@ fn hostAllowed(hosts: []const []const u8, host: []const u8) bool {
 const Scratch = struct {
     buf: []u8,
     used: usize = 0,
+    high_water: usize = 0,
 
     fn take(s: *Scratch, n: usize) Error![]u8 {
         if (n > s.buf.len - s.used) return error.NoSpace;
         const out = s.buf[s.used..][0..n];
         s.used += n;
+        if (s.used > s.high_water) s.high_water = s.used;
         return out;
     }
 
@@ -237,6 +241,11 @@ fn addEdit(result: *Result, edit: Edit) Error!void {
 pub fn swap(head: []const u8, request: *const http1.Request, ctx: Context, secrets: []const Secret, out: []u8, scratch_buf: []u8) Error!Result {
     var result: Result = .{};
     var scratch: Scratch = .{ .buf = scratch_buf };
+    var o: usize = 0;
+    errdefer {
+        std.crypto.secureZero(u8, scratch.buf[0..scratch.high_water]);
+        std.crypto.secureZero(u8, out[0..o]);
+    }
 
     for (secrets, 0..) |secret, index| {
         const si: u32 = @intCast(index);
@@ -387,7 +396,6 @@ pub fn swap(head: []const u8, request: *const http1.Request, ctx: Context, secre
     }
 
     // The head, with each edit's span replaced.
-    var o: usize = 0;
     var at: usize = 0;
     for (result.edits[0..result.n_edits]) |e| {
         const keep = head[at..e.start];
@@ -403,6 +411,7 @@ pub fn swap(head: []const u8, request: *const http1.Request, ctx: Context, secre
     @memcpy(out[o..][0..rest.len], rest);
     o += rest.len;
     result.head = out[0..o];
+    result.scratch_used = scratch.high_water;
     return result;
 }
 

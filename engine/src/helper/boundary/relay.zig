@@ -289,6 +289,7 @@ pub const Policies = struct {
     lingering: std.ArrayList(*Applied) = .empty,
     /// The sets of values of `lingering`, as the record was last handed them.
     older: []*const match.Set = &.{},
+    older_len: usize = 0,
     applying: c.pthread_mutex_t = .{},
     /// The held requests, decided again by each newer policy as soon as it is in force.
     holds: ?*hold.Table = null,
@@ -304,6 +305,8 @@ pub const Policies = struct {
         for (self.lingering.items) |l| l.release();
         self.lingering.deinit(self.gpa);
         self.current.release();
+        self.registry.deinit();
+        _ = c.pthread_mutex_destroy(&self.applying);
     }
 
     pub const ApplyError = policy.ApplyError || Applied.InitError;
@@ -313,6 +316,21 @@ pub const Policies = struct {
     /// every value `next` detached is wiped. Only then may the helper acknowledge `next`'s
     /// epoch. `error.TimedOut`: `next` is in force, but connections it cut have not left in
     /// `timeout_ms`; the helper must not acknowledge it, and ends the computer's network.
+    fn collectSets(self: *const Policies, list: []*const match.Set, extra: ?*const match.Set, limit: usize) usize {
+        var n: usize = 0;
+        if (extra) |v| {
+            list[n] = v;
+            n += 1;
+        }
+        for (self.lingering.items[0..limit]) |l| {
+            if (l.valuesSet()) |v| {
+                list[n] = v;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
     pub fn apply(self: *Policies, next_cfg: config.Config, timeout_ms: i64) ApplyError!void {
         _ = c.pthread_mutex_lock(&self.applying);
         defer _ = c.pthread_mutex_unlock(&self.applying);
@@ -334,7 +352,13 @@ pub const Policies = struct {
             next.release();
             return error.OutOfMemory;
         };
+        // Publish `next`'s values alongside `current` and live `lingering` sets BEFORE `begin`,
+        // eliminating the race window where a new connection could log a newly attached secret
+        // before the record learns its value.
+        const n_first = self.collectSets(first_list, self.current.valuesSet(), self.lingering.items.len);
+        self.record.setValues(next.valuesSet(), first_list[0..n_first]);
         _ = self.registry.begin(&next.cfg) catch |err| {
+            self.record.setValues(self.current.valuesSet(), self.older[0..self.older_len]);
             self.gpa.free(first_list);
             self.gpa.free(second_list);
             next.release();
@@ -346,6 +370,9 @@ pub const Policies = struct {
         before.acquire();
         defer before.release();
         self.current = next;
+        self.gpa.free(self.older);
+        self.older = first_list;
+        self.older_len = n_first;
         // Every held request is decided again by the new rules, and every answer that waited
         // for this rule version applied (`AnswerVersionFence`). One the table could not write
         // down stays waiting, and is sent again by the engine.
@@ -355,7 +382,6 @@ pub const Policies = struct {
         // Connections cut by `next` may still write lines while they end: searched with the
         // values they hold.
         self.lingering.appendAssumeCapacity(before);
-        self.publish(first_list);
         self.registry.wait(timeout_ms) catch |err| {
             self.gpa.free(second_list);
             return err;
@@ -392,16 +418,11 @@ pub const Policies = struct {
             std.mem.swap(*Applied, &items[kept], &items[i]);
             kept += 1;
         }
-        var n: usize = 0;
-        for (items[0..kept]) |l| {
-            if (l.valuesSet()) |v| {
-                list[n] = v;
-                n += 1;
-            }
-        }
+        const n = self.collectSets(list, null, kept);
         self.record.setValues(self.current.valuesSet(), list[0..n]);
         self.gpa.free(self.older);
         self.older = list;
+        self.older_len = n;
         // Only now that the record no longer reads them.
         for (items[kept..]) |l| l.release();
         self.lingering.shrinkRetainingCapacity(kept);
@@ -422,6 +443,7 @@ pub const Shared = struct {
     server_ctx: *tls.Ctx,
     client_ctx: *tls.Ctx,
     leaves: std.ArrayList(Leaf) = .empty,
+    leaves_index: std.StringHashMapUnmanaged(usize) = .empty,
     leaves_mutex: c.pthread_mutex_t = .{},
     leaves_cap: usize = leaves_max,
     leaf_seq: u64 = 0,
@@ -481,45 +503,68 @@ pub const Shared = struct {
         errdefer first.release();
         var err: [200]u8 = undefined;
         const server_ctx = tls.stls_ctx_new(1, null, @intFromBool(first.cfg.tls13_only_inside), &err, err.len) orelse return error.TlsSetupFailed;
+        errdefer tls.stls_ctx_free(server_ctx);
         const client_ctx = tls.stls_ctx_new(0, first.cfg.roots.ptr, 0, &err, err.len) orelse return error.TlsSetupFailed;
+        errdefer tls.stls_ctx_free(client_ctx);
 
         var leaf_seed: [32]u8 = undefined;
         net.entropy(&leaf_seed);
         defer std.crypto.secureZero(u8, &leaf_seed);
         const now = @divTrunc(net.nowMs(), 1000);
+        var authority = try mint.Authority.create(gpa, authority_seed, "Ravine authority", now, authority_days);
+        errdefer authority.deinit(gpa);
+        const leaf_key = mint.KeyPair.generateDeterministic(leaf_seed) catch return error.KeyFailed;
+        var leaf_key_der: [160]u8 = undefined;
+        errdefer std.crypto.secureZero(u8, &leaf_key_der);
+        const leaf_key_slice = mint.privateKeyDer(leaf_key, &leaf_key_der) catch return error.KeyFailed;
+        if (tls.stls_ctx_set_server_creds(server_ctx, authority.cert.ptr, authority.cert.len, leaf_key_slice.ptr, leaf_key_slice.len) == 0) {
+            return error.TlsSetupFailed;
+        }
         const self = try gpa.create(Shared);
+        errdefer gpa.destroy(self);
         self.* = .{
             .gpa = gpa,
             .record = record,
-            .policies = Policies.init(gpa, record, first),
-            .authority = try mint.Authority.create(gpa, authority_seed, "Ravine authority", now, authority_days),
-            .leaf_key = mint.KeyPair.generateDeterministic(leaf_seed) catch return error.KeyFailed,
+            .policies = .{ .gpa = gpa, .record = record, .registry = policy.Registry.init(&first.cfg), .current = first },
+            .authority = authority,
+            .leaf_key = leaf_key,
+            .leaf_key_der = leaf_key_der,
+            .leaf_key_len = leaf_key_slice.len,
             .server_ctx = server_ctx,
             .client_ctx = client_ctx,
         };
-        self.leaf_key_len = (mint.privateKeyDer(self.leaf_key, &self.leaf_key_der) catch return error.KeyFailed).len;
+        std.crypto.secureZero(u8, &leaf_key_der);
+        self.policies.registry.initInPlace(&first.cfg);
+        errdefer self.policies.registry.deinit();
         self.startHolds() catch return error.OutOfMemory;
+        // Published only once every fallible init step succeeded (never leaves dangling pointers).
+        record.setValues(first.valuesSet(), &.{});
         return self;
     }
 
     /// Starts the held-request table, keeping nothing on disk until the helper names its folder
     /// (`useHoldLog`). `self` stays where it is from here on: the table's hooks point at it.
     fn startHolds(self: *Shared) hold.Error!void {
-        self.holds = try hold.Table.init(self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), null);
+        try hold.Table.initInPlace(&self.holds, self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), null);
         self.policies.holds = &self.holds;
     }
 
     /// Keeps the held requests' answers in `dir/answers.log`, read back first: the helper's own
     /// folder, outside every checkpoint. Called before any connection is served.
     pub fn useHoldLog(self: *Shared, dir: [:0]const u8) hold.Error!void {
-        const next = try hold.Table.init(self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), dir);
         self.holds.deinit();
-        self.holds = next;
+        hold.Table.initInPlace(&self.holds, self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), dir) catch |err| {
+            hold.Table.initInPlace(&self.holds, self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), null) catch |e| switch (e) {
+                error.Full, error.LogFailed => {},
+            };
+            return err;
+        };
     }
 
-    /// Frees the held-request table. Called once no connection is served.
+    /// Frees the held-request table and lazy placeholder table. Called once no connection is served.
     pub fn deinitHolds(self: *Shared) void {
         self.holds.deinit();
+        self.placeholders.deinit();
     }
 
     fn holdHooks(self: *Shared) hold.Hooks {
@@ -601,11 +646,11 @@ pub const Shared = struct {
     /// answered to the record. It holds `self`, which must outlive it.
     pub fn resolver(self: *Shared) dns.Resolver {
         return .{
-            .policy = .{ .ptr = self, .lookupFn = lookupName },
+            .policy = .{ .ptr = self, .lookupFn = lookupName, .lookupRuleFn = lookupNameWithRule },
             .upstream = self.upstream,
             .cache = &self.resolved,
             .placeholders = &self.placeholders,
-            .facts = .{ .ptr = self, .lookupFn = lookupFact, .firstSeenFn = firstSeenFact },
+            .facts = .{ .ptr = self, .lookupFn = lookupFact, .deniedFn = deniedLookupFact, .firstSeenFn = firstSeenFact },
         };
     }
 
@@ -614,20 +659,32 @@ pub const Shared = struct {
         return self.policies.registry.lookup(name);
     }
 
-    fn lookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, outcome: dns.Outcome) void {
+    fn lookupNameWithRule(ptr: *anyopaque, name: []const u8, text: *policy.RuleText) policy.Registry.LookupWithRule {
+        const self: *Shared = @ptrCast(@alignCast(ptr));
+        return self.policies.registry.lookupWithRule(name, text);
+    }
+
+    fn deniedLookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, rule: []const u8, reason: []const u8, version: u64) void {
         const self: *Shared = @ptrCast(@alignCast(ptr));
         var esc_buf: [600]u8 = undefined;
+        var reason_buf: [400]u8 = undefined;
+        self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"denied\",\"rule\":\"{s}\",\"reason\":\"{s}\",\"rule_version\":{d}", .{
+            rec.esc(&esc_buf, name), qtype, rule, rec.esc(&reason_buf, reason), version,
+        });
+    }
+
+    fn lookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, outcome: dns.Outcome) void {
+        const self: *Shared = @ptrCast(@alignCast(ptr));
         switch (outcome) {
-            // A host a deny rule names: the record says which rule, and its own words.
             .denied => {
                 var rule_text: policy.RuleText = undefined;
                 const got = self.policies.registry.verdict(.{ .host = name }, false, &rule_text);
-                var reason_buf: [400]u8 = undefined;
-                self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"denied\",\"rule\":\"{s}\",\"reason\":\"{s}\",\"rule_version\":{d}", .{
-                    rec.esc(&esc_buf, name), qtype, got.rule, rec.esc(&reason_buf, rule_text.reasonText()), got.version,
-                });
+                deniedLookupFact(ptr, name, qtype, got.rule, rule_text.reasonText(), got.version);
             },
-            .refused, .not_found, .empty, .forwarded, .failed, .malformed, .placeholder => self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, @tagName(outcome) }),
+            .refused, .not_found, .empty, .forwarded, .failed, .malformed, .placeholder => {
+                var esc_buf: [600]u8 = undefined;
+                self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, @tagName(outcome) });
+            },
         }
     }
 
@@ -645,11 +702,13 @@ pub const Shared = struct {
 
     /// Frees every cached host certificate. Called once no connection is served.
     pub fn deinitLeaves(self: *Shared) void {
+        self.leaves_index.deinit(self.gpa);
         for (self.leaves.items) |leaf| {
             self.gpa.free(leaf.der);
             self.gpa.free(leaf.host);
         }
         self.leaves.deinit(self.gpa);
+        _ = c.pthread_mutex_destroy(&self.leaves_mutex);
     }
 
     /// The certificate for `host`: made at the first connection to it, copied into `out`, and
@@ -660,15 +719,14 @@ pub const Shared = struct {
         {
             _ = c.pthread_mutex_lock(&self.leaves_mutex);
             defer _ = c.pthread_mutex_unlock(&self.leaves_mutex);
-            for (self.leaves.items) |*leaf| {
-                if (!std.mem.eql(u8, leaf.host, host)) continue;
+            if (self.leaves_index.get(host)) |idx| {
+                const leaf = &self.leaves.items[idx];
                 if (leafFresh(leaf.made, now) and leaf.der.len <= out.len) {
                     self.leaf_seq += 1;
                     leaf.used_seq = self.leaf_seq;
                     @memcpy(out[0..leaf.der.len], leaf.der);
                     return out[0..leaf.der.len];
                 }
-                break;
             }
         }
 
@@ -686,8 +744,8 @@ pub const Shared = struct {
         self.leaf_seq += 1;
         const seq = self.leaf_seq;
 
-        for (self.leaves.items) |*leaf| {
-            if (!std.mem.eql(u8, leaf.host, host)) continue;
+        if (self.leaves_index.get(host)) |idx| {
+            const leaf = &self.leaves.items[idx];
             if (leafFresh(leaf.made, now) and leaf.der.len <= out.len) {
                 self.gpa.free(der);
                 leaf.used_seq = seq;
@@ -706,6 +764,7 @@ pub const Shared = struct {
         const host_copy = try self.gpa.dupe(u8, host);
         errdefer self.gpa.free(host_copy);
         if (self.leaves.items.len >= cap) {
+            try self.leaves_index.ensureUnusedCapacity(self.gpa, 1);
             var victim: usize = 0;
             for (self.leaves.items, 0..) |leaf, i| {
                 if (!leafFresh(leaf.made, now)) {
@@ -716,11 +775,17 @@ pub const Shared = struct {
                     victim = i;
                 }
             }
+            _ = self.leaves_index.remove(self.leaves.items[victim].host);
             self.gpa.free(self.leaves.items[victim].host);
             self.gpa.free(self.leaves.items[victim].der);
             self.leaves.items[victim] = .{ .host = host_copy, .der = der, .made = now, .used_seq = seq };
+            self.leaves_index.putAssumeCapacityNoClobber(host_copy, victim);
         } else {
-            try self.leaves.append(self.gpa, .{ .host = host_copy, .der = der, .made = now, .used_seq = seq });
+            try self.leaves.ensureUnusedCapacity(self.gpa, 1);
+            try self.leaves_index.ensureUnusedCapacity(self.gpa, 1);
+            const idx = self.leaves.items.len;
+            self.leaves.appendAssumeCapacity(.{ .host = host_copy, .der = der, .made = now, .used_seq = seq });
+            self.leaves_index.putAssumeCapacityNoClobber(host_copy, idx);
         }
         @memcpy(out[0..der.len], der);
         return out[0..der.len];
@@ -740,43 +805,45 @@ pub const Way = enum {
 const HandoffKind = enum { tcp, tcp_denied, udp, icmp };
 const Handoff = struct { kind: HandoffKind, address: net.Address };
 
+fn readExact(s: *net.Stream, buf: []u8, deadline: i64) bool {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = s.readUntil(buf[got..], deadline) catch return false;
+        if (n == 0) return false;
+        got += n;
+    }
+    return true;
+}
+
+fn handoffAddress(fam: u8, body: []const u8) ?net.Address {
+    return switch (fam) {
+        0x10 => if (body.len >= 12) .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } else null,
+        0x20 => if (body.len >= 36) .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } else null,
+        else => null,
+    };
+}
+
 fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
     var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     const deadline = net.deadlineIn(timeout_ms);
     var head: [16]u8 = undefined;
-    var got: usize = 0;
-    while (got < head.len) {
-        const n = s.readUntil(head[got..], deadline) catch return null;
-        if (n == 0) return null;
-        got += n;
-    }
+    if (!readExact(&s, &head, deadline)) return null;
     if (!std.mem.eql(u8, head[0..12], "\r\n\r\n\x00\r\nQUIT\n")) return null;
     if (head[12] != 0x21 and head[12] != 0x20) return null;
     const len = std.mem.readInt(u16, head[14..16], .big);
     var body: [216]u8 = undefined;
-    if (len > body.len) return null;
-    got = 0;
-    while (got < len) {
-        const n = s.readUntil(body[got..len], deadline) catch return null;
-        if (n == 0) return null;
-        got += n;
-    }
-    if (head[12] == 0x20) {
-        return switch (head[13]) {
-            0x11 => if (len >= 12) .{ .kind = .tcp_denied, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
-            0x21 => if (len >= 36) .{ .kind = .tcp_denied, .address = .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } } else null,
-            else => null,
-        };
-    }
-    return switch (head[13]) {
-        0x11 => if (len >= 12) .{ .kind = .tcp, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
-        0x21 => if (len >= 36) .{ .kind = .tcp, .address = .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } } else null,
-        0x12 => if (len >= 12) .{ .kind = .udp, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
-        0x22 => if (len >= 36) .{ .kind = .udp, .address = .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } } else null,
-        0x10 => if (len >= 12) .{ .kind = .icmp, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
-        0x20 => if (len >= 36) .{ .kind = .icmp, .address = .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } } else null,
-        else => null,
+    if (len > body.len or !readExact(&s, body[0..len], deadline)) return null;
+    const address = handoffAddress(head[13] & 0xf0, body[0..len]) orelse return null;
+    const proto = head[13] & 0x0f;
+    const kind: HandoffKind = if (head[12] == 0x20)
+        (if (proto == 0x01) .tcp_denied else return null)
+    else switch (proto) {
+        0x01 => .tcp,
+        0x02 => .udp,
+        0x00 => .icmp,
+        else => return null,
     };
+    return .{ .kind = kind, .address = address };
 }
 
 /// Reads `CONNECT host:port`, answers it, and returns the name and the port it gave, bounded by
@@ -784,17 +851,28 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
 fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd, timeout_ms: i32) ?[]const u8 {
     var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     var buf: [4096]u8 = undefined;
-    var got: usize = 0;
-    // One monotonic deadline for the whole head and answer, not one per byte.
     const deadline = net.deadlineIn(timeout_ms);
+    var scanned: usize = 0;
+    var have: usize = 0;
+    var wait_ns: c_long = 1_000_000;
     const end = while (true) {
-        if (got == buf.len) return null;
-        // One byte at a time near the end, so nothing after the head is taken from the socket.
-        const n = s.readUntil(buf[got..][0..1], deadline) catch return null;
+        const n = net.peekUntil(fd, &buf, deadline, cancel) catch return null;
         if (n == 0) return null;
-        got += n;
-        if (std.mem.endsWith(u8, buf[0..got], "\r\n\r\n")) break got;
+        if (http1.headEndFrom(buf[0..n], &scanned) catch return null) |e| break e;
+        if (n == buf.len) return null;
+        if (n == have) {
+            if (peerGone(fd, true)) return null;
+            _ = net.leftMs(deadline) catch return null;
+            var ts: c.timespec = .{ .sec = 0, .nsec = wait_ns };
+            _ = c.nanosleep(&ts, null);
+            wait_ns = @min(wait_ns * 2, 50_000_000);
+        } else {
+            have = n;
+            wait_ns = 1_000_000;
+        }
     };
+    // Drain exactly `end` bytes so nothing after the CONNECT head is taken from the socket.
+    if (!readExact(&s, buf[0..end], deadline)) return null;
     var it = std.mem.tokenizeScalar(u8, buf[0..end], ' ');
     const method = it.next() orelse return null;
     const target = it.next() orelse return null;
@@ -827,25 +905,16 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
             };
             switch (h.kind) {
                 .tcp => asked = h.address,
-                .tcp_denied => {
+                .tcp_denied, .udp, .icmp => {
                     var addr_buf: [64]u8 = undefined;
                     const id = shared.next_id.fetchAdd(1, .monotonic);
-                    const why = if (egress.isDeniedIp(h.address)) "destination-is-a-private-address" else "outbound-denied";
+                    const why = switch (h.kind) {
+                        .tcp_denied => if (egress.isDeniedIp(h.address)) "destination-is-a-private-address" else "outbound-denied",
+                        .udp => "udp-refused",
+                        .icmp => "icmp-refused",
+                        .tcp => "",
+                    };
                     shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":false", .{ id, h.address.written(&addr_buf), why });
-                    net.close(fd);
-                    return;
-                },
-                .udp => {
-                    var addr_buf: [64]u8 = undefined;
-                    const id = shared.next_id.fetchAdd(1, .monotonic);
-                    shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"udp-refused\",\"ech\":false", .{ id, h.address.written(&addr_buf) });
-                    net.close(fd);
-                    return;
-                },
-                .icmp => {
-                    var addr_buf: [64]u8 = undefined;
-                    const id = shared.next_id.fetchAdd(1, .monotonic);
-                    shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"icmp-refused\",\"ech\":false", .{ id, h.address.written(&addr_buf) });
                     net.close(fd);
                     return;
                 },
@@ -901,7 +970,7 @@ pub const HandoffListener = struct {
     /// Listens at `path`, and serves every connection there until `stop`.
     pub fn start(l: *HandoffListener, shared: *Shared, path: []const u8, options: Options) !void {
         var pipe: [2]net.Fd = undefined;
-        if (c.pipe(&pipe) != 0) return error.NoPipe;
+        if (!net.pipeCloexec(&pipe)) return error.NoPipe;
         errdefer for (pipe) |fd| net.close(fd);
         const listener = try net.listenUnix(path);
         l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .serve_fn = options.serve, .cancel_pipe = pipe };
@@ -1027,16 +1096,13 @@ const Connection = struct {
     }
 
     fn refuse(self: *Connection, why: []const u8, alert: u8, hello: ?*const clienthello.Hello) void {
+        self.refuseWithRule(why, alert, hello, "", self.registry().ruleVersion());
+    }
+
+    fn refuseWithRule(self: *Connection, why: []const u8, alert: u8, hello: ?*const clienthello.Hello, rule_id: []const u8, version: u64) void {
         var esc_buf: [300]u8 = undefined;
         const ech = if (hello) |h| h.has_ech else false;
         var addr_buf: [64]u8 = undefined;
-        // A refusal by a rule names the rule, and every decision the rule version it was made
-        // under (`rule-decisions-are-recorded`).
-        var rule_text: policy.RuleText = undefined;
-        const by_rule = std.mem.eql(u8, why, "denied-by-rule") and self.host.len > 0;
-        const got = if (by_rule) self.registry().verdict(.{ .host = self.host }, false, &rule_text) else null;
-        const rule_id = if (got) |g| g.rule else "";
-        const version = if (got) |g| g.version else self.registry().epoch();
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":{},\"rule\":\"{s}\",\"rule_version\":{d}", .{ self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), why, ech, rule_id, version });
         // Refused at once and in TLS's own words, never left to time out. A connection a
         // narrowing cut may have its socket shut down already: nothing more can be said then.
@@ -1047,6 +1113,78 @@ const Connection = struct {
             };
         }
         self.endClient(false);
+    }
+
+    fn peekClientHello(self: *Connection, allow_plain_tcp: bool) ?clienthello.Hello {
+        var peek_buf: [5 + clienthello.record_max]u8 = undefined;
+        const deadline = net.deadlineIn(self.shared.timeouts.handshake_ms);
+        var have: usize = 0;
+        var wait_ns: c_long = 1_000_000;
+        while (true) {
+            _ = net.leftMs(deadline) catch {
+                self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
+                return null;
+            };
+            const n = net.peekUntil(self.client.fd, &peek_buf, deadline, self.cancel) catch |err| {
+                self.refuse(switch (err) {
+                    error.TimedOut => "no-hello-in-time",
+                    error.Closed => "closed-before-hello",
+                }, clienthello.alert_handshake_failure, null);
+                return null;
+            };
+            if (n == 0 and have == 0) {
+                self.refuse("closed-before-hello", clienthello.alert_handshake_failure, null);
+                return null;
+            }
+            const need = clienthello.recordLength(peek_buf[0..n]) catch {
+                if (allow_plain_tcp) {
+                    self.send_tls_alert = false;
+                    return .{};
+                }
+                self.refuse("no-tls-hello", clienthello.alert_handshake_failure, null);
+                return null;
+            };
+            if (need) |len| {
+                if (n >= len) {
+                    _ = net.leftMs(deadline) catch {
+                        self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
+                        return null;
+                    };
+                    return clienthello.parse(peek_buf[0..len]) catch |err| {
+                        switch (err) {
+                            error.NotTls, error.NotAClientHello => if (allow_plain_tcp) {
+                                self.send_tls_alert = false;
+                                return .{};
+                            },
+                            error.SplitAcrossRecords, error.Malformed => {},
+                        }
+                        self.refuse(switch (err) {
+                            error.SplitAcrossRecords => "hello-in-several-records",
+                            error.NotAClientHello, error.NotTls => "no-tls-hello",
+                            error.Malformed => "hello-malformed",
+                        }, clienthello.alert_handshake_failure, null);
+                        return null;
+                    };
+                }
+            }
+            if (n == have) {
+                // Peer closed after a partial ClientHello: stop immediately rather than spinning.
+                if (peerGone(self.client.fd, true)) {
+                    self.refuse("closed-before-hello", clienthello.alert_handshake_failure, null);
+                    return null;
+                }
+                _ = net.leftMs(deadline) catch {
+                    self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
+                    return null;
+                };
+                var ts: c.timespec = .{ .sec = 0, .nsec = wait_ns };
+                _ = c.nanosleep(&ts, null);
+                wait_ns = @min(wait_ns * 2, 50_000_000);
+            } else {
+                have = n;
+                wait_ns = 1_000_000;
+            }
+        }
     }
 
     fn run(self: *Connection) void {
@@ -1062,68 +1200,7 @@ const Connection = struct {
             .open => true,
             .limited, .closed => false,
         };
-        // The first TLS record, looked at and left in the socket.
-        var peek_buf: [5 + clienthello.record_max]u8 = undefined;
-        const deadline = net.deadlineIn(self.shared.timeouts.handshake_ms);
-        var have: usize = 0;
-        const hello = while (true) {
-            _ = net.leftMs(deadline) catch {
-                self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
-                return;
-            };
-            const n = net.peekUntil(self.client.fd, &peek_buf, deadline, self.cancel) catch |err| {
-                self.refuse(switch (err) {
-                    error.TimedOut => "no-hello-in-time",
-                    error.Closed => "closed-before-hello",
-                }, clienthello.alert_handshake_failure, null);
-                return;
-            };
-            if (n == 0 and have == 0) {
-                self.refuse("closed-before-hello", clienthello.alert_handshake_failure, null);
-                return;
-            }
-            const need = clienthello.recordLength(peek_buf[0..n]) catch {
-                if (allow_plain_tcp) {
-                    self.send_tls_alert = false;
-                    break clienthello.Hello{};
-                }
-                self.refuse("no-tls-hello", clienthello.alert_handshake_failure, null);
-                return;
-            };
-            if (need) |len| {
-                if (n >= len) {
-                    _ = net.leftMs(deadline) catch {
-                        self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
-                        return;
-                    };
-                    break clienthello.parse(peek_buf[0..len]) catch |err| {
-                        switch (err) {
-                            error.NotTls, error.NotAClientHello => if (allow_plain_tcp) {
-                                self.send_tls_alert = false;
-                                break clienthello.Hello{};
-                            },
-                            error.SplitAcrossRecords, error.Malformed => {},
-                        }
-                        self.refuse(switch (err) {
-                            error.SplitAcrossRecords => "hello-in-several-records",
-                            error.NotAClientHello, error.NotTls => "no-tls-hello",
-                            error.Malformed => "hello-malformed",
-                        }, clienthello.alert_handshake_failure, null);
-                        return;
-                    };
-                }
-            }
-            if (n == have) {
-                // Nothing new although the socket was readable: wait briefly, or fail at the deadline.
-                _ = net.leftMs(deadline) catch {
-                    self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
-                    return;
-                };
-                var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
-                _ = c.nanosleep(&ts, null);
-            }
-            have = n;
-        };
+        const hello = self.peekClientHello(allow_plain_tcp) orelse return;
 
         const name = hello.server_name orelse "";
         const valid_name = !hello.name_is_address and mint.isHostName(name);
@@ -1144,7 +1221,7 @@ const Connection = struct {
         }, Take{ .conn = self });
         switch (decision) {
             .refuse => |why| {
-                self.refuse(why, clienthello.alert_access_denied, &hello);
+                self.refuseWithRule(why, clienthello.alert_access_denied, &hello, self.entry.refusedRule(), self.entry.refused_version);
                 return;
             },
             .read, .pass, .hold => {},
@@ -1239,7 +1316,7 @@ const Connection = struct {
                 _ = self.shared.holds.spend(y) catch |err| switch (err) {
                     error.Full, error.LogFailed => false,
                 };
-                self.refuse("denied-by-rule", clienthello.alert_access_denied, &hello);
+                self.refuseWithRule("denied-by-rule", clienthello.alert_access_denied, &hello, now.rule, now.version);
                 return;
             }
         }
@@ -1327,16 +1404,11 @@ const Connection = struct {
             }
         }
         var w: hold.Waiter = .{ .fp = hold.Fingerprint.ofConnection(self.host, self.port) };
-        const admitted = self.shared.holds.admit(&w, .hold) catch |err| switch (err) {
+        const outcome = self.shared.holds.admitAndWait(&w, .hold, net.monotonicMs() + self.registry().limits().hold_ms, self, Connection.gone, self.shared.hold_slice_ms) catch |err| switch (err) {
             error.Full, error.LogFailed => {
                 self.refuse("hold-not-written", clienthello.alert_internal_error, hello);
                 return null;
             },
-        };
-        const outcome: hold.Outcome = switch (admitted) {
-            .go => |y| .{ .go = y },
-            .refuse => |why| .{ .refuse = why },
-            .parked => self.shared.holds.wait(&w, net.monotonicMs() + self.registry().limits().hold_ms, self, Connection.gone, self.shared.hold_slice_ms),
         };
         switch (outcome) {
             .go => |y| {
@@ -1354,7 +1426,11 @@ const Connection = struct {
                 // terms. One whose program left is told nothing.
                 switch (why) {
                     .closed => self.endClient(false),
-                    .rule => self.refuse("denied-by-rule", clienthello.alert_access_denied, hello),
+                    .rule => {
+                        var rt: policy.RuleText = undefined;
+                        const now = self.registry().verdict(.{ .host = self.host }, false, &rt);
+                        self.refuseWithRule("denied-by-rule", clienthello.alert_access_denied, hello, now.rule, now.version);
+                    },
                     .you => self.refuse("denied-by-you", clienthello.alert_access_denied, hello),
                     .other_copy => self.refuse("another-copy-went-on", clienthello.alert_access_denied, hello),
                     .full => self.refuse("too-many-held", clienthello.alert_access_denied, hello),
@@ -1368,7 +1444,7 @@ const Connection = struct {
     /// Whether the program of a held connection left: it closed its side, or a newer policy cut
     /// the connection.
     fn gone(self: *Connection) bool {
-        if (self.entry.cut) return true;
+        if (self.entry.isCut()) return true;
         return peerGone(self.client.fd, true);
     }
 
@@ -1377,7 +1453,7 @@ const Connection = struct {
     /// left. One on TLS says it is done with a TLS goodbye first, and never half-closes the
     /// socket under a request it waits on.
     fn requestGone(self: *Connection) bool {
-        if (self.entry.cut) return true;
+        if (self.entry.isCut()) return true;
         return peerGone(self.client.fd, self.client.conn != null);
     }
 
@@ -1437,13 +1513,7 @@ const Connection = struct {
         // lookup waits on the other, so a newer policy that refuses the connection never waits
         // on a slow resolver for it to leave.
         var wake: [2]c.fd_t = .{ -1, -1 };
-        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &wake) != 0) wake = .{ -1, -1 };
-        // Neither end goes with a program the helper starts.
-        for (wake) |fd| if (fd >= 0 and c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) {
-            for (wake) |other| net.close(other);
-            wake = .{ -1, -1 };
-            break;
-        };
+        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &wake)) wake = .{ -1, -1 };
         defer for (wake) |fd| if (fd >= 0) net.close(fd);
         if (wake[0] >= 0) {
             if (!self.registry().attach(&self.entry, upstream_slot, wake[0])) {
@@ -1529,7 +1599,7 @@ const Connection = struct {
             return;
         };
         const offers_any = hello.alpn_len > 0;
-        const client_conn = tls.stls_server_new(shared.server_ctx, self.client.fd, leaf.ptr, leaf.len, shared.authority.cert.ptr, shared.authority.cert.len, &shared.leaf_key_der, shared.leaf_key_len, if (offers_any) "http/1.1" else null) orelse {
+        const client_conn = tls.stls_server_new(shared.server_ctx, self.client.fd, leaf.ptr, leaf.len, null, 0, null, 0, if (offers_any) "http/1.1" else null) orelse {
             self.endUpstream(true);
             self.refuse("tls-setup-failed", clienthello.alert_internal_error, hello);
             return;
@@ -1655,47 +1725,24 @@ const HostFrames = struct {
     control: [14 + 125]u8 = undefined,
     control_len: usize = 0,
     control_removals: redact.Removals = .{},
-    /// Buffered outbound bytes when `r == null` (read host without attached secrets).
+    saved_removals: redact.Removals = .{},
+    /// Cleared outbound bytes preceding any bytes still buffered in `r` (strict FIFO order).
     plain_out: std.ArrayList(u8) = .empty,
     /// Raw wire bytes held for the compressed message currently being decoded and searched.
     comp_held: std.ArrayList(u8) = .empty,
     comp_active: bool = false,
     comp_dec: ?decode.Decoder = null,
     comp_scratch: ?[]u8 = null,
-    comp_det: ?redact.Detector = null,
-    comp_raw: ?redact.Detector = null,
-    comp_esc: ?escaped.Detector = null,
-    comp_esc2: ?escaped.Detector = null,
-    comp_hex: ?escaped.Detector = null,
-    comp_hex_odd: ?escaped.Detector = null,
+    comp_detectors: ?guard.SecretDetectors = null,
 
     const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || decode.Error || error{ OutOfMemory, ValueInCompressedFrame };
 
     const CompSink = struct {
         f: *HostFrames,
         pub fn plain(s: *CompSink, bytes: []const u8) void {
-            if (s.f.comp_det) |*d| d.feed(bytes);
-            if (s.f.comp_esc) |*d| d.feed(bytes);
-            if (s.f.comp_esc2) |*d| d.feed(bytes);
-            if (s.f.comp_hex) |*d| d.feed(bytes);
-            if (s.f.comp_hex_odd) |*d| d.feed(bytes);
+            if (s.f.comp_detectors) |*d| d.feedPlain(bytes);
         }
     };
-
-    fn deinitCompDetectors(f: *HostFrames) void {
-        if (f.comp_det) |*d| d.deinit(f.gpa);
-        f.comp_det = null;
-        if (f.comp_raw) |*d| d.deinit(f.gpa);
-        f.comp_raw = null;
-        if (f.comp_esc) |*d| d.deinit(f.gpa);
-        f.comp_esc = null;
-        if (f.comp_esc2) |*d| d.deinit(f.gpa);
-        f.comp_esc2 = null;
-        if (f.comp_hex) |*d| d.deinit(f.gpa);
-        f.comp_hex = null;
-        if (f.comp_hex_odd) |*d| d.deinit(f.gpa);
-        f.comp_hex_odd = null;
-    }
 
     fn deinit(f: *HostFrames) void {
         if (f.comp_scratch) |sc| {
@@ -1705,41 +1752,28 @@ const HostFrames = struct {
         }
         std.crypto.secureZero(u8, f.comp_held.items);
         f.comp_held.deinit(f.gpa);
+        std.crypto.secureZero(u8, f.plain_out.items);
         f.plain_out.deinit(f.gpa);
         if (f.comp_dec) |*d| d.deinit();
         f.comp_dec = null;
-        f.deinitCompDetectors();
+        if (f.comp_detectors) |*d| d.deinit(f.gpa);
+        f.comp_detectors = null;
     }
 
     fn ensureComp(f: *HostFrames) (decode.Error || error{OutOfMemory})!void {
-        if (f.comp_scratch == null) {
-            f.comp_scratch = try f.gpa.alloc(u8, 16 * 1024);
-        }
-        if (f.comp_dec == null) {
-            f.comp_dec = try decode.Decoder.initRaw(ws_decode_max);
-        }
+        if (f.comp_scratch == null) f.comp_scratch = try f.gpa.alloc(u8, 16 * 1024);
+        if (f.comp_dec == null) f.comp_dec = try decode.Decoder.initRaw(ws_decode_max);
         if (f.set) |set| {
-            if (f.comp_det == null) f.comp_det = try redact.Detector.init(f.gpa, set);
-            if (f.comp_raw == null) f.comp_raw = try redact.Detector.init(f.gpa, set);
-            if (f.comp_esc == null) f.comp_esc = try escaped.Detector.init(f.gpa, set, .{});
-            if (f.comp_esc2 == null) f.comp_esc2 = try escaped.Detector.init(f.gpa, set, .{ .nest = true });
-            if (f.comp_hex == null) f.comp_hex = try escaped.Detector.init(f.gpa, set, .{ .hex = true });
-            if (f.comp_hex_odd == null) f.comp_hex_odd = try escaped.Detector.init(f.gpa, set, .{ .hex = true, .hex_odd = true });
+            if (f.comp_detectors == null) f.comp_detectors = try guard.SecretDetectors.init(f.gpa, set);
         }
     }
 
     fn resetCompDetectors(f: *HostFrames) void {
-        f.deinitCompDetectors();
+        if (f.comp_detectors) |*d| d.reset();
     }
 
     fn compFoundSecret(f: *const HostFrames) bool {
-        if (f.comp_det) |*d| if (d.found.count() > 0) return true;
-        if (f.comp_raw) |*d| if (d.found.count() > 0) return true;
-        if (f.comp_esc) |*d| if (d.foundAny()) return true;
-        if (f.comp_esc2) |*d| if (d.foundAny()) return true;
-        if (f.comp_hex) |*d| if (d.foundAny()) return true;
-        if (f.comp_hex_odd) |*d| if (d.foundAny()) return true;
-        return false;
+        return if (f.comp_detectors) |*d| d.found() else false;
     }
 
     fn emitFraming(f: *HostFrames, bytes: []const u8) FeedError!void {
@@ -1755,6 +1789,29 @@ const HostFrames = struct {
         try f.comp_held.appendSlice(f.gpa, bytes);
     }
 
+    fn drainIntoPlain(f: *HostFrames, r: *redact.Redactor) error{OutOfMemory}!void {
+        const ready = r.ready();
+        if (ready.len == 0) return;
+        try f.plain_out.appendSlice(f.gpa, ready);
+        r.consume(ready.len);
+    }
+
+    fn emitCompressed(f: *HostFrames, bytes: []const u8) FeedError!void {
+        const r = f.r orelse return f.plain_out.appendSlice(f.gpa, bytes);
+        if (r.len > 0) {
+            if (bytes.len <= r.buf.len - r.len) return r.framing(bytes);
+            try f.drainIntoPlain(r);
+            if (r.len > 0) {
+                if (bytes.len <= r.buf.len - r.len) return r.framing(bytes);
+                r.finish();
+                try f.drainIntoPlain(r);
+                f.saved_removals.merge(&r.removals);
+                r.reset();
+            }
+        }
+        try f.plain_out.appendSlice(f.gpa, bytes);
+    }
+
     fn finishCompressed(f: *HostFrames) FeedError!void {
         const sc = f.comp_scratch orelse return error.BadCoding;
         var sink: CompSink = .{ .f = f };
@@ -1764,17 +1821,14 @@ const HostFrames = struct {
             // Reset per-message decompression budget while keeping LZ77 dictionary if context takeover is active.
             d.decoded = 0;
         }
-        if (f.comp_esc) |*d| d.finish();
-        if (f.comp_esc2) |*d| d.finish();
-        if (f.comp_hex) |*d| d.finish();
-        if (f.comp_hex_odd) |*d| d.finish();
+        if (f.comp_detectors) |*d| d.finish();
         if (f.compFoundSecret()) {
             std.crypto.secureZero(u8, f.comp_held.items);
             f.comp_held.clearRetainingCapacity();
             f.comp_active = false;
             return error.ValueInCompressedFrame;
         }
-        try f.emitFraming(f.comp_held.items);
+        try f.emitCompressed(f.comp_held.items);
         std.crypto.secureZero(u8, f.comp_held.items);
         f.comp_held.clearRetainingCapacity();
         f.comp_active = false;
@@ -1794,7 +1848,7 @@ const HostFrames = struct {
             switch (seg.kind) {
                 .partial => {},
                 .header => {
-                    const h = f.split.header[0..f.split.header_len];
+                    const h = f.split.headerBytes();
                     if (f.split.control) {
                         @memcpy(f.control[0..h.len], h);
                         f.control_len = h.len;
@@ -1814,7 +1868,7 @@ const HostFrames = struct {
                 .data => {
                     if (seg.compressed) {
                         try f.holdBytes(b);
-                        if (f.comp_raw) |*d| d.feed(b);
+                        if (f.comp_detectors) |*d| d.feedRaw(b);
                         const sc = f.comp_scratch orelse return error.BadCoding;
                         var sink: CompSink = .{ .f = f };
                         if (f.comp_dec) |*d| try d.feed(b, sc, &sink);
@@ -1842,7 +1896,7 @@ const HostFrames = struct {
 
     /// A control frame is whole: its payload is searched whole, then the frame goes on.
     fn controlDone(f: *HostFrames, _: usize) FeedError!void {
-        const payload = f.control[f.split.header_len..f.control_len];
+        const payload = f.control[f.split.headerBytes().len..f.control_len];
         if (f.set) |set| {
             try escaped.redactAll(f.gpa, set, payload, &f.control_removals, .{});
         }
@@ -1858,16 +1912,21 @@ const HostFrames = struct {
     /// map reads its messages as the program receives them, every value of a secret in them
     /// replaced (`reading-maps-and-provider-extensions`).
     fn flush(f: *HostFrames, client: *net.Stream, idle_ms: i32, tap: ?*Tap) net.Error!void {
+        if (f.plain_out.items.len > 0) {
+            if (tap) |t| t.bytes(f.plain_out.items);
+            try client.writeAll(f.plain_out.items, idle_ms);
+            if (f.plain_out.capacity > 256 * 1024) {
+                f.plain_out.clearAndFree(f.gpa);
+            } else {
+                f.plain_out.clearRetainingCapacity();
+            }
+        }
         if (f.r) |r| {
             const ready = r.ready();
             if (ready.len == 0) return;
             if (tap) |t| t.bytes(ready);
             try client.writeAll(ready, idle_ms);
             r.consume(ready.len);
-        } else if (f.plain_out.items.len > 0) {
-            if (tap) |t| t.bytes(f.plain_out.items);
-            try client.writeAll(f.plain_out.items, idle_ms);
-            f.plain_out.clearRetainingCapacity();
         }
     }
 };
@@ -1897,16 +1956,6 @@ fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*T
     if (frames.r) |r| r.finish();
     bestEffort(frames.flush(client, idle_ms, down));
     return null;
-}
-
-/// Whether a header's name is `want`, lower case, with `_` read as `-`.
-fn headerNameIs(name: []const u8, want: []const u8) bool {
-    if (name.len != want.len) return false;
-    for (name, want) |a, b| {
-        const folded = if (a == '_') '-' else std.ascii.toLower(a);
-        if (folded != b) return false;
-    }
-    return true;
 }
 
 /// `text` with its `%XX` escapes decoded, in `buf`. Null when it does not fit.
@@ -1946,20 +1995,6 @@ fn basicOf(token: []const u8, buf: []u8) ?Basic {
     dec.decode(buf[0..len], token) catch return null;
     const colon = std.mem.findScalar(u8, buf[0..len], ':') orelse return null;
     return .{ .user = buf[0..colon], .password = buf[colon + 1 .. len] };
-}
-
-fn untilClose(kind: http1.BodyKind) bool {
-    return switch (kind) {
-        .until_close => true,
-        .none, .length, .chunked => false,
-    };
-}
-
-fn isContent(kind: http1.Segment.Kind) bool {
-    return switch (kind) {
-        .content => true,
-        .framing, .trailer, .end => false,
-    };
 }
 
 fn sameBody(a: http1.BodyKind, b: http1.BodyKind) bool {
@@ -2098,7 +2133,7 @@ const Tap = struct {
 fn parseWsExtensions(head: []const u8, headers: []const http1.Header) ws.ExtensionError!ws.Extensions {
     var out: ws.Extensions = .{};
     for (headers) |h| {
-        if (!headerNameIs(h.name.of(head), "sec-websocket-extensions")) continue;
+        if (!http1.headerNameIs(h.name.of(head), "sec-websocket-extensions")) continue;
         const parsed = try ws.parseExtensions(h.value.of(head));
         out.merge(parsed);
     }
@@ -2220,7 +2255,7 @@ const Exchange = struct {
         errdefer if (self.redactor) |*red| red.deinit(gpa);
         if (self.host_set) |hs| self.redactor = try redact.Redactor.init(gpa, &hs.set, read_max);
         errdefer if (self.reader_redactor) |*red| red.deinit(gpa);
-        if (self.host_set) |hs| if (conn.shared.decoders != null) {
+        if (self.host_set) |hs| if (conn.shared.decoders != null and self.isModelHost()) {
             self.reader_redactor = try redact.Redactor.init(gpa, &hs.set, read_max);
         };
         if (applied.placeholders) |*set| self.detector = try redact.Detector.init(gpa, set);
@@ -2322,17 +2357,12 @@ const Exchange = struct {
         // with no path, which only a rule that refuses or holds matches.
         const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath(), .overridden = fp.overridden };
         var w: hold.Waiter = .{ .fp = fp.* };
-        const admitted = shared.holds.admit(&w, .hold) catch |err| switch (err) {
+        const outcome = shared.holds.admitAndWait(&w, .hold, net.monotonicMs() + self.conn.registry().limits().hold_ms, self.conn, Connection.requestGone, shared.hold_slice_ms) catch |err| switch (err) {
             error.Full, error.LogFailed => {
                 self.note("\"request-refused\",\"why\":\"hold-not-written\"", .{});
                 self.refuseRequest(route, .held_not_answered);
                 return .stop;
             },
-        };
-        const outcome: hold.Outcome = switch (admitted) {
-            .go => |y| .{ .go = y },
-            .refuse => |why| .{ .refuse = why },
-            .parked => shared.holds.wait(&w, net.monotonicMs() + self.conn.registry().limits().hold_ms, self.conn, Connection.requestGone, shared.hold_slice_ms),
         };
         switch (outcome) {
             .refuse => |why| {
@@ -2526,23 +2556,31 @@ const Exchange = struct {
     /// cut to what an ask shows. The rules still match the path as sent, kept in memory only: a
     /// value with a slash in it, cleared, would change what the path names.
     fn clearShown(self: *Exchange, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
-        const set = self.applied.valuesSet() orelse return;
-        var removals: redact.Removals = .{};
-        const t = try self.gpa.dupe(u8, target);
+        var t_stack: [1024]u8 = undefined;
+        const t_heap = target.len > t_stack.len;
+        const t = if (t_heap) try self.gpa.dupe(u8, target) else blk: {
+            @memcpy(t_stack[0..target.len], target);
+            break :blk t_stack[0..target.len];
+        };
         defer {
             std.crypto.secureZero(u8, t);
-            self.gpa.free(t);
+            if (t_heap) self.gpa.free(t);
         }
-        try escaped.redactAll(self.gpa, set, t, &removals, .{ .lines = false });
-        f.show(t);
-        f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
-        const m = try self.gpa.dupe(u8, method);
+        if (try self.conn.shared.record.scrubAll(t, .{ .lines = false })) {
+            f.show(t);
+            f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
+        }
+        var m_stack: [hold.method_max]u8 = undefined;
+        const m_heap = method.len > m_stack.len;
+        const m = if (m_heap) try self.gpa.dupe(u8, method) else blk: {
+            @memcpy(m_stack[0..method.len], method);
+            break :blk m_stack[0..method.len];
+        };
         defer {
             std.crypto.secureZero(u8, m);
-            self.gpa.free(m);
+            if (m_heap) self.gpa.free(m);
         }
-        try escaped.redactAll(self.gpa, set, m, &removals, .{ .lines = false });
-        f.showMethod(m);
+        if (try self.conn.shared.record.scrubAll(m, .{ .lines = false })) f.showMethod(m);
     }
 
     /// `kind`, a tool's kind as the request sent it, with every value of a secret of the
@@ -2550,9 +2588,7 @@ const Exchange = struct {
     fn clearKind(self: *Exchange, kind: []const u8, out: *[rules.tool_kind_max]u8) error{OutOfMemory}![]const u8 {
         const n = @min(kind.len, out.len);
         @memcpy(out[0..n], kind[0..n]);
-        const set = self.applied.valuesSet() orelse return out[0..n];
-        var removals: redact.Removals = .{};
-        try escaped.redactAll(self.gpa, set, out[0..n], &removals, .{ .lines = false });
+        _ = try self.conn.shared.record.scrubAll(out[0..n], .{ .lines = false });
         return out[0..n];
     }
 
@@ -2572,7 +2608,7 @@ const Exchange = struct {
         var buf: [512]u8 = undefined;
         var body_buf: [200]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "Ravine did not forward this: {s}.\n", .{why}) catch return;
-        const text = std.fmt.bufPrint(&buf, "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body }) catch return;
+        const text = http1.formatPlainReply(&buf, status, body) orelse return;
         bestEffort(self.conn.client.writeAll(text, self.idleMs()));
     }
 
@@ -2607,17 +2643,15 @@ const Exchange = struct {
             self.clen += n;
         }
         const head_deadline = net.deadlineIn(timeouts.request_head_ms);
-        const head_len = while (true) {
-            const end = http1.headEnd(self.cbuf[0..self.clen]) catch |err| {
+        const head_len = (http1.readHead(client, self.cbuf, &self.clen, head_deadline) catch |err| switch (err) {
+            error.Closed => return error.Closed,
+            error.TimedOut => return error.TimedOut,
+            else => {
                 self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
                 self.answer("431 Request Header Fields Too Large", http1.refusalName(err));
                 return false;
-            };
-            if (end) |e| break e;
-            const n = try client.readUntil(self.cbuf[self.clen..], head_deadline);
-            if (n == 0) return false;
-            self.clen += n;
-        };
+            },
+        }) orelse return false;
         self.requests += 1;
         const head = self.cbuf[0..head_len];
         var request: http1.Request = undefined;
@@ -2783,13 +2817,14 @@ const Exchange = struct {
         // What held the values swapped in is wiped as soon as the head is sent, and when it is
         // not sent at all.
         const swapped_len = swapped.head.len;
-        defer self.wipeHead(swapped_len);
+        const scratch_used = swapped.scratch_used;
+        defer self.wipeHead(swapped_len, scratch_used);
         // A request read whole before any of it is sent: one a model provider's rules hold to be
         // parsed, and one a rule holds for your answer, whose body is part of what you answer.
         const whole = hold_to_parse or held_by_rule;
         if (!whole) {
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
-            self.wipeHead(swapped_len);
+            self.wipeHead(swapped_len, scratch_used);
             try sent;
         }
 
@@ -2818,7 +2853,7 @@ const Exchange = struct {
             // HTTP lets a program read several.
             try client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", timeouts.idle_ms);
         }
-        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (whole) &held else null);
+        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (whole) &held else null, hold_to_parse);
         const early_reply = sent_body.early;
         var tools_past = false;
         var call_read = sent_body.read_whole;
@@ -2877,39 +2912,16 @@ const Exchange = struct {
                 .hold => true,
                 .allow => false,
             } else false;
-            // Held for your answer, with the exact body it carries: only this request waits.
             if (held_by_rule or tools_hold) {
                 const b = if (begun) |*x| x else {
                     self.note("\"request-refused\",\"why\":\"hold-not-written\"", .{});
                     self.refuseRequest(route, .held_not_answered);
                     return false;
                 };
-                var fp = b.finish(hold.bodyHash(held.items));
-                // The tool rules decide it again whenever it is: at its release, before it goes
-                // on, and on each new rule version while it waits.
-                if (read_tools) |*r| fp.ruleTools(r.tools(), r.toolsOverflow());
-                // Its ask names the rule that holds it: a tool rule, with the tool, when one does,
-                // its kind cleared of secrets as the target is. The tool rules decide on the
-                // kinds as sent, kept in memory only.
-                fp.heldBy(ruled.rule, null);
-                if (tools_hold) if (tools_now) |*t| {
-                    var shown_buf: [rules.tool_kind_max]u8 = undefined;
-                    const shown = self.clearKind(t.kind orelse "", &shown_buf) catch |err| switch (err) {
-                        error.OutOfMemory => return error.Cut,
-                    };
-                    fp.heldBy(t.rule, shown);
-                };
-                self.clearTools(&fp) catch |err| switch (err) {
-                    error.OutOfMemory => return error.Cut,
-                };
-                const yes = switch (try self.holdRequest(&fp, route, method_copy[0..method_len])) {
-                    .stop => return false,
-                    .go => |y| y,
-                };
-                if (!self.readyAfterHold(&fp, yes, route, method_copy[0..method_len])) return false;
+                if (!try @call(.never_inline, settleHeldRequest, .{ self, b, held.items, read_tools, ruled.rule, if (tools_hold) tools_now else null, route, method_copy[0..method_len] })) return false;
             }
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
-            self.wipeHead(swapped_len);
+            self.wipeHead(swapped_len, scratch_used);
             try sent;
             try upstream.writeAll(held.items, timeouts.idle_ms);
         }
@@ -2917,19 +2929,17 @@ const Exchange = struct {
         // The reply: one monotonic `response_header_ms` limit across interim 1xx and final head.
         const reply_deadline = net.deadlineIn(timeouts.response_header_ms);
         while (true) {
-            const reply_head_len = while (true) {
-                const end = http1.headEnd(self.ubuf[0..self.ulen]) catch |err| {
+            const reply_head_len = (http1.readHead(upstream, self.ubuf, &self.ulen, reply_deadline) catch |err| switch (err) {
+                error.Closed => return error.Closed,
+                error.TimedOut => return error.TimedOut,
+                else => {
                     self.note("\"reply-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
                     self.answer("502 Bad Gateway", "the host's reply could not be read");
                     return false;
-                };
-                if (end) |e| break e;
-                const n = try upstream.readUntil(self.ubuf[self.ulen..], reply_deadline);
-                if (n == 0) {
-                    self.note("\"reply-refused\",\"why\":\"host-closed-before-reply\"", .{});
-                    return false;
-                }
-                self.ulen += n;
+                },
+            }) orelse {
+                self.note("\"reply-refused\",\"why\":\"host-closed-before-reply\"", .{});
+                return false;
             };
             var response: http1.Response = undefined;
             response.parse(self.ubuf[0..reply_head_len]) catch |err| {
@@ -2978,9 +2988,39 @@ const Exchange = struct {
         }
     }
 
-    fn wipeHead(self: *Exchange, len: usize) void {
+    fn settleHeldRequest(
+        self: *Exchange,
+        b: *hold.Fingerprint.Begun,
+        held_body: []const u8,
+        read_tools: ?model.RequestRead,
+        http_rule: []const u8,
+        tools_hold_now: ?ToolsNow,
+        route: ?model.Route,
+        method: []const u8,
+    ) OneError!bool {
+        var fp = b.finish(hold.bodyHash(held_body));
+        if (read_tools) |*r| fp.ruleTools(r.tools(), r.toolsOverflow());
+        fp.heldBy(http_rule, null);
+        if (tools_hold_now) |*t| {
+            var shown_buf: [rules.tool_kind_max]u8 = undefined;
+            const shown = self.clearKind(t.kind orelse "", &shown_buf) catch |err| switch (err) {
+                error.OutOfMemory => return error.Cut,
+            };
+            fp.heldBy(t.rule, shown);
+        }
+        self.clearTools(&fp) catch |err| switch (err) {
+            error.OutOfMemory => return error.Cut,
+        };
+        const yes = switch (try self.holdRequest(&fp, route, method)) {
+            .stop => return false,
+            .go => |y| y,
+        };
+        return self.readyAfterHold(&fp, yes, route, method);
+    }
+
+    fn wipeHead(self: *Exchange, len: usize, scratch_used: usize) void {
         std.crypto.secureZero(u8, self.out[0..len]);
-        std.crypto.secureZero(u8, self.scratch);
+        std.crypto.secureZero(u8, self.scratch[0..scratch_used]);
     }
 
     /// How a request's body went.
@@ -2996,7 +3036,7 @@ const Exchange = struct {
 
     /// Forwards the request's body, or, with `keep`, keeps it there, as it came, for the caller
     /// to send once it has read it.
-    fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, keep: ?*std.ArrayList(u8)) OneError!BodyEnd {
+    fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, keep: ?*std.ArrayList(u8), hold_to_parse: bool) OneError!BodyEnd {
         const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
@@ -3067,7 +3107,10 @@ const Exchange = struct {
             if (keep) |h| {
                 if (h.items.len + used > request_hold_max) {
                     self.note("\"request-refused\",\"why\":\"too-large-to-read-before-sending\"", .{});
-                    self.answer("413 Content Too Large", "a limited computer's model call is read before it is sent, and this one is too large");
+                    self.answer("413 Content Too Large", if (hold_to_parse)
+                        "a limited computer's model call is read before it is sent, and this one is too large"
+                    else
+                        "a request held for your answer is read whole first, and this one is too large");
                     return error.Cut;
                 }
                 h.appendSlice(self.gpa, rest.*[0..used]) catch return error.Cut;
@@ -3105,11 +3148,11 @@ const Exchange = struct {
         for (request.headers()) |h| {
             const name = h.name.of(head);
             for (credential_headers) |c_name| {
-                if (!headerNameIs(name, c_name)) continue;
+                if (!http1.headerNameIs(name, c_name)) continue;
                 const where: CredentialAt = if (std.mem.endsWith(u8, c_name, "authorization")) .authorization else .whole;
                 if (!self.ownCredential(h.value.of(head), where)) return c_name;
             }
-            if (headerNameIs(name, "cookie")) {
+            if (http1.headerNameIs(name, "cookie")) {
                 // Some readers split cookies on `,` as well as `;`: each piece is one.
                 var cookies = std.mem.tokenizeAny(u8, h.value.of(head), ";,");
                 while (cookies.next()) |pair| {
@@ -3316,7 +3359,7 @@ const Exchange = struct {
                 if (rest.len == 0) {
                     const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
                     if (n == 0) {
-                        if (untilClose(kind)) break;
+                        if (kind.isUntilClose()) break;
                         return error.Cut;
                     }
                     rest = self.ubuf[0..n];
@@ -3329,7 +3372,7 @@ const Exchange = struct {
                         return self.cut(http1.refusalName(err));
                     };
                     const bytes = rest[used..][0..seg.len];
-                    if (isContent(seg.kind) and reader.reader != null and decodable) {
+                    if (seg.kind.isContent() and reader.reader != null and decodable) {
                         if (decoder) |*d| {
                             d.feed(bytes, self.dscratch, &to_body) catch {
                                 decodable = false;
@@ -3343,7 +3386,7 @@ const Exchange = struct {
                 try client.writeAll(rest[0..used], idle_ms);
                 rest = rest[used..];
             }
-            return !untilClose(kind) and !response.fields.connection_close;
+            return !kind.isUntilClose() and !response.fields.connection_close;
         };
 
         // The head: a value in a header is replaced in place. If that changed how the reply is
@@ -3362,39 +3405,58 @@ const Exchange = struct {
             try client.writeAll(head, idle_ms);
             const r = if (self.redactor) |*red| red else return self.cut("not-searched");
             r.reset();
-            var red_body: RedactedBody = .of(self.readerRedactor(), reader);
+            // Non-chunked identity replies contain only content bytes: feed `r.ready()` directly
+            // to the model reader instead of running a duplicate `reader_redactor` pass.
+            const direct_reader = !kind.isChunked();
+            var red_body: RedactedBody = .of(if (direct_reader) null else self.readerRedactor(), reader);
             while (!body.done()) {
                 if (rest.len == 0) {
                     const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
                     if (n == 0) {
-                        if (untilClose(kind)) break;
+                        if (kind.isUntilClose()) break;
                         return error.Cut;
                     }
                     rest = self.ubuf[0..n];
                 }
-                const seg = body.next(rest) catch |err| return self.cut(http1.refusalName(err));
-                const bytes = rest[0..seg.len];
-                switch (seg.kind) {
-                    .content, .trailer => {
-                        r.content(bytes) catch return self.cut("held-too-much");
-                        if (isContent(seg.kind)) red_body.plain(bytes);
-                    },
-                    .framing => r.framing(bytes) catch return self.cut("held-too-much"),
-                    .end => {},
+                // Batch all segments of this read chunk into `r` before a single `writeAll`.
+                while (rest.len > 0 and !body.done()) {
+                    const seg = body.next(rest) catch |err| return self.cut(http1.refusalName(err));
+                    const bytes = rest[0..seg.len];
+                    if (r.buf.len - r.len < bytes.len or r.n_ext + 1 >= r.extents.len) {
+                        const ready = r.ready();
+                        if (ready.len > 0) {
+                            if (direct_reader) to_body.plain(ready);
+                            try client.writeAll(ready, idle_ms);
+                            r.consume(ready.len);
+                        }
+                    }
+                    switch (seg.kind) {
+                        .content, .trailer => {
+                            r.content(bytes) catch return self.cut("held-too-much");
+                            if (!direct_reader and seg.kind.isContent()) red_body.plain(bytes);
+                        },
+                        .framing => r.framing(bytes) catch return self.cut("held-too-much"),
+                        .end => {},
+                    }
+                    rest = rest[seg.len..];
                 }
-                rest = rest[seg.len..];
                 const ready = r.ready();
                 if (ready.len > 0) {
+                    if (direct_reader) to_body.plain(ready);
                     try client.writeAll(ready, idle_ms);
                     r.consume(ready.len);
                 }
             }
             r.finish();
-            red_body.finish();
-            try client.writeAll(r.ready(), idle_ms);
-            r.consume(r.ready().len);
+            if (!direct_reader) red_body.finish();
+            const tail_ready = r.ready();
+            if (tail_ready.len > 0) {
+                if (direct_reader) to_body.plain(tail_ready);
+                try client.writeAll(tail_ready, idle_ms);
+                r.consume(tail_ready.len);
+            }
             self.noteRemovals(&r.removals, "body");
-            return !untilClose(kind) and !response.fields.connection_close;
+            return !kind.isUntilClose() and !response.fields.connection_close;
         }
 
         switch (coding) {
@@ -3428,7 +3490,7 @@ const Exchange = struct {
             if (!ended and rest.len == 0) {
                 const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
                 if (n == 0) {
-                    if (!untilClose(kind)) return error.Cut;
+                    if (!kind.isUntilClose()) return error.Cut;
                     ended = true;
                 } else {
                     rest = self.ubuf[0..n];
@@ -3444,30 +3506,12 @@ const Exchange = struct {
                 if (is_trailer or tail.items.len > 0) {
                     tail.appendSlice(self.gpa, rest[0..seg.len]) catch return self.cut("out-of-memory");
                 } else {
-                    relay.take(self.gpa, rest[0..seg.len], isContent(seg.kind), &red_body) catch return self.cut("out-of-memory");
+                    relay.take(self.gpa, rest[0..seg.len], seg.kind.isContent(), &red_body) catch return self.cut("out-of-memory");
                 }
                 rest = rest[seg.len..];
             }
             ended = ended or body.done();
-            switch (relay.decide(ended)) {
-                .send => |n| {
-                    if (n > 0) {
-                        try client.writeAll(relay.heldBytes()[0..n], idle_ms);
-                        relay.sent(n);
-                    }
-                },
-                .held_too_much => return self.cut("held-too-much"),
-                .cut => |why| {
-                    self.noteRemovals(&relay.g.det.found, "body");
-                    self.noteRemovals(&relay.g.raw.found, "body-as-sent");
-                    return self.cut(switch (why) {
-                        .value_found => "value-in-a-compressed-reply",
-                        .not_decodable => "not-what-its-coding-says",
-                        .too_large => "unpacks-past-the-limit",
-                        .none => "cut-for-no-reason",
-                    });
-                },
-            }
+            try self.applyGuardDecision(&relay, ended, null);
             if (ended) break;
         }
         red_body.finish();
@@ -3477,7 +3521,32 @@ const Exchange = struct {
             self.noteRemovals(&tail_removals, "trailer");
             try client.writeAll(tail.items, idle_ms);
         }
-        return !untilClose(kind) and !response.fields.connection_close;
+        return !kind.isUntilClose() and !response.fields.connection_close;
+    }
+
+    fn applyGuardDecision(self: *Exchange, r: *guard.Relay, ended: bool, head_first: ?[]const u8) OneError!void {
+        const idle_ms = self.idleMs();
+        const client = &self.conn.client;
+        switch (r.decide(ended)) {
+            .send => |n| {
+                if (head_first) |h| try client.writeAll(h, idle_ms);
+                if (n > 0) {
+                    try client.writeAll(r.heldBytes()[0..n], idle_ms);
+                    r.sent(n);
+                }
+            },
+            .held_too_much => return self.cut("held-too-much"),
+            .cut => |why| {
+                self.noteRemovals(&r.g.detectors.det.found, "body");
+                self.noteRemovals(&r.g.detectors.raw.found, "body-as-sent");
+                return self.cut(switch (why) {
+                    .value_found => "value-in-a-compressed-reply",
+                    .not_decodable => "not-what-its-coding-says",
+                    .too_large => "unpacks-past-the-limit",
+                    .none => "cut-for-no-reason",
+                });
+            },
+        }
     }
 
     const Plain = struct {
@@ -3578,9 +3647,12 @@ const Exchange = struct {
     }
 
     fn cutFrames(self: *Exchange, f: *HostFrames, err: HostFrames.FeedError) OneError {
+        self.noteRemovals(&f.saved_removals, "websocket");
         if (f.r) |r| self.noteRemovals(&r.removals, "websocket");
-        if (f.comp_det) |*d| self.noteRemovals(&d.found, "websocket");
-        if (f.comp_raw) |*d| self.noteRemovals(&d.found, "websocket-as-sent");
+        if (f.comp_detectors) |*d| {
+            self.noteRemovals(&d.det.found, "websocket");
+            self.noteRemovals(&d.raw.found, "websocket-as-sent");
+        }
         self.noteRemovals(&f.control_removals, "websocket-control");
         return self.cut(switch (err) {
             error.MaskedByHost => "websocket-frame-masked-by-host",
@@ -3597,31 +3669,12 @@ const Exchange = struct {
     /// A reply held whole whose decoded body is too large to hold: the bytes held go through
     /// the streaming guard, which keeps at most 64 KiB of what they decode to.
     fn relayHeldStreaming(self: *Exchange, response: *const http1.Response, head: []u8, wire: []const u8, coding: decode.Coding, to_body: *RedactedBody) OneError!bool {
-        const idle_ms = self.idleMs();
-        const client = &self.conn.client;
         const hs = self.host_set orelse return self.cut("not-searched");
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
         relay.take(self.gpa, wire, true, to_body) catch return self.cut("out-of-memory");
         to_body.finish();
-        switch (relay.decide(true)) {
-            .send => |n| {
-                try client.writeAll(head, idle_ms);
-                try client.writeAll(relay.heldBytes()[0..n], idle_ms);
-                relay.sent(n);
-            },
-            .held_too_much => return self.cut("held-too-much"),
-            .cut => |why| {
-                self.noteRemovals(&relay.g.det.found, "body");
-                self.noteRemovals(&relay.g.raw.found, "body-as-sent");
-                return self.cut(switch (why) {
-                    .value_found => "value-in-a-compressed-reply",
-                    .not_decodable => "not-what-its-coding-says",
-                    .too_large => "unpacks-past-the-limit",
-                    .none => "cut-for-no-reason",
-                });
-            },
-        }
+        try self.applyGuardDecision(&relay, true, head);
         return !response.fields.connection_close;
     }
 
@@ -3687,6 +3740,7 @@ const Exchange = struct {
         if (err) |e| {
             return self.cutFrames(&frames, e);
         }
+        self.noteRemovals(&frames.saved_removals, "websocket");
         if (frames.r) |r| self.noteRemovals(&r.removals, "websocket");
         self.noteRemovals(&frames.control_removals, "websocket-control");
         if (up_tap) |up| if (down_tap) |down| {
@@ -3857,7 +3911,7 @@ pub const Harness = struct {
             return err;
         };
         errdefer gpa.destroy(h);
-        if (c.pipe(&h.log) != 0) {
+        if (!net.pipeCloexec(&h.log)) {
             var owned = cfg;
             owned.deinit();
             return error.NoPipe;
@@ -3920,8 +3974,8 @@ const TestConn = struct {
         const gpa = testing.allocator;
         var a: [2]c.fd_t = undefined;
         var b: [2]c.fd_t = undefined;
-        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &a) != 0) return error.NoSocket;
-        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &b) != 0) return error.NoSocket;
+        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &a)) return error.NoSocket;
+        if (!net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &b)) return error.NoSocket;
         if (@hasDecl(c.SO, "NOSIGPIPE")) {
             const one: c_int = 1;
             for ([_]c.fd_t{ a[0], a[1], b[0], b[1] }) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
@@ -6650,4 +6704,145 @@ test "a reply's content the search cannot hold is not read, and is said not read
     body.plain(&content);
     body.finish();
     try testing.expectEqual(@as(u64, 1), reader.not_given);
+}
+
+test "keep-alive connection scrubs held asks with newly attached secrets after reload detaches old secret" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com","other.example.com"],"read":["api.example.com"],"roots":"r","rules":[{"id":"hold-post","action":"hold","host":"api.example.com","method":"POST"}],"secrets":[
+    ++ secret_k_elsewhere ++ "]}", null);
+    defer h.destroy();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const first = try t.once("GET /ping HTTP/1.1\r\nHost: api.example.com\r\n\r\n", &hb, &pb);
+    try testing.expect(std.mem.endsWith(u8, first.program, "ok"));
+
+    // Reload detaches secret_k_elsewhere (triggering wipeDetached on epoch 1's Applied) and attaches
+    // a new secret on another host, while the keep-alive connection to api.example.com stays live!
+    const new_secret =
+        \\{"name":"fresh","computer":"c1","placeholder":"PH-fresh-0123456789ab","value":"VAL-fresh-secret-99999","hosts":["third.example.com"],"places":["header:x-api-key"]}
+    ;
+    try h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com","third.example.com"],"read":["api.example.com"],"roots":"r","rules":[{"id":"hold-post","action":"hold","host":"api.example.com","method":"POST"}],"secrets":[
+    ++ new_secret ++ "]}", 2000);
+
+    // Send a held POST whose query carries the newly attached secret value on the existing keep-alive conn.
+    try t.program.write("POST /leak?q=VAL-fresh-secret-99999 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n");
+    var waited: usize = 0;
+    while (h.shared.holds.counts().parked == 0 and waited < 200) : (waited += 1) {
+        var ts: c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
+    h.shared.holds.endAll();
+    _ = try t.program.message(&pb);
+    const log_lines = try h.lines();
+    try testing.expect(std.mem.find(u8, log_lines, "\"kind\":\"held\"") != null);
+    try testing.expect(std.mem.find(u8, log_lines, "VAL-fresh-secret") == null);
+}
+
+test "HostFrames passes >128 KiB compressed WebSocket frame with attached secret and preserves mixed order" {
+    const gpa = testing.allocator;
+    const val = "VAL-ws-big-0123456789abcdef";
+    const mask_: [val.len]u8 = @splat('*');
+    var set = try match.Set.init(gpa, &.{.{ .value = val, .mask = &mask_ }}, .{ .mode = .runs });
+    defer set.deinit(gpa);
+    var red = try redact.Redactor.init(gpa, &set, read_max);
+    defer red.deinit(gpa);
+
+    // Build 220 KiB of pseudo-random ASCII so the compressed frame itself (~135 KiB) exceeds r.buf (~90 KiB).
+    const plain = try gpa.alloc(u8, 220 * 1024);
+    defer gpa.free(plain);
+    var prng = std.Random.DefaultPrng.init(0x5eed1234);
+    for (plain) |*b| b.* = 'a' + prng.random().uintLessThan(u8, 26);
+    const comp_buf = try gpa.alloc(u8, plain.len + 1024);
+    defer gpa.free(comp_buf);
+    const comp_len = ravine_bench_compress(3, plain.ptr, plain.len, comp_buf.ptr, comp_buf.len, 0);
+    try testing.expect(comp_len > red.buf.len);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(gpa);
+    // Uncompressed frame followed immediately by >90 KiB compressed frame in the same feed() call.
+    try ws.writeFrame(&wire, gpa, .text, true, false, null, "first-plain-msg");
+    const after_first = wire.items.len;
+    try ws.writeFrame(&wire, gpa, .text, true, true, null, comp_buf[0..comp_len]);
+    try expected.appendSlice(gpa, wire.items);
+    _ = after_first;
+
+    var frames: HostFrames = .{
+        .r = &red,
+        .set = &set,
+        .gpa = gpa,
+        .split = .{ .allow_deflate = true },
+    };
+    defer frames.deinit();
+    var pair: [2]net.Fd = undefined;
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| net.close(fd);
+    try net.setNonBlocking(pair[0]);
+    var client_s: net.Stream = .{ .fd = pair[0] };
+
+    // Feed and flush on a writer thread while reading from pair[1] so socket buffer never blocks.
+    const Writer = struct {
+        frames: *HostFrames,
+        wire: []const u8,
+        client: *net.Stream,
+        err: ?anyerror = null,
+        fn run(w: *@This()) void {
+            w.frames.feed(w.wire) catch |e| {
+                w.err = e;
+                return;
+            };
+            w.frames.flush(w.client, 2000, null) catch |e| {
+                w.err = e;
+                return;
+            };
+            if (w.frames.r) |r| r.finish();
+            w.frames.flush(w.client, 2000, null) catch |e| {
+                w.err = e;
+                return;
+            };
+            _ = c.shutdown(w.client.fd, c.SHUT.WR);
+        }
+    };
+    var wr: Writer = .{ .frames = &frames, .wire = wire.items, .client = &client_s };
+    const th = try std.Thread.spawn(.{}, Writer.run, .{&wr});
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    var rbuf: [16384]u8 = undefined;
+    const peer: Peer = .{ .fd = pair[1] };
+    while (true) {
+        const n = try peer.readSome(&rbuf);
+        if (n == 0) break;
+        try got.appendSlice(gpa, rbuf[0..n]);
+    }
+    th.join();
+    if (wr.err) |e| return e;
+    try testing.expectEqualSlices(u8, expected.items, got.items);
+}
+
+test "partial ClientHello followed by peer FIN exits immediately as closed-before-hello" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.timeouts.handshake_ms = 5_000;
+    var pair: [2]net.Fd = undefined;
+    try testing.expect(net.socketpairCloexec(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    try net.setNonBlocking(pair[0]);
+    // Send 3 bytes of a TLS ClientHello record header (incomplete) and close the peer write side.
+    const partial = [_]u8{ 0x16, 0x03, 0x01 };
+    try testing.expectEqual(@as(isize, 3), c.write(pair[1], &partial, partial.len));
+    net.close(pair[1]);
+
+    const t0 = net.monotonicMs();
+    var conn: Connection = .{ .shared = h.shared, .id = 99, .client = .{ .fd = pair[0] }, .asked = null, .named = null, .port = 443 };
+    conn.run();
+    conn.leave();
+    const elapsed = net.monotonicMs() - t0;
+    try testing.expect(elapsed < 500);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"closed-before-hello\"") != null);
 }

@@ -83,6 +83,14 @@ const ifaddrs = extern struct {
 extern "c" fn getifaddrs(out: *?*ifaddrs) c_int;
 extern "c" fn freeifaddrs(list: ?*ifaddrs) void;
 extern "c" fn if_indextoname(index: c_uint, name: [*]u8) ?[*:0]u8;
+extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+
+const siocgifflags: c_ulong = if (is_darwin) 0xc0206911 else 0x8913;
+const IfReq = extern struct {
+    name: [c.IFNAMESIZE]u8 = @splat(0),
+    flags: u16 = 0,
+    pad: [22]u8 = @splat(0),
+};
 
 // ---- The routing table (macOS) -----------------------------------------------------------------
 
@@ -138,7 +146,7 @@ var route_seq: std.atomic.Value(i32) = .init(0);
 /// does: an `RTM_GET` on a routing socket. The unspecified address asks for the default route.
 pub fn routeInterface(dst: net.Address) Error!Interface {
     if (!is_darwin) return error.NoRoute;
-    const fd = c.socket(af_route, c.SOCK.RAW, 0);
+    const fd = net.socketCloexec(af_route, c.SOCK.RAW, 0);
     if (fd < 0) return error.NoRoute;
     defer net.close(fd);
 
@@ -195,24 +203,18 @@ pub fn routeInterface(dst: net.Address) Error!Interface {
 /// The interface numbered `index`, with its name and flags.
 pub fn interfaceByIndex(index: u32) Error!Interface {
     var out: Interface = .{ .index = index };
-    var name_buf: [c.IFNAMESIZE]u8 = @splat(0);
-    const name = if_indextoname(index, &name_buf) orelse return error.NoRoute;
+    var ifr: IfReq = .{};
+    const name = if_indextoname(index, &ifr.name) orelse return error.NoRoute;
     const span = std.mem.span(name);
     if (span.len > out.name_buf.len) return error.NoRoute;
     @memcpy(out.name_buf[0..span.len], span);
     out.name_len = @intCast(span.len);
-    var list: ?*ifaddrs = null;
     // Without its flags an interface could be a tunnel not named as one: none is used.
-    if (getifaddrs(&list) != 0) return error.NoRoute;
-    defer freeifaddrs(list);
-    var it = list;
-    var found = false;
-    while (it) |ifa| : (it = ifa.next) {
-        if (!std.mem.eql(u8, std.mem.span(ifa.name), span)) continue;
-        out.flags |= ifa.flags;
-        found = true;
-    }
-    if (!found) return error.NoRoute;
+    const fd = net.socketCloexec(c.AF.INET, c.SOCK.DGRAM, 0);
+    if (fd < 0) return error.NoRoute;
+    defer net.close(fd);
+    if (ioctl(fd, siocgifflags, &ifr) != 0) return error.NoRoute;
+    out.flags = ifr.flags;
     return out;
 }
 
@@ -509,7 +511,7 @@ fn readInterfaces(out: []HostPrefix) ?usize {
 var host_addrs: HostAddrs = .{};
 
 /// `a` as 16 bytes: an IPv4 address IPv4-mapped, so both forms compare equal.
-fn as16(a: net.Address) [16]u8 {
+pub fn as16(a: net.Address) [16]u8 {
     if (a.ip6) |b| return b;
     var out: [16]u8 = @splat(0);
     out[10] = 0xff;

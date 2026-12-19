@@ -177,6 +177,9 @@ const Channel = struct {
     chunked: bool = false,
     /// The bytes of body this connection counts against `relay.Shared.service_bodies_max`.
     reserved: usize = 0,
+    /// Unfed initial body bytes remaining in `cbuf[unfed_start..unfed_end]` when `readBody` stopped early.
+    unfed_start: usize = 0,
+    unfed_end: usize = 0,
 
     fn registry(self: *Channel) *policy.Registry {
         return &self.shared.policies.registry;
@@ -238,7 +241,7 @@ const Channel = struct {
                 // A newer policy cut the call while it was sent or answered: the record says so.
                 switch (err) {
                     error.Cut => {},
-                    error.Closed, error.TimedOut => if (self.entry.cut) {
+                    error.Closed, error.TimedOut => if (self.entry.isCut()) {
                         self.shared.record.write("\"kind\":\"service\",\"id\":{d},\"port\":{d},\"way\":\"cut\",\"why\":\"{s}\"", .{ self.id, self.port, self.cutWhy() });
                     },
                 }
@@ -281,8 +284,10 @@ const Channel = struct {
     }
 
     fn answer(self: *Channel, status: []const u8, words: []const u8) void {
+        var body_buf: [512]u8 = undefined;
+        const body = std.fmt.bufPrint(&body_buf, "{s}\n", .{words}) catch return;
         var buf: [1024]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}\n", .{ status, words.len + 1, words }) catch return;
+        const text = http1.formatPlainReply(&buf, status, body) orelse return;
         self.client.writeAll(text, self.shared.timeouts.idle_ms) catch |err| switch (err) {
             error.Closed, error.TimedOut => {},
         };
@@ -307,17 +312,15 @@ const Channel = struct {
             self.clen = n;
         }
         const head_deadline = net.deadlineIn(timeouts.request_head_ms);
-        const head_len = while (true) {
-            const end = http1.headEnd(self.cbuf[0..self.clen]) catch |err| {
+        const head_len = (http1.readHead(&self.client, self.cbuf, &self.clen, head_deadline) catch |err| switch (err) {
+            error.Closed => return error.Closed,
+            error.TimedOut => return error.TimedOut,
+            else => {
                 self.calls += 1;
                 self.refuse(.{ .verdict = "refused", .why = http1.refusalName(err) }, "431 Request Header Fields Too Large", "Ravine did not forward this call: its head is too large.");
                 return false;
-            };
-            if (end) |e| break e;
-            const n = try self.client.readUntil(self.cbuf[self.clen..], head_deadline);
-            if (n == 0) return false;
-            self.clen += n;
-        };
+            },
+        }) orelse return false;
         self.calls += 1;
         const head = self.cbuf[0..head_len];
         var request: http1.Request = undefined;
@@ -338,9 +341,10 @@ const Channel = struct {
 
         // Decided by its method and path before any of its body is read, when no body could
         // change the verdict: a call refused here is never read further, whatever length it
-        // declares.
+        // declares. Combined with the body-read check under one lock.
         var text: policy.RuleText = undefined;
-        if (self.registry().serviceHeadVerdict(self.port, method, path, overridden, &text)) |early| {
+        const head_check = self.registry().serviceHeadCheck(self.port, method, path, overridden, &text);
+        if (head_check.denied) |early| {
             var f = factOf(.{ .method = method, .path = path }, &text, early.version, early.rule);
             // The override is why when the call is not refused so without it.
             if (overridden.any()) {
@@ -350,15 +354,14 @@ const Channel = struct {
             self.refuseByRules(f, early.rule, &text);
             return false;
         }
-        if (request.fields.expect_continue and hasBody(request.body)) {
+        if (request.fields.expect_continue and request.body.hasBody()) {
             try self.client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", timeouts.idle_ms);
         }
         // The body, as it came, read whole up to the limits only when a rule that may match the
         // call names a field of it or holds it: what the rules read, and what a held call's yes
         // is given for. Any other body goes on as it comes, once the call is decided.
         defer self.dropBody();
-        const reads_body = self.registry().serviceReadsBody(self.port, method, path, overridden);
-        const whole = self.readBody(&request, head_len, if (reads_body) fields.read_max else 0) catch |err| switch (err) {
+        const whole = self.readBody(&request, head_len, if (head_check.reads_body) fields.read_max else 0) catch |err| switch (err) {
             error.Framing => {
                 self.refuse(.{ .verdict = "refused", .why = "bad-body-framing", .method = method, .path = path }, "400 Bad Request", "Ravine did not forward this call: its body's framing could not be read.");
                 return false;
@@ -443,7 +446,7 @@ const Channel = struct {
         if (!self.reachService()) {
             // A yes that let nothing through is kept for the next exact copy (`YesNeverLost`).
             self.keepYes(yes, &held);
-            if (self.entry.cut) return self.cutCall(method, path);
+            if (self.entry.isCut()) return self.cutCall(method, path);
             f.verdict = "refused";
             f.why = if (self.reached) "service-closed" else "service-down";
             self.refuse(f, "502 Bad Gateway", "Ravine did not forward this call: the service on this Mac could not be reached.");
@@ -576,7 +579,7 @@ const Channel = struct {
 
     /// Whether the program of a held call left, or a newer policy cut its connection.
     fn gone(self: *Channel) bool {
-        if (self.entry.cut) return true;
+        if (self.entry.isCut()) return true;
         return relay.peerGone(self.client.fd, false);
     }
 
@@ -585,14 +588,9 @@ const Channel = struct {
     fn holdCall(self: *Channel, fp: *const hold.Fingerprint, call: rules.ServiceFacts) OneError!??hold.Yes {
         const shared = self.shared;
         var w: hold.Waiter = .{ .fp = fp.* };
-        const admitted = shared.holds.admit(&w, .hold) catch {
+        const outcome = shared.holds.admitAndWait(&w, .hold, net.monotonicMs() + self.registry().limits().hold_ms, self, gone, shared.hold_slice_ms) catch {
             self.refuse(.{ .verdict = "refused", .why = "hold-not-written", .method = call.method orelse "", .path = call.path orelse "" }, "503 Service Unavailable", "Ravine did not forward this call: it could not be held for your answer.");
             return null;
-        };
-        const outcome: hold.Outcome = switch (admitted) {
-            .go => |y| .{ .go = y },
-            .refuse => |why| .{ .refuse = why },
-            .parked => shared.holds.wait(&w, net.monotonicMs() + self.registry().limits().hold_ms, self, gone, shared.hold_slice_ms),
         };
         switch (outcome) {
             .go => |y| {
@@ -607,7 +605,7 @@ const Channel = struct {
                     // Nobody listens, or a newer policy cut the connection.
                     .closed => {
                         _ = self.fact(f);
-                        return if (self.entry.cut) error.Cut else error.Closed;
+                        return if (self.entry.isCut()) error.Cut else error.Closed;
                     },
                     .rule => {
                         var text: policy.RuleText = undefined;
@@ -684,19 +682,59 @@ const Channel = struct {
         self.wire.clearRetainingCapacity();
         self.content.clearRetainingCapacity();
         self.left.clearRetainingCapacity();
+        self.unfed_start = 0;
+        self.unfed_end = 0;
         self.body = .init(request.body);
-        self.chunked = switch (request.body) {
-            .chunked => true,
-            .none, .length, .until_close => false,
-        };
-        try self.feed(self.cbuf[head_len..self.clen], false);
+        self.chunked = request.body.isChunked();
+        const initial = self.cbuf[head_len..self.clen];
+        if (self.body.done()) {
+            if (initial.len > 0) try self.left.appendSlice(self.gpa(), initial);
+            return true;
+        }
+        if (limit == 0) {
+            self.unfed_start = head_len;
+            self.unfed_end = self.clen;
+            return false;
+        }
+        const factor: usize = if (self.chunked) 2 else 1;
+        if (initial.len > 0) {
+            const body_bytes: usize = switch (request.body) {
+                .length => |n| @intCast(@min(@as(u64, initial.len), n)),
+                .chunked, .none, .until_close => initial.len,
+            };
+            const want = body_bytes * factor;
+            if (body_bytes > limit or !self.reserve(want)) {
+                self.unfed_start = head_len;
+                self.unfed_end = self.clen;
+                return false;
+            }
+            const before = self.wire.items.len + self.content.items.len;
+            try self.feed(initial, false);
+            self.refund(want -| (self.wire.items.len + self.content.items.len - before));
+        }
         while (!self.body.done()) {
             if (self.wire.items.len >= limit) return false;
-            // A read adds at most a buffer to `wire`, and as much to `content` when chunked.
-            if (!self.reserve(if (self.chunked) 2 * self.bbuf.len else self.bbuf.len)) return false;
-            const n = try self.client.read(self.bbuf, self.shared.timeouts.idle_ms);
-            if (n == 0) return error.Closed;
+            const used = self.shared.service_bodies.load(.monotonic);
+            const avail = self.shared.service_bodies_max -| used;
+            var read_cap = @min(self.bbuf.len, @min(limit - self.wire.items.len, avail / factor));
+            switch (request.body) {
+                .length => read_cap = @min(read_cap, @as(usize, @intCast(@min(self.body.remaining, @as(u64, read_cap))))),
+                .chunked, .none, .until_close => {},
+            }
+            if (read_cap == 0) return false;
+            const want = read_cap * factor;
+            if (!self.reserve(want)) return false;
+            const n = self.client.read(self.bbuf[0..read_cap], self.shared.timeouts.idle_ms) catch |err| {
+                self.refund(want);
+                return err;
+            };
+            if (n == 0) {
+                self.refund(want);
+                return error.Closed;
+            }
+            const before = self.wire.items.len + self.content.items.len;
             try self.feed(self.bbuf[0..n], false);
+            self.refund(want -| (self.wire.items.len + self.content.items.len - before));
         }
         return true;
     }
@@ -714,9 +752,18 @@ const Channel = struct {
         return true;
     }
 
+    fn refund(self: *Channel, n: usize) void {
+        const back = @min(n, self.reserved);
+        if (back == 0) return;
+        _ = self.shared.service_bodies.fetchSub(back, .monotonic);
+        self.reserved -= back;
+    }
+
     /// Lets go of the call's body once the call ended: what it counted against the computer's
     /// bound, and the memory of a body larger than a read.
     fn dropBody(self: *Channel) void {
+        self.unfed_start = 0;
+        self.unfed_end = 0;
         if (self.reserved > 0) {
             _ = self.shared.service_bodies.fetchSub(self.reserved, .monotonic);
             self.reserved = 0;
@@ -729,6 +776,13 @@ const Channel = struct {
 
     /// Forwards the rest of a body past what was read whole, as it comes.
     fn streamRest(self: *Channel) BodyError!void {
+        if (self.unfed_start < self.unfed_end) {
+            const start = self.unfed_start;
+            const end = self.unfed_end;
+            self.unfed_start = 0;
+            self.unfed_end = 0;
+            try self.feed(self.cbuf[start..end], true);
+        }
         while (!self.body.done()) {
             const n = try self.client.read(self.bbuf, self.shared.timeouts.idle_ms);
             if (n == 0) return error.Closed;
@@ -748,11 +802,7 @@ const Channel = struct {
                 try self.upstream.writeAll(piece, self.shared.timeouts.idle_ms);
             } else {
                 try self.wire.appendSlice(a, piece);
-                const content = switch (seg.kind) {
-                    .content => true,
-                    .framing, .trailer, .end => false,
-                };
-                if (self.chunked and content) try self.content.appendSlice(a, piece);
+                if (self.chunked and seg.kind.isContent()) try self.content.appendSlice(a, piece);
             }
             i += seg.len;
         }
@@ -765,18 +815,16 @@ const Channel = struct {
         const timeouts = self.shared.timeouts;
         const deadline = net.deadlineIn(timeouts.response_header_ms);
         while (true) {
-            const head_len = while (true) {
-                const end = http1.headEnd(self.ubuf[0..self.ulen]) catch return self.cut("reply-head-too-large");
-                if (end) |e| break e;
-                const n = try self.upstream.readUntil(self.ubuf[self.ulen..], deadline);
-                if (n == 0) {
-                    // Its side shut down by a newer policy's cut, not closed by the service.
-                    if (self.entry.cut) return error.Closed;
-                    _ = self.fact(.{ .verdict = "refused", .why = "service-closed-before-reply" });
-                    self.answer("502 Bad Gateway", "Ravine forwarded this call, and the service on this Mac closed before it replied.");
-                    return false;
-                }
-                self.ulen += n;
+            const head_len = (http1.readHead(&self.upstream, self.ubuf, &self.ulen, deadline) catch |err| switch (err) {
+                error.Closed => return error.Closed,
+                error.TimedOut => return error.TimedOut,
+                else => return self.cut("reply-head-too-large"),
+            }) orelse {
+                // Its side shut down by a newer policy's cut, not closed by the service.
+                if (self.entry.isCut()) return error.Closed;
+                _ = self.fact(.{ .verdict = "refused", .why = "service-closed-before-reply" });
+                self.answer("502 Bad Gateway", "Ravine forwarded this call, and the service on this Mac closed before it replied.");
+                return false;
             };
             var response: http1.Response = undefined;
             response.parse(self.ubuf[0..head_len]) catch |err| return self.cut(http1.refusalName(err));
@@ -805,19 +853,14 @@ const Channel = struct {
                 if (body.done()) break;
                 const n = try self.upstream.read(self.ubuf, timeouts.idle_ms);
                 if (n == 0) {
-                    if (self.entry.cut) return error.Closed;
-                    switch (kind) {
-                        .until_close => break,
-                        .none, .length, .chunked => return self.cut("reply-cut-short"),
-                    }
+                    if (self.entry.isCut()) return error.Closed;
+                    if (kind.isUntilClose()) break;
+                    return self.cut("reply-cut-short");
                 }
                 self.ulen = n;
             }
             self.shared.record.write("\"kind\":\"reply\",\"id\":{d},\"call\":{d},\"port\":{d},\"status\":{d},\"bytes\":{d}", .{ self.id, self.calls, self.port, response.status, bytes });
-            return switch (kind) {
-                .until_close => false,
-                .none, .length, .chunked => !response.fields.connection_close,
-            };
+            return !kind.isUntilClose() and !response.fields.connection_close;
         }
     }
 };
@@ -834,13 +877,6 @@ fn factOf(call: rules.ServiceFacts, text: *const policy.RuleText, version: u64, 
         };
     }
     return f;
-}
-
-fn hasBody(kind: http1.BodyKind) bool {
-    return switch (kind) {
-        .none => false,
-        .length, .chunked, .until_close => true,
-    };
 }
 
 /// Why the call's head is refused whatever the rules say, or null.
@@ -875,23 +911,8 @@ pub fn pathRefusal(path: []const u8) ?[]const u8 {
     }
     if (std.mem.find(u8, path, "//") != null) return "empty-segment-in-path";
     var it = std.mem.splitScalar(u8, path[1..], '/');
-    while (it.next()) |seg| if (dotSegment(seg)) return "dot-segment-in-path";
+    while (it.next()) |seg| if (rules.dotSegment(seg)) return "dot-segment-in-path";
     return null;
-}
-
-/// Whether `seg` reads as `.` or `..`, each dot written as it is or escaped.
-fn dotSegment(seg: []const u8) bool {
-    var dots: usize = 0;
-    var j: usize = 0;
-    while (j < seg.len) {
-        if (seg[j] == '.') {
-            j += 1;
-        } else if (seg.len - j >= 3 and seg[j] == '%' and std.ascii.eqlIgnoreCase(seg[j + 1 .. j + 3], "2e")) {
-            j += 3;
-        } else return false;
-        dots += 1;
-    }
-    return dots == 1 or dots == 2;
 }
 
 // Tests: real calls through `services.sock`, the boundary and a fake service on this Mac's
@@ -959,8 +980,7 @@ const FakeService = struct {
     /// Listens on `port`, or on a free one when it is 0.
     fn start(f: *FakeService) !void {
         var pipe: [2]net.Fd = undefined;
-        if (c.pipe(&pipe) != 0) return error.NoPipe;
-        for (pipe) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        if (!net.pipeCloexec(&pipe)) return error.NoPipe;
         f.cancel_pipe = pipe;
         errdefer {
             for (&f.cancel_pipe) |*fd| {
@@ -2129,4 +2149,44 @@ test "a program that ends its side once its call is sent still gets the whole re
         try testing.expect(std.mem.endsWith(u8, reply, "{\"ok\":true}"));
     }
     try testing.expectEqual(@as(u32, 2), service.calls.load(.acquire));
+}
+
+test "service readBody refunds unused reservation across many small reads and bounds initial slice" {
+    var service: FakeService = .{};
+    try service.start();
+    defer service.stop();
+    var rules_buf: [2048]u8 = undefined;
+    var cfg_buf: [4096]u8 = undefined;
+    var b: Bench = .{ .h = undefined };
+    try b.open(try policyText(&cfg_buf, 1, "limited", service.port, 1, try localRules(&rules_buf, service.port)));
+    defer b.close();
+    // Tight service_bodies_max smaller than one 64 KiB read buffer: small reads must refund unused reservation.
+    b.h.shared.service_bodies_max = 128;
+    const body = "{\"model\":\"llama3:8b\"}";
+    var head_buf: [256]u8 = undefined;
+    const head = try std.fmt.bufPrint(&head_buf, "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n", .{ service.port, body.len });
+    {
+        const p = try b.connect(service.port);
+        defer net.close(p.fd);
+        try p.write(head);
+        // Drip body 4 bytes at a time across multiple reads: without refunding unused reserved bytes,
+        // read #2 would exhaust service_bodies_max=128.
+        var at: usize = 0;
+        while (at < body.len) {
+            const end = @min(at + 4, body.len);
+            try p.write(body[at..end]);
+            var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+            _ = c.nanosleep(&ts, null);
+            at = end;
+        }
+        var reply_buf: [4096]u8 = undefined;
+        try testing.expectEqualStrings("HTTP/1.1 200", statusOf(try p.message(&reply_buf)));
+    }
+    // Initial slice larger than service_bodies_max is NOT read whole (field becomes unclear -> denied).
+    b.h.shared.service_bodies_max = 8;
+    var req_buf: [512]u8 = undefined;
+    const full = try std.fmt.bufPrint(&req_buf, "{s}{s}", .{ head, body });
+    var reply_buf: [4096]u8 = undefined;
+    try testing.expectEqualStrings("HTTP/1.1 403", statusOf(try b.call(service.port, full, &reply_buf)));
+    try testing.expectEqual(@as(usize, 0), b.h.shared.service_bodies.load(.monotonic));
 }

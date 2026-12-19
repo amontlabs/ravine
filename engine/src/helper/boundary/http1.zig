@@ -116,12 +116,48 @@ pub fn refusalName(err: anyerror) []const u8 {
 
 /// Where a head ends in `buf`: the index after its empty line, or null when more bytes are needed.
 pub fn headEnd(buf: []const u8) Refusal!?usize {
-    if (std.mem.find(u8, buf, "\r\n\r\n")) |i| {
+    var scanned: usize = 0;
+    return headEndFrom(buf, &scanned);
+}
+
+/// Incremental `headEnd`: searches from `scanned.* -| 3` so repeated calls stay O(n).
+pub fn headEndFrom(buf: []const u8, scanned: *usize) Refusal!?usize {
+    const start = scanned.* -| 3;
+    if (std.mem.findPos(u8, buf, start, "\r\n\r\n")) |i| {
         if (i + 4 > head_max) return error.HeadTooLarge;
+        scanned.* = i + 4;
         return i + 4;
     }
+    scanned.* = buf.len;
     if (buf.len >= head_max) return error.HeadTooLarge;
     return null;
+}
+
+/// Reads bytes from `stream` into `buf` (starting at `len.*`) until an HTTP/1.1 head completes,
+/// returning its length, `null` on clean EOF before a complete head, or an error on timeout/oversize.
+pub fn readHead(stream: anytype, buf: []u8, len: *usize, deadline: i64) !?usize {
+    var scanned: usize = 0;
+    while (true) {
+        if (try headEndFrom(buf[0..len.*], &scanned)) |e| return e;
+        const n = try stream.readUntil(buf[len.*..], deadline);
+        if (n == 0) return null;
+        len.* += n;
+    }
+}
+
+/// Formats a plain-text `Connection: close` HTTP/1.1 reply into `buf`.
+pub fn formatPlainReply(buf: []u8, status: []const u8, body: []const u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf, "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body }) catch null;
+}
+
+/// Whether a header's name is `want` (lower case), with `_` read as `-`.
+pub fn headerNameIs(name: []const u8, want: []const u8) bool {
+    if (name.len != want.len) return false;
+    for (name, want) |a, b| {
+        const folded = if (a == '_') '-' else lower(a);
+        if (folded != b) return false;
+    }
+    return true;
 }
 
 fn isTchar(c: u8) bool {
@@ -235,6 +271,27 @@ pub const BodyKind = union(enum) {
     chunked,
     /// A reply with no length: it ends when the host closes.
     until_close,
+
+    pub fn hasBody(b: BodyKind) bool {
+        return switch (b) {
+            .none => false,
+            .length, .chunked, .until_close => true,
+        };
+    }
+
+    pub fn isUntilClose(b: BodyKind) bool {
+        return switch (b) {
+            .until_close => true,
+            .none, .length, .chunked => false,
+        };
+    }
+
+    pub fn isChunked(b: BodyKind) bool {
+        return switch (b) {
+            .chunked => true,
+            .none, .length, .until_close => false,
+        };
+    }
 };
 
 /// The header lines of a head, read strictly. `lines` starts after the first line and ends with
@@ -315,7 +372,7 @@ const Fields = struct {
                 seen_te = true;
                 if (!eqlIgnoreCase(v, "chunked")) return error.BadTransferEncoding;
                 f.chunked = true;
-            } else if (isUnderscoreSpelling(name, "content-length") or isUnderscoreSpelling(name, "transfer-encoding") or isUnderscoreSpelling(name, "host")) {
+            } else if (isUnderscoreSpelling(name, "content-length") or isUnderscoreSpelling(name, "transfer-encoding")) {
                 return error.AmbiguousFramingName;
             } else if (eqlIgnoreCase(name, "content-encoding")) {
                 if (f.content_encoding != null) return error.TwoContentEncodings;
@@ -581,10 +638,11 @@ fn wellFormedHost(value: []const u8) Refusal!void {
         const rest = value[close + 1 ..];
         if (rest.len == 0) return;
         if (rest[0] != ':') return error.BadHost;
-        return portOf(rest[1..]);
+        _ = try portOf(rest[1..]);
+        return;
     }
     if (std.mem.findScalarLast(u8, value, ':')) |colon| {
-        try portOf(value[colon + 1 ..]);
+        _ = try portOf(value[colon + 1 ..]);
         name = value[0..colon];
     }
     if (name.len == 0) return error.BadHost;
@@ -594,7 +652,7 @@ fn wellFormedHost(value: []const u8) Refusal!void {
     };
 }
 
-fn portOf(digits: []const u8) Refusal!void {
+fn portOf(digits: []const u8) Refusal!u16 {
     if (digits.len == 0 or digits.len > 5) return error.BadHost;
     var n: u32 = 0;
     for (digits) |c| {
@@ -602,6 +660,7 @@ fn portOf(digits: []const u8) Refusal!void {
         n = n * 10 + (c - '0');
     }
     if (n > 65535) return error.BadHost;
+    return @intCast(n);
 }
 
 /// The Host header names the connection's host, and its port when it gives one.
@@ -609,14 +668,7 @@ fn checkHost(value: []const u8, host: []const u8, port: u16) Refusal!void {
     if (value.len == 0) return error.BadHost;
     var name = value;
     if (std.mem.findScalarLast(u8, value, ':')) |colon| {
-        const digits = value[colon + 1 ..];
-        if (digits.len == 0 or digits.len > 5) return error.BadHost;
-        var n: u32 = 0;
-        for (digits) |c| {
-            if (c < '0' or c > '9') return error.BadHost;
-            n = n * 10 + (c - '0');
-        }
-        if (n != port) return error.HostDiffers;
+        if (try portOf(value[colon + 1 ..]) != port) return error.HostDiffers;
         name = value[0..colon];
     }
     for (name) |c| {
@@ -745,6 +797,13 @@ pub const Segment = struct {
         trailer,
         /// The body is over; `len` is 0.
         end,
+
+        pub fn isContent(k: Kind) bool {
+            return switch (k) {
+                .content => true,
+                .framing, .trailer, .end => false,
+            };
+        }
     };
 };
 

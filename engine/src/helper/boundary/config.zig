@@ -206,6 +206,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadConfig,
     };
+    errdefer for (file.secrets) |s| std.crypto.secureZero(u8, @constCast(s.value));
     const resolve = try a.alloc(Resolve, file.resolve.len);
     for (file.resolve, resolve) |r, *out| {
         out.* = .{ .host = r.host, .address = net.Address.parse(r.address) orelse return error.BadAddress };
@@ -237,6 +238,12 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
             } else null,
         };
         if (!out.valid()) return error.BadRule;
+        if (out.path_prefix) |p| {
+            var norm_buf: [rules_mod.path_max + 1]u8 = undefined;
+            if (rules_mod.normalizePath(p, &norm_buf, .segments)) |norm| {
+                out.normalized_prefix = try a.dupe(u8, norm);
+            }
+        }
     }
     if (file.services.len > services_max) return error.BadConfig;
     for (file.services, 0..) |sv, i| {
@@ -378,4 +385,39 @@ test "a configuration carries its services and its service rules, and refuses on
     try std.testing.expectError(error.BadConfig, parse(std.testing.allocator,
         \\{"computer":"c1","roots":"r","services":[{"port":80,"grant":1}]}
     ));
+}
+
+test "config.parse wipes secret values on validation error before freeing" {
+    const Spy = struct {
+        inner: std.mem.Allocator,
+        secret: []const u8,
+        leaked: bool = false,
+
+        fn allocator(s: *@This()) std.mem.Allocator {
+            return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, n: usize, align_val: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return s.inner.rawAlloc(n, align_val, ra);
+        }
+        fn resize(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, n: usize, ra: usize) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return s.inner.rawResize(mem, align_val, n, ra);
+        }
+        fn remap(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return s.inner.rawRemap(mem, align_val, n, ra);
+        }
+        fn free(ctx: *anyopaque, mem: []u8, align_val: std.mem.Alignment, ra: usize) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, mem, s.secret) != null) s.leaked = true;
+            s.inner.rawFree(mem, align_val, ra);
+        }
+    };
+    var spy: Spy = .{ .inner = std.testing.allocator, .secret = "VAL-secret-wiped-on-err-123456" };
+    // Invalid place triggers error.BadPlace after JSON parsing copied the secret value into the arena.
+    try std.testing.expectError(error.BadPlace, parse(spy.allocator(),
+        \\{"computer":"c1","roots":"r","secrets":[{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-secret-wiped-on-err-123456","hosts":["a.example"],"places":["unknown:place"]}]}
+    ));
+    try std.testing.expect(!spy.leaked);
 }
